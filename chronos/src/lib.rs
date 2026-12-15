@@ -1,5 +1,10 @@
-//! `chronos` — from-scratch mit rust static timing analysis (sta) and liberty (.lib) cell characterizer.
-//! Seed crate skeleton; implementation follows the workspace plan.
+//! `chronos` — from-scratch MIT Rust static timing analysis (STA) and Liberty
+//! (`.lib`) cell characterizer.
+//!
+//! Implemented so far: [`liberty`], the Liberty front end — a tokenizer and a
+//! lossless group AST with source spans.
+
+pub mod liberty;
 
 #[cfg(test)]
 mod tests {
