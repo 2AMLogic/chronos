@@ -2,9 +2,11 @@
 //! (`.lib`) cell characterizer.
 //!
 //! Implemented so far: [`liberty`], the Liberty front end — a tokenizer and a
-//! lossless group AST with source spans.
+//! lossless group AST with source spans — and [`nldm`], the NLDM table
+//! evaluator.
 
 pub mod liberty;
+pub mod nldm;
 
 #[cfg(test)]
 mod tests {
