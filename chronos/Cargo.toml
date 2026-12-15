@@ -1,0 +1,12 @@
+[package]
+name = "chronos"
+description = "From-scratch MIT Rust static timing analysis (STA) and Liberty (.lib) cell characterizer. Placeholder release: no functionality yet."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["sta", "timing", "liberty", "eda", "asic"]
+categories = ["science", "command-line-utilities"]

@@ -1,0 +1,62 @@
+# chronos
+
+A from-scratch, MIT-licensed Rust static timing analysis (STA) engine and
+Liberty (`.lib`) cell timing and power characterizer, built for fast
+multi-corner digital sign-off and agent-first JSON diagnostics.
+
+**Status: nothing runs yet.** This repository holds the plan, the licence
+boundary, and the workspace skeleton. No performance or accuracy claim is made
+until measured against reference oracles and committed with its reproducing
+command.
+
+## Why build this
+
+Digital and mixed-signal flows need two tightly coupled timing capabilities:
+characterizing transistor-level standard cells and macros into `.lib` timing,
+slew, capacitance, and power tables across PVT corners, and propagating arrival,
+required, and slack distributions across gate-level netlists with extracted RC
+parasitics. Building both in one clean-room Rust workspace gives us:
+
+1. **In-process multi-corner STA.** Evaluate all PVT/RC corners over one
+   compiled timing graph without reparsing netlists or spawning per-corner
+   processes.
+2. **Direct `.lib` characterization over SPICE.** Drive batched
+   [capsaicin](https://github.com/2AMLogic/capsaicin) (and ngspice oracle)
+   characterization sweeps for combinational and sequential cells (pin
+   capacitance, NLDM delay/slew tables, setup/hold/recovery/removal arcs,
+   internal energy, leakage).
+3. **Structured JSON timing paths.** Emit machine-readable slack histograms,
+   critical-path breakdowns, and pin-load/slew diagnostics directly to agents
+   and [klayout-tools](https://github.com/2AMLogic/klayout-tools).
+
+## The plan
+
+1. **Differential harness and fixtures.** Small gate-level Verilog + `.lib` +
+   SDC + SPEF corpus and automated result comparator against OpenSTA run as an
+   external black-box oracle.
+2. **Liberty (`.lib`) and gate-level netlist front end.** Lossless parser, unit
+   normalization, NLDM 1D/2D table lookup and interpolation, and structural
+   Verilog netlist reader.
+3. **Timing graph and static propagation.** Graph construction, topological
+   levelization, combinational loop detection, clock definitions, arrival/
+   required/slack propagation, and setup/hold checks.
+4. **SDC exception and constraint evaluation.** `create_clock`,
+   `set_input_delay`, `set_output_delay`, `set_false_path`,
+   `set_multicycle_path`, and `set_max_delay`.
+5. **SPEF parasitic delay calculation.** IEEE 1481 SPEF ingestion (pairing with
+   [pex](https://github.com/2AMLogic/pex)), Elmore and reduced-order RC tree
+   delay/slew propagation, and SDF emission for
+   [iapyx](https://github.com/2AMLogic/iapyx).
+6. **Batched `.lib` cell characterizer.** Stimulus arc discovery, adaptive
+   bisection for setup/hold thresholds, and batched SPICE evaluation.
+
+## Correctness
+
+OpenSTA and ngspice are the external black-box differential oracles. Every
+feature lands with unit tests and differential comparisons against the
+references; disagreements are investigated against the published format
+specifications and recorded.
+
+## Licence
+
+MIT. See [`LICENSE`](LICENSE) and [`CONTRIBUTING.md`](CONTRIBUTING.md).
