@@ -1,0 +1,201 @@
+/************************************************************************
+
+ Copyright 2024 IHP PDK Authors
+ 
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+ 
+    https://www.apache.org/licenses/LICENSE-2.0
+ 
+ Unless required by applicable law or agreed to in writing, software
+ distributed under the License is distributed on an "AS IS" BASIS,
+ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ See the License for the specific language governing permissions and
+ limitations under the License. 
+ 
+************************************************************************/
+/* chronos test fixture: an excerpt of the IHP-Open-PDK file
+ * ihp-sg13g2/libs.ref/sg13g2_stdcell/lib/sg13g2_stdcell_typ_1p50V_25C.lib at commit
+ * e73adb4045731ddec21634146d536380057f6a26, reduced to one cell. Original lines 1-60,
+ * 185-202, 8081-8194 and 33783 are kept verbatim; the wire-load groups and every
+ * other cell are left out. See README.md next to this file. */
+
+library (sg13g2_stdcell_typ_1p50V_25C) {
+  comment : "IHP Microelectronics GmbH, 2025";
+  date : "$Date: Tue Nov  4 17:16:55 2025 $";
+  revision : "$Revision: 0.1.4 $";
+  delay_model : table_lookup;
+  capacitive_load_unit (1,pf);
+  current_unit : "1uA";
+  leakage_power_unit : "1pW";
+  pulling_resistance_unit : "1kohm";
+  time_unit : "1ns";
+  voltage_unit : "1V";
+  default_cell_leakage_power : 0;
+  default_fanout_load : 1;
+  default_inout_pin_cap : 0.006;
+  default_input_pin_cap : 0.006;
+  default_leakage_power_density : 0;
+  default_max_capacitance : 0.3;
+  default_max_fanout : 8;
+  default_max_transition : 2.5074;
+  default_output_pin_cap : 0;
+  default_wire_load_area : 0.29;
+  default_wire_load_capacitance : 0.0003;
+  default_wire_load_mode : "top";
+  default_wire_load_resistance : 0.0057;
+  in_place_swap_mode : match_footprint;
+  input_threshold_pct_fall : 50;
+  input_threshold_pct_rise : 50;
+  nom_process : 1;
+  nom_temperature : 25;
+  nom_voltage : 1.5;
+  output_threshold_pct_fall : 50;
+  output_threshold_pct_rise : 50;
+  slew_derate_from_library : 1;
+  slew_lower_threshold_pct_fall : 20;
+  slew_lower_threshold_pct_rise : 20;
+  slew_upper_threshold_pct_fall : 80;
+  slew_upper_threshold_pct_rise : 80;
+  operating_conditions (sg13g2_stdcell_typ_1p50V_25C) {
+    process : 1;
+    temperature : 25;
+    voltage : 1.5;
+  }
+  /* chronos: lines 61-184, the wire_load and wire_load_selection groups, are left out. */
+  lu_table_template (CONSTRAINT_4x4) {
+    variable_1 : constrained_pin_transition;
+    variable_2 : related_pin_transition;
+    index_1 ("0.0186, 0.51636, 1.263, 2.5074");
+    index_2 ("0.0186, 0.51636, 1.263, 2.5074");
+  }
+  power_lut_template (POWER_7x7ds1) {
+    variable_1 : input_transition_time;
+    variable_2 : total_output_net_capacitance;
+    index_1 ("0.0186, 0.0966, 0.174, 0.3294, 0.6408, 1.263, 2.5074");
+    index_2 ("0.001, 0.0234, 0.039, 0.0648, 0.108, 0.18, 0.3");
+  }
+  lu_table_template (TIMING_DELAY_7x7ds1) {
+    variable_1 : input_net_transition;
+    variable_2 : total_output_net_capacitance;
+    index_1 ("0.0186, 0.0966, 0.174, 0.3294, 0.6408, 1.263, 2.5074");
+    index_2 ("0.001, 0.0234, 0.039, 0.0648, 0.108, 0.18, 0.3");
+  }
+  /* chronos: lines 203-8080, further templates and other cells, are left out. */
+  cell (sg13g2_buf_1) {
+    area : 7.2576;
+    cell_footprint : "buf";
+    cell_leakage_power : 290.438;
+    leakage_power () {
+      value : 310.136;
+      when : "!A&!X";
+    }
+    leakage_power () {
+      value : 270.74;
+      when : "A&X";
+    }
+    pin (X) {
+      direction : "output";
+      function : "A";
+      min_capacitance : 0.001;
+      max_capacitance : 0.3;
+      timing () {
+        related_pin : "A";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise (TIMING_DELAY_7x7ds1) {
+          index_1 ("0.0186, 0.0966, 0.174, 0.3294, 0.6408, 1.263, 2.5074");
+          index_2 ("0.001, 0.0234, 0.039, 0.0648, 0.108, 0.18, 0.3");
+          values ( \
+            "0.0356861, 0.0824825, 0.113566, 0.164778, 0.250479, 0.393078, 0.630851", \
+            "0.0558549, 0.103233, 0.134358, 0.185663, 0.27142, 0.414126, 0.651726", \
+            "0.0674115, 0.11602, 0.147154, 0.198354, 0.284098, 0.426834, 0.664725", \
+            "0.0826053, 0.134136, 0.164962, 0.216183, 0.301676, 0.444362, 0.68221", \
+            "0.102968, 0.159207, 0.190528, 0.241709, 0.327222, 0.46981, 0.708001", \
+            "0.12887, 0.193746, 0.225962, 0.277958, 0.364879, 0.508414, 0.746127", \
+            "0.161935, 0.238752, 0.274561, 0.328983, 0.418081, 0.564043, 0.805197" \
+          );
+        }
+        rise_transition (TIMING_DELAY_7x7ds1) {
+          index_1 ("0.0186, 0.0966, 0.174, 0.3294, 0.6408, 1.263, 2.5074");
+          index_2 ("0.001, 0.0234, 0.039, 0.0648, 0.108, 0.18, 0.3");
+          values ( \
+            "0.0110685, 0.0756936, 0.121693, 0.197719, 0.325417, 0.538029, 0.892237", \
+            "0.0144957, 0.075992, 0.121831, 0.197871, 0.325418, 0.53803, 0.892306", \
+            "0.0172778, 0.0765302, 0.122151, 0.19816, 0.325476, 0.538031, 0.892308", \
+            "0.0215103, 0.0781719, 0.122853, 0.198579, 0.32587, 0.53816, 0.892309", \
+            "0.0280316, 0.0826559, 0.125907, 0.200294, 0.326975, 0.538847, 0.892868", \
+            "0.0378287, 0.092762, 0.133745, 0.206596, 0.332022, 0.542513, 0.894519", \
+            "0.053387, 0.111483, 0.150007, 0.220301, 0.345056, 0.555344, 0.905209" \
+          );
+        }
+        cell_fall (TIMING_DELAY_7x7ds1) {
+          index_1 ("0.0186, 0.0966, 0.174, 0.3294, 0.6408, 1.263, 2.5074");
+          index_2 ("0.001, 0.0234, 0.039, 0.0648, 0.108, 0.18, 0.3");
+          values ( \
+            "0.0373108, 0.0773128, 0.10247, 0.143875, 0.212999, 0.328198, 0.520031", \
+            "0.0590752, 0.100661, 0.125863, 0.167355, 0.236422, 0.351698, 0.543513", \
+            "0.0721626, 0.114703, 0.139987, 0.181435, 0.250313, 0.365361, 0.55713", \
+            "0.0876443, 0.133252, 0.158461, 0.199849, 0.269016, 0.384296, 0.575965", \
+            "0.109936, 0.160031, 0.185203, 0.226992, 0.295812, 0.410473, 0.602108", \
+            "0.139259, 0.197422, 0.224324, 0.267369, 0.337212, 0.45178, 0.645263", \
+            "0.177143, 0.247027, 0.278538, 0.324373, 0.39682, 0.516222, 0.711177" \
+          );
+        }
+        fall_transition (TIMING_DELAY_7x7ds1) {
+          index_1 ("0.0186, 0.0966, 0.174, 0.3294, 0.6408, 1.263, 2.5074");
+          index_2 ("0.001, 0.0234, 0.039, 0.0648, 0.108, 0.18, 0.3");
+          values ( \
+            "0.0102704, 0.0569614, 0.0906184, 0.146451, 0.240225, 0.396317, 0.656829", \
+            "0.0135639, 0.0580677, 0.0911955, 0.146759, 0.240243, 0.396611, 0.656985", \
+            "0.0161014, 0.0591412, 0.0919411, 0.147274, 0.240673, 0.396612, 0.656986", \
+            "0.0202919, 0.0617193, 0.0933763, 0.148055, 0.241293, 0.397011, 0.657257", \
+            "0.0268875, 0.0666317, 0.0970782, 0.150668, 0.242781, 0.398211, 0.657625", \
+            "0.037633, 0.077174, 0.105647, 0.157225, 0.248325, 0.402318, 0.660416", \
+            "0.054836, 0.097768, 0.124503, 0.173338, 0.262834, 0.415808, 0.672597" \
+          );
+        }
+      }
+      internal_power () {
+        related_pin : "A";
+        rise_power (POWER_7x7ds1) {
+          index_1 ("0.0186, 0.0966, 0.174, 0.3294, 0.6408, 1.263, 2.5074");
+          index_2 ("0.001, 0.0234, 0.039, 0.0648, 0.108, 0.18, 0.3");
+          values ( \
+            "0.00883352, 0.00947546, 0.0094842, 0.00937239, 0.00923548, 0.00888482, 0.00835182", \
+            "0.00913084, 0.00943208, 0.00952474, 0.00945967, 0.00942761, 0.00901834, 0.00860181", \
+            "0.0100414, 0.010216, 0.0102298, 0.0102339, 0.0101042, 0.0101246, 0.00934038", \
+            "0.0122913, 0.0121114, 0.0121678, 0.0122106, 0.0120139, 0.0124296, 0.0114771", \
+            "0.0170767, 0.0162041, 0.0162282, 0.0162126, 0.0161681, 0.0158649, 0.0160185", \
+            "0.0273967, 0.025545, 0.0252817, 0.0250319, 0.0247826, 0.0248801, 0.0245824", \
+            "0.0482833, 0.04494, 0.0444229, 0.0439695, 0.0433223, 0.0428005, 0.0425396" \
+          );
+        }
+        fall_power (POWER_7x7ds1) {
+          index_1 ("0.0186, 0.0966, 0.174, 0.3294, 0.6408, 1.263, 2.5074");
+          index_2 ("0.001, 0.0234, 0.039, 0.0648, 0.108, 0.18, 0.3");
+          values ( \
+            "0.0086958, 0.00936893, 0.00938317, 0.00932154, 0.00920703, 0.00891653, 0.00841436", \
+            "0.00920177, 0.0095976, 0.00965437, 0.00987527, 0.00991654, 0.00929254, 0.00878151", \
+            "0.0102334, 0.0103759, 0.0104064, 0.0102427, 0.0103616, 0.00988704, 0.0094184", \
+            "0.012608, 0.0124502, 0.012477, 0.0125699, 0.0123511, 0.0122587, 0.0116438", \
+            "0.0175717, 0.0166869, 0.0166508, 0.016728, 0.0165816, 0.0161867, 0.0152952", \
+            "0.0282034, 0.0260558, 0.0257333, 0.0256377, 0.0254199, 0.0251428, 0.0251998", \
+            "0.0495019, 0.0458187, 0.0453045, 0.0447191, 0.0442276, 0.0440524, 0.0434425" \
+          );
+        }
+      }
+    }
+    pin (A) {
+      direction : "input";
+      max_transition : 2.5074;
+      capacitance : 0.00239619;
+      rise_capacitance : 0.00243644;
+      rise_capacitance_range (0.00214362, 0.00266291);
+      fall_capacitance : 0.00235595;
+      fall_capacitance_range (0.00213272, 0.00254951);
+    }
+  }
+  /* chronos: lines 8195-33782, every other cell, are left out. */
+}
