@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+unset GITHUB_EVENT_NAME GITHUB_BASE_REF
+
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GATE="$HERE/licence-gate.sh"
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/licence-gate-selftest.XXXXXX")"
