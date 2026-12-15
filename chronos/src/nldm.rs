@@ -216,10 +216,22 @@ fn first_non_finite(values: &[f64]) -> Option<usize> {
 ///
 /// Requires a validated axis: at least two strictly increasing finite points.
 /// A query below the first or above the last point reuses that end's segment.
+///
+/// A segment wider than `f64::MAX`, so that `axis[i + 1] - axis[i]` overflows,
+/// is still accepted: each term is halved before the subtractions, which keeps
+/// `t` finite for a finite `x` and exact at both endpoints. Segments of
+/// ordinary width use the formula above unchanged.
 fn bracket(axis: &[f64], x: f64) -> (usize, f64) {
     let last = axis.len() - 2;
     let i = axis.partition_point(|&a| a < x).saturating_sub(1).min(last);
-    (i, (x - axis[i]) / (axis[i + 1] - axis[i]))
+    let (lo, hi) = (axis[i], axis[i + 1]);
+    let width = hi - lo;
+    let t = if width.is_finite() {
+        (x - lo) / width
+    } else {
+        (x / 2.0 - lo / 2.0) / (hi / 2.0 - lo / 2.0)
+    };
+    (i, t)
 }
 
 /// The point a fraction `t` of the way from `a` to `b`, linear beyond `[0, 1]`
@@ -511,6 +523,16 @@ mod tests {
     }
 
     #[test]
+    fn table1d_interpolates_across_a_segment_wider_than_f64() {
+        let table =
+            Table1d::new(vec![-1e308, 1e308], vec![1.0, 2.0]).expect("wide segment is valid");
+        assert_eq!(table.eval(-1e308), 1.0);
+        assert_eq!(table.eval(0.0), 1.5);
+        assert_eq!(table.eval(1e308), 2.0);
+        assert_close(table.eval(-1.5e308), 0.75, "x = -1.5e308");
+    }
+
+    #[test]
     fn table2d_interpolates_bilinear_surface() {
         let table = bilinear_table();
         for (x, y) in [
@@ -705,6 +727,30 @@ mod tests {
         assert!(table.eval(0.6, f64::NAN).is_nan());
         assert!(!table.eval(f64::INFINITY, 0.7).is_finite());
         assert!(!table.eval(0.6, f64::NEG_INFINITY).is_finite());
+    }
+
+    #[test]
+    fn table2d_interpolates_across_a_wide_segment_on_either_axis() {
+        let wide = [-1e308, 1e308];
+        let narrow = [0.0, 1.0];
+        let values = || vec![1.0, 2.0, 3.0, 4.0];
+        let wide_x = Table2d::new(wide.to_vec(), narrow.to_vec(), values()).expect("valid table");
+        assert_eq!(wide_x.eval(1e308, 1.0), 4.0);
+        assert_eq!(wide_x.eval(0.0, 1.0), 3.0);
+        let wide_y = Table2d::new(narrow.to_vec(), wide.to_vec(), values()).expect("valid table");
+        assert_eq!(wide_y.eval(1.0, 1e308), 4.0);
+        assert_eq!(wide_y.eval(1.0, 0.0), 3.5);
+    }
+
+    #[test]
+    fn bracket_is_exact_across_a_segment_wider_than_f64() {
+        let axis = [-1e308, 1e308];
+        assert_eq!(bracket(&axis, -1e308), (0, 0.0));
+        assert_eq!(bracket(&axis, 0.0), (0, 0.5));
+        assert_eq!(bracket(&axis, 1e308), (0, 1.0));
+        let mixed = [-1e308, 1e308, f64::MAX];
+        assert_eq!(bracket(&mixed, 0.0), (0, 0.5));
+        assert_eq!(bracket(&mixed, f64::MAX), (1, 1.0));
     }
 
     #[test]
