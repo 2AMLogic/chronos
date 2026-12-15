@@ -24,15 +24,20 @@ usage: scripts/licence-gate.sh <command>
                          .agents) and this gate's own scripts carries GPL, AGPL
                          or LGPL licence header text, or names one of those
                          licences anywhere outside CONTRIBUTING.md and CLAUDE.md.
-                         Those two documents define the boundary and may name a
-                         copyleft licence, but never declare one, also not
-                         across several lines. A docs/specs/*.md file may carry
-                         a 'Licence: <id>' field in its leading header block.
+                         Those two documents define the boundary: each may name
+                         a copyleft licence only while it carries no declaration
+                         phrase anywhere, so a notice split over any number of
+                         lines is not a mention. A docs/specs/*.md file or
+                         docs/sources.md may carry a single 'Licence: <id>'
+                         field in its leading header block (before the first
+                         blank line, ten lines at most).
   spec-route [--base R]  Spec-route PR isolation. Fails when the diff against R
                          touches docs/specs/ and any path other than docs/specs/
                          and docs/sources.md. Without --base, R is
                          origin/\$GITHUB_BASE_REF; on any event other than
-                         pull_request the check is a no-op.
+                         pull_request the check is a no-op. A base that cannot
+                         be diffed, say one with an unrelated history, is a
+                         usage error.
 
 Exit status: 0 clean, 1 findings, 2 usage error.
 Self-test: scripts/licence-gate-selftest.sh
@@ -50,35 +55,40 @@ die() {
 }
 
 # A governance document may name a copyleft licence in its policy table or
-# bullets, never declare one. A declaration phrase within DECLARATION_WINDOW
-# lines of the mention (a notice spread over several lines) is not a mention.
-DECLARATION_WINDOW=3
+# bullets, never declare one. A declaration phrase anywhere in the same
+# document disqualifies every mention in it, so a notice spread over any
+# number of lines is not a mention.
 
-# A spec records the licence of the tool it describes in its leading
-# `Key: value` header block (up to the first blank line). Only that single
+# A spec, or the companion source register, records the licence of the tool a
+# reading session opened in its leading `Key: value` header block: the lines
+# before the first blank line, at most HEADER_MAX_LINES of them. Only a single
 # `Licence:` field is exempt, and only with a bare licence identifier as value.
-is_spec_source_header() {
-  local path=$1 lineno=$2 text=$3 blank
-  grep -qE -- '^Licen[cs]e:[[:space:]]+[A-Za-z0-9.+() -]{1,60}$' <<<"$text" || return 1
+HEADER_MAX_LINES=10
+SOURCE_LICENCE_RE='^Licen[cs]e:[[:space:]]+[A-Za-z0-9.+() -]{1,60}$'
+
+is_source_licence_field() {
+  local path=$1 lineno=$2 text=$3 blank end fields
+  grep -qE -- "$SOURCE_LICENCE_RE" <<<"$text" || return 1
   blank=$(awk 'NF == 0 { print NR; exit }' "$path")
-  [[ -z $blank || $lineno -lt $blank ]]
+  end=$((blank ? blank - 1 : HEADER_MAX_LINES))
+  ((end <= HEADER_MAX_LINES)) || end=$HEADER_MAX_LINES
+  ((lineno <= end)) || return 1
+  fields=$(head -n "$end" -- "$path" | grep -cE -- "$SOURCE_LICENCE_RE") || true
+  ((fields == 1))
 }
 
 is_documented_mention() {
-  local path=$1 lineno=$2 text=$3 from
+  local path=$1 lineno=$2 text=$3
   case "$path" in
-    CONTRIBUTING.md | CLAUDE.md)
-      from=$((lineno > DECLARATION_WINDOW ? lineno - DECLARATION_WINDOW : 1))
-      ! sed -n "${from},$((lineno + DECLARATION_WINDOW))p" -- "$path" | grep -qiE -- "$DECLARATION_RE"
-      ;;
-    docs/specs/*.md) is_spec_source_header "$path" "$lineno" "$text" ;;
+    CONTRIBUTING.md | CLAUDE.md) ! grep -qiE -- "$DECLARATION_RE" "$path" ;;
+    docs/specs/*.md | docs/sources.md) is_source_licence_field "$path" "$lineno" "$text" ;;
     *) return 1 ;;
   esac
 }
 
 validate_patterns() {
   local re rc
-  for re in "$COPYLEFT_RE" "$DECLARATION_RE"; do
+  for re in "$COPYLEFT_RE" "$DECLARATION_RE" "$SOURCE_LICENCE_RE"; do
     rc=0
     grep -qE -- "$re" </dev/null || rc=$?
     [[ $rc -eq 1 ]] || die 2 "invalid pattern: $re"
@@ -97,7 +107,8 @@ cmd_notice() {
     done < <(grep -nIiE -e "$COPYLEFT_RE" -- "$path" || true)
   done < <(git ls-files -z -- . "${EXCLUDED[@]}")
   if ((findings)); then
-    err "$findings copyleft-notice finding(s): every tracked file must be MIT-clean (CONTRIBUTING.md, \"The one hard rule\"); copyleft licences may be named only in CONTRIBUTING.md and CLAUDE.md, never declared"
+    err "$findings copyleft-notice finding(s): every tracked file must be MIT-clean (CONTRIBUTING.md, \"The one hard rule\")"
+    err "copyleft licences may be named only in CONTRIBUTING.md and CLAUDE.md, never declared, or recorded as the single 'Licence:' header field of a docs/specs/*.md file or docs/sources.md"
     exit 1
   fi
   note "notice: no copyleft licence text in tracked files"
@@ -115,10 +126,19 @@ cmd_spec_route() {
   fi
   git rev-parse --verify --quiet "$base^{commit}" >/dev/null || die 2 "spec-route: cannot resolve base '$base'"
   local -a changed outside spec
-  local path
+  local path list rc=0
   outside=()
   spec=()
-  mapfile -d '' -t changed < <(git diff --name-only -z --no-renames "$base...HEAD")
+  # mapfile cannot see the exit status of a process substitution, so the diff
+  # goes through a file: a failing git diff must not read as an empty change.
+  list=$(mktemp) || die 2 "spec-route: cannot create a temporary file"
+  git diff --name-only -z --no-renames "$base...HEAD" >"$list" || rc=$?
+  if ((rc)); then
+    rm -f -- "$list"
+    die 2 "spec-route: git diff against '$base' failed (exit $rc)"
+  fi
+  mapfile -d '' -t changed <"$list"
+  rm -f -- "$list"
   for path in "${changed[@]}"; do
     case "$path" in
       docs/specs/*) spec+=("$path") ;;

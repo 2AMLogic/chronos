@@ -183,6 +183,60 @@ printf '%s\n' 'Source:    OpenSTA' 'SPDX-License-Identifier: GPL-3.0' >"$repo/do
 git -C "$repo" add -A
 expect 1 "notice: an SPDX declaration in a spec header still fails" --grep docs/specs/hdr.md -- in_repo "$repo" notice
 
+fresh spec-header-two-licences
+printf '%s\n' 'Source:    OpenSTA' 'Licence:   GPL-3.0' 'Licence:   AGPL-3.0' '' 'Behavioural notes in prose.' >"$repo/docs/specs/two.md"
+git -C "$repo" add -A
+expect 1 "notice: a second Licence field in a spec header fails" --grep docs/specs/two.md -- in_repo "$repo" notice
+
+fresh spec-no-blank-line
+printf '%s\n' 'Source: OpenSTA' 'Licence:   GPL-3.0' 'Licence:   AGPL-3.0' 'Licence:   LGPL-2.1' 'Notes with no blank line at all.' >"$repo/docs/specs/blankless.md"
+git -C "$repo" add -A
+expect 1 "notice: a spec with no blank line cannot exempt several Licence fields" --grep 'docs/specs/blankless.md:3:Licence:   AGPL-3.0' -- in_repo "$repo" notice
+
+fresh spec-header-budget
+{
+  printf '%s\n' 'Source:    OpenSTA'
+  printf 'Note %s: filler\n' {1..8}
+  printf '%s\n' 'Licence:   GPL-3.0' '' 'Behavioural notes in prose.'
+} >"$repo/docs/specs/budget.md"
+git -C "$repo" add -A
+expect 0 "notice: a Licence field on the tenth header line still passes" -- in_repo "$repo" notice
+
+fresh spec-late-licence
+{
+  printf '%s\n' 'Source:    OpenSTA'
+  printf 'Note %s: filler\n' {1..9}
+  printf '%s\n' 'Licence:   GPL-3.0' '' 'Behavioural notes in prose.'
+} >"$repo/docs/specs/late.md"
+git -C "$repo" add -A
+expect 1 "notice: a Licence field past the header line budget fails" --grep docs/specs/late.md -- in_repo "$repo" notice
+
+fresh sources-licence
+printf '%s\n' 'Source:    OpenSTA' 'Revision:  v2.6.0' 'Licence:   GPL-3.0' '' '| Source | Revision | Spec |' '|---|---|---|' '| OpenSTA | v2.6.0 | specs/opensta.md |' >"$repo/docs/sources.md"
+git -C "$repo" add -A
+expect 0 "notice: docs/sources.md may record a source licence in its header block" -- in_repo "$repo" notice
+
+fresh sources-body-licence
+printf '%s\n' 'Source:    OpenSTA' 'Scope:     arrival propagation' '' 'Licence:   GPL-3.0' >"$repo/docs/sources.md"
+git -C "$repo" add -A
+expect 1 "notice: a Licence line in the docs/sources.md body still fails" --grep docs/sources.md -- in_repo "$repo" notice
+
+fresh sources-body-declaration
+printf '%s\n' 'Source:    OpenSTA' 'Licence:   GPL-3.0' '' '// SPDX-License-Identifier: GPL-3.0' >"$repo/docs/sources.md"
+git -C "$repo" add -A
+expect 1 "notice: a copyleft declaration in the docs/sources.md body still fails" --grep docs/sources.md -- in_repo "$repo" notice
+
+for doc in CONTRIBUTING.md CLAUDE.md; do
+  fresh "stepped-over-$doc"
+  {
+    printf '\n\nPolicy note about the GNU General Public License follows.\n'
+    printf 'filler line %s\n' {1..4}
+    printf '%s\n' 'This program is free software; you can redistribute it under the Free Software Foundation terms.'
+  } >>"$repo/$doc"
+  git -C "$repo" add -A
+  expect 1 "notice: a $doc notice whose licence name and declaration sit far apart fails" --grep "$doc" -- in_repo "$repo" notice
+done
+
 echo "# spec-route"
 repo="$SCRATCH/spec-route"
 new_repo "$repo"
@@ -241,6 +295,11 @@ expect 0 "spec-route: push event without a base is a no-op" -- in_env "$repo" GI
 expect 0 "spec-route: merge_group event without a base is a no-op" -- in_env "$repo" GITHUB_EVENT_NAME=merge_group -- spec-route
 expect 2 "spec-route: no base outside CI is a usage error" -- in_repo "$repo" spec-route
 expect 2 "spec-route: unresolvable base is a usage error" -- in_repo "$repo" spec-route --base no-such-ref
+
+git -C "$repo" checkout -q --orphan feature/orphan
+printf 'Source: OpenSTA\n' >"$repo/docs/specs/foo.md"
+commit "$repo" "orphan root"
+expect 2 "spec-route: an unrelated history cannot be diffed, a usage error" --grep "git diff against 'main' failed" -- in_repo "$repo" spec-route --base main
 expect 2 "licence-gate: unknown command is a usage error" -- in_repo "$repo" no-such-command
 expect 2 "licence-gate: no command is a usage error" -- in_repo "$repo"
 
