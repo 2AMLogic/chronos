@@ -12,7 +12,7 @@ EXCLUDED=(
   ':(exclude)scripts/licence-gate-selftest.sh'
 )
 
-COPYLEFT_RE='(^|[^[:alnum:]_])(A?GPL|LGPL)|GNU +(Affero|Lesser|Library +)?General Public License'
+COPYLEFT_RE='(^|[^[:alnum:]_])(A?GPL|LGPL)|GNU +(Affero +|Lesser +|Library +)?General Public License'
 DECLARATION_RE="SPDX[-_ ]?Licen[cs]e|Licen[cs]ed (under|as)|Licen[cs]e[\"']?[[:space:]]*[:=]|is free software|redistribut|Free Software Foundation"
 
 usage() {
@@ -25,7 +25,9 @@ usage: scripts/licence-gate.sh <command>
                          or LGPL licence header text, or names one of those
                          licences anywhere outside CONTRIBUTING.md and CLAUDE.md.
                          Those two documents define the boundary and may name a
-                         copyleft licence, but never declare one.
+                         copyleft licence, but never declare one, also not
+                         across several lines. A docs/specs/*.md file may carry
+                         a 'Licence: <id>' field in its leading header block.
   spec-route [--base R]  Spec-route PR isolation. Fails when the diff against R
                          touches docs/specs/ and any path other than docs/specs/
                          and docs/sources.md. Without --base, R is
@@ -47,10 +49,29 @@ die() {
   exit "$rc"
 }
 
+# A governance document may name a copyleft licence in its policy table or
+# bullets, never declare one. A declaration phrase within DECLARATION_WINDOW
+# lines of the mention (a notice spread over several lines) is not a mention.
+DECLARATION_WINDOW=3
+
+# A spec records the licence of the tool it describes in its leading
+# `Key: value` header block (up to the first blank line). Only that single
+# `Licence:` field is exempt, and only with a bare licence identifier as value.
+is_spec_source_header() {
+  local path=$1 lineno=$2 text=$3 blank
+  grep -qE -- '^Licen[cs]e:[[:space:]]+[A-Za-z0-9.+() -]{1,60}$' <<<"$text" || return 1
+  blank=$(awk 'NF == 0 { print NR; exit }' "$path")
+  [[ -z $blank || $lineno -lt $blank ]]
+}
+
 is_documented_mention() {
-  local path=$1 text=$2
+  local path=$1 lineno=$2 text=$3 from
   case "$path" in
-    CONTRIBUTING.md | CLAUDE.md) ! grep -qiE -- "$DECLARATION_RE" <<<"$text" ;;
+    CONTRIBUTING.md | CLAUDE.md)
+      from=$((lineno > DECLARATION_WINDOW ? lineno - DECLARATION_WINDOW : 1))
+      ! sed -n "${from},$((lineno + DECLARATION_WINDOW))p" -- "$path" | grep -qiE -- "$DECLARATION_RE"
+      ;;
+    docs/specs/*.md) is_spec_source_header "$path" "$lineno" "$text" ;;
     *) return 1 ;;
   esac
 }
@@ -70,7 +91,7 @@ cmd_notice() {
     while IFS= read -r hit; do
       lineno=${hit%%:*}
       text=${hit#*:}
-      if is_documented_mention "$path" "$text"; then continue; fi
+      if is_documented_mention "$path" "$lineno" "$text"; then continue; fi
       printf '%s:%s:%s\n' "$path" "$lineno" "$text"
       findings=$((findings + 1))
     done < <(grep -nIiE -e "$COPYLEFT_RE" -- "$path" || true)
@@ -97,7 +118,7 @@ cmd_spec_route() {
   local path
   outside=()
   spec=()
-  mapfile -t changed < <(git diff --name-only --no-renames "$base...HEAD")
+  mapfile -d '' -t changed < <(git diff --name-only -z --no-renames "$base...HEAD")
   for path in "${changed[@]}"; do
     case "$path" in
       docs/specs/*) spec+=("$path") ;;

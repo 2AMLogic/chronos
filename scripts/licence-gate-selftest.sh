@@ -141,6 +141,48 @@ plant_header "$repo/scripts/anything.rs"
 git -C "$repo" add -A
 expect 1 "notice: a script outside the gate itself is still scanned" --grep scripts/anything.rs -- in_repo "$repo" notice
 
+fresh agpl-title
+printf '%s\n' '// Licensed under the GNU Affero General Public License.' >"$repo/chronos/src/agpl.rs"
+git -C "$repo" add -A
+expect 1 "notice: spelled-out GNU Affero General Public License fails" --grep chronos/src/agpl.rs -- in_repo "$repo" notice
+
+fresh lgpl-title
+printf '%s\n' '// Licensed under the GNU Lesser General Public License.' >"$repo/chronos/src/lgpl.rs"
+git -C "$repo" add -A
+expect 1 "notice: spelled-out GNU Lesser General Public License fails" --grep chronos/src/lgpl.rs -- in_repo "$repo" notice
+
+for doc in CONTRIBUTING.md CLAUDE.md; do
+  fresh "multiline-$doc"
+  cat >>"$repo/$doc" <<'EOF'
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License.
+EOF
+  git -C "$repo" add -A
+  expect 1 "notice: multiline GPL notice in $doc fails" --grep "$doc" -- in_repo "$repo" notice
+done
+
+fresh spec-source-licence
+printf '%s\n' 'Source:    OpenSTA' 'Revision:  v2.6.0' 'Licence:   GPL-3.0' 'Read on:   2026-12-15' 'Scope:     arrival propagation' '' 'Behavioural notes in prose.' >"$repo/docs/specs/opensta.md"
+git -C "$repo" add -A
+expect 0 "notice: a spec may record its source licence in the header block" -- in_repo "$repo" notice
+
+fresh spec-body-licence
+printf '%s\n' 'Source:    OpenSTA' 'Scope:     arrival propagation' '' 'Licence:   GPL-3.0' >"$repo/docs/specs/body.md"
+git -C "$repo" add -A
+expect 1 "notice: a Licence line in a spec body still fails" --grep docs/specs/body.md -- in_repo "$repo" notice
+
+fresh spec-body-declaration
+printf '%s\n' 'Source:    OpenSTA' 'Licence:   GPL-3.0' '' '// SPDX-License-Identifier: GPL-3.0' >"$repo/docs/specs/decl.md"
+git -C "$repo" add -A
+expect 1 "notice: a copyleft declaration in a spec body still fails" --grep docs/specs/decl.md -- in_repo "$repo" notice
+
+fresh spec-header-declaration
+printf '%s\n' 'Source:    OpenSTA' 'SPDX-License-Identifier: GPL-3.0' >"$repo/docs/specs/hdr.md"
+git -C "$repo" add -A
+expect 1 "notice: an SPDX declaration in a spec header still fails" --grep docs/specs/hdr.md -- in_repo "$repo" notice
+
 echo "# spec-route"
 repo="$SCRATCH/spec-route"
 new_repo "$repo"
@@ -175,6 +217,17 @@ git -C "$repo" checkout -q -b feature/code-only main
 printf '// engine change\n' >>"$repo/chronos/src/lib.rs"
 commit "$repo" "code only"
 expect 0 "spec-route: chronos/src/lib.rs alone passes" -- in_repo "$repo" spec-route --base main
+
+git -C "$repo" checkout -q -b feature/spec-quoted-path main
+printf 'Source: OpenSTA\n' >"$repo/docs/specs/délai.md"
+printf '// engine change\n' >>"$repo/chronos/src/lib.rs"
+commit "$repo" "quoted spec path plus code"
+expect 1 "spec-route: a non-ASCII spec filename plus code fails" --grep chronos/src/lib.rs -- in_repo "$repo" spec-route --base main
+
+git -C "$repo" checkout -q -b feature/spec-quoted-only main
+printf 'Source: OpenSTA\n' >"$repo/docs/specs/délai.md"
+commit "$repo" "quoted spec path only"
+expect 0 "spec-route: a non-ASCII spec filename alone passes" -- in_repo "$repo" spec-route --base main
 
 git -C "$repo" checkout -q main
 printf 'Source: OpenSTA\n' >"$repo/docs/specs/foo.md"
