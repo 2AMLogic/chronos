@@ -117,7 +117,7 @@ fn punctuation(byte: u8) -> Option<TokenKind> {
 /// A byte sequence that opens a file and is not part of any token.
 const BYTE_ORDER_MARK: &[u8] = &[0xEF, 0xBB, 0xBF];
 
-/// Bytes that never appear inside a word.
+/// Word delimiters outside a bus range.
 const PUNCTUATION: &[u8] = br#"(){}:;,\""#;
 
 const STRAY_BACKSLASH: &str =
@@ -261,7 +261,33 @@ impl<'a> Lexer<'a> {
 
     /// Consumes an unquoted word up to the first byte that cannot belong to it.
     fn scan_word(&mut self) {
-        while self.peek().is_some_and(|byte| self.continues_word(byte)) {
+        while let Some(byte) = self.peek() {
+            if !self.continues_word(byte) {
+                break;
+            }
+            self.bump();
+            if byte == b'[' {
+                self.scan_bus_range_tail();
+            }
+        }
+    }
+
+    /// After `[`, consume `index:index]` if present. Otherwise leave the
+    /// cursor after the opening bracket so ordinary word delimiters apply.
+    fn scan_bus_range_tail(&mut self) {
+        let start = self.pos;
+        for &delimiter in b":]" {
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.bump();
+            }
+            let digits_start = self.pos.offset;
+            while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+                self.bump();
+            }
+            if self.pos.offset == digits_start || self.peek() != Some(delimiter) {
+                self.pos = start;
+                return;
+            }
             self.bump();
         }
     }
@@ -465,6 +491,19 @@ mod tests {
                 "a/b",
             ],
         )
+    }
+
+    #[test]
+    fn only_complete_bus_ranges_absorb_the_colon() -> R<()> {
+        for (src, left, right) in [
+            ("A[-4:-1]:0", "A[-4:-1]", "0"),
+            ("A[0]:3", "A[0]", "3"),
+            ("A[0:3", "A[0", "3"),
+        ] {
+            assert_eq!(kinds(src)?, [Word, Colon, Word, Eof], "{src}");
+            assert_words(src, &[left, right])?;
+        }
+        Ok(())
     }
 
     #[test]

@@ -479,6 +479,21 @@ mod tests {
     }
 
     #[test]
+    fn unquoted_bus_ranges_keep_their_text_and_span() -> R<()> {
+        let src = "bus(A) { pin(A[0:3],A[15:4]) { capacitance:4; } }";
+        let bus = one_group(src)?;
+        let pin = as_group(bus.items.first())?;
+        assert_eq!(texts(&pin.args), [(Word, "A[0:3]"), (Word, "A[15:4]")]);
+        for arg in &pin.args {
+            assert_eq!(arg.span, at(src, arg.text, 0)?);
+            assert_eq!(text_of(src, arg.span)?, arg.text);
+        }
+        let cap = as_attr(pin.items.first())?;
+        assert_eq!((cap.name, cap.value.text), ("capacitance", "4"));
+        Ok(())
+    }
+
+    #[test]
     fn spans_run_from_the_name_to_the_terminator() -> R<()> {
         let src = "library (x) {\n  area : 1;\n  values ( 2, \"3\" );\n  gate () { }\n}";
         let library = one_group(src)?;
