@@ -226,6 +226,26 @@ printf '%s\n' 'Source:    OpenSTA' 'Licence:   GPL-3.0' '' '// SPDX-License-Iden
 git -C "$repo" add -A
 expect 1 "notice: a copyleft declaration in the docs/sources.md body still fails" --grep docs/sources.md -- in_repo "$repo" notice
 
+fresh sources-sentence-value
+printf '%s\n' 'Source:    OpenSTA' 'Licence: This document is licensed under GPL-3.0' '' 'Register body.' >"$repo/docs/sources.md"
+git -C "$repo" add -A
+expect 1 "notice: a sentence as the sources.md Licence value fails" --grep docs/sources.md -- in_repo "$repo" notice
+
+fresh spec-sentence-value
+printf '%s\n' 'Source:    OpenSTA' 'Licence: This document is licensed under GPL-3.0' '' 'Behavioural notes.' >"$repo/docs/specs/sentence.md"
+git -C "$repo" add -A
+expect 1 "notice: a sentence as a spec Licence value fails" --grep docs/specs/sentence.md -- in_repo "$repo" notice
+
+fresh sources-uncounted-first-field
+printf '%s\n' 'Source:    OpenSTA' 'Licence: MIT, see LICENSE' 'Licence: GPL-3.0' '' 'Register body.' >"$repo/docs/sources.md"
+git -C "$repo" add -A
+expect 1 "notice: a non-identifier first Licence field still counts toward the duplicate check" --grep 'docs/sources.md:3:Licence: GPL-3.0' -- in_repo "$repo" notice
+
+fresh spec-uncounted-first-field
+printf '%s\n' 'Source:    OpenSTA' 'Licence: MIT, see LICENSE' 'Licence: GPL-3.0' '' 'Behavioural notes.' >"$repo/docs/specs/uncounted.md"
+git -C "$repo" add -A
+expect 1 "notice: a non-identifier first spec Licence field still counts toward the duplicate check" --grep 'docs/specs/uncounted.md:3:Licence: GPL-3.0' -- in_repo "$repo" notice
+
 for doc in CONTRIBUTING.md CLAUDE.md; do
   fresh "stepped-over-$doc"
   {

@@ -64,7 +64,8 @@ die() {
 # before the first blank line, at most HEADER_MAX_LINES of them. Only a single
 # `Licence:` field is exempt, and only with a bare licence identifier as value.
 HEADER_MAX_LINES=10
-SOURCE_LICENCE_RE='^Licen[cs]e:[[:space:]]+[A-Za-z0-9.+() -]{1,60}$'
+SOURCE_LICENCE_RE='^Licen[cs]e:[[:space:]]+[A-Za-z0-9][A-Za-z0-9.+-]{0,59}[[:space:]]*$'
+LICENCE_KEY_RE='^Licen[cs]e[[:space:]]*:'
 
 is_source_licence_field() {
   local path=$1 lineno=$2 text=$3 blank end fields
@@ -73,7 +74,7 @@ is_source_licence_field() {
   end=$((blank ? blank - 1 : HEADER_MAX_LINES))
   ((end <= HEADER_MAX_LINES)) || end=$HEADER_MAX_LINES
   ((lineno <= end)) || return 1
-  fields=$(head -n "$end" -- "$path" | grep -cE -- "$SOURCE_LICENCE_RE") || true
+  fields=$(head -n "$end" -- "$path" | grep -ciE -- "$LICENCE_KEY_RE") || true
   ((fields == 1))
 }
 
@@ -88,7 +89,7 @@ is_documented_mention() {
 
 validate_patterns() {
   local re rc
-  for re in "$COPYLEFT_RE" "$DECLARATION_RE" "$SOURCE_LICENCE_RE"; do
+  for re in "$COPYLEFT_RE" "$DECLARATION_RE" "$SOURCE_LICENCE_RE" "$LICENCE_KEY_RE"; do
     rc=0
     grep -qE -- "$re" </dev/null || rc=$?
     [[ $rc -eq 1 ]] || die 2 "invalid pattern: $re"
