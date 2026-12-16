@@ -1,0 +1,22 @@
+# Work Log
+
+Chronological record of merged pull requests and closed issues, maintained by the Guide role.
+
+<!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
+
+## Archives
+
+_None yet._
+
+## Entries
+
+### 2026-12-15
+
+- **PR #12**: fix: keep NLDM bracketing exact on segments wider than f64
+- **PR #10**: feat: add Liberty tokenizer and lossless group AST with spans
+- **PR #8**: feat: add NLDM 1D/2D table evaluator with linear extrapolation
+- **PR #7**: feat: add licence gate: cargo-deny, copyleft scan, spec-route check
+- **Issue #9** (closed): nldm: overflowing axis segment width breaks interpolation and grid-point lookups
+- **Issue #5** (closed): NLDM 1D/2D table evaluator: bilinear interpolation and linear extrapolation
+- **Issue #4** (closed): Liberty front end: tokenizer and lossless group AST with span diagnostics
+- **Issue #1** (closed): Licence gate: cargo-deny, copyleft-notice scan, and spec-route PR path check
