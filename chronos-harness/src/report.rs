@@ -13,6 +13,16 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+pub(crate) const DEFAULT_TIME_DIGITS: u32 = 4;
+
+fn default_time_digits() -> u32 {
+    DEFAULT_TIME_DIGITS
+}
+
+fn has_default_time_digits(digits: &u32) -> bool {
+    *digits == DEFAULT_TIME_DIGITS
+}
+
 /// Signal edge at a pin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -184,11 +194,18 @@ pub struct TimingReport {
     pub total_negative_slack_ps: f64,
     /// The worst path of every endpoint, in the order of `endpoints`.
     pub paths: Vec<PathReport>,
+    /// Decimal places in the reported times. Older reports use the oracle's
+    /// default of four. Used only to validate independently rounded slack.
+    #[serde(
+        default = "default_time_digits",
+        skip_serializing_if = "has_default_time_digits"
+    )]
+    pub time_digits: u32,
 }
 
 impl TimingReport {
-    /// Builds the report of a design from its clocks and worst paths. The
-    /// endpoints and the two slack totals are derived from the paths.
+    /// Keeps the least-slack path to each (pin, analysis) across clock groups.
+    /// The endpoints and the two slack totals are derived from those paths.
     pub fn from_paths(
         design: impl Into<String>,
         clocks: Vec<Clock>,
@@ -201,7 +218,10 @@ impl TimingReport {
             a.endpoint
                 .cmp(&b.endpoint)
                 .then(a.analysis.cmp(&b.analysis))
+                .then_with(|| a.slack_ps.total_cmp(&b.slack_ps))
+                .then_with(|| a.clock.cmp(&b.clock))
         });
+        paths.dedup_by(|a, b| a.endpoint == b.endpoint && a.analysis == b.analysis);
         let endpoints = paths
             .iter()
             .map(|p| Endpoint {
@@ -220,6 +240,7 @@ impl TimingReport {
             worst_negative_slack_ps,
             total_negative_slack_ps,
             paths,
+            time_digits: DEFAULT_TIME_DIGITS,
         }
     }
 
@@ -227,6 +248,9 @@ impl TimingReport {
     /// slack totals recomputed from the endpoints, and every path slack equal
     /// to what its arrival and required times imply.
     pub fn validate(&self) -> Result<(), String> {
+        // Arrival, required time and slack can each be rounded by half a unit
+        // in the last printed place. Endpoint copies and totals stay strict.
+        let slack_roundoff = 1.5 * 10.0_f64.powf(-f64::from(self.time_digits));
         if self.paths.len() != self.endpoints.len() {
             return Err(format!(
                 "{} endpoint(s) but {} path(s)",
@@ -250,7 +274,16 @@ impl TimingReport {
                     e.pin, e.analysis
                 ));
             }
-            if !close(p.slack_ps, p.slack_from_times()) {
+            // At higher print precision the oracle's single-precision timing
+            // arithmetic is visible as well (even before decimal rounding).
+            let binary_roundoff = f64::from(f32::EPSILON)
+                * p.arrival_ps
+                    .abs()
+                    .max(p.required_ps.abs())
+                    .max(p.slack_ps.abs());
+            let slack_consistent =
+                (p.slack_ps - p.slack_from_times()).abs() <= slack_roundoff + binary_roundoff;
+            if !slack_consistent {
                 return Err(format!(
                     "path to {} {}: slack {} but arrival {} and required {} give {}",
                     p.endpoint,

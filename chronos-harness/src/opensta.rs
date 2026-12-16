@@ -9,7 +9,10 @@
 //!
 //! [`TimingReport`]: crate::report::TimingReport
 
-use crate::report::{Adjustment, Analysis, Clock, PathPoint, PathReport, TimingReport, Transition};
+use crate::report::{
+    Adjustment, Analysis, Clock, PathPoint, PathReport, TimingReport, Transition,
+    DEFAULT_TIME_DIGITS,
+};
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
@@ -67,7 +70,7 @@ impl StaRun {
             liberty: Vec::new(),
             verilog: Vec::new(),
             sdc: None,
-            digits: 4,
+            digits: DEFAULT_TIME_DIGITS,
         }
     }
 
@@ -107,20 +110,30 @@ impl StaRun {
     }
 
     fn command_file_from(&self, base: &Path) -> String {
-        let mut tcl = format!("puts \"CHRONOS_DESIGN\\t{}\"\n", self.top);
+        let mut tcl = format!(
+            "set top {}\nputs \"CHRONOS_DESIGN\\t$top\"\n",
+            tcl_word(&self.top)
+        );
         for lib in &self.liberty {
-            tcl.push_str(&format!("read_liberty {{{}}}\n", base.join(lib).display()));
+            tcl.push_str(&format!(
+                "read_liberty {}\n",
+                tcl_word(&base.join(lib).to_string_lossy())
+            ));
         }
         for netlist in &self.verilog {
             tcl.push_str(&format!(
-                "read_verilog {{{}}}\n",
-                base.join(netlist).display()
+                "read_verilog {}\n",
+                tcl_word(&base.join(netlist).to_string_lossy())
             ));
         }
-        tcl.push_str(&format!("link_design {{{}}}\n", self.top));
+        tcl.push_str("link_design $top\n");
         if let Some(sdc) = &self.sdc {
-            tcl.push_str(&format!("read_sdc {{{}}}\n", base.join(sdc).display()));
+            tcl.push_str(&format!(
+                "read_sdc {}\n",
+                tcl_word(&base.join(sdc).to_string_lossy())
+            ));
         }
+        tcl.push_str(&format!("set sta_report_default_digits {}\n", self.digits));
         tcl.push_str(
             "set_cmd_units -time ps -capacitance fF -voltage V -current mA\n\
              foreach clk [all_clocks] {\n\
@@ -139,6 +152,19 @@ impl StaRun {
         ));
         tcl
     }
+}
+
+/// Encodes one literal argument in a double-quoted Tcl word.
+fn tcl_word(value: &str) -> String {
+    let mut word = String::from("\"");
+    for ch in value.chars() {
+        if matches!(ch, '\\' | '"' | '$' | '[') {
+            word.push('\\');
+        }
+        word.push(ch);
+    }
+    word.push('"');
+    word
 }
 
 /// What one oracle run produced.
@@ -315,12 +341,15 @@ pub fn parse_report(text: &str) -> Result<TimingReport, ParseError> {
     let mut paths: Vec<PathReport> = Vec::new();
     let mut current: Option<PathBuilder> = None;
     let mut saw_path = false;
+    let mut time_digits = None;
 
     for (index, raw) in text.lines().enumerate() {
         let line_number = index + 1;
         let line = raw.trim();
         if in_clock_table {
-            if is_separator(line) || parse_clock_row(line, &mut clocks) {
+            if is_separator(line)
+                || parse_clock_row(line, &mut clocks).map_err(|_| malformed(line_number, line))?
+            {
                 continue;
             }
             in_clock_table = false;
@@ -378,6 +407,14 @@ pub fn parse_report(text: &str) -> Result<TimingReport, ParseError> {
             } else if let Some(step) =
                 step(raw, builder.transition_slot).map_err(|_| malformed(line_number, line))?
             {
+                // report_checks uses one fixed-point format for all paths.
+                // Keep the trailing-zero precision before losing it in f64.
+                if time_digits.is_none() && step.description == "data arrival time" {
+                    time_digits = line.split_whitespace().next().map(|time| {
+                        time.split_once('.')
+                            .map_or(0, |(_, fraction)| fraction.len() as u32)
+                    });
+                }
                 builder
                     .absorb(step)
                     .map_err(|_| malformed(line_number, line))?;
@@ -390,7 +427,11 @@ pub fn parse_report(text: &str) -> Result<TimingReport, ParseError> {
     if !saw_path || paths.is_empty() {
         return Err(ParseError::NoPaths);
     }
-    Ok(TimingReport::from_paths(design, clocks, paths))
+    let mut report = TimingReport::from_paths(design, clocks, paths);
+    if let Some(digits) = time_digits {
+        report.time_digits = digits;
+    }
+    Ok(report)
 }
 
 /// The terms between the capture clock edge and the required time.
@@ -415,28 +456,47 @@ fn before_parenthesis(text: &str) -> String {
 
 /// Reads a row of the clock table: a name followed by its period and waveform
 /// edges. False when the line is not such a row.
-fn parse_clock_row(line: &str, clocks: &mut Vec<Clock>) -> bool {
-    let mut fields = line.split_whitespace();
-    let name = fields.next().unwrap_or_default().to_string();
-    let numbers: Vec<f64> = fields.map_while(|field| field.parse().ok()).collect();
-    // The name of a clock is never a number, which tells a row of the table
-    // apart from the numeric lines of a path that may follow it directly.
-    if name.is_empty() || numbers.is_empty() || name.parse::<f64>().is_ok() {
-        return false;
+fn parse_clock_row(line: &str, clocks: &mut Vec<Clock>) -> Result<bool, ()> {
+    // Use the declared name in full, including numeric names and whitespace.
+    let known = clocks
+        .iter_mut()
+        .filter(|c| {
+            line.strip_prefix(&c.name)
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        })
+        .max_by_key(|c| c.name.len());
+    let Some((name, values)) = known
+        .as_ref()
+        .map(|c| line.split_at(c.name.len()))
+        .or_else(|| line.split_once(char::is_whitespace))
+    else {
+        return Ok(false);
+    };
+    let mut numbers = values
+        .split_whitespace()
+        .map_while(|f| f.parse::<f64>().ok());
+    let Some(period_ps) = numbers.next() else {
+        // The first Startpoint line may follow the last row without a blank.
+        return Ok(false);
+    };
+    let waveform_ps: Vec<_> = numbers.collect();
+    if !period_ps.is_finite()
+        || waveform_ps.len() < 2
+        || waveform_ps.iter().any(|edge| !edge.is_finite())
+    {
+        return if known.is_some() { Err(()) } else { Ok(false) };
     }
-    let mut numbers = numbers;
-    let waveform_ps = numbers.split_off(1);
-    let period_ps = numbers[0];
-    match clocks.iter_mut().find(|c| c.name == name) {
+    match known {
         Some(clock) => clock.waveform_ps = waveform_ps,
+        // Standalone reports may have a table without CHRONOS_CLOCK markers.
         None => clocks.push(Clock {
-            name,
+            name: name.to_owned(),
             period_ps,
             waveform_ps,
             sources: Vec::new(),
         }),
     }
-    true
+    Ok(true)
 }
 
 fn is_separator(line: &str) -> bool {

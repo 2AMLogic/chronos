@@ -2,7 +2,7 @@ CHRONOS_DESIGN	comb_mux_adder
 CHRONOS_CLOCK	vclk	100.000000
 Clock                   Period          Waveform
 ----------------------------------------------------
-vclk                    100.00        0.00     50.00
+vclk                  100.0000      0.0000   50.0000
 Startpoint: ci (input port clocked by vclk)
 Endpoint: sum (output port clocked by vclk)
 Path Group: vclk

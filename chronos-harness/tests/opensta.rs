@@ -92,6 +92,77 @@ fn parses_the_captured_inv_chain_report() {
 }
 
 #[test]
+fn counts_the_worst_path_across_clock_groups_once_per_endpoint_and_analysis() {
+    let original = parse_report(&captured("inv_chain")).unwrap();
+    let mut clocks = original.clocks.clone();
+    let mut second_clock = clocks[0].clone();
+    second_clock.name = "second".into();
+    clocks.push(second_clock);
+    let mut paths = original.paths.clone();
+    let mut worse = path(&original, "out1", Analysis::Max).clone();
+    worse.clock = "second".into();
+    worse.required_ps = 40.0;
+    worse.slack_ps = -127.432;
+    paths.push(worse.clone());
+
+    for ordered in [paths.clone(), paths.into_iter().rev().collect()] {
+        let report = TimingReport::from_paths("inv_chain", clocks.clone(), ordered);
+        assert_eq!(report.endpoints.len(), 2);
+        assert_eq!(report.total_negative_slack_ps, -127.432);
+        assert_eq!(report.worst_negative_slack_ps, -127.432);
+        assert_eq!(path(&report, "out1", Analysis::Max), &worse);
+        assert_eq!(path(&report, "out1", Analysis::Min), &original.paths[0]);
+        report.validate().unwrap();
+    }
+}
+
+#[test]
+fn grades_subpicosecond_waveform_changes_by_declared_clock_name() {
+    for name in ["123", "123 slow", "vclk", "Startpoint:"] {
+        let text = captured("inv_chain").replace("vclk", name);
+        let row = text.lines().find(|line| line.starts_with(name)).unwrap();
+        let prefix = row.strip_suffix("50.0000").unwrap();
+        let original = parse_report(&text).unwrap();
+        let modified = parse_report(&text.replace(row, &format!("{prefix}50.0040"))).unwrap();
+        assert_eq!(original.clocks[0].waveform_ps, [0.0, 50.0]);
+        assert_eq!(modified.clocks[0].waveform_ps, [0.0, 50.004]);
+        let differences = compare(
+            &original,
+            &modified,
+            Tolerance {
+                ps: 0.001,
+                ff: 0.001,
+            },
+        );
+        assert_eq!(differences.iter().count(), 1);
+        assert!(matches!(
+            parse_report(&text.replace(row, prefix)),
+            Err(ParseError::Malformed { .. })
+        ));
+    }
+}
+
+#[test]
+fn validates_slack_at_the_precision_of_the_printed_times() {
+    for (arrival, rounded_slack, inconsistent_slack) in [
+        ("162.4818", "192.4819", "192.4820"),
+        ("162.48", "192.49", "192.50"),
+        ("162.48180", "192.48182", "192.48190"),
+    ] {
+        let text = captured("inv_chain").replace("166.1440", arrival);
+        for (slack, valid) in [(rounded_slack, true), (inconsistent_slack, false)] {
+            let report = parse_report(&text.replace("196.1440", slack)).unwrap();
+            let back = TimingReport::from_json(&report.to_json().unwrap()).unwrap();
+            assert_eq!(
+                back.validate().is_ok(),
+                valid,
+                "arrival {arrival}, slack {slack}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_net_or_clock_named_v_is_not_a_transition_marker() {
     let original = captured("inv_chain");
     let expected = parse_report(&original).unwrap();
@@ -311,19 +382,33 @@ fn a_line_that_does_not_parse_is_reported_with_its_number() {
 
 #[test]
 fn the_command_file_loads_the_design_and_asks_for_a_parseable_report() {
-    let fixture = &fixtures::ALL[0];
-    let run = StaRun::new(fixture.top())
-        .liberty(fixtures::cells())
-        .verilog(fixture.verilog())
-        .sdc(fixture.sdc());
+    let run = StaRun::new("inv_chain")
+        .liberty("cell models.lib")
+        .verilog("netlist$1.v")
+        .sdc("constraints[1].sdc");
     let tcl = run.command_file();
-    assert!(tcl.contains(&format!("read_liberty {{{}}}", fixtures::cells().display())));
-    assert!(tcl.contains(&format!("read_verilog {{{}}}", fixture.verilog().display())));
-    assert!(tcl.contains("link_design {inv_chain}"));
-    assert!(tcl.contains(&format!("read_sdc {{{}}}", fixture.sdc().display())));
+    assert!(tcl.contains(r#"read_liberty "cell models.lib""#));
+    assert!(tcl.contains(r#"read_verilog "netlist\$1.v""#));
+    assert!(tcl.contains("link_design $top"));
+    assert!(tcl.contains(r#"read_sdc "constraints\[1].sdc""#));
     assert!(tcl.contains("set_cmd_units -time ps -capacitance fF"));
     assert!(tcl.contains("report_checks -path_delay min_max -format full_clock_expanded"));
     assert!(tcl.contains("-no_line_splits"));
+}
+
+#[test]
+fn the_command_file_preserves_the_literal_module_name_and_clock_precision() {
+    let tcl = StaRun::new("chip$impl").digits(5).command_file();
+    assert!(tcl.lines().any(|line| line == r#"set top "chip\$impl""#));
+    assert!(tcl
+        .lines()
+        .any(|line| line == r#"puts "CHRONOS_DESIGN\t$top""#));
+    assert!(tcl.lines().any(|line| line == "link_design $top"));
+    let (before_clock_table, path_report) = tcl.split_once("report_clock_properties").unwrap();
+    assert!(before_clock_table
+        .lines()
+        .any(|line| line == "set sta_report_default_digits 5"));
+    assert!(path_report.contains("-digits 5"));
 }
 
 #[test]
@@ -357,7 +442,7 @@ fn a_stand_in_uses_caller_relative_paths_and_reports_diagnostics_from_both_strea
         r#"#!/bin/sh
 set -eu
 for command in read_liberty read_verilog read_sdc; do
-    input=$(sed -n "s/^${{command}} {{\(.*\)}}$/\1/p" "$4")
+    input=$(sed -n "s/^${{command}} \"\(.*\)\"$/\1/p" "$4")
     test -r "$input"
 done
 printf '%s\n' 'Warning stdout diagnostic' 'Error stdout diagnostic'
@@ -412,6 +497,9 @@ fn the_live_oracle_report_matches_the_golden_reports() {
             .report(&run)
             .unwrap_or_else(|e| panic!("{}: {e}", fixture.name));
         assert!(out.errors.is_empty(), "{}: {:?}", fixture.name, out.errors);
+        out.report
+            .validate()
+            .unwrap_or_else(|e| panic!("{}: {e}", fixture.name));
         let golden =
             TimingReport::from_json(&std::fs::read_to_string(fixture.golden()).unwrap()).unwrap();
         let diffs = compare(

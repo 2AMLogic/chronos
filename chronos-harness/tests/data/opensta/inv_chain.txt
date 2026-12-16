@@ -2,7 +2,7 @@ CHRONOS_DESIGN	inv_chain
 CHRONOS_CLOCK	vclk	100.000000
 Clock                   Period          Waveform
 ----------------------------------------------------
-vclk                    100.00        0.00     50.00
+vclk                  100.0000      0.0000   50.0000
 Startpoint: in1 (input port clocked by vclk)
 Endpoint: out1 (output port clocked by vclk)
 Path Group: vclk
