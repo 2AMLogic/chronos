@@ -70,7 +70,7 @@ LICENCE_KEY_RE='^Licen[cs]e[[:space:]]*:'
 is_source_licence_field() {
   local path=$1 lineno=$2 text=$3 blank end fields
   grep -qE -- "$SOURCE_LICENCE_RE" <<<"$text" || return 1
-  blank=$(awk 'NF == 0 { print NR; exit }' "$path")
+  blank=$(awk '/^[[:space:]]*$/ { print NR; exit }' "$path")
   end=$((blank ? blank - 1 : HEADER_MAX_LINES))
   ((end <= HEADER_MAX_LINES)) || end=$HEADER_MAX_LINES
   ((lineno <= end)) || return 1

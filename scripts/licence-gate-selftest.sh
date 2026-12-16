@@ -246,6 +246,17 @@ printf '%s\n' 'Source:    OpenSTA' 'Licence: MIT, see LICENSE' 'Licence: GPL-3.0
 git -C "$repo" add -A
 expect 1 "notice: a non-identifier first spec Licence field still counts toward the duplicate check" --grep 'docs/specs/uncounted.md:3:Licence: GPL-3.0' -- in_repo "$repo" notice
 
+for doc in docs/sources.md docs/specs/sample.md; do
+  fresh "crlf-${doc##*/}"
+  printf '%s\r\n' 'Source: OpenSTA' '' 'Licence: GPL-3.0' >"$repo/$doc"
+  git -C "$repo" add -- "$doc"
+  expect 1 "notice: a Licence field after a CRLF blank line in $doc fails" --grep "$doc:3:Licence: GPL-3.0" -- in_repo "$repo" notice
+
+  printf '%s\r\n' 'Source: OpenSTA' 'Licence: GPL-3.0' '' 'Body text.' >"$repo/$doc"
+  git -C "$repo" add -- "$doc"
+  expect 0 "notice: a single Licence field in the CRLF header of $doc passes" -- in_repo "$repo" notice
+done
+
 for doc in CONTRIBUTING.md CLAUDE.md; do
   fresh "stepped-over-$doc"
   {
