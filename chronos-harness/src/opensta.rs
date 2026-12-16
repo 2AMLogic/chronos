@@ -1,0 +1,633 @@
+//! Black-box OpenSTA adapter.
+//!
+//! [`OpenSta::report`] writes a small Tcl command file, runs the `sta`
+//! executable on it as a separate process, and parses the text report it
+//! prints into a [`TimingReport`]. The adapter depends only on the program's
+//! documented command line and report text: nothing of the tool is linked,
+//! embedded or vendored, and its licence splash is switched off so that no
+//! tool text reaches the output. Tested with OpenSTA 3.1.0.
+//!
+//! [`TimingReport`]: crate::report::TimingReport
+
+use crate::report::{Adjustment, Analysis, Clock, PathPoint, PathReport, TimingReport, Transition};
+use std::ffi::OsStr;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Something wrong in the text of a timing report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParseError {
+    /// The text holds no `report_checks` path at all.
+    NoPaths,
+    /// A path ends before its analysis, arrival or required time was seen.
+    Incomplete {
+        /// What is missing.
+        what: &'static str,
+    },
+    /// A line of the report could not be read.
+    Malformed {
+        /// 1-based number of the offending line.
+        line: usize,
+        /// The offending line.
+        text: String,
+    },
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoPaths => f.write_str("no timing path in the report"),
+            Self::Incomplete { what } => write!(f, "a path without its {what}"),
+            Self::Malformed { line, text } => write!(f, "line {line}: cannot read {text:?}"),
+        }
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+/// What the adapter should time.
+#[derive(Debug, Clone)]
+pub struct StaRun {
+    top: String,
+    liberty: Vec<PathBuf>,
+    verilog: Vec<PathBuf>,
+    sdc: Option<PathBuf>,
+    digits: u32,
+}
+
+impl StaRun {
+    /// A run that links the module `top`.
+    pub fn new(top: impl Into<String>) -> Self {
+        Self {
+            top: top.into(),
+            liberty: Vec::new(),
+            verilog: Vec::new(),
+            sdc: None,
+            digits: 4,
+        }
+    }
+
+    /// Name of the top-level module.
+    pub fn top(&self) -> &str {
+        &self.top
+    }
+
+    /// Adds a Liberty library to read before linking.
+    pub fn liberty(mut self, path: impl Into<PathBuf>) -> Self {
+        self.liberty.push(path.into());
+        self
+    }
+
+    /// Adds a Verilog netlist to read before linking.
+    pub fn verilog(mut self, path: impl Into<PathBuf>) -> Self {
+        self.verilog.push(path.into());
+        self
+    }
+
+    /// Sets the SDC constraints to read after linking.
+    pub fn sdc(mut self, path: impl Into<PathBuf>) -> Self {
+        self.sdc = Some(path.into());
+        self
+    }
+
+    /// Number of decimals the report prints; at least 1.
+    pub fn digits(mut self, digits: u32) -> Self {
+        self.digits = digits.max(1);
+        self
+    }
+
+    /// The Tcl commands the run consists of: read, link, constrain, then
+    /// report every endpoint's worst early and late path in ps and fF.
+    pub fn command_file(&self) -> String {
+        let mut tcl = format!("puts \"CHRONOS_DESIGN\\t{}\"\n", self.top);
+        for lib in &self.liberty {
+            tcl.push_str(&format!("read_liberty {{{}}}\n", lib.display()));
+        }
+        for netlist in &self.verilog {
+            tcl.push_str(&format!("read_verilog {{{}}}\n", netlist.display()));
+        }
+        tcl.push_str(&format!("link_design {{{}}}\n", self.top));
+        if let Some(sdc) = &self.sdc {
+            tcl.push_str(&format!("read_sdc {{{}}}\n", sdc.display()));
+        }
+        tcl.push_str(
+            "set_cmd_units -time ps -capacitance fF -voltage V -current mA\n\
+             foreach clk [all_clocks] {\n\
+             \x20 puts \"CHRONOS_CLOCK\\t[get_name $clk]\\t[get_property $clk period]\"\n\
+             \x20 foreach src [get_property $clk sources] {\n\
+             \x20   puts \"CHRONOS_SOURCE\\t[get_name $clk]\\t[get_full_name $src]\"\n\
+             \x20 }\n\
+             }\n\
+             report_clock_properties\n",
+        );
+        tcl.push_str(&format!(
+            "report_checks -path_delay min_max -format full_clock_expanded \
+             -fields {{capacitance slew input_pin net fanout}} -digits {} -no_line_splits \
+             -group_path_count {}\n",
+            self.digits, 1_000_000
+        ));
+        tcl
+    }
+}
+
+/// What one oracle run produced.
+#[derive(Debug)]
+pub struct OracleOutput {
+    /// The parsed timing report.
+    pub report: TimingReport,
+    /// `Error` lines the tool printed; a report from a run with errors is
+    /// not to be trusted.
+    pub errors: Vec<String>,
+    /// `Warning` lines the tool printed.
+    pub warnings: Vec<String>,
+}
+
+/// Why an oracle run did not produce a report.
+#[derive(Debug)]
+pub enum OracleError {
+    /// `OPENSTA_BIN` names a file that does not exist.
+    NotFound(PathBuf),
+    /// The command file could not be written or the program not started.
+    Io(io::Error),
+    /// The program exited with a failure status.
+    Failed { status: ExitStatus, stderr: String },
+    /// The report text could not be parsed.
+    Parse(ParseError),
+}
+
+impl fmt::Display for OracleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(path) => write!(f, "OpenSTA executable not found at {}", path.display()),
+            Self::Io(error) => write!(f, "cannot run OpenSTA: {error}"),
+            Self::Failed { status, stderr } => {
+                write!(f, "OpenSTA failed ({status}): {}", stderr.trim())
+            }
+            Self::Parse(error) => write!(f, "cannot read the OpenSTA report: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for OracleError {}
+
+impl From<io::Error> for OracleError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<ParseError> for OracleError {
+    fn from(error: ParseError) -> Self {
+        Self::Parse(error)
+    }
+}
+
+/// The `sta` executable, run as a black box.
+#[derive(Debug)]
+pub struct OpenSta {
+    bin: PathBuf,
+}
+
+impl OpenSta {
+    /// Uses the executable at `bin`.
+    pub fn from_path(bin: impl Into<PathBuf>) -> Self {
+        Self { bin: bin.into() }
+    }
+
+    /// The executable as given.
+    pub fn path(&self) -> &Path {
+        &self.bin
+    }
+
+    /// Finds the executable: `OPENSTA_BIN` when set, otherwise a file named
+    /// `sta` on the search path. `None` when neither is there.
+    pub fn discover() -> Result<Option<Self>, OracleError> {
+        Self::from_env(
+            std::env::var_os("OPENSTA_BIN").as_deref(),
+            std::env::var_os("PATH").as_deref(),
+        )
+    }
+
+    /// [`Self::discover`] with the two environment variables passed in.
+    pub fn from_env(
+        bin: Option<&OsStr>,
+        search_path: Option<&OsStr>,
+    ) -> Result<Option<Self>, OracleError> {
+        if let Some(bin) = bin {
+            let bin = PathBuf::from(bin);
+            if bin.is_file() {
+                return Ok(Some(Self::from_path(bin)));
+            }
+            return Err(OracleError::NotFound(bin));
+        }
+        let on_path = std::env::split_paths(search_path.unwrap_or_default())
+            .map(|dir| dir.join("sta"))
+            .find(|candidate| candidate.is_file());
+        Ok(on_path.map(Self::from_path))
+    }
+
+    /// Times the run and parses the report.
+    pub fn report(&self, run: &StaRun) -> Result<OracleOutput, OracleError> {
+        let scratch = std::env::temp_dir().join(format!(
+            "chronos-harness-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::create_dir_all(&scratch)?;
+        let command_file = scratch.join("report.tcl");
+        fs::write(&command_file, run.command_file())?;
+        let started = Command::new(&self.bin)
+            .args(["-no_init", "-no_splash", "-exit"])
+            .arg(&command_file)
+            .current_dir(&scratch)
+            .output();
+        let _ = fs::remove_dir_all(&scratch);
+        let output = started?;
+        if !output.status.success() {
+            return Err(OracleError::Failed {
+                status: output.status,
+                stderr: tail(&String::from_utf8_lossy(&output.stderr), 2000),
+            });
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let (errors, warnings) = diagnostics(&stdout);
+        let report = parse_report(&stdout)?;
+        Ok(OracleOutput {
+            report,
+            errors,
+            warnings,
+        })
+    }
+}
+
+/// The last `limit` characters of a text.
+fn tail(text: &str, limit: usize) -> String {
+    let start = text
+        .char_indices()
+        .nth_back(limit.saturating_sub(1))
+        .map_or(0, |(i, _)| i);
+    text[start..].to_string()
+}
+
+fn diagnostics(text: &str) -> (Vec<String>, Vec<String>) {
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with("Error") {
+            errors.push(line.to_string());
+        } else if line.starts_with("Warning") {
+            warnings.push(line.to_string());
+        }
+    }
+    (errors, warnings)
+}
+
+const DESIGN_LINE: &str = "CHRONOS_DESIGN\t";
+const CLOCK_LINE: &str = "CHRONOS_CLOCK\t";
+const SOURCE_LINE: &str = "CHRONOS_SOURCE\t";
+
+/// Column names the `report_checks` header may carry before `Description`.
+const COLUMNS: [&str; 5] = ["Fanout", "Cap", "Slew", "Delay", "Time"];
+
+/// Parses the text a run printed into a timing report.
+pub fn parse_report(text: &str) -> Result<TimingReport, ParseError> {
+    let mut design = String::new();
+    let mut clocks: Vec<Clock> = Vec::new();
+    let mut in_clock_table = false;
+    let mut paths: Vec<PathReport> = Vec::new();
+    let mut current: Option<PathBuilder> = None;
+    let mut saw_path = false;
+
+    for (index, raw) in text.lines().enumerate() {
+        let line_number = index + 1;
+        let line = raw.trim();
+        if in_clock_table {
+            if is_separator(line) || parse_clock_row(line, &mut clocks) {
+                continue;
+            }
+            in_clock_table = false;
+        }
+        if line.starts_with("Clock") && line.contains("Period") && line.contains("Waveform") {
+            in_clock_table = true;
+        } else if let Some(name) = line.strip_prefix(DESIGN_LINE) {
+            design = name.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix(CLOCK_LINE) {
+            let mut fields = rest.split('\t');
+            let name = fields.next().unwrap_or_default().trim().to_string();
+            match (
+                name.is_empty(),
+                fields.next().and_then(|f| f.trim().parse::<f64>().ok()),
+            ) {
+                (false, Some(period_ps)) => clocks.push(Clock {
+                    name,
+                    period_ps,
+                    waveform_ps: Vec::new(),
+                    sources: Vec::new(),
+                }),
+                _ => return Err(malformed(line_number, line)),
+            }
+        } else if let Some(rest) = line.strip_prefix(SOURCE_LINE) {
+            let mut fields = rest.split('\t');
+            let clock = fields.next().unwrap_or_default().trim();
+            let source = fields.next().unwrap_or_default().trim().to_string();
+            match clocks.iter_mut().find(|c| c.name == clock) {
+                Some(clock) if !source.is_empty() => clock.sources.push(source),
+                _ => return Err(malformed(line_number, line)),
+            }
+        } else if let Some(name) = line.strip_prefix("Startpoint:") {
+            if let Some(done) = current.take() {
+                paths.push(done.build()?);
+            }
+            current = Some(PathBuilder::new(before_parenthesis(name)));
+            saw_path = true;
+        } else if let Some(group) = line.strip_prefix("Path Group:") {
+            if let Some(builder) = current.as_mut() {
+                builder.group = group.trim().to_string();
+            }
+        } else if let Some(kind) = line.strip_prefix("Path Type:") {
+            if let Some(builder) = current.as_mut() {
+                builder.analysis = match kind.trim() {
+                    kind if kind.starts_with("min") => Some(Analysis::Min),
+                    kind if kind.starts_with("max") => Some(Analysis::Max),
+                    _ => None,
+                };
+            }
+        } else if let Some(builder) = current.as_mut() {
+            if is_separator(line) {
+                builder.close_block();
+            } else if is_column_header(line) {
+                builder.set_columns(line);
+            } else if let Some(step) = step(line).map_err(|_| malformed(line_number, line))? {
+                builder
+                    .absorb(step)
+                    .map_err(|_| malformed(line_number, line))?;
+            }
+        }
+    }
+    if let Some(done) = current.take() {
+        paths.push(done.build()?);
+    }
+    if !saw_path || paths.is_empty() {
+        return Err(ParseError::NoPaths);
+    }
+    Ok(TimingReport::from_paths(design, clocks, paths))
+}
+
+/// The terms between the capture clock edge and the required time.
+fn is_adjustment(description: &str) -> bool {
+    (description.starts_with("library ") && description.ends_with(" time"))
+        || description == "output external delay"
+}
+
+fn malformed(line: usize, text: &str) -> ParseError {
+    ParseError::Malformed {
+        line,
+        text: text.to_string(),
+    }
+}
+
+fn before_parenthesis(text: &str) -> String {
+    text.trim()
+        .split_once(" (")
+        .map_or(text.trim(), |(name, _)| name.trim())
+        .to_string()
+}
+
+/// Reads a row of the clock table: a name followed by its period and waveform
+/// edges. False when the line is not such a row.
+fn parse_clock_row(line: &str, clocks: &mut Vec<Clock>) -> bool {
+    let mut fields = line.split_whitespace();
+    let name = fields.next().unwrap_or_default().to_string();
+    let numbers: Vec<f64> = fields.map_while(|field| field.parse().ok()).collect();
+    // The name of a clock is never a number, which tells a row of the table
+    // apart from the numeric lines of a path that may follow it directly.
+    if name.is_empty() || numbers.is_empty() || name.parse::<f64>().is_ok() {
+        return false;
+    }
+    let mut numbers = numbers;
+    let waveform_ps = numbers.split_off(1);
+    let period_ps = numbers[0];
+    match clocks.iter_mut().find(|c| c.name == name) {
+        Some(clock) => clock.waveform_ps = waveform_ps,
+        None => clocks.push(Clock {
+            name,
+            period_ps,
+            waveform_ps,
+            sources: Vec::new(),
+        }),
+    }
+    true
+}
+
+fn is_separator(line: &str) -> bool {
+    line.len() >= 10 && line.chars().all(|c| c == '-')
+}
+
+fn is_column_header(line: &str) -> bool {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    words.last() == Some(&"Description")
+        && words
+            .iter()
+            .all(|w| COLUMNS.contains(w) || *w == "Description")
+}
+
+/// One report line with numbers in front of a description.
+#[derive(Debug, PartialEq)]
+struct Step {
+    /// The numbers, in the order printed.
+    numbers: Vec<f64>,
+    /// The edge marker, when the line carries one.
+    transition: Option<Transition>,
+    /// The text after the numbers.
+    description: String,
+}
+
+impl Step {
+    /// The value printed in the named column. Short lines leave the leading
+    /// columns out, so the numbers line up with the end of the header.
+    fn column(&self, columns: &[&str], name: &str) -> Option<f64> {
+        let position = columns.iter().position(|c| *c == name)?;
+        let offset = columns.len().checked_sub(self.numbers.len())?;
+        self.numbers.get(position.checked_sub(offset)?).copied()
+    }
+}
+
+fn step(line: &str) -> Result<Option<Step>, ()> {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    if let Some(marker) = words.iter().position(|w| *w == "^" || *w == "v") {
+        if marker == 0 {
+            return Err(());
+        }
+        let mut numbers = Vec::new();
+        for word in &words[..marker] {
+            numbers.push(word.parse::<f64>().map_err(|_| ())?);
+        }
+        return Ok(Some(Step {
+            numbers,
+            transition: Transition::from_report_marker(words[marker]),
+            description: words[marker + 1..].join(" "),
+        }));
+    }
+    let mut numbers = Vec::new();
+    let mut rest = words.iter();
+    for word in rest.by_ref() {
+        match word.parse::<f64>() {
+            Ok(value) => numbers.push(value),
+            Err(_) => {
+                let description = std::iter::once(word)
+                    .chain(rest)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                return Ok(
+                    (!numbers.is_empty() && !description.is_empty()).then_some(Step {
+                        numbers,
+                        transition: None,
+                        description,
+                    }),
+                );
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Debug, PartialEq)]
+enum Block {
+    Launch,
+    Capture,
+    Summary,
+}
+
+#[derive(Debug)]
+struct PathBuilder {
+    startpoint: String,
+    group: String,
+    analysis: Option<Analysis>,
+    block: Block,
+    columns: Vec<&'static str>,
+    points: Vec<PathPoint>,
+    capture_points: Vec<PathPoint>,
+    adjustments: Vec<Adjustment>,
+    arrival: Option<f64>,
+    required: Option<f64>,
+    slack: Option<f64>,
+}
+
+impl PathBuilder {
+    fn new(startpoint: String) -> Self {
+        Self {
+            startpoint,
+            group: String::new(),
+            analysis: None,
+            block: Block::Launch,
+            columns: vec!["Slew", "Delay", "Time"],
+            points: Vec::new(),
+            capture_points: Vec::new(),
+            adjustments: Vec::new(),
+            arrival: None,
+            required: None,
+            slack: None,
+        }
+    }
+
+    /// A rule of dashes ends a section. The first one only underlines the
+    /// column header, and the section after the arrival time starts without
+    /// a rule, so only the rule that ends the required-time section counts.
+    fn close_block(&mut self) {
+        if self.block == Block::Capture {
+            self.block = Block::Summary;
+        }
+    }
+
+    fn set_columns(&mut self, header: &str) {
+        self.columns = header
+            .split_whitespace()
+            .filter(|w| COLUMNS.contains(w))
+            .map(|w| {
+                COLUMNS
+                    .iter()
+                    .copied()
+                    .find(|c| *c == w)
+                    .expect("checked by is_column_header")
+            })
+            .collect();
+    }
+
+    fn absorb(&mut self, step: Step) -> Result<(), ()> {
+        let time = step.column(&self.columns, "Time");
+        let delay = step.column(&self.columns, "Delay");
+        let description = step.description.as_str();
+        if description == "data arrival time" {
+            if self.block == Block::Launch {
+                self.arrival = time;
+                self.block = Block::Capture;
+            }
+        } else if description == "data required time" {
+            if self.required.is_none() {
+                self.required = time;
+            }
+        } else if description.starts_with("slack ") {
+            self.slack = time;
+        } else if is_adjustment(description) {
+            self.adjustments.push(Adjustment {
+                label: description.to_string(),
+                delay_ps: delay.ok_or(())?,
+            });
+        } else if let Some(transition) = step.transition {
+            if description != "input external delay" {
+                let point = PathPoint {
+                    pin: before_parenthesis(description),
+                    transition,
+                    arrival_ps: time.ok_or(())?,
+                    delay_ps: delay.unwrap_or(0.0),
+                    slew_ps: step.column(&self.columns, "Slew"),
+                    cap_ff: step.column(&self.columns, "Cap"),
+                    fanout: step
+                        .column(&self.columns, "Fanout")
+                        .map(|f| f.round() as u32),
+                };
+                match self.block {
+                    Block::Launch => self.points.push(point),
+                    Block::Capture => self.capture_points.push(point),
+                    Block::Summary => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn build(self) -> Result<PathReport, ParseError> {
+        let analysis = self
+            .analysis
+            .ok_or(ParseError::Incomplete { what: "path type" })?;
+        let arrival_ps = self.arrival.ok_or(ParseError::Incomplete {
+            what: "data arrival time",
+        })?;
+        let required_ps = self.required.ok_or(ParseError::Incomplete {
+            what: "data required time",
+        })?;
+        let endpoint = self.points.last().map_or(String::new(), |p| p.pin.clone());
+        Ok(PathReport {
+            analysis,
+            startpoint: self.startpoint,
+            endpoint,
+            clock: self.group,
+            slack_ps: self
+                .slack
+                .unwrap_or_else(|| analysis.slack(arrival_ps, required_ps)),
+            arrival_ps,
+            required_ps,
+            points: self.points,
+            capture_points: self.capture_points,
+            adjustments: self.adjustments,
+        })
+    }
+}

@@ -1,0 +1,152 @@
+CHRONOS_DESIGN	comb_mux_adder
+CHRONOS_CLOCK	vclk	100.000000
+Clock                   Period          Waveform
+----------------------------------------------------
+vclk                    100.00        0.00     50.00
+Startpoint: ci (input port clocked by vclk)
+Endpoint: sum (output port clocked by vclk)
+Path Group: vclk
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock vclk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                             10.0000   10.0000 v input external delay
+     2    4.0000   20.0000    0.0000   10.0000 v ci (in)
+                                                 ci (net)
+                   20.0000    0.0000   10.0000 v uq/A (NAND2)
+     1    2.0000   14.4000   19.2000   29.2000 ^ uq/ZN (NAND2)
+                                                 q (net)
+                   14.4000    0.0000   29.2000 ^ usum/B (NAND2)
+     1    8.0000   16.8000   16.6000   45.8000 v usum/ZN (NAND2)
+                                                 sum (net)
+                   16.8000    0.0000   45.8000 v sum (out)
+                                       45.8000   data arrival time
+
+                    0.0000    0.0000    0.0000   clock vclk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              0.0000    0.0000   clock reconvergence pessimism
+                            -20.0000  -20.0000   output external delay
+                                      -20.0000   data required time
+-------------------------------------------------------------------------------------
+                                      -20.0000   data required time
+                                      -45.8000   data arrival time
+-------------------------------------------------------------------------------------
+                                       65.8000   slack (MET)
+
+
+Startpoint: ci (input port clocked by vclk)
+Endpoint: cout (output port clocked by vclk)
+Path Group: vclk
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock vclk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                             10.0000   10.0000 ^ input external delay
+     2    4.0000   20.0000    0.0000   10.0000 ^ ci (in)
+                                                 ci (net)
+                   20.0000    0.0000   10.0000 ^ un1/B (NAND2)
+     4    8.0000   17.0000   18.0000   28.0000 v un1/ZN (NAND2)
+                                                 n1 (net)
+                   17.0000    0.0000   28.0000 v uc/B (NAND2)
+     1    6.0000   16.4000   20.7000   48.7000 ^ uc/ZN (NAND2)
+                                                 cout (net)
+                   16.4000    0.0000   48.7000 ^ cout (out)
+                                       48.7000   data arrival time
+
+                    0.0000    0.0000    0.0000   clock vclk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              0.0000    0.0000   clock reconvergence pessimism
+                            -20.0000  -20.0000   output external delay
+                                      -20.0000   data required time
+-------------------------------------------------------------------------------------
+                                      -20.0000   data required time
+                                      -48.7000   data arrival time
+-------------------------------------------------------------------------------------
+                                       68.7000   slack (MET)
+
+
+Startpoint: sel (input port clocked by vclk)
+Endpoint: sum (output port clocked by vclk)
+Path Group: vclk
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock vclk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                             40.0000   40.0000 ^ input external delay
+     1    2.5000   20.0000    0.0000   40.0000 ^ sel (in)
+                                                 sel (net)
+                   20.0000    0.0000   40.0000 ^ umux/S (MUX2)
+     1    2.0000   15.0000   28.2000   68.2000 v umux/Z (MUX2)
+                                                 m (net)
+                   15.0000    0.0000   68.2000 v ubuf/A (BUF)
+     2    4.0000   15.0000   20.9000   89.1000 v ubuf/Z (BUF)
+                                                 n (net)
+                   15.0000    0.0000   89.1000 v un1/A (NAND2)
+     4    8.0000   18.0000   21.3000  110.4000 ^ un1/ZN (NAND2)
+                                                 n1 (net)
+                   18.0000    0.0000  110.4000 ^ uq/B (NAND2)
+     1    2.0000   15.0000   14.5000  124.9000 v uq/ZN (NAND2)
+                                                 q (net)
+                   15.0000    0.0000  124.9000 v usum/B (NAND2)
+     1    8.0000   17.0000   21.3000  146.2000 ^ usum/ZN (NAND2)
+                                                 sum (net)
+                   17.0000    0.0000  146.2000 ^ sum (out)
+                                      146.2000   data arrival time
+
+                    0.0000  100.0000  100.0000   clock vclk (rise edge)
+                              0.0000  100.0000   clock network delay (ideal)
+                              0.0000  100.0000   clock reconvergence pessimism
+                            -60.0000   40.0000   output external delay
+                                       40.0000   data required time
+-------------------------------------------------------------------------------------
+                                       40.0000   data required time
+                                     -146.2000   data arrival time
+-------------------------------------------------------------------------------------
+                                     -106.2000   slack (VIOLATED)
+
+
+Startpoint: sel (input port clocked by vclk)
+Endpoint: cout (output port clocked by vclk)
+Path Group: vclk
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock vclk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                             40.0000   40.0000 ^ input external delay
+     1    2.5000   20.0000    0.0000   40.0000 ^ sel (in)
+                                                 sel (net)
+                   20.0000    0.0000   40.0000 ^ umux/S (MUX2)
+     1    2.0000   15.0000   31.4000   71.4000 ^ umux/Z (MUX2)
+                                                 m (net)
+                   15.0000    0.0000   71.4000 ^ ubuf/A (BUF)
+     2    4.0000   15.0000   20.9000   92.3000 ^ ubuf/Z (BUF)
+                                                 n (net)
+                   15.0000    0.0000   92.3000 ^ un1/A (NAND2)
+     4    8.0000   18.0000   16.7500  109.0500 v un1/ZN (NAND2)
+                                                 n1 (net)
+                   18.0000    0.0000  109.0500 v uc/B (NAND2)
+     1    6.0000   16.6000   21.0000  130.0500 ^ uc/ZN (NAND2)
+                                                 cout (net)
+                   16.6000    0.0000  130.0500 ^ cout (out)
+                                      130.0500   data arrival time
+
+                    0.0000  100.0000  100.0000   clock vclk (rise edge)
+                              0.0000  100.0000   clock network delay (ideal)
+                              0.0000  100.0000   clock reconvergence pessimism
+                            -60.0000   40.0000   output external delay
+                                       40.0000   data required time
+-------------------------------------------------------------------------------------
+                                       40.0000   data required time
+                                     -130.0500   data arrival time
+-------------------------------------------------------------------------------------
+                                      -90.0500   slack (VIOLATED)
+
+
