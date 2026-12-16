@@ -92,6 +92,37 @@ fn parses_the_captured_inv_chain_report() {
 }
 
 #[test]
+fn a_net_or_clock_named_v_is_not_a_transition_marker() {
+    let original = captured("inv_chain");
+    let expected = parse_report(&original).unwrap();
+    assert_eq!(
+        parse_report(&original.replace("n1 (net)", "v (net)")).unwrap(),
+        expected,
+    );
+    let mut expected = expected;
+    expected.clocks[0].name = "v".into();
+    for path in &mut expected.paths {
+        path.clock = "v".into();
+    }
+    assert_eq!(
+        parse_report(&original.replace("vclk", "v")).unwrap(),
+        expected,
+    );
+}
+
+#[test]
+fn a_non_finite_path_column_is_reported_as_malformed() {
+    let text = captured("inv_chain").replace(
+        "20.0000    0.0000   50.0000 v u1/A",
+        "    NaN    0.0000   50.0000 v u1/A",
+    );
+    assert!(matches!(
+        parse_report(&text),
+        Err(ParseError::Malformed { line: 18, .. }),
+    ));
+}
+
+#[test]
 fn parses_the_captured_reg_to_reg_report() {
     let report = parse_report(&captured("reg_to_reg")).unwrap();
     assert_eq!(report.clocks.len(), 1);
@@ -270,19 +301,10 @@ fn output_without_any_path_is_an_error() {
 
 #[test]
 fn a_line_that_does_not_parse_is_reported_with_its_number() {
-    let text = "\
-Startpoint: in1 (input port clocked by vclk)
-Endpoint: out1 (output port clocked by vclk)
-Path Group: vclk
-Path Type: max
-
-Fanout   Cap   Slew   Delay   Time   Description
-------------------------------------------------------------
-   abc   1.0    2.0    3.0    4.0 ^ in1 (in)
-";
-    let err = parse_report(text).unwrap_err();
+    let text = captured("inv_chain").replacen("     1    2.0000", "   abc    2.0000", 1);
+    let err = parse_report(&text).unwrap_err();
     assert!(
-        matches!(err, ParseError::Malformed { line: 8, .. }),
+        matches!(err, ParseError::Malformed { line: 16, .. }),
         "{err}"
     );
 }
@@ -317,30 +339,59 @@ fn the_binary_is_looked_up_from_the_environment() {
         Ok(Some(_))
     ));
     let dir = std::env::temp_dir();
-    assert!(OpenSta::from_env(None, Some(dir.as_os_str()))
-        .unwrap()
-        .is_none());
+    for bin in [None, Some(std::ffi::OsStr::new(""))] {
+        assert!(OpenSta::from_env(bin, Some(dir.as_os_str()))
+            .unwrap()
+            .is_none());
+    }
 }
 
 #[cfg(unix)]
 #[test]
-fn a_stand_in_executable_produces_the_same_report_as_parsing_its_output() {
+fn a_stand_in_uses_caller_relative_paths_and_reports_diagnostics_from_both_streams() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!("chronos-harness-test-{}", std::process::id()));
+    let dir = Path::new("target").join(format!("chronos-harness-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let stand_in = dir.join("sta");
     let script = format!(
-        "#!/bin/sh\nexec cat '{}'\n",
-        data_dir().join("inv_chain.txt").display()
+        r#"#!/bin/sh
+set -eu
+for command in read_liberty read_verilog read_sdc; do
+    input=$(sed -n "s/^${{command}} {{\(.*\)}}$/\1/p" "$4")
+    test -r "$input"
+done
+printf '%s\n' 'Warning stdout diagnostic' 'Error stdout diagnostic'
+printf '%s\n' 'Warning stderr diagnostic' 'Error stderr diagnostic' >&2
+exec cat '{}'
+"#,
+        data_dir().join("inv_chain.txt").display(),
     );
     std::fs::write(&stand_in, script).unwrap();
     std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let sta = OpenSta::from_path(&stand_in);
-    let run = StaRun::new("inv_chain");
-    let out = sta.report(&run).unwrap();
+    let on_path = OpenSta::from_env(Some(std::ffi::OsStr::new("")), Some(dir.as_os_str()))
+        .unwrap()
+        .unwrap();
+    let sta = OpenSta::from_env(Some(stand_in.as_os_str()), None)
+        .unwrap()
+        .unwrap();
+    let run = StaRun::new("inv_chain")
+        .liberty("../fixtures/chronos_test_stdcells.lib")
+        .verilog("../fixtures/inv_chain/inv_chain.v")
+        .sdc("../fixtures/inv_chain/inv_chain.sdc");
+    let out = sta.report(&run);
     let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(on_path.path(), stand_in);
+    let out = out.unwrap();
     assert_eq!(out.report, parse_report(&captured("inv_chain")).unwrap());
+    assert_eq!(
+        out.errors,
+        ["Error stdout diagnostic", "Error stderr diagnostic"]
+    );
+    assert_eq!(
+        out.warnings,
+        ["Warning stdout diagnostic", "Warning stderr diagnostic"]
+    );
 }
 
 #[test]

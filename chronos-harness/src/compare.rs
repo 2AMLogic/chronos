@@ -7,7 +7,7 @@
 //! `path out1 max point u1/ZN arrival_ps`.
 
 use crate::report::{Endpoint, PathPoint, PathReport, TimingReport};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
 /// How far two numbers may be apart and still count as equal.
@@ -31,7 +31,7 @@ pub enum Side {
 /// One way in which two reports differ.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Difference {
-    /// A number present in both reports but further apart than the tolerance.
+    /// A number outside the tolerance, or a non-finite measurement.
     Number {
         field: String,
         left: f64,
@@ -87,8 +87,8 @@ impl fmt::Display for Differences {
     }
 }
 
-/// Compares two reports. Either order gives the same findings, with `left`
-/// and `right` swapped.
+/// Compares two reports. Swapping the reports swaps the sides of each finding
+/// and may change their order.
 pub fn compare(left: &TimingReport, right: &TimingReport, tolerance: Tolerance) -> Differences {
     let mut out = Vec::new();
     note_name(&mut out, "design".to_string(), &left.design, &right.design);
@@ -230,7 +230,7 @@ fn note_name(out: &mut Vec<Difference>, field: String, a: &str, b: &str) {
 }
 
 fn note_number(out: &mut Vec<Difference>, field: String, a: f64, b: f64, limit: f64) {
-    if (a - b).abs() > limit {
+    if !(a.is_finite() && b.is_finite() && (a - b).abs() <= limit) {
         out.push(Difference::Number {
             field,
             left: a,
@@ -254,27 +254,30 @@ fn note_optional(
     }
 }
 
-/// Pairs the items of two lists by key. Items without a counterpart on the
-/// other side come back on their own.
-fn match_by<'a, T, K: Ord + Clone>(
+/// Pairs items by key and pairs repeated keys in their original order.
+/// Items without a counterpart come back on their own.
+fn match_by<'a, T, K: Ord>(
     left: &'a [T],
     right: &'a [T],
     key: impl Fn(&T) -> K,
 ) -> Vec<(Option<&'a T>, Option<&'a T>)> {
-    let mut right_by_key: BTreeMap<K, &'a T> = BTreeMap::new();
+    let mut right_by_key: BTreeMap<K, VecDeque<&'a T>> = BTreeMap::new();
     for item in right {
-        right_by_key.entry(key(item)).or_insert(item);
+        right_by_key.entry(key(item)).or_default().push_back(item);
     }
     let mut pairs: Vec<(Option<&'a T>, Option<&'a T>)> = left
         .iter()
         .map(|a| {
-            let b = right_by_key.remove(&key(a));
+            let b = right_by_key.get_mut(&key(a)).and_then(VecDeque::pop_front);
             (Some(a), b)
         })
         .collect();
-    for (_, b) in right_by_key {
-        pairs.push((None, Some(b)));
-    }
+    pairs.extend(
+        right_by_key
+            .into_values()
+            .flatten()
+            .map(|b| (None, Some(b))),
+    );
     pairs
 }
 

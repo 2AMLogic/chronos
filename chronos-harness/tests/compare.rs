@@ -50,6 +50,60 @@ fn numbers_within_tolerance_match_and_beyond_do_not() {
 }
 
 #[test]
+fn non_finite_measurements_are_differences() {
+    let a = common::sample();
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let b = without(&a, |r| {
+            r.paths[1].points[1].slew_ps = Some(value);
+            r.paths[1].points[1].cap_ff = Some(value);
+        });
+        for (left, right) in [(&a, &b), (&b, &a), (&b, &b)] {
+            let differences = compare(left, right, TOL);
+            let fields: Vec<_> = differences
+                .iter()
+                .map(|d| match d {
+                    Difference::Number { field, .. } => field.as_str(),
+                    other => panic!("unexpected {other:?}"),
+                })
+                .collect();
+            assert_eq!(
+                fields,
+                [
+                    "path out1 max point u1/ZN cap_ff",
+                    "path out1 max point u1/ZN slew_ps",
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn extra_entries_with_the_same_key_are_reported_on_either_side() {
+    let a = common::sample();
+    let b = without(&a, |r| {
+        let mut clock = r.clocks[0].clone();
+        clock.period_ps *= 2.0;
+        r.clocks.push(clock);
+        r.endpoints.push(r.endpoints[0].clone());
+        r.paths.push(r.paths[0].clone());
+    });
+    for (left, right, side) in [(&a, &b, Side::Right), (&b, &a, Side::Left)] {
+        let expected =
+            ["clock vclk", "endpoint out1 min", "path out1 min"].map(|item| Difference::Only {
+                side,
+                item: item.into(),
+            });
+        assert_eq!(
+            compare(left, right, TOL)
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            expected,
+        );
+    }
+}
+
+#[test]
 fn clocks_endpoints_and_paths_absent_on_one_side_are_reported() {
     let a = common::sample();
     let b = without(&a, |r| {

@@ -14,12 +14,15 @@ use chronos_harness::opensta::{OpenSta, StaRun};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1).peekable();
-    let raw = matches!(args.peek().map(String::as_str), Some("--raw")) && {
-        args.next();
-        true
-    };
-    let names: Vec<String> = args.collect();
+    let mut raw = false;
+    let mut names = Vec::new();
+    for arg in std::env::args().skip(1) {
+        if arg == "--raw" {
+            raw = true;
+        } else {
+            names.push(arg);
+        }
+    }
     let chosen: Vec<&Fixture> = if names.is_empty() {
         fixtures::ALL.iter().collect()
     } else {
@@ -62,7 +65,7 @@ fn main() -> ExitCode {
             let scratch =
                 std::env::temp_dir().join(format!("chronos-harness-example-{}.tcl", fixture.name));
             std::fs::write(&scratch, run.command_file()).unwrap();
-            let status = std::process::Command::new(sta.path())
+            let status = std::process::Command::new(std::path::absolute(sta.path()).unwrap())
                 .args(["-no_init", "-no_splash", "-exit"])
                 .arg(&scratch)
                 .status()

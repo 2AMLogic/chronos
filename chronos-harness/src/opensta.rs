@@ -103,16 +103,23 @@ impl StaRun {
     /// The Tcl commands the run consists of: read, link, constrain, then
     /// report every endpoint's worst early and late path in ps and fF.
     pub fn command_file(&self) -> String {
+        self.command_file_from(Path::new(""))
+    }
+
+    fn command_file_from(&self, base: &Path) -> String {
         let mut tcl = format!("puts \"CHRONOS_DESIGN\\t{}\"\n", self.top);
         for lib in &self.liberty {
-            tcl.push_str(&format!("read_liberty {{{}}}\n", lib.display()));
+            tcl.push_str(&format!("read_liberty {{{}}}\n", base.join(lib).display()));
         }
         for netlist in &self.verilog {
-            tcl.push_str(&format!("read_verilog {{{}}}\n", netlist.display()));
+            tcl.push_str(&format!(
+                "read_verilog {{{}}}\n",
+                base.join(netlist).display()
+            ));
         }
         tcl.push_str(&format!("link_design {{{}}}\n", self.top));
         if let Some(sdc) = &self.sdc {
-            tcl.push_str(&format!("read_sdc {{{}}}\n", sdc.display()));
+            tcl.push_str(&format!("read_sdc {{{}}}\n", base.join(sdc).display()));
         }
         tcl.push_str(
             "set_cmd_units -time ps -capacitance fF -voltage V -current mA\n\
@@ -203,8 +210,8 @@ impl OpenSta {
         &self.bin
     }
 
-    /// Finds the executable: `OPENSTA_BIN` when set, otherwise a file named
-    /// `sta` on the search path. `None` when neither is there.
+    /// Finds the executable: a nonempty `OPENSTA_BIN`, otherwise a file named
+    /// `sta` on the search path. Returns `None` when neither is there.
     pub fn discover() -> Result<Option<Self>, OracleError> {
         Self::from_env(
             std::env::var_os("OPENSTA_BIN").as_deref(),
@@ -217,7 +224,7 @@ impl OpenSta {
         bin: Option<&OsStr>,
         search_path: Option<&OsStr>,
     ) -> Result<Option<Self>, OracleError> {
-        if let Some(bin) = bin {
+        if let Some(bin) = bin.filter(|bin| !bin.is_empty()) {
             let bin = PathBuf::from(bin);
             if bin.is_file() {
                 return Ok(Some(Self::from_path(bin)));
@@ -230,9 +237,11 @@ impl OpenSta {
         Ok(on_path.map(Self::from_path))
     }
 
-    /// Times the run and parses the report.
+    /// Times the run and parses the report. Relative input and executable
+    /// paths are resolved from the caller's working directory.
     pub fn report(&self, run: &StaRun) -> Result<OracleOutput, OracleError> {
-        let scratch = std::env::temp_dir().join(format!(
+        let caller_dir = std::env::current_dir()?;
+        let scratch = caller_dir.join(std::env::temp_dir()).join(format!(
             "chronos-harness-{}-{}",
             std::process::id(),
             SystemTime::now()
@@ -241,22 +250,24 @@ impl OpenSta {
         ));
         fs::create_dir_all(&scratch)?;
         let command_file = scratch.join("report.tcl");
-        fs::write(&command_file, run.command_file())?;
-        let started = Command::new(&self.bin)
-            .args(["-no_init", "-no_splash", "-exit"])
-            .arg(&command_file)
-            .current_dir(&scratch)
-            .output();
+        let started = fs::write(&command_file, run.command_file_from(&caller_dir)).and_then(|()| {
+            Command::new(caller_dir.join(&self.bin))
+                .args(["-no_init", "-no_splash", "-exit"])
+                .arg(&command_file)
+                .current_dir(&scratch)
+                .output()
+        });
         let _ = fs::remove_dir_all(&scratch);
         let output = started?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
         if !output.status.success() {
             return Err(OracleError::Failed {
                 status: output.status,
-                stderr: tail(&String::from_utf8_lossy(&output.stderr), 2000),
+                stderr: tail(&stderr, 2000),
             });
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let (errors, warnings) = diagnostics(&stdout);
+        let (errors, warnings) = diagnostics(stdout.lines().chain(stderr.lines()));
         let report = parse_report(&stdout)?;
         Ok(OracleOutput {
             report,
@@ -275,10 +286,10 @@ fn tail(text: &str, limit: usize) -> String {
     text[start..].to_string()
 }
 
-fn diagnostics(text: &str) -> (Vec<String>, Vec<String>) {
+fn diagnostics<'a>(lines: impl Iterator<Item = &'a str>) -> (Vec<String>, Vec<String>) {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
-    for line in text.lines() {
+    for line in lines {
         let line = line.trim();
         if line.starts_with("Error") {
             errors.push(line.to_string());
@@ -363,8 +374,10 @@ pub fn parse_report(text: &str) -> Result<TimingReport, ParseError> {
             if is_separator(line) {
                 builder.close_block();
             } else if is_column_header(line) {
-                builder.set_columns(line);
-            } else if let Some(step) = step(line).map_err(|_| malformed(line_number, line))? {
+                builder.set_columns(raw);
+            } else if let Some(step) =
+                step(raw, builder.transition_slot).map_err(|_| malformed(line_number, line))?
+            {
                 builder
                     .absorb(step)
                     .map_err(|_| malformed(line_number, line))?;
@@ -459,44 +472,43 @@ impl Step {
     }
 }
 
-fn step(line: &str) -> Result<Option<Step>, ()> {
-    let words: Vec<&str> = line.split_whitespace().collect();
-    if let Some(marker) = words.iter().position(|w| *w == "^" || *w == "v") {
-        if marker == 0 {
+fn step(line: &str, transition_slot: Option<usize>) -> Result<Option<Step>, ()> {
+    let mut fields = line.split_whitespace().peekable();
+    let mut numbers = Vec::new();
+    while let Some(value) = fields.peek().and_then(|word| word.parse::<f64>().ok()) {
+        if !value.is_finite() {
             return Err(());
         }
-        let mut numbers = Vec::new();
-        for word in &words[..marker] {
-            numbers.push(word.parse::<f64>().map_err(|_| ())?);
+        numbers.push(value);
+        fields.next();
+    }
+    let marker = fields
+        .peek()
+        .and_then(|word| Transition::from_report_marker(word));
+    let transition = match marker {
+        Some(transition) if !numbers.is_empty() => {
+            fields.next();
+            Some(transition)
         }
-        return Ok(Some(Step {
+        // A transition in the table's marker column after an invalid numeric
+        // field still identifies a malformed timing row.
+        _ if matches!(
+            transition_slot.and_then(|start| line.get(start..start + 3)),
+            Some(" ^ " | " v ")
+        ) =>
+        {
+            return Err(())
+        }
+        _ => None,
+    };
+    let description = fields.collect::<Vec<_>>().join(" ");
+    Ok(
+        (!numbers.is_empty() && !description.is_empty()).then_some(Step {
             numbers,
-            transition: Transition::from_report_marker(words[marker]),
-            description: words[marker + 1..].join(" "),
-        }));
-    }
-    let mut numbers = Vec::new();
-    let mut rest = words.iter();
-    for word in rest.by_ref() {
-        match word.parse::<f64>() {
-            Ok(value) => numbers.push(value),
-            Err(_) => {
-                let description = std::iter::once(word)
-                    .chain(rest)
-                    .copied()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                return Ok(
-                    (!numbers.is_empty() && !description.is_empty()).then_some(Step {
-                        numbers,
-                        transition: None,
-                        description,
-                    }),
-                );
-            }
-        }
-    }
-    Ok(None)
+            transition,
+            description,
+        }),
+    )
 }
 
 #[derive(Debug, PartialEq)]
@@ -513,6 +525,7 @@ struct PathBuilder {
     analysis: Option<Analysis>,
     block: Block,
     columns: Vec<&'static str>,
+    transition_slot: Option<usize>,
     points: Vec<PathPoint>,
     capture_points: Vec<PathPoint>,
     adjustments: Vec<Adjustment>,
@@ -529,6 +542,7 @@ impl PathBuilder {
             analysis: None,
             block: Block::Launch,
             columns: vec!["Slew", "Delay", "Time"],
+            transition_slot: None,
             points: Vec::new(),
             capture_points: Vec::new(),
             adjustments: Vec::new(),
@@ -548,6 +562,7 @@ impl PathBuilder {
     }
 
     fn set_columns(&mut self, header: &str) {
+        self.transition_slot = header.find("Description").and_then(|i| i.checked_sub(3));
         self.columns = header
             .split_whitespace()
             .filter(|w| COLUMNS.contains(w))
