@@ -182,6 +182,19 @@ fn a_net_or_clock_named_v_is_not_a_transition_marker() {
 }
 
 #[test]
+fn a_net_named_like_a_non_finite_number_is_a_net() {
+    let original = captured("inv_chain");
+    let expected = parse_report(&original).unwrap();
+    for name in ["nan", "NaN", "INF", "infinity", "-inf"] {
+        assert_eq!(
+            parse_report(&original.replace("n1 (net)", &format!("{name} (net)"))).unwrap(),
+            expected,
+            "net named {name}",
+        );
+    }
+}
+
+#[test]
 fn a_non_finite_path_column_is_reported_as_malformed() {
     let text = captured("inv_chain").replace(
         "20.0000    0.0000   50.0000 v u1/A",
@@ -566,6 +579,33 @@ exec cat '{}'
     assert_eq!(
         out.warnings,
         ["Warning stdout diagnostic", "Warning stderr diagnostic"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stand_in_runs_in_the_caller_directory_and_failures_carry_stdout() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Path::new("target").join(format!("chronos-harness-cwd-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stand_in = dir.join("sta");
+    // `source delays.sdc` inside an SDC resolves against the working
+    // directory, so the child must start where the caller is. This crate's
+    // manifest is in that directory under `cargo test`.
+    let script = "#!/bin/sh\nif test -r Cargo.toml; then\n  echo 'couldn'\\''t read file \"delays.sdc\": no such file or directory'\n  exit 3\nfi\necho 'wrong working directory'\nexit 4\n";
+    std::fs::write(&stand_in, script).unwrap();
+    std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let sta = OpenSta::from_path(&stand_in);
+    let run = StaRun::new("inv_chain")
+        .liberty("../fixtures/chronos_test_stdcells.lib")
+        .verilog("../fixtures/inv_chain/inv_chain.v")
+        .sdc("../fixtures/inv_chain/inv_chain.sdc");
+    let err = sta.report(&run);
+    let _ = std::fs::remove_dir_all(&dir);
+    let message = err.expect_err("the stand-in exits nonzero").to_string();
+    assert!(
+        message.contains("delays.sdc"),
+        "ran outside the caller directory or lost stdout: {message}"
     );
 }
 

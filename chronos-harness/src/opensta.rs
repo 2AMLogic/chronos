@@ -280,19 +280,26 @@ impl OpenSta {
             Command::new(caller_dir.join(&self.bin))
                 .args(["-no_init", "-no_splash", "-exit"])
                 .arg(&command_file)
-                .current_dir(&scratch)
+                .current_dir(&caller_dir)
                 .output()
         });
         let _ = fs::remove_dir_all(&scratch);
         let output = started?;
         let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
         if !output.status.success() {
+            // OpenSTA reports many failures, such as an unreadable file, on
+            // stdout and leaves stderr empty.
+            let diagnostic = if stderr.trim().is_empty() {
+                stdout.as_ref()
+            } else {
+                stderr.as_ref()
+            };
             return Err(OracleError::Failed {
                 status: output.status,
-                stderr: tail(&stderr, 2000),
+                stderr: tail(diagnostic, 2000),
             });
         }
-        let stdout = String::from_utf8_lossy(&output.stdout);
         let (errors, warnings) = diagnostics(stdout.lines().chain(stderr.lines()));
         let report = parse_report(&stdout)?;
         Ok(OracleOutput {
@@ -544,6 +551,12 @@ fn step(line: &str, transition_slot: Option<usize>) -> Result<Option<Step>, ()> 
     let mut numbers = Vec::new();
     while let Some(value) = fields.peek().and_then(|word| word.parse::<f64>().ok()) {
         if !value.is_finite() {
+            // A net named `nan` or `inf` prints as `nan (net)`; any other
+            // non-finite value is a malformed timing column.
+            let mut rest = fields.clone().skip(1);
+            if rest.next() == Some("(net)") && rest.next().is_none() {
+                break;
+            }
             return Err(());
         }
         numbers.push(value);
