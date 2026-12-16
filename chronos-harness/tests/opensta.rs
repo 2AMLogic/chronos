@@ -285,12 +285,10 @@ fn parses_the_captured_comb_mux_adder_report() {
     report.validate().unwrap();
 }
 
-#[test]
-fn parses_a_hand_written_path_without_fanout_cap_and_slew_columns() {
-    let text = "\
+const SIMPLE_PATHS: &str = "\
 Startpoint: in1 (input port clocked by vclk)
-Endpoint: out1 (output port clocked by vclk)
-Path Group: vclk
+Endpoint: out1 (output port clocked by capture_clk)
+Path Group: io
 Path Type: max
 
   Delay    Time   Description
@@ -299,16 +297,17 @@ Path Type: max
    0.00    0.00   clock network delay (ideal)
    1.00    1.00 ^ input external delay
    0.00    1.00 ^ in1 (in)
-   2.00    3.00 ^ u1/Z (BUF)
+  -0.25    0.75 ^ u1/Z (BUF)
                                  wire (net)
-   4.00    7.00 v u2/ZN (INV)
+   6.25    7.00 v u2/ZN (INV)
    0.00    7.00 v out1 (out)
           7.00   data arrival time
 
-  10.00   10.00   clock vclk (rise edge)
+  10.00   10.00   clock capture_clk (rise edge)
    0.00   10.00   clock network delay (ideal)
    0.00   10.00   clock reconvergence pessimism
-  -3.00    7.00   output external delay
+  -2.00    8.00   clock uncertainty
+  -1.00    7.00   output external delay
            7.00   data required time
 ---------------------------------------------------------
            7.00   data required time
@@ -318,8 +317,8 @@ Path Type: max
 
 
 Startpoint: in1 (input port clocked by vclk)
-Endpoint: out1 (output port clocked by vclk)
-Path Group: vclk
+Endpoint: out1 (output port clocked by capture_clk)
+Path Group: io
 Path Type: min
 
   Delay    Time   Description
@@ -328,14 +327,15 @@ Path Type: min
    0.00    0.00   clock network delay (ideal)
    1.00    1.00 v input external delay
    0.00    1.00 v in1 (in)
-   2.00    3.00 v u1/Z (BUF)
-   4.00    7.00 ^ u2/ZN (INV)
+  -0.25    0.75 v u1/Z (BUF)
+   6.25    7.00 ^ u2/ZN (INV)
    0.00    7.00 ^ out1 (out)
           7.00   data arrival time
 
-   0.00    0.00   clock vclk (rise edge)
+   0.00    0.00   clock capture_clk (rise edge)
    0.00    0.00   clock network delay (ideal)
-  -1.00   -1.00   output external delay
+   2.00    2.00   clock uncertainty
+  -3.00   -1.00   output external delay
           -1.00   data required time
 ---------------------------------------------------------
           -1.00   data required time
@@ -343,14 +343,17 @@ Path Type: min
 ---------------------------------------------------------
            8.00   slack (MET)
 ";
-    let report = parse_report(text).unwrap();
+
+#[test]
+fn parses_a_hand_written_path_without_fanout_cap_and_slew_columns() {
+    let report = parse_report(SIMPLE_PATHS).unwrap();
     assert!(report.clocks.is_empty());
     let max = path(&report, "out1", Analysis::Max);
     assert_eq!(pins(&max.points), ["in1", "u1/Z", "u2/ZN", "out1"]);
     let u2 = point(max, "u2/ZN");
     assert_eq!(
         (u2.arrival_ps, u2.delay_ps, u2.slew_ps, u2.cap_ff, u2.fanout),
-        (7.0, 4.0, None, None, None)
+        (7.0, 6.25, None, None, None)
     );
     assert_eq!(
         (max.slack_ps, max.arrival_ps, max.required_ps),
@@ -360,6 +363,93 @@ Path Type: min
     assert_eq!((min.slack_ps, min.required_ps), (8.0, -1.0));
     assert_eq!(point(min, "u2/ZN").transition, Transition::Rise);
     report.validate().unwrap();
+}
+
+#[test]
+fn changing_only_the_capture_clock_in_a_custom_group_changes_the_grade() {
+    let original = parse_report(SIMPLE_PATHS).unwrap();
+    let changed = parse_report(&SIMPLE_PATHS.replace("capture_clk", "vclk")).unwrap();
+    let unannotated = SIMPLE_PATHS.replace("output port clocked by capture_clk", "output port");
+    assert_eq!(parse_report(&unannotated).unwrap(), original);
+
+    original.validate().unwrap();
+    changed.validate().unwrap();
+
+    let diffs = compare(
+        &original,
+        &changed,
+        Tolerance {
+            ps: 0.001,
+            ff: 0.001,
+        },
+    );
+    assert_eq!(diffs.iter().count(), 2);
+    for analysis in [Analysis::Min, Analysis::Max] {
+        assert_eq!(path(&original, "out1", analysis).clock, "capture_clk");
+        assert_eq!(path(&changed, "out1", analysis).clock, "vclk");
+    }
+}
+
+#[test]
+fn validates_a_signed_arc_delay_that_decreases_arrival() {
+    let report = parse_report(SIMPLE_PATHS).unwrap();
+    let p = path(&report, "out1", Analysis::Max);
+    let z = point(p, "u1/Z");
+    assert_eq!(point(p, "in1").arrival_ps, 1.0);
+    assert_eq!((z.delay_ps, z.arrival_ps), (-0.25, 0.75));
+    report.validate().unwrap();
+}
+
+#[test]
+fn retains_signed_clock_uncertainty_in_the_required_time_breakdown() {
+    let report = parse_report(SIMPLE_PATHS).unwrap();
+    for (analysis, uncertainty, external_delay) in
+        [(Analysis::Min, 2.0, -3.0), (Analysis::Max, -2.0, -1.0)]
+    {
+        let terms = &path(&report, "out1", analysis).adjustments;
+        assert_eq!(terms.len(), 2);
+        assert_eq!(
+            (terms[0].label.as_str(), terms[0].delay_ps),
+            ("clock uncertainty", uncertainty)
+        );
+        assert_eq!(
+            (terms[1].label.as_str(), terms[1].delay_ps),
+            ("output external delay", external_delay)
+        );
+    }
+}
+
+#[test]
+fn rejects_a_report_truncated_before_its_last_slack() {
+    let text = captured("inv_chain");
+    let (truncated, _) = text.rsplit_once("-117.4320   slack (VIOLATED)").unwrap();
+    assert_eq!(
+        parse_report(truncated),
+        Err(ParseError::Incomplete { what: "slack" })
+    );
+}
+
+#[test]
+fn rejects_a_path_without_its_endpoint_pin_row() {
+    // Drop only the endpoint, then all launch pin rows. Neither path can be graded.
+    let missing_endpoint = SIMPLE_PATHS
+        .lines()
+        .filter(|line| !line.ends_with("(out)"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let missing_points = SIMPLE_PATHS
+        .lines()
+        .filter(|line| !line.contains(" ^ ") && !line.contains(" v "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for text in [missing_endpoint, missing_points] {
+        assert_eq!(
+            parse_report(&text),
+            Err(ParseError::Incomplete {
+                what: "endpoint pin"
+            })
+        );
+    }
 }
 
 #[test]

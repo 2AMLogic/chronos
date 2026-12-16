@@ -26,7 +26,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub enum ParseError {
     /// The text holds no `report_checks` path at all.
     NoPaths,
-    /// A path ends before its analysis, arrival or required time was seen.
+    /// A path is missing a required field or its endpoint pin row.
     Incomplete {
         /// What is missing.
         what: &'static str,
@@ -387,9 +387,16 @@ pub fn parse_report(text: &str) -> Result<TimingReport, ParseError> {
             }
             current = Some(PathBuilder::new(before_parenthesis(name)));
             saw_path = true;
-        } else if let Some(group) = line.strip_prefix("Path Group:") {
+        } else if let Some(endpoint) = line.strip_prefix("Endpoint:") {
             if let Some(builder) = current.as_mut() {
-                builder.group = group.trim().to_string();
+                let endpoint = endpoint.trim();
+                let (name, description) = endpoint.split_once(" (").unwrap_or((endpoint, ""));
+                builder.endpoint = name.trim_end().to_owned();
+                builder.clock = description
+                    .strip_suffix(')')
+                    .and_then(|text| text.split_once(" clocked by "))
+                    .map_or("", |(_, clock)| clock)
+                    .to_owned();
             }
         } else if let Some(kind) = line.strip_prefix("Path Type:") {
             if let Some(builder) = current.as_mut() {
@@ -437,7 +444,7 @@ pub fn parse_report(text: &str) -> Result<TimingReport, ParseError> {
 /// The terms between the capture clock edge and the required time.
 fn is_adjustment(description: &str) -> bool {
     (description.starts_with("library ") && description.ends_with(" time"))
-        || description == "output external delay"
+        || matches!(description, "output external delay" | "clock uncertainty")
 }
 
 fn malformed(line: usize, text: &str) -> ParseError {
@@ -581,7 +588,8 @@ enum Block {
 #[derive(Debug)]
 struct PathBuilder {
     startpoint: String,
-    group: String,
+    endpoint: String,
+    clock: String,
     analysis: Option<Analysis>,
     block: Block,
     columns: Vec<&'static str>,
@@ -598,7 +606,8 @@ impl PathBuilder {
     fn new(startpoint: String) -> Self {
         Self {
             startpoint,
-            group: String::new(),
+            endpoint: String::new(),
+            clock: String::new(),
             analysis: None,
             block: Block::Launch,
             columns: vec!["Slew", "Delay", "Time"],
@@ -640,6 +649,15 @@ impl PathBuilder {
         let time = step.column(&self.columns, "Time");
         let delay = step.column(&self.columns, "Delay");
         let description = step.description.as_str();
+        if self.block == Block::Capture && self.clock.is_empty() {
+            // Some endpoint headers omit the clock. The capture edge row still names it.
+            if let Some(clock) = description.strip_prefix("clock ").and_then(|edge| {
+                edge.strip_suffix(" (rise edge)")
+                    .or_else(|| edge.strip_suffix(" (fall edge)"))
+            }) {
+                self.clock = clock.to_owned();
+            }
+        }
         if description == "data arrival time" {
             if self.block == Block::Launch {
                 self.arrival = time;
@@ -689,15 +707,31 @@ impl PathBuilder {
         let required_ps = self.required.ok_or(ParseError::Incomplete {
             what: "data required time",
         })?;
-        let endpoint = self.points.last().map_or(String::new(), |p| p.pin.clone());
+        let slack_ps = self.slack.ok_or(ParseError::Incomplete { what: "slack" })?;
+        // OpenSTA names a port or an instance in the header and prints the
+        // actual endpoint pin at the end of the launch (data arrival) block.
+        let endpoint = self
+            .points
+            .last()
+            .map(|p| p.pin.as_str())
+            .filter(|pin| {
+                !pin.is_empty()
+                    && (self.endpoint.is_empty()
+                        || *pin == self.endpoint
+                        || pin
+                            .rsplit_once('/')
+                            .is_some_and(|(cell, _)| cell == self.endpoint))
+            })
+            .ok_or(ParseError::Incomplete {
+                what: "endpoint pin",
+            })?
+            .to_owned();
         Ok(PathReport {
             analysis,
             startpoint: self.startpoint,
             endpoint,
-            clock: self.group,
-            slack_ps: self
-                .slack
-                .unwrap_or_else(|| analysis.slack(arrival_ps, required_ps)),
+            clock: self.clock,
+            slack_ps,
             arrival_ps,
             required_ps,
             points: self.points,

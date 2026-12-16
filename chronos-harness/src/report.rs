@@ -107,7 +107,7 @@ pub struct PathPoint {
     pub transition: Transition,
     /// Arrival time at the pin in ps.
     pub arrival_ps: f64,
-    /// Delay in ps of the arc that produced this edge. Zero for the first pin
+    /// Signed delay in ps of the arc that produced this edge. Zero for the first pin
     /// of a path and for a pin that only receives a net.
     pub delay_ps: f64,
     /// Slew at the pin in ps.
@@ -138,7 +138,7 @@ pub struct PathReport {
     pub startpoint: String,
     /// Pin of the endpoint: an output port or the data pin of a flip-flop.
     pub endpoint: String,
-    /// Path group, which is the name of the clock the path is timed against.
+    /// Capture clock name, or an empty string for a path without a capture clock.
     pub clock: String,
     /// Slack in ps; negative when the check fails.
     pub slack_ps: f64,
@@ -293,14 +293,6 @@ impl TimingReport {
                     p.required_ps,
                     p.slack_from_times()
                 ));
-            }
-            for (i, point) in p.points.iter().enumerate() {
-                if i > 0 && point.arrival_ps < p.points[i - 1].arrival_ps - 1e-9 {
-                    return Err(format!(
-                        "arrival decreases at {} on the path to {}",
-                        point.pin, p.endpoint
-                    ));
-                }
             }
         }
         let (worst, total) = slack_totals(&self.endpoints);
