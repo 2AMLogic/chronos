@@ -1,0 +1,83 @@
+CHRONOS_DESIGN	inv_chain
+CHRONOS_CLOCK	vclk	100.000000
+Clock                   Period          Waveform
+----------------------------------------------------
+vclk                  100.0000      0.0000   50.0000
+Startpoint: in1 (input port clocked by vclk)
+Endpoint: out1 (output port clocked by vclk)
+Path Group: vclk
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock vclk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                             50.0000   50.0000 v input external delay
+     1    2.0000   20.0000    0.0000   50.0000 v in1 (in)
+                                                 in1 (net)
+                   20.0000    0.0000   50.0000 v u1/A (INV)
+     1    6.0000   17.0000   32.8000   82.8000 ^ u1/ZN (INV)
+                                                 n1 (net)
+                   17.0000    0.0000   82.8000 ^ u2/A (INV)
+     1    6.0000   16.4000   23.7000  106.5000 v u2/ZN (INV)
+                                                 n2 (net)
+                   16.4000    0.0000  106.5000 v u3/A (INV)
+     1    6.0000   16.2800   31.3600  137.8600 ^ u3/ZN (INV)
+                                                 n3 (net)
+                   16.2800    0.0000  137.8600 ^ u4/A (INV)
+     1   14.0000   20.2560   28.2840  166.1440 v u4/ZN (INV)
+                                                 out1 (net)
+                   20.2560    0.0000  166.1440 v out1 (out)
+                                      166.1440   data arrival time
+
+                    0.0000    0.0000    0.0000   clock vclk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              0.0000    0.0000   clock reconvergence pessimism
+                            -30.0000  -30.0000   output external delay
+                                      -30.0000   data required time
+-------------------------------------------------------------------------------------
+                                      -30.0000   data required time
+                                     -166.1440   data arrival time
+-------------------------------------------------------------------------------------
+                                      196.1440   slack (MET)
+
+
+Startpoint: in1 (input port clocked by vclk)
+Endpoint: out1 (output port clocked by vclk)
+Path Group: vclk
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock vclk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                             50.0000   50.0000 ^ input external delay
+     1    2.0000   20.0000    0.0000   50.0000 ^ in1 (in)
+                                                 in1 (net)
+                   20.0000    0.0000   50.0000 ^ u1/A (INV)
+     1    6.0000   17.0000   24.6000   74.6000 v u1/ZN (INV)
+                                                 n1 (net)
+                   17.0000    0.0000   74.6000 v u2/A (INV)
+     1    6.0000   16.4000   31.6000  106.2000 ^ u2/ZN (INV)
+                                                 n2 (net)
+                   16.4000    0.0000  106.2000 ^ u3/A (INV)
+     1    6.0000   16.2800   23.5200  129.7200 v u3/ZN (INV)
+                                                 n3 (net)
+                   16.2800    0.0000  129.7200 v u4/A (INV)
+     1   14.0000   20.2560   37.7120  167.4320 ^ u4/ZN (INV)
+                                                 out1 (net)
+                   20.2560    0.0000  167.4320 ^ out1 (out)
+                                      167.4320   data arrival time
+
+                    0.0000  100.0000  100.0000   clock vclk (rise edge)
+                              0.0000  100.0000   clock network delay (ideal)
+                              0.0000  100.0000   clock reconvergence pessimism
+                            -50.0000   50.0000   output external delay
+                                       50.0000   data required time
+-------------------------------------------------------------------------------------
+                                       50.0000   data required time
+                                     -167.4320   data arrival time
+-------------------------------------------------------------------------------------
+                                     -117.4320   slack (VIOLATED)
+
+

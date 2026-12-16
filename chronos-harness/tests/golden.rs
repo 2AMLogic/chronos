@@ -1,0 +1,288 @@
+//! The golden reports against the numbers derived by hand in each fixture's
+//! `README.md`. Every constant below is one of those hand-derived values.
+
+use chronos_harness::fixtures::{self, Fixture};
+use chronos_harness::report::*;
+
+fn golden(fixture: &Fixture) -> TimingReport {
+    let text = std::fs::read_to_string(fixture.golden()).unwrap();
+    let report = TimingReport::from_json(&text).unwrap();
+    report.validate().unwrap();
+    assert_eq!(report.design, fixture.top());
+    report
+}
+
+fn path<'a>(r: &'a TimingReport, endpoint: &str, analysis: Analysis) -> &'a PathReport {
+    r.paths
+        .iter()
+        .find(|p| p.endpoint == endpoint && p.analysis == analysis)
+        .unwrap_or_else(|| panic!("no {analysis} path to {endpoint}"))
+}
+
+fn point<'a>(p: &'a PathReport, pin: &str) -> &'a PathPoint {
+    p.points
+        .iter()
+        .find(|q| q.pin == pin)
+        .unwrap_or_else(|| panic!("no point {pin}"))
+}
+
+fn capture_point<'a>(p: &'a PathReport, pin: &str) -> &'a PathPoint {
+    p.capture_points
+        .iter()
+        .find(|q| q.pin == pin)
+        .unwrap_or_else(|| panic!("no capture point {pin}"))
+}
+
+/// A pin's expected edge, arrival, delay, slew, load and fanout.
+type Expected = (Transition, f64, f64, f64, f64, u32);
+
+#[track_caller]
+fn check(p: &PathReport, pin: &str, expected: Expected) {
+    check_point(point(p, pin), expected);
+}
+
+#[track_caller]
+fn check_capture(p: &PathReport, pin: &str, expected: Expected) {
+    check_point(capture_point(p, pin), expected);
+}
+
+#[track_caller]
+fn check_point(q: &PathPoint, expected: Expected) {
+    let pin = q.pin.as_str();
+    let (transition, arrival, delay, slew, cap, fanout) = expected;
+    assert_eq!(q.transition, transition, "{pin} transition");
+    assert_eq!(q.arrival_ps, arrival, "{pin} arrival");
+    assert_eq!(q.delay_ps, delay, "{pin} delay");
+    assert_eq!(q.slew_ps, Some(slew), "{pin} slew");
+    assert_eq!(q.cap_ff, Some(cap), "{pin} cap");
+    assert_eq!(q.fanout, Some(fanout), "{pin} fanout");
+}
+
+#[track_caller]
+fn endpoint(p: &PathReport, startpoint: &str, slack: f64, arrival: f64, required: f64) {
+    assert_eq!(p.startpoint, startpoint);
+    assert_eq!(p.slack_ps, slack);
+    assert_eq!(p.arrival_ps, arrival);
+    assert_eq!(p.required_ps, required);
+}
+
+#[test]
+fn inv_chain_golden_matches_the_hand_derivation() {
+    let g = golden(&fixtures::ALL[0]);
+    let clk = &g.clocks[0];
+    assert_eq!(
+        (
+            clk.name.as_str(),
+            clk.period_ps,
+            clk.waveform_ps.clone(),
+            clk.sources.clone()
+        ),
+        ("vclk", 100.0, vec![0.0, 50.0], vec![])
+    );
+    assert_eq!(
+        (g.worst_negative_slack_ps, g.total_negative_slack_ps),
+        (-117.432, -117.432)
+    );
+
+    let max = path(&g, "out1", Analysis::Max);
+    endpoint(max, "in1", -117.432, 167.432, 50.0);
+    check(max, "in1", (Transition::Rise, 50.0, 0.0, 20.0, 2.0, 1));
+    check(max, "u1/ZN", (Transition::Fall, 74.6, 24.6, 17.0, 6.0, 1));
+    check(max, "u2/ZN", (Transition::Rise, 106.2, 31.6, 16.4, 6.0, 1));
+    check(
+        max,
+        "u3/ZN",
+        (Transition::Fall, 129.72, 23.52, 16.28, 6.0, 1),
+    );
+    check(
+        max,
+        "u4/ZN",
+        (Transition::Rise, 167.432, 37.712, 20.256, 14.0, 1),
+    );
+    assert_eq!(max.adjustments.len(), 1);
+
+    let min = path(&g, "out1", Analysis::Min);
+    endpoint(min, "in1", 196.144, 166.144, -30.0);
+    check(min, "u1/ZN", (Transition::Rise, 82.8, 32.8, 17.0, 6.0, 1));
+    check(min, "u2/ZN", (Transition::Fall, 106.5, 23.7, 16.4, 6.0, 1));
+    check(
+        min,
+        "u3/ZN",
+        (Transition::Rise, 137.86, 31.36, 16.28, 6.0, 1),
+    );
+    check(
+        min,
+        "u4/ZN",
+        (Transition::Fall, 166.144, 28.284, 20.256, 14.0, 1),
+    );
+}
+
+#[test]
+fn reg_to_reg_golden_matches_the_hand_derivation() {
+    let g = golden(&fixtures::ALL[2]);
+    let clk = &g.clocks[0];
+    assert_eq!(
+        (clk.name.as_str(), clk.period_ps, clk.sources.clone()),
+        ("clk", 100.0, vec!["clk".to_string()])
+    );
+    assert_eq!(
+        (g.worst_negative_slack_ps, g.total_negative_slack_ps),
+        (0.0, 0.0)
+    );
+
+    let setup = path(&g, "ff2/D", Analysis::Max);
+    endpoint(setup, "ff1", 11.6325, 102.79, 114.4225);
+    check(setup, "clk", (Transition::Rise, 0.0, 0.0, 20.0, 4.0, 2));
+    check(
+        setup,
+        "ckbuf1/Z",
+        (Transition::Rise, 22.7, 22.7, 16.25, 4.5, 1),
+    );
+    check(
+        setup,
+        "ff1/Q",
+        (Transition::Fall, 51.975, 29.275, 15.25, 4.0, 1),
+    );
+    check(
+        setup,
+        "u1/ZN",
+        (Transition::Rise, 81.275, 29.3, 15.05, 4.0, 1),
+    );
+    check(
+        setup,
+        "ubuf/Z",
+        (Transition::Rise, 102.79, 21.515, 15.51, 5.0, 1),
+    );
+    check_capture(
+        setup,
+        "ckbuf2/Z",
+        (Transition::Rise, 126.3, 26.3, 19.25, 10.5, 1),
+    );
+    assert_eq!(setup.adjustments[0].label, "library setup time");
+    assert_eq!(setup.adjustments[0].delay_ps, -11.8775);
+
+    let hold = path(&g, "ff2/D", Analysis::Min);
+    endpoint(hold, "ff1", 68.614, 98.465, 29.851);
+    check(
+        hold,
+        "ff1/Q",
+        (Transition::Rise, 54.975, 32.275, 15.25, 4.0, 1),
+    );
+    check(
+        hold,
+        "u1/ZN",
+        (Transition::Fall, 76.95, 21.975, 15.05, 4.0, 1),
+    );
+    check(
+        hold,
+        "ubuf/Z",
+        (Transition::Fall, 98.465, 21.515, 15.51, 5.0, 1),
+    );
+    check_capture(
+        hold,
+        "ckbuf2/Z",
+        (Transition::Rise, 26.3, 26.3, 19.25, 10.5, 1),
+    );
+    assert_eq!(hold.adjustments[0].label, "library hold time");
+    assert_eq!(hold.adjustments[0].delay_ps, 3.551);
+
+    endpoint(path(&g, "ff1/D", Analysis::Min), "din", 22.3, 50.0, 27.7);
+    endpoint(path(&g, "ff1/D", Analysis::Max), "din", 59.7, 50.0, 109.7);
+
+    let dout_min = path(&g, "dout", Analysis::Min);
+    endpoint(dout_min, "ff2", 81.275, 61.275, -20.0);
+    check(
+        dout_min,
+        "ff2/Q",
+        (Transition::Fall, 61.275, 34.975, 19.85, 12.0, 1),
+    );
+    let dout_max = path(&g, "dout", Analysis::Max);
+    endpoint(dout_max, "ff2", 25.725, 64.275, 90.0);
+    check(
+        dout_max,
+        "ff2/Q",
+        (Transition::Rise, 64.275, 37.975, 19.85, 12.0, 1),
+    );
+}
+
+#[test]
+fn comb_mux_adder_golden_matches_the_hand_derivation() {
+    let g = golden(&fixtures::ALL[1]);
+    assert_eq!(
+        (g.worst_negative_slack_ps, g.total_negative_slack_ps),
+        (-106.2, -196.25)
+    );
+
+    let sum_max = path(&g, "sum", Analysis::Max);
+    endpoint(sum_max, "sel", -106.2, 146.2, 40.0);
+    check(sum_max, "sel", (Transition::Rise, 40.0, 0.0, 20.0, 2.5, 1));
+    check(
+        sum_max,
+        "umux/Z",
+        (Transition::Fall, 68.2, 28.2, 15.0, 2.0, 1),
+    );
+    check(
+        sum_max,
+        "ubuf/Z",
+        (Transition::Fall, 89.1, 20.9, 15.0, 4.0, 2),
+    );
+    check(
+        sum_max,
+        "un1/ZN",
+        (Transition::Rise, 110.4, 21.3, 18.0, 8.0, 4),
+    );
+    check(
+        sum_max,
+        "uq/ZN",
+        (Transition::Fall, 124.9, 14.5, 15.0, 2.0, 1),
+    );
+    check(
+        sum_max,
+        "usum/ZN",
+        (Transition::Rise, 146.2, 21.3, 17.0, 8.0, 1),
+    );
+
+    let cout_max = path(&g, "cout", Analysis::Max);
+    endpoint(cout_max, "sel", -90.05, 130.05, 40.0);
+    check(
+        cout_max,
+        "umux/Z",
+        (Transition::Rise, 71.4, 31.4, 15.0, 2.0, 1),
+    );
+    check(
+        cout_max,
+        "un1/ZN",
+        (Transition::Fall, 109.05, 16.75, 18.0, 8.0, 4),
+    );
+    check(
+        cout_max,
+        "uc/ZN",
+        (Transition::Rise, 130.05, 21.0, 16.6, 6.0, 1),
+    );
+
+    let sum_min = path(&g, "sum", Analysis::Min);
+    endpoint(sum_min, "ci", 65.8, 45.8, -20.0);
+    check(
+        sum_min,
+        "uq/ZN",
+        (Transition::Rise, 29.2, 19.2, 14.4, 2.0, 1),
+    );
+    check(
+        sum_min,
+        "usum/ZN",
+        (Transition::Fall, 45.8, 16.6, 16.8, 8.0, 1),
+    );
+
+    let cout_min = path(&g, "cout", Analysis::Min);
+    endpoint(cout_min, "ci", 68.7, 48.7, -20.0);
+    check(
+        cout_min,
+        "un1/ZN",
+        (Transition::Fall, 28.0, 18.0, 17.0, 8.0, 4),
+    );
+    check(
+        cout_min,
+        "uc/ZN",
+        (Transition::Rise, 48.7, 20.7, 16.4, 6.0, 1),
+    );
+}

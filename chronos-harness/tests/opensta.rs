@@ -1,0 +1,645 @@
+//! The OpenSTA adapter: the parser over captured and hand-written report text,
+//! the Tcl command file, and the live run (skipped when `sta` is absent).
+
+use chronos_harness::compare::{compare, Tolerance};
+use chronos_harness::fixtures;
+use chronos_harness::opensta::{parse_report, OpenSta, OracleError, ParseError, StaRun};
+use chronos_harness::report::{Analysis, PathPoint, PathReport, TimingReport, Transition};
+use std::path::{Path, PathBuf};
+
+fn captured(name: &str) -> String {
+    std::fs::read_to_string(data_dir().join(format!("{name}.txt")))
+        .unwrap_or_else(|e| panic!("read {name}.txt: {e}"))
+}
+
+fn data_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/opensta")
+}
+
+fn path<'a>(r: &'a TimingReport, endpoint: &str, analysis: Analysis) -> &'a PathReport {
+    r.paths
+        .iter()
+        .find(|p| p.endpoint == endpoint && p.analysis == analysis)
+        .unwrap_or_else(|| panic!("no {analysis} path to {endpoint}"))
+}
+
+fn point<'a>(p: &'a PathReport, pin: &str) -> &'a PathPoint {
+    p.points
+        .iter()
+        .find(|q| q.pin == pin)
+        .unwrap_or_else(|| panic!("no point {pin}"))
+}
+
+fn near(actual: f64, expected: f64) -> bool {
+    (actual - expected).abs() <= 5e-5
+}
+
+fn pins(points: &[PathPoint]) -> Vec<&str> {
+    points.iter().map(|p| p.pin.as_str()).collect()
+}
+
+#[test]
+fn parses_the_captured_inv_chain_report() {
+    let report = parse_report(&captured("inv_chain")).unwrap();
+    assert_eq!(report.design, "inv_chain");
+    assert_eq!(report.clocks.len(), 1);
+    assert_eq!(report.clocks[0].name, "vclk");
+    assert!(near(report.clocks[0].period_ps, 100.0));
+    assert!(report.clocks[0].sources.is_empty());
+    assert_eq!(report.worst_negative_slack_ps, -117.432);
+    assert_eq!(report.total_negative_slack_ps, -117.432);
+
+    let max = path(&report, "out1", Analysis::Max);
+    assert_eq!(max.startpoint, "in1");
+    assert_eq!(max.clock, "vclk");
+    assert_eq!(max.slack_ps, -117.432);
+    assert_eq!(max.arrival_ps, 167.432);
+    assert_eq!(max.required_ps, 50.0);
+    assert_eq!(
+        pins(&max.points),
+        ["in1", "u1/A", "u1/ZN", "u2/A", "u2/ZN", "u3/A", "u3/ZN", "u4/A", "u4/ZN", "out1"]
+    );
+    let u1 = point(max, "u1/ZN");
+    assert_eq!(
+        (
+            u1.transition,
+            u1.arrival_ps,
+            u1.delay_ps,
+            u1.slew_ps,
+            u1.cap_ff,
+            u1.fanout
+        ),
+        (Transition::Fall, 74.6, 24.6, Some(17.0), Some(6.0), Some(1))
+    );
+    let u4 = point(max, "u4/ZN");
+    assert_eq!(
+        (u4.arrival_ps, u4.delay_ps, u4.slew_ps, u4.cap_ff, u4.fanout),
+        (167.432, 37.712, Some(20.256), Some(14.0), Some(1))
+    );
+    assert_eq!(point(max, "u2/A").cap_ff, None);
+    assert!(max.capture_points.is_empty());
+    assert_eq!(max.adjustments.len(), 1);
+    assert_eq!(max.adjustments[0].label, "output external delay");
+    assert_eq!(max.adjustments[0].delay_ps, -50.0);
+
+    let min = path(&report, "out1", Analysis::Min);
+    assert_eq!(
+        (min.slack_ps, min.arrival_ps, min.required_ps),
+        (196.144, 166.144, -30.0)
+    );
+    assert_eq!(point(min, "u1/ZN").delay_ps, 32.8);
+    report.validate().unwrap();
+}
+
+#[test]
+fn counts_the_worst_path_across_clock_groups_once_per_endpoint_and_analysis() {
+    let original = parse_report(&captured("inv_chain")).unwrap();
+    let mut clocks = original.clocks.clone();
+    let mut second_clock = clocks[0].clone();
+    second_clock.name = "second".into();
+    clocks.push(second_clock);
+    let mut paths = original.paths.clone();
+    let mut worse = path(&original, "out1", Analysis::Max).clone();
+    worse.clock = "second".into();
+    worse.required_ps = 40.0;
+    worse.slack_ps = -127.432;
+    paths.push(worse.clone());
+
+    for ordered in [paths.clone(), paths.into_iter().rev().collect()] {
+        let report = TimingReport::from_paths("inv_chain", clocks.clone(), ordered);
+        assert_eq!(report.endpoints.len(), 2);
+        assert_eq!(report.total_negative_slack_ps, -127.432);
+        assert_eq!(report.worst_negative_slack_ps, -127.432);
+        assert_eq!(path(&report, "out1", Analysis::Max), &worse);
+        assert_eq!(path(&report, "out1", Analysis::Min), &original.paths[0]);
+        report.validate().unwrap();
+    }
+}
+
+#[test]
+fn grades_subpicosecond_waveform_changes_by_declared_clock_name() {
+    for name in ["123", "123 slow", "vclk", "Startpoint:"] {
+        let text = captured("inv_chain").replace("vclk", name);
+        let row = text.lines().find(|line| line.starts_with(name)).unwrap();
+        let prefix = row.strip_suffix("50.0000").unwrap();
+        let original = parse_report(&text).unwrap();
+        let modified = parse_report(&text.replace(row, &format!("{prefix}50.0040"))).unwrap();
+        assert_eq!(original.clocks[0].waveform_ps, [0.0, 50.0]);
+        assert_eq!(modified.clocks[0].waveform_ps, [0.0, 50.004]);
+        let differences = compare(
+            &original,
+            &modified,
+            Tolerance {
+                ps: 0.001,
+                ff: 0.001,
+            },
+        );
+        assert_eq!(differences.iter().count(), 1);
+        assert!(matches!(
+            parse_report(&text.replace(row, prefix)),
+            Err(ParseError::Malformed { .. })
+        ));
+    }
+}
+
+#[test]
+fn validates_slack_at_the_precision_of_the_printed_times() {
+    for (arrival, rounded_slack, inconsistent_slack) in [
+        ("162.4818", "192.4819", "192.4820"),
+        ("162.48", "192.49", "192.50"),
+        ("162.48180", "192.48182", "192.48190"),
+    ] {
+        let text = captured("inv_chain").replace("166.1440", arrival);
+        for (slack, valid) in [(rounded_slack, true), (inconsistent_slack, false)] {
+            let report = parse_report(&text.replace("196.1440", slack)).unwrap();
+            let back = TimingReport::from_json(&report.to_json().unwrap()).unwrap();
+            assert_eq!(
+                back.validate().is_ok(),
+                valid,
+                "arrival {arrival}, slack {slack}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_net_or_clock_named_v_is_not_a_transition_marker() {
+    let original = captured("inv_chain");
+    let expected = parse_report(&original).unwrap();
+    assert_eq!(
+        parse_report(&original.replace("n1 (net)", "v (net)")).unwrap(),
+        expected,
+    );
+    let mut expected = expected;
+    expected.clocks[0].name = "v".into();
+    for path in &mut expected.paths {
+        path.clock = "v".into();
+    }
+    assert_eq!(
+        parse_report(&original.replace("vclk", "v")).unwrap(),
+        expected,
+    );
+}
+
+#[test]
+fn a_net_named_like_a_non_finite_number_is_a_net() {
+    let original = captured("inv_chain");
+    let expected = parse_report(&original).unwrap();
+    for name in ["nan", "NaN", "INF", "infinity", "-inf"] {
+        assert_eq!(
+            parse_report(&original.replace("n1 (net)", &format!("{name} (net)"))).unwrap(),
+            expected,
+            "net named {name}",
+        );
+    }
+}
+
+#[test]
+fn a_non_finite_path_column_is_reported_as_malformed() {
+    let text = captured("inv_chain").replace(
+        "20.0000    0.0000   50.0000 v u1/A",
+        "    NaN    0.0000   50.0000 v u1/A",
+    );
+    assert!(matches!(
+        parse_report(&text),
+        Err(ParseError::Malformed { line: 18, .. }),
+    ));
+}
+
+#[test]
+fn parses_the_captured_reg_to_reg_report() {
+    let report = parse_report(&captured("reg_to_reg")).unwrap();
+    assert_eq!(report.clocks.len(), 1);
+    assert_eq!(report.clocks[0].sources, ["clk"]);
+    assert_eq!(report.worst_negative_slack_ps, 0.0);
+    assert_eq!(report.total_negative_slack_ps, 0.0);
+    let slacks: Vec<(&str, Analysis, f64)> = report
+        .endpoints
+        .iter()
+        .map(|e| (e.pin.as_str(), e.analysis, e.slack_ps))
+        .collect();
+    assert_eq!(
+        slacks,
+        [
+            ("dout", Analysis::Min, 81.275),
+            ("dout", Analysis::Max, 25.725),
+            ("ff1/D", Analysis::Min, 22.3),
+            ("ff1/D", Analysis::Max, 59.7),
+            ("ff2/D", Analysis::Min, 68.614),
+            ("ff2/D", Analysis::Max, 11.6325)
+        ]
+    );
+
+    let setup = path(&report, "ff2/D", Analysis::Max);
+    assert_eq!(setup.startpoint, "ff1");
+    assert_eq!((setup.arrival_ps, setup.required_ps), (102.79, 114.4225));
+    assert_eq!(
+        pins(&setup.points),
+        [
+            "clk", "ckbuf1/A", "ckbuf1/Z", "ff1/CK", "ff1/Q", "u1/A", "u1/ZN", "ubuf/A", "ubuf/Z",
+            "ff2/D"
+        ]
+    );
+    assert_eq!(point(setup, "ckbuf1/Z").delay_ps, 22.7);
+    assert_eq!(point(setup, "ff1/Q").delay_ps, 29.275);
+    assert_eq!(point(setup, "ff2/D").slew_ps, Some(15.51));
+    assert_eq!(
+        pins(&setup.capture_points),
+        ["clk", "ckbuf2/A", "ckbuf2/Z", "ff2/CK"]
+    );
+    let capture = setup
+        .capture_points
+        .iter()
+        .find(|q| q.pin == "ckbuf2/Z")
+        .unwrap();
+    assert_eq!(
+        (
+            capture.arrival_ps,
+            capture.delay_ps,
+            capture.slew_ps,
+            capture.cap_ff
+        ),
+        (126.3, 26.3, Some(19.25), Some(10.5))
+    );
+    assert_eq!(setup.adjustments.len(), 1);
+    assert_eq!(setup.adjustments[0].label, "library setup time");
+    assert_eq!(setup.adjustments[0].delay_ps, -11.8775);
+
+    let hold = path(&report, "ff2/D", Analysis::Min);
+    assert_eq!((hold.arrival_ps, hold.required_ps), (98.465, 29.851));
+    assert_eq!(hold.adjustments[0].label, "library hold time");
+    assert_eq!(hold.adjustments[0].delay_ps, 3.551);
+    assert_eq!(hold.capture_points.len(), 4);
+    report.validate().unwrap();
+}
+
+#[test]
+fn parses_the_captured_comb_mux_adder_report() {
+    let report = parse_report(&captured("comb_mux_adder")).unwrap();
+    assert_eq!(report.worst_negative_slack_ps, -106.2);
+    assert_eq!(report.total_negative_slack_ps, -196.25);
+    let sum = path(&report, "sum", Analysis::Max);
+    assert_eq!(sum.startpoint, "sel");
+    assert_eq!((sum.arrival_ps, sum.required_ps), (146.2, 40.0));
+    assert_eq!(
+        pins(&sum.points),
+        [
+            "sel", "umux/S", "umux/Z", "ubuf/A", "ubuf/Z", "un1/A", "un1/ZN", "uq/B", "uq/ZN",
+            "usum/B", "usum/ZN", "sum"
+        ]
+    );
+    assert_eq!(point(sum, "umux/Z").delay_ps, 28.2);
+    assert_eq!(point(sum, "un1/ZN").slew_ps, Some(18.0));
+    let cout = path(&report, "cout", Analysis::Min);
+    assert_eq!(
+        (cout.startpoint.as_str(), cout.arrival_ps, cout.required_ps),
+        ("ci", 48.7, -20.0)
+    );
+    report.validate().unwrap();
+}
+
+const SIMPLE_PATHS: &str = "\
+Startpoint: in1 (input port clocked by vclk)
+Endpoint: out1 (output port clocked by capture_clk)
+Path Group: io
+Path Type: max
+
+  Delay    Time   Description
+---------------------------------------------------------
+   0.00    0.00   clock vclk (rise edge)
+   0.00    0.00   clock network delay (ideal)
+   1.00    1.00 ^ input external delay
+   0.00    1.00 ^ in1 (in)
+  -0.25    0.75 ^ u1/Z (BUF)
+                                 wire (net)
+   6.25    7.00 v u2/ZN (INV)
+   0.00    7.00 v out1 (out)
+          7.00   data arrival time
+
+  10.00   10.00   clock capture_clk (rise edge)
+   0.00   10.00   clock network delay (ideal)
+   0.00   10.00   clock reconvergence pessimism
+  -2.00    8.00   clock uncertainty
+  -1.00    7.00   output external delay
+           7.00   data required time
+---------------------------------------------------------
+           7.00   data required time
+          -7.00   data arrival time
+---------------------------------------------------------
+           0.00   slack (MET)
+
+
+Startpoint: in1 (input port clocked by vclk)
+Endpoint: out1 (output port clocked by capture_clk)
+Path Group: io
+Path Type: min
+
+  Delay    Time   Description
+---------------------------------------------------------
+   0.00    0.00   clock vclk (rise edge)
+   0.00    0.00   clock network delay (ideal)
+   1.00    1.00 v input external delay
+   0.00    1.00 v in1 (in)
+  -0.25    0.75 v u1/Z (BUF)
+   6.25    7.00 ^ u2/ZN (INV)
+   0.00    7.00 ^ out1 (out)
+          7.00   data arrival time
+
+   0.00    0.00   clock capture_clk (rise edge)
+   0.00    0.00   clock network delay (ideal)
+   2.00    2.00   clock uncertainty
+  -3.00   -1.00   output external delay
+          -1.00   data required time
+---------------------------------------------------------
+          -1.00   data required time
+          -7.00   data arrival time
+---------------------------------------------------------
+           8.00   slack (MET)
+";
+
+#[test]
+fn parses_a_hand_written_path_without_fanout_cap_and_slew_columns() {
+    let report = parse_report(SIMPLE_PATHS).unwrap();
+    assert!(report.clocks.is_empty());
+    let max = path(&report, "out1", Analysis::Max);
+    assert_eq!(pins(&max.points), ["in1", "u1/Z", "u2/ZN", "out1"]);
+    let u2 = point(max, "u2/ZN");
+    assert_eq!(
+        (u2.arrival_ps, u2.delay_ps, u2.slew_ps, u2.cap_ff, u2.fanout),
+        (7.0, 6.25, None, None, None)
+    );
+    assert_eq!(
+        (max.slack_ps, max.arrival_ps, max.required_ps),
+        (0.0, 7.0, 7.0)
+    );
+    let min = path(&report, "out1", Analysis::Min);
+    assert_eq!((min.slack_ps, min.required_ps), (8.0, -1.0));
+    assert_eq!(point(min, "u2/ZN").transition, Transition::Rise);
+    report.validate().unwrap();
+}
+
+#[test]
+fn changing_only_the_capture_clock_in_a_custom_group_changes_the_grade() {
+    let original = parse_report(SIMPLE_PATHS).unwrap();
+    let changed = parse_report(&SIMPLE_PATHS.replace("capture_clk", "vclk")).unwrap();
+    let unannotated = SIMPLE_PATHS.replace("output port clocked by capture_clk", "output port");
+    assert_eq!(parse_report(&unannotated).unwrap(), original);
+
+    original.validate().unwrap();
+    changed.validate().unwrap();
+
+    let diffs = compare(
+        &original,
+        &changed,
+        Tolerance {
+            ps: 0.001,
+            ff: 0.001,
+        },
+    );
+    assert_eq!(diffs.iter().count(), 2);
+    for analysis in [Analysis::Min, Analysis::Max] {
+        assert_eq!(path(&original, "out1", analysis).clock, "capture_clk");
+        assert_eq!(path(&changed, "out1", analysis).clock, "vclk");
+    }
+}
+
+#[test]
+fn validates_a_signed_arc_delay_that_decreases_arrival() {
+    let report = parse_report(SIMPLE_PATHS).unwrap();
+    let p = path(&report, "out1", Analysis::Max);
+    let z = point(p, "u1/Z");
+    assert_eq!(point(p, "in1").arrival_ps, 1.0);
+    assert_eq!((z.delay_ps, z.arrival_ps), (-0.25, 0.75));
+    report.validate().unwrap();
+}
+
+#[test]
+fn retains_signed_clock_uncertainty_in_the_required_time_breakdown() {
+    let report = parse_report(SIMPLE_PATHS).unwrap();
+    for (analysis, uncertainty, external_delay) in
+        [(Analysis::Min, 2.0, -3.0), (Analysis::Max, -2.0, -1.0)]
+    {
+        let terms = &path(&report, "out1", analysis).adjustments;
+        assert_eq!(terms.len(), 2);
+        assert_eq!(
+            (terms[0].label.as_str(), terms[0].delay_ps),
+            ("clock uncertainty", uncertainty)
+        );
+        assert_eq!(
+            (terms[1].label.as_str(), terms[1].delay_ps),
+            ("output external delay", external_delay)
+        );
+    }
+}
+
+#[test]
+fn rejects_a_report_truncated_before_its_last_slack() {
+    let text = captured("inv_chain");
+    let (truncated, _) = text.rsplit_once("-117.4320   slack (VIOLATED)").unwrap();
+    assert_eq!(
+        parse_report(truncated),
+        Err(ParseError::Incomplete { what: "slack" })
+    );
+}
+
+#[test]
+fn rejects_a_path_without_its_endpoint_pin_row() {
+    // Drop only the endpoint, then all launch pin rows. Neither path can be graded.
+    let missing_endpoint = SIMPLE_PATHS
+        .lines()
+        .filter(|line| !line.ends_with("(out)"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let missing_points = SIMPLE_PATHS
+        .lines()
+        .filter(|line| !line.contains(" ^ ") && !line.contains(" v "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for text in [missing_endpoint, missing_points] {
+        assert_eq!(
+            parse_report(&text),
+            Err(ParseError::Incomplete {
+                what: "endpoint pin"
+            })
+        );
+    }
+}
+
+#[test]
+fn output_without_any_path_is_an_error() {
+    let err = parse_report("Warning 123: something harmless\n\n").unwrap_err();
+    assert!(matches!(err, ParseError::NoPaths));
+    let err = parse_report("").unwrap_err();
+    assert!(matches!(err, ParseError::NoPaths));
+}
+
+#[test]
+fn a_line_that_does_not_parse_is_reported_with_its_number() {
+    let text = captured("inv_chain").replacen("     1    2.0000", "   abc    2.0000", 1);
+    let err = parse_report(&text).unwrap_err();
+    assert!(
+        matches!(err, ParseError::Malformed { line: 16, .. }),
+        "{err}"
+    );
+}
+
+#[test]
+fn the_command_file_loads_the_design_and_asks_for_a_parseable_report() {
+    let run = StaRun::new("inv_chain")
+        .liberty("cell models.lib")
+        .verilog("netlist$1.v")
+        .sdc("constraints[1].sdc");
+    let tcl = run.command_file();
+    assert!(tcl.contains(r#"read_liberty "cell models.lib""#));
+    assert!(tcl.contains(r#"read_verilog "netlist\$1.v""#));
+    assert!(tcl.contains("link_design $top"));
+    assert!(tcl.contains(r#"read_sdc "constraints\[1].sdc""#));
+    assert!(tcl.contains("set_cmd_units -time ps -capacitance fF"));
+    assert!(tcl.contains("report_checks -path_delay min_max -format full_clock_expanded"));
+    assert!(tcl.contains("-no_line_splits"));
+}
+
+#[test]
+fn the_command_file_preserves_the_literal_module_name_and_clock_precision() {
+    let tcl = StaRun::new("chip$impl").digits(5).command_file();
+    assert!(tcl.lines().any(|line| line == r#"set top "chip\$impl""#));
+    assert!(tcl
+        .lines()
+        .any(|line| line == r#"puts "CHRONOS_DESIGN\t$top""#));
+    assert!(tcl.lines().any(|line| line == "link_design $top"));
+    let (before_clock_table, path_report) = tcl.split_once("report_clock_properties").unwrap();
+    assert!(before_clock_table
+        .lines()
+        .any(|line| line == "set sta_report_default_digits 5"));
+    assert!(path_report.contains("-digits 5"));
+}
+
+#[test]
+fn the_binary_is_looked_up_from_the_environment() {
+    let missing = Path::new("/nonexistent/sta-for-the-test");
+    assert!(matches!(
+        OpenSta::from_env(Some(missing.as_os_str()), None),
+        Err(OracleError::NotFound(_))
+    ));
+    let here = std::env::current_exe().unwrap();
+    assert!(matches!(
+        OpenSta::from_env(Some(here.as_os_str()), None),
+        Ok(Some(_))
+    ));
+    let dir = std::env::temp_dir();
+    for bin in [None, Some(std::ffi::OsStr::new(""))] {
+        assert!(OpenSta::from_env(bin, Some(dir.as_os_str()))
+            .unwrap()
+            .is_none());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stand_in_uses_caller_relative_paths_and_reports_diagnostics_from_both_streams() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Path::new("target").join(format!("chronos-harness-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stand_in = dir.join("sta");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+for command in read_liberty read_verilog read_sdc; do
+    input=$(sed -n "s/^${{command}} \"\(.*\)\"$/\1/p" "$4")
+    test -r "$input"
+done
+printf '%s\n' 'Warning stdout diagnostic' 'Error stdout diagnostic'
+printf '%s\n' 'Warning stderr diagnostic' 'Error stderr diagnostic' >&2
+exec cat '{}'
+"#,
+        data_dir().join("inv_chain.txt").display(),
+    );
+    std::fs::write(&stand_in, script).unwrap();
+    std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let on_path = OpenSta::from_env(Some(std::ffi::OsStr::new("")), Some(dir.as_os_str()))
+        .unwrap()
+        .unwrap();
+    let sta = OpenSta::from_env(Some(stand_in.as_os_str()), None)
+        .unwrap()
+        .unwrap();
+    let run = StaRun::new("inv_chain")
+        .liberty("../fixtures/chronos_test_stdcells.lib")
+        .verilog("../fixtures/inv_chain/inv_chain.v")
+        .sdc("../fixtures/inv_chain/inv_chain.sdc");
+    let out = sta.report(&run);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(on_path.path(), stand_in);
+    let out = out.unwrap();
+    assert_eq!(out.report, parse_report(&captured("inv_chain")).unwrap());
+    assert_eq!(
+        out.errors,
+        ["Error stdout diagnostic", "Error stderr diagnostic"]
+    );
+    assert_eq!(
+        out.warnings,
+        ["Warning stdout diagnostic", "Warning stderr diagnostic"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stand_in_runs_in_the_caller_directory_and_failures_carry_stdout() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Path::new("target").join(format!("chronos-harness-cwd-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stand_in = dir.join("sta");
+    // `source delays.sdc` inside an SDC resolves against the working
+    // directory, so the child must start where the caller is. This crate's
+    // manifest is in that directory under `cargo test`.
+    let script = "#!/bin/sh\nif test -r Cargo.toml; then\n  echo 'couldn'\\''t read file \"delays.sdc\": no such file or directory'\n  exit 3\nfi\necho 'wrong working directory'\nexit 4\n";
+    std::fs::write(&stand_in, script).unwrap();
+    std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let sta = OpenSta::from_path(&stand_in);
+    let run = StaRun::new("inv_chain")
+        .liberty("../fixtures/chronos_test_stdcells.lib")
+        .verilog("../fixtures/inv_chain/inv_chain.v")
+        .sdc("../fixtures/inv_chain/inv_chain.sdc");
+    let err = sta.report(&run);
+    let _ = std::fs::remove_dir_all(&dir);
+    let message = err.expect_err("the stand-in exits nonzero").to_string();
+    assert!(
+        message.contains("delays.sdc"),
+        "ran outside the caller directory or lost stdout: {message}"
+    );
+}
+
+#[test]
+fn the_live_oracle_report_matches_the_golden_reports() {
+    let Some(sta) = OpenSta::discover().unwrap() else {
+        eprintln!(
+            "skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH to run the oracle"
+        );
+        return;
+    };
+    eprintln!("running oracle {}", sta.path().display());
+    for fixture in fixtures::ALL {
+        let run = StaRun::new(fixture.top())
+            .liberty(fixtures::cells())
+            .verilog(fixture.verilog())
+            .sdc(fixture.sdc());
+        let out = sta
+            .report(&run)
+            .unwrap_or_else(|e| panic!("{}: {e}", fixture.name));
+        assert!(out.errors.is_empty(), "{}: {:?}", fixture.name, out.errors);
+        out.report
+            .validate()
+            .unwrap_or_else(|e| panic!("{}: {e}", fixture.name));
+        let golden =
+            TimingReport::from_json(&std::fs::read_to_string(fixture.golden()).unwrap()).unwrap();
+        let diffs = compare(
+            &out.report,
+            &golden,
+            Tolerance {
+                ps: 0.001,
+                ff: 0.001,
+            },
+        );
+        assert!(diffs.is_empty(), "{}: {diffs}", fixture.name);
+    }
+}

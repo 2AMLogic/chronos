@@ -1,0 +1,340 @@
+//! The JSON timing report schema.
+//!
+//! One [`TimingReport`] is what the engine emits for a design, what the
+//! golden expectation next to each fixture holds, and what the OpenSTA
+//! adapter parses out of the oracle's text report, so that any two of them
+//! can be compared with [`crate::compare`].
+//!
+//! Field order is deterministic: every struct serializes its fields in
+//! declaration order and every list is a `Vec`, never a map, so the same
+//! report always produces the same JSON text. Times are picoseconds and
+//! capacitances femtofarads, whatever units the source used.
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+pub(crate) const DEFAULT_TIME_DIGITS: u32 = 4;
+
+fn default_time_digits() -> u32 {
+    DEFAULT_TIME_DIGITS
+}
+
+fn has_default_time_digits(digits: &u32) -> bool {
+    *digits == DEFAULT_TIME_DIGITS
+}
+
+/// Signal edge at a pin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Transition {
+    /// Logic 0 to 1.
+    Rise,
+    /// Logic 1 to 0.
+    Fall,
+}
+
+impl Transition {
+    /// The character OpenSTA prints in front of a rising or falling pin:
+    /// `^` for rise, `v` for fall.
+    pub fn from_report_marker(marker: &str) -> Option<Self> {
+        match marker {
+            "^" => Some(Self::Rise),
+            "v" => Some(Self::Fall),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Transition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Rise => "rise",
+            Self::Fall => "fall",
+        })
+    }
+}
+
+/// The delay flavour a path is timed with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Analysis {
+    /// Earliest arrivals: the hold (min-delay) analysis.
+    Min,
+    /// Latest arrivals: the setup (max-delay) analysis.
+    Max,
+}
+
+impl Analysis {
+    /// Slack sign convention: a path passes when its slack is not negative.
+    pub fn slack(&self, arrival_ps: f64, required_ps: f64) -> f64 {
+        match self {
+            Self::Min => arrival_ps - required_ps,
+            Self::Max => required_ps - arrival_ps,
+        }
+    }
+}
+
+impl fmt::Display for Analysis {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Min => "min",
+            Self::Max => "max",
+        })
+    }
+}
+
+/// A clock of the design.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Clock {
+    /// Name given by `create_clock`.
+    pub name: String,
+    /// Period in ps.
+    pub period_ps: f64,
+    /// Edge times of the first period in ps: a rising edge followed by a
+    /// falling edge for a clock with a 50 % duty cycle.
+    pub waveform_ps: Vec<f64>,
+    /// Input ports the clock is defined on. Empty for a virtual clock.
+    pub sources: Vec<String>,
+}
+
+/// One pin along a reported path.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PathPoint {
+    /// Hierarchical pin name as written in the netlist, for example `u1/ZN`
+    /// or `in1`.
+    pub pin: String,
+    /// Edge of the signal at the pin.
+    pub transition: Transition,
+    /// Arrival time at the pin in ps.
+    pub arrival_ps: f64,
+    /// Signed delay in ps of the arc that produced this edge. Zero for the first pin
+    /// of a path and for a pin that only receives a net.
+    pub delay_ps: f64,
+    /// Slew at the pin in ps.
+    pub slew_ps: Option<f64>,
+    /// Total capacitance in fF of the net the pin drives, if it drives one.
+    pub cap_ff: Option<f64>,
+    /// Number of load pins on the net the pin drives, if it drives one.
+    pub fanout: Option<u32>,
+}
+
+/// A term added to the clock edge time to turn it into a required time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Adjustment {
+    /// What the term is, in the wording of the report: `library setup time`,
+    /// `output external delay`, ...
+    pub label: String,
+    /// The term in ps, with its sign.
+    pub delay_ps: f64,
+}
+
+/// The worst path to one endpoint under one analysis.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PathReport {
+    /// Analysis the path was timed with.
+    pub analysis: Analysis,
+    /// Where the path starts: an input port, or the instance name of the
+    /// launching flip-flop.
+    pub startpoint: String,
+    /// Pin of the endpoint: an output port or the data pin of a flip-flop.
+    pub endpoint: String,
+    /// Capture clock name, or an empty string for a path without a capture clock.
+    pub clock: String,
+    /// Slack in ps; negative when the check fails.
+    pub slack_ps: f64,
+    /// Data arrival time in ps.
+    pub arrival_ps: f64,
+    /// Data required time in ps.
+    pub required_ps: f64,
+    /// Pins from the startpoint to the endpoint. For a path launched by a
+    /// flip-flop, the clock network pins leading to its clock pin come first.
+    pub points: Vec<PathPoint>,
+    /// Pins of the capture clock network, when the endpoint is a flip-flop
+    /// or the clock tree is expanded.
+    pub capture_points: Vec<PathPoint>,
+    /// Terms between the capture clock edge and the required time.
+    pub adjustments: Vec<Adjustment>,
+}
+
+impl PathReport {
+    /// Slack recomputed from arrival and required time.
+    pub fn slack_from_times(&self) -> f64 {
+        self.analysis.slack(self.arrival_ps, self.required_ps)
+    }
+}
+
+/// The result of one check: the worst path to a pin under one analysis.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Endpoint {
+    /// Pin checked: an output port or the data pin of a flip-flop.
+    pub pin: String,
+    /// Analysis the check belongs to.
+    pub analysis: Analysis,
+    /// Slack in ps; negative when the check fails.
+    pub slack_ps: f64,
+    /// Data arrival time in ps.
+    pub arrival_ps: f64,
+    /// Data required time in ps.
+    pub required_ps: f64,
+}
+
+/// The timing report of one design at one corner.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimingReport {
+    /// Name of the top-level module.
+    pub design: String,
+    /// Clocks, sorted by name.
+    pub clocks: Vec<Clock>,
+    /// One entry per checked pin and analysis, sorted by pin then analysis.
+    pub endpoints: Vec<Endpoint>,
+    /// Worst slack over all endpoints, or zero when none is negative.
+    pub worst_negative_slack_ps: f64,
+    /// Sum of the negative slacks over all endpoints, or zero when none is
+    /// negative.
+    pub total_negative_slack_ps: f64,
+    /// The worst path of every endpoint, in the order of `endpoints`.
+    pub paths: Vec<PathReport>,
+    /// Decimal places in the reported times. Older reports use the oracle's
+    /// default of four. Used only to validate independently rounded slack.
+    #[serde(
+        default = "default_time_digits",
+        skip_serializing_if = "has_default_time_digits"
+    )]
+    pub time_digits: u32,
+}
+
+impl TimingReport {
+    /// Keeps the least-slack path to each (pin, analysis) across clock groups.
+    /// The endpoints and the two slack totals are derived from those paths.
+    pub fn from_paths(
+        design: impl Into<String>,
+        clocks: Vec<Clock>,
+        paths: Vec<PathReport>,
+    ) -> Self {
+        let mut clocks = clocks;
+        clocks.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut paths = paths;
+        paths.sort_by(|a, b| {
+            a.endpoint
+                .cmp(&b.endpoint)
+                .then(a.analysis.cmp(&b.analysis))
+                .then_with(|| a.slack_ps.total_cmp(&b.slack_ps))
+                .then_with(|| a.clock.cmp(&b.clock))
+        });
+        paths.dedup_by(|a, b| a.endpoint == b.endpoint && a.analysis == b.analysis);
+        let endpoints = paths
+            .iter()
+            .map(|p| Endpoint {
+                pin: p.endpoint.clone(),
+                analysis: p.analysis,
+                slack_ps: p.slack_ps,
+                arrival_ps: p.arrival_ps,
+                required_ps: p.required_ps,
+            })
+            .collect::<Vec<_>>();
+        let (worst_negative_slack_ps, total_negative_slack_ps) = slack_totals(&endpoints);
+        Self {
+            design: design.into(),
+            clocks,
+            endpoints,
+            worst_negative_slack_ps,
+            total_negative_slack_ps,
+            paths,
+            time_digits: DEFAULT_TIME_DIGITS,
+        }
+    }
+
+    /// Checks that the report agrees with itself: one path per endpoint, the
+    /// slack totals recomputed from the endpoints, and every path slack equal
+    /// to what its arrival and required times imply.
+    pub fn validate(&self) -> Result<(), String> {
+        // Arrival, required time and slack can each be rounded by half a unit
+        // in the last printed place. Endpoint copies and totals stay strict.
+        let slack_roundoff = 1.5 * 10.0_f64.powf(-f64::from(self.time_digits));
+        if self.paths.len() != self.endpoints.len() {
+            return Err(format!(
+                "{} endpoint(s) but {} path(s)",
+                self.endpoints.len(),
+                self.paths.len()
+            ));
+        }
+        for (e, p) in self.endpoints.iter().zip(&self.paths) {
+            if e.pin != p.endpoint || e.analysis != p.analysis {
+                return Err(format!(
+                    "endpoint {}/{} does not match path to {}/{}",
+                    e.pin, e.analysis, p.endpoint, p.analysis
+                ));
+            }
+            if !close(e.slack_ps, p.slack_ps)
+                || !close(e.arrival_ps, p.arrival_ps)
+                || !close(e.required_ps, p.required_ps)
+            {
+                return Err(format!(
+                    "endpoint {} {} disagrees with its path",
+                    e.pin, e.analysis
+                ));
+            }
+            // At higher print precision the oracle's single-precision timing
+            // arithmetic is visible as well (even before decimal rounding).
+            let binary_roundoff = f64::from(f32::EPSILON)
+                * p.arrival_ps
+                    .abs()
+                    .max(p.required_ps.abs())
+                    .max(p.slack_ps.abs());
+            let slack_consistent =
+                (p.slack_ps - p.slack_from_times()).abs() <= slack_roundoff + binary_roundoff;
+            if !slack_consistent {
+                return Err(format!(
+                    "path to {} {}: slack {} but arrival {} and required {} give {}",
+                    p.endpoint,
+                    p.analysis,
+                    p.slack_ps,
+                    p.arrival_ps,
+                    p.required_ps,
+                    p.slack_from_times()
+                ));
+            }
+        }
+        let (worst, total) = slack_totals(&self.endpoints);
+        if !close(worst, self.worst_negative_slack_ps)
+            || !close(total, self.total_negative_slack_ps)
+        {
+            return Err("slack totals disagree with the endpoints".to_string());
+        }
+        for pair in self.endpoints.windows(2) {
+            let ordered = pair[0].pin < pair[1].pin
+                || (pair[0].pin == pair[1].pin && pair[0].analysis < pair[1].analysis);
+            if !ordered {
+                return Err("endpoints are not sorted by pin and analysis".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// Serializes to pretty JSON with a deterministic field order.
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    /// Reads a report from JSON.
+    pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(text)
+    }
+}
+
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-6
+}
+
+/// The worst (capped at zero) and the total negative slack in ps.
+pub fn slack_totals(endpoints: &[Endpoint]) -> (f64, f64) {
+    let mut worst = 0.0_f64;
+    let mut total = 0.0_f64;
+    for e in endpoints {
+        if e.slack_ps < 0.0 {
+            worst = worst.min(e.slack_ps);
+            total += e.slack_ps;
+        }
+    }
+    (worst, total)
+}
