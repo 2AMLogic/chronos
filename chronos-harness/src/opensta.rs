@@ -172,10 +172,10 @@ fn tcl_word(value: &str) -> String {
 pub struct OracleOutput {
     /// The parsed timing report.
     pub report: TimingReport,
-    /// `Error` lines the tool printed; a report from a run with errors is
-    /// not to be trusted.
+    /// Diagnostic records the tool printed that begin with the word `Error`;
+    /// a report from a run with errors is not to be trusted.
     pub errors: Vec<String>,
-    /// `Warning` lines the tool printed.
+    /// Diagnostic records the tool printed that begin with the word `Warning`.
     pub warnings: Vec<String>,
 }
 
@@ -324,13 +324,23 @@ fn diagnostics<'a>(lines: impl Iterator<Item = &'a str>) -> (Vec<String>, Vec<St
     let mut warnings = Vec::new();
     for line in lines {
         let line = line.trim();
-        if line.starts_with("Error") {
+        // A diagnostic record starts with its kind as a word of its own. A
+        // report line that merely starts with a clock or net named `ErrorClk`
+        // is not one.
+        if is_diagnostic(line, "Error") {
             errors.push(line.to_string());
-        } else if line.starts_with("Warning") {
+        } else if is_diagnostic(line, "Warning") {
             warnings.push(line.to_string());
         }
     }
     (errors, warnings)
+}
+
+/// True when `line` begins with `kind` as a whole word, as a diagnostic
+/// record of that kind does.
+fn is_diagnostic(line: &str, kind: &str) -> bool {
+    line.strip_prefix(kind)
+        .is_some_and(|rest| rest.starts_with(|c: char| !c.is_alphanumeric() && c != '_'))
 }
 
 const DESIGN_LINE: &str = "CHRONOS_DESIGN\t";
@@ -419,7 +429,7 @@ pub fn parse_report(text: &str) -> Result<TimingReport, ParseError> {
             } else if is_column_header(line) {
                 builder.set_columns(raw);
             } else if let Some(step) =
-                step(raw, builder.transition_slot).map_err(|_| malformed(line_number, line))?
+                step(raw, &builder.layout).map_err(|_| malformed(line_number, line))?
             {
                 // report_checks uses one fixed-point format for all paths.
                 // Keep the trailing-zero precision before losing it in f64.
@@ -469,7 +479,8 @@ fn before_parenthesis(text: &str) -> String {
 }
 
 /// Reads a row of the clock table: a name followed by its period and waveform
-/// edges. False when the line is not such a row.
+/// edges. The row carries the resolved period, which the marker of a
+/// generated clock lacks. False when the line is not such a row.
 fn parse_clock_row(line: &str, clocks: &mut Vec<Clock>) -> Result<bool, ()> {
     // Use the declared name in full, including numeric names and whitespace.
     let known = clocks
@@ -486,14 +497,22 @@ fn parse_clock_row(line: &str, clocks: &mut Vec<Clock>) -> Result<bool, ()> {
     else {
         return Ok(false);
     };
-    let mut numbers = values
-        .split_whitespace()
-        .map_while(|f| f.parse::<f64>().ok());
-    let Some(period_ps) = numbers.next() else {
+    let mut numbers = Vec::new();
+    for field in values.split_whitespace() {
+        match field.parse::<f64>() {
+            Ok(number) => numbers.push(number),
+            // The fields have a fixed width, so an edge that fills its field
+            // touches the next one.
+            Err(_) => match touching_numbers(field) {
+                Some(touching) => numbers.extend(touching),
+                None => break,
+            },
+        }
+    }
+    let Some((period_ps, waveform_ps)) = numbers.split_first() else {
         // The first Startpoint line may follow the last row without a blank.
         return Ok(false);
     };
-    let waveform_ps: Vec<_> = numbers.collect();
     if !period_ps.is_finite()
         || waveform_ps.len() < 2
         || waveform_ps.iter().any(|edge| !edge.is_finite())
@@ -501,16 +520,66 @@ fn parse_clock_row(line: &str, clocks: &mut Vec<Clock>) -> Result<bool, ()> {
         return if known.is_some() { Err(()) } else { Ok(false) };
     }
     match known {
-        Some(clock) => clock.waveform_ps = waveform_ps,
+        Some(clock) => {
+            clock.period_ps = *period_ps;
+            clock.waveform_ps = waveform_ps.to_vec();
+        }
         // Standalone reports may have a table without CHRONOS_CLOCK markers.
         None => clocks.push(Clock {
             name: name.to_owned(),
-            period_ps,
-            waveform_ps,
+            period_ps: *period_ps,
+            waveform_ps: waveform_ps.to_vec(),
             sources: Vec::new(),
         }),
     }
     Ok(true)
+}
+
+/// The numbers in one whitespace-delimited word of the clock table. Its
+/// fields have a fixed width, so an edge that fills its field touches the
+/// next one. They all print the same number of decimals, which is where
+/// each one ends. None when the word is not entirely numbers.
+fn touching_numbers(word: &str) -> Option<Vec<f64>> {
+    let decimals = trailing_decimals(word);
+    let mut rest = word;
+    let mut numbers = Vec::new();
+    while let Some((value, len)) = take_fixed_point(rest, decimals) {
+        numbers.push(value);
+        rest = &rest[len..];
+    }
+    (rest.is_empty() && numbers.len() > 1).then_some(numbers)
+}
+
+/// The number of decimal places the last number of `text` prints with. The
+/// numbers of a row all print the same number, and only the last one ends
+/// cleanly when they touch.
+fn trailing_decimals(text: &str) -> usize {
+    text.rsplit_once('.').map_or(0, |(_, fraction)| {
+        fraction.bytes().take_while(|b| b.is_ascii_digit()).count()
+    })
+}
+
+/// The number at the start of `text` that prints with `decimals` places,
+/// with its length in bytes.
+fn take_fixed_point(text: &str, decimals: usize) -> Option<(f64, usize)> {
+    let unsigned = text.strip_prefix('-').unwrap_or(text);
+    let integral = unsigned.bytes().take_while(|b| b.is_ascii_digit()).count();
+    let point = if decimals == 0 {
+        0
+    } else {
+        let digits = unsigned[integral..]
+            .strip_prefix('.')?
+            .bytes()
+            .take(decimals)
+            .filter(|b| b.is_ascii_digit())
+            .count();
+        (digits == decimals).then_some(1 + decimals)?
+    };
+    if integral == 0 {
+        return None;
+    }
+    let len = text.len() - unsigned.len() + integral + point;
+    Some((text[..len].parse().ok()?, len))
 }
 
 fn is_separator(line: &str) -> bool {
@@ -546,22 +615,49 @@ impl Step {
     }
 }
 
-fn step(line: &str, transition_slot: Option<usize>) -> Result<Option<Step>, ()> {
+fn step(line: &str, layout: &Layout) -> Result<Option<Step>, ()> {
     let mut fields = line.split_whitespace().peekable();
     let mut numbers = Vec::new();
-    while let Some(value) = fields.peek().and_then(|word| word.parse::<f64>().ok()) {
-        if !value.is_finite() {
-            // A net named `nan` or `inf` prints as `nan (net)`; any other
-            // non-finite value is a malformed timing column.
-            let mut rest = fields.clone().skip(1);
-            if rest.next() == Some("(net)") && rest.next().is_none() {
+    let mut consumed = 0;
+    // A value that fills its fixed-width field touches the next one, so the
+    // numbers of the row are then read by column instead.
+    let mut touching = false;
+    while let Some(word) = fields.peek().copied() {
+        match word.parse::<f64>() {
+            Ok(value) if value.is_finite() => numbers.push(value),
+            Ok(_) => {
+                // A net named `nan` or `inf` prints as `nan (net)`; any other
+                // non-finite value is a malformed timing column.
+                let mut after = fields.clone().skip(1);
+                if after.next() == Some("(net)") && after.next().is_none() {
+                    break;
+                }
+                return Err(());
+            }
+            Err(_) => {
+                touching = is_number_run(word);
                 break;
             }
-            return Err(());
         }
-        numbers.push(value);
         fields.next();
+        consumed += 1;
     }
+    // The fanout is an integer, so one that touches the capacitance still
+    // reads as a single number, one that spans the two columns.
+    if layout.columns.first() == Some(&"Fanout") && !numbers.is_empty() {
+        touching |= line.split_whitespace().next().is_some_and(|word| {
+            let start = line.len() - line.trim_start().len();
+            start < layout.ends[0] && start + word.len() > layout.ends[0]
+        });
+    }
+    if touching {
+        let block = number_block(line);
+        if let Some(by_column) = column_numbers(block, layout) {
+            numbers = by_column;
+            consumed = block.split_whitespace().count();
+        }
+    }
+    let mut fields = line.split_whitespace().skip(consumed).peekable();
     let marker = fields
         .peek()
         .and_then(|word| Transition::from_report_marker(word));
@@ -573,7 +669,9 @@ fn step(line: &str, transition_slot: Option<usize>) -> Result<Option<Step>, ()> 
         // A transition in the table's marker column after an invalid numeric
         // field still identifies a malformed timing row.
         _ if matches!(
-            transition_slot.and_then(|start| line.get(start..start + 3)),
+            layout
+                .transition_slot
+                .and_then(|start| line.get(start..start + 3)),
             Some(" ^ " | " v ")
         ) =>
         {
@@ -591,11 +689,83 @@ fn step(line: &str, transition_slot: Option<usize>) -> Result<Option<Step>, ()> 
     )
 }
 
+/// The numbers of a path row, each read from the column it starts in. A
+/// column ends where its name in the header does, and a number longer than
+/// its column pushes the following ones to the right. None when the text is
+/// not such a row.
+fn column_numbers(block: &str, layout: &Layout) -> Option<Vec<f64>> {
+    let decimals = trailing_decimals(block);
+    let mut numbers = Vec::new();
+    let mut at = 0;
+    let mut shift = 0;
+    for (column, &end) in layout.ends.iter().enumerate() {
+        let rest = &block[at..];
+        let start = at + rest.len() - rest.trim_start().len();
+        let end = end + shift;
+        if start == block.len() {
+            break;
+        }
+        if start < end {
+            let (value, len) = if layout.columns[column] == "Fanout" {
+                // The fanout is an integer, right-aligned in its column.
+                let end = end.min(block.len());
+                (block[start..end].parse().ok()?, end - start)
+            } else {
+                take_fixed_point(&block[start..], decimals)?
+            };
+            numbers.push(value);
+            shift += (start + len).saturating_sub(end);
+            at = start + len;
+        }
+    }
+    (block[at..].trim().is_empty() && !numbers.is_empty()).then_some(numbers)
+}
+
+/// The start of `line` up to the last character that can belong to a number,
+/// a digit, a decimal point or a minus sign, with the spaces in between.
+fn number_block(line: &str) -> &str {
+    let end = line
+        .bytes()
+        .take_while(|b| matches!(*b, b' ' | b'.' | b'-' | b'0'..=b'9'))
+        .count();
+    &line[..end]
+}
+
+/// True when every character of `word` can belong to a number.
+fn is_number_run(word: &str) -> bool {
+    word.bytes().all(|b| matches!(b, b'.' | b'-' | b'0'..=b'9'))
+}
+
+/// The whitespace-separated words of `text`, each with where it ends, in
+/// bytes from the start of the text.
+fn word_ends(text: &str) -> impl Iterator<Item = (&str, usize)> + '_ {
+    let mut end = 0;
+    text.split_whitespace().map(move |word| {
+        let start = end + text[end..].find(word).expect("a word is part of its text");
+        end = start + word.len();
+        (word, end)
+    })
+}
+
 #[derive(Debug, PartialEq)]
 enum Block {
     Launch,
     Capture,
     Summary,
+}
+
+/// Where the columns of a path report sit. The oracle prints every number
+/// right-aligned in a field of a fixed width and puts nothing between two
+/// fields, so a value that fills its field touches the next one.
+#[derive(Debug, PartialEq)]
+struct Layout {
+    /// The numeric columns, in the order the header names them.
+    columns: Vec<&'static str>,
+    /// For each column, where its field ends, in bytes from the start of a row.
+    ends: Vec<usize>,
+    /// Where the transition marker of a full row sits, in bytes from the
+    /// start of a row.
+    transition_slot: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -605,8 +775,7 @@ struct PathBuilder {
     clock: String,
     analysis: Option<Analysis>,
     block: Block,
-    columns: Vec<&'static str>,
-    transition_slot: Option<usize>,
+    layout: Layout,
     points: Vec<PathPoint>,
     capture_points: Vec<PathPoint>,
     adjustments: Vec<Adjustment>,
@@ -623,8 +792,11 @@ impl PathBuilder {
             clock: String::new(),
             analysis: None,
             block: Block::Launch,
-            columns: vec!["Slew", "Delay", "Time"],
-            transition_slot: None,
+            layout: Layout {
+                columns: vec!["Slew", "Delay", "Time"],
+                ends: Vec::new(),
+                transition_slot: None,
+            },
             points: Vec::new(),
             capture_points: Vec::new(),
             adjustments: Vec::new(),
@@ -644,23 +816,21 @@ impl PathBuilder {
     }
 
     fn set_columns(&mut self, header: &str) {
-        self.transition_slot = header.find("Description").and_then(|i| i.checked_sub(3));
-        self.columns = header
-            .split_whitespace()
-            .filter(|w| COLUMNS.contains(w))
-            .map(|w| {
-                COLUMNS
-                    .iter()
-                    .copied()
-                    .find(|c| *c == w)
-                    .expect("checked by is_column_header")
-            })
-            .collect();
+        self.layout.transition_slot = header.find("Description").and_then(|i| i.checked_sub(3));
+        self.layout.columns.clear();
+        self.layout.ends.clear();
+        // A column ends where its name in the header does.
+        for (word, end) in word_ends(header) {
+            if let Some(column) = COLUMNS.iter().copied().find(|c| *c == word) {
+                self.layout.columns.push(column);
+                self.layout.ends.push(end);
+            }
+        }
     }
 
     fn absorb(&mut self, step: Step) -> Result<(), ()> {
-        let time = step.column(&self.columns, "Time");
-        let delay = step.column(&self.columns, "Delay");
+        let time = step.column(&self.layout.columns, "Time");
+        let delay = step.column(&self.layout.columns, "Delay");
         let description = step.description.as_str();
         if self.block == Block::Capture && self.clock.is_empty() {
             // Some endpoint headers omit the clock. The capture edge row still names it.
@@ -694,10 +864,10 @@ impl PathBuilder {
                     transition,
                     arrival_ps: time.ok_or(())?,
                     delay_ps: delay.unwrap_or(0.0),
-                    slew_ps: step.column(&self.columns, "Slew"),
-                    cap_ff: step.column(&self.columns, "Cap"),
+                    slew_ps: step.column(&self.layout.columns, "Slew"),
+                    cap_ff: step.column(&self.layout.columns, "Cap"),
                     fanout: step
-                        .column(&self.columns, "Fanout")
+                        .column(&self.layout.columns, "Fanout")
                         .map(|f| f.round() as u32),
                 };
                 match self.block {

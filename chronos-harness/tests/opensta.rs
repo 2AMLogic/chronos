@@ -4,7 +4,9 @@
 use chronos_harness::compare::{compare, Tolerance};
 use chronos_harness::fixtures;
 use chronos_harness::opensta::{parse_report, OpenSta, OracleError, ParseError, StaRun};
-use chronos_harness::report::{Analysis, PathPoint, PathReport, TimingReport, Transition};
+use chronos_harness::report::{
+    Adjustment, Analysis, PathPoint, PathReport, TimingReport, Transition,
+};
 use std::path::{Path, PathBuf};
 
 fn captured(name: &str) -> String {
@@ -36,6 +38,116 @@ fn near(actual: f64, expected: f64) -> bool {
 
 fn pins(points: &[PathPoint]) -> Vec<&str> {
     points.iter().map(|p| p.pin.as_str()).collect()
+}
+
+/// Where the columns of a path row end, in bytes from the start of the row.
+const COLUMN_ENDS: [usize; 5] = [6, 16, 26, 36, 46];
+
+/// A path row as the oracle prints it: every field has a fixed width and no
+/// separator separates it from the next, so a value that fills its field
+/// touches the next one. The fanout is an integer, the rest print `digits`
+/// decimals, and `numbers` fill the last columns.
+fn path_row(numbers: &[f64], digits: usize, description: &str) -> String {
+    let absent = COLUMN_ENDS.len() - numbers.len();
+    let mut row = " ".repeat(absent.checked_sub(1).map_or(0, |i| COLUMN_ENDS[i]));
+    for (index, value) in numbers.iter().enumerate() {
+        let column = absent + index;
+        let width = COLUMN_ENDS[column] - column.checked_sub(1).map_or(0, |i| COLUMN_ENDS[i]);
+        let text = if column == 0 {
+            format!("{value:.0}")
+        } else {
+            format!("{value:.prec$}", prec = digits)
+        };
+        row.push_str(&format!("{text:>width$}"));
+    }
+    row.push_str(description);
+    row
+}
+
+/// A row of the clock table as the oracle prints it: the period, then the
+/// edges, each in a field of a fixed width.
+fn clock_row(name: &str, period: f64, edges: &[f64], digits: usize) -> String {
+    let mut row = format!(
+        "{name:<20}{:>10}  ",
+        format!("{period:.prec$}", prec = digits)
+    );
+    for edge in edges {
+        row.push_str(&format!("{:>10}", format!("{edge:.prec$}", prec = digits)));
+    }
+    row
+}
+
+/// The numbers a path row of `line` prints, with the text that follows
+/// them. None when the numbers do not end in the Time column.
+fn path_numbers(line: &str) -> Option<(Vec<f64>, &str)> {
+    let mut rest = line;
+    let mut numbers = Vec::new();
+    while let Some(word) = rest.split_whitespace().next() {
+        let Ok(value) = word.parse::<f64>() else {
+            break;
+        };
+        numbers.push(value);
+        rest = &rest.trim_start()[word.len()..];
+    }
+    (!numbers.is_empty() && line.len() - rest.len() == COLUMN_ENDS[4]).then_some((numbers, rest))
+}
+
+/// The report with every number of its path rows printed with `digits`
+/// decimals.
+fn with_digits(text: &str, digits: usize) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        match path_numbers(line) {
+            Some((numbers, rest)) => out.push_str(&path_row(&numbers, digits, rest)),
+            None => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// The captured report as a 20 ns clock has the oracle print it: the
+/// capture edge moves to 20000 ps and takes the required time with it.
+fn twenty_ns(text: &str) -> String {
+    text.replacen(
+        "CHRONOS_CLOCK\tvclk\t100.000000",
+        "CHRONOS_CLOCK\tvclk\t20000.000000",
+        1,
+    )
+    .replacen(
+        &clock_row("vclk", 100.0, &[0.0, 50.0], 4),
+        &clock_row("vclk", 20000.0, &[0.0, 10000.0], 4),
+        1,
+    )
+    .replacen(
+        &path_row(&[0.0, 100.0, 100.0], 4, "   clock vclk (rise edge)"),
+        &path_row(&[0.0, 20000.0, 20000.0], 4, "   clock vclk (rise edge)"),
+        1,
+    )
+    .replacen(
+        &path_row(&[0.0, 100.0], 4, "   clock network delay (ideal)"),
+        &path_row(&[0.0, 20000.0], 4, "   clock network delay (ideal)"),
+        1,
+    )
+    .replacen(
+        &path_row(&[0.0, 100.0], 4, "   clock reconvergence pessimism"),
+        &path_row(&[0.0, 20000.0], 4, "   clock reconvergence pessimism"),
+        1,
+    )
+    .replacen(
+        &path_row(&[-50.0, 50.0], 4, "   output external delay"),
+        &path_row(&[-50.0, 20050.0], 4, "   output external delay"),
+        1,
+    )
+    .replace(
+        &path_row(&[50.0], 4, "   data required time"),
+        &path_row(&[20050.0], 4, "   data required time"),
+    )
+    .replacen(
+        &path_row(&[-117.432], 4, "   slack (VIOLATED)"),
+        &path_row(&[19882.568], 4, "   slack (MET)"),
+        1,
+    )
 }
 
 #[test]
@@ -484,6 +596,146 @@ fn a_line_that_does_not_parse_is_reported_with_its_number() {
 }
 
 #[test]
+fn a_generated_clock_takes_its_period_from_the_clock_table() {
+    // The period a generated clock reports to `get_property` is zero; the
+    // clock table prints the resolved one.
+    let text = captured("reg_to_reg")
+        .replacen(
+            "CHRONOS_SOURCE\tclk\tclk\n",
+            "CHRONOS_SOURCE\tclk\tclk\nCHRONOS_CLOCK\tdiv2\t0.000000\n",
+            1,
+        )
+        .replacen(
+            &clock_row("clk", 100.0, &[0.0, 50.0], 4),
+            &format!(
+                "{}\n{}",
+                clock_row("clk", 100.0, &[0.0, 50.0], 4),
+                clock_row("div2", 200.0, &[0.0, 100.0], 4)
+            ),
+            1,
+        );
+    let report = parse_report(&text).unwrap();
+    let clocks: Vec<(&str, f64, &[f64])> = report
+        .clocks
+        .iter()
+        .map(|c| (c.name.as_str(), c.period_ps, c.waveform_ps.as_slice()))
+        .collect();
+    assert_eq!(
+        clocks,
+        [
+            ("clk", 100.0, [0.0, 50.0].as_slice()),
+            ("div2", 200.0, [0.0, 100.0].as_slice())
+        ]
+    );
+    report.validate().unwrap();
+}
+
+#[test]
+fn a_clock_table_row_whose_fixed_width_fields_touch_is_read() {
+    // The waveform fields are ten wide with nothing between them: a 10000 ps
+    // edge fills its field at four decimals, a 50 ps edge at seven.
+    let row = clock_row("vclk", 100.0, &[0.0, 50.0], 4);
+    assert!(clock_row("vclk", 20000.0, &[0.0, 10000.0], 4).contains("0.000010000.0000"));
+    assert!(clock_row("vclk", 100.0, &[0.0, 50.0], 7).contains("0.000000050.0000000"));
+    for (marker, table, period, edges) in [
+        (
+            "CHRONOS_CLOCK\tvclk\t20000.000000",
+            clock_row("vclk", 20000.0, &[0.0, 10000.0], 4),
+            20000.0,
+            [0.0, 10000.0].as_slice(),
+        ),
+        (
+            "CHRONOS_CLOCK\tvclk\t100.000000",
+            clock_row("vclk", 100.0, &[0.0, 50.0], 7),
+            100.0,
+            [0.0, 50.0].as_slice(),
+        ),
+    ] {
+        let text = captured("inv_chain")
+            .replacen("CHRONOS_CLOCK\tvclk\t100.000000", marker, 1)
+            .replacen(&row, &table, 1);
+        let report = parse_report(&text).unwrap();
+        assert_eq!(
+            (
+                report.clocks[0].period_ps,
+                report.clocks[0].waveform_ps.as_slice()
+            ),
+            (period, edges),
+            "{table}"
+        );
+    }
+}
+
+#[test]
+fn path_rows_whose_fixed_width_fields_touch_are_read() {
+    // At 20 ns the capture edge fills the Delay and Time fields, and takes
+    // the required time into the next field with it.
+    let text = twenty_ns(&captured("inv_chain"));
+    assert!(text.contains("0.000020000.000020000.0000"));
+    assert!(text.contains("-50.000020050.0000"));
+    let original = parse_report(&captured("inv_chain")).unwrap();
+    let report = parse_report(&text).unwrap();
+    let max = path(&report, "out1", Analysis::Max);
+    assert_eq!(
+        (max.arrival_ps, max.required_ps, max.slack_ps),
+        (167.432, 20050.0, 19882.568)
+    );
+    assert_eq!(max.points, path(&original, "out1", Analysis::Max).points);
+    assert_eq!(
+        max.adjustments,
+        [Adjustment {
+            label: "output external delay".to_string(),
+            delay_ps: -50.0
+        }]
+    );
+    assert_eq!(
+        path(&report, "out1", Analysis::Min),
+        path(&original, "out1", Analysis::Min)
+    );
+    report.validate().unwrap();
+}
+
+#[test]
+fn a_fanout_that_touches_the_capacitance_is_still_two_numbers() {
+    // The fanout is an integer, so a capacitance that fills its field does
+    // not make the word invalid: `110.0000000` is a fanout of 1 and 10 fF.
+    // Every other field of the row stays clear of its neighbour.
+    let row = path_row(&[1.0, 10.0, 9.0, 1.5, 5.0], 7, " ^ u4/ZN (INV)");
+    assert!(row.starts_with("     110.0000000 9.0000000 1.5000000 5.0000000 ^"));
+    let text = captured("inv_chain").replacen(
+        &path_row(&[1.0, 14.0, 20.256, 37.712, 167.432], 4, " ^ u4/ZN (INV)"),
+        &row,
+        1,
+    );
+    let report = parse_report(&text).unwrap();
+    let u4 = point(path(&report, "out1", Analysis::Max), "u4/ZN");
+    assert_eq!(
+        (u4.fanout, u4.cap_ff, u4.slew_ps, u4.delay_ps, u4.arrival_ps),
+        (Some(1), Some(10.0), Some(9.0), 1.5, 5.0)
+    );
+}
+
+#[test]
+fn a_report_printed_with_more_decimals_parses_the_same() {
+    // At seven decimals every field of a full path row fills, so the fanout
+    // touches the capacitance and each of them the next column.
+    let text = captured("inv_chain");
+    assert_eq!(with_digits(&text, 4), text);
+    let seven = with_digits(&text, 7).replacen(
+        &clock_row("vclk", 100.0, &[0.0, 50.0], 4),
+        &clock_row("vclk", 100.0, &[0.0, 50.0], 7),
+        1,
+    );
+    assert!(seven.contains("114.000000020.256000037.7120000167.4320000"));
+    let original = parse_report(&text).unwrap();
+    let report = parse_report(&seven).unwrap();
+    assert_eq!(report.time_digits, 7);
+    assert_eq!(report.clocks, original.clocks);
+    assert_eq!(report.paths, original.paths);
+    report.validate().unwrap();
+}
+
+#[test]
 fn the_command_file_loads_the_design_and_asks_for_a_parseable_report() {
     let run = StaRun::new("inv_chain")
         .liberty("cell models.lib")
@@ -541,6 +793,8 @@ fn a_stand_in_uses_caller_relative_paths_and_reports_diagnostics_from_both_strea
     let dir = Path::new("target").join(format!("chronos-harness-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let stand_in = dir.join("sta");
+    let report = dir.join("report.txt");
+    std::fs::write(&report, captured("inv_chain")).unwrap();
     let script = format!(
         r#"#!/bin/sh
 set -eu
@@ -552,7 +806,7 @@ printf '%s\n' 'Warning stdout diagnostic' 'Error stdout diagnostic'
 printf '%s\n' 'Warning stderr diagnostic' 'Error stderr diagnostic' >&2
 exec cat '{}'
 "#,
-        data_dir().join("inv_chain.txt").display(),
+        report.display(),
     );
     std::fs::write(&stand_in, script).unwrap();
     std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -568,6 +822,12 @@ exec cat '{}'
         .verilog("../fixtures/inv_chain/inv_chain.v")
         .sdc("../fixtures/inv_chain/inv_chain.sdc");
     let out = sta.report(&run);
+
+    // The clock table row of a clock named `ErrorClk` starts with `Error`, as
+    // a diagnostic record does, and must not be taken for one.
+    let error_clk = captured("inv_chain").replace("vclk", "ErrorClk");
+    std::fs::write(&report, &error_clk).unwrap();
+    let named = sta.report(&run);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(on_path.path(), stand_in);
     let out = out.unwrap();
@@ -578,6 +838,16 @@ exec cat '{}'
     );
     assert_eq!(
         out.warnings,
+        ["Warning stdout diagnostic", "Warning stderr diagnostic"]
+    );
+    let named = named.unwrap();
+    assert_eq!(named.report, parse_report(&error_clk).unwrap());
+    assert_eq!(
+        named.errors,
+        ["Error stdout diagnostic", "Error stderr diagnostic"]
+    );
+    assert_eq!(
+        named.warnings,
         ["Warning stdout diagnostic", "Warning stderr diagnostic"]
     );
 }
@@ -642,4 +912,130 @@ fn the_live_oracle_report_matches_the_golden_reports() {
         );
         assert!(diffs.is_empty(), "{}: {diffs}", fixture.name);
     }
+}
+
+/// A directory under `target` that goes away with the test that filled it.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    /// The directory with `text` written as `<name>.sdc`, and that path.
+    fn sdc(name: &str, text: String) -> (Self, PathBuf) {
+        let dir =
+            Path::new("target").join(format!("chronos-harness-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{name}.sdc"));
+        std::fs::write(&path, text).unwrap();
+        (Self(dir), path)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fixture_named(name: &str) -> &fixtures::Fixture {
+    fixtures::ALL.iter().find(|f| f.name == name).unwrap()
+}
+
+fn fixture_run(fixture: &fixtures::Fixture, sdc: impl Into<PathBuf>) -> StaRun {
+    StaRun::new(fixture.top())
+        .liberty(fixtures::cells())
+        .verilog(fixture.verilog())
+        .sdc(sdc)
+}
+
+#[test]
+fn the_live_oracle_reads_generated_wide_and_error_named_clocks() {
+    let Some(sta) = OpenSta::discover().unwrap() else {
+        eprintln!(
+            "skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH to run the oracle"
+        );
+        return;
+    };
+    eprintln!("running oracle {}", sta.path().display());
+
+    // Seven decimals fill every field of a path row, so neighbours touch.
+    for case in fixtures::ALL {
+        let out = sta
+            .report(&fixture_run(case, case.sdc()).digits(7))
+            .unwrap_or_else(|e| panic!("{} at seven decimals: {e}", case.name));
+        assert!(out.errors.is_empty(), "{}: {:?}", case.name, out.errors);
+        assert_eq!(out.report.time_digits, 7);
+        out.report
+            .validate()
+            .unwrap_or_else(|e| panic!("{}: {e}", case.name));
+    }
+
+    // A generated clock reports a zero period to `get_property`.
+    let reg_to_reg = fixture_named("reg_to_reg");
+    let (_scratch, sdc) = Scratch::sdc(
+        "div2",
+        std::fs::read_to_string(reg_to_reg.sdc())
+            .unwrap()
+            .replacen(
+                "create_clock -name clk -period 100 -waveform {0 50} [get_ports clk]\n",
+                "create_clock -name clk -period 100 -waveform {0 50} [get_ports clk]\n\
+                 create_generated_clock -name div2 -divide_by 2 -source [get_ports clk] [get_pins ckbuf2/Z]\n",
+                1,
+            ),
+    );
+    let out = sta.report(&fixture_run(reg_to_reg, sdc)).unwrap();
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    let div2 = out
+        .report
+        .clocks
+        .iter()
+        .find(|c| c.name == "div2")
+        .unwrap_or_else(|| panic!("no div2 clock in {:?}", out.report.clocks));
+    assert_eq!(
+        (div2.period_ps, div2.waveform_ps.as_slice()),
+        (200.0, [0.0, 100.0].as_slice())
+    );
+    out.report.validate().unwrap();
+
+    // A 20 ns clock: the waveform fields of its table row touch.
+    let inv_chain = fixture_named("inv_chain");
+    let (_scratch, sdc) = Scratch::sdc(
+        "wide",
+        std::fs::read_to_string(inv_chain.sdc()).unwrap().replace(
+            "-period 100 -waveform {0 50}",
+            "-period 20000 -waveform {0 10000}",
+        ),
+    );
+    let out = sta.report(&fixture_run(inv_chain, sdc)).unwrap();
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(
+        (
+            out.report.clocks[0].period_ps,
+            out.report.clocks[0].waveform_ps.as_slice()
+        ),
+        (20000.0, [0.0, 10000.0].as_slice())
+    );
+    let endpoints: Vec<(&str, Analysis)> = out
+        .report
+        .endpoints
+        .iter()
+        .map(|e| (e.pin.as_str(), e.analysis))
+        .collect();
+    assert_eq!(
+        endpoints,
+        [("out1", Analysis::Min), ("out1", Analysis::Max)]
+    );
+    out.report.validate().unwrap();
+
+    // A clock named `ErrorClk`: its table row is not a diagnostic record.
+    let (_scratch, sdc) = Scratch::sdc(
+        "error-clk",
+        std::fs::read_to_string(inv_chain.sdc())
+            .unwrap()
+            .replace("vclk", "ErrorClk"),
+    );
+    let out = sta.report(&fixture_run(inv_chain, sdc)).unwrap();
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(
+        out.report,
+        parse_report(&captured("inv_chain").replace("vclk", "ErrorClk")).unwrap()
+    );
 }
