@@ -1,4 +1,5 @@
-//! Liberty (`.lib`) front end: a tokenizer and a lossless group AST.
+//! Liberty (`.lib`) front end: a tokenizer, a lossless group AST and the
+//! typed library model read from it.
 //!
 //! [`parse`] turns the text of a Liberty file into a [`File`] of statements
 //! that keep their order and their exact source text, each with a span. The
@@ -7,18 +8,28 @@
 //! `\` line continuations, `"..."` strings, and three statement forms — a
 //! group, a simple attribute and a complex attribute.
 //!
-//! Nothing is interpreted beyond that. Numbers, units and escape sequences
-//! stay as written for later stages to convert, using the spans to report
-//! errors at the right line and column.
+//! Nothing is interpreted beyond that: numbers, units and escape sequences
+//! stay as written, and every node has a span. [`Library::from_ast`] is the
+//! stage that converts them. It reads the units, timing templates, cells, pins
+//! and timing arcs of the file's `library` group into a [`Library`] whose
+//! numbers are in picoseconds and femtofarads, and it reports what it cannot
+//! read as a [`LibertyError`] at the span of the statement at fault.
 
 mod ast;
 mod lexer;
+mod model;
+mod units;
 
 use std::fmt;
 
 use lexer::{Token, TokenKind};
 
 pub use ast::{Attr, ComplexAttr, File, Group, Item, Pos, Span, Value, ValueKind};
+pub use model::{
+    Cell, Direction, LibertyError, Library, Pin, Table, TableTemplate, TimingArc, TimingSense,
+    TimingType, Variable,
+};
+pub use units::{Quantity, Scale, Units};
 
 /// The most groups that may be nested inside one another; any deeper is a
 /// parse error, so hostile input cannot exhaust the stack.

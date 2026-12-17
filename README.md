@@ -5,8 +5,8 @@ Liberty (`.lib`) cell timing and power characterizer, built for fast
 multi-corner digital sign-off and agent-first JSON diagnostics.
 
 **Status.** The differential timing harness and gate-level fixtures are
-available, along with a lossless Liberty group parser and NLDM table
-interpolation. The typed Liberty library model is the next step.
+available, along with the Liberty front end — a lossless group parser and a
+typed library model with normalized units — and NLDM table interpolation.
 
 ## Why build this
 

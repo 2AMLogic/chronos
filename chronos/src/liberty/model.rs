@@ -1,0 +1,1394 @@
+//! The typed model of a Liberty library: its units, timing templates, cells,
+//! pins and timing arcs with their NLDM tables.
+//!
+//! [`Library::from_ast`] walks the tree that [`parse`](super::parse) made and
+//! reads what a timing engine needs from it, by the published attribute
+//! definitions (Liberty User Guide: the `library`, `lu_table_template`,
+//! `cell`, `pin` and `timing` groups). Everything the model keeps is in
+//! canonical units, picoseconds and femtofarads, and each number was scaled
+//! once, as it was read. What the model does not read, such as power groups
+//! or a pin's function, is passed over without being checked.
+//!
+//! Nothing here panics on input. A file that lacks something the model needs,
+//! or that says something the model cannot read, gives a [`LibertyError`]
+//! with the span of the statement at fault.
+
+use std::fmt;
+use std::ops::Range;
+
+use super::ast::{Attr, ComplexAttr, File, Group, Item, Pos, Span, Value, ValueKind};
+use super::units::{self, Quantity, Scale, UnitPart, Units};
+use super::ParseError;
+use crate::nldm::{NldmError, Table1d, Table2d};
+
+/// A Liberty library: what [`Library::from_ast`] read from one `library`
+/// group.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Library {
+    /// The name in `library ( name )`.
+    pub name: String,
+    /// The library's units, as scale factors to the canonical ones.
+    pub units: Units,
+    /// The `lu_table_template` groups, in file order.
+    pub templates: Vec<TableTemplate>,
+    /// The `cell` groups, in file order.
+    pub cells: Vec<Cell>,
+}
+
+impl Library {
+    /// Reads the library of a parsed file.
+    ///
+    /// The file must hold exactly one `library` group; statements beside it,
+    /// such as `define ( ... ) ;`, are not looked at. The group must give all
+    /// six unit attributes, and it must give a template for every timing
+    /// table that names one.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`LibertyError`] naming the statement at fault when the file
+    /// has no single library group, when a unit is missing or unknown, when a
+    /// template, cell, pin or timing arc lacks something the model reads or
+    /// says something it cannot read, or when a table's values do not fit its
+    /// axes or the NLDM evaluator rejects the table.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use chronos::liberty::{parse, Direction, Library, Table, TimingSense};
+    ///
+    /// let src = r#"
+    ///   library (demo) {
+    ///     time_unit : "1ns";
+    ///     capacitive_load_unit (1, pf);
+    ///     voltage_unit : "1V";
+    ///     current_unit : "1mA";
+    ///     pulling_resistance_unit (1, kohm);
+    ///     leakage_power_unit : "nW";
+    ///     lu_table_template (t) {
+    ///       variable_1 : input_net_transition;
+    ///       variable_2 : total_output_net_capacitance;
+    ///       index_1 ("0.010, 0.100");
+    ///       index_2 ("0.010, 0.200");
+    ///     }
+    ///     cell (inv) {
+    ///       pin (A) { direction : input; capacitance : 0.002; }
+    ///       pin (Y) {
+    ///         direction : output;
+    ///         timing () {
+    ///           related_pin : "A";
+    ///           timing_sense : negative_unate;
+    ///           cell_rise (t) {
+    ///             values ("0.0213, 0.0388", "0.0255, 0.0431");
+    ///           }
+    ///         }
+    ///       }
+    ///     }
+    ///   }
+    /// "#;
+    ///
+    /// let library = Library::from_ast(&parse(src)?)?;
+    /// assert_eq!(library.name, "demo");
+    /// assert_eq!(library.units.time.factor(), 1000.0);
+    ///
+    /// let inv = library.cell("inv").expect("the library has the cell");
+    /// let a = inv.pin("A").expect("the cell has the pin");
+    /// // Scaled once, on the way in: 0.002 pF is 2 fF.
+    /// assert_eq!((a.direction, a.capacitance), (Direction::Input, Some(2.0)));
+    ///
+    /// let arc = &inv.pin("Y").expect("the cell has the pin").timing[0];
+    /// assert_eq!(arc.timing_sense, Some(TimingSense::NegativeUnate));
+    /// let Table::Two { table, .. } = arc.cell_rise.as_ref().expect("a cell_rise") else {
+    ///     panic!("the template has two axes")
+    /// };
+    /// // 50 ps of input slew against 100 fF of load, between the table's points.
+    /// assert!((table.eval(50.0, 100.0) - 31.477_192_982_456_14).abs() < 1e-9);
+    /// # Ok::<(), chronos::liberty::LibertyError>(())
+    /// ```
+    pub fn from_ast(file: &File<'_>) -> Result<Self, LibertyError> {
+        let mut found = None;
+        for item in &file.items {
+            if let Item::Group(group) = item {
+                if group.name == "library" {
+                    if found.is_some() {
+                        return Err(LibertyError::DuplicateLibrary {
+                            span: group.name_span,
+                        });
+                    }
+                    found = Some(group);
+                }
+            }
+        }
+        let group = found.ok_or(LibertyError::NoLibrary { span: file.span })?;
+        let name = group_name(group, "library")?.to_owned();
+        let units = Units::of(group)?;
+        let templates = TableTemplate::collect(&group.items, units)?;
+        let cells = Cell::collect(&group.items, units, &templates)?;
+        Ok(Self {
+            name,
+            units,
+            templates,
+            cells,
+        })
+    }
+
+    /// The template called `name`.
+    pub fn template(&self, name: &str) -> Option<&TableTemplate> {
+        self.templates.iter().find(|template| template.name == name)
+    }
+
+    /// The cell called `name`.
+    pub fn cell(&self, name: &str) -> Option<&Cell> {
+        self.cells.iter().find(|cell| cell.name == name)
+    }
+}
+
+impl Units {
+    /// The six unit attributes of a `library` group.
+    fn of(library: &Group<'_>) -> Result<Self, LibertyError> {
+        let at = library.name_span;
+        let items = &library.items[..];
+        Ok(Self {
+            time: unit(items, "time_unit", Quantity::Time, at)?,
+            capacitance: unit(items, "capacitive_load_unit", Quantity::Capacitance, at)?,
+            voltage: unit(items, "voltage_unit", Quantity::Voltage, at)?,
+            current: unit(items, "current_unit", Quantity::Current, at)?,
+            resistance: unit(items, "pulling_resistance_unit", Quantity::Resistance, at)?,
+            power: unit(items, "leakage_power_unit", Quantity::Power, at)?,
+        })
+    }
+}
+
+/// The scale of one unit attribute, in either spelling: `"1ns"` or `( 1.0, ns )`.
+fn unit(
+    items: &[Item<'_>],
+    name: &'static str,
+    quantity: Quantity,
+    at: Span,
+) -> Result<Scale, LibertyError> {
+    match attribute(items, name)? {
+        None => Err(LibertyError::MissingUnit {
+            unit: name,
+            span: at,
+        }),
+        Some(Attribute::Simple(attr)) => {
+            units::parse(attr.value.unquoted(), quantity).ok_or_else(|| LibertyError::UnknownUnit {
+                text: attr.value.unquoted().to_owned(),
+                span: attr.value.span,
+            })
+        }
+        Some(Attribute::Complex(attr)) => {
+            match attr.values.as_slice() {
+                [number, unit] => units::pair(number.unquoted(), unit.unquoted(), quantity)
+                    .map_err(|part| match part {
+                        UnitPart::Number => LibertyError::InvalidNumber {
+                            text: number.unquoted().to_owned(),
+                            span: number.span,
+                        },
+                        UnitPart::Unit => LibertyError::UnknownUnit {
+                            text: unit.unquoted().to_owned(),
+                            span: unit.span,
+                        },
+                    }),
+                _ => Err(LibertyError::AttributeForm {
+                    attribute: name,
+                    span: attr.span,
+                }),
+            }
+        }
+    }
+}
+
+/// A `lu_table_template` group: the axes that the timing tables of its name
+/// share.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableTemplate {
+    /// The name in `lu_table_template ( name )`.
+    pub name: String,
+    /// What the first axis holds.
+    pub variable_1: Variable,
+    /// What the second axis holds, or `None` for a one-dimensional template.
+    pub variable_2: Option<Variable>,
+    /// The points of the first axis, in canonical units, as written.
+    pub index_1: Vec<f64>,
+    /// The points of the second axis, in canonical units, as written.
+    pub index_2: Option<Vec<f64>>,
+}
+
+impl TableTemplate {
+    /// The templates among `items`, in file order.
+    fn collect(items: &[Item<'_>], units: Units) -> Result<Vec<Self>, LibertyError> {
+        let mut templates: Vec<Self> = Vec::new();
+        for item in items {
+            if let Item::Group(group) = item {
+                if group.name == "lu_table_template" {
+                    let template = Self::from_group(group, units)?;
+                    if templates.iter().any(|other| other.name == template.name) {
+                        return Err(LibertyError::DuplicateName {
+                            group: "lu_table_template",
+                            name: template.name,
+                            span: group.name_span,
+                        });
+                    }
+                    templates.push(template);
+                }
+            }
+        }
+        Ok(templates)
+    }
+
+    fn from_group(group: &Group<'_>, units: Units) -> Result<Self, LibertyError> {
+        const GROUP: &str = "lu_table_template";
+        let at = group.name_span;
+        let missing = |attribute: &'static str| LibertyError::MissingAttribute {
+            group: GROUP,
+            attribute,
+            span: at,
+        };
+        let name = group_name(group, GROUP)?.to_owned();
+        let variable_1 = match simple(&group.items, "variable_1")? {
+            Some(attr) => variable(&attr.value)?,
+            None => return Err(missing("variable_1")),
+        };
+        let variable_2 = match simple(&group.items, "variable_2")? {
+            Some(attr) => Some(variable(&attr.value)?),
+            None => None,
+        };
+        let index_1 = match complex(&group.items, "index_1")? {
+            Some(attr) => numbers(units.scale(variable_1.quantity()), attr)?,
+            None => return Err(missing("index_1")),
+        };
+        let index_2 = match (complex(&group.items, "index_2")?, variable_2) {
+            (Some(attr), Some(variable)) => Some(numbers(units.scale(variable.quantity()), attr)?),
+            (None, None) => None,
+            (Some(_), None) => return Err(missing("variable_2")),
+            (None, Some(_)) => return Err(missing("index_2")),
+        };
+        Ok(Self {
+            name,
+            variable_1,
+            variable_2,
+            index_1,
+            index_2,
+        })
+    }
+}
+
+/// A `cell` group.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cell {
+    /// The name in `cell ( name )`.
+    pub name: String,
+    /// The `pin` groups of the cell, in file order.
+    pub pins: Vec<Pin>,
+}
+
+impl Cell {
+    /// The cells among `items`, in file order.
+    fn collect(
+        items: &[Item<'_>],
+        units: Units,
+        templates: &[TableTemplate],
+    ) -> Result<Vec<Self>, LibertyError> {
+        let mut cells: Vec<Self> = Vec::new();
+        for item in items {
+            if let Item::Group(group) = item {
+                if group.name == "cell" {
+                    let cell = Self::from_group(group, units, templates)?;
+                    if cells.iter().any(|other| other.name == cell.name) {
+                        return Err(LibertyError::DuplicateName {
+                            group: "cell",
+                            name: cell.name,
+                            span: group.name_span,
+                        });
+                    }
+                    cells.push(cell);
+                }
+            }
+        }
+        Ok(cells)
+    }
+
+    fn from_group(
+        group: &Group<'_>,
+        units: Units,
+        templates: &[TableTemplate],
+    ) -> Result<Self, LibertyError> {
+        let mut pins: Vec<Pin> = Vec::new();
+        for item in &group.items {
+            let Item::Group(pin) = item else {
+                continue;
+            };
+            if pin.name == "pin" {
+                let name_span = pin.name_span;
+                let pin = Pin::from_group(pin, units, templates)?;
+                if pins.iter().any(|other| other.name == pin.name) {
+                    return Err(LibertyError::DuplicateName {
+                        group: "pin",
+                        name: pin.name,
+                        span: name_span,
+                    });
+                }
+                pins.push(pin);
+            }
+        }
+        Ok(Self {
+            name: group_name(group, "cell")?.to_owned(),
+            pins,
+        })
+    }
+
+    /// The pin called `name`.
+    pub fn pin(&self, name: &str) -> Option<&Pin> {
+        self.pins.iter().find(|pin| pin.name == name)
+    }
+}
+
+/// A `pin` group.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pin {
+    /// The name in `pin ( name )`.
+    pub name: String,
+    /// The `direction` attribute.
+    pub direction: Direction,
+    /// The `capacitance` attribute, in femtofarads.
+    pub capacitance: Option<f64>,
+    /// The `rise_capacitance` attribute, in femtofarads.
+    pub rise_capacitance: Option<f64>,
+    /// The `fall_capacitance` attribute, in femtofarads.
+    pub fall_capacitance: Option<f64>,
+    /// The `max_transition` attribute, in picoseconds.
+    pub max_transition: Option<f64>,
+    /// The `max_capacitance` attribute, in femtofarads.
+    pub max_capacitance: Option<f64>,
+    /// The `timing` groups of the pin, in file order.
+    pub timing: Vec<TimingArc>,
+}
+
+impl Pin {
+    fn from_group(
+        group: &Group<'_>,
+        units: Units,
+        templates: &[TableTemplate],
+    ) -> Result<Self, LibertyError> {
+        const GROUP: &str = "pin";
+        let at = group.name_span;
+        let name = group_name(group, GROUP)?.to_owned();
+        let direction = keyword(&group.items, "direction", Direction::from_name)?.ok_or(
+            LibertyError::MissingAttribute {
+                group: GROUP,
+                attribute: "direction",
+                span: at,
+            },
+        )?;
+        let optional =
+            |attribute: &'static str, scale: Scale| match simple(&group.items, attribute)? {
+                Some(attr) => number(scale, &attr.value).map(Some),
+                None => Ok(None),
+            };
+        let mut timing = Vec::new();
+        for item in &group.items {
+            if let Item::Group(group) = item {
+                if group.name == "timing" {
+                    timing.push(TimingArc::from_group(group, units, templates)?);
+                }
+            }
+        }
+        Ok(Self {
+            name,
+            direction,
+            capacitance: optional("capacitance", units.capacitance)?,
+            rise_capacitance: optional("rise_capacitance", units.capacitance)?,
+            fall_capacitance: optional("fall_capacitance", units.capacitance)?,
+            max_transition: optional("max_transition", units.time)?,
+            max_capacitance: optional("max_capacitance", units.capacitance)?,
+            timing,
+        })
+    }
+}
+
+/// A `timing` group: one timing arc from a related pin to the pin it sits on.
+///
+/// The model records what the file says and fills in no default: every
+/// attribute and every table is optional. The tables are in canonical units,
+/// with their axes taken from the table itself or from its template.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TimingArc {
+    /// The `related_pin` attribute.
+    pub related_pin: Option<String>,
+    /// The `timing_sense` attribute.
+    pub timing_sense: Option<TimingSense>,
+    /// The `timing_type` attribute.
+    pub timing_type: Option<TimingType>,
+    /// The `cell_rise` table.
+    pub cell_rise: Option<Table>,
+    /// The `cell_fall` table.
+    pub cell_fall: Option<Table>,
+    /// The `rise_transition` table.
+    pub rise_transition: Option<Table>,
+    /// The `fall_transition` table.
+    pub fall_transition: Option<Table>,
+    /// The `rise_constraint` table.
+    pub rise_constraint: Option<Table>,
+    /// The `fall_constraint` table.
+    pub fall_constraint: Option<Table>,
+}
+
+impl TimingArc {
+    fn from_group(
+        group: &Group<'_>,
+        units: Units,
+        templates: &[TableTemplate],
+    ) -> Result<Self, LibertyError> {
+        let mut arc = Self {
+            related_pin: related_pin(&group.items)?,
+            timing_sense: keyword(&group.items, "timing_sense", TimingSense::from_name)?,
+            timing_type: keyword(&group.items, "timing_type", TimingType::from_name)?,
+            ..Self::default()
+        };
+        for item in &group.items {
+            let Item::Group(table) = item else {
+                continue;
+            };
+            let Some(kind) = TableKind::from_name(table.name) else {
+                continue;
+            };
+            let slot = match kind {
+                TableKind::CellRise => &mut arc.cell_rise,
+                TableKind::CellFall => &mut arc.cell_fall,
+                TableKind::RiseTransition => &mut arc.rise_transition,
+                TableKind::FallTransition => &mut arc.fall_transition,
+                TableKind::RiseConstraint => &mut arc.rise_constraint,
+                TableKind::FallConstraint => &mut arc.fall_constraint,
+            };
+            if slot.is_some() {
+                return Err(LibertyError::DuplicateName {
+                    group: "timing",
+                    name: kind.name().to_owned(),
+                    span: table.name_span,
+                });
+            }
+            *slot = Some(Table::from_group(table, kind, units, templates)?);
+        }
+        Ok(arc)
+    }
+}
+
+/// The `related_pin` attribute: a simple attribute naming one pin.
+fn related_pin(items: &[Item<'_>]) -> Result<Option<String>, LibertyError> {
+    match attribute(items, "related_pin")? {
+        None => Ok(None),
+        Some(Attribute::Simple(attr)) => Ok(Some(attr.value.unquoted().to_owned())),
+        Some(Attribute::Complex(attr)) => match attr.values.as_slice() {
+            [pin] => Ok(Some(pin.unquoted().to_owned())),
+            _ => Err(LibertyError::AttributeForm {
+                attribute: "related_pin",
+                span: attr.span,
+            }),
+        },
+    }
+}
+
+/// An NLDM table of a timing arc, in canonical units, with the variables its
+/// axes hold.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Table {
+    /// A table over one variable.
+    One {
+        /// What the axis holds.
+        variable_1: Variable,
+        /// The table.
+        table: Table1d,
+    },
+    /// A table over two variables.
+    Two {
+        /// What the first axis holds.
+        variable_1: Variable,
+        /// What the second axis holds.
+        variable_2: Variable,
+        /// The table.
+        table: Table2d,
+    },
+}
+
+impl Table {
+    /// Reads a timing table group, `kind` saying which of the six it is.
+    fn from_group(
+        group: &Group<'_>,
+        kind: TableKind,
+        units: Units,
+        templates: &[TableTemplate],
+    ) -> Result<Self, LibertyError> {
+        if group.args.len() > 1 {
+            return Err(LibertyError::GroupName {
+                group: kind.name(),
+                span: group.name_span,
+            });
+        }
+        // A table that names no template refers to the template of its own name.
+        let reference = match group.args.first() {
+            Some(name) => *name,
+            None => Value {
+                kind: ValueKind::Word,
+                text: group.name,
+                span: group.name_span,
+            },
+        };
+        let template = templates
+            .iter()
+            .find(|template| template.name == reference.unquoted())
+            .ok_or_else(|| LibertyError::MissingTemplate {
+                template: reference.unquoted().to_owned(),
+                table: kind.name(),
+                span: reference.span,
+            })?;
+        let at = group.name_span;
+        let index_1 = match complex(&group.items, "index_1")? {
+            Some(attr) => numbers(units.scale(template.variable_1.quantity()), attr)?,
+            None => template.index_1.clone(),
+        };
+        let (index_2, variable_2) = match (complex(&group.items, "index_2")?, template.variable_2) {
+            (Some(attr), Some(variable)) => (
+                Some(numbers(units.scale(variable.quantity()), attr)?),
+                Some(variable),
+            ),
+            (None, variable) => (template.index_2.clone(), variable),
+            (Some(_), None) => {
+                return Err(LibertyError::MissingAttribute {
+                    group: "lu_table_template",
+                    attribute: "variable_2",
+                    span: reference.span,
+                })
+            }
+        };
+        let values = complex(&group.items, "values")?.ok_or(LibertyError::MissingAttribute {
+            group: kind.name(),
+            attribute: "values",
+            span: at,
+        })?;
+        let at = TableAt {
+            kind,
+            name: at,
+            values: values.span,
+        };
+        let values = numbers(units.time, values)?;
+        match (index_2, variable_2) {
+            (None, _) => Self::one(template.variable_1, index_1, values, at),
+            (Some(index_2), Some(variable_2)) => Self::two(
+                template.variable_1,
+                variable_2,
+                index_1,
+                index_2,
+                values,
+                at,
+            ),
+            (Some(_), None) => Err(LibertyError::MissingAttribute {
+                group: "lu_table_template",
+                attribute: "variable_2",
+                span: reference.span,
+            }),
+        }
+    }
+
+    /// Builds the one-dimensional table, reversing the axis when it runs from
+    /// high to low.
+    fn one(
+        variable_1: Variable,
+        mut axis: Vec<f64>,
+        mut values: Vec<f64>,
+        at: TableAt,
+    ) -> Result<Self, LibertyError> {
+        at.count(axis.len(), &values)?;
+        if runs_down(&axis) {
+            axis.reverse();
+            values.reverse();
+        }
+        Ok(Self::One {
+            variable_1,
+            table: Table1d::new(axis, values).map_err(|source| at.invalid(source))?,
+        })
+    }
+
+    /// Builds the two-dimensional table, reversing each axis that runs from
+    /// high to low together with its rows or columns of values.
+    fn two(
+        variable_1: Variable,
+        variable_2: Variable,
+        mut axis_1: Vec<f64>,
+        mut axis_2: Vec<f64>,
+        mut values: Vec<f64>,
+        at: TableAt,
+    ) -> Result<Self, LibertyError> {
+        at.count(axis_1.len().saturating_mul(axis_2.len()), &values)?;
+        if runs_down(&axis_1) {
+            axis_1.reverse();
+            reverse_rows(&mut values, axis_2.len());
+        }
+        if runs_down(&axis_2) {
+            axis_2.reverse();
+            for row in values.chunks_exact_mut(axis_2.len()) {
+                row.reverse();
+            }
+        }
+        Ok(Self::Two {
+            variable_1,
+            variable_2,
+            table: Table2d::new(axis_1, axis_2, values).map_err(|source| at.invalid(source))?,
+        })
+    }
+
+    /// What the first axis holds.
+    pub fn variable_1(&self) -> Variable {
+        match self {
+            Self::One { variable_1, .. } | Self::Two { variable_1, .. } => *variable_1,
+        }
+    }
+
+    /// What the second axis holds, or `None` for a one-dimensional table.
+    pub fn variable_2(&self) -> Option<Variable> {
+        match self {
+            Self::One { .. } => None,
+            Self::Two { variable_2, .. } => Some(*variable_2),
+        }
+    }
+
+    /// The points of the first axis, strictly increasing and in canonical
+    /// units.
+    pub fn axis1(&self) -> &[f64] {
+        match self {
+            Self::One { table, .. } => table.axis(),
+            Self::Two { table, .. } => table.axis1(),
+        }
+    }
+
+    /// The points of the second axis, strictly increasing and in canonical
+    /// units, or `None` for a one-dimensional table.
+    pub fn axis2(&self) -> Option<&[f64]> {
+        match self {
+            Self::One { .. } => None,
+            Self::Two { table, .. } => Some(table.axis2()),
+        }
+    }
+
+    /// The table values, in canonical units. A two-dimensional table keeps
+    /// them row by row, one row per point of the first axis.
+    pub fn values(&self) -> &[f64] {
+        match self {
+            Self::One { table, .. } => table.values(),
+            Self::Two { table, .. } => table.values(),
+        }
+    }
+
+    /// Evaluates the table at `x` along the first axis and `y` along the
+    /// second, both in canonical units.
+    ///
+    /// A one-dimensional table reads `x` alone. Between axis points the value
+    /// is interpolated and beyond them extrapolated, as [`Table1d::eval`] and
+    /// [`Table2d::eval`] do.
+    pub fn eval(&self, x: f64, y: f64) -> f64 {
+        match self {
+            Self::One { table, .. } => table.eval(x),
+            Self::Two { table, .. } => table.eval(x, y),
+        }
+    }
+}
+
+/// Which of a timing arc's six tables a group holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableKind {
+    CellRise,
+    CellFall,
+    RiseTransition,
+    FallTransition,
+    RiseConstraint,
+    FallConstraint,
+}
+
+impl TableKind {
+    /// The kind of table that a group of the `timing` group named `name` is.
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "cell_rise" => Self::CellRise,
+            "cell_fall" => Self::CellFall,
+            "rise_transition" => Self::RiseTransition,
+            "fall_transition" => Self::FallTransition,
+            "rise_constraint" => Self::RiseConstraint,
+            "fall_constraint" => Self::FallConstraint,
+            _ => return None,
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::CellRise => "cell_rise",
+            Self::CellFall => "cell_fall",
+            Self::RiseTransition => "rise_transition",
+            Self::FallTransition => "fall_transition",
+            Self::RiseConstraint => "rise_constraint",
+            Self::FallConstraint => "fall_constraint",
+        }
+    }
+}
+
+/// What a table axis holds, which decides the unit its points are written in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Variable {
+    /// The transition at the input of the arc.
+    InputNetTransition,
+    /// The total capacitance of the output net.
+    TotalOutputNetCapacitance,
+    /// The transition at the constrained pin of a setup or hold check.
+    ConstrainedPinTransition,
+    /// The transition at the related pin of a setup or hold check.
+    RelatedPinTransition,
+}
+
+impl Variable {
+    /// The variable that a `variable_1` or `variable_2` attribute names.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "input_net_transition" => Self::InputNetTransition,
+            "total_output_net_capacitance" => Self::TotalOutputNetCapacitance,
+            "constrained_pin_transition" => Self::ConstrainedPinTransition,
+            "related_pin_transition" => Self::RelatedPinTransition,
+            _ => return None,
+        })
+    }
+
+    /// What the variable measures, and so the unit its axis is written in.
+    pub fn quantity(self) -> Quantity {
+        match self {
+            Self::InputNetTransition
+            | Self::ConstrainedPinTransition
+            | Self::RelatedPinTransition => Quantity::Time,
+            Self::TotalOutputNetCapacitance => Quantity::Capacitance,
+        }
+    }
+}
+
+/// The direction of a pin, the `direction` attribute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    /// `input`.
+    Input,
+    /// `output`.
+    Output,
+    /// `inout`.
+    Inout,
+    /// `internal`.
+    Internal,
+}
+
+impl Direction {
+    /// The direction that a `direction` attribute names.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "input" => Self::Input,
+            "output" => Self::Output,
+            "inout" => Self::Inout,
+            "internal" => Self::Internal,
+            _ => return None,
+        })
+    }
+}
+
+/// How the output edge of an arc follows its input edge: the `timing_sense`
+/// attribute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimingSense {
+    /// `positive_unate`.
+    PositiveUnate,
+    /// `negative_unate`.
+    NegativeUnate,
+    /// `non_unate`.
+    NonUnate,
+}
+
+impl TimingSense {
+    /// The sense that a `timing_sense` attribute names.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "positive_unate" => Self::PositiveUnate,
+            "negative_unate" => Self::NegativeUnate,
+            "non_unate" => Self::NonUnate,
+            _ => return None,
+        })
+    }
+}
+
+/// What an arc is: the `timing_type` attribute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimingType {
+    /// `combinational`.
+    Combinational,
+    /// `combinational_rise`.
+    CombinationalRise,
+    /// `combinational_fall`.
+    CombinationalFall,
+    /// `three_state_stable`.
+    ThreeStateStable,
+    /// `three_state_rise`.
+    ThreeStateRise,
+    /// `three_state_fall`.
+    ThreeStateFall,
+    /// `three_state_disable`.
+    ThreeStateDisable,
+    /// `three_state_disable_rise`.
+    ThreeStateDisableRise,
+    /// `three_state_disable_fall`.
+    ThreeStateDisableFall,
+    /// `rising_edge`.
+    RisingEdge,
+    /// `falling_edge`.
+    FallingEdge,
+    /// `setup_rising`.
+    SetupRising,
+    /// `setup_falling`.
+    SetupFalling,
+    /// `hold_rising`.
+    HoldRising,
+    /// `hold_falling`.
+    HoldFalling,
+    /// `recovery_rising`.
+    RecoveryRising,
+    /// `recovery_falling`.
+    RecoveryFalling,
+    /// `removal_rising`.
+    RemovalRising,
+    /// `removal_falling`.
+    RemovalFalling,
+    /// `non_unate`.
+    NonUnate,
+    /// `clear`.
+    Clear,
+    /// `preset`.
+    Preset,
+    /// `minimum_period`.
+    MinimumPeriod,
+    /// `max_clock_tree_path`.
+    MaxClockTreePath,
+    /// `min_clock_tree_path`.
+    MinClockTreePath,
+    /// `nochange_high_high`.
+    NochangeHighHigh,
+    /// `nochange_high_low`.
+    NochangeHighLow,
+    /// `nochange_low_high`.
+    NochangeLowHigh,
+    /// `nochange_low_low`.
+    NochangeLowLow,
+}
+
+impl TimingType {
+    /// The type that a `timing_type` attribute names.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "combinational" => Self::Combinational,
+            "combinational_rise" => Self::CombinationalRise,
+            "combinational_fall" => Self::CombinationalFall,
+            "three_state_stable" => Self::ThreeStateStable,
+            "three_state_rise" => Self::ThreeStateRise,
+            "three_state_fall" => Self::ThreeStateFall,
+            "three_state_disable" => Self::ThreeStateDisable,
+            "three_state_disable_rise" => Self::ThreeStateDisableRise,
+            "three_state_disable_fall" => Self::ThreeStateDisableFall,
+            "rising_edge" => Self::RisingEdge,
+            "falling_edge" => Self::FallingEdge,
+            "setup_rising" => Self::SetupRising,
+            "setup_falling" => Self::SetupFalling,
+            "hold_rising" => Self::HoldRising,
+            "hold_falling" => Self::HoldFalling,
+            "recovery_rising" => Self::RecoveryRising,
+            "recovery_falling" => Self::RecoveryFalling,
+            "removal_rising" => Self::RemovalRising,
+            "removal_falling" => Self::RemovalFalling,
+            "non_unate" => Self::NonUnate,
+            "clear" => Self::Clear,
+            "preset" => Self::Preset,
+            "minimum_period" => Self::MinimumPeriod,
+            "max_clock_tree_path" => Self::MaxClockTreePath,
+            "min_clock_tree_path" => Self::MinClockTreePath,
+            "nochange_high_high" => Self::NochangeHighHigh,
+            "nochange_high_low" => Self::NochangeHighLow,
+            "nochange_low_high" => Self::NochangeLowHigh,
+            "nochange_low_low" => Self::NochangeLowLow,
+            _ => return None,
+        })
+    }
+}
+
+/// Why a parsed Liberty file could not be read into a [`Library`], and where.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LibertyError {
+    /// The file is not well-formed Liberty.
+    Parse(ParseError),
+    /// No `library` group among the statements of the file.
+    NoLibrary {
+        /// The whole file.
+        span: Span,
+    },
+    /// A `library` group beside the first.
+    DuplicateLibrary {
+        /// The name of the second group.
+        span: Span,
+    },
+    /// A group that takes one name without exactly one, or a timing table
+    /// that names more than one template.
+    GroupName {
+        /// The kind of group.
+        group: &'static str,
+        /// The name of the group.
+        span: Span,
+    },
+    /// A unit attribute that the library does not give.
+    MissingUnit {
+        /// Which unit attribute.
+        unit: &'static str,
+        /// The name of the `library` group.
+        span: Span,
+    },
+    /// A unit the reader does not know.
+    UnknownUnit {
+        /// The unit as written: a whole string such as `1ns`, or the unit of
+        /// a pair.
+        text: String,
+        /// The unit string, or the unit of the pair.
+        span: Span,
+    },
+    /// Something where a number should be, or a number that is not finite or
+    /// that overflows its unit.
+    InvalidNumber {
+        /// The text as written.
+        text: String,
+        /// The number.
+        span: Span,
+    },
+    /// An attribute in a form the reader does not read: a simple attribute
+    /// written as a list or the reverse, a unit pair with another count of
+    /// values than two, or `related_pin` naming anything but one pin.
+    AttributeForm {
+        /// The name of the attribute.
+        attribute: &'static str,
+        /// The whole attribute.
+        span: Span,
+    },
+    /// A keyword that is not one of the values the format defines for its
+    /// attribute.
+    UnknownValue {
+        /// The name of the attribute.
+        attribute: &'static str,
+        /// The keyword as written.
+        text: String,
+        /// The keyword.
+        span: Span,
+    },
+    /// A template variable that the reader does not know.
+    UnknownVariable {
+        /// The variable as written.
+        text: String,
+        /// The variable.
+        span: Span,
+    },
+    /// An attribute that a group must have and does not.
+    MissingAttribute {
+        /// The kind of group that lacks it.
+        group: &'static str,
+        /// The name of the attribute.
+        attribute: &'static str,
+        /// The name of the group that lacks it, or of the template it refers to.
+        span: Span,
+    },
+    /// An attribute given twice in one group.
+    DuplicateAttribute {
+        /// The name of the attribute.
+        attribute: &'static str,
+        /// The second occurrence.
+        span: Span,
+    },
+    /// Two groups of one kind with one name, where the names must differ, or
+    /// one of a timing arc's tables twice.
+    DuplicateName {
+        /// The kind of group.
+        group: &'static str,
+        /// The shared name.
+        name: String,
+        /// The name of the second group.
+        span: Span,
+    },
+    /// A timing table that refers to no template of the library.
+    MissingTemplate {
+        /// The template name as written, or the table's own name when the
+        /// table gives none.
+        template: String,
+        /// The name of the table that refers to it.
+        table: &'static str,
+        /// The template name, or the name of the table.
+        span: Span,
+    },
+    /// A table with another number of values than its axes have points.
+    ValueCount {
+        /// The number of axis points, multiplied for a two-dimensional table.
+        expected: usize,
+        /// The number of values the table gives.
+        found: usize,
+        /// The `values` attribute.
+        span: Span,
+    },
+    /// A table that the NLDM evaluator rejects: an axis with a single point,
+    /// or one that does not run one way.
+    InvalidTable {
+        /// The name of the table.
+        table: &'static str,
+        /// What the evaluator rejected.
+        source: NldmError,
+        /// The name of the table group.
+        span: Span,
+    },
+}
+
+impl LibertyError {
+    /// Where in the file the error is.
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Parse(error) => error.span,
+            Self::NoLibrary { span }
+            | Self::DuplicateLibrary { span }
+            | Self::GroupName { span, .. }
+            | Self::MissingUnit { span, .. }
+            | Self::UnknownUnit { span, .. }
+            | Self::InvalidNumber { span, .. }
+            | Self::AttributeForm { span, .. }
+            | Self::UnknownValue { span, .. }
+            | Self::UnknownVariable { span, .. }
+            | Self::MissingAttribute { span, .. }
+            | Self::DuplicateAttribute { span, .. }
+            | Self::DuplicateName { span, .. }
+            | Self::MissingTemplate { span, .. }
+            | Self::ValueCount { span, .. }
+            | Self::InvalidTable { span, .. } => *span,
+        }
+    }
+}
+
+impl fmt::Display for LibertyError {
+    /// `line:column: message`, in the manner of a compiler diagnostic.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: ", self.span().start)?;
+        match self {
+            Self::Parse(error) => f.write_str(&error.message),
+            Self::NoLibrary { .. } => f.write_str("no library group in the file"),
+            Self::DuplicateLibrary { .. } => f.write_str("more than one library group"),
+            Self::GroupName { group, .. } => {
+                write!(f, "{group} group needs exactly one name")
+            }
+            Self::MissingUnit { unit, .. } => write!(f, "no {unit} in the library"),
+            Self::UnknownUnit { text, .. } => write!(f, "unknown unit {text:?}"),
+            Self::InvalidNumber { text, .. } => write!(f, "{text:?} is not a finite number"),
+            Self::AttributeForm { attribute, .. } => {
+                write!(
+                    f,
+                    "attribute {attribute:?} is not in a form this reader reads"
+                )
+            }
+            Self::UnknownValue {
+                attribute, text, ..
+            } => {
+                write!(f, "{text:?} is not a {attribute}")
+            }
+            Self::UnknownVariable { text, .. } => {
+                write!(f, "unknown template variable {text:?}")
+            }
+            Self::MissingAttribute {
+                group, attribute, ..
+            } => {
+                write!(f, "{group} group without {attribute}")
+            }
+            Self::DuplicateAttribute { attribute, .. } => {
+                write!(f, "{attribute} is given twice")
+            }
+            Self::DuplicateName { group, name, .. } => {
+                write!(f, "two {group} groups named {name:?}")
+            }
+            Self::MissingTemplate {
+                template, table, ..
+            } => write!(
+                f,
+                "no lu_table_template named {template:?}, referenced by {table}"
+            ),
+            Self::ValueCount {
+                expected, found, ..
+            } => write!(f, "{expected} values needed for the axes, found {found}"),
+            Self::InvalidTable { table, source, .. } => write!(f, "{table}: {source}"),
+        }
+    }
+}
+
+impl From<ParseError> for LibertyError {
+    fn from(error: ParseError) -> Self {
+        Self::Parse(error)
+    }
+}
+
+impl std::error::Error for LibertyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Parse(error) => Some(error),
+            Self::InvalidTable { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// The one name of a group that takes one, as `library ( name )` does.
+fn group_name<'a>(group: &Group<'a>, kind: &'static str) -> Result<&'a str, LibertyError> {
+    match group.args.as_slice() {
+        [name] => Ok(name.unquoted()),
+        _ => Err(LibertyError::GroupName {
+            group: kind,
+            span: group.name_span,
+        }),
+    }
+}
+
+/// An attribute of a group: simple, `name : value ;`, or complex,
+/// `name ( values ) ;`.
+enum Attribute<'a> {
+    Simple(&'a Attr<'a>),
+    Complex(&'a ComplexAttr<'a>),
+}
+
+impl Attribute<'_> {
+    fn span(&self) -> Span {
+        match self {
+            Self::Simple(attr) => attr.span,
+            Self::Complex(attr) => attr.span,
+        }
+    }
+}
+
+/// The one attribute called `name` among `items`, simple or complex. A group
+/// of that name is not an attribute, and two attributes are an error.
+fn attribute<'a>(
+    items: &'a [Item<'a>],
+    name: &'static str,
+) -> Result<Option<Attribute<'a>>, LibertyError> {
+    let mut found = None;
+    for item in items {
+        let here = match item {
+            Item::Attr(attr) if attr.name == name => Some(Attribute::Simple(attr)),
+            Item::ComplexAttr(attr) if attr.name == name => Some(Attribute::Complex(attr)),
+            _ => None,
+        };
+        if here.is_some() {
+            if found.is_some() {
+                return Err(LibertyError::DuplicateAttribute {
+                    attribute: name,
+                    span: item.span(),
+                });
+            }
+            found = here;
+        }
+    }
+    Ok(found)
+}
+
+/// The simple attribute called `name`, or the error for one written as a list.
+fn simple<'a>(
+    items: &'a [Item<'a>],
+    name: &'static str,
+) -> Result<Option<&'a Attr<'a>>, LibertyError> {
+    match attribute(items, name)? {
+        None => Ok(None),
+        Some(Attribute::Simple(attr)) => Ok(Some(attr)),
+        Some(other) => Err(LibertyError::AttributeForm {
+            attribute: name,
+            span: other.span(),
+        }),
+    }
+}
+
+/// The complex attribute called `name`, or the error for one written as a
+/// simple attribute.
+fn complex<'a>(
+    items: &'a [Item<'a>],
+    name: &'static str,
+) -> Result<Option<&'a ComplexAttr<'a>>, LibertyError> {
+    match attribute(items, name)? {
+        None => Ok(None),
+        Some(Attribute::Complex(attr)) => Ok(Some(attr)),
+        Some(other) => Err(LibertyError::AttributeForm {
+            attribute: name,
+            span: other.span(),
+        }),
+    }
+}
+
+/// The simple attribute called `name` read by `from_name`, or the error for a
+/// value it does not know.
+fn keyword<T>(
+    items: &[Item<'_>],
+    name: &'static str,
+    from_name: fn(&str) -> Option<T>,
+) -> Result<Option<T>, LibertyError> {
+    match simple(items, name)? {
+        None => Ok(None),
+        Some(attr) => {
+            from_name(attr.value.unquoted())
+                .map(Some)
+                .ok_or_else(|| LibertyError::UnknownValue {
+                    attribute: name,
+                    text: attr.value.unquoted().to_owned(),
+                    span: attr.value.span,
+                })
+        }
+    }
+}
+
+/// The template variable that `value` names.
+fn variable(value: &Value<'_>) -> Result<Variable, LibertyError> {
+    Variable::from_name(value.unquoted()).ok_or_else(|| LibertyError::UnknownVariable {
+        text: value.unquoted().to_owned(),
+        span: value.span,
+    })
+}
+
+/// `value` as a number in canonical units.
+fn number(scale: Scale, value: &Value<'_>) -> Result<f64, LibertyError> {
+    scale
+        .apply(value.unquoted())
+        .ok_or_else(|| LibertyError::InvalidNumber {
+            text: value.unquoted().to_owned(),
+            span: value.span,
+        })
+}
+
+/// The numbers in the values of a list attribute such as
+/// `index_1 ( "0.010, 0.100" )`, in canonical units. Within a value, comma
+/// and white space separate the numbers, and so does a `\` that ends its
+/// line inside a string.
+fn numbers(scale: Scale, attr: &ComplexAttr<'_>) -> Result<Vec<f64>, LibertyError> {
+    let mut numbers = Vec::new();
+    for value in &attr.values {
+        for (range, token) in tokens(value.unquoted()) {
+            match scale.apply(token) {
+                Some(number) => numbers.push(number),
+                None => {
+                    return Err(LibertyError::InvalidNumber {
+                        text: token.to_owned(),
+                        span: within(value, range),
+                    })
+                }
+            }
+        }
+    }
+    Ok(numbers)
+}
+
+/// Splits the text of one value of a list attribute into its numbers, each
+/// with the range of the text it occupies.
+fn tokens(text: &str) -> Vec<(Range<usize>, &str)> {
+    let mut tokens = Vec::new();
+    let mut start = None;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let separator = if c == ',' || c.is_whitespace() {
+            true
+        } else if c == '\\' && matches!(chars.peek(), Some((_, '\n' | '\r'))) {
+            if let Some((_, line_break)) = chars.next() {
+                if line_break == '\r' && matches!(chars.peek(), Some((_, '\n'))) {
+                    chars.next();
+                }
+            }
+            true
+        } else {
+            false
+        };
+        if separator {
+            if let Some(from) = start.take() {
+                tokens.push((from..at, &text[from..at]));
+            }
+        } else if start.is_none() {
+            start = Some(at);
+        }
+    }
+    if let Some(from) = start {
+        tokens.push((from..text.len(), &text[from..]));
+    }
+    tokens
+}
+
+/// The span of the `range` of a value's unquoted text, for a number inside a
+/// list.
+fn within(value: &Value<'_>, range: Range<usize>) -> Span {
+    let quote = usize::from(value.kind == ValueKind::String);
+    let position = |end: usize| {
+        let offset = value.span.start.offset + quote + end;
+        match value.text.get(..quote + end) {
+            Some(before) => match before.rfind('\n') {
+                Some(line_break) => Pos {
+                    line: value.span.start.line + before.matches('\n').count(),
+                    col: before[line_break + 1..].chars().count() + 1,
+                    offset,
+                },
+                None => Pos {
+                    line: value.span.start.line,
+                    col: value.span.start.col + before.chars().count(),
+                    offset,
+                },
+            },
+            None => value.span.start,
+        }
+    };
+    Span::new(position(range.start), position(range.end))
+}
+
+/// Whether `axis` runs from high to low.
+fn runs_down(axis: &[f64]) -> bool {
+    matches!((axis.first(), axis.last()), (Some(first), Some(last)) if first > last)
+}
+
+/// Reorders the row-major `values`, `width` to a row, so that the last row
+/// comes first.
+fn reverse_rows(values: &mut Vec<f64>, width: usize) {
+    if width == 0 {
+        return;
+    }
+    let mut reordered = Vec::with_capacity(values.len());
+    for row in values.rchunks(width) {
+        reordered.extend_from_slice(row);
+    }
+    *values = reordered;
+}
+
+/// Where a table is in the file, for the errors it can give.
+struct TableAt {
+    /// Which of a timing arc's tables it is.
+    kind: TableKind,
+    /// The name of the table group.
+    name: Span,
+    /// Its `values` attribute.
+    values: Span,
+}
+
+impl TableAt {
+    /// Checks that a table has one value per point of its axes.
+    fn count(&self, expected: usize, values: &[f64]) -> Result<(), LibertyError> {
+        if values.len() == expected {
+            Ok(())
+        } else {
+            Err(LibertyError::ValueCount {
+                expected,
+                found: values.len(),
+                span: self.values,
+            })
+        }
+    }
+
+    /// The error for a table that the NLDM evaluator rejected.
+    fn invalid(&self, source: NldmError) -> LibertyError {
+        LibertyError::InvalidTable {
+            table: self.kind.name(),
+            source,
+            span: self.name,
+        }
+    }
+}
