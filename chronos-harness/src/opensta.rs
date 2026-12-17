@@ -1,0 +1,925 @@
+//! Black-box OpenSTA adapter.
+//!
+//! [`OpenSta::report`] writes a small Tcl command file, runs the `sta`
+//! executable on it as a separate process, and parses the text report it
+//! prints into a [`TimingReport`]. The adapter depends only on the program's
+//! documented command line and report text: nothing of the tool is linked,
+//! embedded or vendored, and its licence splash is switched off so that no
+//! tool text reaches the output. Tested with OpenSTA 3.1.0.
+//!
+//! [`TimingReport`]: crate::report::TimingReport
+
+use crate::report::{
+    Adjustment, Analysis, Clock, PathPoint, PathReport, TimingReport, Transition,
+    DEFAULT_TIME_DIGITS,
+};
+use std::ffi::OsStr;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Something wrong in the text of a timing report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParseError {
+    /// The text holds no `report_checks` path at all.
+    NoPaths,
+    /// A path is missing a required field or its endpoint pin row.
+    Incomplete {
+        /// What is missing.
+        what: &'static str,
+    },
+    /// A line of the report could not be read.
+    Malformed {
+        /// 1-based number of the offending line.
+        line: usize,
+        /// The offending line.
+        text: String,
+    },
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoPaths => f.write_str("no timing path in the report"),
+            Self::Incomplete { what } => write!(f, "a path without its {what}"),
+            Self::Malformed { line, text } => write!(f, "line {line}: cannot read {text:?}"),
+        }
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+/// What the adapter should time.
+#[derive(Debug, Clone)]
+pub struct StaRun {
+    top: String,
+    liberty: Vec<PathBuf>,
+    verilog: Vec<PathBuf>,
+    sdc: Option<PathBuf>,
+    digits: u32,
+}
+
+impl StaRun {
+    /// A run that links the module `top`.
+    pub fn new(top: impl Into<String>) -> Self {
+        Self {
+            top: top.into(),
+            liberty: Vec::new(),
+            verilog: Vec::new(),
+            sdc: None,
+            digits: DEFAULT_TIME_DIGITS,
+        }
+    }
+
+    /// Name of the top-level module.
+    pub fn top(&self) -> &str {
+        &self.top
+    }
+
+    /// Adds a Liberty library to read before linking.
+    pub fn liberty(mut self, path: impl Into<PathBuf>) -> Self {
+        self.liberty.push(path.into());
+        self
+    }
+
+    /// Adds a Verilog netlist to read before linking.
+    pub fn verilog(mut self, path: impl Into<PathBuf>) -> Self {
+        self.verilog.push(path.into());
+        self
+    }
+
+    /// Sets the SDC constraints to read after linking.
+    pub fn sdc(mut self, path: impl Into<PathBuf>) -> Self {
+        self.sdc = Some(path.into());
+        self
+    }
+
+    /// Number of decimals the report prints; at least 1.
+    pub fn digits(mut self, digits: u32) -> Self {
+        self.digits = digits.max(1);
+        self
+    }
+
+    /// The Tcl commands the run consists of: read, link, constrain, then
+    /// report every endpoint's worst early and late path in ps and fF.
+    pub fn command_file(&self) -> String {
+        self.command_file_from(Path::new(""))
+    }
+
+    fn command_file_from(&self, base: &Path) -> String {
+        let mut tcl = format!(
+            "set top {}\nputs \"CHRONOS_DESIGN\\t$top\"\n",
+            tcl_word(&self.top)
+        );
+        for lib in &self.liberty {
+            tcl.push_str(&format!(
+                "read_liberty {}\n",
+                tcl_word(&base.join(lib).to_string_lossy())
+            ));
+        }
+        for netlist in &self.verilog {
+            tcl.push_str(&format!(
+                "read_verilog {}\n",
+                tcl_word(&base.join(netlist).to_string_lossy())
+            ));
+        }
+        tcl.push_str("link_design $top\n");
+        if let Some(sdc) = &self.sdc {
+            tcl.push_str(&format!(
+                "read_sdc {}\n",
+                tcl_word(&base.join(sdc).to_string_lossy())
+            ));
+        }
+        tcl.push_str(&format!("set sta_report_default_digits {}\n", self.digits));
+        tcl.push_str(
+            "set_cmd_units -time ps -capacitance fF -voltage V -current mA\n\
+             foreach clk [all_clocks] {\n\
+             \x20 puts \"CHRONOS_CLOCK\\t[get_name $clk]\\t[get_property $clk period]\"\n\
+             \x20 foreach src [get_property $clk sources] {\n\
+             \x20   puts \"CHRONOS_SOURCE\\t[get_name $clk]\\t[get_full_name $src]\"\n\
+             \x20 }\n\
+             }\n\
+             report_clock_properties\n",
+        );
+        tcl.push_str(&format!(
+            "report_checks -path_delay min_max -format full_clock_expanded \
+             -fields {{capacitance slew input_pin net fanout}} -digits {} -no_line_splits \
+             -group_path_count {}\n",
+            self.digits, 1_000_000
+        ));
+        tcl
+    }
+}
+
+/// Encodes one literal argument in a double-quoted Tcl word.
+fn tcl_word(value: &str) -> String {
+    let mut word = String::from("\"");
+    for ch in value.chars() {
+        if matches!(ch, '\\' | '"' | '$' | '[') {
+            word.push('\\');
+        }
+        word.push(ch);
+    }
+    word.push('"');
+    word
+}
+
+/// What one oracle run produced.
+#[derive(Debug)]
+pub struct OracleOutput {
+    /// The parsed timing report.
+    pub report: TimingReport,
+    /// Diagnostic records the tool printed that begin with the word `Error`;
+    /// a report from a run with errors is not to be trusted.
+    pub errors: Vec<String>,
+    /// Diagnostic records the tool printed that begin with the word `Warning`.
+    pub warnings: Vec<String>,
+}
+
+/// Why an oracle run did not produce a report.
+#[derive(Debug)]
+pub enum OracleError {
+    /// `OPENSTA_BIN` names a file that does not exist.
+    NotFound(PathBuf),
+    /// The command file could not be written or the program not started.
+    Io(io::Error),
+    /// The program exited with a failure status.
+    Failed { status: ExitStatus, stderr: String },
+    /// The report text could not be parsed.
+    Parse(ParseError),
+}
+
+impl fmt::Display for OracleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(path) => write!(f, "OpenSTA executable not found at {}", path.display()),
+            Self::Io(error) => write!(f, "cannot run OpenSTA: {error}"),
+            Self::Failed { status, stderr } => {
+                write!(f, "OpenSTA failed ({status}): {}", stderr.trim())
+            }
+            Self::Parse(error) => write!(f, "cannot read the OpenSTA report: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for OracleError {}
+
+impl From<io::Error> for OracleError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<ParseError> for OracleError {
+    fn from(error: ParseError) -> Self {
+        Self::Parse(error)
+    }
+}
+
+/// The `sta` executable, run as a black box.
+#[derive(Debug)]
+pub struct OpenSta {
+    bin: PathBuf,
+}
+
+impl OpenSta {
+    /// Uses the executable at `bin`.
+    pub fn from_path(bin: impl Into<PathBuf>) -> Self {
+        Self { bin: bin.into() }
+    }
+
+    /// The executable as given.
+    pub fn path(&self) -> &Path {
+        &self.bin
+    }
+
+    /// Finds the executable: a nonempty `OPENSTA_BIN`, otherwise a file named
+    /// `sta` on the search path. Returns `None` when neither is there.
+    pub fn discover() -> Result<Option<Self>, OracleError> {
+        Self::from_env(
+            std::env::var_os("OPENSTA_BIN").as_deref(),
+            std::env::var_os("PATH").as_deref(),
+        )
+    }
+
+    /// [`Self::discover`] with the two environment variables passed in.
+    pub fn from_env(
+        bin: Option<&OsStr>,
+        search_path: Option<&OsStr>,
+    ) -> Result<Option<Self>, OracleError> {
+        if let Some(bin) = bin.filter(|bin| !bin.is_empty()) {
+            let bin = PathBuf::from(bin);
+            if bin.is_file() {
+                return Ok(Some(Self::from_path(bin)));
+            }
+            return Err(OracleError::NotFound(bin));
+        }
+        let on_path = std::env::split_paths(search_path.unwrap_or_default())
+            .map(|dir| dir.join("sta"))
+            .find(|candidate| candidate.is_file());
+        Ok(on_path.map(Self::from_path))
+    }
+
+    /// Times the run and parses the report. Relative input and executable
+    /// paths are resolved from the caller's working directory.
+    pub fn report(&self, run: &StaRun) -> Result<OracleOutput, OracleError> {
+        let caller_dir = std::env::current_dir()?;
+        let scratch = caller_dir.join(std::env::temp_dir()).join(format!(
+            "chronos-harness-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::create_dir_all(&scratch)?;
+        let command_file = scratch.join("report.tcl");
+        let started = fs::write(&command_file, run.command_file_from(&caller_dir)).and_then(|()| {
+            Command::new(caller_dir.join(&self.bin))
+                .args(["-no_init", "-no_splash", "-exit"])
+                .arg(&command_file)
+                .current_dir(&caller_dir)
+                .output()
+        });
+        let _ = fs::remove_dir_all(&scratch);
+        let output = started?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if !output.status.success() {
+            // OpenSTA reports many failures, such as an unreadable file, on
+            // stdout and leaves stderr empty.
+            let diagnostic = if stderr.trim().is_empty() {
+                stdout.as_ref()
+            } else {
+                stderr.as_ref()
+            };
+            return Err(OracleError::Failed {
+                status: output.status,
+                stderr: tail(diagnostic, 2000),
+            });
+        }
+        let (errors, warnings) = diagnostics(stdout.lines().chain(stderr.lines()));
+        let report = parse_report(&stdout)?;
+        Ok(OracleOutput {
+            report,
+            errors,
+            warnings,
+        })
+    }
+}
+
+/// The last `limit` characters of a text.
+fn tail(text: &str, limit: usize) -> String {
+    let start = text
+        .char_indices()
+        .nth_back(limit.saturating_sub(1))
+        .map_or(0, |(i, _)| i);
+    text[start..].to_string()
+}
+
+fn diagnostics<'a>(lines: impl Iterator<Item = &'a str>) -> (Vec<String>, Vec<String>) {
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    for line in lines {
+        let line = line.trim();
+        // A diagnostic record starts with its kind as a word of its own. A
+        // report line that merely starts with a clock or net named `ErrorClk`
+        // is not one.
+        if is_diagnostic(line, "Error") {
+            errors.push(line.to_string());
+        } else if is_diagnostic(line, "Warning") {
+            warnings.push(line.to_string());
+        }
+    }
+    (errors, warnings)
+}
+
+/// True when `line` begins with `kind` as a whole word, as a diagnostic
+/// record of that kind does.
+fn is_diagnostic(line: &str, kind: &str) -> bool {
+    line.strip_prefix(kind)
+        .is_some_and(|rest| rest.starts_with(|c: char| !c.is_alphanumeric() && c != '_'))
+}
+
+const DESIGN_LINE: &str = "CHRONOS_DESIGN\t";
+const CLOCK_LINE: &str = "CHRONOS_CLOCK\t";
+const SOURCE_LINE: &str = "CHRONOS_SOURCE\t";
+
+/// Column names the `report_checks` header may carry before `Description`.
+const COLUMNS: [&str; 5] = ["Fanout", "Cap", "Slew", "Delay", "Time"];
+
+/// Parses the text a run printed into a timing report.
+pub fn parse_report(text: &str) -> Result<TimingReport, ParseError> {
+    let mut design = String::new();
+    let mut clocks: Vec<Clock> = Vec::new();
+    let mut in_clock_table = false;
+    let mut paths: Vec<PathReport> = Vec::new();
+    let mut current: Option<PathBuilder> = None;
+    let mut saw_path = false;
+    let mut time_digits = None;
+
+    for (index, raw) in text.lines().enumerate() {
+        let line_number = index + 1;
+        let line = raw.trim();
+        if in_clock_table {
+            if is_separator(line)
+                || parse_clock_row(line, &mut clocks).map_err(|_| malformed(line_number, line))?
+            {
+                continue;
+            }
+            in_clock_table = false;
+        }
+        if line.starts_with("Clock") && line.contains("Period") && line.contains("Waveform") {
+            in_clock_table = true;
+        } else if let Some(name) = line.strip_prefix(DESIGN_LINE) {
+            design = name.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix(CLOCK_LINE) {
+            let mut fields = rest.split('\t');
+            let name = fields.next().unwrap_or_default().trim().to_string();
+            match (
+                name.is_empty(),
+                fields.next().and_then(|f| f.trim().parse::<f64>().ok()),
+            ) {
+                (false, Some(period_ps)) => clocks.push(Clock {
+                    name,
+                    period_ps,
+                    waveform_ps: Vec::new(),
+                    sources: Vec::new(),
+                }),
+                _ => return Err(malformed(line_number, line)),
+            }
+        } else if let Some(rest) = line.strip_prefix(SOURCE_LINE) {
+            let mut fields = rest.split('\t');
+            let clock = fields.next().unwrap_or_default().trim();
+            let source = fields.next().unwrap_or_default().trim().to_string();
+            match clocks.iter_mut().find(|c| c.name == clock) {
+                Some(clock) if !source.is_empty() => clock.sources.push(source),
+                _ => return Err(malformed(line_number, line)),
+            }
+        } else if let Some(name) = line.strip_prefix("Startpoint:") {
+            if let Some(done) = current.take() {
+                paths.push(done.build()?);
+            }
+            current = Some(PathBuilder::new(before_parenthesis(name)));
+            saw_path = true;
+        } else if let Some(endpoint) = line.strip_prefix("Endpoint:") {
+            if let Some(builder) = current.as_mut() {
+                let endpoint = endpoint.trim();
+                let (name, description) = endpoint.split_once(" (").unwrap_or((endpoint, ""));
+                builder.endpoint = name.trim_end().to_owned();
+                builder.clock = description
+                    .strip_suffix(')')
+                    .and_then(|text| text.split_once(" clocked by "))
+                    .map_or("", |(_, clock)| clock)
+                    .to_owned();
+            }
+        } else if let Some(kind) = line.strip_prefix("Path Type:") {
+            if let Some(builder) = current.as_mut() {
+                builder.analysis = match kind.trim() {
+                    kind if kind.starts_with("min") => Some(Analysis::Min),
+                    kind if kind.starts_with("max") => Some(Analysis::Max),
+                    _ => None,
+                };
+            }
+        } else if let Some(builder) = current.as_mut() {
+            if is_separator(line) {
+                builder.close_block();
+            } else if is_column_header(line) {
+                builder.set_columns(raw);
+            } else if let Some(step) =
+                step(raw, &builder.layout).map_err(|_| malformed(line_number, line))?
+            {
+                // report_checks uses one fixed-point format for all paths.
+                // Keep the trailing-zero precision before losing it in f64.
+                if time_digits.is_none() && step.description == "data arrival time" {
+                    time_digits = line.split_whitespace().next().map(|time| {
+                        time.split_once('.')
+                            .map_or(0, |(_, fraction)| fraction.len() as u32)
+                    });
+                }
+                builder
+                    .absorb(step)
+                    .map_err(|_| malformed(line_number, line))?;
+            }
+        }
+    }
+    if let Some(done) = current.take() {
+        paths.push(done.build()?);
+    }
+    if !saw_path || paths.is_empty() {
+        return Err(ParseError::NoPaths);
+    }
+    let mut report = TimingReport::from_paths(design, clocks, paths);
+    if let Some(digits) = time_digits {
+        report.time_digits = digits;
+    }
+    Ok(report)
+}
+
+/// The terms between the capture clock edge and the required time.
+fn is_adjustment(description: &str) -> bool {
+    (description.starts_with("library ") && description.ends_with(" time"))
+        || matches!(description, "output external delay" | "clock uncertainty")
+}
+
+fn malformed(line: usize, text: &str) -> ParseError {
+    ParseError::Malformed {
+        line,
+        text: text.to_string(),
+    }
+}
+
+fn before_parenthesis(text: &str) -> String {
+    text.trim()
+        .split_once(" (")
+        .map_or(text.trim(), |(name, _)| name.trim())
+        .to_string()
+}
+
+/// Reads a row of the clock table: a name followed by its period and waveform
+/// edges. The row carries the resolved period, which the marker of a
+/// generated clock lacks. False when the line is not such a row.
+fn parse_clock_row(line: &str, clocks: &mut Vec<Clock>) -> Result<bool, ()> {
+    // Use the declared name in full, including numeric names and whitespace.
+    let known = clocks
+        .iter_mut()
+        .filter(|c| {
+            line.strip_prefix(&c.name)
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        })
+        .max_by_key(|c| c.name.len());
+    let Some((name, values)) = known
+        .as_ref()
+        .map(|c| line.split_at(c.name.len()))
+        .or_else(|| line.split_once(char::is_whitespace))
+    else {
+        return Ok(false);
+    };
+    let mut numbers = Vec::new();
+    for field in values.split_whitespace() {
+        match field.parse::<f64>() {
+            Ok(number) => numbers.push(number),
+            // The fields have a fixed width, so an edge that fills its field
+            // touches the next one.
+            Err(_) => match touching_numbers(field) {
+                Some(touching) => numbers.extend(touching),
+                None => break,
+            },
+        }
+    }
+    let Some((period_ps, waveform_ps)) = numbers.split_first() else {
+        // The first Startpoint line may follow the last row without a blank.
+        return Ok(false);
+    };
+    if !period_ps.is_finite()
+        || waveform_ps.len() < 2
+        || waveform_ps.iter().any(|edge| !edge.is_finite())
+    {
+        return if known.is_some() { Err(()) } else { Ok(false) };
+    }
+    match known {
+        Some(clock) => {
+            clock.period_ps = *period_ps;
+            clock.waveform_ps = waveform_ps.to_vec();
+        }
+        // Standalone reports may have a table without CHRONOS_CLOCK markers.
+        None => clocks.push(Clock {
+            name: name.to_owned(),
+            period_ps: *period_ps,
+            waveform_ps: waveform_ps.to_vec(),
+            sources: Vec::new(),
+        }),
+    }
+    Ok(true)
+}
+
+/// The numbers in one whitespace-delimited word of the clock table. Its
+/// fields have a fixed width, so an edge that fills its field touches the
+/// next one. They all print the same number of decimals, which is where
+/// each one ends. None when the word is not entirely numbers.
+fn touching_numbers(word: &str) -> Option<Vec<f64>> {
+    let decimals = trailing_decimals(word);
+    let mut rest = word;
+    let mut numbers = Vec::new();
+    while let Some((value, len)) = take_fixed_point(rest, decimals) {
+        numbers.push(value);
+        rest = &rest[len..];
+    }
+    (rest.is_empty() && numbers.len() > 1).then_some(numbers)
+}
+
+/// The number of decimal places the last number of `text` prints with. The
+/// numbers of a row all print the same number, and only the last one ends
+/// cleanly when they touch.
+fn trailing_decimals(text: &str) -> usize {
+    text.rsplit_once('.').map_or(0, |(_, fraction)| {
+        fraction.bytes().take_while(|b| b.is_ascii_digit()).count()
+    })
+}
+
+/// The number at the start of `text` that prints with `decimals` places,
+/// with its length in bytes.
+fn take_fixed_point(text: &str, decimals: usize) -> Option<(f64, usize)> {
+    let unsigned = text.strip_prefix('-').unwrap_or(text);
+    let integral = unsigned.bytes().take_while(|b| b.is_ascii_digit()).count();
+    let point = if decimals == 0 {
+        0
+    } else {
+        let digits = unsigned[integral..]
+            .strip_prefix('.')?
+            .bytes()
+            .take(decimals)
+            .filter(|b| b.is_ascii_digit())
+            .count();
+        (digits == decimals).then_some(1 + decimals)?
+    };
+    if integral == 0 {
+        return None;
+    }
+    let len = text.len() - unsigned.len() + integral + point;
+    Some((text[..len].parse().ok()?, len))
+}
+
+fn is_separator(line: &str) -> bool {
+    line.len() >= 10 && line.chars().all(|c| c == '-')
+}
+
+fn is_column_header(line: &str) -> bool {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    words.last() == Some(&"Description")
+        && words
+            .iter()
+            .all(|w| COLUMNS.contains(w) || *w == "Description")
+}
+
+/// One report line with numbers in front of a description.
+#[derive(Debug, PartialEq)]
+struct Step {
+    /// The numbers, in the order printed.
+    numbers: Vec<f64>,
+    /// The edge marker, when the line carries one.
+    transition: Option<Transition>,
+    /// The text after the numbers.
+    description: String,
+}
+
+impl Step {
+    /// The value printed in the named column. Short lines leave the leading
+    /// columns out, so the numbers line up with the end of the header.
+    fn column(&self, columns: &[&str], name: &str) -> Option<f64> {
+        let position = columns.iter().position(|c| *c == name)?;
+        let offset = columns.len().checked_sub(self.numbers.len())?;
+        self.numbers.get(position.checked_sub(offset)?).copied()
+    }
+}
+
+fn step(line: &str, layout: &Layout) -> Result<Option<Step>, ()> {
+    let mut fields = line.split_whitespace().peekable();
+    let mut numbers = Vec::new();
+    let mut consumed = 0;
+    // A value that fills its fixed-width field touches the next one, so the
+    // numbers of the row are then read by column instead.
+    let mut touching = false;
+    while let Some(word) = fields.peek().copied() {
+        match word.parse::<f64>() {
+            Ok(value) if value.is_finite() => numbers.push(value),
+            Ok(_) => {
+                // A net named `nan` or `inf` prints as `nan (net)`; any other
+                // non-finite value is a malformed timing column.
+                let mut after = fields.clone().skip(1);
+                if after.next() == Some("(net)") && after.next().is_none() {
+                    break;
+                }
+                return Err(());
+            }
+            Err(_) => {
+                touching = is_number_run(word);
+                break;
+            }
+        }
+        fields.next();
+        consumed += 1;
+    }
+    // The fanout is an integer, so one that touches the capacitance still
+    // reads as a single number, one that spans the two columns.
+    if layout.columns.first() == Some(&"Fanout") && !numbers.is_empty() {
+        touching |= line.split_whitespace().next().is_some_and(|word| {
+            let start = line.len() - line.trim_start().len();
+            start < layout.ends[0] && start + word.len() > layout.ends[0]
+        });
+    }
+    if touching {
+        let block = number_block(line);
+        if let Some(by_column) = column_numbers(block, layout) {
+            numbers = by_column;
+            consumed = block.split_whitespace().count();
+        }
+    }
+    let mut fields = line.split_whitespace().skip(consumed).peekable();
+    let marker = fields
+        .peek()
+        .and_then(|word| Transition::from_report_marker(word));
+    let transition = match marker {
+        Some(transition) if !numbers.is_empty() => {
+            fields.next();
+            Some(transition)
+        }
+        // A transition in the table's marker column after an invalid numeric
+        // field still identifies a malformed timing row.
+        _ if matches!(
+            layout
+                .transition_slot
+                .and_then(|start| line.get(start..start + 3)),
+            Some(" ^ " | " v ")
+        ) =>
+        {
+            return Err(())
+        }
+        _ => None,
+    };
+    let description = fields.collect::<Vec<_>>().join(" ");
+    Ok(
+        (!numbers.is_empty() && !description.is_empty()).then_some(Step {
+            numbers,
+            transition,
+            description,
+        }),
+    )
+}
+
+/// The numbers of a path row, each read from the column it starts in. A
+/// column ends where its name in the header does, and a number longer than
+/// its column pushes the following ones to the right. None when the text is
+/// not such a row.
+fn column_numbers(block: &str, layout: &Layout) -> Option<Vec<f64>> {
+    let decimals = trailing_decimals(block);
+    let mut numbers = Vec::new();
+    let mut at = 0;
+    let mut shift = 0;
+    for (column, &end) in layout.ends.iter().enumerate() {
+        let rest = &block[at..];
+        let start = at + rest.len() - rest.trim_start().len();
+        let end = end + shift;
+        if start == block.len() {
+            break;
+        }
+        if start < end {
+            let (value, len) = if layout.columns[column] == "Fanout" {
+                // The fanout is an integer, right-aligned in its column.
+                let end = end.min(block.len());
+                (block[start..end].parse().ok()?, end - start)
+            } else {
+                take_fixed_point(&block[start..], decimals)?
+            };
+            numbers.push(value);
+            shift += (start + len).saturating_sub(end);
+            at = start + len;
+        }
+    }
+    (block[at..].trim().is_empty() && !numbers.is_empty()).then_some(numbers)
+}
+
+/// The start of `line` up to the last character that can belong to a number,
+/// a digit, a decimal point or a minus sign, with the spaces in between.
+fn number_block(line: &str) -> &str {
+    let end = line
+        .bytes()
+        .take_while(|b| matches!(*b, b' ' | b'.' | b'-' | b'0'..=b'9'))
+        .count();
+    &line[..end]
+}
+
+/// True when every character of `word` can belong to a number.
+fn is_number_run(word: &str) -> bool {
+    word.bytes().all(|b| matches!(b, b'.' | b'-' | b'0'..=b'9'))
+}
+
+/// The whitespace-separated words of `text`, each with where it ends, in
+/// bytes from the start of the text.
+fn word_ends(text: &str) -> impl Iterator<Item = (&str, usize)> + '_ {
+    let mut end = 0;
+    text.split_whitespace().map(move |word| {
+        let start = end + text[end..].find(word).expect("a word is part of its text");
+        end = start + word.len();
+        (word, end)
+    })
+}
+
+#[derive(Debug, PartialEq)]
+enum Block {
+    Launch,
+    Capture,
+    Summary,
+}
+
+/// Where the columns of a path report sit. The oracle prints every number
+/// right-aligned in a field of a fixed width and puts nothing between two
+/// fields, so a value that fills its field touches the next one.
+#[derive(Debug, PartialEq)]
+struct Layout {
+    /// The numeric columns, in the order the header names them.
+    columns: Vec<&'static str>,
+    /// For each column, where its field ends, in bytes from the start of a row.
+    ends: Vec<usize>,
+    /// Where the transition marker of a full row sits, in bytes from the
+    /// start of a row.
+    transition_slot: Option<usize>,
+}
+
+#[derive(Debug)]
+struct PathBuilder {
+    startpoint: String,
+    endpoint: String,
+    clock: String,
+    analysis: Option<Analysis>,
+    block: Block,
+    layout: Layout,
+    points: Vec<PathPoint>,
+    capture_points: Vec<PathPoint>,
+    adjustments: Vec<Adjustment>,
+    arrival: Option<f64>,
+    required: Option<f64>,
+    slack: Option<f64>,
+}
+
+impl PathBuilder {
+    fn new(startpoint: String) -> Self {
+        Self {
+            startpoint,
+            endpoint: String::new(),
+            clock: String::new(),
+            analysis: None,
+            block: Block::Launch,
+            layout: Layout {
+                columns: vec!["Slew", "Delay", "Time"],
+                ends: Vec::new(),
+                transition_slot: None,
+            },
+            points: Vec::new(),
+            capture_points: Vec::new(),
+            adjustments: Vec::new(),
+            arrival: None,
+            required: None,
+            slack: None,
+        }
+    }
+
+    /// A rule of dashes ends a section. The first one only underlines the
+    /// column header, and the section after the arrival time starts without
+    /// a rule, so only the rule that ends the required-time section counts.
+    fn close_block(&mut self) {
+        if self.block == Block::Capture {
+            self.block = Block::Summary;
+        }
+    }
+
+    fn set_columns(&mut self, header: &str) {
+        self.layout.transition_slot = header.find("Description").and_then(|i| i.checked_sub(3));
+        self.layout.columns.clear();
+        self.layout.ends.clear();
+        // A column ends where its name in the header does.
+        for (word, end) in word_ends(header) {
+            if let Some(column) = COLUMNS.iter().copied().find(|c| *c == word) {
+                self.layout.columns.push(column);
+                self.layout.ends.push(end);
+            }
+        }
+    }
+
+    fn absorb(&mut self, step: Step) -> Result<(), ()> {
+        let time = step.column(&self.layout.columns, "Time");
+        let delay = step.column(&self.layout.columns, "Delay");
+        let description = step.description.as_str();
+        if self.block == Block::Capture && self.clock.is_empty() {
+            // Some endpoint headers omit the clock. The capture edge row still names it.
+            if let Some(clock) = description.strip_prefix("clock ").and_then(|edge| {
+                edge.strip_suffix(" (rise edge)")
+                    .or_else(|| edge.strip_suffix(" (fall edge)"))
+            }) {
+                self.clock = clock.to_owned();
+            }
+        }
+        if description == "data arrival time" {
+            if self.block == Block::Launch {
+                self.arrival = time;
+                self.block = Block::Capture;
+            }
+        } else if description == "data required time" {
+            if self.required.is_none() {
+                self.required = time;
+            }
+        } else if description.starts_with("slack ") {
+            self.slack = time;
+        } else if is_adjustment(description) {
+            self.adjustments.push(Adjustment {
+                label: description.to_string(),
+                delay_ps: delay.ok_or(())?,
+            });
+        } else if let Some(transition) = step.transition {
+            if description != "input external delay" {
+                let point = PathPoint {
+                    pin: before_parenthesis(description),
+                    transition,
+                    arrival_ps: time.ok_or(())?,
+                    delay_ps: delay.unwrap_or(0.0),
+                    slew_ps: step.column(&self.layout.columns, "Slew"),
+                    cap_ff: step.column(&self.layout.columns, "Cap"),
+                    fanout: step
+                        .column(&self.layout.columns, "Fanout")
+                        .map(|f| f.round() as u32),
+                };
+                match self.block {
+                    Block::Launch => self.points.push(point),
+                    Block::Capture => self.capture_points.push(point),
+                    Block::Summary => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn build(self) -> Result<PathReport, ParseError> {
+        let analysis = self
+            .analysis
+            .ok_or(ParseError::Incomplete { what: "path type" })?;
+        let arrival_ps = self.arrival.ok_or(ParseError::Incomplete {
+            what: "data arrival time",
+        })?;
+        let required_ps = self.required.ok_or(ParseError::Incomplete {
+            what: "data required time",
+        })?;
+        let slack_ps = self.slack.ok_or(ParseError::Incomplete { what: "slack" })?;
+        // OpenSTA names a port or an instance in the header and prints the
+        // actual endpoint pin at the end of the launch (data arrival) block.
+        let endpoint = self
+            .points
+            .last()
+            .map(|p| p.pin.as_str())
+            .filter(|pin| {
+                !pin.is_empty()
+                    && (self.endpoint.is_empty()
+                        || *pin == self.endpoint
+                        || pin
+                            .rsplit_once('/')
+                            .is_some_and(|(cell, _)| cell == self.endpoint))
+            })
+            .ok_or(ParseError::Incomplete {
+                what: "endpoint pin",
+            })?
+            .to_owned();
+        Ok(PathReport {
+            analysis,
+            startpoint: self.startpoint,
+            endpoint,
+            clock: self.clock,
+            slack_ps,
+            arrival_ps,
+            required_ps,
+            points: self.points,
+            capture_points: self.capture_points,
+            adjustments: self.adjustments,
+        })
+    }
+}

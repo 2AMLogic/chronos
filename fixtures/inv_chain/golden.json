@@ -1,0 +1,250 @@
+{
+  "design": "inv_chain",
+  "clocks": [
+    {
+      "name": "vclk",
+      "period_ps": 100.0,
+      "waveform_ps": [
+        0.0,
+        50.0
+      ],
+      "sources": []
+    }
+  ],
+  "endpoints": [
+    {
+      "pin": "out1",
+      "analysis": "min",
+      "slack_ps": 196.144,
+      "arrival_ps": 166.144,
+      "required_ps": -30.0
+    },
+    {
+      "pin": "out1",
+      "analysis": "max",
+      "slack_ps": -117.432,
+      "arrival_ps": 167.432,
+      "required_ps": 50.0
+    }
+  ],
+  "worst_negative_slack_ps": -117.432,
+  "total_negative_slack_ps": -117.432,
+  "paths": [
+    {
+      "analysis": "min",
+      "startpoint": "in1",
+      "endpoint": "out1",
+      "clock": "vclk",
+      "slack_ps": 196.144,
+      "arrival_ps": 166.144,
+      "required_ps": -30.0,
+      "points": [
+        {
+          "pin": "in1",
+          "transition": "fall",
+          "arrival_ps": 50.0,
+          "delay_ps": 0.0,
+          "slew_ps": 20.0,
+          "cap_ff": 2.0,
+          "fanout": 1
+        },
+        {
+          "pin": "u1/A",
+          "transition": "fall",
+          "arrival_ps": 50.0,
+          "delay_ps": 0.0,
+          "slew_ps": 20.0,
+          "cap_ff": null,
+          "fanout": null
+        },
+        {
+          "pin": "u1/ZN",
+          "transition": "rise",
+          "arrival_ps": 82.8,
+          "delay_ps": 32.8,
+          "slew_ps": 17.0,
+          "cap_ff": 6.0,
+          "fanout": 1
+        },
+        {
+          "pin": "u2/A",
+          "transition": "rise",
+          "arrival_ps": 82.8,
+          "delay_ps": 0.0,
+          "slew_ps": 17.0,
+          "cap_ff": null,
+          "fanout": null
+        },
+        {
+          "pin": "u2/ZN",
+          "transition": "fall",
+          "arrival_ps": 106.5,
+          "delay_ps": 23.7,
+          "slew_ps": 16.4,
+          "cap_ff": 6.0,
+          "fanout": 1
+        },
+        {
+          "pin": "u3/A",
+          "transition": "fall",
+          "arrival_ps": 106.5,
+          "delay_ps": 0.0,
+          "slew_ps": 16.4,
+          "cap_ff": null,
+          "fanout": null
+        },
+        {
+          "pin": "u3/ZN",
+          "transition": "rise",
+          "arrival_ps": 137.86,
+          "delay_ps": 31.36,
+          "slew_ps": 16.28,
+          "cap_ff": 6.0,
+          "fanout": 1
+        },
+        {
+          "pin": "u4/A",
+          "transition": "rise",
+          "arrival_ps": 137.86,
+          "delay_ps": 0.0,
+          "slew_ps": 16.28,
+          "cap_ff": null,
+          "fanout": null
+        },
+        {
+          "pin": "u4/ZN",
+          "transition": "fall",
+          "arrival_ps": 166.144,
+          "delay_ps": 28.284,
+          "slew_ps": 20.256,
+          "cap_ff": 14.0,
+          "fanout": 1
+        },
+        {
+          "pin": "out1",
+          "transition": "fall",
+          "arrival_ps": 166.144,
+          "delay_ps": 0.0,
+          "slew_ps": 20.256,
+          "cap_ff": null,
+          "fanout": null
+        }
+      ],
+      "capture_points": [],
+      "adjustments": [
+        {
+          "label": "output external delay",
+          "delay_ps": -30.0
+        }
+      ]
+    },
+    {
+      "analysis": "max",
+      "startpoint": "in1",
+      "endpoint": "out1",
+      "clock": "vclk",
+      "slack_ps": -117.432,
+      "arrival_ps": 167.432,
+      "required_ps": 50.0,
+      "points": [
+        {
+          "pin": "in1",
+          "transition": "rise",
+          "arrival_ps": 50.0,
+          "delay_ps": 0.0,
+          "slew_ps": 20.0,
+          "cap_ff": 2.0,
+          "fanout": 1
+        },
+        {
+          "pin": "u1/A",
+          "transition": "rise",
+          "arrival_ps": 50.0,
+          "delay_ps": 0.0,
+          "slew_ps": 20.0,
+          "cap_ff": null,
+          "fanout": null
+        },
+        {
+          "pin": "u1/ZN",
+          "transition": "fall",
+          "arrival_ps": 74.6,
+          "delay_ps": 24.6,
+          "slew_ps": 17.0,
+          "cap_ff": 6.0,
+          "fanout": 1
+        },
+        {
+          "pin": "u2/A",
+          "transition": "fall",
+          "arrival_ps": 74.6,
+          "delay_ps": 0.0,
+          "slew_ps": 17.0,
+          "cap_ff": null,
+          "fanout": null
+        },
+        {
+          "pin": "u2/ZN",
+          "transition": "rise",
+          "arrival_ps": 106.2,
+          "delay_ps": 31.6,
+          "slew_ps": 16.4,
+          "cap_ff": 6.0,
+          "fanout": 1
+        },
+        {
+          "pin": "u3/A",
+          "transition": "rise",
+          "arrival_ps": 106.2,
+          "delay_ps": 0.0,
+          "slew_ps": 16.4,
+          "cap_ff": null,
+          "fanout": null
+        },
+        {
+          "pin": "u3/ZN",
+          "transition": "fall",
+          "arrival_ps": 129.72,
+          "delay_ps": 23.52,
+          "slew_ps": 16.28,
+          "cap_ff": 6.0,
+          "fanout": 1
+        },
+        {
+          "pin": "u4/A",
+          "transition": "fall",
+          "arrival_ps": 129.72,
+          "delay_ps": 0.0,
+          "slew_ps": 16.28,
+          "cap_ff": null,
+          "fanout": null
+        },
+        {
+          "pin": "u4/ZN",
+          "transition": "rise",
+          "arrival_ps": 167.432,
+          "delay_ps": 37.712,
+          "slew_ps": 20.256,
+          "cap_ff": 14.0,
+          "fanout": 1
+        },
+        {
+          "pin": "out1",
+          "transition": "rise",
+          "arrival_ps": 167.432,
+          "delay_ps": 0.0,
+          "slew_ps": 20.256,
+          "cap_ff": null,
+          "fanout": null
+        }
+      ],
+      "capture_points": [],
+      "adjustments": [
+        {
+          "label": "output external delay",
+          "delay_ps": -50.0
+        }
+      ]
+    }
+  ]
+}
