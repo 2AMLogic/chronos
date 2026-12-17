@@ -12,7 +12,10 @@ _None yet._
 
 ### 2026-12-17
 
+- **PR #20**: feat: add typed Liberty library model with units and NLDM timing arcs
 - **PR #14**: fix: harden licence gate exemptions and fail closed on diff errors
+- **Issue #3** (closed): Liberty (.lib) front end: lossless group parser, unit normalization, and NLDM 1D/2D interpolation
+- **Issue #6** (closed): Liberty front end: unit normalization and cell/pin/timing-arc model with NLDM tables
 - **Issue #11** (closed): Licence gate hardening: spec-route fails open on a git diff error, and three exemption gaps
 
 ### 2026-12-16
