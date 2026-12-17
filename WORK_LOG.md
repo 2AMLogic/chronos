@@ -10,6 +10,19 @@ _None yet._
 
 ## Entries
 
+### 2026-12-17
+
+- **PR #14**: fix: harden licence gate exemptions and fail closed on diff errors
+- **Issue #11** (closed): Licence gate hardening: spec-route fails open on a git diff error, and three exemption gaps
+
+### 2026-12-16
+
+- **PR #18**: Bump Repo Skills 0.29.15 -> 0.29.20
+- **PR #17**: fix: parse OpenSTA clock periods, touching fields, Error-named clocks
+- **PR #15**: feat: add differential STA oracle harness and timing fixtures
+- **Issue #16** (closed): OpenSTA adapter: generated-clock period, 20 ns waveform parsing, and clock names starting with Error
+- **Issue #2** (closed): Differential STA oracle harness and gate-level Verilog + Liberty + SDC fixture corpus
+
 ### 2026-12-15
 
 - **PR #12**: fix: keep NLDM bracketing exact on segments wider than f64
