@@ -12,6 +12,10 @@ _None yet._
 
 ### 2026-12-19
 
+- **PR #34**: refactor: compare positional report lists through one helper
+- **Issue #33** (closed): Share ordered-list traversal in the timing-report comparator
+- **PR #32**: refactor: share one byte cursor across the Liberty and netlist lexers
+- **Issue #30** (closed): Share one lexer cursor between the Liberty and netlist lexers
 - **PR #29**: feat: add timing graph with levelization and loop detection
 - **Issue #25** (closed): Timing graph: construction, levelization and combinational loop detection from a linked netlist
 - **PR #27**: feat: add structural Verilog netlist reader and Liberty link step

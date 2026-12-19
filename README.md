@@ -7,6 +7,9 @@ multi-corner digital sign-off and agent-first JSON diagnostics.
 **Status.** The differential timing harness and gate-level fixtures are
 available, along with the Liberty front end — a lossless group parser and a
 typed library model with normalized units — and NLDM table interpolation.
+The structural Verilog reader links netlists against the Liberty model, and
+the timing graph supports topological levelization and combinational loop
+detection.
 
 ## Why build this
 
