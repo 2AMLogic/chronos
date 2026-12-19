@@ -30,8 +30,8 @@
 //! kept, so a path is traced the same way every time.
 //!
 //! An output port with an [`OutputConstraint`] is an endpoint. Its required
-//! time is the first edge of its clock less the external delay under `Min`,
-//! and one period after that edge less the external delay under `Max`. The
+//! time is the external delay taken from time zero of its clock under `Min`
+//! (`-delay`), and from one period under `Max` (`period - delay`). The
 //! slack of a path is its arrival less its required time under `Min` and the
 //! reverse under `Max`, so that a negative slack fails under both.
 //!
@@ -43,7 +43,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::graph::{EdgeId, EdgeKind, TimingGraph, VertexId};
+use crate::graph::{build, EdgeId, EdgeKind, TimingGraph, VertexId};
 use crate::liberty::{Direction, Pin, Table, TimingArc, TimingSense, TimingType, Variable};
 use crate::netlist::{NetId, Netlist, Terminal};
 
@@ -530,7 +530,7 @@ struct Endpoint<'a> {
     port: &'a str,
     constraint: &'a OutputConstraint,
     vertex: VertexId,
-    /// The first edge of its clock under `Min`, and one period after it under
+    /// The time zero of its clock under `Min`, and one period after it under
     /// `Max`.
     capture: [f64; 2],
 }
@@ -593,6 +593,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 .vertices
                 .iter()
                 .all(|vertex| self.resolves(vertex.terminal));
+        // Valid indices are not enough: the connectivity must be the one the
+        // netlist gives, so a graph built from another netlist is refused.
+        let fits = fits && build(self.netlist).is_ok_and(|rebuilt| rebuilt == *self.graph);
         if fits {
             Ok(())
         } else {
@@ -719,12 +722,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     port: name.clone(),
                     clock: constraint.clock.clone(),
                 })?;
-            let launch = clock.waveform[0];
             endpoints.push(Endpoint {
                 port: name.as_str(),
                 constraint,
                 vertex,
-                capture: [launch, launch + clock.period],
+                capture: [0.0, clock.period],
             });
         }
         Ok(endpoints)
@@ -807,7 +809,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             .zip(starts)
             .map(|(_, start)| {
                 start.map_or([None, None], |start| {
-                    EDGES.map(|edge| {
+                    // Indexed by `Transition::index`, not in visiting order.
+                    [Transition::Rise, Transition::Fall].map(|edge| {
                         Some(Arrival {
                             time: start.arrival[analysis.index()],
                             slew: start.slew[edge.index()],
@@ -994,8 +997,8 @@ fn propagates(
     to: Transition,
 ) -> bool {
     let launched = match timing_type {
-        Some(TimingType::CombinationalRise) => from == Transition::Rise,
-        Some(TimingType::CombinationalFall) => from == Transition::Fall,
+        Some(TimingType::CombinationalRise) => to == Transition::Rise,
+        Some(TimingType::CombinationalFall) => to == Transition::Fall,
         _ => true,
     };
     let sensed = match sense {
@@ -1362,6 +1365,119 @@ mod tests {
             assert_eq!(edges(path), [Transition::Rise; 4]);
             near(path.arrival, 34.0);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_negative_unate_half_arc_follows_its_output_edge() -> R<()> {
+        let cells = r#"
+  cell (INV) {
+    pin (A) { direction : input; capacitance : 2.0; }
+    pin (ZN) {
+      direction : output;
+      timing () {
+        related_pin : "A";
+        timing_sense : negative_unate;
+        timing_type : combinational_rise;
+        cell_rise (t) { values ( "22.0, 40.0" ); }
+        rise_transition (t) { values ( "11.0, 20.0" ); }
+      }
+    }
+  }
+"#;
+        let library = library(cells)?;
+        let src =
+            "module top (a, b);\n  input a;\n  output b;\n  INV u1 (.A(a), .ZN(b));\nendmodule\n";
+        let (netlist, graph) = design(src, &library)?;
+        let timing = analyze(&netlist, &graph, &constrained(&["a"], &["b"]))?;
+
+        assert_eq!(timing.paths.len(), 2);
+        for path in &timing.paths {
+            assert_eq!(
+                edges(path),
+                [
+                    Transition::Fall,
+                    Transition::Fall,
+                    Transition::Rise,
+                    Transition::Rise
+                ]
+            );
+            near(path.arrival, 34.0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn each_input_slew_launches_its_own_edge() -> R<()> {
+        let cells = r#"
+  cell (INV) {
+    pin (A) { direction : input; capacitance : 2.0; }
+    pin (ZN) {
+      direction : output;
+      timing () {
+        related_pin : "A";
+        timing_sense : negative_unate;
+        cell_rise (t) { values ( "20.0, 60.0" ); }
+        cell_fall (t) { values ( "30.0, 90.0" ); }
+        rise_transition (t) { values ( "10.0, 10.0" ); }
+        fall_transition (t) { values ( "10.0, 10.0" ); }
+      }
+    }
+  }
+"#;
+        let library = library(cells)?;
+        let src =
+            "module top (a, b);\n  input a;\n  output b;\n  INV u1 (.A(a), .ZN(b));\nendmodule\n";
+        let (netlist, graph) = design(src, &library)?;
+        let mut constraints = constrained(&["a"], &["b"]);
+        let input = constraints.inputs.get_mut("a").expect("input a");
+        input.transition_rise = 5.0;
+        input.transition_fall = 50.0;
+        let timing = analyze(&netlist, &graph, &constraints)?;
+
+        let [min, max] = timing.paths.as_slice() else {
+            panic!("the earliest and the latest path")
+        };
+        // A rising input (5 ps) gives a falling output: 10 + 30. A falling
+        // input (50 ps) gives a rising output: 10 + 60.
+        near(min.arrival, 40.0);
+        near(max.arrival, 70.0);
+        assert_eq!(edges(min)[3], Transition::Fall);
+        assert_eq!(edges(max)[3], Transition::Rise);
+        Ok(())
+    }
+
+    #[test]
+    fn the_required_time_counts_from_time_zero_of_the_clock() -> R<()> {
+        let library = library(&inverter())?;
+        let src =
+            "module top (a, b);\n  input a;\n  output b;\n  INV u1 (.A(a), .ZN(b));\nendmodule\n";
+        let (netlist, graph) = design(src, &library)?;
+        let mut constraints = constrained(&["a"], &["b"]);
+        vclk(&mut constraints).waveform = vec![10.0, 60.0];
+        let timing = analyze(&netlist, &graph, &constraints)?;
+
+        let [min, max] = timing.paths.as_slice() else {
+            panic!("the earliest and the latest path")
+        };
+        near(min.required, -1.0);
+        near(max.required, 95.0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_graph_with_stale_connectivity_is_refused() -> R<()> {
+        let library = library(&inverter())?;
+        let head = "module top (a, x, b);\n  input a;\n  input x;\n  output b;\n";
+        let built = format!("{head}  INV u1 (.A(a), .ZN(b));\nendmodule\n");
+        let rewired = format!("{head}  INV u1 (.A(x), .ZN(b));\nendmodule\n");
+        let (_, graph) = design(&built, &library)?;
+        let (netlist, _) = design(&rewired, &library)?;
+
+        assert_eq!(
+            analyze(&netlist, &graph, &constrained(&["a"], &["b"])).unwrap_err(),
+            StaError::ForeignGraph
+        );
         Ok(())
     }
 
