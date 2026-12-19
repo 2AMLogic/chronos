@@ -112,6 +112,11 @@ pub struct TimingGraph<'lib> {
 impl TimingGraph<'_> {
     /// Gives every vertex its level and lists them in [`TimingGraph::order`],
     /// or returns the vertices of a cycle among them.
+    ///
+    /// A vertex joins the queue when the last edge to it has left a placed
+    /// vertex, and the queue is walked in nondecreasing level: that vertex sits
+    /// at the highest level among the fan-in, so the level is known when the
+    /// vertex joins, one above it. A vertex that no edge leads to starts at 0.
     fn levelize(&mut self) -> Option<Vec<VertexId>> {
         let count = self.vertices.len();
         let mut unplaced_fanin: Vec<usize> = self
@@ -119,26 +124,19 @@ impl TimingGraph<'_> {
             .iter()
             .map(|vertex| vertex.fanin.len())
             .collect();
-        let mut queue: VecDeque<VertexId> = (0..count)
+        let mut queue: VecDeque<(VertexId, usize)> = (0..count)
             .filter(|&v| unplaced_fanin[v] == 0)
-            .map(VertexId)
+            .map(|v| (VertexId(v), 0))
             .collect();
         let mut placed = 0;
-        while let Some(v) = queue.pop_front() {
-            let fanin = &self.vertices[v.0].fanin;
-            let level = fanin
-                .iter()
-                .map(|&e| self.edges[e.0].from)
-                .map(|from| self.vertices[from.0].level + 1)
-                .max()
-                .unwrap_or(0);
+        while let Some((v, level)) = queue.pop_front() {
             self.vertices[v.0].level = level;
             placed += 1;
             for &e in &self.vertices[v.0].fanout {
                 let to = self.edges[e.0].to.0;
                 unplaced_fanin[to] -= 1;
                 if unplaced_fanin[to] == 0 {
-                    queue.push_back(VertexId(to));
+                    queue.push_back((VertexId(to), level + 1));
                 }
             }
         }
