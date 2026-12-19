@@ -772,8 +772,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         for (bit, wire) in netlist.nets.iter().zip(wire) {
             let mut cap = *wire;
             let mut fanout = 0;
-            for load in &bit.loads {
-                if Some(*load) == bit.driver {
+            for (i, load) in bit.loads.iter().enumerate() {
+                // A bidirectional terminal loads the net it drives; one
+                // listed twice is still one load.
+                if bit.loads[..i].contains(load) {
                     continue;
                 }
                 fanout += 1;
@@ -1281,6 +1283,28 @@ mod tests {
             "the pin load of the output port"
         );
         assert_eq!((min.points[5].cap, min.points[5].fanout), (None, None));
+        Ok(())
+    }
+
+    #[test]
+    fn a_bidirectional_terminal_loads_the_net_it_drives() -> R<()> {
+        let library = library(&inverter())?;
+        let src =
+            "module top (a, b);\n  inout a;\n  output b;\n  INV u1 (.A(a), .ZN(b));\nendmodule\n";
+        let (netlist, graph) = design(src, &library)?;
+        let mut constraints = constrained(&["a"], &["b"]);
+        let mut port = constraints.outputs["b"].clone();
+        port.pin_load = 7.0;
+        constraints.outputs.insert("a".to_owned(), port);
+        let timing = analyze(&netlist, &graph, &constraints)?;
+
+        let a = &timing.paths[0].points[0];
+        assert_eq!(a.pin, "a");
+        assert_eq!(
+            (a.cap, a.fanout),
+            (Some(9.0), Some(2)),
+            "7 fF external load on the port and 2 fF of u1/A"
+        );
         Ok(())
     }
 
