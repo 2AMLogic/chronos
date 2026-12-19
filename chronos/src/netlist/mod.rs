@@ -21,7 +21,7 @@
 mod lexer;
 mod link;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use lexer::{Token, TokenKind};
 
@@ -300,8 +300,8 @@ pub struct BitRef<'a> {
 /// Returns a [`ParseError`] carrying the span of the offending token when the
 /// input is not in the subset read here: an unterminated comment or string, a
 /// module without its `endmodule`, a missing `;` or a stray parenthesis, a
-/// construct that is not read, a port without a direction, or a port, net or
-/// instance named twice. The input is never panicked on.
+/// construct that is not read, a port without a direction, or a duplicate
+/// module, port, net or instance declaration. The input is never panicked on.
 ///
 /// # Examples
 ///
@@ -342,6 +342,8 @@ struct PendingPort<'a> {
     range: Option<Range>,
     span: Span,
     direction: Option<Direction>,
+    /// A header declaration or a body declaration with an explicit `wire`.
+    declares_net: bool,
 }
 
 /// A module while it is being read, with an index of every name so far, so
@@ -392,6 +394,7 @@ impl<'a> Builder<'a> {
             range,
             span,
             direction,
+            declares_net: direction.is_some(),
         });
         Ok(())
     }
@@ -401,6 +404,7 @@ impl<'a> Builder<'a> {
         &mut self,
         direction: Direction,
         keyword: &'static str,
+        declares_net: bool,
         range: Option<Range>,
         names: Vec<Token<'a>>,
         span: Span,
@@ -426,9 +430,10 @@ impl<'a> Builder<'a> {
                 ));
             }
             if let Some(&net) = self.net_index.get(name.text) {
-                check_port_range(name, range, self.nets[net].range)?;
+                check_port_wire(name, declares_net, range, self.nets[net].range)?;
             }
             port.direction = Some(direction);
+            port.declares_net = declares_net;
             port.range = range;
             port.span = span;
         }
@@ -455,7 +460,7 @@ impl<'a> Builder<'a> {
             if let Some(&port) = self.port_index.get(name.text) {
                 let port = &self.ports[port];
                 if port.direction.is_some() {
-                    check_port_range(name, port.range, range)?;
+                    check_port_wire(name, port.declares_net, port.range, range)?;
                 }
             }
             self.net_index.insert(name.text, self.nets.len());
@@ -532,11 +537,18 @@ fn name_collision(name: &str, span: Span) -> ParseError {
     ParseError::new(span, format!("'{name}' names both a net and an instance"))
 }
 
-fn check_port_range(
+fn check_port_wire(
     name: Token<'_>,
+    port_declares_net: bool,
     port: Option<Range>,
     wire: Option<Range>,
 ) -> Result<(), ParseError> {
+    if port_declares_net {
+        return Err(ParseError::new(
+            name.span,
+            format!("net '{}' is declared twice", name.text),
+        ));
+    }
     let bounds = |range: Range| (range.msb, range.lsb);
     if port.map(bounds) != wire.map(bounds) {
         return Err(ParseError::new(
@@ -696,14 +708,21 @@ impl<'a> Parser<'a> {
 
     fn parse_design(&mut self) -> Result<Design<'a>, ParseError> {
         let mut modules = Vec::new();
+        let mut module_names = HashSet::new();
         while !self.at_end() {
             if self.peek().kind == TokenKind::Timescale {
                 self.bump();
-                self.time_value()?;
+                let (unit, _) = self.time_value()?;
                 self.require(TokenKind::Other('/'), "'/' in a time scale")?;
-                self.time_value()?;
+                let (precision, span) = self.time_value()?;
+                if precision > unit {
+                    return Err(ParseError::new(
+                        span,
+                        "time-scale precision is coarser than the time unit",
+                    ));
+                }
             } else {
-                modules.push(self.parse_module()?);
+                modules.push(self.parse_module(&mut module_names)?);
             }
         }
         let end = self.peek();
@@ -716,26 +735,47 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Each time-scale argument consists of a magnitude and a time unit.
-    fn time_value(&mut self) -> Result<(), ParseError> {
+    /// Reads a time-scale argument as a power of ten in seconds and its span.
+    fn time_value(&mut self) -> Result<(i8, Span), ParseError> {
         let magnitude = self.require(TokenKind::Number, "a time-scale magnitude")?;
-        if !matches!(magnitude.text, "1" | "10" | "100") {
-            return Err(expected("1, 10 or 100", magnitude));
-        }
+        let magnitude_exponent = match magnitude.text {
+            "1" => 0,
+            "10" => 1,
+            "100" => 2,
+            _ => return Err(expected("1, 10 or 100", magnitude)),
+        };
         let unit = self.require(TokenKind::Ident, "a time unit")?;
-        if !matches!(unit.text, "s" | "ms" | "us" | "ns" | "ps" | "fs") {
-            return Err(expected("a Verilog time unit", unit));
-        }
-        Ok(())
+        let unit_exponent = match unit.text {
+            "s" => 0,
+            "ms" => -3,
+            "us" => -6,
+            "ns" => -9,
+            "ps" => -12,
+            "fs" => -15,
+            _ => return Err(expected("a Verilog time unit", unit)),
+        };
+        Ok((
+            magnitude_exponent + unit_exponent,
+            Span::new(magnitude.span.start, unit.span.end),
+        ))
     }
 
-    fn parse_module(&mut self) -> Result<Module<'a>, ParseError> {
+    fn parse_module(
+        &mut self,
+        module_names: &mut HashSet<&'a str>,
+    ) -> Result<Module<'a>, ParseError> {
         let next = self.peek();
         if next.kind != TokenKind::Ident || next.text != "module" {
             return Err(expected("'module'", next));
         }
         let keyword = self.bump();
         let name = self.name("a module name")?;
+        if !module_names.insert(name.text) {
+            return Err(ParseError::new(
+                name.span,
+                format!("module '{}' is declared twice", name.text),
+            ));
+        }
         let mut builder = Builder::new(name);
         if self.peek().kind == TokenKind::LParen {
             self.bump();
@@ -797,13 +837,14 @@ impl<'a> Parser<'a> {
     fn parse_item(&mut self, builder: &mut Builder<'a>) -> Result<(), ParseError> {
         if let Some((direction, keyword)) = self.direction() {
             let start = self.bump();
-            self.accept_keyword("wire");
+            let declares_net = self.accept_keyword("wire");
             let range = self.range()?;
             let names = self.names("a port name")?;
             let semi = self.require(TokenKind::Semi, "';' after the port declaration")?;
             return builder.declare_ports(
                 direction,
                 keyword,
+                declares_net,
                 range,
                 names,
                 Span::new(start.span.start, semi.span.end),

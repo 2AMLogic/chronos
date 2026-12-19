@@ -696,6 +696,70 @@ fn wire_and_port_ranges_match_in_either_declaration_order() -> R<()> {
 }
 
 #[test]
+fn module_names_are_unique_including_escaped_spellings() -> R<()> {
+    for (src, name, occurrence) in [
+        (
+            "module top(input a); endmodule module top(output z); endmodule",
+            "top",
+            1,
+        ),
+        (r"module top; endmodule module \top ; endmodule", r"\top", 0),
+        (r"module \top ; endmodule module top; endmodule", "top", 1),
+    ] {
+        let error = parse(src).expect_err("duplicate module name");
+        assert_eq!(error.span, span_of(src, name, occurrence)?, "{src}");
+        assert_eq!(error.message, "module 'top' is declared twice");
+    }
+
+    let src = r"module top(input a); endmodule module \other (output z); endmodule";
+    let design = parse(src)?;
+    assert_eq!(design.modules.len(), 2);
+    assert!(design
+        .module("top")
+        .ok_or("missing top")?
+        .port("a")
+        .is_some());
+    assert!(design
+        .module("other")
+        .ok_or("missing other")?
+        .port("z")
+        .is_some());
+    Ok(())
+}
+
+#[test]
+fn only_split_port_declarations_allow_a_separate_wire() -> R<()> {
+    for (src, occurrence) in [
+        ("module m(input sig); wire sig; endmodule", 1),
+        ("module m(output wire sig); wire sig; endmodule", 1),
+        ("module m(input [3:0] a, sig); wire [3:0] sig; endmodule", 1),
+        ("module m(sig); input wire sig; wire sig; endmodule", 2),
+        ("module m(sig); wire sig; input wire sig; endmodule", 2),
+        (
+            "module m(a, sig); input wire [3:0] a, sig; wire [3:0] sig; endmodule",
+            2,
+        ),
+    ] {
+        let error = parse(src).expect_err("duplicate net declaration");
+        assert_eq!(error.span, span_of(src, "sig", occurrence)?, "{src}");
+        assert_eq!(error.message, "net 'sig' is declared twice");
+    }
+
+    for src in [
+        "module m(a); input a; wire a; endmodule",
+        "module m(a); wire a; input a; endmodule",
+    ] {
+        let module = one_module(src)?;
+        assert_eq!(
+            module.port("a").ok_or("missing port")?.direction,
+            Direction::Input
+        );
+        assert!(module.net("a").is_some());
+    }
+    Ok(())
+}
+
+#[test]
 fn escaped_identifiers_and_bit_selects_have_distinct_linked_names() -> R<()> {
     let src = r"module m(input \a[0] , input [1:0] a, input [1:0] \a[1] );
         INV u(.A(a[0])), v(.A(\a[0] )), w(.A(\a[1] [0])); endmodule";
@@ -724,6 +788,24 @@ fn preprocessing_that_can_change_connectivity_is_rejected_at_the_directive() -> 
     }
     let src = "`timescale 10ns / 1ps module m; INV gate(); endmodule";
     assert!(one_module(src)?.instance("gate").is_some());
+    Ok(())
+}
+
+#[test]
+fn timescale_precision_cannot_be_coarser_than_the_time_unit() -> R<()> {
+    for (scale, precision) in [("1ps/1ns", "1ns"), ("10ns / 100 ns", "100 ns")] {
+        let src = format!("`timescale {scale}\nmodule m; endmodule");
+        let error = parse(&src).expect_err("coarser precision");
+        assert_eq!(error.span, span_of(&src, precision, 0)?);
+        assert_eq!(
+            error.message,
+            "time-scale precision is coarser than the time unit"
+        );
+    }
+    for scale in ["1ns/1ns", "100ns/10ns", "1ns/100ps", "1s/1fs"] {
+        let src = format!("`timescale {scale}\nmodule m; endmodule");
+        assert_eq!(one_module(&src)?.name, "m");
+    }
     Ok(())
 }
 
