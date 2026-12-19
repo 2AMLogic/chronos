@@ -3,9 +3,11 @@
 //!
 //! Implemented so far: [`liberty`], the Liberty front end — a tokenizer, a
 //! lossless group AST with source spans, and the typed library model read
-//! from it — and [`nldm`], the NLDM table evaluator.
+//! from it — [`nldm`], the NLDM table evaluator, and [`netlist`], the
+//! structural Verilog netlist reader and its link against a library.
 
 pub mod liberty;
+pub mod netlist;
 pub mod nldm;
 
 #[cfg(test)]

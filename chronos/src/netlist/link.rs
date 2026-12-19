@@ -1,0 +1,595 @@
+//! Link step: a [`Module`] resolved against a [`Library`].
+//!
+//! [`link`] gives every instance its library cell and every named connection
+//! its library pin, with the pin's direction. From those it finds, for every
+//! net bit, the terminal that drives it and the terminals that load it. A net
+//! bit is a scalar net, or one bit of a bus that a connection selects. A
+//! scalar port and a scalar `wire` are net bits of their own; a bit of a bus
+//! is one once a connection names it; and a name that no declaration covers is
+//! an implicit scalar net, as the language's default net type has it.
+//!
+//! A driver is an `output` pin of an instance or an `input` port of the
+//! module; a load is an `input` pin or an `output` port; an `inout` pin or
+//! port is both. A net bit with two drivers is an error rather than a choice.
+//!
+//! Nothing here panics on input. What cannot be resolved is a [`LinkError`]
+//! with the span of the name at fault.
+
+use std::collections::HashMap;
+use std::fmt;
+
+use super::{Instance, Module, Range};
+use crate::liberty::{Cell, Direction, Pin};
+use crate::liberty::{Library, Span};
+
+/// Links `module` against `library`.
+///
+/// # Errors
+///
+/// Returns a [`LinkError`] naming the cell, pin or net at fault when an
+/// instance names a cell the library does not have, a connection names a pin
+/// its cell does not have or names one twice, a pin is internal to its cell,
+/// a connection selects a bit no declaration provides, or a net bit has two
+/// drivers.
+///
+/// # Examples
+///
+/// ```
+/// use chronos::liberty::{parse as parse_library, Library};
+/// use chronos::netlist::{link, parse, Terminal};
+///
+/// let library_src = r#"
+///   library (demo) {
+///     time_unit : "1ps"; capacitive_load_unit (1, ff); voltage_unit : "1V";
+///     current_unit : "1mA"; pulling_resistance_unit (1, kohm); leakage_power_unit : "1nW";
+///     cell (INV) { pin (A) { direction : input; } pin (ZN) { direction : output; } }
+///   }
+/// "#;
+/// let library = Library::from_ast(&parse_library(library_src)?)?;
+/// let netlist_src = "module top (a, b);\n  input a;\n  output b;\n  wire n;\n  INV u1 (.A(a), .ZN(n));\n  INV u2 (.A(n), .ZN(b));\nendmodule\n";
+/// let design = parse(netlist_src)?;
+/// let netlist = link(&design.modules[0], &library)?;
+///
+/// let n = netlist.net("n").expect("the net");
+/// assert!(matches!(n.driver, Some(Terminal::Pin { instance: 0, pin: 1 })));
+/// assert_eq!(netlist.name(n.driver.expect("a driver")), "u1.ZN");
+/// assert_eq!(n.loads.len(), 1);
+/// assert_eq!(netlist.instance("u2").expect("the instance").cell.name, "INV");
+/// let names: Vec<&str> = netlist.nets.iter().map(|net| net.name.as_str()).collect();
+/// assert_eq!(names, ["a", "b", "n"]);
+///
+/// let two = "module top (a, b, c);\n  input a, b;\n  output c;\n  INV u1 (.A(a), .ZN(c));\n  INV u2 (.A(b), .ZN(c));\nendmodule\n";
+/// assert!(link(&parse(two)?.modules[0], &library).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn link<'lib>(module: &Module<'_>, library: &'lib Library) -> Result<Netlist<'lib>, LinkError> {
+    Linker::new(module, library).run()
+}
+
+/// A module linked against a library: its instances resolved to cells and its
+/// net bits with their drivers and loads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Netlist<'lib> {
+    /// The name of the module.
+    pub module: String,
+    /// The instances of the module, in source order, each with its cell.
+    pub instances: Vec<CellInstance<'lib>>,
+    /// The net bits: first the scalar ports in port order, then the scalar
+    /// nets in declaration order, then every other bit in the order a
+    /// connection first names it.
+    pub nets: Vec<BitNet>,
+}
+
+impl<'lib> Netlist<'lib> {
+    /// Looks up the Verilog spelling in [`BitNet::name`], including the final
+    /// space for an escaped scalar identifier.
+    pub fn net(&self, name: &str) -> Option<&BitNet> {
+        self.nets.iter().find(|net| net.name == name)
+    }
+
+    /// The instance called `name`.
+    pub fn instance(&self, name: &str) -> Option<&CellInstance<'lib>> {
+        self.instances.iter().find(|instance| instance.name == name)
+    }
+
+    /// How a terminal is named in a diagnostic: the port for a port bit,
+    /// `instance.pin` for an instance pin.
+    pub fn name(&self, terminal: Terminal) -> String {
+        name_of(&self.nets, &self.instances, terminal)
+    }
+}
+
+/// An instance of the module resolved to a cell of the library.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CellInstance<'lib> {
+    /// The instance name.
+    pub name: String,
+    pub name_span: Span,
+    /// The library cell the instance names.
+    pub cell: &'lib Cell,
+    /// The named connections, in source order, each with its library pin.
+    pub pins: Vec<InstancePin<'lib>>,
+    /// The entire instantiation statement, shared by instances declared together.
+    pub span: Span,
+}
+
+/// A named connection resolved to a library pin and, unless it was left open,
+/// a net bit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InstancePin<'lib> {
+    /// The library pin the connection names.
+    pub pin: &'lib Pin,
+    /// The net bit it is tied to, or `None` for a connection left open.
+    pub net: Option<NetId>,
+    /// From `.` to the closing `)`.
+    pub span: Span,
+}
+
+/// One bit of a net, with what drives and loads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitNet {
+    /// The Verilog spelling of this bit. For example, `a[0]` selects a bus bit,
+    /// while the string `"\\a[0] "` names an escaped scalar. A space terminates
+    /// an escaped identifier before any bit select.
+    pub name: String,
+    /// Where the net is declared, or where an implicit net is first named.
+    pub span: Span,
+    /// Whether a declaration covers the net. A name that only a connection
+    /// covers is an implicit scalar net, as the language's default has it.
+    pub implicit: bool,
+    /// The direction of the port the net is tied to, if it is one.
+    pub port: Option<Direction>,
+    /// The output pin or input port that drives the net, if any.
+    pub driver: Option<Terminal>,
+    /// The input pins and output ports tied to the net, in source order.
+    pub loads: Vec<Terminal>,
+}
+
+/// A net bit of a [`Netlist`]: its index in `nets`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NetId(pub usize);
+
+/// What is tied to a net bit: a port of the module or a pin of an instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Terminal {
+    /// A port bit, which is tied to the net bit `NetId`.
+    Port(NetId),
+    /// The connection `pin` of the instance `instance`, both indices into the
+    /// `instances` of the [`Netlist`] and its `pins`.
+    Pin { instance: usize, pin: usize },
+}
+
+/// Why a module could not be linked against a library, and where.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LinkError {
+    /// An instance of a cell the library does not have.
+    UnknownCell {
+        /// The cell name as written.
+        cell: String,
+        /// The cell name.
+        span: Span,
+    },
+    /// A connection to a pin its cell does not have.
+    UnknownPin {
+        /// The instance whose connection it is.
+        instance: String,
+        /// The name of the cell.
+        cell: String,
+        /// The pin name as written.
+        pin: String,
+        /// The pin name.
+        span: Span,
+    },
+    /// Two connections to one pin of an instance.
+    DuplicatePin {
+        /// The instance.
+        instance: String,
+        /// The pin name.
+        pin: String,
+        /// The second pin name.
+        span: Span,
+    },
+    /// A connection to a pin that is internal to its cell.
+    InternalPin {
+        /// The instance.
+        instance: String,
+        /// The name of the cell.
+        cell: String,
+        /// The pin name.
+        pin: String,
+        /// The pin name.
+        span: Span,
+    },
+    /// A net bit with a second driver.
+    MultipleDrivers {
+        /// The net bit.
+        net: String,
+        /// The terminal at `span`.
+        driver: String,
+        /// The terminal that drove the net bit already.
+        existing: String,
+        /// The second driver's connection.
+        span: Span,
+    },
+    /// A bus named whole where one bit is needed.
+    WholeBus {
+        /// The bus name as written.
+        net: String,
+        /// The name in the connection.
+        span: Span,
+    },
+    /// A bit selected from a scalar net.
+    NotABus {
+        /// The net name as written.
+        net: String,
+        /// The bit selected.
+        index: i64,
+        /// The reference with the select.
+        span: Span,
+    },
+    /// A bit selected outside the range of its bus.
+    BitOutOfRange {
+        /// The bus name as written.
+        net: String,
+        /// The bit selected.
+        index: i64,
+        /// The range of the bus, `[msb, lsb]`.
+        msb: i64,
+        lsb: i64,
+        /// The reference with the select.
+        span: Span,
+    },
+    /// A bit selected from a name no declaration covers.
+    UndeclaredBus {
+        /// The name as written.
+        name: String,
+        /// The bit selected.
+        index: i64,
+        /// The reference with the select.
+        span: Span,
+    },
+}
+
+impl LinkError {
+    /// Where in the file the error is.
+    pub fn span(&self) -> Span {
+        match self {
+            Self::UnknownCell { span, .. }
+            | Self::UnknownPin { span, .. }
+            | Self::DuplicatePin { span, .. }
+            | Self::InternalPin { span, .. }
+            | Self::MultipleDrivers { span, .. }
+            | Self::WholeBus { span, .. }
+            | Self::NotABus { span, .. }
+            | Self::BitOutOfRange { span, .. }
+            | Self::UndeclaredBus { span, .. } => *span,
+        }
+    }
+}
+
+impl fmt::Display for LinkError {
+    /// `line:column: message`, in the manner of a compiler diagnostic.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: ", self.span().start)?;
+        match self {
+            Self::UnknownCell { cell, .. } => write!(f, "no cell {cell:?} in the library"),
+            Self::UnknownPin {
+                instance, cell, pin, ..
+            } => write!(
+                f,
+                "instance {instance:?}: cell {cell:?} has no pin {pin:?}"
+            ),
+            Self::DuplicatePin { instance, pin, .. } => {
+                write!(
+                    f,
+                    "pin {pin:?} of instance {instance:?} is connected twice"
+                )
+            }
+            Self::InternalPin {
+                instance, cell, pin, ..
+            } => write!(
+                f,
+                "pin {pin:?} of instance {instance:?} is internal to cell {cell:?} and cannot be connected"
+            ),
+            Self::MultipleDrivers {
+                net,
+                driver,
+                existing,
+                ..
+            } => write!(
+                f,
+                "net {net:?} has a second driver {driver}; it is already driven by {existing}"
+            ),
+            Self::WholeBus { net, .. } => {
+                write!(f, "bus {net:?} is connected whole; select one bit")
+            }
+            Self::NotABus { net, index, .. } => {
+                write!(f, "{net:?} is not a bus and has no bit {index}")
+            }
+            Self::BitOutOfRange {
+                net,
+                index,
+                msb,
+                lsb,
+                ..
+            } => write!(f, "bit {index} of {net:?} is outside its range [{msb}, {lsb}]"),
+            Self::UndeclaredBus { name, index, .. } => write!(
+                f,
+                "no bus {name:?} is declared, so it has no bit {index}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LinkError {}
+
+/// What a declaration says about a name: its range, and the direction of the
+/// port it names, if it names one.
+#[derive(Debug, Clone, Copy)]
+struct Declared {
+    range: Option<Range>,
+    port: Option<Direction>,
+    span: Span,
+}
+
+struct Linker<'a, 'lib> {
+    library: &'lib Library,
+    module: &'a Module<'a>,
+    declared: HashMap<&'a str, Declared>,
+    bits: HashMap<(&'a str, Option<i64>), NetId>,
+    instances: Vec<CellInstance<'lib>>,
+    nets: Vec<BitNet>,
+}
+
+impl<'a, 'lib> Linker<'a, 'lib> {
+    fn new(module: &'a Module<'a>, library: &'lib Library) -> Self {
+        let mut declared: HashMap<&'a str, Declared> =
+            HashMap::with_capacity(module.ports.len() + module.nets.len());
+        for net in &module.nets {
+            declared.insert(
+                net.name,
+                Declared {
+                    range: net.range,
+                    port: None,
+                    span: net.name_span,
+                },
+            );
+        }
+        for port in &module.ports {
+            let entry = declared.entry(port.name).or_insert(Declared {
+                range: port.range,
+                port: None,
+                span: port.name_span,
+            });
+            entry.port = Some(port.direction);
+        }
+        Linker {
+            library,
+            module,
+            declared,
+            bits: HashMap::new(),
+            instances: Vec::with_capacity(module.instances.len()),
+            nets: Vec::new(),
+        }
+    }
+
+    fn run(mut self) -> Result<Netlist<'lib>, LinkError> {
+        for port in &self.module.ports {
+            if port.range.is_none() {
+                self.bit(port.name, None, port.name_span)?;
+            }
+        }
+        for net in &self.module.nets {
+            if net.range.is_none() {
+                self.bit(net.name, None, net.name_span)?;
+            }
+        }
+        for instance in &self.module.instances {
+            self.link_instance(instance)?;
+        }
+        Ok(Netlist {
+            module: self.module.name.to_owned(),
+            instances: self.instances,
+            nets: self.nets,
+        })
+    }
+
+    fn link_instance(&mut self, instance: &Instance<'a>) -> Result<(), LinkError> {
+        let cell = self
+            .library
+            .cell(instance.cell)
+            .ok_or_else(|| LinkError::UnknownCell {
+                cell: instance.cell.to_owned(),
+                span: instance.cell_span,
+            })?;
+        let index = self.instances.len();
+        self.instances.push(CellInstance {
+            name: instance.name.to_owned(),
+            name_span: instance.name_span,
+            cell,
+            pins: Vec::with_capacity(instance.connections.len()),
+            span: instance.span,
+        });
+        for connection in &instance.connections {
+            let pin = cell
+                .pin(connection.pin)
+                .ok_or_else(|| LinkError::UnknownPin {
+                    instance: instance.name.to_owned(),
+                    cell: cell.name.clone(),
+                    pin: connection.pin.to_owned(),
+                    span: connection.pin_span,
+                })?;
+            let duplicate = self.instances[index]
+                .pins
+                .iter()
+                .any(|other| other.pin.name == pin.name);
+            if duplicate {
+                return Err(LinkError::DuplicatePin {
+                    instance: instance.name.to_owned(),
+                    pin: connection.pin.to_owned(),
+                    span: connection.pin_span,
+                });
+            }
+            if pin.direction == Direction::Internal {
+                return Err(LinkError::InternalPin {
+                    instance: instance.name.to_owned(),
+                    cell: cell.name.clone(),
+                    pin: connection.pin.to_owned(),
+                    span: connection.pin_span,
+                });
+            }
+            let net = match &connection.net {
+                None => None,
+                Some(reference) => {
+                    Some(self.bit(reference.name, reference.index, reference.span)?)
+                }
+            };
+            let pins = &mut self.instances[index].pins;
+            let connected = pins.len();
+            pins.push(InstancePin {
+                pin,
+                net,
+                span: connection.span,
+            });
+            if let Some(net) = net {
+                self.connect(net, index, connected, pin.direction, connection.span)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Records that pin `pin` of instance `instance`, of `direction`, is tied
+    /// to the net bit `net`.
+    fn connect(
+        &mut self,
+        net: NetId,
+        instance: usize,
+        pin: usize,
+        direction: Direction,
+        span: Span,
+    ) -> Result<(), LinkError> {
+        let terminal = Terminal::Pin { instance, pin };
+        if drives(direction) {
+            if let Some(existing) = self.nets[net.0].driver {
+                return Err(LinkError::MultipleDrivers {
+                    net: self.nets[net.0].name.clone(),
+                    driver: name_of(&self.nets, &self.instances, terminal),
+                    existing: name_of(&self.nets, &self.instances, existing),
+                    span,
+                });
+            }
+            self.nets[net.0].driver = Some(terminal);
+        }
+        if loads(direction) {
+            self.nets[net.0].loads.push(terminal);
+        }
+        Ok(())
+    }
+
+    /// The net bit that `name`, with the optional `index` of a bit select,
+    /// stands for; it is created on first use.
+    fn bit(&mut self, name: &'a str, index: Option<i64>, span: Span) -> Result<NetId, LinkError> {
+        if let Some(&id) = self.bits.get(&(name, index)) {
+            return Ok(id);
+        }
+        let declared = self.declared.get(name).copied();
+        if declared.is_none() && index.is_some() {
+            return Err(LinkError::UndeclaredBus {
+                name: name.to_owned(),
+                index: index.unwrap_or(0),
+                span,
+            });
+        }
+        if let Some(declared) = declared {
+            match (index, declared.range) {
+                (None, Some(_)) => {
+                    return Err(LinkError::WholeBus {
+                        net: name.to_owned(),
+                        span,
+                    });
+                }
+                (Some(bit), None) => {
+                    return Err(LinkError::NotABus {
+                        net: name.to_owned(),
+                        index: bit,
+                        span,
+                    });
+                }
+                (Some(bit), Some(range)) if !range.contains(bit) => {
+                    return Err(LinkError::BitOutOfRange {
+                        net: name.to_owned(),
+                        index: bit,
+                        msb: range.msb,
+                        lsb: range.lsb,
+                        span,
+                    });
+                }
+                _ => {}
+            }
+        }
+        let id = NetId(self.nets.len());
+        let direction = declared.and_then(|declared| declared.port);
+        let mut net = BitNet {
+            name: bit_name(name, index),
+            span: declared.map_or(span, |declared| declared.span),
+            implicit: declared.is_none(),
+            port: direction,
+            driver: None,
+            loads: Vec::new(),
+        };
+        if let Some(direction) = direction {
+            if direction != Direction::Output {
+                net.driver = Some(Terminal::Port(id));
+            }
+            if direction != Direction::Input {
+                net.loads.push(Terminal::Port(id));
+            }
+        }
+        self.nets.push(net);
+        self.bits.insert((name, index), id);
+        Ok(id)
+    }
+}
+
+/// Canonical Verilog spelling keeps identifier characters separate from a select.
+fn bit_name(identifier: &str, index: Option<i64>) -> String {
+    let mut bytes = identifier.bytes();
+    let simple = bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
+        && !super::is_keyword(identifier);
+    let mut name = if simple {
+        identifier.to_owned()
+    } else {
+        format!("\\{identifier} ")
+    };
+    if let Some(index) = index {
+        name.push_str(&format!("[{index}]"));
+    }
+    name
+}
+
+/// Whether a pin or port of `direction` drives the net it is tied to.
+fn drives(direction: Direction) -> bool {
+    direction != Direction::Input
+}
+
+/// Whether a pin or port of `direction` loads the net it is tied to.
+fn loads(direction: Direction) -> bool {
+    direction != Direction::Output
+}
+
+/// How a terminal is named in a diagnostic: the port for a port bit,
+/// `instance.pin` for an instance pin.
+fn name_of(nets: &[BitNet], instances: &[CellInstance<'_>], terminal: Terminal) -> String {
+    match terminal {
+        Terminal::Port(net) => nets[net.0].name.clone(),
+        Terminal::Pin { instance, pin } => {
+            format!(
+                "{}.{}",
+                instances[instance].name, instances[instance].pins[pin].pin.name
+            )
+        }
+    }
+}
