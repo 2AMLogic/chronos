@@ -104,38 +104,28 @@ pub fn compare(left: &TimingReport, right: &TimingReport, tolerance: Tolerance) 
                     b.period_ps,
                     tolerance.ps,
                 );
-                for i in 0..a.waveform_ps.len().max(b.waveform_ps.len()) {
-                    match (a.waveform_ps.get(i), b.waveform_ps.get(i)) {
-                        (Some(x), Some(y)) => note_number(
-                            &mut out,
+                compare_ordered(
+                    &mut out,
+                    &a.waveform_ps,
+                    &b.waveform_ps,
+                    |i| format!("{item} waveform_ps[{i}]"),
+                    |out, i, x, y| {
+                        note_number(
+                            out,
                             format!("{item} waveform_ps[{i}]"),
                             *x,
                             *y,
                             tolerance.ps,
-                        ),
-                        (Some(_), None) => {
-                            out.push(only(Side::Left, format!("{item} waveform_ps[{i}]")))
-                        }
-                        (None, Some(_)) => {
-                            out.push(only(Side::Right, format!("{item} waveform_ps[{i}]")))
-                        }
-                        (None, None) => {}
-                    }
-                }
-                for i in 0..a.sources.len().max(b.sources.len()) {
-                    match (a.sources.get(i), b.sources.get(i)) {
-                        (Some(x), Some(y)) => {
-                            note_name(&mut out, format!("{item} sources[{i}]"), x, y)
-                        }
-                        (Some(_), None) => {
-                            out.push(only(Side::Left, format!("{item} sources[{i}]")))
-                        }
-                        (None, Some(_)) => {
-                            out.push(only(Side::Right, format!("{item} sources[{i}]")))
-                        }
-                        (None, None) => {}
-                    }
-                }
+                        )
+                    },
+                );
+                compare_ordered(
+                    &mut out,
+                    &a.sources,
+                    &b.sources,
+                    |i| format!("{item} sources[{i}]"),
+                    |out, i, x, y| note_name(out, format!("{item} sources[{i}]"), x, y),
+                );
             }
             (Some(a), None) => out.push(only(Side::Left, format!("clock {}", a.name))),
             (None, Some(b)) => out.push(only(Side::Right, format!("clock {}", b.name))),
@@ -281,6 +271,29 @@ fn match_by<'a, T, K: Ord>(
     pairs
 }
 
+/// Compares two lists entry by entry, in position order: `pair` sees every
+/// index both lists have, then each entry the longer list has beyond that
+/// comes back as present on its side only, named by `missing`.
+fn compare_ordered<T>(
+    out: &mut Vec<Difference>,
+    a: &[T],
+    b: &[T],
+    missing: impl Fn(usize) -> String,
+    mut pair: impl FnMut(&mut Vec<Difference>, usize, &T, &T),
+) {
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        pair(out, i, x, y);
+    }
+    let (longer, side) = if a.len() < b.len() {
+        (b, Side::Right)
+    } else {
+        (a, Side::Left)
+    };
+    for i in a.len().min(b.len())..longer.len() {
+        out.push(only(side, missing(i)));
+    }
+}
+
 fn compare_paths(a: &PathReport, b: &PathReport, tolerance: Tolerance, out: &mut Vec<Difference>) {
     let item = format!("path {} {}", a.endpoint, a.analysis);
     note_name(
@@ -320,28 +333,27 @@ fn compare_paths(a: &PathReport, b: &PathReport, tolerance: Tolerance, out: &mut
         tolerance,
         out,
     );
-    for i in 0..a.adjustments.len().max(b.adjustments.len()) {
-        match (a.adjustments.get(i), b.adjustments.get(i)) {
-            (Some(x), Some(y)) => {
-                note_name(
-                    out,
-                    format!("{item} adjustment {i} label"),
-                    &x.label,
-                    &y.label,
-                );
-                note_number(
-                    out,
-                    format!("{item} adjustment {i} delay_ps"),
-                    x.delay_ps,
-                    y.delay_ps,
-                    tolerance.ps,
-                );
-            }
-            (Some(_), None) => out.push(only(Side::Left, format!("{item} adjustment {i}"))),
-            (None, Some(_)) => out.push(only(Side::Right, format!("{item} adjustment {i}"))),
-            (None, None) => {}
-        }
-    }
+    compare_ordered(
+        out,
+        &a.adjustments,
+        &b.adjustments,
+        |i| format!("{item} adjustment {i}"),
+        |out, i, x, y| {
+            note_name(
+                out,
+                format!("{item} adjustment {i} label"),
+                &x.label,
+                &y.label,
+            );
+            note_number(
+                out,
+                format!("{item} adjustment {i} delay_ps"),
+                x.delay_ps,
+                y.delay_ps,
+                tolerance.ps,
+            );
+        },
+    );
 }
 
 fn compare_points(
@@ -352,49 +364,48 @@ fn compare_points(
     tolerance: Tolerance,
     out: &mut Vec<Difference>,
 ) {
-    for i in 0..a.len().max(b.len()) {
-        match (a.get(i), b.get(i)) {
-            (Some(x), Some(y)) => {
-                let same_pin = x.pin == y.pin;
-                let field = |what: &str| {
-                    if same_pin {
-                        format!("{item} {kind} {} {what}", x.pin)
-                    } else {
-                        format!("{item} {kind} {i} {what}")
-                    }
-                };
-                note_name(out, field("pin"), &x.pin, &y.pin);
-                note_name(
-                    out,
-                    field("transition"),
-                    &x.transition.to_string(),
-                    &y.transition.to_string(),
-                );
-                if !same_pin {
-                    continue;
+    compare_ordered(
+        out,
+        a,
+        b,
+        |i| format!("{item} {kind} {i}"),
+        |out, i, x, y| {
+            let same_pin = x.pin == y.pin;
+            let field = |what: &str| {
+                if same_pin {
+                    format!("{item} {kind} {} {what}", x.pin)
+                } else {
+                    format!("{item} {kind} {i} {what}")
                 }
-                note_optional(out, field("cap_ff"), x.cap_ff, y.cap_ff, tolerance.ff);
-                note_number(
-                    out,
-                    field("arrival_ps"),
-                    x.arrival_ps,
-                    y.arrival_ps,
-                    tolerance.ps,
-                );
-                note_number(out, field("delay_ps"), x.delay_ps, y.delay_ps, tolerance.ps);
-                note_optional(out, field("slew_ps"), x.slew_ps, y.slew_ps, tolerance.ps);
-                match (x.fanout, y.fanout) {
-                    (Some(x), Some(y)) => {
-                        note_number(out, field("fanout"), f64::from(x), f64::from(y), 0.0)
-                    }
-                    (Some(_), None) => out.push(only(Side::Left, field("fanout"))),
-                    (None, Some(_)) => out.push(only(Side::Right, field("fanout"))),
-                    (None, None) => {}
-                }
+            };
+            note_name(out, field("pin"), &x.pin, &y.pin);
+            note_name(
+                out,
+                field("transition"),
+                &x.transition.to_string(),
+                &y.transition.to_string(),
+            );
+            if !same_pin {
+                return;
             }
-            (Some(_), None) => out.push(only(Side::Left, format!("{item} {kind} {i}"))),
-            (None, Some(_)) => out.push(only(Side::Right, format!("{item} {kind} {i}"))),
-            (None, None) => {}
-        }
-    }
+            note_optional(out, field("cap_ff"), x.cap_ff, y.cap_ff, tolerance.ff);
+            note_number(
+                out,
+                field("arrival_ps"),
+                x.arrival_ps,
+                y.arrival_ps,
+                tolerance.ps,
+            );
+            note_number(out, field("delay_ps"), x.delay_ps, y.delay_ps, tolerance.ps);
+            note_optional(out, field("slew_ps"), x.slew_ps, y.slew_ps, tolerance.ps);
+            match (x.fanout, y.fanout) {
+                (Some(x), Some(y)) => {
+                    note_number(out, field("fanout"), f64::from(x), f64::from(y), 0.0)
+                }
+                (Some(_), None) => out.push(only(Side::Left, field("fanout"))),
+                (None, Some(_)) => out.push(only(Side::Right, field("fanout"))),
+                (None, None) => {}
+            }
+        },
+    );
 }
