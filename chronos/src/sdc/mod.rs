@@ -1,0 +1,275 @@
+//! SDC (Synopsys Design Constraints) front end: a reader for the timing
+//! constraints of a block, and the typed model it builds.
+//!
+//! [`parse`] reads the text of an SDC file — a subset of the published
+//! command set, written in the Tcl language — against the linked netlist it
+//! constrains and the library that sets its units. The commands are:
+//!
+//! * `create_clock -name <name> -period <value> [-waveform {<rise> <fall>}]`,
+//!   on ports or on no port for a virtual clock, and `set_propagated_clock`;
+//! * `set_input_delay` and `set_output_delay`, with `-min` or `-max` and with
+//!   `-clock`, and `set_input_transition`, with `-min`, `-max`, `-rise` and
+//!   `-fall`;
+//! * `set_load`, with `-pin_load` or `-wire_load`; with neither, the load is
+//!   that of the wire.
+//!
+//! Each command takes the objects it applies to from a query in brackets:
+//! `[get_ports ...]`, `[get_nets ...]`, `[get_clocks ...]`, `[all_inputs]` or
+//! `[all_outputs]`. Comments, words in braces or quotes, `;` and a backslash
+//! at the end of a line follow the rules of Tcl. The rest of the language —
+//! variables, nested commands, patterns, expressions — is outside this reader:
+//! where a file would need it, the file is an error, never a guess.
+//!
+//! The result is a [`Constraints`]: every time in picoseconds and every
+//! capacitance in femtofarads, each number scaled once with the units of the
+//! library. A delay keeps its sign and its clock, the early and the late
+//! bound of a constraint are set apart, and a bound that no command has set
+//! is not the same as one set to zero. The same constraints can be built in
+//! Rust without a file, through the methods the reader uses.
+//!
+//! Nothing here panics on input. What cannot be read is an [`SdcError`] with
+//! the span of the token at fault.
+
+mod lexer;
+mod model;
+mod reader;
+
+use std::fmt;
+
+use crate::liberty::Library;
+use crate::netlist::Netlist;
+
+pub use crate::liberty::{Pos, Span};
+pub use model::{
+    Bound, Clock, Constraints, Delay, Edge, LoadKind, Loads, MinMax, PortConstraints, RiseFall,
+};
+
+/// Parses an SDC file into the constraints it puts on `netlist`, with the
+/// units of `library`.
+///
+/// # Errors
+///
+/// Returns an [`SdcError`] carrying the span of the token at fault when the
+/// text is not in the subset read here: a word or a query that never ends,
+/// something of Tcl the reader does not evaluate, a command or a flag outside
+/// the subset, an argument missing or out of place, a number that is not a
+/// finite decimal, a name that matches no port, net bit or clock, a clock
+/// defined twice or without a positive period, a waveform that is not a pair,
+/// or a port without the direction its constraint needs. The input is never
+/// panicked on.
+///
+/// # Examples
+///
+/// ```
+/// use chronos::liberty::{parse as parse_library, Library};
+/// use chronos::netlist::{link, parse, NetId};
+/// use chronos::sdc::{parse as parse_sdc, Loads};
+///
+/// let library_src = r#"
+///   library (demo) {
+///     time_unit : "1ns"; capacitive_load_unit (1, pf); voltage_unit : "1V";
+///     current_unit : "1mA"; pulling_resistance_unit (1, kohm); leakage_power_unit : "1nW";
+///     cell (INV) {
+///       pin (A) { direction : input; capacitance : 0.002; }
+///       pin (ZN) { direction : output; }
+///     }
+///   }
+/// "#;
+/// let library = Library::from_ast(&parse_library(library_src)?)?;
+/// let netlist_src = "module top (a, b);\n  input a;\n  output b;\n  wire n;\n  INV u1 (.A(a), .ZN(n));\n  INV u2 (.A(n), .ZN(b));\nendmodule\n";
+/// let netlist = link(&parse(netlist_src)?.modules[0], &library)?;
+/// let sdc_src = "
+///   create_clock -name clk -period 10 [get_ports a]
+///   set_propagated_clock [get_clocks clk]
+///   set_input_delay 0.05 [get_ports a]
+///   set_input_transition -max 0.02 [get_ports a]
+///   set_output_delay -min 0.03 -clock clk [get_ports b]
+///   set_load 0.001 [get_nets n]
+///   set_load -pin_load 0.004 [get_ports b]
+/// ";
+/// let sdc = parse_sdc(sdc_src, &netlist, &library)?;
+///
+/// let clk = sdc.clock("clk").expect("the clock");
+/// // Written in nanoseconds and picofarads, kept in picoseconds and femtofarads.
+/// assert_eq!((clk.period, clk.waveform), (10000.0, [0.0, 5000.0]));
+/// assert_eq!((clk.sources.as_slice(), clk.propagated), ([NetId(0)].as_slice(), true));
+///
+/// let a = sdc.port(NetId(0)).expect("a is a port");
+/// // 0.05 ns is 50 ps.
+/// assert_eq!(a.input_delay.min.as_ref().map(|d| (d.value, d.clock.clone())), Some((50.0, None)));
+/// // The late bound alone is set; the early one stays unset.
+/// assert_eq!((a.input_transition.rise.max, a.input_transition.rise.min), (Some(20.0), None));
+///
+/// let b = sdc.port(NetId(1)).expect("b is a port");
+/// let early = b.output_delay.min.as_ref().expect("the early bound is set");
+/// assert_eq!((early.value, early.clock.as_deref()), (30.0, Some("clk")));
+/// assert_eq!(b.output_delay.max, None);
+///
+/// assert_eq!(sdc.loads(NetId(2)), Some(Loads { wire: Some(1.0), pin: None }));
+/// // The wire load and the 2 fF of the inverter input that n drives.
+/// assert_eq!(sdc.lumped_load(NetId(2)), Some(3.0));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn parse<'n>(
+    src: &str,
+    netlist: &'n Netlist<'_>,
+    library: &Library,
+) -> Result<Constraints<'n>, SdcError> {
+    lexer::with_logical_lines(src, |src| {
+        let mut constraints = Constraints::new(netlist);
+        reader::Reader::new(src, library.units, netlist)?.read(&mut constraints)?;
+        Ok(constraints)
+    })
+}
+
+/// What went wrong while reading an SDC file or building constraints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SdcErrorKind {
+    /// Something other than `expected` was found.
+    Unexpected {
+        /// What was needed at that point.
+        expected: String,
+        /// What was found instead, as written.
+        found: String,
+    },
+    /// A quoted word, a braced word or a bracketed query was never closed.
+    Unterminated {
+        /// Which one: a quoted word, a braced word or a bracketed query.
+        what: &'static str,
+    },
+    /// A construct of the Tcl language that the reader does not evaluate.
+    Unsupported {
+        /// The construct.
+        what: &'static str,
+    },
+    /// A command outside the supported subset.
+    UnknownCommand {
+        /// The command, as written.
+        command: String,
+    },
+    /// A flag the command does not have.
+    UnknownFlag {
+        /// The command.
+        command: String,
+        /// The flag, as written.
+        flag: String,
+    },
+    /// The same flag twice in one command.
+    DuplicateFlag {
+        /// The command.
+        command: String,
+        /// The flag, as written.
+        flag: String,
+    },
+    /// A number was needed, and the text is not a finite decimal.
+    NotANumber {
+        /// The text, as written.
+        text: String,
+    },
+    /// A name that matches no port of the netlist.
+    UnknownPort {
+        /// The name, as written.
+        name: String,
+    },
+    /// A name that matches no net bit of the netlist.
+    UnknownNet {
+        /// The name, as written.
+        name: String,
+    },
+    /// A name that matches no clock defined so far.
+    UnknownClock {
+        /// The name, as written.
+        name: String,
+    },
+    /// A net bit that is not a port, where a port is needed.
+    NotAPort {
+        /// The net bit.
+        name: String,
+    },
+    /// A port without the direction that an input constraint needs.
+    NotAnInput {
+        /// The port.
+        port: String,
+    },
+    /// A port without the direction that an output constraint needs.
+    NotAnOutput {
+        /// The port.
+        port: String,
+    },
+    /// A clock with the name of one defined before it.
+    DuplicateClock {
+        /// The name, as written.
+        name: String,
+    },
+    /// A period that is not finite or not positive.
+    InvalidPeriod {
+        /// The period, as written.
+        text: String,
+    },
+    /// A waveform that is not a pair of finite edge times.
+    InvalidWaveform {
+        /// The waveform, as written.
+        text: String,
+    },
+}
+
+/// Why an SDC file could not be read, and where.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SdcError {
+    /// What went wrong.
+    pub kind: SdcErrorKind,
+    /// The token at fault, or the point where the input ended.
+    pub span: Span,
+}
+
+impl SdcError {
+    /// An error of `kind` covering `span`.
+    pub(crate) fn new(span: Span, kind: SdcErrorKind) -> Self {
+        SdcError { kind, span }
+    }
+}
+
+impl fmt::Display for SdcError {
+    /// `line:column: message`, in the manner of a compiler diagnostic.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.span.start, self.kind)
+    }
+}
+
+impl std::error::Error for SdcError {}
+
+impl std::error::Error for SdcErrorKind {}
+
+impl fmt::Display for SdcErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unexpected { expected, found } => {
+                write!(f, "expected {expected}, found {found}")
+            }
+            Self::Unterminated { what } => write!(f, "unterminated {what}"),
+            Self::Unsupported { what } => write!(
+                f,
+                "{what} is not supported; write a name that needs it in braces, as in {{d[2]}}"
+            ),
+            Self::UnknownCommand { command } => write!(f, "unknown command {command:?}"),
+            Self::UnknownFlag { command, flag } => write!(f, "unknown flag {flag} of {command:?}"),
+            Self::DuplicateFlag { command, flag } => {
+                write!(f, "flag {flag} of {command:?} is given twice")
+            }
+            Self::NotANumber { text } => write!(f, "{text:?} is not a finite number"),
+            Self::UnknownPort { name } => write!(f, "no port {name:?} in the netlist"),
+            Self::UnknownNet { name } => write!(f, "no net {name:?} in the netlist"),
+            Self::UnknownClock { name } => write!(f, "no clock {name:?}"),
+            Self::NotAPort { name } => write!(f, "{name:?} is not a port"),
+            Self::NotAnInput { port } => write!(f, "port {port:?} is not an input"),
+            Self::NotAnOutput { port } => write!(f, "port {port:?} is not an output"),
+            Self::DuplicateClock { name } => write!(f, "clock {name:?} is defined twice"),
+            Self::InvalidPeriod { text } => {
+                write!(f, "a clock period is finite and positive, not {text}")
+            }
+            Self::InvalidWaveform { text } => {
+                write!(f, "a waveform is a pair of finite edge times, not {text:?}")
+            }
+        }
+    }
+}
