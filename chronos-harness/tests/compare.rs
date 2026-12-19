@@ -16,6 +16,42 @@ fn without(r: &TimingReport, f: impl FnOnce(&mut TimingReport)) -> TimingReport 
     r
 }
 
+fn mirrored(d: Difference) -> Difference {
+    match d {
+        Difference::Number { field, left, right } => Difference::Number {
+            field,
+            left: right,
+            right: left,
+        },
+        Difference::Name { field, left, right } => Difference::Name {
+            field,
+            left: right,
+            right: left,
+        },
+        Difference::Only { side, item } => Difference::Only {
+            side: match side {
+                Side::Left => Side::Right,
+                Side::Right => Side::Left,
+            },
+            item,
+        },
+    }
+}
+
+fn assert_findings_both_ways(a: &TimingReport, b: &TimingReport, expected: &[Difference]) {
+    assert_eq!(
+        compare(a, b, TOL).iter().cloned().collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(
+        compare(b, a, TOL).iter().cloned().collect::<Vec<_>>(),
+        expected
+            .iter()
+            .map(|d| mirrored(d.clone()))
+            .collect::<Vec<_>>()
+    );
+}
+
 #[test]
 fn identical_reports_have_no_differences() {
     let a = common::sample();
@@ -199,5 +235,118 @@ fn a_quantity_present_on_one_side_only_is_reported() {
             side: Side::Left,
             item: "path out1 max point u1/ZN fanout".to_string()
         }]
+    );
+}
+
+#[test]
+fn surplus_clock_entries_follow_the_paired_findings_on_their_side() {
+    let a = without(&common::sample(), |r| {
+        r.clocks[0].sources = vec!["clk".to_string()];
+    });
+    let b = without(&a, |r| {
+        r.clocks[0].waveform_ps[1] = 60.0;
+        r.clocks[0].waveform_ps.push(100.0);
+        r.clocks[0].sources[0] = "clk2".to_string();
+        r.clocks[0].sources.push("clk3".to_string());
+    });
+    assert_findings_both_ways(
+        &a,
+        &b,
+        &[
+            Difference::Number {
+                field: "clock vclk waveform_ps[1]".to_string(),
+                left: 50.0,
+                right: 60.0,
+            },
+            Difference::Only {
+                side: Side::Right,
+                item: "clock vclk waveform_ps[2]".to_string(),
+            },
+            Difference::Name {
+                field: "clock vclk sources[0]".to_string(),
+                left: "clk".to_string(),
+                right: "clk2".to_string(),
+            },
+            Difference::Only {
+                side: Side::Right,
+                item: "clock vclk sources[1]".to_string(),
+            },
+        ],
+    );
+}
+
+#[test]
+fn surplus_path_points_follow_the_paired_findings_on_their_side() {
+    let a = common::sample();
+    let b = without(&a, |r| {
+        let extra = r.paths[1].points[1].clone();
+        r.paths[1].points[1].arrival_ps = 80.0;
+        r.paths[1].points.push(extra);
+    });
+    assert_findings_both_ways(
+        &a,
+        &b,
+        &[
+            Difference::Number {
+                field: "path out1 max point u1/ZN arrival_ps".to_string(),
+                left: 74.6,
+                right: 80.0,
+            },
+            Difference::Only {
+                side: Side::Right,
+                item: "path out1 max point 3".to_string(),
+            },
+        ],
+    );
+}
+
+#[test]
+fn surplus_capture_points_are_reported_on_their_side() {
+    let a = without(&common::sample(), |r| {
+        let first = r.paths[1].points[0].clone();
+        let last = r.paths[1].points[2].clone();
+        r.paths[1].capture_points = vec![first, last];
+    });
+    let b = without(&a, |r| r.paths[1].capture_points.truncate(1));
+    assert_findings_both_ways(
+        &a,
+        &b,
+        &[Difference::Only {
+            side: Side::Left,
+            item: "path out1 max capture point 1".to_string(),
+        }],
+    );
+}
+
+#[test]
+fn surplus_adjustments_follow_the_paired_findings_on_their_side() {
+    let a = common::sample();
+    let b = without(&a, |r| {
+        r.paths[1].adjustments[0].label = "clock uncertainty".to_string();
+        r.paths[1].adjustments[0].delay_ps = -40.0;
+        r.paths[1].adjustments.push(Adjustment {
+            label: "clock network delay".to_string(),
+            delay_ps: 5.0,
+        });
+    });
+    assert_findings_both_ways(
+        &a,
+        &b,
+        &[
+            Difference::Name {
+                field: "path out1 max adjustment 0 label".to_string(),
+                left: "output external delay".to_string(),
+                right: "clock uncertainty".to_string(),
+            },
+            Difference::Number {
+                field: "path out1 max adjustment 0 delay_ps".to_string(),
+                left: -50.0,
+                right: -40.0,
+            },
+            Difference::Only {
+                side: Side::Right,
+                item: "path out1 max adjustment 1".to_string(),
+            },
+        ],
     );
 }
