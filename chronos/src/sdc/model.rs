@@ -1,0 +1,499 @@
+//! The constraint model: what an SDC file says, in the units `chronos` keeps.
+//!
+//! Every time is in picoseconds and every capacitance in femtofarads, whatever
+//! units the numbers were written in: the reader scales each one once, with
+//! the units of the library, as the Liberty model does. A net bit is named by
+//! its [`NetId`] in the netlist the [`Constraints`] were made for, so a port
+//! and the net behind it are one object, as they are in a linked netlist.
+//!
+//! The early and the late bound of a constraint are kept apart, and each stays
+//! unset until a command sets it. A command that names one bound leaves the
+//! other as it was, and a delay of zero is a value, not the absence of one.
+//!
+//! The methods that change the constraints are the ones the reader uses, so
+//! constraints built in Rust without a file follow the same rules. Each
+//! returns the kind of problem it found, which the reader reports with the
+//! span of the command at fault.
+//!
+//! Nothing here panics on input.
+
+use crate::liberty::{Direction, Pin};
+use crate::netlist::{NetId, Netlist, Terminal};
+
+use super::SdcErrorKind;
+
+/// A clock, as `create_clock` defines it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Clock {
+    /// The name `-name` gives, or else the name of the first port the clock
+    /// is defined on.
+    pub name: String,
+    /// The period, in picoseconds.
+    pub period: f64,
+    /// The rising and the falling edge of one period, in picoseconds.
+    pub waveform: [f64; 2],
+    /// The ports the clock is defined on, in the order the command names
+    /// them. A clock with no port is virtual.
+    pub sources: Vec<NetId>,
+    /// Whether the clock travels through the clock network, as
+    /// `set_propagated_clock` says, or reaches every source at its edge.
+    pub propagated: bool,
+}
+
+impl Clock {
+    /// An ideal clock called `name`, with the waveform `{0, period / 2}` and
+    /// no port.
+    pub fn new(name: impl Into<String>, period: f64) -> Self {
+        Self {
+            name: name.into(),
+            period,
+            waveform: [0.0, period / 2.0],
+            sources: Vec::new(),
+            propagated: false,
+        }
+    }
+}
+
+/// An input or an output delay: a time relative to a clock edge. An input
+/// delay is how long after the edge data reaches an input port; an output
+/// delay is how long before the edge that captures it data has to leave an
+/// output port.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Delay {
+    /// The delay, in picoseconds; negative for a time before the edge.
+    pub value: f64,
+    /// The clock of `-clock`, whose edge the delay is measured from, or `None`
+    /// when the command names none.
+    pub clock: Option<String>,
+}
+
+/// The early and the late bound of a constraint, as `-min` and `-max` set
+/// them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MinMax<T> {
+    /// The early bound. Unset until a command with `-min`, or with neither
+    /// flag, sets it.
+    pub min: Option<T>,
+    /// The late bound. Unset until a command with `-max`, or with neither
+    /// flag, sets it.
+    pub max: Option<T>,
+}
+
+impl<T> Default for MinMax<T> {
+    fn default() -> Self {
+        Self {
+            min: None,
+            max: None,
+        }
+    }
+}
+
+impl<T: Clone> MinMax<T> {
+    /// Sets the bounds that `bound` names to `value`, leaving any other as it
+    /// was; `None` sets both.
+    pub fn set(&mut self, bound: Option<Bound>, value: T) {
+        match bound {
+            Some(Bound::Min) => self.min = Some(value),
+            Some(Bound::Max) => self.max = Some(value),
+            None => {
+                self.max = Some(value.clone());
+                self.min = Some(value);
+            }
+        }
+    }
+}
+
+/// One value for the rising and one for the falling edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RiseFall<T> {
+    pub rise: T,
+    pub fall: T,
+}
+
+/// The analysis a command applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bound {
+    /// The early analysis, which `-min` names.
+    Min,
+    /// The late analysis, which `-max` names.
+    Max,
+}
+
+/// The edge of a signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    Rise,
+    Fall,
+}
+
+/// The load `set_load` sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadKind {
+    /// The capacitance of the wire of a net: `set_load -wire_load`, or a
+    /// `set_load` that names neither kind.
+    Wire,
+    /// The capacitance outside the design that a port drives, from
+    /// `set_load -pin_load`.
+    Pin,
+}
+
+/// What `set_load` has put on a net bit.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Loads {
+    /// The wire load, in femtofarads. Unset until a command sets it.
+    pub wire: Option<f64>,
+    /// The external pin load, in femtofarads. Unset until a command sets it.
+    pub pin: Option<f64>,
+}
+
+impl Loads {
+    /// The wire load and the pin load together, in femtofarads.
+    pub fn total(self) -> f64 {
+        self.wire.unwrap_or(0.0) + self.pin.unwrap_or(0.0)
+    }
+}
+
+/// The constraints on one port of the netlist.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PortConstraints {
+    /// `set_input_delay`: how long after the clock edge data arrives.
+    pub input_delay: MinMax<Delay>,
+    /// `set_output_delay`: how long before the clock edge data has to leave.
+    pub output_delay: MinMax<Delay>,
+    /// `set_input_transition`: the transition at the port, in picoseconds,
+    /// for each edge and each analysis.
+    pub input_transition: RiseFall<MinMax<f64>>,
+}
+
+/// The timing constraints of a linked netlist: its clocks, and the arrival,
+/// transition and load constraints on its ports and nets.
+///
+/// # Examples
+///
+/// ```
+/// use chronos::liberty::{parse as parse_library, Library};
+/// use chronos::netlist::{link, parse, NetId};
+/// use chronos::sdc::{Bound, Clock, Constraints, Delay, LoadKind, Loads, SdcErrorKind};
+///
+/// let library_src = r#"
+///   library (demo) {
+///     time_unit : "1ns"; capacitive_load_unit (1, pf); voltage_unit : "1V";
+///     current_unit : "1mA"; pulling_resistance_unit (1, kohm); leakage_power_unit : "1nW";
+///     cell (INV) {
+///       pin (A) { direction : input; capacitance : 0.002; }
+///       pin (ZN) { direction : output; }
+///     }
+///   }
+/// "#;
+/// let library = Library::from_ast(&parse_library(library_src)?)?;
+/// let netlist_src = "module top (a, b);\n  input a;\n  output b;\n  wire n;\n  INV u1 (.A(a), .ZN(n));\n  INV u2 (.A(n), .ZN(b));\nendmodule\n";
+/// let netlist = link(&parse(netlist_src)?.modules[0], &library)?;
+///
+/// // The numbers are already in picoseconds and femtofarads here.
+/// let mut sdc = Constraints::new(&netlist);
+/// sdc.create_clock(Clock::new("clk", 100.0))?;
+/// let delay = Delay { value: 50.0, clock: Some("clk".to_owned()) };
+/// sdc.set_input_delay(NetId(0), Some(Bound::Max), delay)?;
+/// sdc.set_load(NetId(2), LoadKind::Wire, 4.0)?;
+///
+/// let input = sdc.port(NetId(0)).expect("a is a port");
+/// assert!(input.input_delay.max.is_some() && input.input_delay.min.is_none());
+/// assert_eq!(sdc.loads(NetId(2)), Some(Loads { wire: Some(4.0), pin: None }));
+/// // The wire load and the 2 fF of the inverter input that n drives.
+/// assert_eq!(sdc.lumped_load(NetId(2)), Some(6.0));
+/// // What the reader would report at a span is the error itself.
+/// let again = sdc.create_clock(Clock::new("clk", 1.0));
+/// assert_eq!(again, Err(SdcErrorKind::DuplicateClock { name: "clk".to_owned() }));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct Constraints<'n> {
+    netlist: &'n Netlist<'n>,
+    /// The clocks, in the order they were defined.
+    pub clocks: Vec<Clock>,
+    /// The constraints of each net bit, by [`NetId`]; `None` for a net bit
+    /// that is not a port.
+    ports: Vec<Option<PortConstraints>>,
+    /// The loads of each net bit, by [`NetId`].
+    net_loads: Vec<Loads>,
+}
+
+impl<'n> Constraints<'n> {
+    /// Constraints for every net bit of `netlist`, with nothing set.
+    pub fn new(netlist: &'n Netlist<'_>) -> Self {
+        let ports = netlist
+            .nets
+            .iter()
+            .map(|bit| bit.port.is_some().then(PortConstraints::default))
+            .collect();
+        Self {
+            netlist,
+            clocks: Vec::new(),
+            ports,
+            net_loads: vec![Loads::default(); netlist.nets.len()],
+        }
+    }
+
+    /// The netlist the constraints belong to.
+    pub fn netlist(&self) -> &'n Netlist<'n> {
+        self.netlist
+    }
+
+    /// The clock called `name`.
+    pub fn clock(&self, name: &str) -> Option<&Clock> {
+        self.clocks.iter().find(|clock| clock.name == name)
+    }
+
+    /// The constraints on the port of net bit `net`, or `None` when the netlist
+    /// has no such net bit or it is not a port.
+    pub fn port(&self, net: NetId) -> Option<&PortConstraints> {
+        self.ports.get(net.0)?.as_ref()
+    }
+
+    /// The loads set on net bit `net`, or `None` when the netlist has no such
+    /// net bit.
+    pub fn loads(&self, net: NetId) -> Option<Loads> {
+        self.net_loads.get(net.0).copied()
+    }
+
+    /// The capacitance that loads whatever drives net bit `net`, in
+    /// femtofarads: the capacitance of every pin that receives from the net
+    /// bit, counted once each, with its wire load and its external pin load.
+    /// `None` when the netlist has no such net bit.
+    pub fn lumped_load(&self, net: NetId) -> Option<f64> {
+        let bit = self.netlist.nets.get(net.0)?;
+        let mut total = self.net_loads.get(net.0)?.total();
+        let mut counted: Vec<Terminal> = Vec::new();
+        for &terminal in &bit.loads {
+            if counted.contains(&terminal) {
+                continue;
+            }
+            counted.push(terminal);
+            if let Terminal::Pin { instance, pin } = terminal {
+                total += pin_cap(self.netlist.instances[instance].pins[pin].pin);
+            }
+        }
+        Some(total)
+    }
+
+    /// Defines `clock`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::InvalidPeriod`] unless the period is finite and
+    /// positive, [`SdcErrorKind::InvalidWaveform`] for an edge that is not
+    /// finite, [`SdcErrorKind::DuplicateClock`] for a name a clock has
+    /// already, and [`SdcErrorKind::NotAPort`] for a source that is not a port
+    /// of the netlist.
+    pub fn create_clock(&mut self, clock: Clock) -> Result<(), SdcErrorKind> {
+        if !clock.period.is_finite() || clock.period <= 0.0 {
+            return Err(SdcErrorKind::InvalidPeriod {
+                text: clock.period.to_string(),
+            });
+        }
+        if let Some(edge) = clock.waveform.iter().find(|edge| !edge.is_finite()) {
+            return Err(SdcErrorKind::InvalidWaveform {
+                text: edge.to_string(),
+            });
+        }
+        if self.clock(&clock.name).is_some() {
+            return Err(SdcErrorKind::DuplicateClock {
+                name: clock.name.clone(),
+            });
+        }
+        for net in &clock.sources {
+            let bit = self
+                .netlist
+                .nets
+                .get(net.0)
+                .ok_or_else(|| SdcErrorKind::NotAPort {
+                    name: format!("net bit #{}", net.0),
+                })?;
+            if bit.port.is_none() {
+                return Err(SdcErrorKind::NotAPort {
+                    name: bit.name.to_owned(),
+                });
+            }
+        }
+        self.clocks.push(clock);
+        Ok(())
+    }
+
+    /// Lets the clock called `name` travel through the clock network.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::UnknownClock`] when no clock has the name.
+    pub fn set_propagated_clock(&mut self, name: &str) -> Result<(), SdcErrorKind> {
+        let clock = self
+            .clocks
+            .iter_mut()
+            .find(|clock| clock.name == name)
+            .ok_or_else(|| SdcErrorKind::UnknownClock {
+                name: name.to_owned(),
+            })?;
+        clock.propagated = true;
+        Ok(())
+    }
+
+    /// Sets the input delay of the port of net bit `port` to `delay`, on the
+    /// bounds that `bound` names or on both.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::UnknownClock`] when `delay.clock` names a clock
+    /// that is not defined, [`SdcErrorKind::NotANumber`] for a delay that is
+    /// not finite, and [`SdcErrorKind::NotAnInput`] when `port` is not an
+    /// input port of the netlist.
+    pub fn set_input_delay(
+        &mut self,
+        port: NetId,
+        bound: Option<Bound>,
+        delay: Delay,
+    ) -> Result<(), SdcErrorKind> {
+        finite(delay.value)?;
+        self.check_clock(delay.clock.as_deref())?;
+        let constraints =
+            self.port_mut(port, is_input, |port| SdcErrorKind::NotAnInput { port })?;
+        constraints.input_delay.set(bound, delay);
+        Ok(())
+    }
+
+    /// Sets the output delay of the port of net bit `port` to `delay`, on the
+    /// bounds that `bound` names or on both.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`Constraints::set_input_delay`] returns, with
+    /// [`SdcErrorKind::NotAnOutput`] for a port that is not an output port.
+    pub fn set_output_delay(
+        &mut self,
+        port: NetId,
+        bound: Option<Bound>,
+        delay: Delay,
+    ) -> Result<(), SdcErrorKind> {
+        finite(delay.value)?;
+        self.check_clock(delay.clock.as_deref())?;
+        let constraints =
+            self.port_mut(port, is_output, |port| SdcErrorKind::NotAnOutput { port })?;
+        constraints.output_delay.set(bound, delay);
+        Ok(())
+    }
+
+    /// Sets the input transition of the port of net bit `port` to `slew`
+    /// picoseconds, on the bounds that `bound` names and the edges that `edge`
+    /// names, or on all of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::NotANumber`] for a transition that is not
+    /// finite, and [`SdcErrorKind::NotAnInput`] when `port` is not an input
+    /// port of the netlist.
+    pub fn set_input_transition(
+        &mut self,
+        port: NetId,
+        bound: Option<Bound>,
+        edge: Option<Edge>,
+        slew: f64,
+    ) -> Result<(), SdcErrorKind> {
+        let slew = finite(slew)?;
+        let constraints =
+            self.port_mut(port, is_input, |port| SdcErrorKind::NotAnInput { port })?;
+        let transition = &mut constraints.input_transition;
+        if edge != Some(Edge::Fall) {
+            transition.rise.set(bound, slew);
+        }
+        if edge != Some(Edge::Rise) {
+            transition.fall.set(bound, slew);
+        }
+        Ok(())
+    }
+
+    /// Sets the `kind` load of net bit `net` to `cap` femtofarads, leaving a
+    /// load of the other kind as it was.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::UnknownNet`] when the netlist has no such net
+    /// bit, and [`SdcErrorKind::NotANumber`] for a capacitance that is not
+    /// finite.
+    pub fn set_load(&mut self, net: NetId, kind: LoadKind, cap: f64) -> Result<(), SdcErrorKind> {
+        let cap = finite(cap)?;
+        let loads = self
+            .net_loads
+            .get_mut(net.0)
+            .ok_or_else(|| SdcErrorKind::UnknownNet {
+                name: format!("net bit #{}", net.0),
+            })?;
+        match kind {
+            LoadKind::Wire => loads.wire = Some(cap),
+            LoadKind::Pin => loads.pin = Some(cap),
+        }
+        Ok(())
+    }
+
+    fn check_clock(&self, clock: Option<&str>) -> Result<(), SdcErrorKind> {
+        match clock {
+            None => Ok(()),
+            Some(name) if self.clock(name).is_some() => Ok(()),
+            Some(name) => Err(SdcErrorKind::UnknownClock {
+                name: name.to_owned(),
+            }),
+        }
+    }
+
+    /// The constraints of the port of net bit `net`, which has to be a port
+    /// whose direction `fits`.
+    fn port_mut(
+        &mut self,
+        net: NetId,
+        fits: fn(Direction) -> bool,
+        wrong: fn(String) -> SdcErrorKind,
+    ) -> Result<&mut PortConstraints, SdcErrorKind> {
+        let bit = self.netlist.nets.get(net.0);
+        if !bit.and_then(|bit| bit.port).is_some_and(fits) {
+            let name = bit.map_or_else(|| format!("net bit #{}", net.0), |bit| bit.name.to_owned());
+            return Err(wrong(name));
+        }
+        self.ports
+            .get_mut(net.0)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| SdcErrorKind::NotAPort {
+                name: format!("net bit #{}", net.0),
+            })
+    }
+}
+
+/// Whether a port of `direction` takes data into the module, as `all_inputs`
+/// and the input constraints need.
+pub(crate) fn is_input(direction: Direction) -> bool {
+    matches!(direction, Direction::Input | Direction::Inout)
+}
+
+/// Whether a port of `direction` gives data out of the module, as
+/// `all_outputs` and the output constraints need.
+pub(crate) fn is_output(direction: Direction) -> bool {
+    matches!(direction, Direction::Output | Direction::Inout)
+}
+
+/// `value` if it is finite.
+fn finite(value: f64) -> Result<f64, SdcErrorKind> {
+    value
+        .is_finite()
+        .then_some(value)
+        .ok_or_else(|| SdcErrorKind::NotANumber {
+            text: value.to_string(),
+        })
+}
+
+/// The capacitance, in femtofarads, with which `pin` loads the net it is tied
+/// to: its `capacitance`, or else the larger of its `rise_capacitance` and
+/// `fall_capacitance`, or zero when the library gives none.
+fn pin_cap(pin: &Pin) -> f64 {
+    pin.capacitance.unwrap_or_else(|| {
+        [pin.rise_capacitance, pin.fall_capacitance]
+            .into_iter()
+            .flatten()
+            .fold(0.0, f64::max)
+    })
+}
