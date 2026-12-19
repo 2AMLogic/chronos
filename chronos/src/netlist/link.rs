@@ -81,7 +81,8 @@ pub struct Netlist<'lib> {
 }
 
 impl<'lib> Netlist<'lib> {
-    /// The net bit called `name`, `n1` or `data[2]`.
+    /// Looks up the Verilog spelling in [`BitNet::name`], including the final
+    /// space for an escaped scalar identifier.
     pub fn net(&self, name: &str) -> Option<&BitNet> {
         self.nets.iter().find(|net| net.name == name)
     }
@@ -108,7 +109,7 @@ pub struct CellInstance<'lib> {
     pub cell: &'lib Cell,
     /// The named connections, in source order, each with its library pin.
     pub pins: Vec<InstancePin<'lib>>,
-    /// From the cell name to the `;`.
+    /// The entire instantiation statement, shared by instances declared together.
     pub span: Span,
 }
 
@@ -127,7 +128,9 @@ pub struct InstancePin<'lib> {
 /// One bit of a net, with what drives and loads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BitNet {
-    /// `n1`, or `data[2]` for a bit of a bus.
+    /// The Verilog spelling of this bit. For example, `a[0]` selects a bus bit,
+    /// while the string `"\\a[0] "` names an escaped scalar. A space terminates
+    /// an escaped identifier before any bit select.
     pub name: String,
     /// Where the net is declared, or where an implicit net is first named.
     pub span: Span,
@@ -220,7 +223,7 @@ pub enum LinkError {
         /// The net name as written.
         net: String,
         /// The bit selected.
-        index: u32,
+        index: i64,
         /// The reference with the select.
         span: Span,
     },
@@ -229,10 +232,10 @@ pub enum LinkError {
         /// The bus name as written.
         net: String,
         /// The bit selected.
-        index: u32,
+        index: i64,
         /// The range of the bus, `[msb, lsb]`.
-        msb: u32,
-        lsb: u32,
+        msb: i64,
+        lsb: i64,
         /// The reference with the select.
         span: Span,
     },
@@ -241,7 +244,7 @@ pub enum LinkError {
         /// The name as written.
         name: String,
         /// The bit selected.
-        index: u32,
+        index: i64,
         /// The reference with the select.
         span: Span,
     },
@@ -333,7 +336,7 @@ struct Linker<'a, 'lib> {
     library: &'lib Library,
     module: &'a Module<'a>,
     declared: HashMap<&'a str, Declared>,
-    bits: HashMap<(&'a str, Option<u32>), NetId>,
+    bits: HashMap<(&'a str, Option<i64>), NetId>,
     instances: Vec<CellInstance<'lib>>,
     nets: Vec<BitNet>,
 }
@@ -485,7 +488,7 @@ impl<'a, 'lib> Linker<'a, 'lib> {
 
     /// The net bit that `name`, with the optional `index` of a bit select,
     /// stands for; it is created on first use.
-    fn bit(&mut self, name: &'a str, index: Option<u32>, span: Span) -> Result<NetId, LinkError> {
+    fn bit(&mut self, name: &'a str, index: Option<i64>, span: Span) -> Result<NetId, LinkError> {
         if let Some(&id) = self.bits.get(&(name, index)) {
             return Ok(id);
         }
@@ -527,10 +530,7 @@ impl<'a, 'lib> Linker<'a, 'lib> {
         let id = NetId(self.nets.len());
         let direction = declared.and_then(|declared| declared.port);
         let mut net = BitNet {
-            name: match index {
-                None => name.to_owned(),
-                Some(index) => format!("{name}[{index}]"),
-            },
+            name: bit_name(name, index),
             span: declared.map_or(span, |declared| declared.span),
             implicit: declared.is_none(),
             port: direction,
@@ -549,6 +549,25 @@ impl<'a, 'lib> Linker<'a, 'lib> {
         self.bits.insert((name, index), id);
         Ok(id)
     }
+}
+
+/// Canonical Verilog spelling keeps identifier characters separate from a select.
+fn bit_name(identifier: &str, index: Option<i64>) -> String {
+    let mut bytes = identifier.bytes();
+    let simple = bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
+        && !super::is_keyword(identifier);
+    let mut name = if simple {
+        identifier.to_owned()
+    } else {
+        format!("\\{identifier} ")
+    };
+    if let Some(index) = index {
+        name.push_str(&format!("[{index}]"));
+    }
+    name
 }
 
 /// Whether a pin or port of `direction` drives the net it is tied to.

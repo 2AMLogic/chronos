@@ -2,11 +2,10 @@
 //! [`parse`](super::parse) reads.
 //!
 //! Produces one [`Token`] per identifier, number, string or punctuation
-//! character, and skips what carries no meaning: white space, `// ...` and
-//! `/* ... */` comments, and `` ` `` compiler directives, which are skipped to
-//! the end of their line and not interpreted. An escaped identifier, `\name
-//! `, is one token without its backslash. A final [`TokenKind::Eof`] token
-//! marks the end. The lexer reads bytes and tracks line, column and offset as
+//! character, skipping whitespace and comments. A backtick introduces a
+//! time-scale directive or an error at the unsupported directive or macro.
+//! An escaped identifier is one token without its backslash. A final
+//! [`TokenKind::Eof`] token marks the end. The lexer reads bytes and tracks line, column and offset as
 //! it goes, so every token knows its span without a second pass.
 
 use crate::liberty::ParseError;
@@ -21,6 +20,8 @@ pub(crate) enum TokenKind {
     Escaped,
     /// An integer literal: a decimal number or a based literal such as `1'b0`.
     Number,
+    /// The time-scale compiler directive.
+    Timescale,
     /// A double-quoted string, quotes included.
     String,
     LParen,
@@ -91,7 +92,15 @@ pub(crate) fn tokenize(src: &str) -> Result<Vec<Token<'_>>, ParseError> {
                 lexer.scan_number();
                 TokenKind::Number
             }
-            b'_' | b'$' | b'a'..=b'z' | b'A'..=b'Z' => {
+            b'`' => {
+                lexer.bump();
+                lexer.scan_ident();
+                if &lexer.bytes[start.offset..lexer.pos.offset] != b"`timescale" {
+                    return Err(lexer.error(start, "unsupported Verilog directive or macro"));
+                }
+                TokenKind::Timescale
+            }
+            b'_' | b'a'..=b'z' | b'A'..=b'Z' => {
                 lexer.scan_ident();
                 TokenKind::Ident
             }
@@ -181,14 +190,13 @@ impl<'a> Lexer<'a> {
         ParseError::new(Span::new(start, self.pos), message)
     }
 
-    /// Consumes white space, comments and compiler directives.
+    /// Consumes whitespace and comments.
     fn skip_trivia(&mut self) -> Result<(), ParseError> {
         loop {
             match self.peek() {
                 Some(byte) if byte.is_ascii_whitespace() => self.bump(),
                 Some(b'/') if self.peek_ahead(1) == Some(b'*') => self.skip_block_comment()?,
                 Some(b'/') if self.peek_ahead(1) == Some(b'/') => self.skip_line_comment(),
-                Some(b'`') => self.skip_to_eol(),
                 _ => return Ok(()),
             }
         }
@@ -341,12 +349,12 @@ mod tests {
     }
 
     #[test]
-    fn comments_directives_and_escaped_identifiers_are_read() -> R<()> {
-        let src = "`timescale 1ps/1ps\n/* a\n b */ a, \\c d /*x*/ // e\n.f";
+    fn comments_and_escaped_identifiers_are_read() -> R<()> {
+        let src = "/* a\n b */ a, \\c d /*x*/ // e\n.f";
         assert_eq!(kinds(src)?, [Ident, Comma, Escaped, Ident, Dot, Ident, Eof]);
         assert_eq!(texts(src)?, ["a", ",", "c", "d", ".", "f", ""]);
         let tokens = tokenize(src)?;
-        assert_eq!(tokens[2].span.start.line, 3);
+        assert_eq!(tokens[2].span.start.line, 2);
         assert_eq!(tokens[2].span.start.col, 10);
         assert_eq!(text_of(src, tokens[2].span)?, "\\c");
         assert_eq!(text_of(src, tokens[5].span)?, "f");

@@ -7,8 +7,9 @@
 //! module body, or those declarations inside the list — `wire` declarations
 //! with an optional bit range, and instances with named port connections,
 //! `.A(n1)`, where a connection is a net or one bit of a bus. Line and block
-//! comments are skipped, compiler directives are skipped and not interpreted,
-//! and an escaped identifier, `\name `, names what its text says. Nothing else
+//! comments are skipped. The reader accepts a time scale between modules and
+//! rejects other directives and macro uses with a source span. An escaped
+//! identifier, `\name `, names what its text says. Nothing else
 //! is read: behavioural constructs, `assign`, parameters and positional
 //! connections are reported, never guessed.
 //!
@@ -29,53 +30,128 @@ use crate::liberty::ParseError;
 pub use crate::liberty::{Pos, Span};
 pub use link::{link, BitNet, CellInstance, InstancePin, LinkError, NetId, Netlist, Terminal};
 
-/// The reserved words of the language that this reader knows, sorted.
+/// Verilog keywords (IEEE 1364-2005, Annex B), in lexical order.
 const KEYWORDS: &[&str] = &[
     "always",
     "and",
     "assign",
+    "automatic",
     "begin",
     "buf",
+    "bufif0",
+    "bufif1",
     "case",
+    "casex",
+    "casez",
+    "cell",
+    "cmos",
+    "config",
+    "deassign",
+    "default",
     "defparam",
+    "design",
+    "disable",
+    "edge",
     "else",
     "end",
+    "endcase",
+    "endconfig",
     "endfunction",
     "endgenerate",
     "endmodule",
+    "endprimitive",
     "endspecify",
+    "endtable",
     "endtask",
+    "event",
     "for",
+    "force",
+    "forever",
+    "fork",
     "function",
     "generate",
     "genvar",
+    "highz0",
+    "highz1",
     "if",
+    "ifnone",
+    "incdir",
+    "include",
     "initial",
     "inout",
     "input",
+    "instance",
     "integer",
+    "join",
+    "large",
+    "liblist",
+    "library",
     "localparam",
+    "macromodule",
+    "medium",
     "module",
     "nand",
+    "negedge",
+    "nmos",
     "nor",
+    "noshowcancelled",
     "not",
+    "notif0",
+    "notif1",
     "or",
     "output",
     "parameter",
+    "pmos",
+    "posedge",
+    "primitive",
+    "pull0",
+    "pull1",
+    "pulldown",
+    "pullup",
+    "pulsestyle_ondetect",
+    "pulsestyle_onevent",
+    "rcmos",
     "real",
+    "realtime",
     "reg",
+    "release",
+    "repeat",
+    "rnmos",
+    "rpmos",
+    "rtran",
+    "rtranif0",
+    "rtranif1",
+    "scalared",
+    "showcancelled",
     "signed",
+    "small",
     "specify",
+    "specparam",
+    "strong0",
+    "strong1",
     "supply0",
     "supply1",
+    "table",
     "task",
     "time",
+    "tran",
+    "tranif0",
+    "tranif1",
     "tri",
     "tri0",
     "tri1",
     "triand",
     "trior",
+    "trireg",
+    "unsigned",
+    "use",
+    "uwire",
+    "vectored",
+    "wait",
     "wand",
+    "weak0",
+    "weak1",
+    "while",
     "wire",
     "wor",
     "xnor",
@@ -86,16 +162,16 @@ const KEYWORDS: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Range {
     /// The index on the left of the colon.
-    pub msb: u32,
+    pub msb: i64,
     /// The index on the right of the colon.
-    pub lsb: u32,
+    pub lsb: i64,
     /// From `[` to `]`.
     pub span: Span,
 }
 
 impl Range {
     /// Whether `index` is a bit of the range, whichever way it runs.
-    pub fn contains(self, index: u32) -> bool {
+    pub fn contains(self, index: i64) -> bool {
         index >= self.msb.min(self.lsb) && index <= self.msb.max(self.lsb)
     }
 }
@@ -190,7 +266,7 @@ pub struct Instance<'a> {
     pub cell_span: Span,
     /// The named port connections, in source order.
     pub connections: Vec<Connection<'a>>,
-    /// From the cell name to the `;`.
+    /// The entire instantiation statement, shared by instances declared together.
     pub span: Span,
 }
 
@@ -212,7 +288,7 @@ pub struct BitRef<'a> {
     pub name: &'a str,
     pub name_span: Span,
     /// The bit selected, `[index]`, or `None` for the net as written.
-    pub index: Option<u32>,
+    pub index: Option<i64>,
     /// From the name to the `]`, if any.
     pub span: Span,
 }
@@ -349,6 +425,9 @@ impl<'a> Builder<'a> {
                     format!("port '{}' has two port declarations", name.text),
                 ));
             }
+            if let Some(&net) = self.net_index.get(name.text) {
+                check_port_range(name, range, self.nets[net].range)?;
+            }
             port.direction = Some(direction);
             port.range = range;
             port.span = span;
@@ -370,12 +449,13 @@ impl<'a> Builder<'a> {
                     format!("net '{}' is declared twice", name.text),
                 ));
             }
+            if self.instance_index.contains_key(name.text) {
+                return Err(name_collision(name.text, name.span));
+            }
             if let Some(&port) = self.port_index.get(name.text) {
-                if self.ports[port].range != range {
-                    return Err(ParseError::new(
-                        name.span,
-                        format!("net '{}' does not match the range of its port", name.text),
-                    ));
+                let port = &self.ports[port];
+                if port.direction.is_some() {
+                    check_port_range(name, port.range, range)?;
                 }
             }
             self.net_index.insert(name.text, self.nets.len());
@@ -396,6 +476,10 @@ impl<'a> Builder<'a> {
                 format!("instance '{}' is declared twice", instance.name),
             ));
         }
+        if self.port_index.contains_key(instance.name) || self.net_index.contains_key(instance.name)
+        {
+            return Err(name_collision(instance.name, instance.name_span));
+        }
         self.instance_index
             .insert(instance.name, self.instances.len());
         self.instances.push(instance);
@@ -404,6 +488,15 @@ impl<'a> Builder<'a> {
 
     /// The module, once every port has its direction.
     fn finish(self, span: Span) -> Result<Module<'a>, ParseError> {
+        // A connection may introduce an implicit net before or after the instance
+        // with which it conflicts. All instance names are known here.
+        for instance in &self.instances {
+            for reference in instance.connections.iter().filter_map(|c| c.net.as_ref()) {
+                if self.instance_index.contains_key(reference.name) {
+                    return Err(name_collision(reference.name, reference.name_span));
+                }
+            }
+        }
         let ports = self
             .ports
             .into_iter()
@@ -433,6 +526,25 @@ impl<'a> Builder<'a> {
             span,
         })
     }
+}
+
+fn name_collision(name: &str, span: Span) -> ParseError {
+    ParseError::new(span, format!("'{name}' names both a net and an instance"))
+}
+
+fn check_port_range(
+    name: Token<'_>,
+    port: Option<Range>,
+    wire: Option<Range>,
+) -> Result<(), ParseError> {
+    let bounds = |range: Range| (range.msb, range.lsb);
+    if port.map(bounds) != wire.map(bounds) {
+        return Err(ParseError::new(
+            name.span,
+            format!("net '{}' does not match the range of its port", name.text),
+        ));
+    }
+    Ok(())
 }
 
 impl<'a> Parser<'a> {
@@ -536,29 +648,29 @@ impl<'a> Parser<'a> {
     }
 
     /// Reads a bit index or range bound: a decimal integer.
-    fn index(&mut self) -> Result<u32, ParseError> {
-        let token = self.peek();
-        if token.kind != TokenKind::Number {
-            return Err(expected("a decimal bit index", token));
+    fn index(&mut self) -> Result<i64, ParseError> {
+        let start = self.peek().span.start;
+        let negative = self.peek().kind == TokenKind::Other('-');
+        if negative || self.peek().kind == TokenKind::Other('+') {
+            self.bump();
         }
-        let digits: String = token.text.chars().filter(|c| *c != '_').collect();
-        if !digits.chars().all(|c| c.is_ascii_digit()) {
-            return Err(ParseError::new(
-                token.span,
-                format!(
-                    "expected a decimal bit index, found the number {}",
-                    token.text
-                ),
-            ));
+        let token = self.require(TokenKind::Number, "a decimal bit index")?;
+        let mut digits = String::new();
+        if negative {
+            digits.push('-');
         }
-        digits
-            .parse::<u32>()
-            .inspect(|_| {
-                self.bump();
-            })
-            .map_err(|_| {
-                ParseError::new(token.span, format!("bit index {} is too large", token.text))
-            })
+        for digit in token.text.chars().filter(|c| *c != '_') {
+            if !digit.is_ascii_digit() {
+                return Err(expected("a decimal bit index", token));
+            }
+            digits.push(digit);
+        }
+        digits.parse().map_err(|_| {
+            ParseError::new(
+                Span::new(start, token.span.end),
+                format!("bit index {digits} is too large"),
+            )
+        })
     }
 
     /// Reads a net named in a connection: a name, optionally with a bit select.
@@ -585,7 +697,14 @@ impl<'a> Parser<'a> {
     fn parse_design(&mut self) -> Result<Design<'a>, ParseError> {
         let mut modules = Vec::new();
         while !self.at_end() {
-            modules.push(self.parse_module()?);
+            if self.peek().kind == TokenKind::Timescale {
+                self.bump();
+                self.time_value()?;
+                self.require(TokenKind::Other('/'), "'/' in a time scale")?;
+                self.time_value()?;
+            } else {
+                modules.push(self.parse_module()?);
+            }
         }
         let end = self.peek();
         if modules.is_empty() {
@@ -595,6 +714,19 @@ impl<'a> Parser<'a> {
             modules,
             span: Span::new(Pos::START, end.span.end),
         })
+    }
+
+    /// Each time-scale argument consists of a magnitude and a time unit.
+    fn time_value(&mut self) -> Result<(), ParseError> {
+        let magnitude = self.require(TokenKind::Number, "a time-scale magnitude")?;
+        if !matches!(magnitude.text, "1" | "10" | "100") {
+            return Err(expected("1, 10 or 100", magnitude));
+        }
+        let unit = self.require(TokenKind::Ident, "a time unit")?;
+        if !matches!(unit.text, "s" | "ms" | "us" | "ns" | "ps" | "fs") {
+            return Err(expected("a Verilog time unit", unit));
+        }
+        Ok(())
     }
 
     fn parse_module(&mut self) -> Result<Module<'a>, ParseError> {
@@ -634,14 +766,15 @@ impl<'a> Parser<'a> {
     fn parse_port_list(&mut self, builder: &mut Builder<'a>) -> Result<(), ParseError> {
         if self.direction().is_some() {
             let mut direction = None;
+            let mut range = None;
+            let mut start = self.peek().span.start;
             loop {
-                let start = self.peek().span.start;
                 if let Some((found, _)) = self.direction() {
-                    self.bump();
+                    start = self.bump().span.start;
                     self.accept_keyword("wire");
                     direction = Some(found);
+                    range = self.range()?;
                 }
-                let range = self.range()?;
                 let name = self.name("a port name")?;
                 let span = Span::new(start, name.span.end);
                 builder.add_port(name, direction, range, span)?;
@@ -697,25 +830,39 @@ impl<'a> Parser<'a> {
     /// seen to be a name.
     fn parse_instance(&mut self, builder: &mut Builder<'a>) -> Result<(), ParseError> {
         let cell = self.bump();
-        let name = self.name("an instance name")?;
-        self.require(TokenKind::LParen, "'(' after the instance name")?;
-        let mut connections = Vec::new();
+        let first = builder.instances.len();
         loop {
-            match self.peek().kind {
-                TokenKind::RParen => break,
-                TokenKind::Comma => {
-                    self.bump();
-                    continue;
-                }
-                TokenKind::Dot => {}
-                _ => {
-                    return Err(expected(
-                        "'.', starting a named port connection",
-                        self.peek(),
-                    ));
-                }
+            let name = self.name("an instance name")?;
+            self.require(TokenKind::LParen, "'(' after the instance name")?;
+            let connections = self.connections()?;
+            let close = self.require(TokenKind::RParen, "')' after the connections")?;
+            builder.add_instance(Instance {
+                name: name.text,
+                name_span: name.span,
+                cell: cell.text,
+                cell_span: cell.span,
+                connections,
+                span: Span::new(cell.span.start, close.span.end),
+            })?;
+            if self.peek().kind != TokenKind::Comma {
+                break;
             }
-            let dot = self.bump();
+            self.bump();
+        }
+        let semi = self.require(TokenKind::Semi, "';' after the instance")?;
+        for instance in &mut builder.instances[first..] {
+            instance.span.end = semi.span.end;
+        }
+        Ok(())
+    }
+
+    fn connections(&mut self) -> Result<Vec<Connection<'a>>, ParseError> {
+        let mut connections = Vec::new();
+        if self.peek().kind == TokenKind::RParen {
+            return Ok(connections);
+        }
+        loop {
+            let dot = self.require(TokenKind::Dot, "'.', starting a named port connection")?;
             let pin = self.name("a pin name")?;
             self.require(TokenKind::LParen, "'(' after the pin name")?;
             let net = if self.peek().kind == TokenKind::RParen {
@@ -730,17 +877,11 @@ impl<'a> Parser<'a> {
                 net,
                 span: Span::new(dot.span.start, close.span.end),
             });
+            if self.peek().kind == TokenKind::RParen {
+                return Ok(connections);
+            }
+            self.require(TokenKind::Comma, "',' between named port connections")?;
         }
-        self.require(TokenKind::RParen, "')' after the connections")?;
-        let semi = self.require(TokenKind::Semi, "';' after the instance")?;
-        builder.add_instance(Instance {
-            name: name.text,
-            name_span: name.span,
-            cell: cell.text,
-            cell_span: cell.span,
-            connections,
-            span: Span::new(cell.span.start, semi.span.end),
-        })
     }
 }
 
@@ -776,6 +917,7 @@ fn describe(token: Token<'_>) -> String {
         TokenKind::Ident | TokenKind::Escaped => quoted(token.text),
         TokenKind::Number => format!("the number {}", token.text),
         TokenKind::String => "a string literal".to_owned(),
+        TokenKind::Timescale => quoted(token.text),
         TokenKind::LParen => "'('".to_owned(),
         TokenKind::RParen => "')'".to_owned(),
         TokenKind::LBracket => "'['".to_owned(),

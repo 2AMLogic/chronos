@@ -20,7 +20,7 @@ const FIXTURES: [&str; 3] = ["inv_chain", "comb_mux_adder", "reg_to_reg"];
 type Connections = &'static [(&'static str, &'static str)];
 
 /// A port's name, direction and range bounds.
-type PortShape<'a> = (&'a str, Direction, Option<(u32, u32)>);
+type PortShape<'a> = (&'a str, Direction, Option<(i64, i64)>);
 
 struct Shape {
     ports: &'static [(&'static str, Direction)],
@@ -524,7 +524,7 @@ fn bus_declarations_and_bit_selects_link_to_bits() -> R<()> {
     let d = module.port("d").ok_or("port d")?;
     assert_eq!(text_at(&src, d.span)?, "input  [3:0] d;");
 
-    let nets: Vec<(&str, Option<(u32, u32)>)> = module
+    let nets: Vec<(&str, Option<(i64, i64)>)> = module
         .nets
         .iter()
         .map(|n| (n.name, n.range.map(|r| (r.msb, r.lsb))))
@@ -556,7 +556,16 @@ fn bus_declarations_and_bit_selects_link_to_bits() -> R<()> {
     let netlist = link(module, &library)?;
     assert_eq!(
         net_names(&netlist),
-        ["y", "odd+net", "d[2]", "w[0]", "s[1]", "z[0]", "d[0]", "z[1]"]
+        [
+            "y",
+            r"\odd+net ",
+            "d[2]",
+            "w[0]",
+            "s[1]",
+            "z[0]",
+            "d[0]",
+            "z[1]"
+        ]
     );
     assert!(netlist.nets.iter().all(|net| !net.implicit));
     for absent in ["d", "d[1]", "w", "w[1]", "s", "z"] {
@@ -570,7 +579,7 @@ fn bus_declarations_and_bit_selects_link_to_bits() -> R<()> {
     assert_eq!((w0.port, w0.span), (None, within(&src, " w;", 0, 1, 1)?));
     assert_eq!(netlist.name(w0.driver.expect("driven")), "u1.ZN");
     assert_eq!(names(&netlist, &w0.loads), ["u2.A"]);
-    let odd = net(&netlist, "odd+net")?;
+    let odd = net(&netlist, r"\odd+net ")?;
     assert_eq!(netlist.name(odd.driver.expect("driven")), "u2.ZN");
     assert_eq!(names(&netlist, &odd.loads), ["u3.A"]);
     let y = net(&netlist, "y")?;
@@ -623,6 +632,127 @@ fn bus_declarations_and_bit_selects_link_to_bits() -> R<()> {
     assert!(sticky.instances.is_empty() && sticky.nets.is_empty());
     let empty = one_module("module s;\n  wire a;\nendmodule\n")?;
     assert!(empty.ports.is_empty());
+    Ok(())
+}
+
+#[test]
+fn grouped_ports_and_instances_link_signed_bus_bits() -> R<()> {
+    let src = "module m(input [1:-1] a, b, output y, z);
+        INV left(.A(a[0]), .ZN(y)), right(.A(b[-1]), .ZN(z));
+        endmodule";
+    let module = one_module(src)?;
+    let range = module.ports[0].range.ok_or("missing bus")?;
+    assert_eq!((range.msb, range.lsb), (1, -1));
+    assert_eq!(module.ports[1].range, Some(range));
+    assert_eq!(module.ports[2].range, None);
+    assert_eq!(module.ports[3].range, None);
+    assert_eq!(text_at(src, module.ports[1].span)?, "input [1:-1] a, b");
+    assert_eq!(module.instances.len(), 2);
+    for instance in &module.instances {
+        assert_eq!(
+            text_at(src, instance.span)?,
+            "INV left(.A(a[0]), .ZN(y)), right(.A(b[-1]), .ZN(z));"
+        );
+    }
+    let library = library(&stdcells()?)?;
+    let netlist = link(&module, &library)?;
+    assert_eq!(names(&netlist, &net(&netlist, "b[-1]")?.loads), ["right.A"]);
+    assert_eq!(
+        netlist.name(net(&netlist, "y")?.driver.ok_or("driver")?),
+        "left.ZN"
+    );
+    let outside = src.replace("b[-1]", "b[-2]");
+    assert!(matches!(
+        link_error(&outside, &library)?,
+        LinkError::BitOutOfRange { index: -2, .. }
+    ));
+    Ok(())
+}
+
+#[test]
+fn wire_and_port_ranges_match_in_either_declaration_order() -> R<()> {
+    let library = library(&stdcells()?)?;
+    for declarations in [
+        "input [0:3] a; wire [0:3] a;",
+        "wire [0:3] a; input [0:3] a;",
+    ] {
+        let src = format!("module m(a); {declarations} INV i(.A(a[2])); endmodule");
+        let netlist = linked(&src, &library)?;
+        assert_eq!(netlist.nets.len(), 1);
+        let bit = net(&netlist, "a[2]")?;
+        assert_eq!(bit.port, Some(Direction::Input));
+        assert_eq!(names(&netlist, &bit.loads), ["i.A"]);
+    }
+    for declarations in [
+        "input [0:3] sig; wire [3:0] sig;",
+        "wire [0:3] sig; input [3:0] sig;",
+        "wire [0:0] sig; input sig;",
+    ] {
+        let src = format!("module m(sig); {declarations} endmodule");
+        let error = parse(&src).expect_err("different ranges");
+        assert_eq!(error.span, span_of(&src, "sig", 2)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn escaped_identifiers_and_bit_selects_have_distinct_linked_names() -> R<()> {
+    let src = r"module m(input \a[0] , input [1:0] a, input [1:0] \a[1] );
+        INV u(.A(a[0])), v(.A(\a[0] )), w(.A(\a[1] [0])); endmodule";
+    let library = library(&stdcells()?)?;
+    let netlist = linked(src, &library)?;
+    for (spelling, load) in [("a[0]", "u.A"), (r"\a[0] ", "v.A"), (r"\a[1] [0]", "w.A")] {
+        let bit = net(&netlist, spelling)?;
+        assert_eq!(names(&netlist, &bit.loads), [load]);
+        assert_eq!(netlist.name(bit.driver.ok_or("port")?), spelling);
+    }
+    Ok(())
+}
+
+#[test]
+fn preprocessing_that_can_change_connectivity_is_rejected_at_the_directive() -> R<()> {
+    for (text, directive) in [
+        ("`ifdef EXTRA\nINV u();\n`endif", "`ifdef"),
+        ("`include \"more.v\"", "`include"),
+        ("`default_nettype none", "`default_nettype"),
+        ("INV u(.A(`SIGNAL));", "`SIGNAL"),
+        ("`timescale 1ps/1ps `GATES", "`GATES"),
+    ] {
+        let src = format!("module m;\n{text}\nendmodule");
+        let error = parse(&src).expect_err("requires preprocessing");
+        assert_eq!(error.span, span_of(&src, directive, 0)?);
+    }
+    let src = "`timescale 10ns / 1ps module m; INV gate(); endmodule";
+    assert!(one_module(src)?.instance("gate").is_some());
+    Ok(())
+}
+
+#[test]
+fn named_connection_separators_and_declaration_names_are_checked() -> R<()> {
+    for (body, token, occurrence) in [
+        ("INV u(.A(a) .ZN(y));", ".", 1),
+        ("INV u(,.A(a));", ",", 0),
+        ("INV u(.A(a),,.ZN());", ",", 1),
+        ("INV u(.ZN(),);", ")", 1),
+        ("wire endcase;", "endcase", 0),
+        ("wire uwire;", "uwire", 0),
+        ("wire $monitor;", "$", 0),
+        ("wire inst; INV inst();", "inst", 1),
+        ("INV inst(); wire inst;", "inst", 1),
+        ("INV inst(.A(inst));", "inst", 1),
+        ("INV first(.A(inst)), inst();", "inst", 0),
+    ] {
+        let src = format!("module m; {body} endmodule");
+        let error = parse(&src).expect_err(body);
+        assert_eq!(error.span, span_of(&src, token, occurrence)?, "{body}");
+    }
+    let src = "module m(input inst); INV inst(); endmodule";
+    assert_eq!(
+        parse(src).expect_err("port and instance").span,
+        span_of(src, "inst", 1)?
+    );
+    let module = one_module(r"module m; wire \endcase ; INV inst(.ZN()); endmodule")?;
+    assert!(module.instances[0].connections[0].net.is_none());
     Ok(())
 }
 
@@ -829,14 +959,14 @@ fn malformed_input_is_a_span_annotated_error() -> R<()> {
         ("module m (p);\n  input p;\n  BUF u1 (.A(1'b0), .Z(q));\nendmodule", "1'b0", 0, "expected a net name, found the number 1'b0"),
         ("module m ();\n  wire [x:0] b;\nendmodule", "x", 0, "expected a decimal bit index, found 'x'"),
         ("module m ();\n  wire [4'hF:0] b;\nendmodule", "4'hF", 0, "expected a decimal bit index, found the number 4'hF"),
-        ("module m ();\n  wire [99999999999:0] b;\nendmodule", "99999999999", 0, "bit index 99999999999 is too large"),
+        ("module m ();\n  wire [99999999999999999999:0] b;\nendmodule", "99999999999999999999", 0, "bit index 99999999999999999999 is too large"),
         ("module input ();\nendmodule", "input", 0, "expected a module name, found the reserved word 'input'"),
         ("module m ();\n  \"text\";\nendmodule", "\"text\"", 0, "expected a port or net declaration, an instance or 'endmodule', found a string literal"),
         ("module m ();\n  x \"abc", "\"abc", 0, "unterminated string literal"),
         ("module m ();\n  \\ ;\nendmodule", "\\", 0, "malformed escaped identifier: a backslash must be followed by printable characters"),
         ("module m (p);\n  input p;\n  BUF ();\nendmodule", "(", 1, "expected an instance name, found '('"),
         ("module m (p);\n  input p;\n  BUF u1 (.A(p;\nendmodule", ";", 2, "expected ')' after the connection, found ';'"),
-        ("module m (p);\n  input p;\n  BUF u1 (.A(p), .Z(q);\nendmodule", ";", 2, "expected '.', starting a named port connection, found ';'"),
+        ("module m (p);\n  input p;\n  BUF u1 (.A(p), .Z(q);\nendmodule", ";", 2, "expected ',' between named port connections, found ';'"),
         ("module m (input p,); endmodule", ")", 0, "expected a port name, found ')'"),
         ("module m ();\n  )\nendmodule", ")", 1, "expected a port or net declaration, an instance or 'endmodule', found ')'"),
         ("module m (p);\n  input [3:0] p;\n  wire p;\nendmodule", "p", 3, "net 'p' does not match the range of its port"),
@@ -999,11 +1129,6 @@ fn every_truncation_parses_or_errors_without_panicking() -> R<()> {
             1,
             1,
         ),
-        (
-            "module m (); INV u1 (".to_owned() + &",,".repeat(10_000) + "); endmodule",
-            0,
-            1,
-        ),
         ("module m (); INV \\u1 (); endmodule".to_owned(), 0, 1),
     ];
     for (src, nets, instances) in okay {
@@ -1018,12 +1143,13 @@ fn every_truncation_parses_or_errors_without_panicking() -> R<()> {
         link(module, &library)?;
     }
     let hostile = [
+        "module m (); INV u1 (".to_owned() + &",,".repeat(10_000) + "); endmodule",
         "module m (); ".to_owned() + &"wire a;".repeat(5000),
         "\\".repeat(1000),
         "/*".repeat(100_000),
         "module m (); INV u1 (".to_owned() + &"(".repeat(10_000),
         "\u{FEFF}module m;".to_owned(),
-        "module m (); wire [99999999999:0] w; endmodule".to_owned(),
+        "module m (); wire [99999999999999999999:0] w; endmodule".to_owned(),
     ];
     for src in hostile {
         let error = parse(&src).map_err(|e| e.to_string()).and_then(|design| {
