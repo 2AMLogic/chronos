@@ -5,9 +5,11 @@
 //! character, skipping whitespace and comments. A backtick introduces a
 //! time-scale directive or an error at the unsupported directive or macro.
 //! An escaped identifier is one token without its backslash. A final
-//! [`TokenKind::Eof`] token marks the end. The lexer reads bytes and tracks line, column and offset as
-//! it goes, so every token knows its span without a second pass.
+//! [`TokenKind::Eof`] token marks the end. The lexer reads the source through
+//! a [`Cursor`], which tracks line, column and offset as it goes, so every
+//! token knows its span without a second pass.
 
+use crate::cursor::Cursor;
 use crate::liberty::ParseError;
 use crate::liberty::{Pos, Span};
 
@@ -64,12 +66,12 @@ impl Token<'static> {
 /// that starts no escaped identifier, or a control character outside strings
 /// and comments.
 pub(crate) fn tokenize(src: &str) -> Result<Vec<Token<'_>>, ParseError> {
-    let mut lexer = Lexer::new(src);
+    let mut cursor = Cursor::new(src);
     let mut tokens = Vec::new();
     loop {
-        lexer.skip_trivia()?;
-        let start = lexer.pos;
-        let Some(byte) = lexer.peek() else {
+        skip_trivia(&mut cursor)?;
+        let start = cursor.pos();
+        let Some(byte) = cursor.peek() else {
             tokens.push(Token {
                 kind: TokenKind::Eof,
                 text: "",
@@ -80,47 +82,47 @@ pub(crate) fn tokenize(src: &str) -> Result<Vec<Token<'_>>, ParseError> {
         let mut skip = 0;
         let kind = match byte {
             b'\\' => {
-                lexer.scan_escaped()?;
+                scan_escaped(&mut cursor)?;
                 skip = 1;
                 TokenKind::Escaped
             }
             b'"' => {
-                lexer.scan_string()?;
+                scan_string(&mut cursor)?;
                 TokenKind::String
             }
             b'0'..=b'9' => {
-                lexer.scan_number();
+                scan_number(&mut cursor);
                 TokenKind::Number
             }
             b'`' => {
-                lexer.bump();
-                lexer.scan_ident();
-                if &lexer.bytes[start.offset..lexer.pos.offset] != b"`timescale" {
-                    return Err(lexer.error(start, "unsupported Verilog directive or macro"));
+                cursor.bump();
+                scan_ident(&mut cursor);
+                if &cursor.bytes()[start.offset..cursor.pos().offset] != b"`timescale" {
+                    return Err(cursor.error(start, "unsupported Verilog directive or macro"));
                 }
                 TokenKind::Timescale
             }
             b'_' | b'a'..=b'z' | b'A'..=b'Z' => {
-                lexer.scan_ident();
+                scan_ident(&mut cursor);
                 TokenKind::Ident
             }
             _ => match punctuation(byte) {
                 Some(kind) => {
-                    lexer.bump();
+                    cursor.bump();
                     kind
                 }
                 None if byte.is_ascii_control() => {
                     return Err(
-                        lexer.error(start, format!("unexpected control character 0x{byte:02X}"))
+                        cursor.error(start, format!("unexpected control character 0x{byte:02X}"))
                     );
                 }
-                None => TokenKind::Other(lexer.scan_char()),
+                None => TokenKind::Other(scan_char(&mut cursor)),
             },
         };
-        let end = lexer.pos;
+        let end = cursor.pos();
         let text = src
             .get(start.offset + skip..end.offset)
-            .ok_or_else(|| lexer.error(start, "a token does not end on a character boundary"))?;
+            .ok_or_else(|| cursor.error(start, "a token does not end on a character boundary"))?;
         tokens.push(Token {
             kind,
             text,
@@ -147,190 +149,117 @@ fn punctuation(byte: u8) -> Option<TokenKind> {
 const MALFORMED_ESCAPE: &str =
     "malformed escaped identifier: a backslash must be followed by printable characters";
 
-/// A cursor over the source: the byte to read next, with its position.
-struct Lexer<'a> {
-    bytes: &'a [u8],
-    pos: Pos,
+/// Consumes whitespace and comments.
+fn skip_trivia(cursor: &mut Cursor<'_>) -> Result<(), ParseError> {
+    loop {
+        match cursor.peek() {
+            Some(byte) if byte.is_ascii_whitespace() => cursor.bump(),
+            Some(b'/') if cursor.peek_ahead(1) == Some(b'*') => cursor.skip_block_comment()?,
+            Some(b'/') if cursor.peek_ahead(1) == Some(b'/') => cursor.skip_line_comment(),
+            _ => return Ok(()),
+        }
+    }
 }
 
-impl<'a> Lexer<'a> {
-    fn new(src: &'a str) -> Self {
-        Lexer {
-            bytes: src.as_bytes(),
-            pos: Pos::START,
+/// Consumes `\name `, the name running to the next white space.
+fn scan_escaped(cursor: &mut Cursor<'_>) -> Result<(), ParseError> {
+    let start = cursor.pos();
+    cursor.bump();
+    if !cursor
+        .peek()
+        .is_some_and(|byte| (0x21..=0x7E).contains(&byte))
+    {
+        return Err(cursor.error(start, MALFORMED_ESCAPE));
+    }
+    while cursor
+        .peek()
+        .is_some_and(|byte| (0x21..=0x7E).contains(&byte))
+    {
+        cursor.bump();
+    }
+    Ok(())
+}
+
+/// Consumes `"..."`. A backslash escapes the character after it; a line
+/// break that is not escaped means the string was never closed.
+fn scan_string(cursor: &mut Cursor<'_>) -> Result<(), ParseError> {
+    let start = cursor.pos();
+    cursor.bump();
+    loop {
+        match cursor.peek() {
+            Some(b'"') => {
+                cursor.bump();
+                return Ok(());
+            }
+            Some(b'\\') => {
+                cursor.bump();
+                cursor.bump();
+            }
+            None | Some(b'\n') => return Err(cursor.error(start, "unterminated string literal")),
+            Some(_) => cursor.bump(),
         }
     }
+}
 
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos.offset).copied()
-    }
-
-    /// The byte that sits `ahead` positions past the cursor.
-    fn peek_ahead(&self, ahead: usize) -> Option<u8> {
-        self.bytes.get(self.pos.offset + ahead).copied()
-    }
-
-    /// Consumes one byte, keeping the cursor's line, column and offset current.
-    ///
-    /// Columns count characters, so the continuation bytes of a multibyte
-    /// UTF-8 character do not take a column of their own.
-    fn bump(&mut self) {
-        if let Some(byte) = self.peek() {
-            self.pos.offset += 1;
-            if byte == b'\n' {
-                self.pos.line += 1;
-                self.pos.col = 1;
-            } else if byte & 0xC0 != 0x80 {
-                self.pos.col += 1;
+/// Consumes a decimal number, or a based literal such as `8'hFF` that
+/// follows a decimal size.
+fn scan_number(cursor: &mut Cursor<'_>) {
+    skip_digits(cursor);
+    if cursor.peek() == Some(b'\'') {
+        let signed = usize::from(matches!(cursor.peek_ahead(1), Some(b's' | b'S')));
+        if matches!(
+            cursor.peek_ahead(1 + signed),
+            Some(b'b' | b'B' | b'o' | b'O' | b'd' | b'D' | b'h' | b'H')
+        ) {
+            for _ in 0..=1 + signed {
+                cursor.bump();
+            }
+            while cursor.peek().is_some_and(|byte| {
+                byte.is_ascii_hexdigit() || matches!(byte, b'_' | b'x' | b'X' | b'z' | b'Z' | b'?')
+            }) {
+                cursor.bump();
             }
         }
     }
+}
 
-    fn error(&self, start: Pos, message: impl Into<String>) -> ParseError {
-        ParseError::new(Span::new(start, self.pos), message)
+fn skip_digits(cursor: &mut Cursor<'_>) {
+    while cursor
+        .peek()
+        .is_some_and(|byte| byte.is_ascii_digit() || byte == b'_')
+    {
+        cursor.bump();
     }
+}
 
-    /// Consumes whitespace and comments.
-    fn skip_trivia(&mut self) -> Result<(), ParseError> {
-        loop {
-            match self.peek() {
-                Some(byte) if byte.is_ascii_whitespace() => self.bump(),
-                Some(b'/') if self.peek_ahead(1) == Some(b'*') => self.skip_block_comment()?,
-                Some(b'/') if self.peek_ahead(1) == Some(b'/') => self.skip_line_comment(),
-                _ => return Ok(()),
-            }
-        }
+/// Consumes a simple identifier: letters, digits, `_` and `$`.
+fn scan_ident(cursor: &mut Cursor<'_>) {
+    while cursor
+        .peek()
+        .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$'))
+    {
+        cursor.bump();
     }
+}
 
-    /// Consumes `/* ... */`, counting the lines it spans.
-    fn skip_block_comment(&mut self) -> Result<(), ParseError> {
-        let start = self.pos;
-        self.bump();
-        self.bump();
-        while !(self.peek() == Some(b'*') && self.peek_ahead(1) == Some(b'/')) {
-            if self.peek().is_none() {
-                return Err(self.error(start, "unterminated block comment"));
-            }
-            self.bump();
-        }
-        self.bump();
-        self.bump();
-        Ok(())
+/// Consumes one UTF-8 character and returns it.
+fn scan_char(cursor: &mut Cursor<'_>) -> char {
+    let lead = cursor.peek().unwrap_or(b'?');
+    let len = match lead {
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF7 => 4,
+        _ => 1,
+    };
+    for _ in 0..len {
+        cursor.bump();
     }
-
-    /// Consumes `// ...` up to, not including, the line break.
-    fn skip_line_comment(&mut self) {
-        self.bump();
-        self.bump();
-        self.skip_to_eol();
-    }
-
-    fn skip_to_eol(&mut self) {
-        while self.peek().is_some_and(|byte| byte != b'\n') {
-            self.bump();
-        }
-    }
-
-    /// Consumes `\name `, the name running to the next white space.
-    fn scan_escaped(&mut self) -> Result<(), ParseError> {
-        let start = self.pos;
-        self.bump();
-        if !self
-            .peek()
-            .is_some_and(|byte| (0x21..=0x7E).contains(&byte))
-        {
-            return Err(self.error(start, MALFORMED_ESCAPE));
-        }
-        while self
-            .peek()
-            .is_some_and(|byte| (0x21..=0x7E).contains(&byte))
-        {
-            self.bump();
-        }
-        Ok(())
-    }
-
-    /// Consumes `"..."`. A backslash escapes the character after it; a line
-    /// break that is not escaped means the string was never closed.
-    fn scan_string(&mut self) -> Result<(), ParseError> {
-        let start = self.pos;
-        self.bump();
-        loop {
-            match self.peek() {
-                Some(b'"') => {
-                    self.bump();
-                    return Ok(());
-                }
-                Some(b'\\') => {
-                    self.bump();
-                    self.bump();
-                }
-                None | Some(b'\n') => return Err(self.error(start, "unterminated string literal")),
-                Some(_) => self.bump(),
-            }
-        }
-    }
-
-    /// Consumes a decimal number, or a based literal such as `8'hFF` that
-    /// follows a decimal size.
-    fn scan_number(&mut self) {
-        self.skip_digits();
-        if self.peek() == Some(b'\'') {
-            let signed = usize::from(matches!(self.peek_ahead(1), Some(b's' | b'S')));
-            if matches!(
-                self.peek_ahead(1 + signed),
-                Some(b'b' | b'B' | b'o' | b'O' | b'd' | b'D' | b'h' | b'H')
-            ) {
-                for _ in 0..=1 + signed {
-                    self.bump();
-                }
-                while self.peek().is_some_and(|byte| {
-                    byte.is_ascii_hexdigit()
-                        || matches!(byte, b'_' | b'x' | b'X' | b'z' | b'Z' | b'?')
-                }) {
-                    self.bump();
-                }
-            }
-        }
-    }
-
-    fn skip_digits(&mut self) {
-        while self
-            .peek()
-            .is_some_and(|byte| byte.is_ascii_digit() || byte == b'_')
-        {
-            self.bump();
-        }
-    }
-
-    /// Consumes a simple identifier: letters, digits, `_` and `$`.
-    fn scan_ident(&mut self) {
-        while self
-            .peek()
-            .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$'))
-        {
-            self.bump();
-        }
-    }
-
-    /// Consumes one UTF-8 character and returns it.
-    fn scan_char(&mut self) -> char {
-        let lead = self.peek().unwrap_or(b'?');
-        let len = match lead {
-            0xC0..=0xDF => 2,
-            0xE0..=0xEF => 3,
-            0xF0..=0xF7 => 4,
-            _ => 1,
-        };
-        for _ in 0..len {
-            self.bump();
-        }
-        self.bytes
-            .get(self.pos.offset - len..self.pos.offset)
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            .and_then(|text| text.chars().next())
-            .unwrap_or(char::REPLACEMENT_CHARACTER)
-    }
+    cursor
+        .bytes()
+        .get(cursor.pos().offset - len..cursor.pos().offset)
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|text| text.chars().next())
+        .unwrap_or(char::REPLACEMENT_CHARACTER)
 }
 
 #[cfg(test)]
