@@ -10,6 +10,11 @@ _None yet._
 
 ## Entries
 
+### 2026-12-19
+
+- **PR #27**: feat: add structural Verilog netlist reader and Liberty link step
+- **Issue #24** (closed): Structural Verilog netlist reader and link against the Liberty library model
+
 ### 2026-12-17
 
 - **PR #20**: feat: add typed Liberty library model with units and NLDM timing arcs
