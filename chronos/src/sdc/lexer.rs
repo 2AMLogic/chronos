@@ -1,4 +1,4 @@
-//! Single-pass lexer for the SDC subset that [`parse`](super::parse) reads.
+//! Lexer for the SDC subset that [`parse`](super::parse) reads.
 //!
 //! SDC is written in the Tcl language, so the text is split by the rules Tcl
 //! has for a command (Tcl language overview, "Basic syntax"): a command is a
@@ -63,7 +63,54 @@ impl Token<'static> {
     };
 }
 
-/// Splits `src` into tokens, ending with a [`TokenKind::Eof`] token. Line
+/// Tcl folds each unescaped backslash-newline and its indentation to one
+/// space before parsing words, including inside comments, braces and quotes.
+/// Keep the offsets after each fold to map diagnostics to the original file.
+pub(super) fn with_logical_lines<T>(
+    src: &str,
+    read: impl FnOnce(&str) -> Result<T, SdcError>,
+) -> Result<T, SdcError> {
+    let mut folded = String::new();
+    let mut offsets = Vec::new();
+    let mut copied_to = 0;
+    for (lf, _) in src.match_indices('\n') {
+        let before = src[..lf].strip_suffix('\r').unwrap_or(&src[..lf]);
+        let slashes = before.bytes().rev().take_while(|&b| b == b'\\').count();
+        if slashes % 2 == 0 {
+            continue;
+        }
+        folded.push_str(&src[copied_to..before.len() - 1]);
+        folded.push(' ');
+        let tail = src[lf + 1..].trim_start_matches([' ', '\t']);
+        copied_to = src.len() - tail.len();
+        offsets.push((folded.len(), copied_to - folded.len()));
+    }
+    if offsets.is_empty() {
+        return read(src);
+    }
+    folded.push_str(&src[copied_to..]);
+    read(&folded).map_err(|mut error| {
+        let mut cursor = Cursor::new(src);
+        let mut physical_pos = |offset: usize| {
+            let skipped = offsets
+                .iter()
+                .rev()
+                .find(|(at, _)| *at <= offset)
+                .map_or(0, |(_, skipped)| *skipped);
+            while cursor.pos().offset < offset + skipped {
+                cursor.bump();
+            }
+            cursor.pos()
+        };
+        error.span = Span::new(
+            physical_pos(error.span.start.offset),
+            physical_pos(error.span.end.offset),
+        );
+        error
+    })
+}
+
+/// Splits logical lines into tokens, ending with a [`TokenKind::Eof`] token. Line
 /// breaks that follow one another are one [`TokenKind::End`] token.
 ///
 /// # Errors
@@ -105,10 +152,6 @@ pub(crate) fn tokenize(src: &str) -> Result<Vec<Token<'_>>, SdcError> {
                     continue;
                 }
                 TokenKind::End
-            }
-            b'\\' if continues_line(&cursor) => {
-                skip_continuation(&mut cursor);
-                continue;
             }
             b'\\' => {
                 return Err(SdcError::new(
@@ -186,24 +229,6 @@ pub(crate) fn tokenize(src: &str) -> Result<Vec<Token<'_>>, SdcError> {
             text,
             span: Span::new(start, end),
         });
-    }
-}
-
-/// Whether the backslash at the cursor is followed by a line break.
-fn continues_line(cursor: &Cursor<'_>) -> bool {
-    match cursor.peek_ahead(1) {
-        Some(b'\n') => true,
-        Some(b'\r') => cursor.peek_ahead(2) == Some(b'\n'),
-        _ => false,
-    }
-}
-
-/// Consumes a backslash, the line break after it and the white space that
-/// opens the next line.
-fn skip_continuation(cursor: &mut Cursor<'_>) {
-    cursor.bump();
-    while cursor.peek().is_some_and(|byte| byte.is_ascii_whitespace()) {
-        cursor.bump();
     }
 }
 
@@ -317,7 +342,9 @@ mod tests {
     }
 
     fn kinds(src: &str) -> R<Vec<TokenKind>> {
-        Ok(tokens(src)?.iter().map(|token| token.kind).collect())
+        Ok(with_logical_lines(src, |src| {
+            Ok(tokenize(src)?.iter().map(|token| token.kind).collect())
+        })?)
     }
 
     fn texts(src: &str) -> R<Vec<&str>> {
@@ -373,13 +400,13 @@ mod tests {
         assert_eq!((c.span.start.line, c.span.start.col), (3, 2));
         // A backslash before a line break continues the command.
         assert_eq!(kinds("a \\\n  b")?, [Word, Word, Eof]);
-        assert_eq!(kinds("a \\\r\n\r\n  b")?, [Word, Word, Eof]);
+        assert_eq!(kinds("a \\\r\n\r\n  b")?, [Word, End, Word, Eof]);
         Ok(())
     }
 
     #[test]
     fn comments_open_only_where_a_command_starts() -> R<()> {
-        let src = "# head\n;set_load 4 \\\n  [get_nets n1]; # tail\nset_load 5 # word\n[ # inside\n get_nets n1 ]";
+        let src = "# head\n;set_load 4 [get_nets n1]; # tail\nset_load 5 # word\n[ # inside\n get_nets n1 ]";
         assert_eq!(
             kinds(src)?,
             [

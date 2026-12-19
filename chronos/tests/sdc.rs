@@ -1679,3 +1679,136 @@ fn every_truncation_parses_or_errors_without_panicking() -> R<()> {
     assert!(sdc.clocks.is_empty());
     Ok(())
 }
+
+#[test]
+fn continuations_preserve_commands_words_and_physical_spans() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("inv_chain", &library)?;
+    for newline in ["\n", "\r\n"] {
+        let src = r#"# disabled \
+    set_load 9 [get_nets n1]
+# A pair of backslashes leaves the following command active. \\
+create_clock -name {slow\
+    clock} -period 20 -waveform {0\
+    10}\
+
+create_clock -name fast -period 8 -waveform "1\
+    5"
+set_input_delay -clock "slow\
+    clock" 2 [get_ports in1]
+set_load 4 [get_nets {n2\
+    n3}]
+"#
+        .replace('\n', newline);
+        let sdc = parse_sdc(&src, &netlist, &library)?;
+        assert_eq!(
+            sdc.clock("slow clock").ok_or("slow clock")?.waveform,
+            [0.0, 10.0]
+        );
+        assert_eq!(sdc.clock("fast").ok_or("fast")?.waveform, [1.0, 5.0]);
+        assert_eq!(sdc.loads(net_id(&netlist, "n1")), Some(Loads::default()));
+        for name in ["n2", "n3"] {
+            assert_eq!(
+                sdc.loads(net_id(&netlist, name)).and_then(|load| load.wire),
+                Some(4.0)
+            );
+        }
+
+        let src = format!("{src}set_load 1 [get_nets {{n1\\{newline}\tmissing}}]");
+        let error = refused(&src, &netlist, &library)?;
+        assert_eq!(error.kind, unknown_net("missing"));
+        assert_eq!(error.span, span_of(&src, "missing", 0)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn adjacent_word_fragments_are_rejected_at_the_join() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("inv_chain", &library)?;
+    for (src, fragment, occurrence) in [
+        ("set_load 9[get_nets n1]", "[", 0),
+        ("create_clock -name \"c\"-period 10", "-period", 0),
+        ("create_clock -name {c}-period 10", "-period", 0),
+        ("create_clock -period 10 [get_ports in1]-name c", "-name", 0),
+        (
+            "create_clock -period 10 [get_ports in1][get_ports out1]",
+            "[",
+            1,
+        ),
+        ("set_load 1 [get_nets n1{n2}]", "{n2}", 0),
+        ("set_load 1 [get_nets \"n1\"\"n2\"]", "\"n2\"", 0),
+    ] {
+        refused_command(
+            &netlist,
+            &library,
+            src,
+            SdcErrorKind::Unsupported {
+                what: "word concatenation",
+            },
+            fragment,
+            occurrence,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn escaped_scalar_and_bus_bit_names_round_trip_through_queries() -> R<()> {
+    let library = stdcells()?;
+    let netlist = linked(
+        r"module m(input \a[0] , input [1:0] a, input [1:0] \a[1] );
+        INV u(.A(a[0])), v(.A(\a[0] )), w(.A(\a[1] [0])); endmodule",
+        &library,
+    )?;
+    let src = r"create_clock -period 10 [get_ports {\a[0]}]
+create_clock -period 12 [get_ports {\a[1] [0]}]
+set_propagated_clock [get_clocks {\a[0]  \a[1] [0]}]
+set_load 5 [get_nets {\a[1] [0] a[0]}]";
+    let sdc = parse_sdc(src, &netlist, &library)?;
+    for name in [r"\a[0] ", r"\a[1] [0]"] {
+        let clock = sdc.clock(name).ok_or(name)?;
+        assert!(clock.propagated);
+        assert_eq!(clock.sources, [net_id(&netlist, name)]);
+    }
+    for name in [r"\a[1] [0]", "a[0]"] {
+        assert_eq!(
+            sdc.loads(net_id(&netlist, name)).and_then(|load| load.wire),
+            Some(5.0)
+        );
+    }
+    let missing = r"\a[1] [9]";
+    let src = format!("set_load 1 [get_nets {{a[0] {missing}}}]");
+    let error = refused(&src, &netlist, &library)?;
+    assert_eq!(error.kind, unknown_net(missing));
+    assert_eq!(error.span, span_of(&src, missing, 0)?);
+    Ok(())
+}
+
+#[test]
+fn delay_clock_is_checked_on_empty_port_collections() -> R<()> {
+    let library = stdcells()?;
+    for (module, command) in [
+        (
+            "module m(output y); endmodule",
+            "set_input_delay -clock missing 1 [all_inputs]",
+        ),
+        (
+            "module m(input a); endmodule",
+            "set_output_delay -clock missing 1 [all_outputs]",
+        ),
+    ] {
+        let netlist = linked(module, &library)?;
+        refused_command(
+            &netlist,
+            &library,
+            command,
+            unknown_clock("missing"),
+            "missing",
+            0,
+        )?;
+        let src = format!("create_clock -name missing -period 10\n{command}");
+        parse_sdc(&src, &netlist, &library)?;
+    }
+    Ok(())
+}

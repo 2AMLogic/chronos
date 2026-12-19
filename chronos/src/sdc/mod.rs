@@ -115,9 +115,11 @@ pub fn parse<'n>(
     netlist: &'n Netlist<'_>,
     library: &Library,
 ) -> Result<Constraints<'n>, SdcError> {
-    let mut constraints = Constraints::new(netlist);
-    reader::Reader::new(src, library.units, netlist)?.read(&mut constraints)?;
-    Ok(constraints)
+    lexer::with_logical_lines(src, |src| {
+        let mut constraints = Constraints::new(netlist);
+        reader::Reader::new(src, library.units, netlist)?.read(&mut constraints)?;
+        Ok(constraints)
+    })
 }
 
 /// What went wrong while reading an SDC file or building constraints.

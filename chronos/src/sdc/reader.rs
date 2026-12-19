@@ -115,12 +115,32 @@ impl<'a, 'n> Reader<'a, 'n> {
         }
     }
 
+    /// At this point the preceding token ended the command name or an
+    /// argument. A new word needs a separator, but a closing bracket does not.
+    fn bump_argument(&mut self, in_query: bool) -> Result<Token<'a>, SdcError> {
+        let previous_end = self.tokens[..self.next].last().map(|token| token.span.end);
+        let token = self.bump();
+        let what = match token.kind {
+            TokenKind::LBracket if in_query => "a nested query",
+            TokenKind::Word | TokenKind::String | TokenKind::Brace | TokenKind::LBracket
+                if previous_end == Some(token.span.start) =>
+            {
+                "word concatenation"
+            }
+            _ => return Ok(token),
+        };
+        Err(SdcError::new(
+            token.span,
+            SdcErrorKind::Unsupported { what },
+        ))
+    }
+
     /// The arguments of a command, and the line break, `;` or end of input
     /// that terminates it.
     fn arguments(&mut self, sdc: &Constraints<'n>) -> Result<(Vec<Arg<'a>>, Token<'a>), SdcError> {
         let mut args = Vec::new();
         let end = loop {
-            let token = self.bump();
+            let token = self.bump_argument(false)?;
             match token.kind {
                 TokenKind::Word if is_flag(token.text) => args.push(Arg::Flag(token)),
                 TokenKind::Word | TokenKind::String | TokenKind::Brace => {
@@ -148,7 +168,7 @@ impl<'a, 'n> Reader<'a, 'n> {
         }
         let mut args = Vec::new();
         let close = loop {
-            let token = self.bump();
+            let token = self.bump_argument(true)?;
             match token.kind {
                 TokenKind::String | TokenKind::Brace => args.push(token),
                 TokenKind::Word if is_flag(token.text) => {
@@ -156,14 +176,6 @@ impl<'a, 'n> Reader<'a, 'n> {
                 }
                 TokenKind::Word => args.push(token),
                 TokenKind::RBracket => break token,
-                TokenKind::LBracket => {
-                    return Err(SdcError::new(
-                        token.span,
-                        SdcErrorKind::Unsupported {
-                            what: "a nested query",
-                        },
-                    ));
-                }
                 TokenKind::End => {
                     self.skip_ends();
                     let token = self.bump();
@@ -179,7 +191,9 @@ impl<'a, 'n> Reader<'a, 'n> {
                     break token;
                 }
                 TokenKind::Eof => return Err(unterminated("bracketed query", open, token)),
-                TokenKind::RBrace => return Err(unexpected("a name or ']'", token)),
+                TokenKind::LBracket | TokenKind::RBrace => {
+                    return Err(unexpected("a name or ']'", token))
+                }
             }
         };
         let objects = match name.text {
@@ -274,18 +288,22 @@ impl<'a, 'n> Reader<'a, 'n> {
         let mut clocks = Vec::new();
         let mut named = 0;
         for token in args {
-            for name in token.text.split_whitespace() {
+            for name in names(token.text) {
                 named += 1;
-                if sdc.clock(name).is_none() {
-                    return Err(SdcError::new(
-                        within(self.src, *token, name),
-                        SdcErrorKind::UnknownClock {
-                            name: name.to_owned(),
-                        },
-                    ));
-                }
-                if !clocks.iter().any(|clock| clock == name) {
-                    clocks.push(name.to_owned());
+                // Prefer the linked spelling (an escaped scalar ends in a space).
+                let clock = sdc
+                    .clock(name)
+                    .or_else(|| sdc.clock(name.trim_end()))
+                    .ok_or_else(|| {
+                        SdcError::new(
+                            within(self.src, *token, name),
+                            SdcErrorKind::UnknownClock {
+                                name: name.to_owned(),
+                            },
+                        )
+                    })?;
+                if !clocks.contains(&clock.name) {
+                    clocks.push(clock.name.clone());
                 }
             }
         }
@@ -636,6 +654,10 @@ impl<'a, 'n> Reader<'a, 'n> {
             [edge] => Some(*edge),
             _ => None,
         };
+        if let Some(token) = clock {
+            sdc.check_clock(Some(token.text))
+                .map_err(|kind| SdcError::new(token.span, kind))?;
+        }
         let delay = Delay {
             value,
             clock: clock.map(|token| token.text.to_owned()),
@@ -684,15 +706,22 @@ fn names(text: &str) -> Vec<&str> {
     let mut rest = text;
     while !rest.trim_start().is_empty() {
         rest = rest.trim_start();
-        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        let end = if rest.starts_with('\\') {
-            rest[end..]
-                .chars()
-                .next()
-                .map_or(end, |space| end + space.len_utf8())
-        } else {
-            end
-        };
+        let mut end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        if rest.starts_with('\\') {
+            if let Some(space) = rest[end..].chars().next() {
+                end += space.len_utf8();
+                // A linked bit of an escaped bus has its index after that space.
+                let suffix = &rest[end..];
+                let next = &suffix[..suffix.find(char::is_whitespace).unwrap_or(suffix.len())];
+                if next
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .is_some_and(|index| index.parse::<i64>().is_ok())
+                {
+                    end += next.len();
+                }
+            }
+        }
         names.push(&rest[..end]);
         rest = &rest[end..];
     }

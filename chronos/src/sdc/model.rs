@@ -432,7 +432,7 @@ impl<'n> Constraints<'n> {
         Ok(())
     }
 
-    fn check_clock(&self, clock: Option<&str>) -> Result<(), SdcErrorKind> {
+    pub(super) fn check_clock(&self, clock: Option<&str>) -> Result<(), SdcErrorKind> {
         match clock {
             None => Ok(()),
             Some(name) if self.clock(name).is_some() => Ok(()),
