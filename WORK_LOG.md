@@ -12,6 +12,8 @@ _None yet._
 
 ### 2026-12-19
 
+- **PR #29**: feat: add timing graph with levelization and loop detection
+- **Issue #25** (closed): Timing graph: construction, levelization and combinational loop detection from a linked netlist
 - **PR #27**: feat: add structural Verilog netlist reader and Liberty link step
 - **Issue #24** (closed): Structural Verilog netlist reader and link against the Liberty library model
 
