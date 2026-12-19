@@ -6,8 +6,9 @@
 //! from it — [`nldm`], the NLDM table evaluator, [`netlist`], the structural
 //! Verilog netlist reader and its link against a library, [`graph`], the
 //! timing graph built from a linked netlist, with topological levels and
-//! combinational loop detection, and [`sta`], the static timing analysis of a
-//! combinational netlist under programmatic constraints.
+//! combinational loop detection, [`sdc`], the SDC constraint reader and the
+//! typed constraint model it builds, and [`sta`], the static timing analysis
+//! of a combinational netlist under programmatic constraints.
 
 mod cursor;
 
@@ -15,6 +16,7 @@ pub mod graph;
 pub mod liberty;
 pub mod netlist;
 pub mod nldm;
+pub mod sdc;
 pub mod sta;
 
 #[cfg(test)]
