@@ -786,10 +786,108 @@ fn the_binary_is_looked_up_from_the_environment() {
     }
 }
 
+/// Writes `script` to `stand_in` and makes it executable, for the tests
+/// that stand in for the oracle with a shell script. Run the result
+/// through [`stand_in_report`], never [`OpenSta::report`] itself.
+#[cfg(unix)]
+fn install_stand_in(stand_in: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(stand_in, script).unwrap();
+    std::fs::set_permissions(stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Whether the executable could not be run because some process still
+/// holds it open for writing: `execve` then fails with `ETXTBSY`.
+#[cfg(unix)]
+fn executable_is_busy(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::ExecutableFileBusy
+}
+
+/// The pause before [`stand_in_report`] first retries a busy executable;
+/// it doubles with every further attempt.
+#[cfg(unix)]
+const STAND_IN_FIRST_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// The last pause [`stand_in_report`] makes. An executable still busy
+/// after it is reported, so a run is tried six times, with 155 ms of
+/// pauses in all.
+#[cfg(unix)]
+const STAND_IN_LAST_PAUSE: std::time::Duration = std::time::Duration::from_millis(80);
+
+/// Times `run` through `sta`, a stand-in that [`install_stand_in`] wrote.
+///
+/// The tests of this binary run on several threads of one process, and a
+/// fork on another thread while the stand-in was open for writing
+/// duplicates that descriptor in its child. The duplicate lives until the
+/// child reaches its own `exec`, and until then `execve` of the stand-in
+/// fails with `ETXTBSY`. The window shuts by itself, so that one error is
+/// retried after a doubling pause and reported once the last pause is
+/// spent; any other outcome is returned at once.
+#[cfg(unix)]
+fn stand_in_report(
+    sta: &OpenSta,
+    run: &StaRun,
+) -> Result<chronos_harness::opensta::OracleOutput, OracleError> {
+    let mut pause = STAND_IN_FIRST_PAUSE;
+    loop {
+        match sta.report(run) {
+            Err(OracleError::Io(error))
+                if executable_is_busy(&error) && pause <= STAND_IN_LAST_PAUSE =>
+            {
+                std::thread::sleep(pause);
+                pause *= 2;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Opens `path` for writing on another thread for `duration`, and says so
+/// on the returned channel once it is open: the state of a stand-in while
+/// a child forked on another thread still holds the duplicate of the
+/// descriptor that wrote it.
+#[cfg(unix)]
+fn held_open_for_writing(
+    path: &Path,
+    duration: std::time::Duration,
+) -> std::sync::mpsc::Receiver<()> {
+    let path = path.to_path_buf();
+    let (opened, is_open) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let held = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let _ = opened.send(());
+        std::thread::sleep(duration);
+        drop(held);
+    });
+    is_open
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stand_in_report_retries_while_another_thread_holds_the_executable_open_for_writing() {
+    let dir = Path::new("target").join(format!("chronos-harness-held-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stand_in = dir.join("sta");
+    let report = dir.join("report.txt");
+    std::fs::write(&report, captured("inv_chain")).unwrap();
+    install_stand_in(
+        &stand_in,
+        &format!("#!/bin/sh\nexec cat '{}'\n", report.display()),
+    );
+    let is_open = held_open_for_writing(&stand_in, std::time::Duration::from_millis(50));
+    is_open.recv().unwrap();
+    let sta = OpenSta::from_path(&stand_in);
+    let out = stand_in_report(&sta, &StaRun::new("inv_chain"));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        out.unwrap().report,
+        parse_report(&captured("inv_chain")).unwrap()
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_stand_in_uses_caller_relative_paths_and_reports_diagnostics_from_both_streams() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = Path::new("target").join(format!("chronos-harness-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let stand_in = dir.join("sta");
@@ -808,8 +906,7 @@ exec cat '{}'
 "#,
         report.display(),
     );
-    std::fs::write(&stand_in, script).unwrap();
-    std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+    install_stand_in(&stand_in, &script);
 
     let on_path = OpenSta::from_env(Some(std::ffi::OsStr::new("")), Some(dir.as_os_str()))
         .unwrap()
@@ -821,13 +918,13 @@ exec cat '{}'
         .liberty("../fixtures/chronos_test_stdcells.lib")
         .verilog("../fixtures/inv_chain/inv_chain.v")
         .sdc("../fixtures/inv_chain/inv_chain.sdc");
-    let out = sta.report(&run);
+    let out = stand_in_report(&sta, &run);
 
     // The clock table row of a clock named `ErrorClk` starts with `Error`, as
     // a diagnostic record does, and must not be taken for one.
     let error_clk = captured("inv_chain").replace("vclk", "ErrorClk");
     std::fs::write(&report, &error_clk).unwrap();
-    let named = sta.report(&run);
+    let named = stand_in_report(&sta, &run);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(on_path.path(), stand_in);
     let out = out.unwrap();
@@ -855,7 +952,6 @@ exec cat '{}'
 #[cfg(unix)]
 #[test]
 fn a_stand_in_runs_in_the_caller_directory_and_failures_carry_stdout() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = Path::new("target").join(format!("chronos-harness-cwd-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let stand_in = dir.join("sta");
@@ -863,19 +959,54 @@ fn a_stand_in_runs_in_the_caller_directory_and_failures_carry_stdout() {
     // directory, so the child must start where the caller is. This crate's
     // manifest is in that directory under `cargo test`.
     let script = "#!/bin/sh\nif test -r Cargo.toml; then\n  echo 'couldn'\\''t read file \"delays.sdc\": no such file or directory'\n  exit 3\nfi\necho 'wrong working directory'\nexit 4\n";
-    std::fs::write(&stand_in, script).unwrap();
-    std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+    install_stand_in(&stand_in, script);
     let sta = OpenSta::from_path(&stand_in);
     let run = StaRun::new("inv_chain")
         .liberty("../fixtures/chronos_test_stdcells.lib")
         .verilog("../fixtures/inv_chain/inv_chain.v")
         .sdc("../fixtures/inv_chain/inv_chain.sdc");
-    let err = sta.report(&run);
+    let err = stand_in_report(&sta, &run);
     let _ = std::fs::remove_dir_all(&dir);
     let message = err.expect_err("the stand-in exits nonzero").to_string();
     assert!(
         message.contains("delays.sdc"),
         "ran outside the caller directory or lost stdout: {message}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stand_in_report_retries_only_a_busy_executable() {
+    let dir = Path::new("target").join(format!("chronos-harness-busy-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stand_in = dir.join("sta");
+    let runs = dir.join("runs");
+    install_stand_in(
+        &stand_in,
+        &format!("#!/bin/sh\necho run >> '{}'\nexit 3\n", runs.display()),
+    );
+    let sta = OpenSta::from_path(&stand_in);
+    let run = StaRun::new("inv_chain");
+
+    let failed = stand_in_report(&sta, &run);
+    let runs = std::fs::read_to_string(&runs).unwrap_or_default();
+
+    let is_open = held_open_for_writing(&stand_in, std::time::Duration::from_secs(2));
+    is_open.recv().unwrap();
+    let busy = stand_in_report(&sta, &run);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        matches!(failed, Err(OracleError::Failed { .. })),
+        "{failed:?}"
+    );
+    assert_eq!(
+        runs.lines().count(),
+        1,
+        "a failing stand-in must be run once"
+    );
+    assert!(
+        matches!(&busy, Err(OracleError::Io(error)) if executable_is_busy(error)),
+        "{busy:?}"
     );
 }
 
