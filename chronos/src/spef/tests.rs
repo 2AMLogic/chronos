@@ -1,0 +1,221 @@
+use super::*;
+
+const HEADER: &str = r#"*SPEF "IEEE 1481-1999"
+*DESIGN "chip"
+*DATE "synthetic"
+*VENDOR "chronos"
+*PROGRAM "fixture"
+*VERSION "1"
+*DESIGN_FLOW "PIN_CAP NONE"
+*DIVIDER /
+*DELIMITER :
+*BUS_DELIMITER [ ]
+*T_UNIT 1 PS
+*C_UNIT 1 FF
+*R_UNIT 1 KOHM
+*L_UNIT 1 UH
+"#;
+
+// 1 kΩ to the branch point, then 2 and 4 kΩ to the leaves. The coupling
+// partner belongs to another net and appears first in one of the records.
+const BRANCH: &str = r#"*NAME_MAP
+*1 data[3]
+*2 top/\left.block
+*3 right
+*PORTS
+src I
+*D_NET *1 9.5
+*CONN
+*P src I *C 3 4 *S 2 4
+*I *2:A I *L 12
+*I *3:B I
+*CAP
+1 *1:1 1
+2 *2:A 2
+3 *3:B 3
+4 neighbor:4 *2:A 1
+5 *3:B neighbor:9 2
+*RES
+1 *2:A *1:1 2
+2 *1:1 src 1
+3 *3:B *1:1 4
+*END
+"#;
+
+#[test]
+fn asymmetric_branch_with_name_map_and_coupling() {
+    let spef = parse(&format!("{HEADER}{BRANCH}")).unwrap();
+    assert_eq!(spef.header.design, "chip");
+    assert_eq!(spef.header.bus_delimiter, ('[', Some(']')));
+    assert_eq!(spef.header.inductance.factor(), 1e-6);
+    let net = &spef.nets[0];
+    assert_eq!(net.name, "data[3]");
+    assert_eq!(net.connections[1].node, r"top/\left.block:A");
+    assert_eq!(net.connections[1].load_ff, Some(12.));
+    assert_eq!(net.total_cap_ff(), 9.);
+    assert_eq!(net.cap_drift_ff(), -0.5);
+    let delays = net.elmore_delays_ps().unwrap();
+    assert_eq!(delays.len(), 2);
+    assert_eq!(delays[r"top/\left.block:A"], 9. + 2. * 3.);
+    assert_eq!(delays["right:B"], 9. + 4. * 5.);
+}
+
+#[test]
+fn unit_headers_convert_quantities_once() {
+    let header = HEADER
+        .replace("1 PS", "2 NS")
+        .replace("1 FF", "1 PF")
+        .replace("1 KOHM", "1 OHM");
+    let text = "*D_NET n 0.002\n*CONN\n*I drv:Y O *S 0.002 0.003\n*P out O\n*CAP\n1 out 0.002\n*RES\n1 out drv:Y 500\n*END";
+    let spef = parse(&format!("{header}{text}")).unwrap();
+    let net = &spef.nets[0];
+    assert_eq!(net.connections[0].slew_ps, Some([4., 6.]));
+    assert_eq!(net.total_cap_ff(), 2.);
+    assert_eq!(net.cap_drift_ff(), 0.);
+    assert_eq!(net.elmore_delays_ps().unwrap()["out"], 1.);
+}
+
+#[test]
+fn uniform_ladder_matches_closed_form() {
+    let n = 512;
+    let mut body = format!(
+        "{HEADER}*D_NET n {}\n*CONN\n*P n:0 I\n*P n:{n} O\n*CAP\n",
+        3 * n
+    );
+    for stage in 1..=n {
+        body.push_str(&format!("{stage} n:{stage} 3\n"));
+    }
+    body.push_str("*RES\n");
+    for stage in (1..=n).rev() {
+        body.push_str(&format!("{stage} n:{} n:{stage} 2\n", stage - 1));
+    }
+    body.push_str("*END\n");
+    let net = &parse(&body).unwrap().nets[0];
+    assert_eq!(net.total_cap_ff(), f64::from(3 * n));
+    assert_eq!(
+        net.elmore_delays_ps().unwrap()[&format!("n:{n}")],
+        f64::from(2 * 3 * n * (n + 1) / 2)
+    );
+}
+
+#[test]
+fn reports_cycles_and_floating_nodes() {
+    let prefix = format!("{HEADER}*D_NET n 0\n*CONN\n*I d O\n*P s O\n*RES\n1 d s 1\n");
+    for edge in ["2 s d 2", "2 s s 0", "2 s x 2\n3 x d 2"] {
+        let spef = parse(&format!("{prefix}{edge}\n*END")).unwrap();
+        assert!(matches!(
+            spef.nets[0].elmore_delays_ps(),
+            Err(TreeError::Cycle { .. })
+        ));
+    }
+    for body in ["*CONN\n*P d I\n*I s I", "*CONN\n*P d I\n*CAP\n1 s 2"] {
+        let spef = parse(&format!("{HEADER}*D_NET n 2\n{body}\n*END")).unwrap();
+        assert_eq!(
+            spef.nets[0].elmore_delays_ps(),
+            Err(TreeError::Disconnected { node: "s".into() })
+        );
+    }
+}
+
+#[test]
+fn diagnostics_identify_bad_token_by_byte_range() {
+    for (src, bad) in [
+        (HEADER.replace("UH", "ohm"), "ohm"),
+        (HEADER.replace("1 PS", "0 PS"), "0"),
+        (format!("{HEADER}*D_NET café bogus\n"), "bogus"),
+        (format!("{HEADER}*D_NET *404 0\n"), "*404"),
+        (
+            format!("{HEADER}*NAME_MAP\n*1 n\n*D_NET *1oops 0\n"),
+            "*1oops",
+        ),
+        (format!("{HEADER}*D_NET n 1\n*CONN\n*I i:A X\n*END"), "X"),
+        (format!("{HEADER}*D_NET n 1\n*CAP\n1 n:1 -1\n*END"), "-1"),
+    ] {
+        let span = parse(&src).unwrap_err().span;
+        assert_eq!(&src[span.start.offset..span.end.offset], bad);
+    }
+    let src = format!("{HEADER}{BRANCH}");
+    for (end, _) in src.char_indices() {
+        let _ = parse(&src[..end]);
+    }
+}
+
+#[test]
+fn two_nets_share_a_name_map_with_alternate_separators() {
+    let header = HEADER
+        .replace("*DIVIDER /", "*DIVIDER |")
+        .replace("*DELIMITER :", "*DELIMITER .")
+        .replace("[ ]", "<>");
+    let body = r#"*NAME_MAP
+*1 bus<7>
+*2 top|\inst.with.dots
+*3 Y
+*D_NET *1 4
+*CONN
+*I *2.*3 O
+*P *1 B
+*CAP
+1 *1 4
+*RES
+1 *2.*3 *1 0.5
+*END
+*D_NET net2 2
+*CONN
+*P \d.*3 I
+*I top\.\*3.A I
+*CAP
+1 top\.\*3.A 2
+*RES
+1 \d.*3 top\.\*3.A 1
+*END
+"#;
+    let spef = parse(&format!("{header}{body}").replace('\n', "\r\n")).unwrap();
+    assert_eq!(spef.nets.len(), 2);
+    assert_eq!(spef.header.bus_delimiter, ('<', Some('>')));
+    assert_eq!(spef.nets[0].connections[0].node, r"top|\inst.with.dots.Y");
+    assert_eq!(spef.nets[0].elmore_delays_ps().unwrap()["bus<7>"], 2.);
+    assert_eq!(spef.nets[1].elmore_delays_ps().unwrap()[r"top\.\*3.A"], 2.);
+}
+
+#[test]
+fn local_coupling_budget_and_bidirectional_driver() {
+    let body =
+        "*D_NET n 6\n*CONN\n*P p B\n*I a I\n*I b I\n*CAP\n1 a b 6\n*RES\n1 p a 2\n2 p b 4\n*END";
+    let spef = parse(&format!("{HEADER}{body}")).unwrap();
+    let net = &spef.nets[0];
+    let delays = net.elmore_delays_ps().unwrap();
+    assert_eq!(
+        (net.cap_drift_ff(), delays["a"], delays["b"]),
+        (0., 6., 12.)
+    );
+
+    for (pins, error) in [
+        ("*P s O", TreeError::MissingDriver),
+        ("*P d I\n*I x O", TreeError::MultipleDrivers),
+        ("*P d B\n*I x B", TreeError::MultipleDrivers),
+    ] {
+        let spef = parse(&format!("{HEADER}*D_NET n 0\n*CONN\n{pins}\n*END")).unwrap();
+        assert_eq!(spef.nets[0].elmore_delays_ps(), Err(error));
+    }
+}
+
+#[test]
+fn comments_and_truncation_keep_source_positions() {
+    let text = format!(
+        "{HEADER}*D_NET n 0 /* across\n lines */\n*RES\n1 n:1 // missing endpoint and resistance\n"
+    );
+    let err = parse(&text).unwrap_err();
+    assert_eq!(err.span.start.offset, text.find(" // missing").unwrap());
+    assert_eq!(err.span.start, err.span.end);
+
+    let text = format!("{HEADER}*D_NET n 0\n*CAP\n1 n:1 0\n");
+    assert_eq!(parse(&text).unwrap_err().span.start.offset, text.len());
+    for tail in [
+        "*DESIGN \"unterminated",
+        "/*",
+        "*D_NET *999999999999999999999 0",
+        "*D_NET n 1:2:3",
+    ] {
+        assert!(parse(&format!("{HEADER}{tail}")).is_err(), "{tail}");
+    }
+}
