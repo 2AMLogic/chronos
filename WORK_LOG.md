@@ -12,6 +12,8 @@ _None yet._
 
 ### 2026-12-19
 
+- **PR #37**: test: retry a busy stand-in executable in the OpenSTA harness tests
+- **Issue #35** (closed): test flake: a_stand_in_uses_caller_relative_paths_and_reports_diagnostics_from_both_streams fails on test (ubuntu-24.04) with ETXTBSY
 - **PR #34**: refactor: compare positional report lists through one helper
 - **Issue #33** (closed): Share ordered-list traversal in the timing-report comparator
 - **PR #32**: refactor: share one byte cursor across the Liberty and netlist lexers
