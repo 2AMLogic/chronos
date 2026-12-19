@@ -8,6 +8,8 @@
 //! timing graph built from a linked netlist, with topological levels and
 //! combinational loop detection.
 
+mod cursor;
+
 pub mod graph;
 pub mod liberty;
 pub mod netlist;

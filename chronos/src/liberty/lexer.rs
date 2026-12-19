@@ -3,11 +3,12 @@
 //! Produces one [`Token`] per word, string or punctuation character and skips
 //! what carries no meaning: white space, `/* ... */` and `// ...` comments,
 //! and `\` line continuations. A final [`TokenKind::Eof`] token marks the end.
-//! The lexer reads bytes and tracks line, column and offset as it goes, so
-//! every token knows its span without a second pass.
+//! The lexer reads the source through a [`Cursor`], which tracks line, column
+//! and offset as it goes, so every token knows its span without a second pass.
 
 use super::ast::{Pos, Span};
 use super::ParseError;
+use crate::cursor::Cursor;
 
 /// What kind of lexeme a [`Token`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,12 +54,12 @@ impl Token<'static> {
 /// that does not continue a line, or a control character outside strings and
 /// comments.
 pub(crate) fn tokenize(src: &str) -> Result<Vec<Token<'_>>, ParseError> {
-    let mut lexer = Lexer::new(src);
+    let mut cursor = Cursor::new(src);
     let mut tokens = Vec::new();
     loop {
-        lexer.skip_trivia()?;
-        let start = lexer.pos;
-        let Some(byte) = lexer.peek() else {
+        skip_trivia(&mut cursor)?;
+        let start = cursor.pos();
+        let Some(byte) = cursor.peek() else {
             tokens.push(Token {
                 kind: TokenKind::Eof,
                 text: "",
@@ -68,30 +69,30 @@ pub(crate) fn tokenize(src: &str) -> Result<Vec<Token<'_>>, ParseError> {
         };
         let kind = match punctuation(byte) {
             Some(kind) => {
-                lexer.bump();
+                cursor.bump();
                 kind
             }
             None => match byte {
                 b'"' => {
-                    lexer.scan_string()?;
+                    scan_string(&mut cursor)?;
                     TokenKind::String
                 }
-                b'\\' => return Err(lexer.error(start, STRAY_BACKSLASH)),
+                b'\\' => return Err(cursor.error(start, STRAY_BACKSLASH)),
                 _ if byte.is_ascii_control() => {
                     return Err(
-                        lexer.error(start, format!("unexpected control character 0x{byte:02X}"))
+                        cursor.error(start, format!("unexpected control character 0x{byte:02X}"))
                     );
                 }
                 _ => {
-                    lexer.scan_word();
+                    scan_word(&mut cursor);
                     TokenKind::Word
                 }
             },
         };
-        let end = lexer.pos;
+        let end = cursor.pos();
         let text = src
             .get(start.offset..end.offset)
-            .ok_or_else(|| lexer.error(start, "a token does not end on a character boundary"))?;
+            .ok_or_else(|| cursor.error(start, "a token does not end on a character boundary"))?;
         tokens.push(Token {
             kind,
             text,
@@ -123,182 +124,115 @@ const PUNCTUATION: &[u8] = br#"(){}:;,\""#;
 const STRAY_BACKSLASH: &str =
     "stray backslash: a backslash outside a string must be followed by a line break";
 
-/// A cursor over the source: the byte to read next, with its position.
-struct Lexer<'a> {
-    bytes: &'a [u8],
-    pos: Pos,
+/// Consumes white space, comments and line continuations.
+fn skip_trivia(cursor: &mut Cursor<'_>) -> Result<(), ParseError> {
+    loop {
+        match cursor.peek() {
+            Some(byte) if byte.is_ascii_whitespace() => cursor.bump(),
+            Some(0xEF)
+                if cursor.pos() == Pos::START && cursor.bytes().starts_with(BYTE_ORDER_MARK) =>
+            {
+                cursor.bump();
+                cursor.bump();
+                cursor.bump();
+            }
+            Some(b'/') if cursor.peek_ahead(1) == Some(b'*') => cursor.skip_block_comment()?,
+            Some(b'/') if cursor.peek_ahead(1) == Some(b'/') => cursor.skip_line_comment(),
+            Some(b'\\') => skip_continuation(cursor)?,
+            _ => return Ok(()),
+        }
+    }
 }
 
-impl<'a> Lexer<'a> {
-    fn new(src: &'a str) -> Self {
-        Lexer {
-            bytes: src.as_bytes(),
-            pos: Pos::START,
+/// Consumes a `\` that continues the statement on the next line.
+///
+/// Horizontal white space may follow the backslash, and at the end of the
+/// input nothing needs to follow it at all.
+fn skip_continuation(cursor: &mut Cursor<'_>) -> Result<(), ParseError> {
+    let start = cursor.pos();
+    cursor.bump();
+    while cursor
+        .peek()
+        .is_some_and(|byte| byte.is_ascii_whitespace() && byte != b'\n')
+    {
+        cursor.bump();
+    }
+    match cursor.peek() {
+        Some(b'\n') | None => {
+            cursor.bump();
+            Ok(())
         }
+        Some(_) => Err(cursor.error(start, STRAY_BACKSLASH)),
     }
+}
 
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos.offset).copied()
-    }
-
-    /// The byte that sits `ahead` positions past the cursor.
-    fn peek_ahead(&self, ahead: usize) -> Option<u8> {
-        self.bytes.get(self.pos.offset + ahead).copied()
-    }
-
-    /// Consumes one byte, keeping the cursor's line, column and offset current.
-    ///
-    /// Columns count characters, so the continuation bytes of a multibyte
-    /// UTF-8 character do not take a column of their own.
-    fn bump(&mut self) {
-        if let Some(byte) = self.peek() {
-            self.pos.offset += 1;
-            if byte == b'\n' {
-                self.pos.line += 1;
-                self.pos.col = 1;
-            } else if byte & 0xC0 != 0x80 {
-                self.pos.col += 1;
+/// Consumes `"..."`.
+///
+/// A backslash escapes the character after it, so `\"` stays inside the
+/// string and `\` before a line break continues the string on the next
+/// line. A line break that is not escaped means the string was never closed.
+fn scan_string(cursor: &mut Cursor<'_>) -> Result<(), ParseError> {
+    let start = cursor.pos();
+    cursor.bump();
+    loop {
+        match cursor.peek() {
+            Some(b'"') => {
+                cursor.bump();
+                return Ok(());
             }
-        }
-    }
-
-    fn error(&self, start: Pos, message: impl Into<String>) -> ParseError {
-        ParseError::new(Span::new(start, self.pos), message)
-    }
-
-    /// Consumes white space, comments and line continuations.
-    fn skip_trivia(&mut self) -> Result<(), ParseError> {
-        loop {
-            match self.peek() {
-                Some(byte) if byte.is_ascii_whitespace() => self.bump(),
-                Some(0xEF) if self.pos == Pos::START && self.bytes.starts_with(BYTE_ORDER_MARK) => {
-                    self.bump();
-                    self.bump();
-                    self.bump();
+            Some(b'\\') => {
+                cursor.bump();
+                let crlf = cursor.peek() == Some(b'\r') && cursor.peek_ahead(1) == Some(b'\n');
+                cursor.bump();
+                if crlf {
+                    cursor.bump();
                 }
-                Some(b'/') if self.peek_ahead(1) == Some(b'*') => self.skip_block_comment()?,
-                Some(b'/') if self.peek_ahead(1) == Some(b'/') => self.skip_line_comment(),
-                Some(b'\\') => self.skip_continuation()?,
-                _ => return Ok(()),
             }
+            None | Some(b'\n') => return Err(cursor.error(start, "unterminated string literal")),
+            Some(_) => cursor.bump(),
         }
     }
+}
 
-    /// Consumes `/* ... */`, counting the lines it spans.
-    fn skip_block_comment(&mut self) -> Result<(), ParseError> {
-        let start = self.pos;
-        self.bump();
-        self.bump();
-        while !(self.peek() == Some(b'*') && self.peek_ahead(1) == Some(b'/')) {
-            if self.peek().is_none() {
-                return Err(self.error(start, "unterminated block comment"));
-            }
-            self.bump();
+/// Consumes an unquoted word up to the first byte that cannot belong to it.
+fn scan_word(cursor: &mut Cursor<'_>) {
+    while let Some(byte) = cursor.peek() {
+        if !continues_word(cursor, byte) {
+            break;
         }
-        self.bump();
-        self.bump();
-        Ok(())
+        cursor.bump();
+        if byte == b'[' {
+            scan_bus_range_tail(cursor);
+        }
     }
+}
 
-    /// Consumes `// ...` up to, not including, the line break.
-    fn skip_line_comment(&mut self) {
-        self.bump();
-        self.bump();
-        while self.peek().is_some_and(|byte| byte != b'\n') {
-            self.bump();
+/// After `[`, consume `index:index]` if present. Otherwise leave the
+/// cursor after the opening bracket so ordinary word delimiters apply.
+fn scan_bus_range_tail(cursor: &mut Cursor<'_>) {
+    let start = cursor.pos();
+    for &delimiter in b":]" {
+        if matches!(cursor.peek(), Some(b'+' | b'-')) {
+            cursor.bump();
         }
+        let digits_start = cursor.pos().offset;
+        while cursor.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+            cursor.bump();
+        }
+        if cursor.pos().offset == digits_start || cursor.peek() != Some(delimiter) {
+            cursor.rewind_to(start);
+            return;
+        }
+        cursor.bump();
     }
+}
 
-    /// Consumes a `\` that continues the statement on the next line.
-    ///
-    /// Horizontal white space may follow the backslash, and at the end of the
-    /// input nothing needs to follow it at all.
-    fn skip_continuation(&mut self) -> Result<(), ParseError> {
-        let start = self.pos;
-        self.bump();
-        while self
-            .peek()
-            .is_some_and(|byte| byte.is_ascii_whitespace() && byte != b'\n')
-        {
-            self.bump();
-        }
-        match self.peek() {
-            Some(b'\n') | None => {
-                self.bump();
-                Ok(())
-            }
-            Some(_) => Err(self.error(start, STRAY_BACKSLASH)),
-        }
+/// Whether the byte at the cursor belongs to the word being read.
+fn continues_word(cursor: &Cursor<'_>, byte: u8) -> bool {
+    if byte == b'/' {
+        return !matches!(cursor.peek_ahead(1), Some(b'*' | b'/'));
     }
-
-    /// Consumes `"..."`.
-    ///
-    /// A backslash escapes the character after it, so `\"` stays inside the
-    /// string and `\` before a line break continues the string on the next
-    /// line. A line break that is not escaped means the string was never closed.
-    fn scan_string(&mut self) -> Result<(), ParseError> {
-        let start = self.pos;
-        self.bump();
-        loop {
-            match self.peek() {
-                Some(b'"') => {
-                    self.bump();
-                    return Ok(());
-                }
-                Some(b'\\') => {
-                    self.bump();
-                    let crlf = self.peek() == Some(b'\r') && self.peek_ahead(1) == Some(b'\n');
-                    self.bump();
-                    if crlf {
-                        self.bump();
-                    }
-                }
-                None | Some(b'\n') => return Err(self.error(start, "unterminated string literal")),
-                Some(_) => self.bump(),
-            }
-        }
-    }
-
-    /// Consumes an unquoted word up to the first byte that cannot belong to it.
-    fn scan_word(&mut self) {
-        while let Some(byte) = self.peek() {
-            if !self.continues_word(byte) {
-                break;
-            }
-            self.bump();
-            if byte == b'[' {
-                self.scan_bus_range_tail();
-            }
-        }
-    }
-
-    /// After `[`, consume `index:index]` if present. Otherwise leave the
-    /// cursor after the opening bracket so ordinary word delimiters apply.
-    fn scan_bus_range_tail(&mut self) {
-        let start = self.pos;
-        for &delimiter in b":]" {
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.bump();
-            }
-            let digits_start = self.pos.offset;
-            while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
-                self.bump();
-            }
-            if self.pos.offset == digits_start || self.peek() != Some(delimiter) {
-                self.pos = start;
-                return;
-            }
-            self.bump();
-        }
-    }
-
-    /// Whether the byte at the cursor belongs to the word being read.
-    fn continues_word(&self, byte: u8) -> bool {
-        if byte == b'/' {
-            return !matches!(self.peek_ahead(1), Some(b'*' | b'/'));
-        }
-        !byte.is_ascii_whitespace() && !byte.is_ascii_control() && !PUNCTUATION.contains(&byte)
-    }
+    !byte.is_ascii_whitespace() && !byte.is_ascii_control() && !PUNCTUATION.contains(&byte)
 }
 
 #[cfg(test)]
