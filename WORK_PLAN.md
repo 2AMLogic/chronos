@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-19T01:28:12Z (snapshot; compare against live labels)_
+_Generated: 2026-12-19T05:28:57Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -18,19 +18,19 @@ _None._
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-_None._
+- **#25**: Timing graph: construction, levelization and combinational loop detection from a linked netlist
 
 ## Important
 
 `loom:important`; taken before unlabelled work.
 
-- **#24**: Structural Verilog netlist reader and link against the Liberty library model
+_None._
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#24**: Structural Verilog netlist reader and link against the Liberty library model
+_None._
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -60,7 +60,7 @@ _None._
 
 Issues carrying `loom:curated`.
 
-- **#24**: Structural Verilog netlist reader and link against the Liberty library model *(curated)*
+_None._
 
 ## Proposed (Architect / Hermit)
 
@@ -75,14 +75,14 @@ _None._
 | Bucket | Count |
 |------|-------|
 | Operator merge-risk holds | 0 |
-| Very important | 0 |
-| Important | 1 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
+| Very important | 1 |
+| Important | 0 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 0 |
-| Held, no other bucket | 2 |
+| Held, no other bucket | 1 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
-| Curated | 1 |
+| Curated | 0 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
