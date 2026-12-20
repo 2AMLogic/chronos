@@ -10,10 +10,11 @@
 //!
 //! Nothing is interpreted beyond that: numbers, units and escape sequences
 //! stay as written, and every node has a span. [`Library::from_ast`] is the
-//! stage that converts them. It reads the units, timing templates, cells, pins
-//! and timing arcs of the file's `library` group into a [`Library`] whose
-//! numbers are in picoseconds and femtofarads, and it reports what it cannot
-//! read as a [`LibertyError`] at the span of the statement at fault.
+//! stage that converts them. It reads the units, timing and power templates,
+//! cells, pins, timing arcs and power groups of the file's `library` group
+//! into a [`Library`] whose numbers are in picoseconds, femtofarads, watts
+//! and femtojoules, and it reports what it cannot read as a [`LibertyError`]
+//! at the span of the statement at fault.
 
 mod ast;
 mod lexer;
@@ -26,8 +27,8 @@ use lexer::{Token, TokenKind};
 
 pub use ast::{Attr, ComplexAttr, File, Group, Item, Pos, Span, Value, ValueKind};
 pub use model::{
-    Cell, Direction, LibertyError, Library, Pin, Table, TableTemplate, TimingArc, TimingSense,
-    TimingType, Variable,
+    Cell, Direction, InternalPower, LeakagePower, LibertyError, Library, Pin, PowerTable, Table,
+    TableTemplate, TimingArc, TimingSense, TimingType, Variable,
 };
 pub use units::{Quantity, Scale, Units};
 

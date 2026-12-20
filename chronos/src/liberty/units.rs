@@ -2,13 +2,15 @@
 //! numbers in.
 //!
 //! The canonical units are the picosecond, the femtofarad, the volt, the
-//! ampere, the ohm and the watt. The format documents six library-level unit
-//! attributes (Liberty User Guide, library group, unit attributes):
-//! `time_unit`, `voltage_unit`, `current_unit` and `leakage_power_unit` are
-//! strings such as `"1ns"`, and `capacitive_load_unit` and
-//! `pulling_resistance_unit` are a number and a unit, as in `( 1.0, pf )`.
-//! Both spellings are read for each, and every quantity accepts the unit of
-//! any of them in either spelling.
+//! ampere, the ohm, the watt and the femtojoule. The format documents six
+//! library-level unit attributes (Liberty User Guide, library group, unit
+//! attributes): `time_unit`, `voltage_unit`, `current_unit` and
+//! `leakage_power_unit` are strings such as `"1ns"`, and
+//! `capacitive_load_unit` and `pulling_resistance_unit` are a number and a
+//! unit, as in `( 1.0, pf )`. Both spellings are read for each, and every
+//! quantity accepts the unit of any of them in either spelling. No attribute
+//! gives the unit of an energy: [`Units::energy`] derives it from two of
+//! them.
 //!
 //! A unit is an SI prefix and a base name: `f`, `p`, `n`, `u`, `m`, `k` or
 //! `meg` before `s` or `sec`, `f` or `farad`, `v` or `volt`, `a` or `amp`,
@@ -82,6 +84,24 @@ impl Units {
             Quantity::Power => self.power,
         }
     }
+
+    /// The scale of the values of an `internal_power` table, to femtojoules.
+    ///
+    /// Such a value is the energy one transition consumes inside the cell.
+    /// The Liberty User Guide (Vol. 1, ch. 8, "Defining Internal Power
+    /// Groups") derives its unit from `capacitive_load_unit` × `voltage_unit`².
+    /// Dimensionally, 1 F × (1 V)² = 1 J, so the guide's example of 1 fF
+    /// and 1 V gives 1 fJ per transition.
+    pub fn energy(self) -> Scale {
+        Scale {
+            mantissa: self.voltage.mantissa * self.voltage.mantissa * self.capacitance.mantissa,
+            exponent: self
+                .voltage
+                .exponent
+                .saturating_mul(2)
+                .saturating_add(self.capacitance.exponent),
+        }
+    }
 }
 
 /// Which part of a unit written as a number and a unit could not be read.
@@ -94,6 +114,11 @@ pub(crate) enum UnitPart {
 }
 
 impl Scale {
+    pub(super) const IDENTITY: Self = Self {
+        mantissa: 1.0,
+        exponent: 0,
+    };
+
     /// The factor a number in library units is multiplied by to be in
     /// canonical units. Infinite when the scale overflows, which
     /// [`Library::from_ast`](crate::liberty::Library::from_ast) rules out.
@@ -873,5 +898,54 @@ mod tests {
         assert_eq!(units.power.factor(), 1e-3);
         assert_eq!(units.resistance.apply("5"), Some(50.0));
         assert_eq!(units.current.apply("2.5"), Some(2.5e-6));
+    }
+
+    #[test]
+    fn internal_energy_scales_with_capacitance_and_voltage_squared() {
+        let mut units = Units {
+            time: unit("1ns", Time),
+            capacitance: pair_unit("1", "pf", Capacitance),
+            voltage: unit("1V", Voltage),
+            current: unit("1mA", Current),
+            resistance: unit("1kohm", Resistance),
+            power: unit("1nW", Power),
+        };
+        // 1 pF × (1 V)² = 1 pJ.
+        assert_eq!(units.energy().factor(), 1000.0);
+        assert_eq!(units.energy().apply("0.00883352"), Some(8.83352));
+        // 1 fF × (1 V)² = 1 fJ, the example in the User Guide.
+        units.capacitance = pair_unit("1", "ff", Capacitance);
+        assert_eq!(units.energy().factor(), 1.0);
+        // 1 pF × (100 mV)² = 10 fJ.
+        units.capacitance = pair_unit("1", "pf", Capacitance);
+        units.voltage = unit("100mV", Voltage);
+        assert_eq!(units.energy().factor(), 10.0);
+        assert_eq!(units.energy().apply("0.11"), Some(1.1));
+        // Neither the time unit nor the leakage power unit enters it.
+        units.time = unit("10ps", Time);
+        units.power = unit("1mW", Power);
+        assert_eq!(units.energy().factor(), 10.0);
+
+        // A scale that is a power of ten moves the decimal point, once.
+        units.voltage = unit("1V", Voltage);
+        for text in ["0.00883352", "0.0482833", "12.3456789", "0.001", "250.0"] {
+            assert_eq!(
+                units.energy().apply(text),
+                Some(moved(text, 3)),
+                "{text:?} in pJ"
+            );
+        }
+        // A unit that is not a power of ten keeps its mantissa: (2.5, pf) at
+        // 1 V is 2500 fJ.
+        units.capacitance = pair_unit("2.5", "pf", Capacitance);
+        assert_eq!(units.energy().factor(), 2500.0);
+        assert_eq!(units.energy().apply("1"), Some(2500.0));
+
+        // Past what a double holds the scale reads no number, as for any unit.
+        units.capacitance = pair_unit("1", "pf", Capacitance);
+        units.voltage = unit("1e160V", Voltage);
+        assert!(units.voltage.factor().is_finite());
+        assert_eq!(units.energy().factor(), f64::INFINITY);
+        assert_eq!(units.energy().apply("1"), None);
     }
 }

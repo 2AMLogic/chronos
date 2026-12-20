@@ -13,8 +13,8 @@ use std::fs;
 use std::path::Path;
 
 use chronos::liberty::{
-    parse, Direction, LibertyError, Library, Pin, Pos, Span, Table, TimingArc, TimingSense,
-    TimingType, Variable,
+    parse, Direction, InternalPower, LibertyError, Library, Pin, Pos, PowerTable, Span, Table,
+    TimingArc, TimingSense, TimingType, Variable,
 };
 use chronos::nldm::NldmError;
 
@@ -1387,5 +1387,1127 @@ fn every_spelling_of_a_unit_gives_the_same_exact_scale() -> R<()> {
         };
         check(&src, &format!("capacitive_load_unit {cap}"))?;
     }
+    Ok(())
+}
+
+/// A `power_lut_template` group named `name` with `items` in it.
+fn power_template(name: &str, items: &str) -> String {
+    format!("  power_lut_template ({name}) {{\n{items}  }}\n")
+}
+
+/// A power template over the input transition time alone, named `slew`.
+const POWER_SLEW: &str = "  power_lut_template (slew) {\n    variable_1 : input_transition_time;\n    index_1 (\"0.010, 0.100\");\n  }\n";
+
+/// A power template over the input transition time and the output load,
+/// named `slew_load`.
+const POWER_GRID: &str = "  power_lut_template (slew_load) {\n    variable_1 : input_transition_time;\n    variable_2 : total_output_net_capacitance;\n    index_1 (\"0.010, 0.100\");\n    index_2 (\"0.010, 0.200\");\n  }\n";
+
+/// A table unit of 100 fF × (1 V)² = 100 fJ and a leakage unit of 1 mW.
+const UNITS_HUNDRED_FF: &str = "  time_unit : \"10ps\";\n  capacitive_load_unit (100, ff);\n  voltage_unit : \"1V\";\n  current_unit : \"1A\";\n  pulling_resistance_unit (1, ohm);\n  leakage_power_unit : \"1mW\";\n";
+
+/// A table unit of 1 pF × (100 mV)² = 10 fJ and a leakage unit of 1 pW.
+const UNITS_LOW_VOLTAGE: &str = "  time_unit : \"1ns\";\n  capacitive_load_unit (1, pf);\n  voltage_unit : \"100mV\";\n  current_unit : \"1uA\";\n  pulling_resistance_unit (10, ohm);\n  leakage_power_unit : \"1pW\";\n";
+
+/// The Liberty User Guide's example table unit of 1 fF × (1 V)² = 1 fJ.
+const UNITS_FEMTOFARAD: &str = "  time_unit : \"1ns\";\n  capacitive_load_unit (1, ff);\n  voltage_unit : \"1V\";\n  current_unit : \"1mA\";\n  pulling_resistance_unit (1, kohm);\n  leakage_power_unit : \"nW\";\n";
+
+/// The body of an `internal_power` group with a two-dimensional `rise_power`
+/// table, a one-dimensional `fall_power` table and a scalar `power` table,
+/// for a library whose energy unit is the picojoule.
+const POWERED: &str = "        when : \"!A\";\n        related_pg_pin : \"VDD\";\n        rise_power (slew_load) {\n          values ( \"0.0011, 0.0019\", \"0.0012, 0.0020\" );\n        }\n        fall_power (slew) {\n          values ( \"0.0015, 0.0025\" );\n        }\n        power (scalar) {\n          values ( \"0.0017\" );\n        }\n";
+
+/// An `internal_power` group related to `A`, as it sits in a pin group,
+/// whose body is `body`.
+fn internal_power(body: &str) -> String {
+    format!("      internal_power () {{\n        related_pin : \"A\";\n{body}      }}\n")
+}
+
+/// An output pin `A` whose `internal_power` group holds `body`.
+fn powered_pin(body: &str) -> String {
+    format!(
+        "    pin (A) {{\n      direction : output;\n{}\n    }}\n",
+        internal_power(body)
+    )
+}
+
+/// A library with `UNITS`, the two power templates above and one cell whose
+/// input `I` has no power and whose pin `A` holds `body` in its
+/// `internal_power` group.
+fn powered(body: &str) -> String {
+    library(&format!(
+        "{POWER_SLEW}{POWER_GRID}  cell (c) {{\n    pin (I) {{ direction : input; }}\n{}}}",
+        powered_pin(body)
+    ))
+}
+
+/// The `n`th `internal_power` group of `pin`, which has exactly `n + 1`.
+fn power(pin: &Pin, n: usize) -> R<&InternalPower> {
+    assert_eq!(
+        pin.internal_power.len(),
+        n + 1,
+        "internal_power groups of pin {}",
+        pin.name
+    );
+    Ok(&pin.internal_power[n])
+}
+
+/// The NLDM table in `slot`, named `name`, which the power group must give
+/// over a template.
+fn lookup<'a>(slot: &'a Option<PowerTable>, name: &str) -> R<&'a Table> {
+    match slot.as_ref() {
+        Some(PowerTable::Table(table)) => Ok(table),
+        Some(PowerTable::Scalar(_)) => Err(format!("{name} is a scalar table").into()),
+        None => Err(format!("no {name} table").into()),
+    }
+}
+
+#[test]
+fn a_cell_reads_its_leakage_power_in_watts() -> R<()> {
+    let library = load(&cell(
+        "    cell_leakage_power : 0.42;\n    leakage_power () {\n      value : 0.31;\n      when : \"!A\";\n      related_pg_pin : \"VDD\";\n    }\n    leakage_power () {\n      related_pg_pin : VSS;\n      value : 0.27;\n      when : A&B;\n    }\n    pin (A) {\n      direction : input;\n    }\n",
+    ))?;
+    let c = cell_of(&library, "c")?;
+    // The library's leakage_power_unit is the nanowatt.
+    assert_eq!(c.cell_leakage_power, Some(4.2e-10));
+    let names: Vec<_> = c.pins.iter().map(|pin| pin.name.as_str()).collect();
+    assert_eq!(names, ["A"], "a leakage_power group is not a pin");
+
+    assert_eq!(c.leakage_power.len(), 2);
+    let first = c
+        .leakage_power
+        .first()
+        .ok_or("a first leakage_power group")?;
+    assert_eq!(
+        (
+            first.value,
+            first.when.as_deref(),
+            first.related_pg_pin.as_deref()
+        ),
+        (3.1e-10, Some("!A"), Some("VDD"))
+    );
+    let last = c.leakage_power.last().ok_or("a last leakage_power group")?;
+    // The condition stays as written, interpreted by nothing here.
+    assert_eq!(
+        (
+            last.value,
+            last.when.as_deref(),
+            last.related_pg_pin.as_deref()
+        ),
+        (2.7e-10, Some("A&B"), Some("VSS"))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_pin_reads_its_internal_power_tables_in_femtojoules() -> R<()> {
+    let library = load(&powered(POWERED))?;
+    let names: Vec<_> = library
+        .power_templates
+        .iter()
+        .map(|template| template.name.as_str())
+        .collect();
+    assert_eq!(names, ["slew", "slew_load"]);
+    let grid = library
+        .power_template("slew_load")
+        .ok_or("no slew_load power template")?;
+    assert_eq!(grid.variable_1, Variable::InputTransitionTime);
+    assert_eq!(grid.variable_2, Some(Variable::TotalOutputNetCapacitance));
+    assert_eq!(grid.index_1, [10.0, 100.0]);
+    assert_eq!(grid.index_2.as_deref(), Some([10.0, 200.0].as_slice()));
+    assert!(library.power_template("t").is_none());
+    assert!(library.power_template("scalar").is_none());
+    // A power template is not a timing template.
+    assert!(library.template("slew_load").is_none());
+    let names: Vec<_> = library
+        .templates
+        .iter()
+        .map(|template| template.name.as_str())
+        .collect();
+    assert_eq!(names, ["t"]);
+
+    let c = cell_of(&library, "c")?;
+    assert!(pin_of(c, "I")?.internal_power.is_empty());
+    let a = pin_of(c, "A")?;
+    assert!(a.timing.is_empty());
+    let group = power(a, 0)?;
+    assert_eq!(group.related_pin.as_deref(), Some("A"));
+    assert_eq!(group.when.as_deref(), Some("!A"));
+    assert_eq!(group.related_pg_pin.as_deref(), Some("VDD"));
+
+    // A 1 V, 1 pF library writes an energy in pJ: 1000 fJ to a unit.
+    let rise = lookup(&group.rise_power, "rise_power")?;
+    assert_eq!(rise.variable_1(), Variable::InputTransitionTime);
+    assert_eq!(rise.variable_2(), Some(Variable::TotalOutputNetCapacitance));
+    assert_eq!(
+        two(rise),
+        (
+            [10.0, 100.0].as_slice(),
+            [10.0, 200.0].as_slice(),
+            [1.1, 1.9, 1.2, 2.0].as_slice()
+        )
+    );
+    let fall = lookup(&group.fall_power, "fall_power")?;
+    assert_eq!(fall.variable_1(), Variable::InputTransitionTime);
+    assert_eq!(fall.variable_2(), None);
+    assert_eq!(one(fall), ([10.0, 100.0].as_slice(), [1.5, 2.5].as_slice()));
+    // The predefined `scalar` template holds one value and no axis.
+    assert_eq!(group.power, Some(PowerTable::Scalar(1.7)));
+    Ok(())
+}
+
+#[test]
+fn power_tables_evaluate_through_the_nldm_evaluator() -> R<()> {
+    let library = load(&powered(POWERED))?;
+    let group = power(pin_of(cell_of(&library, "c")?, "A")?, 0)?;
+    let rise = lookup(&group.rise_power, "rise_power")?;
+    let fall = lookup(&group.fall_power, "fall_power")?;
+
+    for (slew, load, energy) in [
+        (10.0, 10.0, 1.1),
+        (10.0, 200.0, 1.9),
+        (100.0, 10.0, 1.2),
+        (100.0, 200.0, 2.0),
+    ] {
+        assert_eq!(rise.eval(slew, load), energy, "slew {slew}, load {load}");
+        assert_eq!(
+            group.rise_power.as_ref().map(|t| t.eval(slew, load)),
+            Some(energy)
+        );
+    }
+    // Halfway along each axis, by hand: along the slew at either load, then
+    // between the two.
+    let at_low_load = 1.1 + 0.5 * (1.2 - 1.1);
+    let at_high_load = 1.9 + 0.5 * (2.0 - 1.9);
+    let expected = at_low_load + 0.5 * (at_high_load - at_low_load);
+    let got = rise.eval(55.0, 105.0);
+    assert!((got - expected).abs() < 1e-9, "got {got}, want {expected}");
+    assert!((got - 1.55).abs() < 1e-9, "got {got}");
+
+    assert_eq!(fall.eval(10.0, 0.0), 1.5);
+    assert_eq!(fall.eval(100.0, 1e9), 2.5);
+    // Halfway in slew, and twice the axis beyond its end: 1.5 + 2 x 1.0.
+    let got = fall.eval(55.0, 0.0);
+    assert!((got - 2.0).abs() < 1e-9, "got {got}");
+    let got = fall.eval(190.0, 0.0);
+    assert!((got - 3.5).abs() < 1e-9, "got {got}");
+
+    // A scalar answers the same at every point.
+    let scalar = group.power.as_ref().ok_or("a power table")?;
+    assert_eq!(scalar.eval(0.0, 0.0), 1.7);
+    assert_eq!(scalar.eval(f64::NAN, -7.0), 1.7);
+    Ok(())
+}
+
+#[test]
+fn internal_power_and_leakage_scale_with_the_library_units() -> R<()> {
+    // The energy unit is capacitive_load_unit × voltage_unit²,
+    // by the Liberty User Guide (Vol. 1, ch. 8, "Defining
+    // Internal Power Groups"), and the values of its leakage attributes are in
+    // its leakage_power_unit. Each row is one unit set, the table values and
+    // the leakage values written in it, and what they come to by hand.
+    struct Case {
+        units: &'static str,
+        row: &'static str,
+        last_row: &'static str,
+        scalar: &'static str,
+        cell_leakage: &'static str,
+        state_leakage: &'static str,
+        /// Femtojoules in one table unit, and picoseconds and femtofarads in
+        /// one unit of each axis.
+        table_unit_fj: f64,
+        slew_ps: [f64; 2],
+        load_ff: [f64; 2],
+        /// Watts in the cell's leakage and in the state's.
+        cell_w: f64,
+        state_w: f64,
+    }
+    let cases = [
+        // 100 fF × (1 V)² = 100 fJ, so 0.011 is 1.1 fJ and 0.017 is 1.7 fJ;
+        // 10 ps and 100 fF make 0.010 the 0.1 ps and the 1 fF; 2.5 mW is
+        // 2.5e-3 W and 3.5 mW is 3.5e-3 W.
+        Case {
+            units: UNITS_HUNDRED_FF,
+            row: "\"0.011, 0.019\"",
+            last_row: "\"0.012, 0.020\"",
+            scalar: "\"0.017\"",
+            cell_leakage: "2.5",
+            state_leakage: "3.5",
+            table_unit_fj: 100.0,
+            slew_ps: [0.1, 1.0],
+            load_ff: [1.0, 20.0],
+            cell_w: 2.5e-3,
+            state_w: 3.5e-3,
+        },
+        // 1 pF × (100 mV)² = 10 fJ, so 0.11 is 1.1 fJ and 0.17 is 1.7 fJ;
+        // 2500 pW is 2.5e-9 W and 3500 pW is 3.5e-9 W.
+        Case {
+            units: UNITS_LOW_VOLTAGE,
+            row: "\"0.11, 0.19\"",
+            last_row: "\"0.12, 0.20\"",
+            scalar: "\"0.17\"",
+            cell_leakage: "2500",
+            state_leakage: "3500",
+            table_unit_fj: 10.0,
+            slew_ps: [10.0, 100.0],
+            load_ff: [10.0, 200.0],
+            cell_w: 2.5e-9,
+            state_w: 3.5e-9,
+        },
+        // The User Guide's own pair, 1 ff at 1 V, makes a unit 10^-15 joule,
+        // so 1.1 is 1.1 fJ and 1.7 is 1.7 fJ; 2.5e6 nW is 2.5e-3 W and 3.5e6 nW
+        // is 3.5e-3 W.
+        Case {
+            units: UNITS_FEMTOFARAD,
+            row: "\"1.1, 1.9\"",
+            last_row: "\"1.2, 2.0\"",
+            scalar: "\"1.7\"",
+            cell_leakage: "2.5e6",
+            state_leakage: "3.5e6",
+            table_unit_fj: 1.0,
+            slew_ps: [10.0, 100.0],
+            load_ff: [0.01, 0.2],
+            cell_w: 2.5e-3,
+            state_w: 3.5e-3,
+        },
+    ];
+    for case in &cases {
+        let Case {
+            units,
+            row,
+            last_row,
+            scalar,
+            cell_leakage,
+            state_leakage,
+            table_unit_fj,
+            slew_ps,
+            load_ff,
+            cell_w,
+            state_w,
+        } = case;
+        let src = library_with(
+            units,
+            &format!(
+                "{POWER_GRID}  cell (c) {{\n    cell_leakage_power : {cell_leakage};\n    leakage_power () {{\n      value : {state_leakage};\n      when : \"!A\";\n    }}\n    pin (Y) {{\n      direction : output;\n      internal_power () {{\n        related_pin : \"A\";\n        rise_power (slew_load) {{\n          values ( {row}, {last_row} );\n        }}\n        fall_power (scalar) {{\n          values ( {scalar} );\n        }}\n      }}\n    }}\n  }}\n"
+            ),
+        );
+        let library = load(&src)?;
+        assert_eq!(library.units.energy().factor(), *table_unit_fj, "{units}");
+        let c = cell_of(&library, "c")?;
+        assert_eq!(c.cell_leakage_power, Some(*cell_w), "{units}");
+        assert_eq!(c.leakage_power.len(), 1, "{units}");
+        assert_eq!(c.leakage_power[0].value, *state_w, "{units}");
+        let group = power(pin_of(c, "Y")?, 0)?;
+        let rise = lookup(&group.rise_power, "rise_power")?;
+        assert_eq!(
+            two(rise),
+            (
+                slew_ps.as_slice(),
+                load_ff.as_slice(),
+                [1.1, 1.9, 1.2, 2.0].as_slice()
+            ),
+            "{units}: the same energies whatever they are written in"
+        );
+        assert_eq!(group.fall_power, Some(PowerTable::Scalar(1.7)), "{units}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_power_table_borrows_its_template_axes_or_overrides_them() -> R<()> {
+    let library = load(&powered(
+        "        rise_power (slew_load) {\n          index_1 ( \"0.050, 0.200\" );\n          index_2 ( \"0.020, 0.400\" );\n          values ( \"0.001, 0.002\", \"0.003, 0.004\" );\n        }\n        fall_power (slew_load) {\n          values ( \"0.0011, 0.0019\", \"0.0012, 0.0020\" );\n        }\n        power (slew_load) {\n          index_1 ( \"0.100, 0.010\" );\n          index_2 ( \"0.200, 0.010\" );\n          values ( \"0.0020, 0.0012\", \"0.0019, 0.0011\" );\n        }\n",
+    ))?;
+    let group = power(pin_of(cell_of(&library, "c")?, "A")?, 0)?;
+
+    let rise = lookup(&group.rise_power, "rise_power")?;
+    assert_eq!(
+        two(rise),
+        (
+            [50.0, 200.0].as_slice(),
+            [20.0, 400.0].as_slice(),
+            [1.0, 2.0, 3.0, 4.0].as_slice()
+        )
+    );
+    assert_eq!(rise.eval(50.0, 20.0), 1.0);
+    assert_eq!(rise.eval(200.0, 400.0), 4.0);
+
+    // The axes the table does not give come from the template.
+    let fall = lookup(&group.fall_power, "fall_power")?;
+    assert_eq!(
+        two(fall),
+        (
+            [10.0, 100.0].as_slice(),
+            [10.0, 200.0].as_slice(),
+            [1.1, 1.9, 1.2, 2.0].as_slice()
+        )
+    );
+
+    // Axes that run from high to low are reversed with their rows and
+    // columns, as for a timing table.
+    let both = lookup(&group.power, "power")?;
+    assert_eq!(
+        two(both),
+        (
+            [10.0, 100.0].as_slice(),
+            [10.0, 200.0].as_slice(),
+            [1.1, 1.9, 1.2, 2.0].as_slice()
+        )
+    );
+    assert_eq!(both.eval(10.0, 10.0), 1.1);
+    assert_eq!(both.eval(100.0, 200.0), 2.0);
+    Ok(())
+}
+
+#[test]
+fn the_power_only_template_variables_are_read() -> R<()> {
+    let library = load(&library(&format!(
+        "{}  cell (c) {{\n{}}}",
+        power_template(
+            "q",
+            "    variable_1 : equal_or_opposite_output_net_capacitance;\n    variable_2 : input_transition_time;\n    index_1 ( \"0.010, 0.100\" );\n    index_2 ( \"0.050, 0.500\" );\n"
+        ),
+        powered_pin(
+            "        rise_power (q) {\n          values ( \"0.0011, 0.0019\", \"0.0012, 0.0020\" );\n        }\n"
+        )
+    )))?;
+    let q = library.power_template("q").ok_or("no q power template")?;
+    assert_eq!(q.variable_1, Variable::EqualOrOppositeOutputNetCapacitance);
+    assert_eq!(q.variable_2, Some(Variable::InputTransitionTime));
+    // Both stand for the same quantities as their timing names.
+    assert_eq!(
+        Variable::InputTransitionTime.quantity(),
+        Variable::InputNetTransition.quantity()
+    );
+    assert_eq!(
+        Variable::EqualOrOppositeOutputNetCapacitance.quantity(),
+        Variable::TotalOutputNetCapacitance.quantity()
+    );
+    assert_eq!(
+        library.units.scale(q.variable_1.quantity()),
+        library.units.capacitance
+    );
+
+    let rise = lookup(
+        &power(pin_of(cell_of(&library, "c")?, "A")?, 0)?.rise_power,
+        "rise_power",
+    )?;
+    assert_eq!(
+        rise.variable_1(),
+        Variable::EqualOrOppositeOutputNetCapacitance
+    );
+    assert_eq!(rise.variable_2(), Some(Variable::InputTransitionTime));
+    assert_eq!(
+        two(rise),
+        (
+            [10.0, 100.0].as_slice(),
+            [50.0, 500.0].as_slice(),
+            [1.1, 1.9, 1.2, 2.0].as_slice()
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn a_power_table_may_name_a_timing_template() -> R<()> {
+    // A power table names a power_lut_template; a lu_table_template of that
+    // name serves one as well, the two groups having the same form.
+    let src = library(&format!(
+        "  cell (c) {{\n{}}}",
+        powered_pin(
+            "        rise_power (t) {\n          values ( \"0.0011, 0.0019\" );\n        }\n"
+        )
+    ));
+    let first = load(&src)?;
+    assert!(first.power_templates.is_empty());
+    let group = power(pin_of(cell_of(&first, "c")?, "A")?, 0)?;
+    let rise = lookup(&group.rise_power, "rise_power")?;
+    assert_eq!(rise.variable_1(), Variable::InputNetTransition);
+    assert_eq!(one(rise), ([10.0, 100.0].as_slice(), [1.1, 1.9].as_slice()));
+
+    // Of two templates with one name, each kind of table reads its own.
+    let src = library(&format!(
+        "{}  lu_table_template (x) {{\n    variable_1 : input_net_transition;\n    index_1 ( \"0.010, 0.100\" );\n  }}\n  cell (c) {{\n    pin (A) {{\n      direction : output;\n      internal_power () {{\n        related_pin : \"A\";\n        rise_power (x) {{\n          values ( \"0.0011, 0.0019\" );\n        }}\n      }}\n      timing () {{\n        related_pin : \"A\";\n        cell_rise (x) {{\n          values ( \"0.0213, 0.0388\" );\n        }}\n      }}\n    }}\n  }}\n",
+        power_template(
+            "x",
+            "    variable_1 : input_transition_time;\n    index_1 ( \"0.020, 0.200\" );\n"
+        )
+    ));
+    let library = load(&src)?;
+    let a = pin_of(cell_of(&library, "c")?, "A")?;
+    let (slew, _, energy) = two_or_one(lookup(&power(a, 0)?.rise_power, "rise_power")?);
+    assert_eq!(
+        (slew, energy),
+        ([20.0, 200.0].as_slice(), [1.1, 1.9].as_slice())
+    );
+    let (slew, _, delay) = two_or_one(table(&arc(a, 0)?.cell_rise, "cell_rise")?);
+    assert_eq!(
+        (slew, delay),
+        ([10.0, 100.0].as_slice(), [21.3, 38.8].as_slice())
+    );
+    Ok(())
+}
+
+/// The first axis and the values of a table of either dimension.
+fn two_or_one(table: &Table) -> (&[f64], &[f64], &[f64]) {
+    match table {
+        Table::One { table, .. } => (table.axis(), &[], table.values()),
+        Table::Two { table, .. } => (table.axis1(), table.axis2(), table.values()),
+    }
+}
+
+#[test]
+fn the_synthetic_fixture_reads_the_power_groups_it_carries() -> R<()> {
+    let library = load(&fixture(SYNTHETIC)?)?;
+    assert!(library.power_templates.is_empty());
+
+    let inv = cell_of(&library, "inv_1")?;
+    assert_eq!(inv.cell_leakage_power, None);
+    assert_eq!(inv.leakage_power.len(), 1);
+    // 0.42 in the library's nW.
+    assert_eq!(
+        (
+            inv.leakage_power[0].value,
+            inv.leakage_power[0].when.as_deref()
+        ),
+        (4.2e-10, Some("!A"))
+    );
+    assert_eq!(inv.leakage_power[0].related_pg_pin, None);
+    assert!(pin_of(inv, "A")?.internal_power.is_empty());
+    // The fall_power table names the timing template delay_2x2, whose two
+    // axes it gives again; its pJ are 1000 fJ each.
+    let group = power(pin_of(inv, "Y")?, 0)?;
+    assert_eq!(group.related_pin.as_deref(), Some("A"));
+    assert!(group.when.is_none() && group.related_pg_pin.is_none());
+    assert!(group.rise_power.is_none());
+    assert!(group.power.is_none());
+    let fall = lookup(&group.fall_power, "fall_power")?;
+    assert_eq!(fall.variable_1(), Variable::InputNetTransition);
+    assert_eq!(fall.variable_2(), Some(Variable::TotalOutputNetCapacitance));
+    assert_eq!(
+        two(fall),
+        (
+            [10.0, 100.0].as_slice(),
+            [10.0, 200.0].as_slice(),
+            [1.1, 1.9, 1.2, 2.0].as_slice()
+        )
+    );
+    assert_eq!(fall.eval(10.0, 10.0), 1.1);
+    assert_eq!(fall.eval(100.0, 200.0), 2.0);
+
+    for name in ["nand2_1", "dfr_1"] {
+        let cell = cell_of(&library, name)?;
+        assert_eq!(cell.cell_leakage_power, None, "{name}");
+        assert!(cell.leakage_power.is_empty(), "{name}");
+        for pin in &cell.pins {
+            assert!(pin.internal_power.is_empty(), "{name}/{}", pin.name);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_ihp_excerpt_reads_its_power_data() -> R<()> {
+    let library = load(&fixture(IHP_EXCERPT)?)?;
+
+    // The excerpt's power template names the input transition time as a
+    // power_lut_template does.
+    let names: Vec<_> = library
+        .power_templates
+        .iter()
+        .map(|template| template.name.as_str())
+        .collect();
+    assert_eq!(names, ["POWER_7x7ds1"]);
+    let power_template = library
+        .power_template("POWER_7x7ds1")
+        .ok_or("no POWER_7x7ds1")?;
+    assert_eq!(power_template.variable_1, Variable::InputTransitionTime);
+    assert_eq!(
+        power_template.variable_2,
+        Some(Variable::TotalOutputNetCapacitance)
+    );
+    let slews = [18.6, 96.6, 174.0, 329.4, 640.8, 1263.0, 2507.4];
+    let loads = [1.0, 23.4, 39.0, 64.8, 108.0, 180.0, 300.0];
+    assert_eq!(power_template.index_1.as_slice(), slews);
+    assert_eq!(power_template.index_2.as_deref(), Some(loads.as_slice()));
+    assert!(library.template("POWER_7x7ds1").is_none());
+
+    // The library's leakage_power_unit is the pW, and its energies are in pJ,
+    // since 1 pF × (1 V)² = 1 pJ.
+    assert_eq!(library.units.energy().factor(), 1000.0);
+    let cell = cell_of(&library, "sg13g2_buf_1")?;
+    assert_eq!(cell.cell_leakage_power, Some(290.438e-12));
+    assert_eq!(cell.leakage_power.len(), 2);
+    assert_eq!(
+        (
+            cell.leakage_power[0].value,
+            cell.leakage_power[0].when.as_deref()
+        ),
+        (310.136e-12, Some("!A&!X"))
+    );
+    assert_eq!(
+        (
+            cell.leakage_power[1].value,
+            cell.leakage_power[1].when.as_deref()
+        ),
+        (270.74e-12, Some("A&X"))
+    );
+    assert!(cell
+        .leakage_power
+        .iter()
+        .all(|leak| leak.related_pg_pin.is_none()));
+
+    assert!(pin_of(cell, "A")?.internal_power.is_empty());
+    let group = power(pin_of(cell, "X")?, 0)?;
+    assert_eq!(group.related_pin.as_deref(), Some("A"));
+    assert!(group.power.is_none());
+    let rise = lookup(&group.rise_power, "rise_power")?;
+    let fall = lookup(&group.fall_power, "fall_power")?;
+    for (table, name) in [(rise, "rise_power"), (fall, "fall_power")] {
+        assert_eq!(table.variable_1(), Variable::InputTransitionTime, "{name}");
+        assert_eq!(
+            table.variable_2(),
+            Some(Variable::TotalOutputNetCapacitance),
+            "{name}"
+        );
+        let (axis_1, axis_2, values) = two(table);
+        assert_eq!(
+            (axis_1, axis_2),
+            (slews.as_slice(), loads.as_slice()),
+            "{name}"
+        );
+        assert_eq!(values.len(), 49, "{name}");
+    }
+    assert_eq!(
+        &two(rise).2[..7],
+        [8.83352, 9.47546, 9.4842, 9.37239, 9.23548, 8.88482, 8.35182]
+    );
+    assert_eq!(
+        &two(rise).2[42..],
+        [48.2833, 44.94, 44.4229, 43.9695, 43.3223, 42.8005, 42.5396]
+    );
+    assert_eq!(
+        two(fall).2[..7],
+        [8.6958, 9.36893, 9.38317, 9.32154, 9.20703, 8.91653, 8.41436]
+    );
+    assert_eq!(two(fall).2[48], 43.4425);
+
+    // On the grid, and between four points by the bilinear formula: rows 2
+    // and 3 of the rise table, at slews 174 and 329.4 ps, and columns 2 and
+    // 3, at loads 39 and 64.8 fF.
+    assert_eq!(rise.eval(18.6, 1.0), 8.83352);
+    assert_eq!(rise.eval(2507.4, 300.0), 42.5396);
+    let values = &two(rise).2;
+    let (slew, load) = (250.0, 50.0);
+    let along_slew = (slew - 174.0) / (329.4 - 174.0);
+    let along_load = (load - 39.0) / (64.8 - 39.0);
+    let at_low_load = values[2 * 7 + 2] + along_slew * (values[3 * 7 + 2] - values[2 * 7 + 2]);
+    let at_high_load = values[2 * 7 + 3] + along_slew * (values[3 * 7 + 3] - values[2 * 7 + 3]);
+    let expected = at_low_load + along_load * (at_high_load - at_low_load);
+    let got = rise.eval(slew, load);
+    let rel_err = (got - expected).abs() / expected.abs();
+    assert!(
+        rel_err < 1e-9,
+        "got {got}, want {expected} (rel err {rel_err:e})"
+    );
+    assert_eq!(fall.eval(18.6, 1.0), 8.6958);
+    Ok(())
+}
+
+#[test]
+fn a_library_without_power_groups_reads_none() -> R<()> {
+    let library = load(&fixture(ALTERNATE)?)?;
+    assert!(library.power_templates.is_empty());
+    assert!(library.power_template("scalar").is_none());
+    for cell in &library.cells {
+        assert_eq!(cell.cell_leakage_power, None, "{}", cell.name);
+        assert!(cell.leakage_power.is_empty(), "{}", cell.name);
+        for pin in &cell.pins {
+            assert!(pin.internal_power.is_empty(), "{}/{}", cell.name, pin.name);
+        }
+    }
+
+    let empty = load(&library_with(UNITS, ""))?;
+    assert!(empty.power_templates.is_empty());
+    assert!(empty.cells.is_empty());
+    Ok(())
+}
+
+#[test]
+fn power_tables_reject_third_axes_at_the_declaration() -> R<()> {
+    let values = r#"values ("10,20", "30,40");"#;
+    let table = powered_pin(&format!("rise_power (grid) {{ {values} }}"));
+    let axes = r#"variable_1 : input_transition_time;
+        variable_2 : total_output_net_capacitance;
+        index_1 ("0,1");
+        index_2 ("0,1");"#;
+    let variable = "variable_3 : equal_or_opposite_output_net_capacitance;";
+    for kind in ["power_lut_template", "lu_table_template"] {
+        for (third, location) in [
+            (format!(r#"{variable} index_3 ("0,1");"#), variable),
+            (format!(r#"{variable} index_3 ("0");"#), variable),
+            (r#"index_3 ("0");"#.to_owned(), r#"index_3 ("0");"#),
+        ] {
+            let src = library(&format!(
+                "{kind} (grid) {{ {axes} {third} }} cell (c) {{ {table} }}"
+            ));
+            let err = load(&src).expect_err("a power table cannot use a third axis");
+            assert_eq!(
+                err,
+                LibertyError::ThirdPowerAxis {
+                    span: span_of(&src, location, 0)?
+                }
+            );
+        }
+    }
+
+    let index = r#"index_3 ("0");"#;
+    let src = powered(&format!("fall_power (slew_load) {{ {index} {values} }}"));
+    let err = load(&src).expect_err("a table override cannot introduce a third axis");
+    assert_eq!(
+        err,
+        LibertyError::ThirdPowerAxis {
+            span: span_of(&src, index, 0)?
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn scalar_power_tables_validate_explicit_indices() -> R<()> {
+    let scalar = |index: &str| {
+        powered(&format!(
+            r#"rise_power (scalar) {{ {index} values ("0.042"); }}"#
+        ))
+    };
+    for index in ["", r#"index_1 ("0");"#] {
+        let library = load(&scalar(index))?;
+        let group = power(pin_of(cell_of(&library, "c")?, "A")?, 0)?;
+        assert_eq!(group.rise_power, Some(PowerTable::Scalar(42.0)));
+    }
+    for index in [
+        r#"index_1 ("0,1");"#,
+        r#"index_1 ("");"#,
+        r#"index_2 ("0");"#,
+        r#"index_3 ("0");"#,
+    ] {
+        let src = scalar(index);
+        let err = load(&src).expect_err("invalid index on a scalar power table");
+        assert_eq!(err.span(), span_of(&src, index, 0)?);
+    }
+    let src = scalar(r#"index_1 ("NaN");"#);
+    assert_eq!(
+        load(&src).unwrap_err(),
+        LibertyError::InvalidNumber {
+            text: "NaN".to_owned(),
+            span: span_of(&src, "NaN", 0)?,
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn power_errors_carry_the_span_of_the_offending_statement() {
+    type Expected = fn(&str) -> R<LibertyError>;
+
+    // A library with `POWER_GRID` and one cell whose pin `A` holds `body` in
+    // its `internal_power` group.
+    let grid = |body: &str| {
+        library(&format!(
+            "{POWER_GRID}  cell (c) {{\n{}}}",
+            powered_pin(body)
+        ))
+    };
+    let axes = "    variable_1 : input_transition_time;\n    index_1 ( \"0.010, 0.100\" );\n";
+
+    let cases: Vec<(&str, String, Expected)> = vec![
+        // Power templates.
+        (
+            "a power template without variable_1",
+            library(&power_template("p", "    index_1 ( \"0.010, 0.100\" );\n")),
+            |src| {
+                Ok(LibertyError::MissingAttribute {
+                    group: "power_lut_template",
+                    attribute: "variable_1",
+                    span: span_of(src, "power_lut_template", 0)?,
+                })
+            },
+        ),
+        (
+            "a power template without index_1",
+            library(&power_template(
+                "p",
+                "    variable_1 : input_transition_time;\n",
+            )),
+            |src| {
+                Ok(LibertyError::MissingAttribute {
+                    group: "power_lut_template",
+                    attribute: "index_1",
+                    span: span_of(src, "power_lut_template", 0)?,
+                })
+            },
+        ),
+        (
+            "a power template with variable_2 but no index_2",
+            library(&power_template(
+                "p",
+                "    variable_1 : input_transition_time;\n    variable_2 : total_output_net_capacitance;\n    index_1 ( \"0.010, 0.100\" );\n",
+            )),
+            |src| {
+                Ok(LibertyError::MissingAttribute {
+                    group: "power_lut_template",
+                    attribute: "index_2",
+                    span: span_of(src, "power_lut_template", 0)?,
+                })
+            },
+        ),
+        (
+            "a power template with index_2 but no variable_2",
+            library(&power_template(
+                "p",
+                "    variable_1 : input_transition_time;\n    index_1 ( \"0.010, 0.100\" );\n    index_2 ( \"0.010, 0.200\" );\n",
+            )),
+            |src| {
+                Ok(LibertyError::MissingAttribute {
+                    group: "power_lut_template",
+                    attribute: "variable_2",
+                    span: span_of(src, "power_lut_template", 0)?,
+                })
+            },
+        ),
+        (
+            "a power template with an unknown variable",
+            library(&power_template(
+                "p",
+                "    variable_1 : input_slew;\n    index_1 ( \"0.010, 0.100\" );\n",
+            )),
+            |src| {
+                Ok(LibertyError::UnknownVariable {
+                    text: "input_slew".to_owned(),
+                    span: span_of(src, "input_slew", 0)?,
+                })
+            },
+        ),
+        (
+            "a power template with a bad axis number",
+            library(&power_template(
+                "p",
+                "    variable_1 : input_transition_time;\n    index_1 ( \"0.010, 0.0x1\" );\n",
+            )),
+            |src| {
+                Ok(LibertyError::InvalidNumber {
+                    text: "0.0x1".to_owned(),
+                    span: span_of(src, "0.0x1", 0)?,
+                })
+            },
+        ),
+        (
+            "two power templates with one name",
+            library(&format!("{}{}", power_template("p", axes), power_template("p", axes))),
+            |src| {
+                Ok(LibertyError::DuplicateName {
+                    group: "power_lut_template",
+                    name: "p".to_owned(),
+                    span: span_of(src, "power_lut_template", 1)?,
+                })
+            },
+        ),
+        (
+            "a power template without a name",
+            library("  power_lut_template () {\n    variable_1 : input_transition_time;\n    index_1 ( \"0.010\" );\n  }\n"),
+            |src| {
+                Ok(LibertyError::GroupName {
+                    group: "power_lut_template",
+                    span: span_of(src, "power_lut_template", 0)?,
+                })
+            },
+        ),
+        // Power tables.
+        (
+            "a power table that refers to no defined template",
+            grid("        rise_power (nope) {\n          values ( \"0.0017\" );\n        }\n"),
+            |src| {
+                Ok(LibertyError::MissingTemplate {
+                    table: "rise_power",
+                    template: "nope".to_owned(),
+                    span: span_of(src, "nope", 0)?,
+                })
+            },
+        ),
+        (
+            "a power table with neither a template nor a namesake",
+            grid("        rise_power () {\n          values ( \"0.0017\" );\n        }\n"),
+            |src| {
+                Ok(LibertyError::MissingTemplate {
+                    table: "rise_power",
+                    template: "rise_power".to_owned(),
+                    span: span_of(src, "rise_power", 0)?,
+                })
+            },
+        ),
+        (
+            "a timing table that names a power template",
+            library(&format!(
+                "{}  cell (c) {{\n    pin (A) {{\n      direction : output;\n      timing () {{\n        related_pin : \"A\";\n        cell_rise (pw) {{\n{VALUES}        }}\n      }}\n    }}\n  }}\n",
+                power_template("pw", axes)
+            )),
+            |src| {
+                Ok(LibertyError::MissingTemplate {
+                    table: "cell_rise",
+                    template: "pw".to_owned(),
+                    span: span_of(src, "pw", 1)?,
+                })
+            },
+        ),
+        (
+            "a power table whose template has no second variable",
+            library(&format!(
+                "{POWER_SLEW}  cell (c) {{\n{}}}",
+                powered_pin(
+                    "        rise_power (slew) {\n          index_2 ( \"0.010, 0.200\" );\n          values ( \"0.0011, 0.0019\" );\n        }\n"
+                )
+            )),
+            |src| {
+                Ok(LibertyError::MissingAttribute {
+                    group: "power_lut_template",
+                    attribute: "variable_2",
+                    span: span_of(src, "slew", 1)?,
+                })
+            },
+        ),
+        (
+            "a power table named after two templates",
+            grid("        rise_power (slew_load, slew_load) {\n          values ( \"0.0011, 0.0019\" );\n        }\n"),
+            |src| {
+                Ok(LibertyError::GroupName {
+                    group: "rise_power",
+                    span: span_of(src, "rise_power", 0)?,
+                })
+            },
+        ),
+        (
+            "too few values for the axes of a power table",
+            grid("        rise_power (slew_load) {\n          values ( \"0.0011, 0.0019\" );\n        }\n"),
+            |src| {
+                Ok(LibertyError::ValueCount {
+                    expected: 4,
+                    found: 2,
+                    span: span_of(src, "values ( \"0.0011, 0.0019\" );", 0)?,
+                })
+            },
+        ),
+        (
+            "too many values for the axes of a power table",
+            grid("        rise_power (slew_load) {\n          values ( \"0.0011, 0.0019\", \"0.0012, 0.0020\", \"0.0012, 0.0020\" );\n        }\n"),
+            |src| {
+                Ok(LibertyError::ValueCount {
+                    expected: 4,
+                    found: 6,
+                    span: span_of(src, "values ( \"0.0011, 0.0019\", \"0.0012, 0.0020\", \"0.0012, 0.0020\" );", 0)?,
+                })
+            },
+        ),
+        (
+            "a power table without values",
+            grid("        rise_power (slew_load) {\n          index_1 ( \"0.010, 0.100\" );\n        }\n"),
+            |src| {
+                Ok(LibertyError::MissingAttribute {
+                    group: "rise_power",
+                    attribute: "values",
+                    span: span_of(src, "rise_power", 0)?,
+                })
+            },
+        ),
+        (
+            "a power table value that is not a number",
+            grid("        rise_power (slew_load) {\n          values ( \"0.0011, 0.0x1\", \"0.0012, 0.0020\" );\n        }\n"),
+            |src| {
+                Ok(LibertyError::InvalidNumber {
+                    text: "0.0x1".to_owned(),
+                    span: span_of(src, "0.0x1", 0)?,
+                })
+            },
+        ),
+        (
+            "a power table value that is not finite",
+            grid("        rise_power (slew_load) {\n          values ( \"0.0011\", NaN, \"0.0012, 0.0020\" );\n        }\n"),
+            |src| {
+                Ok(LibertyError::InvalidNumber {
+                    text: "NaN".to_owned(),
+                    span: span_of(src, "NaN", 0)?,
+                })
+            },
+        ),
+        (
+            "a power table value that overflows its unit",
+            grid("        rise_power (slew_load) {\n          values ( \"1e308\", \"1e308\", \"1e308\", \"1e308\" );\n        }\n"),
+            |src| {
+                Ok(LibertyError::InvalidNumber {
+                    text: "1e308".to_owned(),
+                    span: span_of(src, "1e308", 0)?,
+                })
+            },
+        ),
+        (
+            "a power table with an axis that does not run one way",
+            grid("        rise_power (slew_load) {\n          index_1 ( \"0.010, 0.100, 0.050\" );\n          values ( \"0.0011, 0.0019\", \"0.0012, 0.0020\", \"0.0012, 0.0020\" );\n        }\n"),
+            |src| {
+                Ok(LibertyError::InvalidTable {
+                    table: "rise_power",
+                    source: NldmError::NonIncreasingAxis { axis: 1, index: 2 },
+                    span: span_of(src, "rise_power", 0)?,
+                })
+            },
+        ),
+        (
+            "the same power table twice in one group",
+            grid("        rise_power (slew_load) {\n          values ( \"0.0011, 0.0019\", \"0.0012, 0.0020\" );\n        }\n        rise_power (slew_load) {\n          values ( \"0.0011, 0.0019\", \"0.0012, 0.0020\" );\n        }\n"),
+            |src| {
+                Ok(LibertyError::DuplicateName {
+                    group: "internal_power",
+                    name: "rise_power".to_owned(),
+                    span: span_of(src, "rise_power", 1)?,
+                })
+            },
+        ),
+        // Scalar tables.
+        (
+            "a scalar table with two values",
+            grid("        power (scalar) {\n          values ( \"0.0011, 0.0019\" );\n        }\n"),
+            |src| {
+                Ok(LibertyError::ValueCount {
+                    expected: 1,
+                    found: 2,
+                    span: span_of(src, "values ( \"0.0011, 0.0019\" );", 0)?,
+                })
+            },
+        ),
+        (
+            "a scalar table without values",
+            grid("        fall_power (scalar) {\n        }\n"),
+            |src| {
+                Ok(LibertyError::MissingAttribute {
+                    group: "fall_power",
+                    attribute: "values",
+                    span: span_of(src, "fall_power", 0)?,
+                })
+            },
+        ),
+        (
+            "a scalar table whose value is not finite",
+            grid("        power (scalar) {\n          values ( NaN );\n        }\n"),
+            |src| {
+                Ok(LibertyError::InvalidNumber {
+                    text: "NaN".to_owned(),
+                    span: span_of(src, "NaN", 0)?,
+                })
+            },
+        ),
+        // Internal power groups.
+        (
+            "several related pins in an internal_power group",
+            pin("      direction : output;\n      internal_power () {\n        related_pin ( \"A\", \"B\" );\n      }\n"),
+            |src| {
+                Ok(LibertyError::AttributeForm {
+                    attribute: "related_pin",
+                    span: span_of(src, "related_pin ( \"A\", \"B\" );", 0)?,
+                })
+            },
+        ),
+        (
+            "a `when` of an internal_power group written as a list",
+            pin("      direction : output;\n      internal_power () {\n        when ( \"!A\" );\n      }\n"),
+            |src| {
+                Ok(LibertyError::AttributeForm {
+                    attribute: "when",
+                    span: span_of(src, "when ( \"!A\" );", 0)?,
+                })
+            },
+        ),
+        // Leakage.
+        (
+            "a leakage_power group without value",
+            cell("    leakage_power () {\n      when : \"A\";\n    }\n"),
+            |src| {
+                // The unit attribute `leakage_power_unit` comes first.
+                Ok(LibertyError::MissingAttribute {
+                    group: "leakage_power",
+                    attribute: "value",
+                    span: span_of(src, "leakage_power", 1)?,
+                })
+            },
+        ),
+        (
+            "a leakage value that is not finite",
+            cell("    leakage_power () {\n      value : NaN;\n    }\n"),
+            |src| {
+                Ok(LibertyError::InvalidNumber {
+                    text: "NaN".to_owned(),
+                    span: span_of(src, "NaN", 0)?,
+                })
+            },
+        ),
+        (
+            "a leakage value given twice",
+            cell("    leakage_power () {\n      value : 0.1;\n      value : 0.2;\n    }\n"),
+            |src| {
+                Ok(LibertyError::DuplicateAttribute {
+                    attribute: "value",
+                    span: span_of(src, "value : 0.2;", 0)?,
+                })
+            },
+        ),
+        (
+            "a cell leakage that is not finite",
+            cell("    cell_leakage_power : inf;\n"),
+            |src| {
+                Ok(LibertyError::InvalidNumber {
+                    text: "inf".to_owned(),
+                    span: span_of(src, "inf", 0)?,
+                })
+            },
+        ),
+        (
+            "a cell leakage in group form",
+            cell("    cell_leakage_power ( 0.2 );\n"),
+            |src| {
+                Ok(LibertyError::AttributeForm {
+                    attribute: "cell_leakage_power",
+                    span: span_of(src, "cell_leakage_power ( 0.2 );", 0)?,
+                })
+            },
+        ),
+    ];
+
+    let mut seen = std::collections::BTreeSet::new();
+    for (name, src, expected) in &cases {
+        assert!(seen.insert(*name), "two cases named {name:?}");
+        let got = load(src).err();
+        let wanted = expected(src);
+        match wanted {
+            Ok(expected) => assert_eq!(got, Some(expected), "{name}:\n{src}"),
+            Err(why) => {
+                panic!("{name}: its expected error is not well-formed ({why}); got {got:?}\n{src}")
+            }
+        }
+    }
+    assert_eq!(cases.len(), 31, "every case above ran");
+}
+
+#[test]
+fn a_missing_power_template_names_both_template_groups() -> R<()> {
+    let src = library(&format!(
+        "  cell (c) {{\n{}}}",
+        powered_pin("        rise_power (nope) {\n          values ( \"0.0017\" );\n        }\n")
+    ));
+    let error = load(&src).expect_err("no template `nope`");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "{}: {}",
+            span_of(&src, "nope", 0)?.start,
+            "no power_lut_template or lu_table_template named \"nope\", referenced by rise_power"
+        )
+    );
+    assert_eq!(error.span(), span_of(&src, "nope", 0)?);
     Ok(())
 }

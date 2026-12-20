@@ -1,13 +1,16 @@
-//! The typed model of a Liberty library: its units, timing templates, cells,
-//! pins and timing arcs with their NLDM tables.
+//! The typed model of a Liberty library: its units, timing and power
+//! templates, cells, pins, timing arcs with their NLDM tables, and power
+//! data.
 //!
 //! [`Library::from_ast`] walks the tree that [`parse`](super::parse) made and
-//! reads what a timing engine needs from it, by the published attribute
-//! definitions (Liberty User Guide: the `library`, `lu_table_template`,
-//! `cell`, `pin` and `timing` groups). Everything the model keeps is in
-//! canonical units, picoseconds and femtofarads, and each number was scaled
-//! once, as it was read. What the model does not read, such as power groups
-//! or a pin's function, is passed over without being checked.
+//! reads what a timing or a power engine needs from it, by the published
+//! attribute definitions (Liberty User Guide: the `library`,
+//! `lu_table_template`, `power_lut_template`, `cell`, `pin`, `timing`,
+//! `leakage_power` and `internal_power` groups). Everything the model keeps
+//! is in canonical units, picoseconds, femtofarads, watts and femtojoules,
+//! and each number was scaled once, as it was read. What the model does not
+//! read, such as a pin's function or a `pg_pin` group, is passed over without
+//! being checked.
 //!
 //! Nothing here panics on input. A file that lacks something the model needs,
 //! or that says something the model cannot read, gives a [`LibertyError`]
@@ -31,6 +34,8 @@ pub struct Library {
     pub units: Units,
     /// The `lu_table_template` groups, in file order.
     pub templates: Vec<TableTemplate>,
+    /// The `power_lut_template` groups, in file order.
+    pub power_templates: Vec<TableTemplate>,
     /// The `cell` groups, in file order.
     pub cells: Vec<Cell>,
 }
@@ -40,16 +45,19 @@ impl Library {
     ///
     /// The file must hold exactly one `library` group; statements beside it,
     /// such as `define ( ... ) ;`, are not looked at. The group must give all
-    /// six unit attributes, and it must give a template for every timing
-    /// table that names one.
+    /// six unit attributes and a template for every timing table that names
+    /// one. A power table that names a template must find a
+    /// `power_lut_template` of that name, or a `lu_table_template` of it;
+    /// `scalar`, the format's predefined template of one value, needs none.
+    /// Power tables support at most two axes, including template overrides.
     ///
     /// # Errors
     ///
     /// Returns a [`LibertyError`] naming the statement at fault when the file
     /// has no single library group, when a unit is missing or unknown, when a
-    /// template, cell, pin or timing arc lacks something the model reads or
-    /// says something it cannot read, or when a table's values do not fit its
-    /// axes or the NLDM evaluator rejects the table.
+    /// template, cell, pin, timing arc or power group lacks something the
+    /// model reads or says something it cannot read, or when a table's values
+    /// do not fit its axes or the NLDM evaluator rejects the table.
     ///
     /// # Examples
     ///
@@ -121,19 +129,35 @@ impl Library {
         let group = found.ok_or(LibertyError::NoLibrary { span: file.span })?;
         let name = group_name(group, "library")?.to_owned();
         let units = Units::of(group)?;
-        let templates = TableTemplate::collect(&group.items, units)?;
-        let cells = Cell::collect(&group.items, units, &templates)?;
+        let templates = ParsedTemplate::collect(&group.items, units, TIMING_TEMPLATE)?;
+        let power_templates = ParsedTemplate::collect(&group.items, units, POWER_TEMPLATE)?;
+        let cells = Cell::collect(
+            &group.items,
+            units,
+            Templates {
+                timing: &templates,
+                power: &power_templates,
+            },
+        )?;
         Ok(Self {
             name,
             units,
-            templates,
+            templates: templates.into_iter().map(|t| t.model).collect(),
+            power_templates: power_templates.into_iter().map(|t| t.model).collect(),
             cells,
         })
     }
 
-    /// The template called `name`.
+    /// The `lu_table_template` called `name`.
     pub fn template(&self, name: &str) -> Option<&TableTemplate> {
         self.templates.iter().find(|template| template.name == name)
+    }
+
+    /// The `power_lut_template` called `name`.
+    pub fn power_template(&self, name: &str) -> Option<&TableTemplate> {
+        self.power_templates
+            .iter()
+            .find(|template| template.name == name)
     }
 
     /// The cell called `name`.
@@ -198,11 +222,23 @@ fn unit(
     }
 }
 
-/// A `lu_table_template` group: the axes that the timing tables of its name
-/// share.
+/// The name of the group that templates timing tables.
+const TIMING_TEMPLATE: &str = "lu_table_template";
+
+/// The name of the group that templates power tables.
+const POWER_TEMPLATE: &str = "power_lut_template";
+
+/// The name of the power template that the format defines beforehand: one
+/// value and no axis, for a pin whose energy depends on nothing (Liberty User
+/// Guide, ch. 8, "Scalar power_lut_template Group").
+const SCALAR: &str = "scalar";
+
+/// A `lu_table_template` or `power_lut_template` group: the axes that the
+/// tables of its name share.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableTemplate {
-    /// The name in `lu_table_template ( name )`.
+    /// The name in `lu_table_template ( name )` or
+    /// `power_lut_template ( name )`.
     pub name: String,
     /// What the first axis holds.
     pub variable_1: Variable,
@@ -214,37 +250,106 @@ pub struct TableTemplate {
     pub index_2: Option<Vec<f64>>,
 }
 
-impl TableTemplate {
-    /// The templates among `items`, in file order.
-    fn collect(items: &[Item<'_>], units: Units) -> Result<Vec<Self>, LibertyError> {
+/// Keep the third-axis declaration until all power table references are resolved,
+/// including references to timing templates.
+struct ParsedTemplate {
+    model: TableTemplate,
+    third_axis: Option<Span>,
+}
+
+/// The templates of a library, by the group each was read from.
+#[derive(Clone, Copy)]
+struct Templates<'a> {
+    /// The `lu_table_template` groups.
+    timing: &'a [ParsedTemplate],
+    /// The `power_lut_template` groups.
+    power: &'a [ParsedTemplate],
+}
+
+impl<'a> Templates<'a> {
+    /// The template called `name` that a table of `kind` refers to, and the
+    /// group it was read from.
+    ///
+    /// A timing table names a `lu_table_template`. A power table names a
+    /// `power_lut_template`; when the library has none of that name, a
+    /// `lu_table_template` of it serves, the two groups having one form.
+    fn find(self, kind: TableKind, name: &str) -> Option<(&'a ParsedTemplate, &'static str)> {
+        let named = |templates: &'a [ParsedTemplate]| {
+            templates
+                .iter()
+                .find(|template| template.model.name == name)
+        };
+        if kind.is_power() {
+            named(self.power)
+                .map(|template| (template, POWER_TEMPLATE))
+                .or_else(|| named(self.timing).map(|template| (template, TIMING_TEMPLATE)))
+        } else {
+            named(self.timing).map(|template| (template, TIMING_TEMPLATE))
+        }
+    }
+}
+
+impl ParsedTemplate {
+    /// The templates among the items of the `library` group that are groups
+    /// of kind `kind`, in file order.
+    fn collect(
+        items: &[Item<'_>],
+        units: Units,
+        kind: &'static str,
+    ) -> Result<Vec<Self>, LibertyError> {
         let mut templates: Vec<Self> = Vec::new();
         for item in items {
             if let Item::Group(group) = item {
-                if group.name == "lu_table_template" {
-                    let template = Self::from_group(group, units)?;
-                    if templates.iter().any(|other| other.name == template.name) {
+                if group.name == kind {
+                    let model = TableTemplate::from_group(group, units, kind)?;
+                    if templates.iter().any(|other| other.model.name == model.name) {
                         return Err(LibertyError::DuplicateName {
-                            group: "lu_table_template",
-                            name: template.name,
+                            group: kind,
+                            name: model.name,
                             span: group.name_span,
                         });
                     }
-                    templates.push(template);
+                    templates.push(Self {
+                        model,
+                        third_axis: third_axis(&group.items),
+                    });
                 }
             }
         }
         Ok(templates)
     }
+}
 
-    fn from_group(group: &Group<'_>, units: Units) -> Result<Self, LibertyError> {
-        const GROUP: &str = "lu_table_template";
+/// The first declaration of a third axis, on a template or a table.
+fn third_axis(items: &[Item<'_>]) -> Option<Span> {
+    items.iter().find_map(|item| {
+        let name = match item {
+            Item::Attr(attr) => attr.name,
+            Item::ComplexAttr(attr) => attr.name,
+            Item::Group(_) => return None,
+        };
+        matches!(name, "variable_3" | "index_3").then(|| item.span())
+    })
+}
+
+impl TableTemplate {
+    /// Reads a template group of kind `kind`, one of the two template groups.
+    ///
+    /// The group must give `variable_1` and `index_1`, and `variable_2` and
+    /// `index_2` together or neither. The model retains the first two axes.
+    /// A power table referencing a third axis reports its declaration.
+    fn from_group(
+        group: &Group<'_>,
+        units: Units,
+        kind: &'static str,
+    ) -> Result<Self, LibertyError> {
         let at = group.name_span;
         let missing = |attribute: &'static str| LibertyError::MissingAttribute {
-            group: GROUP,
+            group: kind,
             attribute,
             span: at,
         };
-        let name = group_name(group, GROUP)?.to_owned();
+        let name = group_name(group, kind)?.to_owned();
         let variable_1 = match simple(&group.items, "variable_1")? {
             Some(attr) => variable(&attr.value)?,
             None => return Err(missing("variable_1")),
@@ -278,6 +383,14 @@ impl TableTemplate {
 pub struct Cell {
     /// The name in `cell ( name )`.
     pub name: String,
+    /// The `cell_leakage_power` attribute, in watts.
+    ///
+    /// The format takes a missing or negative value to mean the library's
+    /// `default_cell_leakage_power`. The model reads no default: it keeps
+    /// what the cell says, or nothing.
+    pub cell_leakage_power: Option<f64>,
+    /// The `leakage_power` groups of the cell, in file order.
+    pub leakage_power: Vec<LeakagePower>,
     /// The `pin` groups of the cell, in file order.
     pub pins: Vec<Pin>,
 }
@@ -287,7 +400,7 @@ impl Cell {
     fn collect(
         items: &[Item<'_>],
         units: Units,
-        templates: &[TableTemplate],
+        templates: Templates<'_>,
     ) -> Result<Vec<Self>, LibertyError> {
         let mut cells: Vec<Self> = Vec::new();
         for item in items {
@@ -311,35 +424,80 @@ impl Cell {
     fn from_group(
         group: &Group<'_>,
         units: Units,
-        templates: &[TableTemplate],
+        templates: Templates<'_>,
     ) -> Result<Self, LibertyError> {
         let mut pins: Vec<Pin> = Vec::new();
+        let mut leakage_power: Vec<LeakagePower> = Vec::new();
         for item in &group.items {
-            let Item::Group(pin) = item else {
+            let Item::Group(inner) = item else {
                 continue;
             };
-            if pin.name == "pin" {
-                let name_span = pin.name_span;
-                let pin = Pin::from_group(pin, units, templates)?;
-                if pins.iter().any(|other| other.name == pin.name) {
-                    return Err(LibertyError::DuplicateName {
-                        group: "pin",
-                        name: pin.name,
-                        span: name_span,
-                    });
+            match inner.name {
+                "pin" => {
+                    let name_span = inner.name_span;
+                    let pin = Pin::from_group(inner, units, templates)?;
+                    if pins.iter().any(|other| other.name == pin.name) {
+                        return Err(LibertyError::DuplicateName {
+                            group: "pin",
+                            name: pin.name,
+                            span: name_span,
+                        });
+                    }
+                    pins.push(pin);
                 }
-                pins.push(pin);
+                "leakage_power" => leakage_power.push(LeakagePower::from_group(inner, units)?),
+                _ => {}
             }
         }
         Ok(Self {
             name: group_name(group, "cell")?.to_owned(),
+            cell_leakage_power: optional(&group.items, "cell_leakage_power", units.power)?,
             pins,
+            leakage_power,
         })
     }
 
     /// The pin called `name`.
     pub fn pin(&self, name: &str) -> Option<&Pin> {
         self.pins.iter().find(|pin| pin.name == name)
+    }
+}
+
+/// A `leakage_power` group of a cell: what the cell leaks in the state its
+/// `when` selects.
+///
+/// The model records what the file says and fills in no default. The other
+/// attributes the format gives the group, `power_level` and `mode`, are not
+/// read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LeakagePower {
+    /// The `value` attribute, in watts.
+    pub value: f64,
+    /// The `when` attribute: the condition as written, interpreted by
+    /// nothing here.
+    pub when: Option<String>,
+    /// The `related_pg_pin` attribute.
+    pub related_pg_pin: Option<String>,
+}
+
+impl LeakagePower {
+    fn from_group(group: &Group<'_>, units: Units) -> Result<Self, LibertyError> {
+        const GROUP: &str = "leakage_power";
+        let value = match simple(&group.items, "value")? {
+            Some(attr) => number(units.power, &attr.value)?,
+            None => {
+                return Err(LibertyError::MissingAttribute {
+                    group: GROUP,
+                    attribute: "value",
+                    span: group.name_span,
+                })
+            }
+        };
+        Ok(Self {
+            value,
+            when: text(&group.items, "when")?,
+            related_pg_pin: text(&group.items, "related_pg_pin")?,
+        })
     }
 }
 
@@ -362,13 +520,15 @@ pub struct Pin {
     pub max_capacitance: Option<f64>,
     /// The `timing` groups of the pin, in file order.
     pub timing: Vec<TimingArc>,
+    /// The `internal_power` groups of the pin, in file order.
+    pub internal_power: Vec<InternalPower>,
 }
 
 impl Pin {
     fn from_group(
         group: &Group<'_>,
         units: Units,
-        templates: &[TableTemplate],
+        templates: Templates<'_>,
     ) -> Result<Self, LibertyError> {
         const GROUP: &str = "pin";
         let at = group.name_span;
@@ -380,29 +540,226 @@ impl Pin {
                 span: at,
             },
         )?;
-        let optional =
-            |attribute: &'static str, scale: Scale| match simple(&group.items, attribute)? {
-                Some(attr) => number(scale, &attr.value).map(Some),
-                None => Ok(None),
-            };
         let mut timing = Vec::new();
+        let mut internal_power = Vec::new();
         for item in &group.items {
             if let Item::Group(group) = item {
-                if group.name == "timing" {
-                    timing.push(TimingArc::from_group(group, units, templates)?);
+                match group.name {
+                    "timing" => timing.push(TimingArc::from_group(group, units, templates)?),
+                    "internal_power" => {
+                        internal_power.push(InternalPower::from_group(group, units, templates)?)
+                    }
+                    _ => {}
                 }
             }
         }
         Ok(Self {
             name,
             direction,
-            capacitance: optional("capacitance", units.capacitance)?,
-            rise_capacitance: optional("rise_capacitance", units.capacitance)?,
-            fall_capacitance: optional("fall_capacitance", units.capacitance)?,
-            max_transition: optional("max_transition", units.time)?,
-            max_capacitance: optional("max_capacitance", units.capacitance)?,
+            capacitance: optional(&group.items, "capacitance", units.capacitance)?,
+            rise_capacitance: optional(&group.items, "rise_capacitance", units.capacitance)?,
+            fall_capacitance: optional(&group.items, "fall_capacitance", units.capacitance)?,
+            max_transition: optional(&group.items, "max_transition", units.time)?,
+            max_capacitance: optional(&group.items, "max_capacitance", units.capacitance)?,
             timing,
+            internal_power,
         })
+    }
+}
+
+/// An `internal_power` group of a pin: the energy the cell consumes inside
+/// per transition at the pin.
+///
+/// The tables hold an energy per transition, in femtojoules, over the
+/// variables their templates name. As with a [`TimingArc`], the model records
+/// what the file says and fills in no default: every attribute and every
+/// table is optional, and the other attributes the format gives the group are
+/// not read.
+///
+/// # Examples
+///
+/// ```
+/// use chronos::liberty::{parse, Library, PowerTable};
+///
+/// let src = r#"
+///   library (demo) {
+///     time_unit : "1ns";
+///     capacitive_load_unit (1, pf);
+///     voltage_unit : "1V";
+///     current_unit : "1mA";
+///     pulling_resistance_unit (1, kohm);
+///     leakage_power_unit : "nW";
+///     power_lut_template (p) {
+///       variable_1 : input_transition_time;
+///       variable_2 : total_output_net_capacitance;
+///       index_1 ("0.010, 0.100");
+///       index_2 ("0.010, 0.200");
+///     }
+///     cell (inv) {
+///       cell_leakage_power : 0.42;
+///       pin (A) { direction : input; capacitance : 0.002; }
+///       pin (Y) {
+///         direction : output;
+///         internal_power () {
+///           related_pin : "A";
+///           rise_power (p) {
+///             values ("0.0011, 0.0019", "0.0012, 0.0020");
+///           }
+///           fall_power (scalar) { values ("0.0017"); }
+///         }
+///       }
+///     }
+///   }
+/// "#;
+///
+/// let library = Library::from_ast(&parse(src)?)?;
+/// let inv = library.cell("inv").expect("the library has the cell");
+/// // 0.42 nW of leakage.
+/// assert_eq!(inv.cell_leakage_power, Some(4.2e-10));
+///
+/// let power = &inv.pin("Y").expect("the cell has the pin").internal_power[0];
+/// // The pJ of a 1 V, 1 pF library are 1000 fJ each.
+/// let PowerTable::Table(rise) = power.rise_power.as_ref().expect("a rise_power") else {
+///     panic!("rise_power is a table over two variables")
+/// };
+/// assert_eq!(rise.eval(100.0, 200.0), 2.0);
+/// assert_eq!(power.fall_power.as_ref().expect("a fall_power").eval(0.0, 0.0), 1.7);
+/// # Ok::<(), chronos::liberty::LibertyError>(())
+/// ```
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct InternalPower {
+    /// The `related_pin` attribute, as written: one pin, or a list of pins.
+    pub related_pin: Option<String>,
+    /// The `related_pg_pin` attribute.
+    pub related_pg_pin: Option<String>,
+    /// The `when` attribute: the condition as written, interpreted by
+    /// nothing here.
+    pub when: Option<String>,
+    /// The `rise_power` table: the energy of a rising transition at the pin.
+    pub rise_power: Option<PowerTable>,
+    /// The `fall_power` table: the energy of a falling transition.
+    pub fall_power: Option<PowerTable>,
+    /// The `power` table, for a pin whose two transitions consume the same
+    /// energy.
+    pub power: Option<PowerTable>,
+}
+
+impl InternalPower {
+    fn from_group(
+        group: &Group<'_>,
+        units: Units,
+        templates: Templates<'_>,
+    ) -> Result<Self, LibertyError> {
+        let mut power = Self {
+            related_pin: related_pin(&group.items)?,
+            related_pg_pin: text(&group.items, "related_pg_pin")?,
+            when: text(&group.items, "when")?,
+            ..Self::default()
+        };
+        for item in &group.items {
+            let Item::Group(table) = item else {
+                continue;
+            };
+            let Some(TableKind::Power(kind)) = TableKind::from_name(table.name) else {
+                continue;
+            };
+            let slot = match kind {
+                PowerTableKind::Rise => &mut power.rise_power,
+                PowerTableKind::Fall => &mut power.fall_power,
+                PowerTableKind::Both => &mut power.power,
+            };
+            if slot.is_some() {
+                return Err(LibertyError::DuplicateName {
+                    group: "internal_power",
+                    name: kind.name().to_owned(),
+                    span: table.name_span,
+                });
+            }
+            *slot = Some(PowerTable::from_group(table, kind, units, templates)?);
+        }
+        Ok(power)
+    }
+}
+
+/// A table of an [`InternalPower`] group: the energy, in femtojoules, of one
+/// transition at the pin.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PowerTable {
+    /// The one value of a table that names the predefined `scalar` template.
+    /// An explicit `index_1` with one finite point also reads as a scalar.
+    Scalar(f64),
+    /// A table over one or two variables.
+    Table(Table),
+}
+
+impl PowerTable {
+    /// Reads a power table group, `kind` saying which of the three it is.
+    fn from_group(
+        group: &Group<'_>,
+        kind: PowerTableKind,
+        units: Units,
+        templates: Templates<'_>,
+    ) -> Result<Self, LibertyError> {
+        let kind = TableKind::Power(kind);
+        let reference = reference(group, kind)?;
+        if let Some(span) = third_axis(&group.items) {
+            return Err(LibertyError::ThirdPowerAxis { span });
+        }
+        if reference.unquoted() == SCALAR {
+            return Self::scalar(group, kind, units);
+        }
+        Ok(Self::Table(Table::from_reference(
+            group, reference, kind, units, templates,
+        )?))
+    }
+
+    /// Reads one scalar value. An explicit singleton `index_1` still
+    /// denotes just one point and has no axis unit to scale.
+    fn scalar(group: &Group<'_>, kind: TableKind, units: Units) -> Result<Self, LibertyError> {
+        if let Some(index) = complex(&group.items, "index_1")? {
+            if numbers(Scale::IDENTITY, index)?.len() != 1 {
+                return Err(LibertyError::ScalarPowerIndex { span: index.span });
+            }
+        }
+        if let Some(index) = complex(&group.items, "index_2")? {
+            return Err(LibertyError::ScalarPowerIndex { span: index.span });
+        }
+        let values = complex(&group.items, "values")?.ok_or(LibertyError::MissingAttribute {
+            group: kind.name(),
+            attribute: "values",
+            span: group.name_span,
+        })?;
+        let span = values.span;
+        let values = numbers(units.energy(), values)?;
+        match values[..] {
+            [value] => Ok(Self::Scalar(value)),
+            _ => Err(LibertyError::ValueCount {
+                expected: 1,
+                found: values.len(),
+                span,
+            }),
+        }
+    }
+
+    /// The NLDM table, or `None` for the one value of a `scalar` table.
+    pub fn table(&self) -> Option<&Table> {
+        match self {
+            Self::Scalar(_) => None,
+            Self::Table(table) => Some(table),
+        }
+    }
+
+    /// The energy at `x` along the first axis and `y` along the second, both
+    /// in canonical units.
+    ///
+    /// A one-dimensional table reads `x` alone, and a `scalar` table reads
+    /// neither. Between axis points the value is interpolated and beyond them
+    /// extrapolated, as [`Table::eval`] does.
+    pub fn eval(&self, x: f64, y: f64) -> f64 {
+        match self {
+            Self::Scalar(value) => *value,
+            Self::Table(table) => table.eval(x, y),
+        }
     }
 }
 
@@ -437,7 +794,7 @@ impl TimingArc {
     fn from_group(
         group: &Group<'_>,
         units: Units,
-        templates: &[TableTemplate],
+        templates: Templates<'_>,
     ) -> Result<Self, LibertyError> {
         let mut arc = Self {
             related_pin: related_pin(&group.items)?,
@@ -449,16 +806,16 @@ impl TimingArc {
             let Item::Group(table) = item else {
                 continue;
             };
-            let Some(kind) = TableKind::from_name(table.name) else {
+            let Some(TableKind::Timing(kind)) = TableKind::from_name(table.name) else {
                 continue;
             };
             let slot = match kind {
-                TableKind::CellRise => &mut arc.cell_rise,
-                TableKind::CellFall => &mut arc.cell_fall,
-                TableKind::RiseTransition => &mut arc.rise_transition,
-                TableKind::FallTransition => &mut arc.fall_transition,
-                TableKind::RiseConstraint => &mut arc.rise_constraint,
-                TableKind::FallConstraint => &mut arc.fall_constraint,
+                TimingTable::CellRise => &mut arc.cell_rise,
+                TimingTable::CellFall => &mut arc.cell_fall,
+                TimingTable::RiseTransition => &mut arc.rise_transition,
+                TimingTable::FallTransition => &mut arc.fall_transition,
+                TimingTable::RiseConstraint => &mut arc.rise_constraint,
+                TimingTable::FallConstraint => &mut arc.fall_constraint,
             };
             if slot.is_some() {
                 return Err(LibertyError::DuplicateName {
@@ -467,7 +824,12 @@ impl TimingArc {
                     span: table.name_span,
                 });
             }
-            *slot = Some(Table::from_group(table, kind, units, templates)?);
+            *slot = Some(Table::from_group(
+                table,
+                TableKind::Timing(kind),
+                units,
+                templates,
+            )?);
         }
         Ok(arc)
     }
@@ -488,8 +850,47 @@ fn related_pin(items: &[Item<'_>]) -> Result<Option<String>, LibertyError> {
     }
 }
 
-/// An NLDM table of a timing arc, in canonical units, with the variables its
-/// axes hold.
+/// The template a table group names: its one argument, or the table's own
+/// name when it gives none.
+fn reference<'a>(group: &Group<'a>, kind: TableKind) -> Result<Value<'a>, LibertyError> {
+    if group.args.len() > 1 {
+        return Err(LibertyError::GroupName {
+            group: kind.name(),
+            span: group.name_span,
+        });
+    }
+    Ok(match group.args.first() {
+        Some(name) => *name,
+        None => Value {
+            kind: ValueKind::Word,
+            text: group.name,
+            span: group.name_span,
+        },
+    })
+}
+
+/// The simple attribute called `name`, as written without its quotes, when
+/// the group gives it.
+fn text(items: &[Item<'_>], name: &'static str) -> Result<Option<String>, LibertyError> {
+    Ok(simple(items, name)?.map(|attr| attr.value.unquoted().to_owned()))
+}
+
+/// The simple attribute called `name` as a number in canonical units, when
+/// the group gives it.
+fn optional(
+    items: &[Item<'_>],
+    name: &'static str,
+    scale: Scale,
+) -> Result<Option<f64>, LibertyError> {
+    match simple(items, name)? {
+        Some(attr) => number(scale, &attr.value).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// An NLDM table of a timing arc or of an [`InternalPower`] group, in
+/// canonical units, picoseconds or femtojoules, with the variables its axes
+/// hold.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Table {
     /// A table over one variable.
@@ -511,36 +912,39 @@ pub enum Table {
 }
 
 impl Table {
-    /// Reads a timing table group, `kind` saying which of the six it is.
+    /// Reads a table group, `kind` saying which table it is.
     fn from_group(
         group: &Group<'_>,
         kind: TableKind,
         units: Units,
-        templates: &[TableTemplate],
+        templates: Templates<'_>,
     ) -> Result<Self, LibertyError> {
-        if group.args.len() > 1 {
-            return Err(LibertyError::GroupName {
-                group: kind.name(),
-                span: group.name_span,
-            });
-        }
-        // A table that names no template refers to the template of its own name.
-        let reference = match group.args.first() {
-            Some(name) => *name,
-            None => Value {
-                kind: ValueKind::Word,
-                text: group.name,
-                span: group.name_span,
-            },
-        };
-        let template = templates
-            .iter()
-            .find(|template| template.name == reference.unquoted())
-            .ok_or_else(|| LibertyError::MissingTemplate {
-                template: reference.unquoted().to_owned(),
-                table: kind.name(),
-                span: reference.span,
+        Self::from_reference(group, reference(group, kind)?, kind, units, templates)
+    }
+
+    /// Reads a table group that names the template `reference`: its argument,
+    /// or its own name when it gives none.
+    fn from_reference(
+        group: &Group<'_>,
+        reference: Value<'_>,
+        kind: TableKind,
+        units: Units,
+        templates: Templates<'_>,
+    ) -> Result<Self, LibertyError> {
+        let (parsed, template_group) =
+            templates.find(kind, reference.unquoted()).ok_or_else(|| {
+                LibertyError::MissingTemplate {
+                    template: reference.unquoted().to_owned(),
+                    table: kind.name(),
+                    span: reference.span,
+                }
             })?;
+        if kind.is_power() {
+            if let Some(span) = parsed.third_axis {
+                return Err(LibertyError::ThirdPowerAxis { span });
+            }
+        }
+        let template = &parsed.model;
         let at = group.name_span;
         let index_1 = match complex(&group.items, "index_1")? {
             Some(attr) => numbers(units.scale(template.variable_1.quantity()), attr)?,
@@ -554,7 +958,7 @@ impl Table {
             (None, variable) => (template.index_2.clone(), variable),
             (Some(_), None) => {
                 return Err(LibertyError::MissingAttribute {
-                    group: "lu_table_template",
+                    group: template_group,
                     attribute: "variable_2",
                     span: reference.span,
                 })
@@ -570,7 +974,7 @@ impl Table {
             name: at,
             values: values.span,
         };
-        let values = numbers(units.time, values)?;
+        let values = numbers(kind.scale(units), values)?;
         match (index_2, variable_2) {
             (None, _) => Self::one(template.variable_1, index_1, values, at),
             (Some(index_2), Some(variable_2)) => Self::two(
@@ -582,7 +986,7 @@ impl Table {
                 at,
             ),
             (Some(_), None) => Err(LibertyError::MissingAttribute {
-                group: "lu_table_template",
+                group: template_group,
                 attribute: "variable_2",
                 span: reference.span,
             }),
@@ -694,7 +1098,7 @@ impl Table {
 
 /// Which of a timing arc's six tables a group holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TableKind {
+enum TimingTable {
     CellRise,
     CellFall,
     RiseTransition,
@@ -703,8 +1107,8 @@ enum TableKind {
     FallConstraint,
 }
 
-impl TableKind {
-    /// The kind of table that a group of the `timing` group named `name` is.
+impl TimingTable {
+    /// The timing table that a group named `name` holds.
     fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "cell_rise" => Self::CellRise,
@@ -729,7 +1133,88 @@ impl TableKind {
     }
 }
 
+/// Which of an `internal_power` group's three tables a group holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PowerTableKind {
+    /// `rise_power`: the energy of a rising transition at the pin.
+    Rise,
+    /// `fall_power`: the energy of a falling transition at the pin.
+    Fall,
+    /// `power`: the energy of either transition, for a pin whose two
+    /// transitions consume the same.
+    Both,
+}
+
+impl PowerTableKind {
+    /// The power table that a group named `name` holds.
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "rise_power" => Self::Rise,
+            "fall_power" => Self::Fall,
+            "power" => Self::Both,
+            _ => return None,
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Rise => "rise_power",
+            Self::Fall => "fall_power",
+            Self::Both => "power",
+        }
+    }
+}
+
+/// What a table group holds, which decides the group of the template it names
+/// and the unit of its values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableKind {
+    /// A table of a timing arc, which names a `lu_table_template` and holds
+    /// picoseconds.
+    Timing(TimingTable),
+    /// A table of an `internal_power` group, which names a
+    /// `power_lut_template` and holds femtojoules.
+    Power(PowerTableKind),
+}
+
+impl TableKind {
+    /// The table that a group named `name` holds, of a timing arc or of an
+    /// `internal_power` group.
+    fn from_name(name: &str) -> Option<Self> {
+        TimingTable::from_name(name)
+            .map(Self::Timing)
+            .or_else(|| PowerTableKind::from_name(name).map(Self::Power))
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Timing(table) => table.name(),
+            Self::Power(table) => table.name(),
+        }
+    }
+
+    /// Whether the table is one of an `internal_power` group's.
+    fn is_power(self) -> bool {
+        matches!(self, Self::Power(_))
+    }
+
+    /// The scale of the table's values: time for a timing table, energy for
+    /// a power table.
+    fn scale(self, units: Units) -> Scale {
+        if self.is_power() {
+            units.energy()
+        } else {
+            units.time
+        }
+    }
+}
+
 /// What a table axis holds, which decides the unit its points are written in.
+///
+/// The first four are names a `lu_table_template` uses (Liberty User Guide,
+/// ch. 7, "lu_table_template Group") and the last two those a
+/// `power_lut_template` uses (ch. 8, "power_lut_template Group"). The reader
+/// takes any of them in a template of either kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Variable {
     /// The transition at the input of the arc.
@@ -740,6 +1225,12 @@ pub enum Variable {
     ConstrainedPinTransition,
     /// The transition at the related pin of a setup or hold check.
     RelatedPinTransition,
+    /// The transition at the related pin of the arc, or at the pin the
+    /// `internal_power` group sits on, as a `power_lut_template` names it.
+    InputTransitionTime,
+    /// The load of the net of the output that the `internal_power` group's
+    /// `equal_or_opposite_output` names, as a `power_lut_template` names it.
+    EqualOrOppositeOutputNetCapacitance,
 }
 
 impl Variable {
@@ -750,6 +1241,8 @@ impl Variable {
             "total_output_net_capacitance" => Self::TotalOutputNetCapacitance,
             "constrained_pin_transition" => Self::ConstrainedPinTransition,
             "related_pin_transition" => Self::RelatedPinTransition,
+            "input_transition_time" => Self::InputTransitionTime,
+            "equal_or_opposite_output_net_capacitance" => Self::EqualOrOppositeOutputNetCapacitance,
             _ => return None,
         })
     }
@@ -759,8 +1252,11 @@ impl Variable {
         match self {
             Self::InputNetTransition
             | Self::ConstrainedPinTransition
-            | Self::RelatedPinTransition => Quantity::Time,
-            Self::TotalOutputNetCapacitance => Quantity::Capacitance,
+            | Self::RelatedPinTransition
+            | Self::InputTransitionTime => Quantity::Time,
+            Self::TotalOutputNetCapacitance | Self::EqualOrOppositeOutputNetCapacitance => {
+                Quantity::Capacitance
+            }
         }
     }
 }
@@ -931,8 +1427,8 @@ pub enum LibertyError {
         /// The name of the second group.
         span: Span,
     },
-    /// A group that takes one name without exactly one, or a timing table
-    /// that names more than one template.
+    /// A group that takes one name without exactly one, or a table that
+    /// names more than one template.
     GroupName {
         /// The kind of group.
         group: &'static str,
@@ -1005,7 +1501,7 @@ pub enum LibertyError {
         span: Span,
     },
     /// Two groups of one kind with one name, where the names must differ, or
-    /// one of a timing arc's tables twice.
+    /// one of a timing arc's or of an `internal_power` group's tables twice.
     DuplicateName {
         /// The kind of group.
         group: &'static str,
@@ -1014,7 +1510,9 @@ pub enum LibertyError {
         /// The name of the second group.
         span: Span,
     },
-    /// A timing table that refers to no template of the library.
+    /// A table that refers to no template of the library: no
+    /// `lu_table_template` for a timing table, and no `power_lut_template`
+    /// nor `lu_table_template` for a power table.
     MissingTemplate {
         /// The template name as written, or the table's own name when the
         /// table gives none.
@@ -1022,6 +1520,16 @@ pub enum LibertyError {
         /// The name of the table that refers to it.
         table: &'static str,
         /// The template name, or the name of the table.
+        span: Span,
+    },
+    /// A power table declares or inherits an unsupported third axis.
+    ThirdPowerAxis {
+        /// The third variable or index declaration.
+        span: Span,
+    },
+    /// A scalar power table gives indices incompatible with a single point.
+    ScalarPowerIndex {
+        /// The index declaration.
         span: Span,
     },
     /// A table with another number of values than its axes have points.
@@ -1063,6 +1571,8 @@ impl LibertyError {
             | Self::DuplicateAttribute { span, .. }
             | Self::DuplicateName { span, .. }
             | Self::MissingTemplate { span, .. }
+            | Self::ThirdPowerAxis { span }
+            | Self::ScalarPowerIndex { span }
             | Self::ValueCount { span, .. }
             | Self::InvalidTable { span, .. } => *span,
         }
@@ -1110,10 +1620,19 @@ impl fmt::Display for LibertyError {
             }
             Self::MissingTemplate {
                 template, table, ..
-            } => write!(
-                f,
-                "no lu_table_template named {template:?}, referenced by {table}"
-            ),
+            } => {
+                // A power table may name a template of either group.
+                let groups = if TableKind::from_name(table).is_some_and(TableKind::is_power) {
+                    "power_lut_template or lu_table_template"
+                } else {
+                    TIMING_TEMPLATE
+                };
+                write!(f, "no {groups} named {template:?}, referenced by {table}")
+            }
+            Self::ThirdPowerAxis { .. } => f.write_str("power tables support at most two axes"),
+            Self::ScalarPowerIndex { .. } => {
+                f.write_str("a scalar power table allows only an optional index_1 with one point")
+            }
             Self::ValueCount {
                 expected, found, ..
             } => write!(f, "{expected} values needed for the axes, found {found}"),
@@ -1361,7 +1880,7 @@ fn reverse_rows(values: &mut Vec<f64>, width: usize) {
 
 /// Where a table is in the file, for the errors it can give.
 struct TableAt {
-    /// Which of a timing arc's tables it is.
+    /// Which table it is.
     kind: TableKind,
     /// The name of the table group.
     name: Span,
