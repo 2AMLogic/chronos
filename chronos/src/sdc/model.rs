@@ -208,6 +208,12 @@ pub struct Path {
     pub to: Option<Selector>,
 }
 
+impl Path {
+    pub(super) fn has_selector(&self) -> bool {
+        self.from.is_some() || !self.through.is_empty() || self.to.is_some()
+    }
+}
+
 /// The timing checks an exception applies to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Checks {
@@ -590,7 +596,8 @@ impl<'n> Constraints<'n> {
     ///
     /// # Errors
     ///
-    /// Returns [`SdcErrorKind::UnknownClock`] for a clock that is not
+    /// Returns [`SdcErrorKind::MissingPathSelector`] for a path with no
+    /// selectors, [`SdcErrorKind::UnknownClock`] for a clock that is not
     /// defined, [`SdcErrorKind::UnknownNet`], [`SdcErrorKind::UnknownCell`]
     /// or [`SdcErrorKind::UnknownPin`] for an object the netlist does not
     /// have.
@@ -649,10 +656,11 @@ impl<'n> Constraints<'n> {
         Ok(())
     }
 
-    /// Whether every object that `path` names is a net bit of the netlist,
-    /// a clock defined so far, an instance of the netlist or a connection of
-    /// one.
+    /// A path needs at least one selector. Each object it names must exist.
     fn check_path(&self, path: &Path) -> Result<(), SdcErrorKind> {
+        if !path.has_selector() {
+            return Err(SdcErrorKind::MissingPathSelector);
+        }
         path.from
             .iter()
             .chain(&path.through)

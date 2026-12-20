@@ -2012,6 +2012,62 @@ set_false_path -from [get_ports clk] -through [get_nets {n1 n2}] -to [all_output
 }
 
 #[test]
+fn pin_queries_resolve_slashes_in_linked_names() -> R<()> {
+    let library = library(
+        r#"library (u) {
+            time_unit : "1ps"; capacitive_load_unit (1, ff); voltage_unit : "1V";
+            current_unit : "1mA"; pulling_resistance_unit (1, kohm); leakage_power_unit : "1nW";
+            cell (INV) {
+                pin (A) { direction : input; }
+                pin ("in/B") { direction : input; }
+                pin (ZN) { direction : output; }
+            }
+        }"#,
+    )?;
+    let netlist = linked(
+        r"module m(input a, output y);
+            INV \blk/u1 (.A(a), .ZN(y));
+            INV blk (.\in/B (a));
+        endmodule",
+        &library,
+    )?;
+    let sdc = parse_sdc(
+        "set_false_path -from [get_cells {blk/u1}] -to [get_pins {blk/u1/A blk/in/B}]",
+        &netlist,
+        &library,
+    )?;
+    assert_eq!(
+        sdc.exceptions,
+        [false_path(path(
+            Some(selector(cells(&[0]))),
+            vec![],
+            Some(selector(pins(&[(0, 0), (1, 0)]))),
+        ))]
+    );
+    refused_command(
+        &netlist,
+        &library,
+        "set_false_path -to [get_pins {blk/u1/missing}]",
+        SdcErrorKind::UnknownPin {
+            name: "blk/u1/missing".to_owned(),
+        },
+        "blk/u1/missing",
+        0,
+    )?;
+    refused_command(
+        &netlist,
+        &library,
+        "set_false_path -to [get_pins {other/u1/A}]",
+        SdcErrorKind::UnknownCell {
+            name: "other/u1".to_owned(),
+        },
+        "other/u1",
+        0,
+    )?;
+    Ok(())
+}
+
+#[test]
 fn unknown_pins_and_cells_are_errors_at_their_names() -> R<()> {
     let library = stdcells()?;
     let netlist = chain("inv_chain", &library)?;
@@ -2619,6 +2675,46 @@ fn invalid_exceptions_are_errors_at_the_point_of_trouble() -> R<()> {
         );
         assert_eq!(error.span, end(&full), "{src:?}: {error}");
     }
+    Ok(())
+}
+
+#[test]
+fn exception_builders_require_a_selector() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("inv_chain", &library)?;
+    let mut sdc = Constraints::new(&netlist);
+    // A selector can be present even when its collection is empty.
+    sdc.set_false_path(FalsePath {
+        path: path(None, vec![selector(cells(&[]))], None),
+        checks: Checks::Hold,
+        edge: None,
+    })?;
+    let original = sdc.exceptions.clone();
+    let missing = path(None, vec![], None);
+    let bound = PathDelayBound {
+        path: missing.clone(),
+        edge: None,
+        value: 1.0,
+    };
+    for result in [
+        sdc.set_false_path(FalsePath {
+            path: missing.clone(),
+            checks: Checks::Both,
+            edge: None,
+        }),
+        sdc.set_multicycle_path(MulticyclePath {
+            path: missing,
+            checks: Checks::Both,
+            edge: None,
+            reference: None,
+            multiplier: 2,
+        }),
+        sdc.set_max_delay(bound.clone()),
+        sdc.set_min_delay(bound),
+    ] {
+        assert_eq!(result, Err(SdcErrorKind::MissingPathSelector));
+    }
+    assert_eq!(sdc.exceptions, original);
     Ok(())
 }
 

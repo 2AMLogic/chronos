@@ -214,6 +214,8 @@ pub enum SdcErrorKind {
         /// The name, as written.
         name: String,
     },
+    /// A timing exception has no start, through or end selector.
+    MissingPathSelector,
     /// A net bit that is not a port, where a port is needed.
     NotAPort {
         /// The net bit.
@@ -300,6 +302,7 @@ impl fmt::Display for SdcErrorKind {
             Self::UnknownClock { name } => write!(f, "no clock {name:?}"),
             Self::UnknownCell { name } => write!(f, "no cell {name:?} in the netlist"),
             Self::UnknownPin { name } => write!(f, "no pin {name:?} in the netlist"),
+            Self::MissingPathSelector => write!(f, "a timing exception needs a path selector"),
             Self::NotAPort { name } => write!(f, "{name:?} is not a port"),
             Self::NotAnInput { port } => write!(f, "port {port:?} is not an input"),
             Self::NotAnOutput { port } => write!(f, "port {port:?} is not an output"),

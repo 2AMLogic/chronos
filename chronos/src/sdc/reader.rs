@@ -326,40 +326,42 @@ impl<'a, 'n> Reader<'a, 'n> {
     /// of the connection among its `pins`.
     fn pins(&self, args: &[Token<'a>], close: Token<'a>) -> Result<Vec<Terminal>, SdcError> {
         named(args, close, "a pin name, such as u1/A", |name, token| {
-            let unknown_pin = || {
-                SdcError::new(
-                    within(self.src, token, name),
-                    SdcErrorKind::UnknownPin {
-                        name: name.trim_end().to_owned(),
-                    },
-                )
-            };
-            let Some((instance, pin)) = name
-                .split_once('/')
-                .filter(|(instance, _)| !instance.is_empty())
-            else {
-                return Err(unknown_pin());
-            };
-            let Some((at, cell)) = self
-                .netlist
-                .instances
-                .iter()
-                .enumerate()
-                .find(|(_, cell)| cell.name == instance)
-            else {
-                return Err(SdcError::new(
+            // Both linked names can contain '/'. Try each boundary, retaining
+            // the original first-slash interpretation when it names a pin.
+            let mut known_cell = false;
+            for (slash, _) in name.match_indices('/') {
+                let Some((instance, cell)) = self
+                    .netlist
+                    .instances
+                    .iter()
+                    .enumerate()
+                    .find(|(_, cell)| cell.name == name[..slash])
+                else {
+                    continue;
+                };
+                known_cell = true;
+                if let Some(pin) = cell
+                    .pins
+                    .iter()
+                    .position(|connection| connection.pin.name == name[slash + 1..])
+                {
+                    return Ok(Terminal::Pin { instance, pin });
+                }
+            }
+            match name.rsplit_once('/') {
+                Some((instance, _)) if !known_cell && !instance.is_empty() => Err(SdcError::new(
                     piece(self.src, token, name, 0, instance.len()),
                     SdcErrorKind::UnknownCell {
                         name: instance.to_owned(),
                     },
-                ));
-            };
-            let pin = cell
-                .pins
-                .iter()
-                .position(|connection| connection.pin.name == pin)
-                .ok_or_else(unknown_pin)?;
-            Ok(Terminal::Pin { instance: at, pin })
+                )),
+                _ => Err(SdcError::new(
+                    within(self.src, token, name),
+                    SdcErrorKind::UnknownPin {
+                        name: name.trim_end().to_owned(),
+                    },
+                )),
+            }
         })
     }
 
@@ -833,18 +835,17 @@ impl<'a, 'n> Reader<'a, 'n> {
                 }
             }
         }
-        // A command that names no path is an error where it ended.
-        if from.is_none() && to.is_none() && through.is_empty() {
-            return Err(unexpected(
-                "a path selector, such as -from, -through or -to",
-                end,
-            ));
-        }
         let path = Path {
             from: from.map(|(_, selector)| selector),
             through,
             to: to.map(|(_, selector)| selector),
         };
+        if !path.has_selector() {
+            return Err(unexpected(
+                "a path selector, such as -from, -through or -to",
+                end,
+            ));
+        }
         let edge = match edges.as_slice() {
             [edge] => Some(*edge),
             _ => None,
@@ -917,7 +918,7 @@ fn constrain_span(
 /// are separated by white space, except that a name which starts with a
 /// backslash, an escaped identifier, takes the one white space character
 /// after it as its own, since that is what ends such an identifier in
-/// Verilog and [`BitNet::name`] keeps it.
+/// Verilog and [`BitNet::name`](crate::netlist::BitNet::name) keeps it.
 fn names(text: &str) -> Vec<&str> {
     let mut names = Vec::new();
     let mut rest = text;
