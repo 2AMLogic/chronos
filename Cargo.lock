@@ -10,6 +10,7 @@ version = "0.0.0"
 name = "chronos-harness"
 version = "0.0.0"
 dependencies = [
+ "chronos",
  "serde",
  "serde_json",
 ]

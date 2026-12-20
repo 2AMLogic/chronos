@@ -4,7 +4,8 @@
 //! The harness computes no timing of its own. It holds:
 //!
 //! - [`report`]: the JSON timing report schema shared by the engine, the
-//!   golden expectations and the oracle.
+//!   golden expectations and the oracle, with the conversion of a
+//!   `chronos::sta` result into it.
 //! - [`compare`]: a tolerance-based comparison of two reports.
 //! - [`opensta`]: a black-box adapter that runs OpenSTA's `sta` executable on
 //!   a design as a separate process and parses its text report into the same

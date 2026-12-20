@@ -10,6 +10,7 @@
 //! report always produces the same JSON text. Times are picoseconds and
 //! capacitances femtofarads, whatever units the source used.
 
+use chronos::sta;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -244,6 +245,29 @@ impl TimingReport {
         }
     }
 
+    /// Builds the report of a combinational analysis of `chronos::sta`: the
+    /// clocks from its constraints, and every path of its result with the
+    /// external delay of the endpoint as its only adjustment. The endpoints
+    /// and the slack totals are derived by [`TimingReport::from_paths`].
+    pub fn from_sta(
+        design: impl Into<String>,
+        constraints: &sta::TimingConstraints,
+        result: &sta::TimingResult,
+    ) -> Self {
+        let clocks = constraints
+            .clocks
+            .iter()
+            .map(|(name, clock)| Clock {
+                name: name.clone(),
+                period_ps: clock.period,
+                waveform_ps: clock.waveform.clone(),
+                sources: Vec::new(),
+            })
+            .collect();
+        let paths = result.paths.iter().map(sta_path).collect();
+        Self::from_paths(design, clocks, paths)
+    }
+
     /// Checks that the report agrees with itself: one path per endpoint, the
     /// slack totals recomputed from the endpoints, and every path slack equal
     /// to what its arrival and required times imply.
@@ -324,6 +348,45 @@ impl TimingReport {
 
 fn close(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-6
+}
+
+/// One path of a `chronos::sta` result as the report states it.
+fn sta_path(path: &sta::Path) -> PathReport {
+    let analysis = match path.analysis {
+        sta::Analysis::Min => Analysis::Min,
+        sta::Analysis::Max => Analysis::Max,
+    };
+    let transition = |edge| match edge {
+        sta::Transition::Rise => Transition::Rise,
+        sta::Transition::Fall => Transition::Fall,
+    };
+    PathReport {
+        analysis,
+        startpoint: path.startpoint.clone(),
+        endpoint: path.endpoint.clone(),
+        clock: path.clock.clone(),
+        slack_ps: path.slack,
+        arrival_ps: path.arrival,
+        required_ps: path.required,
+        points: path
+            .points
+            .iter()
+            .map(|point| PathPoint {
+                pin: point.pin.clone(),
+                transition: transition(point.transition),
+                arrival_ps: point.arrival,
+                delay_ps: point.delay,
+                slew_ps: Some(point.slew),
+                cap_ff: point.cap,
+                fanout: point.fanout,
+            })
+            .collect(),
+        capture_points: Vec::new(),
+        adjustments: vec![Adjustment {
+            label: "output external delay".to_string(),
+            delay_ps: -path.output_delay,
+        }],
+    }
 }
 
 /// The worst (capped at zero) and the total negative slack in ps.
