@@ -165,6 +165,131 @@ pub struct PortConstraints {
     pub input_transition: RiseFall<MinMax<f64>>,
 }
 
+/// The objects a query names, resolved at once against the netlist the
+/// constraints belong to or against the clocks defined so far.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathObjects {
+    /// Net bits, each once, in the order the query names them: what
+    /// `get_ports` and `get_nets` name.
+    Nets(Vec<NetId>),
+    /// Clocks by name, each once, in the order the query names them: what
+    /// `get_clocks` names.
+    Clocks(Vec<String>),
+    /// Instances, each once, by their index in [`Netlist::instances`]: what
+    /// `get_cells` names.
+    Cells(Vec<usize>),
+    /// Connections of instances, each once, as [`Terminal::Pin`]: what
+    /// `get_pins` names by the instance and by the connection.
+    Pins(Vec<Terminal>),
+}
+
+/// One `-from`, `-through` or `-to` of a timing exception: the objects it
+/// names and the edge its flag qualifies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selector {
+    /// The objects the query named.
+    pub objects: PathObjects,
+    /// The edge of `-rise_from`, `-rise_through` and `-rise_to`, or of their
+    /// `-fall_` forms; `None` for the flag that names no edge.
+    pub edge: Option<Edge>,
+}
+
+/// The paths a timing exception applies to: where they start, what they pass
+/// through and where they end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Path {
+    /// `-from`, `-rise_from` or `-fall_from`.
+    pub from: Option<Selector>,
+    /// Each `-through`, `-rise_through` or `-fall_through`, in the order the
+    /// command writes them: a path passes through the first of them, then the
+    /// second, and so on.
+    pub through: Vec<Selector>,
+    /// `-to`, `-rise_to` or `-fall_to`.
+    pub to: Option<Selector>,
+}
+
+impl Path {
+    pub(super) fn has_selector(&self) -> bool {
+        self.from.is_some() || !self.through.is_empty() || self.to.is_some()
+    }
+}
+
+/// The timing checks an exception applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Checks {
+    /// The setup check alone, which `-setup` names.
+    Setup,
+    /// The hold check alone, which `-hold` names.
+    Hold,
+    /// Both checks: neither flag, or both.
+    Both,
+}
+
+/// The clock a multicycle path counts its cycles from, as `-start` and
+/// `-end` name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reference {
+    /// The clock where the path starts: `-start`.
+    Start,
+    /// The clock where the path ends: `-end`.
+    End,
+}
+
+/// `set_false_path`: the paths are not timed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FalsePath {
+    /// The paths.
+    pub path: Path,
+    /// The checks that are not made on the paths: `-setup`, `-hold` or both.
+    pub checks: Checks,
+    /// The edge of `-rise` or `-fall`; `None` when the command names neither,
+    /// or both.
+    pub edge: Option<Edge>,
+}
+
+/// `set_multicycle_path`: a path takes `multiplier` clock cycles where it
+/// would take one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MulticyclePath {
+    /// The paths.
+    pub path: Path,
+    /// The checks the multiplier is for: `-setup`, `-hold` or both.
+    pub checks: Checks,
+    /// The edge of `-rise` or `-fall`; `None` when the command names neither,
+    /// or both.
+    pub edge: Option<Edge>,
+    /// `-start` or `-end`; `None` when the command names neither.
+    pub reference: Option<Reference>,
+    /// The path multiplier: a positive integer, not a time, so it is not
+    /// scaled.
+    pub multiplier: u32,
+}
+
+/// `set_max_delay` or `set_min_delay`: a bound on the delay of the paths.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PathDelayBound {
+    /// The paths.
+    pub path: Path,
+    /// The edge of `-rise` or `-fall`; `None` when the command names neither,
+    /// or both.
+    pub edge: Option<Edge>,
+    /// The bound, in picoseconds.
+    pub value: f64,
+}
+
+/// A timing exception, as one of the exception commands defines it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Exception {
+    /// `set_false_path`.
+    FalsePath(FalsePath),
+    /// `set_multicycle_path`.
+    MulticyclePath(MulticyclePath),
+    /// `set_max_delay`.
+    MaxDelay(PathDelayBound),
+    /// `set_min_delay`.
+    MinDelay(PathDelayBound),
+}
+
 /// The timing constraints of a linked netlist: its clocks, and the arrival,
 /// transition and load constraints on its ports and nets.
 ///
@@ -173,7 +298,10 @@ pub struct PortConstraints {
 /// ```
 /// use chronos::liberty::{parse as parse_library, Library};
 /// use chronos::netlist::{link, parse, NetId};
-/// use chronos::sdc::{Bound, Clock, Constraints, Delay, LoadKind, Loads, SdcErrorKind};
+/// use chronos::sdc::{
+///     Bound, Checks, Clock, Constraints, Delay, Exception, LoadKind, Loads, MulticyclePath,
+///     Path, PathObjects, SdcErrorKind, Selector,
+/// };
 ///
 /// let library_src = r#"
 ///   library (demo) {
@@ -195,15 +323,43 @@ pub struct PortConstraints {
 /// let delay = Delay { value: 50.0, clock: Some("clk".to_owned()) };
 /// sdc.set_input_delay(NetId(0), Some(Bound::Max), delay)?;
 /// sdc.set_load(NetId(2), LoadKind::Wire, 4.0)?;
+/// // An exception names its path by the objects a query resolves to, and is
+/// // kept in the order it was added.
+/// let from = Selector {
+///     objects: PathObjects::Clocks(vec!["clk".to_owned()]),
+///     edge: None,
+/// };
+/// let exception = MulticyclePath {
+///     path: Path {
+///         from: Some(from),
+///         through: Vec::new(),
+///         to: None,
+///     },
+///     checks: Checks::Setup,
+///     edge: None,
+///     reference: None,
+///     multiplier: 2,
+/// };
+/// sdc.set_multicycle_path(exception.clone())?;
 ///
 /// let input = sdc.port(NetId(0)).expect("a is a port");
 /// assert!(input.input_delay.max.is_some() && input.input_delay.min.is_none());
 /// assert_eq!(sdc.loads(NetId(2)), Some(Loads { wire: Some(4.0), pin: None }));
 /// // The wire load and the 2 fF of the inverter input that n drives.
 /// assert_eq!(sdc.lumped_load(NetId(2)), Some(6.0));
+/// assert!(matches!(
+///     &sdc.exceptions[..],
+///     [Exception::MulticyclePath(MulticyclePath { multiplier: 2, checks: Checks::Setup, .. })]
+/// ));
 /// // What the reader would report at a span is the error itself.
 /// let again = sdc.create_clock(Clock::new("clk", 1.0));
 /// assert_eq!(again, Err(SdcErrorKind::DuplicateClock { name: "clk".to_owned() }));
+/// let mut zero = exception;
+/// zero.multiplier = 0;
+/// assert_eq!(
+///     sdc.set_multicycle_path(zero),
+///     Err(SdcErrorKind::InvalidMultiplier { text: "0".to_owned() })
+/// );
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Debug, Clone, PartialEq)]
@@ -216,6 +372,9 @@ pub struct Constraints<'n> {
     ports: Vec<Option<PortConstraints>>,
     /// The loads of each net bit, by [`NetId`].
     net_loads: Vec<Loads>,
+    /// The timing exceptions, in the order their commands were read. Which
+    /// of them applies where they overlap is not decided here.
+    pub exceptions: Vec<Exception>,
 }
 
 impl<'n> Constraints<'n> {
@@ -231,6 +390,7 @@ impl<'n> Constraints<'n> {
             clocks: Vec::new(),
             ports,
             net_loads: vec![Loads::default(); netlist.nets.len()],
+            exceptions: Vec::new(),
         }
     }
 
@@ -430,6 +590,127 @@ impl<'n> Constraints<'n> {
             LoadKind::Pin => loads.pin = Some(cap),
         }
         Ok(())
+    }
+
+    /// Adds a `set_false_path` exception: the paths it names are not timed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::MissingPathSelector`] for a path with no
+    /// selectors, [`SdcErrorKind::UnknownClock`] for a clock that is not
+    /// defined, [`SdcErrorKind::UnknownNet`], [`SdcErrorKind::UnknownCell`]
+    /// or [`SdcErrorKind::UnknownPin`] for an object the netlist does not
+    /// have.
+    pub fn set_false_path(&mut self, exception: FalsePath) -> Result<(), SdcErrorKind> {
+        self.check_path(&exception.path)?;
+        self.exceptions.push(Exception::FalsePath(exception));
+        Ok(())
+    }
+
+    /// Adds a `set_multicycle_path` exception.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::InvalidMultiplier`] for a multiplier of zero,
+    /// and what [`Constraints::set_false_path`] returns for a path.
+    pub fn set_multicycle_path(&mut self, exception: MulticyclePath) -> Result<(), SdcErrorKind> {
+        if exception.multiplier == 0 {
+            return Err(SdcErrorKind::InvalidMultiplier {
+                text: "0".to_owned(),
+            });
+        }
+        self.check_path(&exception.path)?;
+        self.exceptions.push(Exception::MulticyclePath(exception));
+        Ok(())
+    }
+
+    /// Adds a `set_max_delay` exception: the late bound on the delay of the
+    /// paths it names.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::NotANumber`] for a bound that is not finite,
+    /// and what [`Constraints::set_false_path`] returns for a path.
+    pub fn set_max_delay(&mut self, bound: PathDelayBound) -> Result<(), SdcErrorKind> {
+        self.path_delay(bound, Exception::MaxDelay)
+    }
+
+    /// Adds a `set_min_delay` exception: the early bound on the delay of the
+    /// paths it names.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`Constraints::set_max_delay`] returns.
+    pub fn set_min_delay(&mut self, bound: PathDelayBound) -> Result<(), SdcErrorKind> {
+        self.path_delay(bound, Exception::MinDelay)
+    }
+
+    fn path_delay(
+        &mut self,
+        bound: PathDelayBound,
+        exception: fn(PathDelayBound) -> Exception,
+    ) -> Result<(), SdcErrorKind> {
+        finite(bound.value)?;
+        self.check_path(&bound.path)?;
+        self.exceptions.push(exception(bound));
+        Ok(())
+    }
+
+    /// A path needs at least one selector. Each object it names must exist.
+    fn check_path(&self, path: &Path) -> Result<(), SdcErrorKind> {
+        if !path.has_selector() {
+            return Err(SdcErrorKind::MissingPathSelector);
+        }
+        path.from
+            .iter()
+            .chain(&path.through)
+            .chain(path.to.iter())
+            .try_for_each(|selector| self.check_objects(&selector.objects))
+    }
+
+    fn check_objects(&self, objects: &PathObjects) -> Result<(), SdcErrorKind> {
+        match objects {
+            PathObjects::Nets(nets) => {
+                nets.iter().try_for_each(|net| {
+                    self.netlist.nets.get(net.0).map(|_| ()).ok_or_else(|| {
+                        SdcErrorKind::UnknownNet {
+                            name: format!("net bit #{}", net.0),
+                        }
+                    })
+                })
+            }
+            PathObjects::Clocks(clocks) => clocks
+                .iter()
+                .try_for_each(|clock| self.check_clock(Some(clock))),
+            PathObjects::Cells(cells) => cells.iter().try_for_each(|cell| {
+                self.netlist
+                    .instances
+                    .get(*cell)
+                    .map(|_| ())
+                    .ok_or_else(|| SdcErrorKind::UnknownCell {
+                        name: format!("instance #{cell}"),
+                    })
+            }),
+            PathObjects::Pins(pins) => pins.iter().try_for_each(|pin| match *pin {
+                // A port is not a pin of an instance.
+                Terminal::Port(net) => Err(SdcErrorKind::UnknownPin {
+                    name: self
+                        .netlist
+                        .nets
+                        .get(net.0)
+                        .map_or_else(|| format!("port bit #{}", net.0), |bit| bit.name.clone()),
+                }),
+                Terminal::Pin { instance, pin } => self
+                    .netlist
+                    .instances
+                    .get(instance)
+                    .and_then(|cell| cell.pins.get(pin))
+                    .map(|_| ())
+                    .ok_or_else(|| SdcErrorKind::UnknownPin {
+                        name: format!("pin #{pin} of instance #{instance}"),
+                    }),
+            }),
+        }
     }
 
     pub(super) fn check_clock(&self, clock: Option<&str>) -> Result<(), SdcErrorKind> {

@@ -11,21 +11,29 @@
 //!   `-clock`, and `set_input_transition`, with `-min`, `-max`, `-rise` and
 //!   `-fall`;
 //! * `set_load`, with `-pin_load` or `-wire_load`; with neither, the load is
-//!   that of the wire.
+//!   that of the wire;
+//! * `set_false_path`, `set_multicycle_path`, `set_max_delay` and
+//!   `set_min_delay`, the timing exceptions, which name the paths they apply
+//!   to with `-from`, `-through` and `-to`.
 //!
 //! Each command takes the objects it applies to from a query in brackets:
 //! `[get_ports ...]`, `[get_nets ...]`, `[get_clocks ...]`, `[all_inputs]` or
-//! `[all_outputs]`. Comments, words in braces or quotes, `;` and a backslash
-//! at the end of a line follow the rules of Tcl. The rest of the language —
-//! variables, nested commands, patterns, expressions — is outside this reader:
-//! where a file would need it, the file is an error, never a guess.
+//! `[all_outputs]`; a path of an exception is named by `[get_cells ...]` and
+//! `[get_pins ...]` as well. Comments, words in braces or quotes, `;` and a
+//! backslash at the end of a line follow the rules of Tcl. The rest of the
+//! language — variables, nested commands, patterns, expressions — is outside
+//! this reader: where a file would need it, the file is an error, never a
+//! guess.
 //!
 //! The result is a [`Constraints`]: every time in picoseconds and every
 //! capacitance in femtofarads, each number scaled once with the units of the
 //! library. A delay keeps its sign and its clock, the early and the late
 //! bound of a constraint are set apart, and a bound that no command has set
-//! is not the same as one set to zero. The same constraints can be built in
-//! Rust without a file, through the methods the reader uses.
+//! is not the same as one set to zero. The exceptions are kept in the order
+//! of their commands, each with the paths it names and its qualifiers; which
+//! of them applies where they overlap is left to the analysis. The same
+//! constraints can be built in Rust without a file, through the methods the
+//! reader uses.
 //!
 //! Nothing here panics on input. What cannot be read is an [`SdcError`] with
 //! the span of the token at fault.
@@ -41,7 +49,9 @@ use crate::netlist::Netlist;
 
 pub use crate::liberty::{Pos, Span};
 pub use model::{
-    Bound, Clock, Constraints, Delay, Edge, LoadKind, Loads, MinMax, PortConstraints, RiseFall,
+    Bound, Checks, Clock, Constraints, Delay, Edge, Exception, FalsePath, LoadKind, Loads, MinMax,
+    MulticyclePath, Path, PathDelayBound, PathObjects, PortConstraints, Reference, RiseFall,
+    Selector,
 };
 
 /// Parses an SDC file into the constraints it puts on `netlist`, with the
@@ -53,17 +63,18 @@ pub use model::{
 /// text is not in the subset read here: a word or a query that never ends,
 /// something of Tcl the reader does not evaluate, a command or a flag outside
 /// the subset, an argument missing or out of place, a number that is not a
-/// finite decimal, a name that matches no port, net bit or clock, a clock
-/// defined twice or without a positive period, a waveform that is not a pair,
-/// or a port without the direction its constraint needs. The input is never
-/// panicked on.
+/// finite decimal, a name that matches no port, net bit, clock, cell or pin,
+/// a clock defined twice or without a positive period, a waveform that is not
+/// a pair, an exception that names no path or whose multiplier is not a
+/// positive integer, or a port without the direction its constraint needs.
+/// The input is never panicked on.
 ///
 /// # Examples
 ///
 /// ```
 /// use chronos::liberty::{parse as parse_library, Library};
-/// use chronos::netlist::{link, parse, NetId};
-/// use chronos::sdc::{parse as parse_sdc, Loads};
+/// use chronos::netlist::{link, parse, NetId, Terminal};
+/// use chronos::sdc::{parse as parse_sdc, Edge, Exception, Loads, PathObjects};
 ///
 /// let library_src = r#"
 ///   library (demo) {
@@ -86,6 +97,7 @@ pub use model::{
 ///   set_output_delay -min 0.03 -clock clk [get_ports b]
 ///   set_load 0.001 [get_nets n]
 ///   set_load -pin_load 0.004 [get_ports b]
+///   set_max_delay -rise -from [get_pins u1/ZN] 0.02
 /// ";
 /// let sdc = parse_sdc(sdc_src, &netlist, &library)?;
 ///
@@ -108,6 +120,17 @@ pub use model::{
 /// assert_eq!(sdc.loads(NetId(2)), Some(Loads { wire: Some(1.0), pin: None }));
 /// // The wire load and the 2 fF of the inverter input that n drives.
 /// assert_eq!(sdc.lumped_load(NetId(2)), Some(3.0));
+///
+/// // The exception keeps its bound, its qualifier and the path it names.
+/// let [Exception::MaxDelay(bound)] = sdc.exceptions.as_slice() else {
+///     panic!("one set_max_delay")
+/// };
+/// assert_eq!(bound.value, 20.0);
+/// assert_eq!(bound.edge, Some(Edge::Rise));
+/// assert_eq!(
+///     bound.path.from.as_ref().map(|from| from.objects.clone()),
+///     Some(PathObjects::Pins(vec![Terminal::Pin { instance: 0, pin: 1 }]))
+/// );
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn parse<'n>(
@@ -181,6 +204,23 @@ pub enum SdcErrorKind {
         /// The name, as written.
         name: String,
     },
+    /// A name that matches no instance of the netlist.
+    UnknownCell {
+        /// The name, as written.
+        name: String,
+    },
+    /// A name that matches no connection of an instance of the netlist.
+    UnknownPin {
+        /// The name, as written.
+        name: String,
+    },
+    /// An instance/pin name that matches multiple connected pins.
+    AmbiguousPin {
+        /// The name, as written.
+        name: String,
+    },
+    /// A timing exception has no start, through or end selector.
+    MissingPathSelector,
     /// A net bit that is not a port, where a port is needed.
     NotAPort {
         /// The net bit.
@@ -209,6 +249,11 @@ pub enum SdcErrorKind {
     /// A waveform that is not a pair of finite edge times.
     InvalidWaveform {
         /// The waveform, as written.
+        text: String,
+    },
+    /// A path multiplier that is not a positive integer.
+    InvalidMultiplier {
+        /// The multiplier, as written.
         text: String,
     },
 }
@@ -260,6 +305,12 @@ impl fmt::Display for SdcErrorKind {
             Self::UnknownPort { name } => write!(f, "no port {name:?} in the netlist"),
             Self::UnknownNet { name } => write!(f, "no net {name:?} in the netlist"),
             Self::UnknownClock { name } => write!(f, "no clock {name:?}"),
+            Self::UnknownCell { name } => write!(f, "no cell {name:?} in the netlist"),
+            Self::UnknownPin { name } => write!(f, "no pin {name:?} in the netlist"),
+            Self::AmbiguousPin { name } => {
+                write!(f, "pin name {name:?} matches multiple connections")
+            }
+            Self::MissingPathSelector => write!(f, "a timing exception needs a path selector"),
             Self::NotAPort { name } => write!(f, "{name:?} is not a port"),
             Self::NotAnInput { port } => write!(f, "port {port:?} is not an input"),
             Self::NotAnOutput { port } => write!(f, "port {port:?} is not an output"),
@@ -269,6 +320,9 @@ impl fmt::Display for SdcErrorKind {
             }
             Self::InvalidWaveform { text } => {
                 write!(f, "a waveform is a pair of finite edge times, not {text:?}")
+            }
+            Self::InvalidMultiplier { text } => {
+                write!(f, "a path multiplier is a positive integer, not {text:?}")
             }
         }
     }
