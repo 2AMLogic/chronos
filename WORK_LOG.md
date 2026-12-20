@@ -10,8 +10,21 @@ _None yet._
 
 ## Entries
 
+### 2026-12-20
+
+- **PR #57**: feat: parse SDC timing exceptions with get_pins and get_cells queries
+- **PR #55**: fix: skip unsupported SPEF sections and record their spans
+- **Issue #56** (closed): sdc: parse and model set_false_path, set_multicycle_path, and set_max_delay timing exceptions
+- **Issue #52** (closed): SPEF reader rejects files containing non-`*D_NET` top-level sections
+- **PR #51**: feat: read SPEF parasitics and compute Elmore tree delays
+- **Issue #41** (closed): Add IEEE 1481 SPEF parasitic RC net reader and Elmore tree delay calculator
+
 ### 2026-12-19
 
+- **PR #47**: refactor: drop the fan-in scan from timing graph levelization
+- **PR #46**: feat: add SDC reader for clocks, I/O delays, slews and loads
+- **Issue #45** (closed): Remove the extra fan-in scan from timing graph levelization
+- **Issue #39** (closed): Add SDC timing constraint model and reader for clocks, I/O delays, slews, and loads
 - **PR #37**: test: retry a busy stand-in executable in the OpenSTA harness tests
 - **Issue #35** (closed): test flake: a_stand_in_uses_caller_relative_paths_and_reports_diagnostics_from_both_streams fails on test (ubuntu-24.04) with ETXTBSY
 - **PR #34**: refactor: compare positional report lists through one helper

@@ -135,7 +135,11 @@ pub(crate) fn parse(text: &str, quantity: Quantity) -> Option<Scale> {
         Some((number, end)) if end > 0 => (number, text.get(end..)?),
         _ => (ONE, text),
     };
-    scaled(number, unit_exponent(unit, quantity)?, quantity)
+    scaled(
+        number,
+        unit_exponent(unit, quantity.base_units())?,
+        quantity.canonical_exponent(),
+    )
 }
 
 /// The number 1, for a unit string that gives no number.
@@ -148,19 +152,33 @@ const ONE: Decimal = Decimal {
 /// The scale of a unit written as a number and a unit: the `1.0` and `pf` of
 /// `capacitive_load_unit ( 1.0, pf )`.
 pub(crate) fn pair(number: &str, unit: &str, quantity: Quantity) -> Result<Scale, UnitPart> {
+    pair_in(
+        number,
+        unit,
+        quantity.base_units(),
+        quantity.canonical_exponent(),
+    )
+}
+
+/// The SPEF inductance header, in henries. Liberty has no inductance attribute.
+pub(crate) fn inductance_pair(number: &str, unit: &str) -> Result<Scale, UnitPart> {
+    pair_in(number, unit, &["h", "henry"], 0)
+}
+
+fn pair_in(number: &str, unit: &str, bases: &[&str], canonical: i32) -> Result<Scale, UnitPart> {
     let number = decimal(number).ok_or(UnitPart::Number)?;
-    let unit = unit_exponent(unit, quantity).ok_or(UnitPart::Unit)?;
-    scaled(number, unit, quantity).ok_or(UnitPart::Number)
+    let unit = unit_exponent(unit, bases).ok_or(UnitPart::Unit)?;
+    scaled(number, unit, canonical).ok_or(UnitPart::Number)
 }
 
 /// The scale of `number` of a unit that stands for the power of ten `unit`,
-/// to the canonical unit of `quantity`. `None` for a number that is not
+/// to the canonical unit. `None` for a number that is not
 /// positive or a scale that is zero or not finite.
-fn scaled(number: Decimal, unit: i32, quantity: Quantity) -> Option<Scale> {
+fn scaled(number: Decimal, unit: i32, canonical: i32) -> Option<Scale> {
     if number.negative {
         return None;
     }
-    let unit = unit.checked_sub(quantity.canonical_exponent())?;
+    let unit = unit.checked_sub(canonical)?;
     let scale = match factors_of_ten(number.significand) {
         Some(factors) => Scale {
             mantissa: 1.0,
@@ -212,7 +230,7 @@ const PREFIXES: [(&str, i32); 7] = [
 
 /// The power of ten that `unit`, the unit part of a unit of `quantity`, stands
 /// for relative to the base unit.
-fn unit_exponent(unit: &str, quantity: Quantity) -> Option<i32> {
+fn unit_exponent(unit: &str, bases: &[&str]) -> Option<i32> {
     let unit: String = unit
         .chars()
         .map(|c| match c {
@@ -221,7 +239,6 @@ fn unit_exponent(unit: &str, quantity: Quantity) -> Option<i32> {
         })
         .collect();
     let unit = unit.as_str();
-    let bases = quantity.base_units();
     if bases.contains(&unit) {
         return Some(0);
     }

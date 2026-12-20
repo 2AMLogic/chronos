@@ -7,12 +7,12 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-19T08:43:23Z (snapshot; compare against live labels)_
+_Generated: 2026-12-20T08:13:47Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-_None._
+- **#48**: feat: add combinational STA with constraints, slews and slack *(held: champion critical-file hold)*
 
 ## Very Important
 
@@ -24,7 +24,7 @@ _None._
 
 `loom:important`; taken before unlabelled work.
 
-_None._
+- **#42**: sta: constraints, net capacitance, forward slew/arrival and slack for combinational fixtures
 
 ## Ready
 
@@ -42,7 +42,7 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#35**: test flake: a_stand_in_uses_caller_relative_paths_and_reports_diagnostics_from_both_streams fails on test (ubuntu-24.04) with ETXTBSY
+- **#42**: sta: constraints, net capacitance, forward slew/arrival and slack for combinational fixtures
 
 ## PRs Awaiting Review
 
@@ -54,13 +54,13 @@ _None._
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-_None._
+- **#48**: feat: add combinational STA with constraints, slews and slack — closes #42 *(held: champion critical-file hold)*
 
 ## Proposed
 
 Issues carrying `loom:curated`.
 
-- **#35**: test flake: a_stand_in_uses_caller_relative_paths_and_reports_diagnostics_from_both_streams fails on test (ubuntu-24.04) with ETXTBSY *(curated)*
+- **#42**: sta: constraints, net capacitance, forward slew/arrival and slack for combinational fixtures *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -74,14 +74,14 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 0 |
+| Operator merge-risk holds | 1 |
 | Very important | 0 |
-| Important | 0 |
+| Important | 1 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 1 |
-| Held, no other bucket | 1 |
+| Held, no other bucket | 5 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 0 |
+| Approved PRs awaiting merge | 1 |
 | Curated | 1 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |

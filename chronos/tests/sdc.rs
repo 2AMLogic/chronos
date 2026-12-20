@@ -5,17 +5,20 @@
 //! `README.md`, which was made from the constraint files and not from the
 //! reader, and every expected span is located by `span_of`, which counts
 //! lines and characters from the start of the source on its own, so none of
-//! these tests take the reader's word.
+//! these tests take the reader's word. The exceptions are read from text
+//! written in the tests, on fixtures whose instances and connections are
+//! counted from their Verilog source in the same way.
 
 use std::error::Error;
 use std::fs;
 use std::path::Path;
 
 use chronos::liberty::{parse as parse_library, Library, Pos, Span};
-use chronos::netlist::{link, parse as parse_netlist, NetId, Netlist};
+use chronos::netlist::{link, parse as parse_netlist, NetId, Netlist, Terminal};
 use chronos::sdc::{
-    parse as parse_sdc, Bound, Clock, Constraints, Delay, Edge, LoadKind, Loads, MinMax, RiseFall,
-    SdcErrorKind,
+    parse as parse_sdc, Bound, Checks, Clock, Constraints, Delay, Edge, Exception, FalsePath,
+    LoadKind, Loads, MinMax, MulticyclePath, PathDelayBound, PathObjects, Reference, RiseFall,
+    SdcErrorKind, Selector,
 };
 
 type R<T> = Result<T, Box<dyn Error>>;
@@ -91,6 +94,47 @@ fn transition(value: f64) -> RiseFall<MinMax<f64>> {
         rise: both(value),
         fall: both(value),
     }
+}
+
+/// A selector naming `objects`, as a flag without an edge does.
+fn selector(objects: PathObjects) -> Selector {
+    Selector {
+        objects,
+        edge: None,
+    }
+}
+
+/// The clocks called `names`.
+fn clocks(names: &[&str]) -> PathObjects {
+    PathObjects::Clocks(names.iter().map(|name| (*name).to_owned()).collect())
+}
+
+/// The net bits called `names`.
+fn nets(netlist: &Netlist<'_>, names: &[&str]) -> PathObjects {
+    PathObjects::Nets(names.iter().map(|name| net_id(netlist, name)).collect())
+}
+
+/// The instances at `cells`, by their index in `Netlist::instances`.
+fn cells(cells: &[usize]) -> PathObjects {
+    PathObjects::Cells(cells.to_vec())
+}
+
+/// The connections `pins`, each an instance and its connection.
+fn pins(pins: &[(usize, usize)]) -> PathObjects {
+    PathObjects::Pins(
+        pins.iter()
+            .map(|&(instance, pin)| Terminal::Pin { instance, pin })
+            .collect(),
+    )
+}
+
+/// A path from, through and to.
+fn path(
+    from: Option<Selector>,
+    through: Vec<Selector>,
+    to: Option<Selector>,
+) -> chronos::sdc::Path {
+    chronos::sdc::Path { from, through, to }
 }
 
 /// A net bit, what `set_load` put on it, and the lumped load that gives.
@@ -1290,15 +1334,15 @@ fn unknown_commands_and_flags_are_errors_at_their_names() -> R<()> {
     };
     for (command, kind, needle) in [
         (
-            "set_false_path -from in1",
-            unknown("set_false_path"),
-            "set_false_path",
+            "set_clock_groups -asynchronous -group [get_clocks vclk]",
+            unknown("set_clock_groups"),
+            "set_clock_groups",
         ),
         ("set_units -time ps", unknown("set_units"), "set_units"),
         (
-            "set_load 4 [get_pins u1.A]",
-            unknown("get_pins"),
-            "get_pins",
+            "set_load 4 [get_lib_pins INV/A]",
+            unknown("get_lib_pins"),
+            "get_lib_pins",
         ),
         (
             "set_load 4 [get_ports -regexp n1]",
@@ -1340,6 +1384,37 @@ fn unknown_commands_and_flags_are_errors_at_their_names() -> R<()> {
             flag("set_propagated_clock", "-quiet"),
             "-quiet",
         ),
+        // An exception takes none of the flags of the others.
+        (
+            "set_false_path -comment x -from [get_clocks vclk]",
+            flag("set_false_path", "-comment"),
+            "-comment",
+        ),
+        (
+            "set_false_path -start -from [get_clocks vclk]",
+            flag("set_false_path", "-start"),
+            "-start",
+        ),
+        (
+            "set_multicycle_path -throughs [get_nets n1] 2",
+            flag("set_multicycle_path", "-throughs"),
+            "-throughs",
+        ),
+        (
+            "set_multicycle_path -end -reset_path 2 -from [get_clocks vclk]",
+            flag("set_multicycle_path", "-reset_path"),
+            "-reset_path",
+        ),
+        (
+            "set_max_delay -setup 5 -from [get_clocks vclk]",
+            flag("set_max_delay", "-setup"),
+            "-setup",
+        ),
+        (
+            "set_min_delay -start 5 -from [get_clocks vclk]",
+            flag("set_min_delay", "-start"),
+            "-start",
+        ),
     ] {
         refused_command(&netlist, &library, command, kind, needle, 0)?;
     }
@@ -1366,18 +1441,9 @@ fn a_port_needs_the_direction_its_constraint_is_for() -> R<()> {
     let not_output = |port: &str| SdcErrorKind::NotAnOutput {
         port: port.to_owned(),
     };
-    let clocks_wanted = || {
-        unexpected(
-            "a query for clocks, such as [get_clocks ...]",
-            "a query for ports or nets",
-        )
-    };
-    let nets_wanted = || {
-        unexpected(
-            "a query for ports or nets, such as [get_ports ...]",
-            "a query for clocks",
-        )
-    };
+    let clocks_wanted = |found| unexpected("a query for clocks, such as [get_clocks ...]", found);
+    let nets_wanted =
+        |found| unexpected("a query for ports or nets, such as [get_ports ...]", found);
     for (command, kind, needle) in [
         (
             "set_input_delay 5 [get_ports out1]",
@@ -1404,10 +1470,10 @@ fn a_port_needs_the_direction_its_constraint_is_for() -> R<()> {
             not_output("in1"),
             "[all_inputs]",
         ),
-        // Clocks are not nets, and nets are not clocks.
+        // Clocks, pins and cells are not net bits, and none of them is a clock.
         (
             "set_propagated_clock [get_ports in1]",
-            clocks_wanted(),
+            clocks_wanted("a query for ports or nets"),
             "[get_ports in1]",
         ),
         (
@@ -1417,13 +1483,33 @@ fn a_port_needs_the_direction_its_constraint_is_for() -> R<()> {
         ),
         (
             "set_load 4 [get_clocks vclk]",
-            nets_wanted(),
+            nets_wanted("a query for clocks"),
             "[get_clocks vclk]",
         ),
         (
             "set_input_delay 5 [get_clocks vclk]",
-            nets_wanted(),
+            nets_wanted("a query for clocks"),
             "[get_clocks vclk]",
+        ),
+        (
+            "set_load 4 [get_pins u1/A]",
+            nets_wanted("a query for pins"),
+            "[get_pins u1/A]",
+        ),
+        (
+            "set_input_transition 5 [get_pins {u1/A u2/A}]",
+            nets_wanted("a query for pins"),
+            "[get_pins {u1/A u2/A}]",
+        ),
+        (
+            "set_load 4 [get_cells u1]",
+            nets_wanted("a query for cells"),
+            "[get_cells u1]",
+        ),
+        (
+            "set_propagated_clock [get_pins u1/A]",
+            clocks_wanted("a query for pins"),
+            "[get_pins u1/A]",
         ),
     ] {
         refused_command(&netlist, &library, command, kind, needle, 0)?;
@@ -1662,8 +1748,28 @@ fn every_truncation_parses_or_errors_without_panicking() -> R<()> {
     assert!(read >= FIXTURES.len());
     assert!(cut > 0);
 
-    // Hostile input is refused or read, never panicked on.
+    // The same for a file of exceptions, on the fixture whose cells it names.
+    let netlist = chain("reg_to_reg", &library)?;
+    let src = "
+create_clock -name clk -period 100 [get_ports clk]
+set_multicycle_path -setup 2 -from [get_clocks clk] -through [get_pins {ff1/D ff2/D}] -to [get_cells ff2]
+set_false_path -rise -fall_from [get_ports din] -fall_through [get_nets n1] -to [all_outputs]
+set_max_delay -rise -from [get_clocks clk] 1.5
+set_min_delay -fall -from [get_pins ff1/Q] 0.2
+";
+    assert_eq!(parse_sdc(src, &netlist, &library)?.exceptions.len(), 4);
+    let mut cut = 0;
+    for (offset, _) in src.char_indices() {
+        if let Err(error) = parse_sdc(&src[..offset], &netlist, &library) {
+            assert!(error.span.end.offset <= offset, "{error}");
+            assert!(!error.to_string().is_empty());
+            cut += 1;
+        }
+    }
+    assert!(cut > 0);
     let (_, netlist) = &files[0];
+
+    // Hostile input is refused or read, never panicked on.
     let nested = "set_load 4 [get_nets ".to_owned() + &"[".repeat(10_000);
     let braces = "create_clock -name ".to_owned() + &"{".repeat(100_000);
     let name =
@@ -1671,12 +1777,25 @@ fn every_truncation_parses_or_errors_without_panicking() -> R<()> {
     let flags = "set_input_delay ".to_owned() + &"-".repeat(100_000);
     let comment = "# ".to_owned() + &"x".repeat(100_000);
     let empty = "set_load 4 [get_ports ".to_owned() + &"{ }".repeat(50_000) + "]";
-    for hostile in [nested, braces, name, flags, empty] {
+    let selector = "set_false_path -from [get_nets ".to_owned() + &"[".repeat(10_000);
+    let multiplier = "set_multicycle_path ".to_owned() + &"9".repeat(100_000);
+    let pins = "set_false_path -through [get_pins ".to_owned() + &"{".repeat(100_000);
+    for hostile in [
+        nested, braces, name, flags, empty, selector, multiplier, pins,
+    ] {
         let error = refused(&hostile, netlist, &library);
         assert!(error.is_ok(), "{}", &hostile[..24]);
     }
     let sdc = parse_sdc(&comment, netlist, &library)?;
     assert!(sdc.clocks.is_empty());
+
+    // As many stages as a command writes are stages.
+    let stages = "set_false_path ".to_owned() + &"-through [get_nets n1] ".repeat(10_000);
+    let sdc = parse_sdc(&stages, netlist, &library)?;
+    let [Exception::FalsePath(false_path)] = sdc.exceptions.as_slice() else {
+        return Err("one false path".into());
+    };
+    assert_eq!(false_path.path.through.len(), 10_000);
     Ok(())
 }
 
@@ -1810,5 +1929,989 @@ fn delay_clock_is_checked_on_empty_port_collections() -> R<()> {
         let src = format!("create_clock -name missing -period 10\n{command}");
         parse_sdc(&src, &netlist, &library)?;
     }
+    Ok(())
+}
+
+/// A false path on `path`, on both checks and without an edge.
+fn false_path(path: chronos::sdc::Path) -> Exception {
+    Exception::FalsePath(FalsePath {
+        path,
+        checks: Checks::Both,
+        edge: None,
+    })
+}
+
+#[test]
+fn pins_and_cells_name_instances_and_their_connections() -> R<()> {
+    let library = stdcells()?;
+    // reg_to_reg declares its instances as ckbuf1, ckbuf2, ff1, u1, ubuf and
+    // ff2, and each instance its connections in the order it writes them:
+    // ff1 is the instance 2, and ff1/CK, ff1/D and ff1/Q its connections 0,
+    // 1 and 2; ff2 is the instance 5 and ubuf, with A and Z, the instance 4.
+    let netlist = chain("reg_to_reg", &library)?;
+    let src = "
+set_false_path -from [get_cells {ckbuf1 ff1}] -through [get_pins {ff1/D ubuf/Z}] -to [get_pins ff2/D]
+set_false_path -rise_from [get_cells ff2] -fall_to [get_pins {ff2/CK ff2/Q}]
+set_false_path -from [get_cells {ff2 ff1 ff2}] -to [get_pins {ff1/D ff1/D}]
+set_false_path -from [get_ports clk] -through [get_nets {n1 n2}] -to [all_outputs]
+";
+    let sdc = parse_sdc(src, &netlist, &library)?;
+    assert_eq!(
+        sdc.exceptions,
+        [
+            false_path(path(
+                Some(selector(cells(&[0, 2]))),
+                vec![selector(pins(&[(2, 1), (4, 1)]))],
+                Some(selector(pins(&[(5, 1)]))),
+            )),
+            false_path(path(
+                Some(Selector {
+                    objects: cells(&[5]),
+                    edge: Some(Edge::Rise),
+                }),
+                vec![],
+                Some(Selector {
+                    objects: pins(&[(5, 0), (5, 2)]),
+                    edge: Some(Edge::Fall),
+                }),
+            )),
+            // Each object once, in the order the query names it.
+            false_path(path(
+                Some(selector(cells(&[5, 2]))),
+                vec![],
+                Some(selector(pins(&[(2, 1)]))),
+            )),
+            // Ports, nets and the port collections are net bits.
+            false_path(path(
+                Some(selector(nets(&netlist, &["clk"]))),
+                vec![selector(nets(&netlist, &["n1", "n2"]))],
+                Some(selector(nets(&netlist, &["dout"]))),
+            )),
+        ]
+    );
+
+    // An instance named by an escaped identifier is kept without the
+    // backslash and the space that end it; the query writes either.
+    let netlist = linked(
+        "module m(input a, output y);\n  INV \\u1 (.A(a), .ZN(y));\nendmodule\n",
+        &library,
+    )?;
+    for src in [
+        "set_false_path -from [get_cells {\\u1 }]",
+        "set_false_path -from [get_cells {\\u1}]",
+        "set_false_path -from [get_cells u1]",
+    ] {
+        let sdc = parse_sdc(src, &netlist, &library)?;
+        assert_eq!(
+            sdc.exceptions,
+            [false_path(path(Some(selector(cells(&[0]))), vec![], None))],
+            "{src:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cells_and_pin_lists_preserve_a_linked_leading_backslash() -> R<()> {
+    let library = stdcells()?;
+    let netlist = linked(
+        r"module m(input a, input b, output y, output z);
+            INV u1 (.A(a), .ZN(y));
+            INV \\u1 (.A(b), .ZN(z));
+        endmodule",
+        &library,
+    )?;
+    assert_eq!(netlist.instances[1].name, r"\u1");
+    for (query, expected) in [
+        (r"get_cells {\u1 u1}", cells(&[1, 0])),
+        (r"get_pins {\u1/A \u1/ZN}", pins(&[(1, 0), (1, 1)])),
+    ] {
+        let src = format!("set_false_path -to [{query}]");
+        let sdc = parse_sdc(&src, &netlist, &library)?;
+        assert_eq!(
+            sdc.exceptions,
+            [false_path(path(None, vec![], Some(selector(expected))))],
+            "{src}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn pin_queries_resolve_slashes_in_linked_names() -> R<()> {
+    let library = library(
+        r#"library (u) {
+            time_unit : "1ps"; capacitive_load_unit (1, ff); voltage_unit : "1V";
+            current_unit : "1mA"; pulling_resistance_unit (1, kohm); leakage_power_unit : "1nW";
+            cell (INV) {
+                pin (A) { direction : input; }
+                pin ("in/B") { direction : input; }
+                pin ("u1/ZN") { direction : input; }
+                pin (ZN) { direction : output; }
+            }
+        }"#,
+    )?;
+    let netlist = linked(
+        r"module m(input a, output y);
+            INV \blk/u1 (.A(a), .ZN(y));
+            INV blk (.\in/B (a), .\u1/ZN (a));
+        endmodule",
+        &library,
+    )?;
+    let sdc = parse_sdc(
+        "set_false_path -from [get_cells {blk/u1}] -to [get_pins {blk/u1/A blk/in/B}]",
+        &netlist,
+        &library,
+    )?;
+    assert_eq!(
+        sdc.exceptions,
+        [false_path(path(
+            Some(selector(cells(&[0]))),
+            vec![],
+            Some(selector(pins(&[(0, 0), (1, 0)]))),
+        ))]
+    );
+    // blk/u1's ZN and blk's u1/ZN are distinct connections with the same spelling.
+    refused_command(
+        &netlist,
+        &library,
+        "set_false_path -to [get_pins {blk/in/B blk/u1/ZN}]",
+        SdcErrorKind::AmbiguousPin {
+            name: "blk/u1/ZN".to_owned(),
+        },
+        "blk/u1/ZN",
+        0,
+    )?;
+    refused_command(
+        &netlist,
+        &library,
+        "set_false_path -to [get_pins {blk/u1/missing}]",
+        SdcErrorKind::UnknownPin {
+            name: "blk/u1/missing".to_owned(),
+        },
+        "blk/u1/missing",
+        0,
+    )?;
+    refused_command(
+        &netlist,
+        &library,
+        "set_false_path -to [get_pins {other/u1/A}]",
+        SdcErrorKind::UnknownCell {
+            name: "other/u1".to_owned(),
+        },
+        "other/u1",
+        0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn unknown_pins_and_cells_are_errors_at_their_names() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("inv_chain", &library)?;
+    let unknown_cell = |name: &str| SdcErrorKind::UnknownCell {
+        name: name.to_owned(),
+    };
+    let unknown_pin = |name: &str| SdcErrorKind::UnknownPin {
+        name: name.to_owned(),
+    };
+    for (command, kind, needle, n) in [
+        // The instance of a pin is reported at the instance.
+        (
+            "set_false_path -from [get_pins nope/A]",
+            unknown_cell("nope"),
+            "nope",
+            0,
+        ),
+        // A connection the instance does not have, at the pin as written.
+        (
+            "set_false_path -to [get_pins u1/nope]",
+            unknown_pin("u1/nope"),
+            "u1/nope",
+            0,
+        ),
+        (
+            "set_false_path -through [get_pins {u1/A nope/ZN}]",
+            unknown_cell("nope"),
+            "nope",
+            0,
+        ),
+        // A net bit is neither a pin nor an instance.
+        (
+            "set_false_path -through [get_pins n1]",
+            unknown_pin("n1"),
+            "n1",
+            0,
+        ),
+        (
+            "set_false_path -through [get_pins in1]",
+            unknown_pin("in1"),
+            "in1",
+            0,
+        ),
+        (
+            "set_false_path -from [get_cells n1]",
+            unknown_cell("n1"),
+            "n1",
+            0,
+        ),
+        // A pin is written `instance/pin`.
+        (
+            "set_false_path -through [get_pins u1.A]",
+            unknown_pin("u1.A"),
+            "u1.A",
+            0,
+        ),
+        (
+            "set_false_path -through [get_pins u1/]",
+            unknown_pin("u1/"),
+            "u1/",
+            0,
+        ),
+        ("set_load 4 [get_pins u1.A]", unknown_pin("u1.A"), "u1.A", 0),
+        (
+            "set_false_path -through [get_pins /A]",
+            unknown_pin("/A"),
+            "/A",
+            0,
+        ),
+        (
+            "set_false_path -from [get_cells nope]",
+            unknown_cell("nope"),
+            "nope",
+            0,
+        ),
+        (
+            "set_max_delay 5 -from [get_cells {u1 nope}]",
+            unknown_cell("nope"),
+            "nope",
+            0,
+        ),
+        // A query names at least one object.
+        (
+            "set_false_path -from [get_pins]",
+            unexpected("a pin name, such as u1/A", "']'"),
+            "]",
+            0,
+        ),
+        (
+            "set_false_path -from [get_cells]",
+            unexpected("a cell name", "']'"),
+            "]",
+            0,
+        ),
+        (
+            "set_false_path -from [get_pins { }]",
+            unexpected("a pin name, such as u1/A", "' '"),
+            "{ }",
+            0,
+        ),
+    ] {
+        refused_command(&netlist, &library, command, kind, needle, n)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn overlapping_exceptions_keep_their_order_paths_and_qualifiers() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("reg_to_reg", &library)?;
+    // The instances in source order are ckbuf1, ckbuf2, ff1, u1, ubuf and
+    // ff2, and the connections of each in the order it writes them: ff1/Q is
+    // the connection 2 of instance 2, ff2/D the connection 1 of instance 5,
+    // and ubuf/Z the connection 1 of instance 4.
+    let src = "
+create_clock -name clk -period 100 [get_ports clk]
+create_clock -name vclk -period 100
+set_multicycle_path 2 -from [get_clocks clk] -through [get_pins ff1/D] -to [get_pins ff2/D]
+set_false_path -setup -rise_from [get_ports din] -through [get_nets n1] -fall_through [get_pins {ff1/Q ubuf/Z}] -to [get_cells ff2]
+set_max_delay -rise 1.5 -from [get_clocks vclk] -to [get_ports dout]
+set_multicycle_path -hold 3 -end -fall_from [get_clocks clk] -to [get_clocks vclk]
+set_false_path -from [get_clocks vclk] -to [get_clocks clk]
+set_min_delay -fall -from [get_pins ff1/Q] -through [get_nets {n1 n2}] -to [get_pins ff2/D] 0.2
+set_false_path -from [get_pins ff1/Q] -through [get_nets n1] -through [get_nets n2]
+set_false_path -from [get_pins ff1/Q] -through [get_nets n2] -through [get_nets n1]
+set_false_path -from [get_pins ff1/Q] -through [get_nets {n1 n2}]
+";
+    let parsed = parse_sdc(src, &netlist, &library)?;
+    let from_q = Some(selector(pins(&[(2, 2)])));
+    let expected = vec![
+        Exception::MulticyclePath(MulticyclePath {
+            path: path(
+                Some(selector(clocks(&["clk"]))),
+                vec![selector(pins(&[(2, 1)]))],
+                Some(selector(pins(&[(5, 1)]))),
+            ),
+            checks: Checks::Both,
+            edge: None,
+            reference: None,
+            multiplier: 2,
+        }),
+        Exception::FalsePath(FalsePath {
+            path: path(
+                Some(Selector {
+                    objects: nets(&netlist, &["din"]),
+                    edge: Some(Edge::Rise),
+                }),
+                vec![
+                    selector(nets(&netlist, &["n1"])),
+                    Selector {
+                        objects: pins(&[(2, 2), (4, 1)]),
+                        edge: Some(Edge::Fall),
+                    },
+                ],
+                Some(selector(cells(&[5]))),
+            ),
+            checks: Checks::Setup,
+            edge: None,
+        }),
+        Exception::MaxDelay(PathDelayBound {
+            path: path(
+                Some(selector(clocks(&["vclk"]))),
+                vec![],
+                Some(selector(nets(&netlist, &["dout"]))),
+            ),
+            edge: Some(Edge::Rise),
+            value: 1.5,
+        }),
+        Exception::MulticyclePath(MulticyclePath {
+            path: path(
+                Some(Selector {
+                    objects: clocks(&["clk"]),
+                    edge: Some(Edge::Fall),
+                }),
+                vec![],
+                Some(selector(clocks(&["vclk"]))),
+            ),
+            checks: Checks::Hold,
+            edge: None,
+            reference: Some(Reference::End),
+            multiplier: 3,
+        }),
+        Exception::FalsePath(FalsePath {
+            path: path(
+                Some(selector(clocks(&["vclk"]))),
+                vec![],
+                Some(selector(clocks(&["clk"]))),
+            ),
+            checks: Checks::Both,
+            edge: None,
+        }),
+        // The number goes after the flags as well as before them.
+        Exception::MinDelay(PathDelayBound {
+            path: path(
+                from_q.clone(),
+                vec![selector(nets(&netlist, &["n1", "n2"]))],
+                Some(selector(pins(&[(5, 1)]))),
+            ),
+            edge: Some(Edge::Fall),
+            value: 0.2,
+        }),
+        // Three exceptions on the same path, apart only in their stages, are
+        // three exceptions: the stages are distinct and in the order written.
+        false_path(path(
+            from_q.clone(),
+            vec![
+                selector(nets(&netlist, &["n1"])),
+                selector(nets(&netlist, &["n2"])),
+            ],
+            None,
+        )),
+        false_path(path(
+            from_q.clone(),
+            vec![
+                selector(nets(&netlist, &["n2"])),
+                selector(nets(&netlist, &["n1"])),
+            ],
+            None,
+        )),
+        false_path(path(
+            from_q.clone(),
+            vec![selector(nets(&netlist, &["n1", "n2"]))],
+            None,
+        )),
+    ];
+    assert_eq!(parsed.exceptions, expected);
+    assert_eq!(parsed.clocks.len(), 2);
+
+    // Naming both checks or both edges is the same as naming neither, and
+    // a continued line is one command.
+    let src = "
+create_clock -name clk -period 100 [get_ports clk]
+set_multicycle_path -setup -hold -rise -fall -rise_to [get_ports dout] \\
+    4 -from [get_clocks clk]
+set_false_path -hold -setup -rise -fall \\
+    -from [get_clocks clk]
+";
+    let sdc = parse_sdc(src, &netlist, &library)?;
+    assert_eq!(
+        sdc.exceptions,
+        [
+            Exception::MulticyclePath(MulticyclePath {
+                path: path(
+                    Some(selector(clocks(&["clk"]))),
+                    vec![],
+                    Some(Selector {
+                        objects: nets(&netlist, &["dout"]),
+                        edge: Some(Edge::Rise),
+                    }),
+                ),
+                checks: Checks::Both,
+                edge: None,
+                reference: None,
+                multiplier: 4,
+            }),
+            false_path(path(Some(selector(clocks(&["clk"]))), vec![], None)),
+        ]
+    );
+
+    // The same exceptions, built in Rust, are the same constraints.
+    let mut built = Constraints::new(&netlist);
+    built.create_clock(Clock {
+        sources: vec![net_id(&netlist, "clk")],
+        ..Clock::new("clk", 100.0)
+    })?;
+    built.create_clock(Clock::new("vclk", 100.0))?;
+    for exception in expected {
+        match exception {
+            Exception::FalsePath(exception) => built.set_false_path(exception)?,
+            Exception::MulticyclePath(exception) => built.set_multicycle_path(exception)?,
+            Exception::MaxDelay(bound) => built.set_max_delay(bound)?,
+            Exception::MinDelay(bound) => built.set_min_delay(bound)?,
+        }
+    }
+    assert_eq!(built, parsed);
+    Ok(())
+}
+
+#[test]
+fn exception_delays_are_scaled_once_by_the_units_of_the_library() -> R<()> {
+    let mut written = Vec::new();
+    for (time, cap, pin, time_factor) in [
+        ("1ns", "1, pf", "0.002", 1000.0),
+        ("10ps", "100, ff", "0.02", 10.0),
+    ] {
+        let src = format!(
+            "library (u) {{\n  time_unit : \"{time}\"; capacitive_load_unit ({cap}); voltage_unit : \"1V\";\n  current_unit : \"1mA\"; pulling_resistance_unit (1, kohm); leakage_power_unit : \"1nW\";\n  cell (INV) {{ pin (A) {{ direction : input; capacitance : {pin}; }} pin (ZN) {{ direction : output; }} }}\n}}\n"
+        );
+        let library = library(&src)?;
+        assert_eq!(library.units.time.factor(), time_factor);
+        let netlist = linked(CHAIN, &library)?;
+        // A maximum delay of 500 ps, a minimum delay of 50 ps and one of
+        // 12.5 ps before the edge, each written in the units of the library;
+        // a multiplier of 3, which is a count and not a time.
+        let sdc_src = format!(
+            "create_clock -name clk -period {}\nset_max_delay {} -from [get_clocks clk]\nset_min_delay {} -from [get_cells u1]\nset_min_delay {} -to [get_pins u2/A]\nset_multicycle_path 3 -from [get_clocks clk]\n",
+            100.0 / time_factor,
+            500.0 / time_factor,
+            50.0 / time_factor,
+            -12.5 / time_factor,
+        );
+        written.push(sdc_src.clone());
+        let sdc = parse_sdc(&sdc_src, &netlist, &library)?;
+        let mut bounds = sdc
+            .exceptions
+            .iter()
+            .filter_map(|exception| match exception {
+                Exception::MaxDelay(bound) | Exception::MinDelay(bound) => Some(bound.value),
+                Exception::FalsePath(_) | Exception::MulticyclePath(_) => None,
+            });
+        assert_eq!(bounds.next(), Some(500.0), "{time}");
+        assert_eq!(bounds.next(), Some(50.0), "{time}");
+        assert_eq!(bounds.next(), Some(-12.5), "{time}");
+        assert_eq!(bounds.next(), None);
+        let [.., Exception::MulticyclePath(multicycle)] = sdc.exceptions.as_slice() else {
+            return Err("no multicycle path".into());
+        };
+        assert_eq!(multicycle.multiplier, 3, "{time}");
+    }
+    assert_ne!(written[0], written[1]);
+    Ok(())
+}
+
+#[test]
+fn invalid_exceptions_are_errors_at_the_point_of_trouble() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("inv_chain", &library)?;
+    let (end_of_command, end_of_input) = ("end of command", "end of input");
+    let no_path = "a path selector, such as -from, -through or -to";
+    let query = "an object query, such as [get_ports ...]";
+    let flag_wanted = "a flag, such as -from, -through or -to";
+    let multiplier = |text: &str| SdcErrorKind::InvalidMultiplier {
+        text: text.to_owned(),
+    };
+    let duplicate = |command: &str, flag: &str| SdcErrorKind::DuplicateFlag {
+        command: command.to_owned(),
+        flag: flag.to_owned(),
+    };
+    let unknown_cell = |name: &str| SdcErrorKind::UnknownCell {
+        name: name.to_owned(),
+    };
+    let unknown_pin = |name: &str| SdcErrorKind::UnknownPin {
+        name: name.to_owned(),
+    };
+    for (command, kind, needle, n) in [
+        // A command that names no path is refused where it ended.
+        (
+            "set_false_path\n",
+            unexpected(no_path, end_of_command),
+            "\n",
+            0,
+        ),
+        (
+            "set_false_path -setup\n",
+            unexpected(no_path, end_of_command),
+            "\n",
+            0,
+        ),
+        (
+            "set_multicycle_path 2\n",
+            unexpected(no_path, end_of_command),
+            "\n",
+            0,
+        ),
+        (
+            "set_max_delay 5\n",
+            unexpected(no_path, end_of_command),
+            "\n",
+            0,
+        ),
+        (
+            "set_min_delay -rise -fall 5\n",
+            unexpected(no_path, end_of_command),
+            "\n",
+            0,
+        ),
+        // A command that names no number is refused there too.
+        (
+            "set_multicycle_path -from [get_clocks vclk]\n",
+            unexpected("a path multiplier", end_of_command),
+            "\n",
+            0,
+        ),
+        (
+            "set_max_delay -from [get_clocks vclk]\n",
+            unexpected("a delay", end_of_command),
+            "\n",
+            0,
+        ),
+        // A multiplier is a positive integer.
+        (
+            "set_multicycle_path 2.5 -from [get_clocks vclk]",
+            multiplier("2.5"),
+            "2.5",
+            0,
+        ),
+        (
+            "set_multicycle_path 0 -from [get_clocks vclk]",
+            multiplier("0"),
+            "0",
+            0,
+        ),
+        (
+            "set_multicycle_path -2 -from [get_clocks vclk]",
+            multiplier("-2"),
+            "-2",
+            0,
+        ),
+        (
+            "set_multicycle_path 1e3 -from [get_clocks vclk]",
+            multiplier("1e3"),
+            "1e3",
+            0,
+        ),
+        (
+            "set_multicycle_path {2 3} -from [get_clocks vclk]",
+            multiplier("2 3"),
+            "{2 3}",
+            0,
+        ),
+        (
+            "set_multicycle_path abc -from [get_clocks vclk]",
+            multiplier("abc"),
+            "abc",
+            0,
+        ),
+        // A delay is a finite decimal, in the units of the library.
+        (
+            "set_max_delay abc -from [get_clocks vclk]",
+            not_a_number("abc"),
+            "abc",
+            0,
+        ),
+        (
+            "set_max_delay 1e999 -from [get_clocks vclk]",
+            not_a_number("1e999"),
+            "1e999",
+            0,
+        ),
+        (
+            "set_min_delay 1k -from [get_clocks vclk]",
+            not_a_number("1k"),
+            "1k",
+            0,
+        ),
+        // An object the netlist does not have, or a clock never defined.
+        (
+            "set_false_path -from [get_clocks nope]",
+            unknown_clock("nope"),
+            "nope",
+            0,
+        ),
+        (
+            "set_false_path -to [get_ports nothere]",
+            unknown_port("nothere"),
+            "nothere",
+            0,
+        ),
+        (
+            "set_false_path -through [get_nets nothere]",
+            unknown_net("nothere"),
+            "nothere",
+            0,
+        ),
+        (
+            "set_max_delay 5 -from [get_cells nope]",
+            unknown_cell("nope"),
+            "nope",
+            0,
+        ),
+        (
+            "set_min_delay 5 -to [get_pins nope/A]",
+            unknown_cell("nope"),
+            "nope",
+            0,
+        ),
+        (
+            "set_multicycle_path 2 -through [get_pins u1/nope]",
+            unknown_pin("u1/nope"),
+            "u1/nope",
+            0,
+        ),
+        // The same selector twice is a duplicate.
+        (
+            "set_false_path -from [get_clocks vclk] -from [get_ports in1]",
+            duplicate("set_false_path", "-from"),
+            "-from",
+            1,
+        ),
+        (
+            "set_false_path -to [get_ports in1] -to [get_ports out1]",
+            duplicate("set_false_path", "-to"),
+            "-to",
+            1,
+        ),
+        (
+            "set_false_path -setup -setup -from [get_clocks vclk]",
+            duplicate("set_false_path", "-setup"),
+            "-setup",
+            1,
+        ),
+        (
+            "set_max_delay -rise -rise 5 -from [get_clocks vclk]",
+            duplicate("set_max_delay", "-rise"),
+            "-rise",
+            1,
+        ),
+        (
+            "set_multicycle_path -start -start 2 -from [get_clocks vclk]",
+            duplicate("set_multicycle_path", "-start"),
+            "-start",
+            1,
+        ),
+        // Two flags of one family conflict; a path has one start and one end.
+        (
+            "set_false_path -from [get_clocks vclk] -rise_from [get_ports in1]",
+            unexpected(
+                "one of -from, -rise_from and -fall_from, not both",
+                "'-rise_from'",
+            ),
+            "-rise_from",
+            0,
+        ),
+        (
+            "set_multicycle_path 2 -to [get_ports in1] -fall_to [get_ports out1]",
+            unexpected("one of -to, -rise_to and -fall_to, not both", "'-fall_to'"),
+            "-fall_to",
+            0,
+        ),
+        (
+            "set_multicycle_path -start -end 2 -from [get_clocks vclk]",
+            unexpected("one of -start and -end, not both", "'-end'"),
+            "-end",
+            0,
+        ),
+        // A selector takes a query, which is all that follows a flag.
+        (
+            "set_false_path -from in1",
+            unexpected(query, "'in1'"),
+            "in1",
+            0,
+        ),
+        (
+            "set_false_path -from -to [get_clocks vclk]",
+            unexpected(query, "'-to'"),
+            "-to",
+            0,
+        ),
+        (
+            "set_false_path -from\n",
+            unexpected(query, end_of_command),
+            "\n",
+            0,
+        ),
+        (
+            "set_false_path [get_clocks vclk]",
+            unexpected(flag_wanted, "a query"),
+            "[get_clocks vclk]",
+            0,
+        ),
+        (
+            "set_false_path -from [get_clocks vclk] [get_clocks vclk]",
+            unexpected(flag_wanted, "a query"),
+            "[get_clocks vclk]",
+            1,
+        ),
+        (
+            "set_false_path 5",
+            unexpected("a flag, or the end of the command", "'5'"),
+            "5",
+            0,
+        ),
+        (
+            "set_max_delay 5 6 -from [get_clocks vclk]",
+            unexpected("the end of the command, which takes one number", "'6'"),
+            "6",
+            0,
+        ),
+        (
+            "set_multicycle_path -from [get_clocks vclk] 2 3",
+            unexpected("the end of the command, which takes one number", "'3'"),
+            "3",
+            0,
+        ),
+    ] {
+        refused_command(&netlist, &library, command, kind, needle, n)?;
+    }
+
+    // At the end of the input, the message says so, and the span is empty.
+    for (src, expected) in [
+        ("set_false_path", no_path),
+        (
+            "set_multicycle_path -from [get_clocks vclk]",
+            "a path multiplier",
+        ),
+        ("set_max_delay -from [get_clocks vclk]", "a delay"),
+        ("set_false_path -from", query),
+    ] {
+        let full = format!("create_clock -name vclk -period 100\n{src}");
+        let error = refused(&full, &netlist, &library)?;
+        assert_eq!(
+            error.kind,
+            unexpected(expected, end_of_input),
+            "{src:?}: {error}"
+        );
+        assert_eq!(error.span, end(&full), "{src:?}: {error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn exception_builders_require_a_selector() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("inv_chain", &library)?;
+    let mut sdc = Constraints::new(&netlist);
+    // A selector can be present even when its collection is empty.
+    sdc.set_false_path(FalsePath {
+        path: path(None, vec![selector(cells(&[]))], None),
+        checks: Checks::Hold,
+        edge: None,
+    })?;
+    let original = sdc.exceptions.clone();
+    let missing = path(None, vec![], None);
+    let bound = PathDelayBound {
+        path: missing.clone(),
+        edge: None,
+        value: 1.0,
+    };
+    for result in [
+        sdc.set_false_path(FalsePath {
+            path: missing.clone(),
+            checks: Checks::Both,
+            edge: None,
+        }),
+        sdc.set_multicycle_path(MulticyclePath {
+            path: missing,
+            checks: Checks::Both,
+            edge: None,
+            reference: None,
+            multiplier: 2,
+        }),
+        sdc.set_max_delay(bound.clone()),
+        sdc.set_min_delay(bound),
+    ] {
+        assert_eq!(result, Err(SdcErrorKind::MissingPathSelector));
+    }
+    assert_eq!(sdc.exceptions, original);
+    Ok(())
+}
+
+#[test]
+fn an_exception_names_objects_the_netlist_has() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("inv_chain", &library)?;
+    // inv_chain has four instances, u1 to u4, each with the connections A
+    // and ZN, the 0 and the 1.
+    let mut sdc = Constraints::new(&netlist);
+    sdc.create_clock(Clock::new("vclk", 100.0))?;
+    let in1 = net_id(&netlist, "in1");
+    let (from, through, to) = (
+        |objects| path(Some(selector(objects)), vec![], None),
+        |objects| path(None, vec![selector(objects)], None),
+        |objects| path(None, vec![], Some(selector(objects))),
+    );
+    for (found, kind) in [
+        (
+            sdc.set_false_path(FalsePath {
+                path: from(PathObjects::Nets(vec![NetId(99)])),
+                checks: Checks::Both,
+                edge: None,
+            }),
+            unknown_net("net bit #99"),
+        ),
+        (
+            sdc.set_multicycle_path(MulticyclePath {
+                path: through(clocks(&["nope"])),
+                checks: Checks::Both,
+                edge: None,
+                reference: None,
+                multiplier: 2,
+            }),
+            unknown_clock("nope"),
+        ),
+        (
+            sdc.set_max_delay(PathDelayBound {
+                path: to(cells(&[4])),
+                edge: None,
+                value: 1.0,
+            }),
+            SdcErrorKind::UnknownCell {
+                name: "instance #4".to_owned(),
+            },
+        ),
+        (
+            sdc.set_min_delay(PathDelayBound {
+                path: from(pins(&[(0, 2)])),
+                edge: None,
+                value: 1.0,
+            }),
+            SdcErrorKind::UnknownPin {
+                name: "pin #2 of instance #0".to_owned(),
+            },
+        ),
+        (
+            sdc.set_min_delay(PathDelayBound {
+                path: from(pins(&[(4, 0)])),
+                edge: None,
+                value: 1.0,
+            }),
+            SdcErrorKind::UnknownPin {
+                name: "pin #0 of instance #4".to_owned(),
+            },
+        ),
+        // A port is not a pin of an instance.
+        (
+            sdc.set_false_path(FalsePath {
+                path: from(PathObjects::Pins(vec![Terminal::Port(in1)])),
+                checks: Checks::Both,
+                edge: None,
+            }),
+            SdcErrorKind::UnknownPin {
+                name: "in1".to_owned(),
+            },
+        ),
+        (
+            sdc.set_false_path(FalsePath {
+                path: from(PathObjects::Pins(vec![Terminal::Port(NetId(99))])),
+                checks: Checks::Both,
+                edge: None,
+            }),
+            SdcErrorKind::UnknownPin {
+                name: "port bit #99".to_owned(),
+            },
+        ),
+        // The multiplier and the bound.
+        (
+            sdc.set_multicycle_path(MulticyclePath {
+                path: from(clocks(&["vclk"])),
+                checks: Checks::Both,
+                edge: None,
+                reference: None,
+                multiplier: 0,
+            }),
+            SdcErrorKind::InvalidMultiplier {
+                text: "0".to_owned(),
+            },
+        ),
+        (
+            sdc.set_max_delay(PathDelayBound {
+                path: from(cells(&[0])),
+                edge: None,
+                value: f64::INFINITY,
+            }),
+            not_a_number("inf"),
+        ),
+        (
+            sdc.set_min_delay(PathDelayBound {
+                path: from(nets(&netlist, &["in1"])),
+                edge: None,
+                value: f64::NAN,
+            }),
+            not_a_number("NaN"),
+        ),
+    ] {
+        assert_eq!(found, Err(kind));
+    }
+    // A refused exception leaves the constraints as they were.
+    assert!(sdc.exceptions.is_empty());
+
+    // What the netlist has is kept, in the order it was added.
+    let on_clk = from(clocks(&["vclk"]));
+    sdc.set_false_path(FalsePath {
+        path: on_clk.clone(),
+        checks: Checks::Hold,
+        edge: Some(Edge::Fall),
+    })?;
+    sdc.set_multicycle_path(MulticyclePath {
+        path: through(pins(&[(3, 1)])),
+        checks: Checks::Setup,
+        edge: None,
+        reference: Some(Reference::Start),
+        multiplier: 5,
+    })?;
+    sdc.set_max_delay(PathDelayBound {
+        path: to(nets(&netlist, &["out1"])),
+        edge: None,
+        value: -1.0,
+    })?;
+    sdc.set_min_delay(PathDelayBound {
+        path: on_clk,
+        edge: Some(Edge::Rise),
+        value: 0.0,
+    })?;
+    assert_eq!(sdc.exceptions.len(), 4);
+    assert!(matches!(
+        &sdc.exceptions[..],
+        [
+            Exception::FalsePath(_),
+            Exception::MulticyclePath(MulticyclePath {
+                multiplier: 5,
+                reference: Some(Reference::Start),
+                ..
+            }),
+            Exception::MaxDelay(PathDelayBound { value: -1.0, .. }),
+            Exception::MinDelay(PathDelayBound { value: 0.0, .. }),
+        ]
+    ));
     Ok(())
 }
