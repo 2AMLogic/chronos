@@ -342,3 +342,22 @@ fn unknown_and_unterminated_records_still_fail() {
         }
     }
 }
+
+#[test]
+fn skipped_net_requires_end_before_the_next_net() {
+    for block in ["*R_NET", "*D_PNET", "*R_PNET"] {
+        for next in ["*D_NET", "*R_NET", "*D_PNET", "*R_PNET"] {
+            let src = format!("{HEADER}{block} old 0\n{next} keep 0\n*END\n");
+            let error = parse(&src).unwrap_err();
+            assert_eq!(error.message, format!("missing *END for {block}"));
+            assert_eq!(&src[error.span.start.offset..error.span.end.offset], next);
+        }
+
+        let src = format!("{HEADER}{block} old 0\n*END\n*D_NET keep 0\n*END\n");
+        let spef = parse(&src).unwrap();
+        assert_eq!(spef.nets.len(), 1);
+        assert_eq!(spef.nets[0].name, "keep");
+        let skipped = format!("{block} old 0\n*END");
+        assert_eq!(skipped_text(&spef, &src), [(block, skipped.as_str())]);
+    }
+}

@@ -6,12 +6,12 @@
 //! net owns its connections, capacitors and resistors in source order.
 //! Time is in ps, capacitance in fF, and resistance in ohms.
 //!
-//! Top-level sections without a model are skipped, never rejected:
-//! `*POWER_NETS`, `*GROUND_NETS`, `*PHYSICAL_PORTS`, `*DEFINE` and `*PDEFINE`
-//! run to the next keyword, and `*R_NET`, `*D_PNET` and `*R_PNET` blocks run
-//! to their `*END`. [`Spef::skipped`] lists each with its source span, and
-//! [`Spef::nets`] holds only the `*D_NET` nets. Any other top-level record is
-//! an error.
+//! The reader skips `*POWER_NETS`, `*GROUND_NETS`, `*PHYSICAL_PORTS`,
+//! `*DEFINE` and `*PDEFINE` up to the next keyword. It skips `*R_NET`,
+//! `*D_PNET` and `*R_PNET` through their `*END`. A skipped net must end before
+//! the next net header or EOF. [`Spef::skipped`] lists each skipped section
+//! with its source span, and [`Spef::nets`] holds only the `*D_NET` nets.
+//! Unknown top-level records are errors.
 //!
 //! [`Net::total_cap_ff`] is the extracted NLDM load. [`Net::elmore_delays_ps`]
 //! gives the first moment at each load pin for a resistive tree. Each edge on

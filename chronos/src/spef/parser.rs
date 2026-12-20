@@ -134,6 +134,9 @@ fn skip_net(rows: &mut Records<'_>, key: Word<'_>) -> Result<Span, ParseError> {
             row.fields::<0>()?;
             return Ok(Span::new(key.span.start, row.key.span.end));
         }
+        if row.key.text == "*D_NET" || is_skipped_net(row.key.text) {
+            return Err(row.key.error(format!("missing *END for {}", key.text)));
+        }
     }
     Err(ParseError::new(
         rows.eof(),
