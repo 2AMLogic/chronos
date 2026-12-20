@@ -10,6 +10,11 @@ _None yet._
 
 ## Entries
 
+### 2026-12-20
+
+- **PR #51**: feat: read SPEF parasitics and compute Elmore tree delays
+- **Issue #41** (closed): Add IEEE 1481 SPEF parasitic RC net reader and Elmore tree delay calculator
+
 ### 2026-12-19
 
 - **PR #47**: refactor: drop the fan-in scan from timing graph levelization
