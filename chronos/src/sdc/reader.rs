@@ -326,9 +326,10 @@ impl<'a, 'n> Reader<'a, 'n> {
     /// of the connection among its `pins`.
     fn pins(&self, args: &[Token<'a>], close: Token<'a>) -> Result<Vec<Terminal>, SdcError> {
         named(args, close, "a pin name, such as u1/A", |name, token| {
-            // Both linked names can contain '/'. Try each boundary, retaining
-            // the original first-slash interpretation when it names a pin.
+            // Either linked name can contain '/', so distinct boundaries can
+            // identify different connections with the same spelling.
             let mut known_cell = false;
+            let mut found = None;
             for (slash, _) in name.match_indices('/') {
                 let Some((instance, cell)) = self
                     .netlist
@@ -345,8 +346,19 @@ impl<'a, 'n> Reader<'a, 'n> {
                     .iter()
                     .position(|connection| connection.pin.name == name[slash + 1..])
                 {
-                    return Ok(Terminal::Pin { instance, pin });
+                    if found.is_some() {
+                        return Err(SdcError::new(
+                            within(self.src, token, name),
+                            SdcErrorKind::AmbiguousPin {
+                                name: name.to_owned(),
+                            },
+                        ));
+                    }
+                    found = Some(Terminal::Pin { instance, pin });
                 }
+            }
+            if let Some(terminal) = found {
+                return Ok(terminal);
             }
             match name.rsplit_once('/') {
                 Some((instance, _)) if !known_cell && !instance.is_empty() => Err(SdcError::new(

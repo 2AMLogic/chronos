@@ -2020,6 +2020,7 @@ fn pin_queries_resolve_slashes_in_linked_names() -> R<()> {
             cell (INV) {
                 pin (A) { direction : input; }
                 pin ("in/B") { direction : input; }
+                pin ("u1/ZN") { direction : input; }
                 pin (ZN) { direction : output; }
             }
         }"#,
@@ -2027,7 +2028,7 @@ fn pin_queries_resolve_slashes_in_linked_names() -> R<()> {
     let netlist = linked(
         r"module m(input a, output y);
             INV \blk/u1 (.A(a), .ZN(y));
-            INV blk (.\in/B (a));
+            INV blk (.\in/B (a), .\u1/ZN (a));
         endmodule",
         &library,
     )?;
@@ -2044,6 +2045,17 @@ fn pin_queries_resolve_slashes_in_linked_names() -> R<()> {
             Some(selector(pins(&[(0, 0), (1, 0)]))),
         ))]
     );
+    // blk/u1's ZN and blk's u1/ZN are distinct connections with the same spelling.
+    refused_command(
+        &netlist,
+        &library,
+        "set_false_path -to [get_pins {blk/in/B blk/u1/ZN}]",
+        SdcErrorKind::AmbiguousPin {
+            name: "blk/u1/ZN".to_owned(),
+        },
+        "blk/u1/ZN",
+        0,
+    )?;
     refused_command(
         &netlist,
         &library,

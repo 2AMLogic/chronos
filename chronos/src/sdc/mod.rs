@@ -214,6 +214,11 @@ pub enum SdcErrorKind {
         /// The name, as written.
         name: String,
     },
+    /// An instance/pin name that matches multiple connected pins.
+    AmbiguousPin {
+        /// The name, as written.
+        name: String,
+    },
     /// A timing exception has no start, through or end selector.
     MissingPathSelector,
     /// A net bit that is not a port, where a port is needed.
@@ -302,6 +307,9 @@ impl fmt::Display for SdcErrorKind {
             Self::UnknownClock { name } => write!(f, "no clock {name:?}"),
             Self::UnknownCell { name } => write!(f, "no cell {name:?} in the netlist"),
             Self::UnknownPin { name } => write!(f, "no pin {name:?} in the netlist"),
+            Self::AmbiguousPin { name } => {
+                write!(f, "pin name {name:?} matches multiple connections")
+            }
             Self::MissingPathSelector => write!(f, "a timing exception needs a path selector"),
             Self::NotAPort { name } => write!(f, "{name:?} is not a port"),
             Self::NotAnInput { port } => write!(f, "port {port:?} is not an input"),
