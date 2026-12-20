@@ -12,6 +12,8 @@ _None yet._
 
 ### 2026-12-20
 
+- **PR #61**: feat: read Liberty leakage and internal power groups
+- **Issue #60** (closed): liberty: read leakage_power and internal_power groups with power_lut_template tables
 - **PR #57**: feat: parse SDC timing exceptions with get_pins and get_cells queries
 - **PR #55**: fix: skip unsupported SPEF sections and record their spans
 - **Issue #56** (closed): sdc: parse and model set_false_path, set_multicycle_path, and set_max_delay timing exceptions
