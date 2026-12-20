@@ -18,7 +18,7 @@
 mod ast;
 mod lexer;
 mod model;
-mod units;
+pub(crate) mod units;
 
 use std::fmt;
 
