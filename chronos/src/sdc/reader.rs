@@ -251,6 +251,7 @@ impl<'a, 'n> Reader<'a, 'n> {
             args,
             close,
             if ports { "a port name" } else { "a net name" },
+            bit_names,
             |name, token| {
                 let found = self
                     .netlist
@@ -281,7 +282,7 @@ impl<'a, 'n> Reader<'a, 'n> {
         close: Token<'a>,
         sdc: &Constraints<'n>,
     ) -> Result<Vec<String>, SdcError> {
-        named(args, close, "a clock name", |name, token| {
+        named(args, close, "a clock name", bit_names, |name, token| {
             // Prefer the linked spelling (an escaped scalar ends in a space).
             sdc.clock(name)
                 .or_else(|| sdc.clock(name.trim_end()))
@@ -300,32 +301,39 @@ impl<'a, 'n> Reader<'a, 'n> {
     /// The instances that a `get_cells` query names in `args`, by their index
     /// in [`Netlist::instances`].
     fn cells(&self, args: &[Token<'a>], close: Token<'a>) -> Result<Vec<usize>, SdcError> {
-        named(args, close, "a cell name", |name, token| {
-            // An escaped identifier names an instance without the backslash
-            // and the space that end it in Verilog.
-            let plain = name.strip_prefix('\\').unwrap_or(name).trim_end();
+        let find_instance = |name: &str| {
             self.netlist
                 .instances
                 .iter()
-                .enumerate()
-                .find(|(_, cell)| cell.name == plain)
-                .map(|(cell, _)| cell)
-                .ok_or_else(|| {
-                    SdcError::new(
-                        within(self.src, token, name),
-                        SdcErrorKind::UnknownCell {
-                            name: plain.to_owned(),
-                        },
-                    )
-                })
-        })
+                .position(|cell| cell.name == name)
+        };
+        named(
+            args,
+            close,
+            "a cell name",
+            str::split_whitespace,
+            |name, token| {
+                // A linked name can itself start with a backslash. Only try
+                // Verilog's escaped spelling after checking the literal name.
+                find_instance(name)
+                    .or_else(|| name.strip_prefix('\\').and_then(find_instance))
+                    .ok_or_else(|| {
+                        SdcError::new(
+                            within(self.src, token, name),
+                            SdcErrorKind::UnknownCell {
+                                name: name.to_owned(),
+                            },
+                        )
+                    })
+            },
+        )
     }
 
     /// The connections that a `get_pins` query names in `args`, each written
     /// `instance/pin`: the index of the instance in [`Netlist::instances`] and
     /// of the connection among its `pins`.
     fn pins(&self, args: &[Token<'a>], close: Token<'a>) -> Result<Vec<Terminal>, SdcError> {
-        named(args, close, "a pin name, such as u1/A", |name, token| {
+        let find_pin = |name: &str, token| {
             // Either linked name can contain '/', so distinct boundaries can
             // identify different connections with the same spelling.
             let mut known_cell = false;
@@ -370,11 +378,18 @@ impl<'a, 'n> Reader<'a, 'n> {
                 _ => Err(SdcError::new(
                     within(self.src, token, name),
                     SdcErrorKind::UnknownPin {
-                        name: name.trim_end().to_owned(),
+                        name: name.to_owned(),
                     },
                 )),
             }
-        })
+        };
+        named(
+            args,
+            close,
+            "a pin name, such as u1/A",
+            str::split_whitespace,
+            find_pin,
+        )
     }
 
     /// Reads one command once its name is read.
@@ -926,12 +941,12 @@ fn constrain_span(
     }
 }
 
-/// The object names in the text of a braced or quoted word of a query: they
+/// Net bit names (also used for ports and clocks derived from them)
 /// are separated by white space, except that a name which starts with a
 /// backslash, an escaped identifier, takes the one white space character
 /// after it as its own, since that is what ends such an identifier in
 /// Verilog and [`BitNet::name`](crate::netlist::BitNet::name) keeps it.
-fn names(text: &str) -> Vec<&str> {
+fn bit_names(text: &str) -> Vec<&str> {
     let mut names = Vec::new();
     let mut rest = text;
     while !rest.trim_start().is_empty() {
@@ -967,16 +982,17 @@ fn is_named(name: &str, written: &str) -> bool {
 
 /// The objects that the names in `args` resolve to through `find`, each once
 /// and in the order they are named. A query names at least one object.
-fn named<'t, T: PartialEq>(
+fn named<'t, T: PartialEq, I: IntoIterator<Item = &'t str>>(
     args: &[Token<'t>],
     close: Token<'t>,
     expected: &str,
+    split: fn(&'t str) -> I,
     mut find: impl FnMut(&str, Token<'t>) -> Result<T, SdcError>,
 ) -> Result<Vec<T>, SdcError> {
     let mut found: Vec<T> = Vec::new();
     let mut named = 0;
     for &token in args {
-        for name in names(token.text) {
+        for name in split(token.text) {
             named += 1;
             let object = find(name, token)?;
             if !found.contains(&object) {

@@ -2012,6 +2012,32 @@ set_false_path -from [get_ports clk] -through [get_nets {n1 n2}] -to [all_output
 }
 
 #[test]
+fn cells_and_pin_lists_preserve_a_linked_leading_backslash() -> R<()> {
+    let library = stdcells()?;
+    let netlist = linked(
+        r"module m(input a, input b, output y, output z);
+            INV u1 (.A(a), .ZN(y));
+            INV \\u1 (.A(b), .ZN(z));
+        endmodule",
+        &library,
+    )?;
+    assert_eq!(netlist.instances[1].name, r"\u1");
+    for (query, expected) in [
+        (r"get_cells {\u1 u1}", cells(&[1, 0])),
+        (r"get_pins {\u1/A \u1/ZN}", pins(&[(1, 0), (1, 1)])),
+    ] {
+        let src = format!("set_false_path -to [{query}]");
+        let sdc = parse_sdc(&src, &netlist, &library)?;
+        assert_eq!(
+            sdc.exceptions,
+            [false_path(path(None, vec![], Some(selector(expected))))],
+            "{src}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn pin_queries_resolve_slashes_in_linked_names() -> R<()> {
     let library = library(
         r#"library (u) {
