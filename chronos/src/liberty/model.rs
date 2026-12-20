@@ -49,6 +49,7 @@ impl Library {
     /// one. A power table that names a template must find a
     /// `power_lut_template` of that name, or a `lu_table_template` of it;
     /// `scalar`, the format's predefined template of one value, needs none.
+    /// Power tables support at most two axes, including template overrides.
     ///
     /// # Errors
     ///
@@ -128,8 +129,8 @@ impl Library {
         let group = found.ok_or(LibertyError::NoLibrary { span: file.span })?;
         let name = group_name(group, "library")?.to_owned();
         let units = Units::of(group)?;
-        let templates = TableTemplate::collect(&group.items, units, TIMING_TEMPLATE)?;
-        let power_templates = TableTemplate::collect(&group.items, units, POWER_TEMPLATE)?;
+        let templates = ParsedTemplate::collect(&group.items, units, TIMING_TEMPLATE)?;
+        let power_templates = ParsedTemplate::collect(&group.items, units, POWER_TEMPLATE)?;
         let cells = Cell::collect(
             &group.items,
             units,
@@ -141,8 +142,8 @@ impl Library {
         Ok(Self {
             name,
             units,
-            templates,
-            power_templates,
+            templates: templates.into_iter().map(|t| t.model).collect(),
+            power_templates: power_templates.into_iter().map(|t| t.model).collect(),
             cells,
         })
     }
@@ -249,13 +250,20 @@ pub struct TableTemplate {
     pub index_2: Option<Vec<f64>>,
 }
 
+/// Keep the third-axis declaration until all power table references are resolved,
+/// including references to timing templates.
+struct ParsedTemplate {
+    model: TableTemplate,
+    third_axis: Option<Span>,
+}
+
 /// The templates of a library, by the group each was read from.
 #[derive(Clone, Copy)]
 struct Templates<'a> {
     /// The `lu_table_template` groups.
-    timing: &'a [TableTemplate],
+    timing: &'a [ParsedTemplate],
     /// The `power_lut_template` groups.
-    power: &'a [TableTemplate],
+    power: &'a [ParsedTemplate],
 }
 
 impl<'a> Templates<'a> {
@@ -265,9 +273,11 @@ impl<'a> Templates<'a> {
     /// A timing table names a `lu_table_template`. A power table names a
     /// `power_lut_template`; when the library has none of that name, a
     /// `lu_table_template` of it serves, the two groups having one form.
-    fn find(self, kind: TableKind, name: &str) -> Option<(&'a TableTemplate, &'static str)> {
-        let named = |templates: &'a [TableTemplate]| {
-            templates.iter().find(|template| template.name == name)
+    fn find(self, kind: TableKind, name: &str) -> Option<(&'a ParsedTemplate, &'static str)> {
+        let named = |templates: &'a [ParsedTemplate]| {
+            templates
+                .iter()
+                .find(|template| template.model.name == name)
         };
         if kind.is_power() {
             named(self.power)
@@ -279,7 +289,7 @@ impl<'a> Templates<'a> {
     }
 }
 
-impl TableTemplate {
+impl ParsedTemplate {
     /// The templates among the items of the `library` group that are groups
     /// of kind `kind`, in file order.
     fn collect(
@@ -291,27 +301,43 @@ impl TableTemplate {
         for item in items {
             if let Item::Group(group) = item {
                 if group.name == kind {
-                    let template = Self::from_group(group, units, kind)?;
-                    if templates.iter().any(|other| other.name == template.name) {
+                    let model = TableTemplate::from_group(group, units, kind)?;
+                    if templates.iter().any(|other| other.model.name == model.name) {
                         return Err(LibertyError::DuplicateName {
                             group: kind,
-                            name: template.name,
+                            name: model.name,
                             span: group.name_span,
                         });
                     }
-                    templates.push(template);
+                    templates.push(Self {
+                        model,
+                        third_axis: third_axis(&group.items),
+                    });
                 }
             }
         }
         Ok(templates)
     }
+}
 
+/// The first declaration of a third axis, on a template or a table.
+fn third_axis(items: &[Item<'_>]) -> Option<Span> {
+    items.iter().find_map(|item| {
+        let name = match item {
+            Item::Attr(attr) => attr.name,
+            Item::ComplexAttr(attr) => attr.name,
+            Item::Group(_) => return None,
+        };
+        matches!(name, "variable_3" | "index_3").then(|| item.span())
+    })
+}
+
+impl TableTemplate {
     /// Reads a template group of kind `kind`, one of the two template groups.
     ///
     /// The group must give `variable_1` and `index_1`, and `variable_2` and
-    /// `index_2` together or neither. The format allows a third variable and
-    /// a third index too; they are not read, so a table over three variables
-    /// has more values than the two axes take.
+    /// `index_2` together or neither. The model retains the first two axes.
+    /// A power table referencing a third axis reports its declaration.
     fn from_group(
         group: &Group<'_>,
         units: Units,
@@ -659,8 +685,8 @@ impl InternalPower {
 /// transition at the pin.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PowerTable {
-    /// The one value of a table that names the predefined `scalar` template,
-    /// which has no axis.
+    /// The one value of a table that names the predefined `scalar` template.
+    /// An explicit `index_1` with one finite point also reads as a scalar.
     Scalar(f64),
     /// A table over one or two variables.
     Table(Table),
@@ -676,6 +702,9 @@ impl PowerTable {
     ) -> Result<Self, LibertyError> {
         let kind = TableKind::Power(kind);
         let reference = reference(group, kind)?;
+        if let Some(span) = third_axis(&group.items) {
+            return Err(LibertyError::ThirdPowerAxis { span });
+        }
         if reference.unquoted() == SCALAR {
             return Self::scalar(group, kind, units);
         }
@@ -684,9 +713,17 @@ impl PowerTable {
         )?))
     }
 
-    /// Reads a table over the predefined `scalar` template: one value, and
-    /// no axis, whatever `index_1` or `index_2` the table gives.
+    /// Reads one scalar value. An explicit singleton `index_1` still
+    /// denotes just one point and has no axis unit to scale.
     fn scalar(group: &Group<'_>, kind: TableKind, units: Units) -> Result<Self, LibertyError> {
+        if let Some(index) = complex(&group.items, "index_1")? {
+            if numbers(Scale::IDENTITY, index)?.len() != 1 {
+                return Err(LibertyError::ScalarPowerIndex { span: index.span });
+            }
+        }
+        if let Some(index) = complex(&group.items, "index_2")? {
+            return Err(LibertyError::ScalarPowerIndex { span: index.span });
+        }
         let values = complex(&group.items, "values")?.ok_or(LibertyError::MissingAttribute {
             group: kind.name(),
             attribute: "values",
@@ -894,7 +931,7 @@ impl Table {
         units: Units,
         templates: Templates<'_>,
     ) -> Result<Self, LibertyError> {
-        let (template, template_group) =
+        let (parsed, template_group) =
             templates.find(kind, reference.unquoted()).ok_or_else(|| {
                 LibertyError::MissingTemplate {
                     template: reference.unquoted().to_owned(),
@@ -902,6 +939,12 @@ impl Table {
                     span: reference.span,
                 }
             })?;
+        if kind.is_power() {
+            if let Some(span) = parsed.third_axis {
+                return Err(LibertyError::ThirdPowerAxis { span });
+            }
+        }
+        let template = &parsed.model;
         let at = group.name_span;
         let index_1 = match complex(&group.items, "index_1")? {
             Some(attr) => numbers(units.scale(template.variable_1.quantity()), attr)?,
@@ -1479,6 +1522,16 @@ pub enum LibertyError {
         /// The template name, or the name of the table.
         span: Span,
     },
+    /// A power table declares or inherits an unsupported third axis.
+    ThirdPowerAxis {
+        /// The third variable or index declaration.
+        span: Span,
+    },
+    /// A scalar power table gives indices incompatible with a single point.
+    ScalarPowerIndex {
+        /// The index declaration.
+        span: Span,
+    },
     /// A table with another number of values than its axes have points.
     ValueCount {
         /// The number of axis points, multiplied for a two-dimensional table.
@@ -1518,6 +1571,8 @@ impl LibertyError {
             | Self::DuplicateAttribute { span, .. }
             | Self::DuplicateName { span, .. }
             | Self::MissingTemplate { span, .. }
+            | Self::ThirdPowerAxis { span }
+            | Self::ScalarPowerIndex { span }
             | Self::ValueCount { span, .. }
             | Self::InvalidTable { span, .. } => *span,
         }
@@ -1573,6 +1628,10 @@ impl fmt::Display for LibertyError {
                     TIMING_TEMPLATE
                 };
                 write!(f, "no {groups} named {template:?}, referenced by {table}")
+            }
+            Self::ThirdPowerAxis { .. } => f.write_str("power tables support at most two axes"),
+            Self::ScalarPowerIndex { .. } => {
+                f.write_str("a scalar power table allows only an optional index_1 with one point")
             }
             Self::ValueCount {
                 expected, found, ..

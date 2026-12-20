@@ -88,17 +88,10 @@ impl Units {
     /// The scale of the values of an `internal_power` table, to femtojoules.
     ///
     /// Such a value is the energy one transition consumes inside the cell.
-    /// Its unit is the unit of `capacitive_load_unit` charged to the voltage
-    /// of `voltage_unit`: the Liberty User Guide (Vol. 1, ch. 8, "Defining
-    /// Internal Power Groups") says that the unit of the internal power
-    /// depends on these two unit attributes, and that with
-    /// `voltage_unit : "1V"` and `capacitive_load_unit(1.0, "ff")` the unit
-    /// of the `internal_power` group is 10^-15 joule per transition. A farad
-    /// charged to a volt holds a joule, so the scale is the capacitance scale
-    /// times the square of the voltage scale, and a femtofarad charged to a
-    /// volt is the femtojoule. Neither `time_unit` nor `leakage_power_unit`
-    /// enters: the first turns an energy into a power by the activity factor,
-    /// and the second is the unit of the leakage-power values.
+    /// The Liberty User Guide (Vol. 1, ch. 8, "Defining Internal Power
+    /// Groups") derives its unit from `capacitive_load_unit` × `voltage_unit`².
+    /// Dimensionally, 1 F × (1 V)² = 1 J, so the guide's example of 1 fF
+    /// and 1 V gives 1 fJ per transition.
     pub fn energy(self) -> Scale {
         Scale {
             mantissa: self.voltage.mantissa * self.voltage.mantissa * self.capacitance.mantissa,
@@ -121,6 +114,11 @@ pub(crate) enum UnitPart {
 }
 
 impl Scale {
+    pub(super) const IDENTITY: Self = Self {
+        mantissa: 1.0,
+        exponent: 0,
+    };
+
     /// The factor a number in library units is multiplied by to be in
     /// canonical units. Infinite when the scale overflows, which
     /// [`Library::from_ast`](crate::liberty::Library::from_ast) rules out.
@@ -903,11 +901,7 @@ mod tests {
     }
 
     #[test]
-    fn an_energy_is_a_capacitance_charged_to_a_voltage() {
-        // The unit of an internal_power table is its library's
-        // capacitive_load_unit charged to the voltage_unit, so the scale to
-        // femtojoules is the capacitance scale times the square of the
-        // voltage scale.
+    fn internal_energy_scales_with_capacitance_and_voltage_squared() {
         let mut units = Units {
             time: unit("1ns", Time),
             capacitance: pair_unit("1", "pf", Capacitance),
@@ -916,13 +910,13 @@ mod tests {
             resistance: unit("1kohm", Resistance),
             power: unit("1nW", Power),
         };
-        // 1 pF at 1 V holds a pJ.
+        // 1 pF × (1 V)² = 1 pJ.
         assert_eq!(units.energy().factor(), 1000.0);
         assert_eq!(units.energy().apply("0.00883352"), Some(8.83352));
-        // 1 ff at 1 V holds an fJ: the 10^-15 joule of the User Guide.
+        // 1 fF × (1 V)² = 1 fJ, the example in the User Guide.
         units.capacitance = pair_unit("1", "ff", Capacitance);
         assert_eq!(units.energy().factor(), 1.0);
-        // 1 pF at 100 mV holds 10 fJ.
+        // 1 pF × (100 mV)² = 10 fJ.
         units.capacitance = pair_unit("1", "pf", Capacitance);
         units.voltage = unit("100mV", Voltage);
         assert_eq!(units.energy().factor(), 10.0);

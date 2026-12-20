@@ -1402,16 +1402,13 @@ const POWER_SLEW: &str = "  power_lut_template (slew) {\n    variable_1 : input_
 /// named `slew_load`.
 const POWER_GRID: &str = "  power_lut_template (slew_load) {\n    variable_1 : input_transition_time;\n    variable_2 : total_output_net_capacitance;\n    index_1 (\"0.010, 0.100\");\n    index_2 (\"0.010, 0.200\");\n  }\n";
 
-/// Units in which a table value is 100 fJ, as 100 fF charged to 1 V, and a
-/// leakage value a milliwatt.
+/// A table unit of 100 fF × (1 V)² = 100 fJ and a leakage unit of 1 mW.
 const UNITS_HUNDRED_FF: &str = "  time_unit : \"10ps\";\n  capacitive_load_unit (100, ff);\n  voltage_unit : \"1V\";\n  current_unit : \"1A\";\n  pulling_resistance_unit (1, ohm);\n  leakage_power_unit : \"1mW\";\n";
 
-/// Units in which a table value is 10 fJ, as 1 pF charged to 100 mV, and a
-/// leakage value a picowatt.
+/// A table unit of 1 pF × (100 mV)² = 10 fJ and a leakage unit of 1 pW.
 const UNITS_LOW_VOLTAGE: &str = "  time_unit : \"1ns\";\n  capacitive_load_unit (1, pf);\n  voltage_unit : \"100mV\";\n  current_unit : \"1uA\";\n  pulling_resistance_unit (10, ohm);\n  leakage_power_unit : \"1pW\";\n";
 
-/// Units in which a table value is 1 fJ, as 1 ff charged to 1 V, the pair
-/// the Liberty User Guide gives.
+/// The Liberty User Guide's example table unit of 1 fF × (1 V)² = 1 fJ.
 const UNITS_FEMTOFARAD: &str = "  time_unit : \"1ns\";\n  capacitive_load_unit (1, ff);\n  voltage_unit : \"1V\";\n  current_unit : \"1mA\";\n  pulling_resistance_unit (1, kohm);\n  leakage_power_unit : \"nW\";\n";
 
 /// The body of an `internal_power` group with a two-dimensional `rise_power`
@@ -1603,8 +1600,8 @@ fn power_tables_evaluate_through_the_nldm_evaluator() -> R<()> {
 
 #[test]
 fn internal_power_and_leakage_scale_with_the_library_units() -> R<()> {
-    // The energy unit of a library is its capacitive_load_unit charged to its
-    // voltage_unit, by the Liberty User Guide (Vol. 1, ch. 8, "Defining
+    // The energy unit is capacitive_load_unit × voltage_unit²,
+    // by the Liberty User Guide (Vol. 1, ch. 8, "Defining
     // Internal Power Groups"), and the values of its leakage attributes are in
     // its leakage_power_unit. Each row is one unit set, the table values and
     // the leakage values written in it, and what they come to by hand.
@@ -1625,7 +1622,7 @@ fn internal_power_and_leakage_scale_with_the_library_units() -> R<()> {
         state_w: f64,
     }
     let cases = [
-        // 100 fF at 1 V holds 100 fJ, so 0.011 is 1.1 fJ and 0.017 is 1.7 fJ;
+        // 100 fF × (1 V)² = 100 fJ, so 0.011 is 1.1 fJ and 0.017 is 1.7 fJ;
         // 10 ps and 100 fF make 0.010 the 0.1 ps and the 1 fF; 2.5 mW is
         // 2.5e-3 W and 3.5 mW is 3.5e-3 W.
         Case {
@@ -1641,7 +1638,7 @@ fn internal_power_and_leakage_scale_with_the_library_units() -> R<()> {
             cell_w: 2.5e-3,
             state_w: 3.5e-3,
         },
-        // 1 pF at 100 mV holds 10 fJ, so 0.11 is 1.1 fJ and 0.17 is 1.7 fJ;
+        // 1 pF × (100 mV)² = 10 fJ, so 0.11 is 1.1 fJ and 0.17 is 1.7 fJ;
         // 2500 pW is 2.5e-9 W and 3500 pW is 3.5e-9 W.
         Case {
             units: UNITS_LOW_VOLTAGE,
@@ -1935,7 +1932,7 @@ fn the_ihp_excerpt_reads_its_power_data() -> R<()> {
     assert!(library.template("POWER_7x7ds1").is_none());
 
     // The library's leakage_power_unit is the pW, and its energies are in pJ,
-    // 1 pF being charged to 1 V.
+    // since 1 pF × (1 V)² = 1 pJ.
     assert_eq!(library.units.energy().factor(), 1000.0);
     let cell = cell_of(&library, "sg13g2_buf_1")?;
     assert_eq!(cell.cell_leakage_power, Some(290.438e-12));
@@ -2032,6 +2029,79 @@ fn a_library_without_power_groups_reads_none() -> R<()> {
     let empty = load(&library_with(UNITS, ""))?;
     assert!(empty.power_templates.is_empty());
     assert!(empty.cells.is_empty());
+    Ok(())
+}
+
+#[test]
+fn power_tables_reject_third_axes_at_the_declaration() -> R<()> {
+    let values = r#"values ("10,20", "30,40");"#;
+    let table = powered_pin(&format!("rise_power (grid) {{ {values} }}"));
+    let axes = r#"variable_1 : input_transition_time;
+        variable_2 : total_output_net_capacitance;
+        index_1 ("0,1");
+        index_2 ("0,1");"#;
+    let variable = "variable_3 : equal_or_opposite_output_net_capacitance;";
+    for kind in ["power_lut_template", "lu_table_template"] {
+        for (third, location) in [
+            (format!(r#"{variable} index_3 ("0,1");"#), variable),
+            (format!(r#"{variable} index_3 ("0");"#), variable),
+            (r#"index_3 ("0");"#.to_owned(), r#"index_3 ("0");"#),
+        ] {
+            let src = library(&format!(
+                "{kind} (grid) {{ {axes} {third} }} cell (c) {{ {table} }}"
+            ));
+            let err = load(&src).expect_err("a power table cannot use a third axis");
+            assert_eq!(
+                err,
+                LibertyError::ThirdPowerAxis {
+                    span: span_of(&src, location, 0)?
+                }
+            );
+        }
+    }
+
+    let index = r#"index_3 ("0");"#;
+    let src = powered(&format!("fall_power (slew_load) {{ {index} {values} }}"));
+    let err = load(&src).expect_err("a table override cannot introduce a third axis");
+    assert_eq!(
+        err,
+        LibertyError::ThirdPowerAxis {
+            span: span_of(&src, index, 0)?
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn scalar_power_tables_validate_explicit_indices() -> R<()> {
+    let scalar = |index: &str| {
+        powered(&format!(
+            r#"rise_power (scalar) {{ {index} values ("0.042"); }}"#
+        ))
+    };
+    for index in ["", r#"index_1 ("0");"#] {
+        let library = load(&scalar(index))?;
+        let group = power(pin_of(cell_of(&library, "c")?, "A")?, 0)?;
+        assert_eq!(group.rise_power, Some(PowerTable::Scalar(42.0)));
+    }
+    for index in [
+        r#"index_1 ("0,1");"#,
+        r#"index_1 ("");"#,
+        r#"index_2 ("0");"#,
+        r#"index_3 ("0");"#,
+    ] {
+        let src = scalar(index);
+        let err = load(&src).expect_err("invalid index on a scalar power table");
+        assert_eq!(err.span(), span_of(&src, index, 0)?);
+    }
+    let src = scalar(r#"index_1 ("NaN");"#);
+    assert_eq!(
+        load(&src).unwrap_err(),
+        LibertyError::InvalidNumber {
+            text: "NaN".to_owned(),
+            span: span_of(&src, "NaN", 0)?,
+        }
+    );
     Ok(())
 }
 
