@@ -219,3 +219,145 @@ fn comments_and_truncation_keep_source_positions() {
         assert!(parse(&format!("{HEADER}{tail}")).is_err(), "{tail}");
     }
 }
+
+const SECTIONS: &str = r#"*POWER_NETS
+VDD
+VDD_SENSE
+*GROUND_NETS
+*1
+*NAME_MAP
+*1 VSS
+*2 pad
+*PHYSICAL_PORTS
+*2 B *C 10 20
+*PORTS
+src I
+*DEFINE
+width 3
+*PDEFINE
+*D_NET *1 3
+*CAP
+1 *2:A 3
+*END
+"#;
+
+const NET_BLOCKS: &str = r#"*PORTS
+src I
+*R_NET other 0.5
+*CONN
+*I u1:Z O
+*I u2:A I
+*END
+*D_NET a 0
+*CAP
+1 a 0
+*END
+*D_PNET pkg 0
+*END
+*D_NET b 0
+*END
+*R_PNET pkg2 0
+*END
+"#;
+
+fn skipped_text<'a>(spef: &'a Spef, src: &'a str) -> Vec<(&'a str, &'a str)> {
+    spef.skipped
+        .iter()
+        .map(|skip| {
+            (
+                skip.name.as_str(),
+                &src[skip.span.start.offset..skip.span.end.offset],
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn skips_metadata_sections_and_reports_their_spans() {
+    let src = format!("{HEADER}*POWER_NETS VDD\n*GROUND_NETS VSS\n*D_NET n 0\n*END\n");
+    let spef = parse(&src).unwrap();
+    assert_eq!(spef.nets[0].name, "n");
+    assert_eq!(
+        skipped_text(&spef, &src),
+        [
+            ("*POWER_NETS", "*POWER_NETS VDD"),
+            ("*GROUND_NETS", "*GROUND_NETS VSS")
+        ]
+    );
+
+    let src = format!("{HEADER}{SECTIONS}");
+    let spef = parse(&src).unwrap();
+    assert_eq!(spef.nets.len(), 1);
+    assert_eq!(spef.nets[0].name, "VSS");
+    assert_eq!(
+        skipped_text(&spef, &src),
+        [
+            ("*POWER_NETS", "*POWER_NETS\nVDD\nVDD_SENSE"),
+            ("*GROUND_NETS", "*GROUND_NETS\n*1"),
+            ("*PHYSICAL_PORTS", "*PHYSICAL_PORTS\n*2 B *C 10 20"),
+            ("*DEFINE", "*DEFINE\nwidth 3"),
+            ("*PDEFINE", "*PDEFINE"),
+        ]
+    );
+}
+
+#[test]
+fn skips_reduced_and_package_nets_through_end() {
+    let src = format!("{HEADER}{NET_BLOCKS}");
+    let spef = parse(&src).unwrap();
+    let names: Vec<_> = spef.nets.iter().map(|net| net.name.as_str()).collect();
+    assert_eq!(names, ["a", "b"]);
+    assert_eq!(
+        skipped_text(&spef, &src),
+        [
+            (
+                "*R_NET",
+                "*R_NET other 0.5\n*CONN\n*I u1:Z O\n*I u2:A I\n*END",
+            ),
+            ("*D_PNET", "*D_PNET pkg 0\n*END"),
+            ("*R_PNET", "*R_PNET pkg2 0\n*END"),
+        ]
+    );
+    for (end, _) in src.char_indices() {
+        let _ = parse(&src[..end]);
+    }
+}
+
+#[test]
+fn unknown_and_unterminated_records_still_fail() {
+    for prefix in ["*POWER_NETS\nVDD\n", "*R_NET n 0\n*END\n"] {
+        let src = format!("{HEADER}{prefix}*BOGUS 1\n*D_NET n 0\n*END\n");
+        let span = parse(&src).unwrap_err().span;
+        assert_eq!(&src[span.start.offset..span.end.offset], "*BOGUS");
+    }
+    for block in ["*R_NET", "*D_PNET", "*R_PNET"] {
+        for (prefix, body) in [
+            ("*PORTS\nsrc I\n", ""),
+            ("*PORTS\nsrc I\n", "*CONN\n*I u1:A I\n"),
+            ("*D_NET n 0\n*END\n", ""),
+        ] {
+            let src = format!("{HEADER}{prefix}{block} m 0\n{body}");
+            let error = parse(&src).unwrap_err();
+            assert_eq!(error.span.start.offset, src.len());
+        }
+    }
+}
+
+#[test]
+fn skipped_net_requires_end_before_the_next_net() {
+    for block in ["*R_NET", "*D_PNET", "*R_PNET"] {
+        for next in ["*D_NET", "*R_NET", "*D_PNET", "*R_PNET"] {
+            let src = format!("{HEADER}{block} old 0\n{next} keep 0\n*END\n");
+            let error = parse(&src).unwrap_err();
+            assert_eq!(error.message, format!("missing *END for {block}"));
+            assert_eq!(&src[error.span.start.offset..error.span.end.offset], next);
+        }
+
+        let src = format!("{HEADER}{block} old 0\n*END\n*D_NET keep 0\n*END\n");
+        let spef = parse(&src).unwrap();
+        assert_eq!(spef.nets.len(), 1);
+        assert_eq!(spef.nets[0].name, "keep");
+        let skipped = format!("{block} old 0\n*END");
+        assert_eq!(skipped_text(&spef, &src), [(block, skipped.as_str())]);
+    }
+}

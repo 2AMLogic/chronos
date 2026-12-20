@@ -6,6 +6,13 @@
 //! net owns its connections, capacitors and resistors in source order.
 //! Time is in ps, capacitance in fF, and resistance in ohms.
 //!
+//! The reader skips `*POWER_NETS`, `*GROUND_NETS`, `*PHYSICAL_PORTS`,
+//! `*DEFINE` and `*PDEFINE` up to the next keyword. It skips `*R_NET`,
+//! `*D_PNET` and `*R_PNET` through their `*END`. A skipped net must end before
+//! the next net header or EOF. [`Spef::skipped`] lists each skipped section
+//! with its source span, and [`Spef::nets`] holds only the `*D_NET` nets.
+//! Unknown top-level records are errors.
+//!
 //! [`Net::total_cap_ff`] is the extracted NLDM load. [`Net::elmore_delays_ps`]
 //! gives the first moment at each load pin for a resistive tree. Each edge on
 //! the path from driver to load contributes its resistance times the total
@@ -18,16 +25,30 @@ mod records;
 
 use std::collections::BTreeMap;
 
+use crate::liberty::Span;
 pub use crate::liberty::{Direction, ParseError, Scale};
 pub use elmore::TreeError;
 pub use parser::parse;
 
 /// Parsed SPEF data in file order. Name-map keys omit the leading star.
+/// `nets` holds the parsed `*D_NET` nets; `skipped` lists the sections the
+/// reader has no model for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Spef {
     pub header: Header,
     pub name_map: BTreeMap<u64, String>,
     pub nets: Vec<Net>,
+    pub skipped: Vec<Skipped>,
+}
+
+/// A top-level section the reader skipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    /// The keyword that opens the section, such as `*POWER_NETS` or `*R_NET`.
+    pub name: String,
+    /// The skipped records: the keyword through the last entry of the
+    /// section, or through the `*END` of a net block.
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]

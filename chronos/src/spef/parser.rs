@@ -3,12 +3,13 @@ use std::collections::{BTreeMap, HashSet};
 use super::records::{Record, Records, Word};
 use super::{
     Capacitor, Connection, ConnectionKind, Direction, Header, Net, ParseError, Resistor, Scale,
-    Spef,
+    Skipped, Spef,
 };
 use crate::liberty::{units, Quantity, Span};
 
-/// Reads the SPEF header, optional name map and ports list, and distributed nets.
-/// Every diagnostic refers to the original source, before unit or name expansion.
+/// Reads the header, the optional name map and ports list, and distributed
+/// nets, skipping the sections without a model. Every diagnostic refers to the
+/// original source, before unit or name expansion.
 pub fn parse(src: &str) -> Result<Spef, ParseError> {
     let mut rows = Records::new(src);
     let (header, mut next) = read_header(&mut rows)?;
@@ -16,7 +17,9 @@ pub fn parse(src: &str) -> Result<Spef, ParseError> {
         header,
         name_map: BTreeMap::new(),
         nets: Vec::new(),
+        skipped: Vec::new(),
     };
+    next = skip_sections(&mut rows, next, &mut spef.skipped)?;
     if let Some(map) = next.take_if(|row| row.key.text == "*NAME_MAP") {
         map.fields::<0>()?;
         next = rows.next()?;
@@ -34,11 +37,12 @@ pub fn parse(src: &str) -> Result<Spef, ParseError> {
             next = rows.next()?;
         }
     }
+    next = skip_sections(&mut rows, next, &mut spef.skipped)?;
     if let Some(ports) = next.take_if(|row| row.key.text == "*PORTS") {
         ports.fields::<0>()?;
         next = rows.next()?;
         while let Some(row) = &next {
-            if row.key.text == "*D_NET" {
+            if is_keyword(row.key.text) {
                 break;
             }
             // Net membership and direction for timing come from *CONN.
@@ -49,8 +53,20 @@ pub fn parse(src: &str) -> Result<Spef, ParseError> {
 
     let mut net_names = HashSet::new();
     while let Some(row) = next {
-        if row.key.text != "*D_NET" {
-            return Err(row.key.error("expected *D_NET"));
+        let key = row.key;
+        if key.text != "*D_NET" {
+            if is_skipped_section(key.text) {
+                next = skip_sections(&mut rows, Some(row), &mut spef.skipped)?;
+            } else if is_skipped_net(key.text) {
+                spef.skipped.push(Skipped {
+                    name: key.text.into(),
+                    span: skip_net(&mut rows, key)?,
+                });
+                next = rows.next()?;
+            } else {
+                return Err(key.error("expected *D_NET"));
+            }
+            continue;
         }
         let [name, total] = row.fields()?;
         let name_text = spef.name(name)?;
@@ -67,6 +83,65 @@ pub fn parse(src: &str) -> Result<Spef, ParseError> {
         next = rows.next()?;
     }
     Ok(spef)
+}
+
+fn skip_sections<'a>(
+    rows: &mut Records<'a>,
+    mut next: Option<Record<'a>>,
+    skipped: &mut Vec<Skipped>,
+) -> Result<Option<Record<'a>>, ParseError> {
+    let end = |row: &Record<'_>| row.args.last().unwrap_or(&row.key).span.end;
+    loop {
+        let (key, mut span_end) = match &next {
+            Some(row) if is_skipped_section(row.key.text) => (row.key, end(row)),
+            _ => break,
+        };
+        next = rows.next()?;
+        while let Some(entry) = &next {
+            if is_keyword(entry.key.text) {
+                break;
+            }
+            span_end = end(entry);
+            next = rows.next()?;
+        }
+        skipped.push(Skipped {
+            name: key.text.into(),
+            span: Span::new(key.span.start, span_end),
+        });
+    }
+    Ok(next)
+}
+
+fn is_skipped_section(text: &str) -> bool {
+    matches!(
+        text,
+        "*POWER_NETS" | "*GROUND_NETS" | "*PHYSICAL_PORTS" | "*DEFINE" | "*PDEFINE"
+    )
+}
+
+fn is_skipped_net(text: &str) -> bool {
+    matches!(text, "*R_NET" | "*D_PNET" | "*R_PNET")
+}
+
+fn is_keyword(text: &str) -> bool {
+    text.strip_prefix('*')
+        .is_some_and(|rest| rest.starts_with(|c: char| !c.is_ascii_digit()))
+}
+
+fn skip_net(rows: &mut Records<'_>, key: Word<'_>) -> Result<Span, ParseError> {
+    while let Some(row) = rows.next()? {
+        if row.key.text == "*END" {
+            row.fields::<0>()?;
+            return Ok(Span::new(key.span.start, row.key.span.end));
+        }
+        if row.key.text == "*D_NET" || is_skipped_net(row.key.text) {
+            return Err(row.key.error(format!("missing *END for {}", key.text)));
+        }
+    }
+    Err(ParseError::new(
+        rows.eof(),
+        format!("missing *END for {}", key.text),
+    ))
 }
 
 fn read_header<'a>(rows: &mut Records<'a>) -> Result<(Header, Option<Record<'a>>), ParseError> {
