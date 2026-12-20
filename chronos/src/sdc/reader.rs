@@ -1,11 +1,13 @@
 //! The reader: the commands of the SDC subset, their flags and their object
 //! queries, applied to a [`Constraints`] as they are read.
 //!
-//! A command is a name, flags with or without a value, and two arguments in
-//! order — the number, then the objects it applies to — up to the line break
-//! or `;` that ends it. A command of the subset takes no other argument: a
-//! flag it does not have, a flag given twice and an argument out of place are
-//! errors at the token at fault.
+//! A command is a name and its flags and arguments, up to the line break or
+//! `;` that ends it. The commands that constrain ports and nets take flags
+//! with or without a value and two arguments in order — the number, then the
+//! objects it applies to; the exceptions take their flags in any order, with
+//! one number where they have one. A command of the subset takes no other
+//! argument: a flag it does not have, a flag given twice and an argument out
+//! of place are errors at the token at fault.
 //!
 //! The objects come from a query in brackets, resolved at once against the
 //! netlist the constraints belong to, or against the clocks defined so far.
@@ -13,18 +15,29 @@
 //! spelling ([`BitNet::name`](crate::netlist::BitNet::name)), a bit select going
 //! in braces, as in `{d[2]}`;
 //! `[all_inputs]` and `[all_outputs]` take the port bits by their direction.
-//! A name is matched as written, never as a pattern, and a name that matches
-//! nothing is an error at the name. A query for anything else is an unknown
-//! command.
+//! `[get_cells ...]` name instances and `[get_pins ...]` their connections,
+//! written `instance/pin`. A name is matched as written, never as a pattern,
+//! and a name that matches nothing is an error at the name. A query for
+//! anything else is an unknown command.
+//!
+//! The timing exceptions — `set_false_path`, `set_multicycle_path`,
+//! `set_max_delay` and `set_min_delay` — name their paths with `-from`,
+//! `-through` and `-to`, each followed by a query, with `-rise_` or `-fall_`
+//! in front of each for an edge. A command takes one `-from` and one `-to`,
+//! and as many `-through` as it likes, each one stage of the path, in the
+//! order written; a command that names none of them is an error.
 //!
 //! Nothing here panics on input.
 
 use crate::cursor::Cursor;
 use crate::liberty::{Quantity, Span, Units};
-use crate::netlist::{BitNet, NetId, Netlist};
+use crate::netlist::{NetId, Netlist, Terminal};
 
 use super::lexer::{self, Token, TokenKind};
-use super::model::{self, Bound, Clock, Constraints, Delay, Edge, LoadKind};
+use super::model::{
+    self, Bound, Checks, Clock, Constraints, Delay, Edge, FalsePath, LoadKind, MulticyclePath,
+    Path, PathDelayBound, PathObjects, Reference, Selector,
+};
 use super::{SdcError, SdcErrorKind};
 
 /// Reads SDC text into a [`Constraints`], one command at a time.
@@ -44,15 +57,7 @@ enum Arg<'a> {
     /// flag.
     Literal(Token<'a>),
     /// A query in brackets, what it resolved to, and its span from `[` to `]`.
-    Query { objects: Objects, span: Span },
-}
-
-/// What a query resolved to.
-enum Objects {
-    /// Net bits, each once, in the order the query names them.
-    Nets(Vec<NetId>),
-    /// Clocks by name, each once, in the order the query names them.
-    Clocks(Vec<String>),
+    Query { objects: PathObjects, span: Span },
 }
 
 impl<'a, 'n> Reader<'a, 'n> {
@@ -197,8 +202,10 @@ impl<'a, 'n> Reader<'a, 'n> {
             }
         };
         let objects = match name.text {
-            "get_ports" | "get_nets" => Objects::Nets(self.nets(name.text, &args, close)?),
-            "get_clocks" => Objects::Clocks(self.clocks(&args, close, sdc)?),
+            "get_ports" | "get_nets" => PathObjects::Nets(self.nets(name.text, &args, close)?),
+            "get_clocks" => PathObjects::Clocks(self.clocks(&args, close, sdc)?),
+            "get_cells" => PathObjects::Cells(self.cells(&args, close)?),
+            "get_pins" => PathObjects::Pins(self.pins(&args, close)?),
             "all_inputs" | "all_outputs" => {
                 if let Some(token) = args.first() {
                     return Err(unexpected(
@@ -214,7 +221,7 @@ impl<'a, 'n> Reader<'a, 'n> {
                 } else {
                     model::is_output
                 };
-                Objects::Nets(
+                PathObjects::Nets(
                     self.netlist
                         .nets
                         .iter()
@@ -240,41 +247,30 @@ impl<'a, 'n> Reader<'a, 'n> {
         close: Token<'a>,
     ) -> Result<Vec<NetId>, SdcError> {
         let ports = query == "get_ports";
-        let mut nets = Vec::new();
-        let mut named = 0;
-        for token in args {
-            for name in names(token.text) {
-                named += 1;
-                let span = within(self.src, *token, name);
+        named(
+            args,
+            close,
+            if ports { "a port name" } else { "a net name" },
+            |name, token| {
                 let found = self
                     .netlist
                     .nets
                     .iter()
                     .enumerate()
-                    .find(|(_, bit)| is_named(bit, name) && (!ports || bit.port.is_some()))
+                    .find(|(_, bit)| is_named(&bit.name, name) && (!ports || bit.port.is_some()))
                     .map(|(net, _)| NetId(net));
-                let Some(net) = found else {
-                    let kind = if ports {
-                        SdcErrorKind::UnknownPort {
-                            name: name.trim_end().to_owned(),
-                        }
-                    } else {
-                        SdcErrorKind::UnknownNet {
-                            name: name.trim_end().to_owned(),
-                        }
-                    };
-                    return Err(SdcError::new(span, kind));
+                let kind = if ports {
+                    SdcErrorKind::UnknownPort {
+                        name: name.trim_end().to_owned(),
+                    }
+                } else {
+                    SdcErrorKind::UnknownNet {
+                        name: name.trim_end().to_owned(),
+                    }
                 };
-                if !nets.contains(&net) {
-                    nets.push(net);
-                }
-            }
-        }
-        if named == 0 {
-            let expected = if ports { "a port name" } else { "a net name" };
-            return Err(unexpected(expected, args.last().copied().unwrap_or(close)));
-        }
-        Ok(nets)
+                found.ok_or_else(|| SdcError::new(within(self.src, token, name), kind))
+            },
+        )
     }
 
     /// The clocks that a `get_clocks` query names in `args`, among those
@@ -285,35 +281,86 @@ impl<'a, 'n> Reader<'a, 'n> {
         close: Token<'a>,
         sdc: &Constraints<'n>,
     ) -> Result<Vec<String>, SdcError> {
-        let mut clocks = Vec::new();
-        let mut named = 0;
-        for token in args {
-            for name in names(token.text) {
-                named += 1;
-                // Prefer the linked spelling (an escaped scalar ends in a space).
-                let clock = sdc
-                    .clock(name)
-                    .or_else(|| sdc.clock(name.trim_end()))
-                    .ok_or_else(|| {
-                        SdcError::new(
-                            within(self.src, *token, name),
-                            SdcErrorKind::UnknownClock {
-                                name: name.to_owned(),
-                            },
-                        )
-                    })?;
-                if !clocks.contains(&clock.name) {
-                    clocks.push(clock.name.clone());
-                }
-            }
-        }
-        if named == 0 {
-            return Err(unexpected(
-                "a clock name",
-                args.last().copied().unwrap_or(close),
-            ));
-        }
-        Ok(clocks)
+        named(args, close, "a clock name", |name, token| {
+            // Prefer the linked spelling (an escaped scalar ends in a space).
+            sdc.clock(name)
+                .or_else(|| sdc.clock(name.trim_end()))
+                .map(|clock| clock.name.clone())
+                .ok_or_else(|| {
+                    SdcError::new(
+                        within(self.src, token, name),
+                        SdcErrorKind::UnknownClock {
+                            name: name.to_owned(),
+                        },
+                    )
+                })
+        })
+    }
+
+    /// The instances that a `get_cells` query names in `args`, by their index
+    /// in [`Netlist::instances`].
+    fn cells(&self, args: &[Token<'a>], close: Token<'a>) -> Result<Vec<usize>, SdcError> {
+        named(args, close, "a cell name", |name, token| {
+            // An escaped identifier names an instance without the backslash
+            // and the space that end it in Verilog.
+            let plain = name.strip_prefix('\\').unwrap_or(name).trim_end();
+            self.netlist
+                .instances
+                .iter()
+                .enumerate()
+                .find(|(_, cell)| cell.name == plain)
+                .map(|(cell, _)| cell)
+                .ok_or_else(|| {
+                    SdcError::new(
+                        within(self.src, token, name),
+                        SdcErrorKind::UnknownCell {
+                            name: plain.to_owned(),
+                        },
+                    )
+                })
+        })
+    }
+
+    /// The connections that a `get_pins` query names in `args`, each written
+    /// `instance/pin`: the index of the instance in [`Netlist::instances`] and
+    /// of the connection among its `pins`.
+    fn pins(&self, args: &[Token<'a>], close: Token<'a>) -> Result<Vec<Terminal>, SdcError> {
+        named(args, close, "a pin name, such as u1/A", |name, token| {
+            let unknown_pin = || {
+                SdcError::new(
+                    within(self.src, token, name),
+                    SdcErrorKind::UnknownPin {
+                        name: name.trim_end().to_owned(),
+                    },
+                )
+            };
+            let Some((instance, pin)) = name
+                .split_once('/')
+                .filter(|(instance, _)| !instance.is_empty())
+            else {
+                return Err(unknown_pin());
+            };
+            let Some((at, cell)) = self
+                .netlist
+                .instances
+                .iter()
+                .enumerate()
+                .find(|(_, cell)| cell.name == instance)
+            else {
+                return Err(SdcError::new(
+                    piece(self.src, token, name, 0, instance.len()),
+                    SdcErrorKind::UnknownCell {
+                        name: instance.to_owned(),
+                    },
+                ));
+            };
+            let pin = cell
+                .pins
+                .iter()
+                .position(|connection| connection.pin.name == pin)
+                .ok_or_else(unknown_pin)?;
+            Ok(Terminal::Pin { instance: at, pin })
+        })
     }
 
     /// Reads one command once its name is read.
@@ -329,6 +376,9 @@ impl<'a, 'n> Reader<'a, 'n> {
             "set_propagated_clock" => self.set_propagated_clock(sdc, name, args, end),
             "set_input_delay" | "set_output_delay" | "set_input_transition" | "set_load" => {
                 self.constrain(sdc, name, args, end)
+            }
+            "set_false_path" | "set_multicycle_path" | "set_max_delay" | "set_min_delay" => {
+                self.exception(sdc, name, args, end)
             }
             _ => Err(unknown_command(name)),
         }
@@ -405,12 +455,12 @@ impl<'a, 'n> Reader<'a, 'n> {
                     ));
                 }
                 Arg::Query { objects, span } => {
-                    let Objects::Nets(nets) = objects else {
+                    let PathObjects::Nets(nets) = objects else {
                         return Err(SdcError::new(
                             *span,
                             SdcErrorKind::Unexpected {
                                 expected: "a query for ports, such as [get_ports ...]".to_owned(),
-                                found: "a query for clocks".to_owned(),
+                                found: resolved(objects).to_owned(),
                             },
                         ));
                     };
@@ -490,12 +540,12 @@ impl<'a, 'n> Reader<'a, 'n> {
                     ));
                 }
                 Arg::Query { objects, span } => {
-                    let Objects::Clocks(found) = objects else {
+                    let PathObjects::Clocks(found) = objects else {
                         return Err(SdcError::new(
                             *span,
                             SdcErrorKind::Unexpected {
                                 expected: "a query for clocks, such as [get_clocks ...]".to_owned(),
-                                found: "a query for ports or nets".to_owned(),
+                                found: resolved(objects).to_owned(),
                             },
                         ));
                     };
@@ -536,7 +586,7 @@ impl<'a, 'n> Reader<'a, 'n> {
         let mut load: Option<LoadKind> = None;
         let mut clock: Option<Token<'a>> = None;
         let mut number: Option<Token<'a>> = None;
-        let mut objects: Option<(&Objects, Span)> = None;
+        let mut objects: Option<(&PathObjects, Span)> = None;
         let mut at = 0;
         while at < args.len() {
             match &args[at] {
@@ -631,12 +681,12 @@ impl<'a, 'n> Reader<'a, 'n> {
         let number = number.ok_or_else(|| unexpected("a number", end))?;
         let (objects, objects_span) =
             objects.ok_or_else(|| unexpected("an object query, such as [get_ports ...]", end))?;
-        let Objects::Nets(nets) = objects else {
+        let PathObjects::Nets(nets) = objects else {
             return Err(SdcError::new(
                 objects_span,
                 SdcErrorKind::Unexpected {
                     expected: "a query for ports or nets, such as [get_ports ...]".to_owned(),
-                    found: "a query for clocks".to_owned(),
+                    found: resolved(objects).to_owned(),
                 },
             ));
         };
@@ -677,6 +727,173 @@ impl<'a, 'n> Reader<'a, 'n> {
             })?;
         }
         Ok(())
+    }
+
+    /// Reads `set_false_path`, `set_multicycle_path`, `set_max_delay` and
+    /// `set_min_delay`, the timing exceptions: the paths they name, with
+    /// their qualifiers, and for three of them one number.
+    fn exception(
+        &self,
+        sdc: &mut Constraints<'n>,
+        command: Token<'a>,
+        args: Vec<Arg<'a>>,
+        end: Token<'a>,
+    ) -> Result<(), SdcError> {
+        // What the number of the command is called, where it has one.
+        let takes = match command.text {
+            "set_false_path" => None,
+            "set_multicycle_path" => Some("a path multiplier"),
+            _ => Some("a delay"),
+        };
+        let mut through: Vec<Selector> = Vec::new();
+        let (mut from, mut to, mut reference) = (None, None, None);
+        let mut checks: Vec<Checks> = Vec::new();
+        let mut edges: Vec<Edge> = Vec::new();
+        let mut number: Option<Token<'a>> = None;
+        let mut at = 0;
+        while at < args.len() {
+            match &args[at] {
+                Arg::Flag(flag) => match flag.text {
+                    "-from" | "-rise_from" | "-fall_from" => {
+                        let selector = selector(*flag, args.get(at + 1), end)?;
+                        one_of(
+                            &mut from,
+                            *flag,
+                            command.text,
+                            "-from, -rise_from and -fall_from",
+                            selector,
+                        )?;
+                        at += 2;
+                    }
+                    "-through" | "-rise_through" | "-fall_through" => {
+                        through.push(selector(*flag, args.get(at + 1), end)?);
+                        at += 2;
+                    }
+                    "-to" | "-rise_to" | "-fall_to" => {
+                        let selector = selector(*flag, args.get(at + 1), end)?;
+                        one_of(
+                            &mut to,
+                            *flag,
+                            command.text,
+                            "-to, -rise_to and -fall_to",
+                            selector,
+                        )?;
+                        at += 2;
+                    }
+                    _ => {
+                        if !qualifiers(command.text).contains(&flag.text) {
+                            return Err(unknown_flag(command.text, *flag));
+                        }
+                        match flag.text {
+                            "-setup" => once(&mut checks, Checks::Setup, command, *flag)?,
+                            "-hold" => once(&mut checks, Checks::Hold, command, *flag)?,
+                            "-rise" => once(&mut edges, Edge::Rise, command, *flag)?,
+                            "-fall" => once(&mut edges, Edge::Fall, command, *flag)?,
+                            _ => {
+                                let which = if flag.text == "-start" {
+                                    Reference::Start
+                                } else {
+                                    Reference::End
+                                };
+                                one_of(
+                                    &mut reference,
+                                    *flag,
+                                    command.text,
+                                    "-start and -end",
+                                    which,
+                                )?
+                            }
+                        }
+                        at += 1;
+                    }
+                },
+                Arg::Literal(token) => {
+                    // The number of the command, where it takes one and has
+                    // none yet.
+                    if number.is_none() && takes.is_some() {
+                        number = Some(*token);
+                    } else {
+                        let expected = if takes.is_some() {
+                            "the end of the command, which takes one number"
+                        } else {
+                            "a flag, or the end of the command"
+                        };
+                        return Err(unexpected(expected, *token));
+                    }
+                    at += 1;
+                }
+                Arg::Query { span, .. } => {
+                    return Err(SdcError::new(
+                        *span,
+                        SdcErrorKind::Unexpected {
+                            expected: "a flag, such as -from, -through or -to".to_owned(),
+                            found: "a query".to_owned(),
+                        },
+                    ));
+                }
+            }
+        }
+        // A command that names no path is an error where it ended.
+        if from.is_none() && to.is_none() && through.is_empty() {
+            return Err(unexpected(
+                "a path selector, such as -from, -through or -to",
+                end,
+            ));
+        }
+        let path = Path {
+            from: from.map(|(_, selector)| selector),
+            through,
+            to: to.map(|(_, selector)| selector),
+        };
+        let edge = match edges.as_slice() {
+            [edge] => Some(*edge),
+            _ => None,
+        };
+        let checks = match checks.as_slice() {
+            [checks] => *checks,
+            _ => Checks::Both,
+        };
+        let found = match command.text {
+            "set_false_path" => sdc.set_false_path(FalsePath { path, checks, edge }),
+            "set_multicycle_path" => {
+                let token = number.ok_or_else(|| unexpected("a path multiplier", end))?;
+                let multiplier: u32 = token.text.parse().map_err(|_| {
+                    SdcError::new(
+                        token.span,
+                        SdcErrorKind::InvalidMultiplier {
+                            text: token.text.to_owned(),
+                        },
+                    )
+                })?;
+                sdc.set_multicycle_path(MulticyclePath {
+                    path,
+                    checks,
+                    edge,
+                    reference: reference.map(|(_, which)| which),
+                    multiplier,
+                })
+            }
+            _ => {
+                let token = number.ok_or_else(|| unexpected("a delay", end))?;
+                let value = self.number(token.text, Quantity::Time, token.span)?;
+                let bound = PathDelayBound { path, edge, value };
+                if command.text == "set_max_delay" {
+                    sdc.set_max_delay(bound)
+                } else {
+                    sdc.set_min_delay(bound)
+                }
+            }
+        };
+        found.map_err(|kind| {
+            // What the command writes and the model refuses is at its number.
+            let span = match kind {
+                SdcErrorKind::InvalidMultiplier { .. } | SdcErrorKind::NotANumber { .. } => {
+                    number.map_or(command.span, |token| token.span)
+                }
+                _ => command.span,
+            };
+            SdcError::new(span, kind)
+        })
     }
 }
 
@@ -728,11 +945,114 @@ fn names(text: &str) -> Vec<&str> {
     names
 }
 
-/// Whether `bit` is the net bit a query names as `name`: by its Verilog
-/// spelling, or by an escaped identifier written without the space that ends
-/// it.
-fn is_named(bit: &BitNet, name: &str) -> bool {
-    bit.name == name || (name.starts_with('\\') && bit.name == format!("{name} "))
+/// Whether an object called `name` is the one a query names as `written`: by
+/// its linked spelling, or by an escaped identifier written without the space
+/// that ends it.
+fn is_named(name: &str, written: &str) -> bool {
+    name == written || (written.starts_with('\\') && name == format!("{written} "))
+}
+
+/// The objects that the names in `args` resolve to through `find`, each once
+/// and in the order they are named. A query names at least one object.
+fn named<'t, T: PartialEq>(
+    args: &[Token<'t>],
+    close: Token<'t>,
+    expected: &str,
+    mut find: impl FnMut(&str, Token<'t>) -> Result<T, SdcError>,
+) -> Result<Vec<T>, SdcError> {
+    let mut found: Vec<T> = Vec::new();
+    let mut named = 0;
+    for &token in args {
+        for name in names(token.text) {
+            named += 1;
+            let object = find(name, token)?;
+            if !found.contains(&object) {
+                found.push(object);
+            }
+        }
+    }
+    if named == 0 {
+        return Err(unexpected(expected, args.last().copied().unwrap_or(close)));
+    }
+    Ok(found)
+}
+
+/// The selector that follows `flag`: the objects of its query, and the edge
+/// the flag names.
+fn selector<'a>(
+    flag: Token<'a>,
+    next: Option<&'a Arg<'_>>,
+    end: Token<'a>,
+) -> Result<Selector, SdcError> {
+    let objects = objects_after(next, end)?;
+    let edge = match flag.text {
+        "-rise_from" | "-rise_through" | "-rise_to" => Some(Edge::Rise),
+        "-fall_from" | "-fall_through" | "-fall_to" => Some(Edge::Fall),
+        _ => None,
+    };
+    Ok(Selector {
+        objects: objects.clone(),
+        edge,
+    })
+}
+
+/// The objects of the query that follows a flag which takes one.
+fn objects_after<'a>(
+    next: Option<&'a Arg<'_>>,
+    end: Token<'_>,
+) -> Result<&'a PathObjects, SdcError> {
+    const EXPECTED: &str = "an object query, such as [get_ports ...]";
+    match next {
+        Some(Arg::Query { objects, .. }) => Ok(objects),
+        Some(Arg::Flag(token) | Arg::Literal(token)) => Err(unexpected(EXPECTED, *token)),
+        None => Err(unexpected(EXPECTED, end)),
+    }
+}
+
+/// The qualifier flags of each exception command, beyond the path selectors
+/// they share; none takes a value.
+fn qualifiers(command: &str) -> &'static [&'static str] {
+    match command {
+        "set_false_path" => &["-setup", "-hold", "-rise", "-fall"],
+        "set_multicycle_path" => &["-setup", "-hold", "-rise", "-fall", "-start", "-end"],
+        _ => &["-rise", "-fall"],
+    }
+}
+
+/// Sets `slot` to `value`, unless a flag of the same family set it first: the
+/// same flag twice is a duplicate, and two different ones conflict.
+fn one_of<'a, T>(
+    slot: &mut Option<(Token<'a>, T)>,
+    flag: Token<'a>,
+    command: &str,
+    family: &str,
+    value: T,
+) -> Result<(), SdcError> {
+    if let Some((before, _)) = slot {
+        return Err(if before.text == flag.text {
+            duplicate_flag(command, flag)
+        } else {
+            SdcError::new(
+                flag.span,
+                SdcErrorKind::Unexpected {
+                    expected: format!("one of {family}, not both"),
+                    found: describe(flag),
+                },
+            )
+        });
+    }
+    *slot = Some((flag, value));
+    Ok(())
+}
+
+/// How the objects a query resolved to are named in an error message.
+fn resolved(objects: &PathObjects) -> &'static str {
+    match objects {
+        PathObjects::Nets(_) => "a query for ports or nets",
+        PathObjects::Clocks(_) => "a query for clocks",
+        PathObjects::Cells(_) => "a query for cells",
+        PathObjects::Pins(_) => "a query for pins",
+    }
 }
 
 /// The flags of each command that takes a number and the objects it applies
@@ -800,16 +1120,24 @@ fn is_number(text: &str) -> bool {
 /// The span of `name`, which is one white-space-separated piece of the text
 /// of `token`.
 fn within(src: &str, token: Token<'_>, name: &str) -> Span {
+    piece(src, token, name, 0, name.len())
+}
+
+/// The span of `len` bytes that start `from` bytes into `name`, which is one
+/// white-space-separated piece of the text of `token`.
+fn piece(src: &str, token: Token<'_>, name: &str, from: usize, len: usize) -> Span {
     let quoted = usize::from(matches!(token.kind, TokenKind::String | TokenKind::Brace));
-    let from =
-        token.span.start.offset + quoted + (name.as_ptr() as usize - token.text.as_ptr() as usize);
+    let at = token.span.start.offset
+        + quoted
+        + (name.as_ptr() as usize - token.text.as_ptr() as usize)
+        + from;
     let mut cursor = Cursor::new(src);
     cursor.rewind_to(token.span.start);
-    while cursor.pos().offset < from {
+    while cursor.pos().offset < at {
         cursor.bump();
     }
     let start = cursor.pos();
-    while cursor.pos().offset < from + name.len() {
+    while cursor.pos().offset < at + len {
         cursor.bump();
     }
     Span::new(start, cursor.pos())
