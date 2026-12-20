@@ -12,6 +12,10 @@ _None yet._
 
 ### 2026-12-20
 
+- **PR #57**: feat: parse SDC timing exceptions with get_pins and get_cells queries
+- **PR #55**: fix: skip unsupported SPEF sections and record their spans
+- **Issue #56** (closed): sdc: parse and model set_false_path, set_multicycle_path, and set_max_delay timing exceptions
+- **Issue #52** (closed): SPEF reader rejects files containing non-`*D_NET` top-level sections
 - **PR #51**: feat: read SPEF parasitics and compute Elmore tree delays
 - **Issue #41** (closed): Add IEEE 1481 SPEF parasitic RC net reader and Elmore tree delay calculator
 
