@@ -2736,6 +2736,23 @@ fn the_typed_model_fixtures_read_their_ff_groups_and_functions() -> R<()> {
 }
 
 #[test]
+fn escaped_quoted_pin_names_resolve_and_evaluate() -> R<()> {
+    let src = sequential_cell(
+        &[r#""1A""#, r#""bus[0]""#, r#""0""#],
+        "",
+        &[("Y", r#"\"1A\""#), ("Z", r#"\"0\" \"bus[0]\"'"#)],
+    );
+    let loaded = load(&src)?;
+    let cell = cell_of(&loaded, "c")?;
+    truth_table(function(pin_of(cell, "Y")?)?, &["1A"], |v| v[0]);
+    truth_table(function(pin_of(cell, "Z")?)?, &["0", "bus[0]"], |v| {
+        v[0] && !v[1]
+    });
+
+    Ok(())
+}
+
+#[test]
 fn functions_read_through_the_model_follow_the_manual_s_precedence() -> R<()> {
     // A text, the same expression in another spelling, the names it uses, the
     // table it must give, and the table of a reading it must not give.
@@ -3175,14 +3192,11 @@ fn a_bad_function_is_an_error_at_the_attribute() {
             }),
         ),
         (
-            "a quoted pin name, which is not read",
+            "an undeclared quoted pin name",
             one_pin(r#"\"1A\""#),
-            |src| Ok(LibertyError::Expression {
-                attribute: "function",
-                source: parse_error(
-                    quoted(src, r#""\"1A\"""#, 0, 0..1)?,
-                    "expected an expression, found '\\'",
-                ),
+            |src| Ok(LibertyError::UnknownName {
+                text: "1A".to_owned(),
+                span: span_of(src, "1A", 0)?,
             }),
         ),
         (
@@ -3227,6 +3241,31 @@ fn a_bad_function_is_an_error_at_the_attribute() {
         }
     }
     assert_eq!(cases.len(), 15, "every case above ran");
+}
+
+#[test]
+fn sequential_state_names_must_be_nonempty_and_distinct() -> R<()> {
+    for (args, offending, occurrence) in [
+        (r#""", IQN"#, r#""""#, 0),
+        (r#"IQ, """#, r#""""#, 0),
+        ("IQ, IQ", "IQ", 1),
+        (r#"IQ, "IQ""#, r#""IQ""#, 0),
+    ] {
+        for (kind, group) in [
+            ("ff", ff(args, "clocked_on : CP; next_state : D;")),
+            ("latch", latch(args, "")),
+        ] {
+            let src = sequential_cell(&["D", "CP"], &group, &[]);
+            assert_eq!(
+                load(&src).expect_err("invalid state variable"),
+                LibertyError::StateVariables {
+                    group: kind,
+                    span: span_of(&src, offending, occurrence)?,
+                }
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -3534,7 +3573,7 @@ fn expression_errors_display_like_compiler_diagnostics() -> R<()> {
     assert_eq!(
         error.to_string(),
         format!(
-            "{}: ff group needs exactly two state variable names",
+            "{}: ff group needs exactly two distinct, nonempty state variable names",
             span_of(&src, "ff", 0)?.start
         )
     );

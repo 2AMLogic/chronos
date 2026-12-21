@@ -8,7 +8,8 @@
 //! Statements", for the expressions of every group): an identifier, the
 //! constants `0` and `1`, the inversions `!` before and `'` after, the AND
 //! operators `&`, `*` and white space, the OR operators `|` and `+`, the XOR
-//! operator `^`, and parentheses.
+//! operator `^`, and parentheses. Inside an attribute string a pin name may
+//! be enclosed in escaped quotes, as in `\"bus[0]\"`.
 //!
 //! The manual fixes the precedence in one sentence: "The precedence of the
 //! operators is left to right, with inversion performed first, then XOR, then
@@ -31,6 +32,8 @@ use super::ParseError;
 /// The most levels of parentheses and inversions an expression may nest;
 /// any deeper is a parse error, so hostile input cannot exhaust the stack.
 pub const MAX_NESTING: usize = 128;
+
+const ESCAPED_QUOTE: &str = r#"\""#;
 
 /// A boolean expression of the Liberty `function` grammar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,7 +118,8 @@ impl Expr {
             counted: Cell::new((0, 0, 0)),
             names: Vec::new(),
         };
-        let expr = parser.expression(0)?;
+        let mut deepest = 0;
+        let expr = parser.expression(0, &mut deepest)?;
         parser.skip_space();
         if parser.at < text.len() {
             return Err(parser.expected("an operator or the end of the expression"));
@@ -319,20 +323,22 @@ impl<'a> Parser<'a> {
     }
 
     /// An expression: ANDs joined by `|` or `+`, the loosest operator.
-    fn expression(&mut self, depth: usize) -> Result<Expr, ParseError> {
-        let mut terms = vec![self.conjunction(depth)?];
+    /// `deepest` records the maximum nesting reached by any operand, so
+    /// postfix inversions outside this expression can account for it.
+    fn expression(&mut self, depth: usize, deepest: &mut usize) -> Result<Expr, ParseError> {
+        let mut terms = vec![self.conjunction(depth, deepest)?];
         loop {
             if !(self.at_byte(b'|') || self.at_byte(b'+')) {
                 return Ok(Expr::chain(Kind::Or, terms));
             }
             self.bump();
-            terms.push(self.conjunction(depth)?);
+            terms.push(self.conjunction(depth, deepest)?);
         }
     }
 
     /// XORs of inverted operands, joined by `&`, `*` or white space.
-    fn conjunction(&mut self, depth: usize) -> Result<Expr, ParseError> {
-        let mut terms = vec![self.xor(depth)?];
+    fn conjunction(&mut self, depth: usize, deepest: &mut usize) -> Result<Expr, ParseError> {
+        let mut terms = vec![self.xor(depth, deepest)?];
         loop {
             let spaced = self.skip_space();
             let joined = match self.peek() {
@@ -341,49 +347,50 @@ impl<'a> Parser<'a> {
                     true
                 }
                 // White space is an AND where another operand follows.
-                Some(byte) if spaced && starts_operand(byte) => true,
+                _ if spaced && self.starts_operand() => true,
                 _ => false,
             };
             if !joined {
                 return Ok(Expr::chain(Kind::And, terms));
             }
-            terms.push(self.xor(depth)?);
+            terms.push(self.xor(depth, deepest)?);
         }
     }
 
     /// Inverted operands joined by `^`, which the manual binds tighter
     /// than AND.
-    fn xor(&mut self, depth: usize) -> Result<Expr, ParseError> {
-        let mut terms = vec![self.inversion(depth)?];
+    fn xor(&mut self, depth: usize, deepest: &mut usize) -> Result<Expr, ParseError> {
+        let mut terms = vec![self.inversion(depth, deepest)?];
         loop {
             if !self.at_byte(b'^') {
                 return Ok(Expr::chain(Kind::Xor, terms));
             }
             self.bump();
-            terms.push(self.inversion(depth)?);
+            terms.push(self.inversion(depth, deepest)?);
         }
     }
 
     /// An operand with the `!` inversions before it.
-    fn inversion(&mut self, depth: usize) -> Result<Expr, ParseError> {
+    fn inversion(&mut self, depth: usize, deepest: &mut usize) -> Result<Expr, ParseError> {
         self.skip_space();
         if self.peek() != Some(b'!') {
-            return self.atom(depth);
+            return self.atom(depth, deepest);
         }
         self.enter(depth)?;
         self.bump();
-        Ok(Expr::Not(Box::new(self.inversion(depth + 1)?)))
+        Ok(Expr::Not(Box::new(self.inversion(depth + 1, deepest)?)))
     }
 
     /// One operand: a parenthesised expression, a name or a constant, with
     /// the `'` inversions after it.
-    fn atom(&mut self, depth: usize) -> Result<Expr, ParseError> {
+    fn atom(&mut self, depth: usize, deepest: &mut usize) -> Result<Expr, ParseError> {
         self.skip_space();
+        let mut level = depth;
         let mut expr = match self.peek() {
             Some(b'(') => {
                 self.enter(depth)?;
                 self.bump();
-                let inner = self.expression(depth + 1)?;
+                let inner = self.expression(depth + 1, &mut level)?;
                 self.skip_space();
                 if self.peek() != Some(b')') {
                     return Err(self.expected("')'"));
@@ -392,16 +399,47 @@ impl<'a> Parser<'a> {
                 inner
             }
             Some(byte) if is_name(byte) => self.name(),
+            Some(b'\\') if self.at_quoted_name() => self.quoted_name()?,
             _ => return Err(self.expected("an expression")),
         };
-        let mut level = depth;
         while self.at_postfix() {
             self.enter(level)?;
             level += 1;
             self.bump();
             expr = Expr::Not(Box::new(expr));
         }
+        *deepest = (*deepest).max(level);
         Ok(expr)
+    }
+
+    fn at_quoted_name(&self) -> bool {
+        self.text[self.at..].starts_with(ESCAPED_QUOTE)
+    }
+
+    fn starts_operand(&self) -> bool {
+        self.peek().is_some_and(is_name)
+            || matches!(self.peek(), Some(b'(' | b'!'))
+            || self.at_quoted_name()
+    }
+
+    /// The escaped quotes delimit the name inside the Liberty string.
+    /// Operators and digits between them are part of the name.
+    fn quoted_name(&mut self) -> Result<Expr, ParseError> {
+        let start = self.at + ESCAPED_QUOTE.len();
+        let Some((name, _)) = self.text[start..].split_once(ESCAPED_QUOTE) else {
+            return Err(self.error(self.at..start, "unterminated quoted name"));
+        };
+        let end = start + name.len();
+        self.at = end + ESCAPED_QUOTE.len();
+        if name.is_empty() {
+            return Err(self.error(start..end, "expected a nonempty quoted name"));
+        }
+        Ok(self.variable(start..end, name))
+    }
+
+    fn variable(&mut self, range: Range<usize>, name: &'a str) -> Expr {
+        self.names.push((self.span(range), name));
+        Expr::Var(name.to_owned())
     }
 
     /// The name or constant at the cursor.
@@ -414,10 +452,7 @@ impl<'a> Parser<'a> {
         match text {
             "0" => Expr::Const(false),
             "1" => Expr::Const(true),
-            _ => {
-                self.names.push((self.span(start..self.at), text));
-                Expr::Var(text.to_owned())
-            }
+            _ => self.variable(start..self.at, text),
         }
     }
 }
@@ -425,11 +460,6 @@ impl<'a> Parser<'a> {
 /// Whether `byte` is part of a name, as `A`, `_B` or `A0` are written.
 fn is_name(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
-/// Whether `byte` begins an operand: a name, a constant, `(` or `!`.
-fn starts_operand(byte: u8) -> bool {
-    is_name(byte) || matches!(byte, b'(' | b'!')
 }
 
 #[cfg(test)]
@@ -966,6 +996,40 @@ mod tests {
             error.to_string(),
             "4:4: expected ')', found the end of the expression"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_quoted_names_report_the_delimiter() -> R<()> {
+        let unterminated = r#"A \"bus[0]"#;
+        assert_eq!(
+            error(unterminated)?.span,
+            at(unterminated, ESCAPED_QUOTE, 0)?
+        );
+        let empty = r#"\"\""#;
+        assert_eq!(
+            error(empty)?.span,
+            Span::at(at(empty, ESCAPED_QUOTE, 1)?.start)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn postfix_depth_includes_the_deepest_parenthesised_operand() -> R<()> {
+        // Each branch has one enclosing parenthesis. The deeper branch may
+        // appear on either side of any of the binary operators.
+        let prefix = "!".repeat(MAX_NESTING - 2);
+        for op in ["+", "&", "^", " "] {
+            for inner in [format!("{prefix}A{op}B"), format!("B{op}{prefix}A")] {
+                let limit = format!("({inner})'");
+                Expr::parse(&limit)?;
+                let over = format!("{limit}'");
+                assert_eq!(error(&over)?.span, at(&over, "'", 1)?);
+            }
+        }
+        // Siblings have independent nesting budgets.
+        let full = format!("A{}", "'".repeat(MAX_NESTING));
+        Expr::parse(&format!("{full} + {full}"))?;
         Ok(())
     }
 

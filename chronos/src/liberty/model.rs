@@ -792,13 +792,18 @@ fn state_variables(
     group: &Group<'_>,
     kind: &'static str,
 ) -> Result<(String, String), LibertyError> {
-    match group.args.as_slice() {
-        [first, second] => Ok((first.unquoted().to_owned(), second.unquoted().to_owned())),
-        _ => Err(LibertyError::StateVariables {
-            group: kind,
-            span: group.name_span,
-        }),
+    let invalid = |span| LibertyError::StateVariables { group: kind, span };
+    let [first, second] = group.args.as_slice() else {
+        return Err(invalid(group.name_span));
+    };
+    let (normal, inverted) = (first.unquoted(), second.unquoted());
+    if normal.is_empty() {
+        return Err(invalid(first.span));
     }
+    if inverted.is_empty() || normal == inverted {
+        return Err(invalid(second.span));
+    }
+    Ok((normal.to_owned(), inverted.to_owned()))
 }
 
 /// The attributes that an `ff` and a `latch` group share: their asynchronous
@@ -1896,11 +1901,11 @@ pub enum LibertyError {
         /// The name of the table group.
         span: Span,
     },
-    /// An `ff` or `latch` group without exactly two state variable names.
+    /// An `ff` or `latch` group without two distinct, nonempty state names.
     StateVariables {
         /// The kind of group.
         group: &'static str,
-        /// The name of the group.
+        /// The invalid argument, or the group name for a wrong argument count.
         span: Span,
     },
     /// An `ff` group beside the first in one cell, where the format allows one.
@@ -2017,7 +2022,10 @@ impl fmt::Display for LibertyError {
             } => write!(f, "{expected} values needed for the axes, found {found}"),
             Self::InvalidTable { table, source, .. } => write!(f, "{table}: {source}"),
             Self::StateVariables { group, .. } => {
-                write!(f, "{group} group needs exactly two state variable names")
+                write!(
+                    f,
+                    "{group} group needs exactly two distinct, nonempty state variable names"
+                )
             }
             Self::DuplicateGroup { group, .. } => {
                 write!(f, "{group} group is given twice in one cell")
