@@ -3,6 +3,10 @@
 //! `TimingReport` and compared with the `golden.json` next to the fixture.
 //! The endpoint times, the slack totals and the path identities asserted
 //! below are the hand-derived values of each fixture's `README.md`.
+//!
+//! The analysis is then compared with the OpenSTA oracle directly, without
+//! the golden report in between: with the text the oracle printed for each
+//! fixture, and with a live run of it when the `sta` executable is installed.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -16,6 +20,7 @@ use chronos::sta::{
 };
 use chronos_harness::compare::{compare, Tolerance};
 use chronos_harness::fixtures::{self, Fixture};
+use chronos_harness::opensta::{parse_report, OpenSta, StaRun};
 use chronos_harness::report::TimingReport;
 
 type R<T> = Result<T, Box<dyn Error>>;
@@ -34,8 +39,10 @@ fn golden(fixture: &Fixture) -> R<TimingReport> {
     )?)?)
 }
 
-/// The analysis of `fixture` under `constraints`, and the report made of it.
-fn analyze(fixture: &Fixture, constraints: &TimingConstraints) -> R<(TimingResult, TimingReport)> {
+/// The analysis of `fixture` under the constraints of its `.sdc`, and the
+/// report made of it.
+fn analyze(fixture: &Fixture) -> R<(TimingResult, TimingReport)> {
+    let constraints = constraints(fixture);
     let library = library()?;
     let source = std::fs::read_to_string(fixture.verilog())?;
     let design = parse(&source)?;
@@ -44,9 +51,89 @@ fn analyze(fixture: &Fixture, constraints: &TimingConstraints) -> R<(TimingResul
         .ok_or("the fixture is missing its module")?;
     let netlist = link(module, &library)?;
     let graph = build(&netlist)?;
-    let result = sta::analyze(&netlist, &graph, constraints)?;
-    let report = TimingReport::from_sta(&netlist.module, constraints, &result);
+    let result = sta::analyze(&netlist, &graph, &constraints)?;
+    let report = TimingReport::from_sta(&netlist.module, &constraints, &result);
     Ok((result, report))
+}
+
+/// The constraints of `fixture`'s `.sdc`, transcribed for `chronos::sta`.
+fn constraints(fixture: &Fixture) -> TimingConstraints {
+    match fixture.name {
+        "inv_chain" => TimingConstraints {
+            clocks: vclk(),
+            inputs: [("in1".to_owned(), input(50.0))].into(),
+            outputs: [(
+                "out1".to_owned(),
+                OutputConstraint {
+                    clock: "vclk".to_owned(),
+                    delay_min: 30.0,
+                    delay_max: 50.0,
+                    pin_load: 10.0,
+                },
+            )]
+            .into(),
+            wire_caps: [
+                ("n1".to_owned(), 4.0),
+                ("n2".to_owned(), 4.0),
+                ("n3".to_owned(), 4.0),
+                ("out1".to_owned(), 4.0),
+            ]
+            .into(),
+        },
+        "comb_mux_adder" => TimingConstraints {
+            clocks: vclk(),
+            inputs: [
+                ("a".to_owned(), input(20.0)),
+                ("b".to_owned(), input(30.0)),
+                ("sel".to_owned(), input(40.0)),
+                ("ci".to_owned(), input(10.0)),
+            ]
+            .into(),
+            outputs: [
+                ("sum".to_owned(), output(8.0)),
+                ("cout".to_owned(), output(6.0)),
+            ]
+            .into(),
+            wire_caps: BTreeMap::new(),
+        },
+        "reg_to_reg" => TimingConstraints {
+            clocks: [(
+                "clk".to_owned(),
+                Clock {
+                    period: 100.0,
+                    waveform: vec![0.0, 50.0],
+                    propagation: ClockPropagation::Propagated,
+                    sources: vec!["clk".to_owned()],
+                },
+            )]
+            .into(),
+            inputs: [
+                ("clk".to_owned(), input(0.0)),
+                ("din".to_owned(), input(50.0)),
+            ]
+            .into(),
+            outputs: [(
+                "dout".to_owned(),
+                OutputConstraint {
+                    clock: "clk".to_owned(),
+                    delay_min: 20.0,
+                    delay_max: 10.0,
+                    pin_load: 10.0,
+                },
+            )]
+            .into(),
+            wire_caps: [
+                ("clk1".to_owned(), 3.0),
+                ("clk2".to_owned(), 9.0),
+                ("q1".to_owned(), 2.0),
+                ("n1".to_owned(), 2.0),
+                ("n2".to_owned(), 3.0),
+                ("dout".to_owned(), 2.0),
+            ]
+            .into(),
+        },
+        other => panic!("no transcribed constraints for {other}"),
+    }
 }
 
 fn vclk() -> BTreeMap<String, Clock> {
@@ -133,28 +220,7 @@ fn endpoint(
 #[test]
 fn inv_chain_matches_its_golden_report() -> R<()> {
     let fixture = &fixtures::ALL[0];
-    let constraints = TimingConstraints {
-        clocks: vclk(),
-        inputs: [("in1".to_owned(), input(50.0))].into(),
-        outputs: [(
-            "out1".to_owned(),
-            OutputConstraint {
-                clock: "vclk".to_owned(),
-                delay_min: 30.0,
-                delay_max: 50.0,
-                pin_load: 10.0,
-            },
-        )]
-        .into(),
-        wire_caps: [
-            ("n1".to_owned(), 4.0),
-            ("n2".to_owned(), 4.0),
-            ("n3".to_owned(), 4.0),
-            ("out1".to_owned(), 4.0),
-        ]
-        .into(),
-    };
-    let (result, report) = analyze(fixture, &constraints)?;
+    let (result, report) = analyze(fixture)?;
 
     assert_eq!(result.paths.len(), 2, "one path per analysis");
     near(result.worst_negative_slack(), -117.432);
@@ -190,23 +256,7 @@ fn inv_chain_matches_its_golden_report() -> R<()> {
 #[test]
 fn comb_mux_adder_matches_its_golden_report() -> R<()> {
     let fixture = &fixtures::ALL[1];
-    let constraints = TimingConstraints {
-        clocks: vclk(),
-        inputs: [
-            ("a".to_owned(), input(20.0)),
-            ("b".to_owned(), input(30.0)),
-            ("sel".to_owned(), input(40.0)),
-            ("ci".to_owned(), input(10.0)),
-        ]
-        .into(),
-        outputs: [
-            ("sum".to_owned(), output(8.0)),
-            ("cout".to_owned(), output(6.0)),
-        ]
-        .into(),
-        wire_caps: BTreeMap::new(),
-    };
-    let (result, report) = analyze(fixture, &constraints)?;
+    let (result, report) = analyze(fixture)?;
 
     assert_eq!(result.paths.len(), 4, "one path per output and analysis");
     near(result.worst_negative_slack(), -106.2);
@@ -271,43 +321,7 @@ fn comb_mux_adder_matches_its_golden_report() -> R<()> {
 #[test]
 fn reg_to_reg_matches_its_golden_report() -> R<()> {
     let fixture = &fixtures::ALL[2];
-    let constraints = TimingConstraints {
-        clocks: [(
-            "clk".to_owned(),
-            Clock {
-                period: 100.0,
-                waveform: vec![0.0, 50.0],
-                propagation: ClockPropagation::Propagated,
-                sources: vec!["clk".to_owned()],
-            },
-        )]
-        .into(),
-        inputs: [
-            ("clk".to_owned(), input(0.0)),
-            ("din".to_owned(), input(50.0)),
-        ]
-        .into(),
-        outputs: [(
-            "dout".to_owned(),
-            OutputConstraint {
-                clock: "clk".to_owned(),
-                delay_min: 20.0,
-                delay_max: 10.0,
-                pin_load: 10.0,
-            },
-        )]
-        .into(),
-        wire_caps: [
-            ("clk1".to_owned(), 3.0),
-            ("clk2".to_owned(), 9.0),
-            ("q1".to_owned(), 2.0),
-            ("n1".to_owned(), 2.0),
-            ("n2".to_owned(), 3.0),
-            ("dout".to_owned(), 2.0),
-        ]
-        .into(),
-    };
-    let (result, report) = analyze(fixture, &constraints)?;
+    let (result, report) = analyze(fixture)?;
 
     assert_eq!(result.paths.len(), 6, "one path per endpoint and analysis");
     near(result.worst_negative_slack(), 0.0);
@@ -399,4 +413,71 @@ fn capture_route(path: &Path) -> Vec<String> {
         .iter()
         .map(|point| point.pin.clone())
         .collect()
+}
+
+/// The text the oracle printed for `fixture`, captured from a real run of it.
+fn captured(fixture: &Fixture) -> R<String> {
+    Ok(std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data/opensta")
+            .join(format!("{}.txt", fixture.name)),
+    )?)
+}
+
+/// Checks the analysis of `fixture` against the oracle's report of it: both
+/// reports validated, then every clock, endpoint and path compared within
+/// [`TOLERANCE`].
+fn differential(fixture: &Fixture, oracle: &TimingReport) -> R<()> {
+    let (_, native) = analyze(fixture)?;
+    native
+        .validate()
+        .unwrap_or_else(|e| panic!("{}: chronos::sta: {e}", fixture.name));
+    oracle
+        .validate()
+        .unwrap_or_else(|e| panic!("{}: the oracle: {e}", fixture.name));
+    let differences = compare(&native, oracle, TOLERANCE);
+    assert!(
+        differences.is_empty(),
+        "{}: chronos::sta against the oracle, in that order: {differences}",
+        fixture.name
+    );
+    Ok(())
+}
+
+#[test]
+fn the_fixtures_match_the_captured_oracle_reports() -> R<()> {
+    for fixture in fixtures::ALL {
+        let report =
+            parse_report(&captured(fixture)?).unwrap_or_else(|e| panic!("{}: {e}", fixture.name));
+        differential(fixture, &report)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn the_fixtures_match_the_live_oracle_report() -> R<()> {
+    let Some(sta) = OpenSta::discover()? else {
+        eprintln!(
+            "skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH to run the oracle"
+        );
+        return Ok(());
+    };
+    eprintln!("running oracle {}", sta.path().display());
+    for fixture in fixtures::ALL {
+        let run = StaRun::new(fixture.top())
+            .liberty(fixtures::cells())
+            .verilog(fixture.verilog())
+            .sdc(fixture.sdc());
+        let oracle = sta
+            .report(&run)
+            .unwrap_or_else(|e| panic!("{}: {e}", fixture.name));
+        assert!(
+            oracle.errors.is_empty(),
+            "{}: {:?}",
+            fixture.name,
+            oracle.errors
+        );
+        differential(fixture, &oracle.report)?;
+    }
+    Ok(())
 }
