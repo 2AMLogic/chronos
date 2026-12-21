@@ -12,6 +12,8 @@ _None yet._
 
 ### 2026-12-20
 
+- **PR #48**: feat: add combinational STA with constraints, slews and slack
+- **Issue #42** (closed): sta: constraints, net capacitance, forward slew/arrival and slack for combinational fixtures
 - **PR #61**: feat: read Liberty leakage and internal power groups
 - **Issue #60** (closed): liberty: read leakage_power and internal_power groups with power_lut_template tables
 - **PR #57**: feat: parse SDC timing exceptions with get_pins and get_cells queries
