@@ -9,11 +9,13 @@ available, along with the Liberty front end — a lossless group parser and a
 typed library model with normalized units — and NLDM table interpolation.
 The structural Verilog reader links netlists against the Liberty model, and
 the timing graph supports topological levelization and combinational loop
-detection. Combinational STA propagates arrivals, slews and slack under
-programmatic constraints and matches the two combinational fixtures. The SDC
-reader models clocks, I/O delays and timing exceptions, the SPEF reader
-computes Elmore tree delays, and the Liberty model reads leakage and internal
-power data.
+detection. STA propagates arrivals, slews and slack under programmatic
+constraints, with register-to-register setup and hold checks on ideal or
+propagated clocks, and matches all three fixtures (`inv_chain`,
+`comb_mux_adder`, `reg_to_reg`). Recovery and removal checks are not
+analyzed. The SDC reader models clocks, I/O delays and timing exceptions,
+the SPEF reader computes Elmore tree delays, and the Liberty model reads
+leakage and internal power data.
 
 ## Why build this
 

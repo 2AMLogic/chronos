@@ -62,9 +62,6 @@ Also true on `main`:
 - CI does not install OpenSTA. The live-oracle test skips there, and the
   differential evidence in CI is the comparison against the captured reports
   ([`chronos-harness/tests/data/opensta/`](chronos-harness/tests/data/opensta/README.md)).
-- The README status paragraph and the crate docs in
-  [`chronos/src/lib.rs`](chronos/src/lib.rs) still describe the analysis as
-  combinational only; they predate #43.
 - No speed or accuracy claim has been made, so none needs a benchmark citation
   yet ([`CLAUDE.md`](CLAUDE.md), "No unmeasured performance claims").
 
