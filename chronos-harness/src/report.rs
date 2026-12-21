@@ -245,9 +245,9 @@ impl TimingReport {
         }
     }
 
-    /// Builds the report of a combinational analysis of `chronos::sta`: the
-    /// clocks from its constraints, and every path of its result with the
-    /// external delay of the endpoint as its only adjustment. The endpoints
+    /// Builds the report of an analysis of `chronos::sta`: the clocks from
+    /// its constraints, and every path of its result, with the adjustments
+    /// that turned each capture time into its required time. The endpoints
     /// and the slack totals are derived by [`TimingReport::from_paths`].
     pub fn from_sta(
         design: impl Into<String>,
@@ -261,7 +261,7 @@ impl TimingReport {
                 name: name.clone(),
                 period_ps: clock.period,
                 waveform_ps: clock.waveform.clone(),
-                sources: Vec::new(),
+                sources: clock.sources.clone(),
             })
             .collect();
         let paths = result.paths.iter().map(sta_path).collect();
@@ -356,10 +356,6 @@ fn sta_path(path: &sta::Path) -> PathReport {
         sta::Analysis::Min => Analysis::Min,
         sta::Analysis::Max => Analysis::Max,
     };
-    let transition = |edge| match edge {
-        sta::Transition::Rise => Transition::Rise,
-        sta::Transition::Fall => Transition::Fall,
-    };
     PathReport {
         analysis,
         startpoint: path.startpoint.clone(),
@@ -368,24 +364,38 @@ fn sta_path(path: &sta::Path) -> PathReport {
         slack_ps: path.slack,
         arrival_ps: path.arrival,
         required_ps: path.required,
-        points: path
-            .points
+        points: path.points.iter().map(sta_point).collect(),
+        capture_points: path.capture_points.iter().map(sta_point).collect(),
+        adjustments: path
+            .adjustments
             .iter()
-            .map(|point| PathPoint {
-                pin: point.pin.clone(),
-                transition: transition(point.transition),
-                arrival_ps: point.arrival,
-                delay_ps: point.delay,
-                slew_ps: Some(point.slew),
-                cap_ff: point.cap,
-                fanout: point.fanout,
+            .map(|adjustment| Adjustment {
+                label: match adjustment {
+                    sta::Adjustment::OutputDelay(_) => "output external delay",
+                    sta::Adjustment::Setup(_) => "library setup time",
+                    sta::Adjustment::Hold(_) => "library hold time",
+                }
+                .to_string(),
+                delay_ps: adjustment.signed(),
             })
             .collect(),
-        capture_points: Vec::new(),
-        adjustments: vec![Adjustment {
-            label: "output external delay".to_string(),
-            delay_ps: -path.output_delay,
-        }],
+    }
+}
+
+/// One pin of a `chronos::sta` path as the report states it.
+fn sta_point(point: &sta::PathPoint) -> PathPoint {
+    let transition = match point.transition {
+        sta::Transition::Rise => Transition::Rise,
+        sta::Transition::Fall => Transition::Fall,
+    };
+    PathPoint {
+        pin: point.pin.clone(),
+        transition,
+        arrival_ps: point.arrival,
+        delay_ps: point.delay,
+        slew_ps: Some(point.slew),
+        cap_ff: point.cap,
+        fanout: point.fanout,
     }
 }
 
