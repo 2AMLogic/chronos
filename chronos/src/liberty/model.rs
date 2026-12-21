@@ -8,9 +8,12 @@
 //! `lu_table_template`, `power_lut_template`, `cell`, `pin`, `timing`,
 //! `leakage_power` and `internal_power` groups). Everything the model keeps
 //! is in canonical units, picoseconds, femtofarads, watts and femtojoules,
-//! and each number was scaled once, as it was read. What the model does not
-//! read, such as a pin's function or a `pg_pin` group, is passed over without
-//! being checked.
+//! and each number was scaled once, as it was read. A pin's `function` and
+//! the expression attributes of a cell's `ff` and `latch` groups are read as
+//! [`Expr`] boolean expressions, and every name in them must be a pin of the
+//! cell or a state variable of one of those groups, wherever in the cell it
+//! is declared. What the model does not read, such as a `pg_pin` or a
+//! `statetable` group, is passed over without being checked.
 //!
 //! Nothing here panics on input. A file that lacks something the model needs,
 //! or that says something the model cannot read, gives a [`LibertyError`]
@@ -20,6 +23,7 @@ use std::fmt;
 use std::ops::Range;
 
 use super::ast::{Attr, ComplexAttr, File, Group, Item, Pos, Span, Value, ValueKind};
+use super::expr::Expr;
 use super::units::{self, Quantity, Scale, UnitPart, Units};
 use super::ParseError;
 use crate::nldm::{NldmError, Table1d, Table2d};
@@ -51,18 +55,25 @@ impl Library {
     /// `scalar`, the format's predefined template of one value, needs none.
     /// Power tables support at most two axes, including template overrides.
     ///
+    /// A pin's `function` and the expressions of a cell's `ff` and `latch`
+    /// groups are read as [`Expr`] boolean expressions. Every name in them
+    /// must be a pin of the cell or a state variable of one of those groups,
+    /// wherever in the cell it is declared.
+    ///
     /// # Errors
     ///
     /// Returns a [`LibertyError`] naming the statement at fault when the file
     /// has no single library group, when a unit is missing or unknown, when a
-    /// template, cell, pin, timing arc or power group lacks something the
-    /// model reads or says something it cannot read, or when a table's values
-    /// do not fit its axes or the NLDM evaluator rejects the table.
+    /// template, cell, pin, timing arc, sequential or power group lacks
+    /// something the model reads or says something it cannot read, when an
+    /// expression is malformed or names no pin or state variable of its cell,
+    /// or when a table's values do not fit its axes or the NLDM evaluator
+    /// rejects the table.
     ///
     /// # Examples
     ///
     /// ```
-    /// use chronos::liberty::{parse, Direction, Library, Table, TimingSense};
+    /// use chronos::liberty::{parse, Direction, Expr, Library, Table, TimingSense};
     ///
     /// let src = r#"
     ///   library (demo) {
@@ -82,6 +93,7 @@ impl Library {
     ///       pin (A) { direction : input; capacitance : 0.002; }
     ///       pin (Y) {
     ///         direction : output;
+    ///         function : "A'";
     ///         timing () {
     ///           related_pin : "A";
     ///           timing_sense : negative_unate;
@@ -102,8 +114,15 @@ impl Library {
     /// let a = inv.pin("A").expect("the cell has the pin");
     /// // Scaled once, on the way in: 0.002 pF is 2 fF.
     /// assert_eq!((a.direction, a.capacitance), (Direction::Input, Some(2.0)));
+    /// // An input pin has no function, and the output's names the input.
+    /// assert_eq!(a.function, None);
     ///
-    /// let arc = &inv.pin("Y").expect("the cell has the pin").timing[0];
+    /// let y = inv.pin("Y").expect("the cell has the pin");
+    /// let function = y.function.as_ref().expect("the output has a function");
+    /// assert_eq!(function, &Expr::parse("A'")?);
+    /// assert!(function.eval(&|name| (name == "A").then_some(false)));
+    ///
+    /// let arc = &y.timing[0];
     /// assert_eq!(arc.timing_sense, Some(TimingSense::NegativeUnate));
     /// let Table::Two { table, .. } = arc.cell_rise.as_ref().expect("a cell_rise") else {
     ///     panic!("the template has two axes")
@@ -389,6 +408,10 @@ pub struct Cell {
     /// `default_cell_leakage_power`. The model reads no default: it keeps
     /// what the cell says, or nothing.
     pub cell_leakage_power: Option<f64>,
+    /// The `ff` group of the cell: its flip-flop, when it has one.
+    pub ff: Option<FlipFlop>,
+    /// The `latch` groups of the cell, in file order.
+    pub latches: Vec<Latch>,
     /// The `leakage_power` groups of the cell, in file order.
     pub leakage_power: Vec<LeakagePower>,
     /// The `pin` groups of the cell, in file order.
@@ -421,13 +444,21 @@ impl Cell {
         Ok(cells)
     }
 
+    /// Reads a `cell` group.
+    ///
+    /// The expressions of the cell's pins and of its `ff` and `latch` groups
+    /// may name any pin of the cell and any state variable of those groups,
+    /// wherever in the cell it is declared.
     fn from_group(
         group: &Group<'_>,
         units: Units,
         templates: Templates<'_>,
     ) -> Result<Self, LibertyError> {
+        let names = Names::of(group);
         let mut pins: Vec<Pin> = Vec::new();
         let mut leakage_power: Vec<LeakagePower> = Vec::new();
+        let mut latches: Vec<Latch> = Vec::new();
+        let mut ff: Option<FlipFlop> = None;
         for item in &group.items {
             let Item::Group(inner) = item else {
                 continue;
@@ -435,7 +466,7 @@ impl Cell {
             match inner.name {
                 "pin" => {
                     let name_span = inner.name_span;
-                    let pin = Pin::from_group(inner, units, templates)?;
+                    let pin = Pin::from_group(inner, units, templates, &names)?;
                     if pins.iter().any(|other| other.name == pin.name) {
                         return Err(LibertyError::DuplicateName {
                             group: "pin",
@@ -446,20 +477,57 @@ impl Cell {
                     pins.push(pin);
                 }
                 "leakage_power" => leakage_power.push(LeakagePower::from_group(inner, units)?),
+                "ff" => {
+                    if ff.is_some() {
+                        return Err(LibertyError::DuplicateGroup {
+                            group: "ff",
+                            span: inner.name_span,
+                        });
+                    }
+                    ff = Some(FlipFlop::from_group(inner, &names)?);
+                }
+                "latch" => latches.push(Latch::from_group(inner, &names)?),
                 _ => {}
             }
         }
         Ok(Self {
             name: group_name(group, "cell")?.to_owned(),
             cell_leakage_power: optional(&group.items, "cell_leakage_power", units.power)?,
-            pins,
+            ff,
+            latches,
             leakage_power,
+            pins,
         })
     }
 
     /// The pin called `name`.
     pub fn pin(&self, name: &str) -> Option<&Pin> {
         self.pins.iter().find(|pin| pin.name == name)
+    }
+}
+
+/// The names the expressions of one cell may use: the argument of each of its
+/// `pin` groups and of each of its `ff` and `latch` groups, taken as written
+/// before anything is checked, so that an expression may name a pin or a
+/// state variable declared after it.
+struct Names<'a>(Vec<&'a str>);
+
+impl<'a> Names<'a> {
+    fn of(cell: &Group<'a>) -> Self {
+        let mut names = Vec::new();
+        for item in &cell.items {
+            let Item::Group(group) = item else {
+                continue;
+            };
+            if matches!(group.name, "pin" | "ff" | "latch") {
+                names.extend(group.args.iter().map(|arg| arg.unquoted()));
+            }
+        }
+        Self(names)
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.0.contains(&name)
     }
 }
 
@@ -508,6 +576,9 @@ pub struct Pin {
     pub name: String,
     /// The `direction` attribute.
     pub direction: Direction,
+    /// The `function` attribute: the value of the pin in terms of the cell's
+    /// pins and the state variables of its `ff` and `latch` groups.
+    pub function: Option<Expr>,
     /// The `capacitance` attribute, in femtofarads.
     pub capacitance: Option<f64>,
     /// The `rise_capacitance` attribute, in femtofarads.
@@ -529,6 +600,7 @@ impl Pin {
         group: &Group<'_>,
         units: Units,
         templates: Templates<'_>,
+        names: &Names<'_>,
     ) -> Result<Self, LibertyError> {
         const GROUP: &str = "pin";
         let at = group.name_span;
@@ -540,6 +612,7 @@ impl Pin {
                 span: at,
             },
         )?;
+        let function = expression(&group.items, "function", names)?;
         let mut timing = Vec::new();
         let mut internal_power = Vec::new();
         for item in &group.items {
@@ -556,6 +629,7 @@ impl Pin {
         Ok(Self {
             name,
             direction,
+            function,
             capacitance: optional(&group.items, "capacitance", units.capacitance)?,
             rise_capacitance: optional(&group.items, "rise_capacitance", units.capacitance)?,
             fall_capacitance: optional(&group.items, "fall_capacitance", units.capacitance)?,
@@ -565,6 +639,282 @@ impl Pin {
             internal_power,
         })
     }
+}
+
+/// An `ff` group of a cell: one flip-flop, single-stage or master-slave, and
+/// the two names its state is known by (Liberty Reference Manual R-2020.09,
+/// ch. 2, "cell and model Group Description and Syntax", "ff Group").
+///
+/// The format requires `clocked_on` and `next_state`; every other attribute
+/// is optional (Liberty User Guide R-2020.09, vol. 1, ch. 5, "Defining
+/// Sequential Cells", "Using the ff Group"). The `clocked_on_also` and
+/// `power_down_function` attributes are not read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlipFlop {
+    /// The first name in `ff ( variable1, variable2 )`: the state of the
+    /// noninverting output, the 1-bit storage of the flip-flop.
+    pub variable1: String,
+    /// The second name in `ff ( variable1, variable2 )`: the state of the
+    /// inverting output.
+    pub variable2: String,
+    /// The `clocked_on` attribute: the expression whose active transition
+    /// clocks the flip-flop.
+    pub clocked_on: Expr,
+    /// The `next_state` attribute: what `variable1` takes at that transition.
+    pub next_state: Expr,
+    /// The `clear` attribute: the active value of the asynchronous clear.
+    pub clear: Option<Expr>,
+    /// The `preset` attribute: the active value of the asynchronous preset.
+    pub preset: Option<Expr>,
+    /// The `clear_preset_var1` attribute: what `variable1` is while clear
+    /// and preset are both active.
+    pub clear_preset_var1: Option<ClearPreset>,
+    /// The `clear_preset_var2` attribute: what `variable2` is while clear
+    /// and preset are both active.
+    pub clear_preset_var2: Option<ClearPreset>,
+}
+
+impl FlipFlop {
+    fn from_group(group: &Group<'_>, names: &Names<'_>) -> Result<Self, LibertyError> {
+        const GROUP: &str = "ff";
+        let at = group.name_span;
+        let (variable1, variable2) = state_variables(group, GROUP)?;
+        let missing = |attribute: &'static str| LibertyError::MissingAttribute {
+            group: GROUP,
+            attribute,
+            span: at,
+        };
+        let clocked_on =
+            expression(&group.items, "clocked_on", names)?.ok_or_else(|| missing("clocked_on"))?;
+        let next_state =
+            expression(&group.items, "next_state", names)?.ok_or_else(|| missing("next_state"))?;
+        let reset = reset(&group.items, GROUP, at, names)?;
+        Ok(Self {
+            variable1,
+            variable2,
+            clocked_on,
+            next_state,
+            clear: reset.clear,
+            preset: reset.preset,
+            clear_preset_var1: reset.clear_preset_var1,
+            clear_preset_var2: reset.clear_preset_var2,
+        })
+    }
+}
+
+/// A `latch` group of a cell: one level-sensitive memory element and the two
+/// names its state is known by (Liberty Reference Manual R-2020.09, ch. 2,
+/// "cell and model Group Description and Syntax", "latch Group").
+///
+/// `enable` and `data_in` are optional: the format gives them together or
+/// not at all, and an SR latch has neither. The `enable_also` attribute is
+/// not read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Latch {
+    /// The first name in `latch ( variable1, variable2 )`: the state of the
+    /// noninverting output, the 1-bit storage of the latch.
+    pub variable1: String,
+    /// The second name in `latch ( variable1, variable2 )`: the state of the
+    /// inverting output.
+    pub variable2: String,
+    /// The `enable` attribute: the state of the enable input.
+    pub enable: Option<Expr>,
+    /// The `data_in` attribute: the state of the data input.
+    pub data_in: Option<Expr>,
+    /// The `clear` attribute: the active value of the asynchronous clear.
+    pub clear: Option<Expr>,
+    /// The `preset` attribute: the active value of the asynchronous preset.
+    pub preset: Option<Expr>,
+    /// The `clear_preset_var1` attribute: what `variable1` is while clear
+    /// and preset are both active.
+    pub clear_preset_var1: Option<ClearPreset>,
+    /// The `clear_preset_var2` attribute: what `variable2` is while clear
+    /// and preset are both active.
+    pub clear_preset_var2: Option<ClearPreset>,
+}
+
+impl Latch {
+    fn from_group(group: &Group<'_>, names: &Names<'_>) -> Result<Self, LibertyError> {
+        const GROUP: &str = "latch";
+        let at = group.name_span;
+        let (variable1, variable2) = state_variables(group, GROUP)?;
+        let enable = paired(&group.items, GROUP, "enable", "data_in", names)?;
+        let data_in = paired(&group.items, GROUP, "data_in", "enable", names)?;
+        let reset = reset(&group.items, GROUP, at, names)?;
+        Ok(Self {
+            variable1,
+            variable2,
+            enable,
+            data_in,
+            clear: reset.clear,
+            preset: reset.preset,
+            clear_preset_var1: reset.clear_preset_var1,
+            clear_preset_var2: reset.clear_preset_var2,
+        })
+    }
+}
+
+/// What a state variable of an `ff` or `latch` group is while the clear and
+/// preset inputs are both active: the `clear_preset_var1` and
+/// `clear_preset_var2` attributes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearPreset {
+    /// `L`: low.
+    Low,
+    /// `H`: high.
+    High,
+    /// `N`: no change.
+    NoChange,
+    /// `T`: the current value, toggled.
+    Toggle,
+    /// `X`: unknown.
+    Unknown,
+}
+
+impl ClearPreset {
+    /// The value that a `clear_preset_var1` or `clear_preset_var2` attribute
+    /// names.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "L" => Self::Low,
+            "H" => Self::High,
+            "N" => Self::NoChange,
+            "T" => Self::Toggle,
+            "X" => Self::Unknown,
+            _ => return None,
+        })
+    }
+}
+
+/// The two names in `ff ( variable1, variable2 )` or
+/// `latch ( variable1, variable2 )`, which the format requires both of.
+fn state_variables(
+    group: &Group<'_>,
+    kind: &'static str,
+) -> Result<(String, String), LibertyError> {
+    let invalid = |span| LibertyError::StateVariables { group: kind, span };
+    let [first, second] = group.args.as_slice() else {
+        return Err(invalid(group.name_span));
+    };
+    let (normal, inverted) = (first.unquoted(), second.unquoted());
+    if normal.is_empty() {
+        return Err(invalid(first.span));
+    }
+    if inverted.is_empty() || normal == inverted {
+        return Err(invalid(second.span));
+    }
+    Ok((normal.to_owned(), inverted.to_owned()))
+}
+
+/// The attributes that an `ff` and a `latch` group share: their asynchronous
+/// inputs, and what the state becomes when both are active.
+struct Reset {
+    clear: Option<Expr>,
+    preset: Option<Expr>,
+    clear_preset_var1: Option<ClearPreset>,
+    clear_preset_var2: Option<ClearPreset>,
+}
+
+/// Reads them with the rules the format puts on them (Liberty Reference
+/// Manual R-2020.09, ch. 2, "ff Group" and "latch Group"): a `clear` and a
+/// `preset` together need the value of at least one state variable for when
+/// both are active, and such a value needs both inputs.
+fn reset(
+    items: &[Item<'_>],
+    group: &'static str,
+    at: Span,
+    names: &Names<'_>,
+) -> Result<Reset, LibertyError> {
+    let clear = simple(items, "clear")?;
+    let preset = simple(items, "preset")?;
+    let clear_preset_var1 = keyword(items, "clear_preset_var1", ClearPreset::from_name)?;
+    let clear_preset_var2 = keyword(items, "clear_preset_var2", ClearPreset::from_name)?;
+    // The first of the two values that is given, for the error that needs it.
+    let value = simple(items, "clear_preset_var1")?.or(simple(items, "clear_preset_var2")?);
+    let missing = |attribute: &'static str, span: Span| LibertyError::MissingAttribute {
+        group,
+        attribute,
+        span,
+    };
+    match (clear, preset, value) {
+        // Both inputs are given: what at least one state variable becomes
+        // when both are active must be given too.
+        (Some(_), Some(_), None) => return Err(missing("clear_preset_var1", at)),
+        // A value is for both inputs active at once, so both must be given.
+        (None, _, Some(value)) => return Err(missing("clear", value.span)),
+        (_, None, Some(value)) => return Err(missing("preset", value.span)),
+        _ => {}
+    }
+    Ok(Reset {
+        clear: clear.map(|attr| parsed(attr, "clear", names)).transpose()?,
+        preset: preset
+            .map(|attr| parsed(attr, "preset", names))
+            .transpose()?,
+        clear_preset_var1,
+        clear_preset_var2,
+    })
+}
+
+/// The expression attribute `name`, which the format gives together with
+/// `partner` or not at all: one without the other is the error for the one
+/// that is missing, at the one that is there.
+fn paired(
+    items: &[Item<'_>],
+    group: &'static str,
+    name: &'static str,
+    partner: &'static str,
+    names: &Names<'_>,
+) -> Result<Option<Expr>, LibertyError> {
+    let value = expression(items, name, names)?;
+    if let Some(attr) = simple(items, name)? {
+        if simple(items, partner)?.is_none() {
+            return Err(LibertyError::MissingAttribute {
+                group,
+                attribute: partner,
+                span: attr.span,
+            });
+        }
+    }
+    Ok(value)
+}
+
+/// The simple attribute `name` of `items` as an expression, when the group
+/// gives it.
+fn expression(
+    items: &[Item<'_>],
+    name: &'static str,
+    names: &Names<'_>,
+) -> Result<Option<Expr>, LibertyError> {
+    simple(items, name)?
+        .map(|attr| parsed(attr, name, names))
+        .transpose()
+}
+
+/// A simple attribute `name` as a boolean expression, in which every name is
+/// a pin of the cell or a state variable of one of its `ff` or `latch` groups.
+fn parsed(attr: &Attr<'_>, name: &'static str, names: &Names<'_>) -> Result<Expr, LibertyError> {
+    let value = &attr.value;
+    // The first character of a string value sits after its opening quote.
+    let quote = usize::from(value.kind == ValueKind::String);
+    let origin = Pos {
+        line: value.span.start.line,
+        col: value.span.start.col + quote,
+        offset: value.span.start.offset + quote,
+    };
+    let parsed =
+        Expr::read(value.unquoted(), origin).map_err(|source| LibertyError::Expression {
+            attribute: name,
+            source,
+        })?;
+    for (span, text) in &parsed.names {
+        if !names.has(text) {
+            return Err(LibertyError::UnknownName {
+                text: (*text).to_owned(),
+                span: *span,
+            });
+        }
+    }
+    Ok(parsed.expr)
 }
 
 /// An `internal_power` group of a pin: the energy the cell consumes inside
@@ -1551,6 +1901,36 @@ pub enum LibertyError {
         /// The name of the table group.
         span: Span,
     },
+    /// An `ff` or `latch` group without two distinct, nonempty state names.
+    StateVariables {
+        /// The kind of group.
+        group: &'static str,
+        /// The invalid argument, or the group name for a wrong argument count.
+        span: Span,
+    },
+    /// An `ff` group beside the first in one cell, where the format allows one.
+    DuplicateGroup {
+        /// The kind of group.
+        group: &'static str,
+        /// The name of the second group.
+        span: Span,
+    },
+    /// An expression attribute that is not a boolean expression of the
+    /// format's grammar.
+    Expression {
+        /// The name of the attribute.
+        attribute: &'static str,
+        /// What is wrong with the expression, and where.
+        source: ParseError,
+    },
+    /// A name in an expression that is neither a pin of the cell nor a state
+    /// variable of one of its `ff` or `latch` groups.
+    UnknownName {
+        /// The name as written.
+        text: String,
+        /// The name.
+        span: Span,
+    },
 }
 
 impl LibertyError {
@@ -1574,7 +1954,11 @@ impl LibertyError {
             | Self::ThirdPowerAxis { span }
             | Self::ScalarPowerIndex { span }
             | Self::ValueCount { span, .. }
-            | Self::InvalidTable { span, .. } => *span,
+            | Self::InvalidTable { span, .. }
+            | Self::StateVariables { span, .. }
+            | Self::DuplicateGroup { span, .. }
+            | Self::UnknownName { span, .. } => *span,
+            Self::Expression { source, .. } => source.span,
         }
     }
 }
@@ -1637,6 +2021,25 @@ impl fmt::Display for LibertyError {
                 expected, found, ..
             } => write!(f, "{expected} values needed for the axes, found {found}"),
             Self::InvalidTable { table, source, .. } => write!(f, "{table}: {source}"),
+            Self::StateVariables { group, .. } => {
+                write!(
+                    f,
+                    "{group} group needs exactly two distinct, nonempty state variable names"
+                )
+            }
+            Self::DuplicateGroup { group, .. } => {
+                write!(f, "{group} group is given twice in one cell")
+            }
+            Self::Expression { attribute, source } => {
+                write!(
+                    f,
+                    "{attribute:?} is not a boolean expression: {}",
+                    source.message
+                )
+            }
+            Self::UnknownName { text, .. } => {
+                write!(f, "{text:?} names no pin or state variable of the cell")
+            }
         }
     }
 }
@@ -1652,6 +2055,7 @@ impl std::error::Error for LibertyError {
         match self {
             Self::Parse(error) => Some(error),
             Self::InvalidTable { source, .. } => Some(source),
+            Self::Expression { source, .. } => Some(source),
             _ => None,
         }
     }
