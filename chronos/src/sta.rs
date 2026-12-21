@@ -40,7 +40,7 @@
 //!
 //! Nothing here panics on input. What cannot be analyzed is a [`StaError`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use crate::graph::{build, EdgeId, EdgeKind, TimingGraph, VertexId};
@@ -574,6 +574,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
 
     /// Checks that every vertex, edge and order entry the walk follows lies
     /// inside the graph, and that every vertex is a terminal of the netlist.
+    /// Each analysis of a graph that passes these checks rebuilds the entire
+    /// graph for comparison, since valid indices alone cannot detect stale
+    /// connectivity.
     fn check_graph(&self) -> Result<(), StaError> {
         let vertices = self.graph.vertices.len();
         let edges = self.graph.edges.len();
@@ -593,8 +596,6 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 .vertices
                 .iter()
                 .all(|vertex| self.resolves(vertex.terminal));
-        // Valid indices are not enough: the connectivity must be the one the
-        // netlist gives, so a graph built from another netlist is refused.
         let fits = fits && build(self.netlist).is_ok_and(|rebuilt| rebuilt == *self.graph);
         if fits {
             Ok(())
@@ -772,14 +773,13 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         for (bit, wire) in netlist.nets.iter().zip(wire) {
             let mut cap = *wire;
             let mut fanout = 0;
-            for (i, load) in bit.loads.iter().enumerate() {
-                // A bidirectional terminal loads the net it drives; one
-                // listed twice is still one load.
-                if bit.loads[..i].contains(load) {
+            let mut seen = HashSet::new();
+            for &load in &bit.loads {
+                if bit.loads.len() > 1 && !seen.insert(load) {
                     continue;
                 }
                 fanout += 1;
-                cap += match *load {
+                cap += match load {
                     Terminal::Pin { instance, pin } => {
                         pin_cap(netlist.instances[instance].pins[pin].pin)
                     }
@@ -1305,6 +1305,22 @@ mod tests {
             (Some(9.0), Some(2)),
             "7 fF external load on the port and 2 fF of u1/A"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_load_entries_count_once_per_terminal() -> R<()> {
+        let library = library(&inverter())?;
+        let src =
+            "module top (a, b);\n  inout a;\n  output b;\n  INV u1 (.A(a), .ZN(b));\nendmodule\n";
+        let mut netlist = link(&parse(src)?.modules[0], &library)?;
+        // Repeat both the bidirectional port and the input pin after their first entries.
+        netlist.nets[0].loads.extend_from_within(..);
+        let graph = build(&netlist)?;
+        let timing = analyze(&netlist, &graph, &constrained(&["a"], &["a", "b"]))?;
+        let a = &timing.paths[0].points[0];
+        assert_eq!(a.pin, "a");
+        assert_eq!((a.cap, a.fanout), (Some(5.0), Some(2)));
         Ok(())
     }
 
