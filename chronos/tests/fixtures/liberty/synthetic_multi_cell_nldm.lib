@@ -167,6 +167,10 @@ library ( "chronos_synthetic_nldm" ) {
       clock : true;
       capacitance : 0.0031;
     }
+    pin ( RN ) {
+      direction : "input";
+      capacitance : 0.0028;
+    }
     pin ( D ) {
       direction : "input";
       capacitance : 0.0025;

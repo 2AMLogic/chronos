@@ -6,15 +6,18 @@
 //! picoseconds or femtofarads, compared for equality: the reader scales a
 //! number by moving its decimal point, so nothing is lost on the way. Every
 //! expected span is located by `span_of`, which counts lines and characters
-//! from the start of the source on its own.
+//! from the start of the source on its own. A pin function and the
+//! expressions of an `ff` or `latch` group are checked against `Expr::parse`
+//! and against truth tables evaluated by hand.
 
 use std::error::Error;
 use std::fs;
+use std::ops::Range;
 use std::path::Path;
 
 use chronos::liberty::{
-    parse, Direction, InternalPower, LibertyError, Library, Pin, Pos, PowerTable, Span, Table,
-    TimingArc, TimingSense, TimingType, Variable,
+    parse, ClearPreset, Direction, Expr, InternalPower, LibertyError, Library, ParseError, Pin,
+    Pos, PowerTable, Span, Table, TimingArc, TimingSense, TimingType, Variable, MAX_NESTING,
 };
 use chronos::nldm::NldmError;
 
@@ -2509,5 +2512,1202 @@ fn a_missing_power_template_names_both_template_groups() -> R<()> {
         )
     );
     assert_eq!(error.span(), span_of(&src, "nope", 0)?);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Boolean expressions: pin functions and the `ff` and `latch` groups.
+// ---------------------------------------------------------------------------
+
+const STDCELLS: &str = "../fixtures/chronos_test_stdcells.lib";
+
+/// The span of the `range` of the unquoted text of the `n`th occurrence of
+/// the quoted `string`, such as `"A B"` in `function : "A B";`.
+fn quoted(src: &str, string: &str, n: usize, range: Range<usize>) -> R<Span> {
+    let start = offset_of(src, string, n)? + 1;
+    Ok(Span::new(
+        pos_at(src, start + range.start),
+        pos_at(src, start + range.end),
+    ))
+}
+
+fn parse_error(span: Span, message: &str) -> ParseError {
+    ParseError {
+        message: message.to_owned(),
+        span,
+    }
+}
+
+/// The value of `expr` for every assignment to `names`, against `expected`.
+fn truth_table(expr: &Expr, names: &[&str], expected: impl Fn(&[bool]) -> bool) {
+    for bits in 0..1usize << names.len() {
+        let values: Vec<bool> = (0..names.len())
+            .map(|bit| ((bits >> bit) & 1) == 1)
+            .collect();
+        let value = expr.eval(&|name| {
+            names
+                .iter()
+                .position(|known| *known == name)
+                .map(|bit| values[bit])
+        });
+        assert_eq!(
+            value,
+            expected(&values),
+            "{expr:?} with {names:?} at {values:?}"
+        );
+    }
+}
+
+/// The function of `pin`, which it must have.
+fn function(pin: &Pin) -> R<&Expr> {
+    pin.function
+        .as_ref()
+        .ok_or_else(|| format!("pin {} has no function", pin.name).into())
+}
+
+/// The `ff` group of `cell`, which it must have.
+fn flip_flop(cell: &chronos::liberty::Cell) -> R<&chronos::liberty::FlipFlop> {
+    cell.ff
+        .as_ref()
+        .ok_or_else(|| format!("cell {} has no ff group", cell.name).into())
+}
+
+/// The names of the two state variables of `group`.
+fn states(group: &chronos::liberty::FlipFlop) -> (&str, &str) {
+    (group.variable1.as_str(), group.variable2.as_str())
+}
+
+/// A library whose one cell has an input pin for each of `inputs`, the
+/// sequential groups `groups`, and an output pin for each of `outputs`.
+fn sequential_cell(inputs: &[&str], groups: &str, outputs: &[(&str, &str)]) -> String {
+    let mut body = String::new();
+    for name in inputs {
+        body.push_str(&format!("    pin ({name}) {{ direction : input; }}\n"));
+    }
+    body.push_str(groups);
+    for (name, function) in outputs {
+        body.push_str(&format!(
+            "    pin ({name}) {{ direction : output; function : \"{function}\"; }}\n"
+        ));
+    }
+    cell(&body)
+}
+
+/// An `ff` group with the state variables `args` and the attributes `items`.
+fn ff(args: &str, items: &str) -> String {
+    format!("    ff ({args}) {{\n{items}    }}\n")
+}
+
+/// A `latch` group with the state variables `args` and the attributes `items`.
+fn latch(args: &str, items: &str) -> String {
+    format!("    latch ({args}) {{\n{items}    }}\n")
+}
+
+fn var(name: &str) -> Expr {
+    Expr::Var(name.to_owned())
+}
+
+#[test]
+fn the_stdcells_fixture_reads_its_functions_and_its_ff_group() -> R<()> {
+    let src = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(STDCELLS))?;
+    let library = load(&src)?;
+    let names: Vec<_> = library
+        .cells
+        .iter()
+        .map(|cell| cell.name.as_str())
+        .collect();
+    assert_eq!(names, ["INV", "BUF", "NAND2", "MUX2", "DFF"]);
+
+    // Every output has the function it was written with; an input has none.
+    let inv = cell_of(&library, "INV")?;
+    assert_eq!(pin_of(inv, "ZN")?.function, Some(Expr::parse("A'")?));
+    assert_eq!(pin_of(inv, "A")?.function, None);
+    assert_eq!(
+        pin_of(cell_of(&library, "BUF")?, "Z")?.function,
+        Some(Expr::parse("A")?)
+    );
+    let nand = cell_of(&library, "NAND2")?;
+    assert_eq!(pin_of(nand, "ZN")?.function, Some(Expr::parse("(A B)'")?));
+    assert_eq!(pin_of(nand, "ZN")?.function, Some(Expr::parse("!(A & B)")?));
+    let mux = cell_of(&library, "MUX2")?;
+    assert_eq!(
+        pin_of(mux, "Z")?.function,
+        Some(Expr::parse("(A S') + (B S)")?)
+    );
+
+    // The truth tables, by `eval`.
+    truth_table(function(pin_of(inv, "ZN")?)?, &["A"], |v| !v[0]);
+    truth_table(function(pin_of(nand, "ZN")?)?, &["A", "B"], |v| {
+        !(v[0] & v[1])
+    });
+    // Z = (A & S') | (B & S): S low passes A, S high passes B.
+    truth_table(function(pin_of(mux, "Z")?)?, &["A", "B", "S"], |v| {
+        if v[2] {
+            v[1]
+        } else {
+            v[0]
+        }
+    });
+
+    // The flip-flop: its two state variables, its clock and its next state,
+    // and no clear, preset or value for both active.
+    let dff = cell_of(&library, "DFF")?;
+    let group = flip_flop(dff)?;
+    assert_eq!(states(group), ("IQ", "IQN"));
+    assert_eq!(group.clocked_on, Expr::parse("CK")?);
+    assert_eq!(group.next_state, Expr::parse("D")?);
+    assert_eq!((&group.clear, &group.preset), (&None, &None));
+    assert_eq!(
+        (group.clear_preset_var1, group.clear_preset_var2),
+        (None, None)
+    );
+    assert!(dff.latches.is_empty());
+    // The output is the first state variable, which a supplied state decides.
+    let q = function(pin_of(dff, "Q")?)?;
+    assert_eq!(q, &Expr::parse("IQ")?);
+    assert!(q.eval(&|name| (name == "IQ").then_some(true)));
+    assert!(!q.eval(&|_| Some(false)));
+    assert_eq!(pin_of(dff, "CK")?.function, None);
+    assert_eq!(pin_of(dff, "D")?.function, None);
+
+    // A combinational cell has no sequential group.
+    for name in ["INV", "BUF", "NAND2", "MUX2"] {
+        let cell = cell_of(&library, name)?;
+        assert_eq!(cell.ff, None, "{name}");
+        assert!(cell.latches.is_empty(), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_typed_model_fixtures_read_their_ff_groups_and_functions() -> R<()> {
+    // `dfr_1` clears through RN and clocks on CLK.
+    let library = load(&fixture(SYNTHETIC)?)?;
+    let dfr = cell_of(&library, "dfr_1")?;
+    let group = flip_flop(dfr)?;
+    assert_eq!(states(group), ("IQ", "IQN"));
+    assert_eq!(group.clocked_on, Expr::parse("CLK")?);
+    assert_eq!(group.next_state, Expr::parse("D")?);
+    let clear = group.clear.as_ref().ok_or("no clear")?;
+    assert_eq!(clear, &Expr::parse("!RN")?);
+    assert_eq!(clear, &Expr::parse("RN'")?);
+    assert!(clear.eval(&|name| Some(name != "RN")));
+    assert!(!clear.eval(&|name| Some(name == "RN")));
+    assert_eq!(
+        (
+            &group.preset,
+            group.clear_preset_var1,
+            group.clear_preset_var2
+        ),
+        (&None, None, None)
+    );
+    assert!(dfr.latches.is_empty());
+    assert_eq!(pin_of(dfr, "Q")?.function, Some(Expr::parse("IQ")?));
+    assert_eq!(pin_of(dfr, "RN")?.direction, Direction::Input);
+    for name in ["inv_1", "nand2_1"] {
+        assert_eq!(cell_of(&library, name)?.ff, None, "{name}");
+        assert!(cell_of(&library, name)?.latches.is_empty(), "{name}");
+    }
+    assert_eq!(
+        pin_of(cell_of(&library, "nand2_1")?, "Y")?.function,
+        Some(Expr::parse("!(A&B)")?)
+    );
+
+    // `dff_1` of the alternate units clocks on CLK.
+    let library = load(&fixture(ALTERNATE)?)?;
+    let group = flip_flop(cell_of(&library, "dff_1")?)?;
+    assert_eq!(group.clocked_on, Expr::parse("CLK")?);
+    assert_eq!(group.next_state, Expr::parse("D")?);
+    assert_eq!((&group.clear, &group.preset), (&None, &None));
+    assert_eq!(
+        pin_of(cell_of(&library, "buf_2")?, "Y")?.function,
+        Some(Expr::parse("A")?)
+    );
+    assert_eq!(cell_of(&library, "buf_2")?.ff, None);
+
+    // The IHP excerpt's output names its input; the excerpt has no sequential cell.
+    let library = load(&fixture(IHP_EXCERPT)?)?;
+    let buf = cell_of(&library, "sg13g2_buf_1")?;
+    assert_eq!(pin_of(buf, "X")?.function, Some(Expr::parse("A")?));
+    assert_eq!(pin_of(buf, "A")?.function, None);
+    assert_eq!(buf.ff, None);
+    assert!(buf.latches.is_empty());
+    Ok(())
+}
+
+#[test]
+fn functions_read_through_the_model_follow_the_manual_s_precedence() -> R<()> {
+    // A text, the same expression in another spelling, the names it uses, the
+    // table it must give, and the table of a reading it must not give.
+    type Equivalence = (
+        &'static str,
+        &'static str,
+        &'static [&'static str],
+        fn(&[bool]) -> bool,
+        fn(&[bool]) -> bool,
+    );
+    let cases: Vec<Equivalence> = vec![
+        (
+            "A B + C",
+            "(A&B)|C",
+            &["A", "B", "C"],
+            |v| v[0] & v[1] | v[2],
+            |v| v[0] & (v[1] | v[2]),
+        ),
+        ("!A", "A'", &["A"], |v| !v[0], |v| v[0]),
+        (
+            "A^B",
+            "A ^ B",
+            &["A", "B"],
+            |v| v[0] ^ v[1],
+            |v| v[0] == v[1],
+        ),
+        // White space AND with parenthesised operands.
+        (
+            "(A B) (C D)",
+            "(A&B)&(C&D)",
+            &["A", "B", "C", "D"],
+            |v| v[0] & v[1] & v[2] & v[3],
+            |v| v[0] & v[1] | v[2] & v[3],
+        ),
+        (
+            "(A + B) (C + D)",
+            "(A|B)&(C|D)",
+            &["A", "B", "C", "D"],
+            |v| (v[0] | v[1]) & (v[2] | v[3]),
+            |v| v[0] | v[1] & v[2] | v[3],
+        ),
+        // The manual binds XOR tighter than AND, unlike C.
+        (
+            "A ^ B & C",
+            "(A ^ B) & C",
+            &["A", "B", "C"],
+            |v| (v[0] ^ v[1]) & v[2],
+            |v| v[0] ^ (v[1] & v[2]),
+        ),
+        (
+            "A & B | C ^ D",
+            "(A&B)|(C^D)",
+            &["A", "B", "C", "D"],
+            |v| v[0] & v[1] | v[2] ^ v[3],
+            |v| (v[0] & v[1] | v[2]) ^ v[3],
+        ),
+        (
+            "A * B + C",
+            "A & B | C",
+            &["A", "B", "C"],
+            |v| v[0] & v[1] | v[2],
+            |v| v[0] & (v[1] | v[2]),
+        ),
+        (
+            "A !B'",
+            "A & !(B')",
+            &["A", "B"],
+            |v| v[0] & v[1],
+            |v| v[0] & !v[1],
+        ),
+    ];
+    for (text, same, names, expected, other) in cases {
+        let src = sequential_cell(names, "", &[("Y", text), ("Z", same)]);
+        let loaded = load(&src)?;
+        let cell = cell_of(&loaded, "c")?;
+        let (y, z) = (function(pin_of(cell, "Y")?)?, function(pin_of(cell, "Z")?)?);
+        assert_eq!(y, z, "{text:?} and {same:?}");
+        truth_table(y, names, expected);
+        truth_table(z, names, expected);
+        // The two readings differ, so the table above tells them apart.
+        let differs = (0..1usize << names.len()).any(|bits| {
+            let values: Vec<bool> = (0..names.len())
+                .map(|bit| ((bits >> bit) & 1) == 1)
+                .collect();
+            expected(&values) != other(&values)
+        });
+        assert!(differs, "{text:?}: its two readings do not differ");
+    }
+    // The constants stay in the tree as written, and give the value of `A`.
+    assert_eq!(
+        Expr::parse("1 A")?,
+        Expr::And(vec![Expr::Const(true), var("A")])
+    );
+    truth_table(&Expr::parse("1 A")?, &["A"], |v| v[0]);
+    truth_table(&Expr::parse("0 + A")?, &["A"], |v| v[0]);
+    let src = sequential_cell(&["A"], "", &[("Y", "1 A"), ("Z", "0 + A")]);
+    let loaded = load(&src)?;
+    let cell = cell_of(&loaded, "c")?;
+    truth_table(function(pin_of(cell, "Y")?)?, &["A"], |v| v[0]);
+    truth_table(function(pin_of(cell, "Z")?)?, &["A"], |v| v[0]);
+    Ok(())
+}
+
+#[test]
+fn latch_groups_read_their_state_enable_data_and_reset_data() -> R<()> {
+    // A transparent latch with active-low clear and preset, its group written
+    // before the pins it names (Liberty Reference Manual R-2020.09, ch. 2,
+    // "latch Group").
+    let src = sequential_cell(
+        &["D", "GATE", "RN", "SN"],
+        &latch(
+            "IQ, IQN",
+            concat!(
+                "      clear : \"!RN\";\n",
+                "      preset : \"!SN\";\n",
+                "      clear_preset_var1 : L;\n",
+                "      clear_preset_var2 : H;\n",
+                "      enable : \"GATE\";\n",
+                "      data_in : \"D\";\n",
+            ),
+        ),
+        &[("Q", "IQ"), ("QN", "IQN")],
+    );
+    let loaded = load(&src)?;
+    let cell = cell_of(&loaded, "c")?;
+    assert_eq!(cell.ff, None);
+    assert_eq!(cell.latches.len(), 1);
+    let group = cell.latches.first().ok_or("no latch group")?;
+    assert_eq!(
+        (group.variable1.as_str(), group.variable2.as_str()),
+        ("IQ", "IQN")
+    );
+    assert_eq!(group.enable, Some(Expr::parse("GATE")?));
+    assert_eq!(group.data_in, Some(Expr::parse("D")?));
+    assert_eq!(group.clear, Some(Expr::parse("!RN")?));
+    assert_eq!(group.preset, Some(Expr::parse("!SN")?));
+    assert_eq!(
+        (group.clear_preset_var1, group.clear_preset_var2),
+        (Some(ClearPreset::Low), Some(ClearPreset::High))
+    );
+    // The outputs are the state variables, and a supplied state decides them.
+    let (q, qn) = (
+        function(pin_of(cell, "Q")?)?,
+        function(pin_of(cell, "QN")?)?,
+    );
+    assert!(q.eval(&|name| (name == "IQ").then_some(true)));
+    assert!(!q.eval(&|_| Some(false)));
+    assert!(qn.eval(&|name| (name == "IQN").then_some(true)));
+    assert!(!qn.eval(&|name| (name == "IQ").then_some(true)));
+    // The inputs evaluate against the pins.
+    let clear = group.clear.as_ref().ok_or("no clear")?;
+    assert!(clear.eval(&|name| Some(name != "RN")));
+    let enable = group.enable.as_ref().ok_or("no enable")?;
+    assert!(enable.eval(&|name| (name == "GATE").then_some(true)));
+    assert!(!enable.eval(&|name| (name == "D").then_some(true)));
+
+    // An SR latch has neither enable nor data_in.
+    let src = sequential_cell(
+        &["S", "R"],
+        &latch(
+            "IQ, IQN",
+            concat!(
+                "      clear : \"S'\";\n",
+                "      preset : \"R'\";\n",
+                "      clear_preset_var1 : N;\n",
+                "      clear_preset_var2 : N;\n",
+            ),
+        ),
+        &[("Q", "IQ")],
+    );
+    let loaded = load(&src)?;
+    let cell = cell_of(&loaded, "c")?;
+    let group = cell.latches.first().ok_or("no latch group")?;
+    assert_eq!((&group.enable, &group.data_in), (&None, &None));
+    assert_eq!(group.clear, Some(Expr::parse("S'")?));
+    assert_eq!(
+        (group.clear_preset_var1, group.clear_preset_var2),
+        (Some(ClearPreset::NoChange), Some(ClearPreset::NoChange))
+    );
+
+    // Two latch groups in one cell, as a retention cell has, are kept in file
+    // order; a group may follow the pins and name another group's state.
+    let src = sequential_cell(
+        &["D", "G"],
+        concat!(
+            "    pin (Q) { direction : output; function : \"IQ\"; }\n",
+            "    latch (IQ, IQN) { enable : \"G\"; data_in : \"D\"; }\n",
+            "    latch (BK, BKN) { enable : \"RET'\"; data_in : \"IQ\"; }\n",
+            "    pin (RET) { direction : input; }\n",
+        ),
+        &[],
+    );
+    let loaded = load(&src)?;
+    let cell = cell_of(&loaded, "c")?;
+    let names: Vec<_> = cell.latches.iter().map(states_of).collect();
+    assert_eq!(names, [("IQ", "IQN"), ("BK", "BKN")]);
+    assert_eq!(cell.latches[1].data_in, Some(Expr::parse("IQ")?));
+    assert_eq!(cell.latches[1].enable, Some(Expr::parse("RET'")?));
+    assert_eq!(cell.pins.len(), 4);
+    Ok(())
+}
+
+/// The names of the two state variables of a `latch` group.
+fn states_of(group: &chronos::liberty::Latch) -> (&str, &str) {
+    (group.variable1.as_str(), group.variable2.as_str())
+}
+
+#[test]
+fn ff_groups_read_their_clock_next_state_and_reset_data() -> R<()> {
+    // The manual's single-stage D flip-flop with negative clear and preset
+    // (Liberty Reference Manual R-2020.09, ch. 2, "ff Group", Example 19),
+    // written after the pins it names.
+    let src = sequential_cell(
+        &["D", "CP", "CD", "PD"],
+        &ff(
+            "IQ, IQN",
+            concat!(
+                "      next_state : \"D\";\n",
+                "      clocked_on : \"CP\";\n",
+                "      clear : \"CD'\";\n",
+                "      preset : \"PD'\";\n",
+                "      clear_preset_var1 : L;\n",
+                "      clear_preset_var2 : L;\n",
+            ),
+        ),
+        &[("Q", "IQ"), ("QN", "IQN")],
+    );
+    let loaded = load(&src)?;
+    let cell = cell_of(&loaded, "c")?;
+    let group = flip_flop(cell)?;
+    assert_eq!(states(group), ("IQ", "IQN"));
+    assert_eq!(group.clocked_on, Expr::parse("CP")?);
+    assert_eq!(group.next_state, Expr::parse("D")?);
+    assert_eq!(group.clear, Some(Expr::parse("CD'")?));
+    assert_eq!(group.clear, Some(Expr::parse("!CD")?));
+    assert_eq!(group.preset, Some(Expr::parse("PD'")?));
+    assert_eq!(
+        (group.clear_preset_var1, group.clear_preset_var2),
+        (Some(ClearPreset::Low), Some(ClearPreset::Low))
+    );
+    assert!(cell.latches.is_empty());
+
+    // Toggle and unknown, and every value written as a bare word.
+    let src = sequential_cell(
+        &["D", "CP", "CD", "PD"],
+        &ff(
+            "IQ, IQN",
+            concat!(
+                "      clocked_on : CP;\n",
+                "      next_state : D;\n",
+                "      clear : CD';\n",
+                "      preset : PD';\n",
+                "      clear_preset_var1 : T;\n",
+                "      clear_preset_var2 : X;\n",
+            ),
+        ),
+        &[],
+    );
+    let loaded = load(&src)?;
+    let cell = cell_of(&loaded, "c")?;
+    let group = flip_flop(cell)?;
+    assert_eq!(group.clocked_on, Expr::parse("CP")?);
+    assert_eq!(group.next_state, Expr::parse("D")?);
+    assert_eq!(group.clear, Some(Expr::parse("CD'")?));
+    assert_eq!(
+        (group.clear_preset_var1, group.clear_preset_var2),
+        (Some(ClearPreset::Toggle), Some(ClearPreset::Unknown))
+    );
+
+    // A next state that depends on the current one names the first state
+    // variable, as a JK flip-flop's does: Q+ = J Q' + K' Q.
+    let src = sequential_cell(
+        &["J", "K", "CP"],
+        &ff(
+            "IQ, IQN",
+            concat!(
+                "      clocked_on : \"CP\";\n",
+                "      next_state : \"J IQ' + K' IQ\";\n",
+            ),
+        ),
+        &[("Q", "IQ")],
+    );
+    let loaded = load(&src)?;
+    let group = flip_flop(cell_of(&loaded, "c")?)?;
+    assert_eq!(group.next_state, Expr::parse("(J & !IQ) | (!K & IQ)")?);
+    truth_table(&group.next_state, &["J", "K", "IQ"], |v| {
+        v[0] & !v[2] | !v[1] & v[2]
+    });
+
+    // A function may name a pin that is declared after it.
+    let src = library(
+        "  cell (c) {\n    pin (Y) { direction : output; function : \"A B'\"; }\n    pin (A) { direction : input; }\n    pin (B) { direction : input; }\n  }\n",
+    );
+    let loaded = load(&src)?;
+    let cell = cell_of(&loaded, "c")?;
+    assert_eq!(pin_of(cell, "Y")?.function, Some(Expr::parse("A & !B")?));
+
+    // An `ff` group inside a `test_cell` group is scan modelling, which is not read.
+    let src = library(
+        "  cell (c) {\n    pin (D) { direction : input; }\n    test_cell () {\n      ff (TQ, TQN) { clocked_on : \"TX\"; next_state : \"TD\"; }\n      pin (TQ) { direction : output; function : \"TQ\"; }\n    }\n  }\n",
+    );
+    let loaded = load(&src)?;
+    let cell = cell_of(&loaded, "c")?;
+    assert_eq!(cell.ff, None);
+    assert_eq!(cell.pins.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_bad_function_is_an_error_at_the_attribute() {
+    type Expected = fn(&str) -> R<LibertyError>;
+
+    // A cell with the one input A and the output Y, whose function is `text`.
+    let one_pin = |text: &str| sequential_cell(&["A"], "", &[("Y", text)]);
+    /// `A` inside `depth` parentheses.
+    fn nested(depth: usize) -> String {
+        format!("{}A{}", "(".repeat(depth), ")".repeat(depth))
+    }
+
+    let cases: Vec<(&str, String, Expected)> = vec![
+        (
+            "an undefined name",
+            one_pin("A B"),
+            |src| {
+                Ok(LibertyError::UnknownName {
+                    text: "B".to_owned(),
+                    span: quoted(src, "\"A B\"", 0, 2..3)?,
+                })
+            },
+        ),
+        (
+            "a function of names that are none of the cell's",
+            one_pin("B"),
+            |src| {
+                Ok(LibertyError::UnknownName {
+                    text: "B".to_owned(),
+                    span: quoted(src, "\"B\"", 0, 0..1)?,
+                })
+            },
+        ),
+        (
+            "a pin of another cell",
+            library(
+                "  cell (c) {\n    pin (A) { direction : input; }\n    pin (Y) { direction : output; function : \"B\"; }\n  }\n  cell (d) {\n    pin (B) { direction : input; }\n  }\n",
+            ),
+            |src| {
+                Ok(LibertyError::UnknownName {
+                    text: "B".to_owned(),
+                    span: quoted(src, "\"B\"", 0, 0..1)?,
+                })
+            },
+        ),
+        (
+            "a state variable that no group declares",
+            one_pin("IQ"),
+            |src| {
+                Ok(LibertyError::UnknownName {
+                    text: "IQ".to_owned(),
+                    span: quoted(src, "\"IQ\"", 0, 0..2)?,
+                })
+            },
+        ),
+        (
+            "an unbalanced parenthesis",
+            one_pin("(A"),
+            |src| Ok(LibertyError::Expression {
+                attribute: "function",
+                source: parse_error(quoted(src, "\"(A\"", 0, 2..2)?, "expected ')', found the end of the expression"),
+            }),
+        ),
+        (
+            "a closing parenthesis without its opening",
+            one_pin("A)"),
+            |src| Ok(LibertyError::Expression {
+                attribute: "function",
+                source: parse_error(
+                    quoted(src, "\"A)\"", 0, 1..2)?,
+                    "expected an operator or the end of the expression, found ')'",
+                ),
+            }),
+        ),
+        (
+            "an operator without its operand",
+            one_pin("A &"),
+            |src| Ok(LibertyError::Expression {
+                attribute: "function",
+                source: parse_error(quoted(src, "\"A &\"", 0, 3..3)?, "expected an expression, found the end of the expression"),
+            }),
+        ),
+        (
+            "an empty function",
+            one_pin(""),
+            |src| Ok(LibertyError::Expression {
+                attribute: "function",
+                source: parse_error(quoted(src, "\"\"", 0, 0..0)?, "expected an expression, found the end of the expression"),
+            }),
+        ),
+        (
+            "a function of white space",
+            one_pin("  "),
+            |src| Ok(LibertyError::Expression {
+                attribute: "function",
+                source: parse_error(quoted(src, "\"  \"", 0, 2..2)?, "expected an expression, found the end of the expression"),
+            }),
+        ),
+        (
+            "an inversion after nothing",
+            one_pin("'A"),
+            |src| Ok(LibertyError::Expression {
+                attribute: "function",
+                source: parse_error(
+                    quoted(src, "\"'A\"", 0, 0..1)?,
+                    "expected an expression, found '''",
+                ),
+            }),
+        ),
+        (
+            "a name after a complete expression",
+            one_pin("A'B"),
+            |src| Ok(LibertyError::Expression {
+                attribute: "function",
+                source: parse_error(
+                    quoted(src, "\"A'B\"", 0, 2..3)?,
+                    "expected an operator or the end of the expression, found 'B'",
+                ),
+            }),
+        ),
+        (
+            "a character that is no operator",
+            one_pin("A ~ B"),
+            |src| Ok(LibertyError::Expression {
+                attribute: "function",
+                source: parse_error(
+                    quoted(src, "\"A ~ B\"", 0, 2..3)?,
+                    "expected an operator or the end of the expression, found '~'",
+                ),
+            }),
+        ),
+        (
+            "a quoted pin name, which is not read",
+            one_pin(r#"\"1A\""#),
+            |src| Ok(LibertyError::Expression {
+                attribute: "function",
+                source: parse_error(
+                    quoted(src, r#""\"1A\"""#, 0, 0..1)?,
+                    "expected an expression, found '\\'",
+                ),
+            }),
+        ),
+        (
+            "parentheses nested deeper than the limit",
+            one_pin(&nested(MAX_NESTING + 1)),
+            |src| Ok(LibertyError::Expression {
+                attribute: "function",
+                source: parse_error(
+                    quoted(
+                        src,
+                        &format!("\"{}\"", nested(MAX_NESTING + 1)),
+                        0,
+                        MAX_NESTING..MAX_NESTING + 1,
+                    )?,
+                    &format!("parentheses and inversions may not nest deeper than {MAX_NESTING} levels"),
+                ),
+            }),
+        ),
+        (
+            "inversions nested deeper than the limit",
+            one_pin(&format!("A{}", "'".repeat(MAX_NESTING + 1))),
+            |src| Ok(LibertyError::Expression {
+                attribute: "function",
+                source: parse_error(
+                    quoted(src, &format!("\"A{}\"", "'".repeat(MAX_NESTING + 1)), 0, MAX_NESTING + 1..MAX_NESTING + 2)?,
+                    &format!("parentheses and inversions may not nest deeper than {MAX_NESTING} levels"),
+                ),
+            }),
+        ),
+    ];
+
+    let mut seen = std::collections::BTreeSet::new();
+    for (name, src, expected) in &cases {
+        assert!(seen.insert(*name), "two cases named {name:?}");
+        let got = load(src).err();
+        let wanted = expected(src);
+        match wanted {
+            Ok(expected) => assert_eq!(got, Some(expected), "{name}:\n{src}"),
+            Err(why) => {
+                panic!("{name}: its expected error is not well-formed ({why}); got {got:?}\n{src}")
+            }
+        }
+    }
+    assert_eq!(cases.len(), 15, "every case above ran");
+}
+
+#[test]
+fn a_bad_sequential_group_is_an_error_at_the_statement() {
+    type Expected = fn(&str) -> R<LibertyError>;
+
+    let clocked = "      clocked_on : \"CP\";\n      next_state : \"D\";\n";
+    let d_flip_flop = ["D", "CP"];
+
+    let cases: Vec<(&str, String, Expected)> = vec![
+        (
+            "an ff group with one state variable",
+            sequential_cell(&d_flip_flop, &ff("IQ", clocked), &[]),
+            |src| {
+                Ok(LibertyError::StateVariables {
+                    group: "ff",
+                    span: span_of(src, "ff", 0)?,
+                })
+            },
+        ),
+        (
+            "an ff group without state variables",
+            sequential_cell(&d_flip_flop, &ff("", clocked), &[]),
+            |src| {
+                Ok(LibertyError::StateVariables {
+                    group: "ff",
+                    span: span_of(src, "ff", 0)?,
+                })
+            },
+        ),
+        (
+            "a latch group with three state variables",
+            sequential_cell(&["G", "D"], &latch("IQ, IQN, IQ2", "      enable : \"G\";\n      data_in : \"D\";\n"), &[]),
+            |src| {
+                Ok(LibertyError::StateVariables {
+                    group: "latch",
+                    span: span_of(src, "latch", 0)?,
+                })
+            },
+        ),
+        (
+            "an ff group without clocked_on",
+            sequential_cell(&d_flip_flop, &ff("IQ, IQN", "      next_state : \"D\";\n"), &[]),
+            |src| {
+                Ok(LibertyError::MissingAttribute {
+                    group: "ff",
+                    attribute: "clocked_on",
+                    span: span_of(src, "ff", 0)?,
+                })
+            },
+        ),
+        (
+            "an ff group without next_state",
+            sequential_cell(&d_flip_flop, &ff("IQ, IQN", "      clocked_on : \"CP\";\n"), &[]),
+            |src| {
+                Ok(LibertyError::MissingAttribute {
+                    group: "ff",
+                    attribute: "next_state",
+                    span: span_of(src, "ff", 0)?,
+                })
+            },
+        ),
+        (
+            "an ff group with neither, which names the clock first",
+            sequential_cell(&d_flip_flop, &ff("IQ, IQN", ""), &[]),
+            |src| {
+                Ok(LibertyError::MissingAttribute {
+                    group: "ff",
+                    attribute: "clocked_on",
+                    span: span_of(src, "ff", 0)?,
+                })
+            },
+        ),
+        (
+            "a latch with enable but no data_in",
+            sequential_cell(&["G"], &latch("IQ, IQN", "      enable : \"G\";\n"), &[]),
+            |src| {
+                Ok(LibertyError::MissingAttribute {
+                    group: "latch",
+                    attribute: "data_in",
+                    span: span_of(src, "enable : \"G\";", 0)?,
+                })
+            },
+        ),
+        (
+            "a latch with data_in but no enable",
+            sequential_cell(&["D"], &latch("IQ, IQN", "      data_in : \"D\";\n"), &[]),
+            |src| {
+                Ok(LibertyError::MissingAttribute {
+                    group: "latch",
+                    attribute: "enable",
+                    span: span_of(src, "data_in : \"D\";", 0)?,
+                })
+            },
+        ),
+        (
+            "clear and preset without a value for both active",
+            sequential_cell(
+                &["D", "CP", "RN", "SN"],
+                &ff("IQ, IQN", &format!("{clocked}      clear : \"!RN\";\n      preset : \"!SN\";\n")),
+                &[],
+            ),
+            |src| {
+                Ok(LibertyError::MissingAttribute {
+                    group: "ff",
+                    attribute: "clear_preset_var1",
+                    span: span_of(src, "ff", 0)?,
+                })
+            },
+        ),
+        (
+            "a value for both active, without clear",
+            sequential_cell(
+                &["D", "CP", "SN"],
+                &ff("IQ, IQN", &format!("{clocked}      preset : \"!SN\";\n      clear_preset_var2 : L;\n")),
+                &[],
+            ),
+            |src| {
+                Ok(LibertyError::MissingAttribute {
+                    group: "ff",
+                    attribute: "clear",
+                    span: span_of(src, "clear_preset_var2 : L;", 0)?,
+                })
+            },
+        ),
+        (
+            "a value for both active, without preset",
+            sequential_cell(
+                &["D", "CP", "RN"],
+                &latch("IQ, IQN", "      enable : \"D\";
+      data_in : \"D\";
+      clear : \"!RN\";
+      clear_preset_var1 : H;
+"),
+                &[],
+            ),
+            |src| {
+                Ok(LibertyError::MissingAttribute {
+                    group: "latch",
+                    attribute: "preset",
+                    span: span_of(src, "clear_preset_var1 : H;", 0)?,
+                })
+            },
+        ),
+        (
+            "a value that is not one of the five",
+            sequential_cell(
+                &["D", "CP", "RN", "SN"],
+                &ff("IQ, IQN", &format!("{clocked}      clear : \"!RN\";\n      preset : \"!SN\";\n      clear_preset_var1 : none;\n      clear_preset_var2 : L;\n")),
+                &[],
+            ),
+            |src| {
+                Ok(LibertyError::UnknownValue {
+                    attribute: "clear_preset_var1",
+                    text: "none".to_owned(),
+                    span: span_of(src, "none", 0)?,
+                })
+            },
+        ),
+        (
+            "a second ff group in one cell",
+            sequential_cell(&d_flip_flop, &format!("{}{}", ff("IQ, IQN", clocked), ff("IQ2, IQN2", clocked)), &[]),
+            |src| {
+                Ok(LibertyError::DuplicateGroup {
+                    group: "ff",
+                    span: span_of(src, "ff", 1)?,
+                })
+            },
+        ),
+        (
+            "an expression that does not parse in clocked_on",
+            sequential_cell(&d_flip_flop, &ff("IQ, IQN", "      clocked_on : \"CP (CP\";\n      next_state : \"D\";\n"), &[]),
+            |src| {
+                Ok(LibertyError::Expression {
+                    attribute: "clocked_on",
+                    source: parse_error(
+                        quoted(src, "\"CP (CP\"", 0, 6..6)?,
+                        "expected ')', found the end of the expression",
+                    ),
+                })
+            },
+        ),
+        (
+            "an empty next_state",
+            sequential_cell(&d_flip_flop, &ff("IQ, IQN", "      clocked_on : \"CP\";\n      next_state : \"\";\n"), &[]),
+            |src| {
+                Ok(LibertyError::Expression {
+                    attribute: "next_state",
+                    source: parse_error(quoted(src, "\"\"", 0, 0..0)?, "expected an expression, found the end of the expression"),
+                })
+            },
+        ),
+        (
+            "an undefined name in next_state",
+            sequential_cell(&d_flip_flop, &ff("IQ, IQN", "      clocked_on : \"CP\";\n      next_state : \"D X\";\n"), &[]),
+            |src| {
+                Ok(LibertyError::UnknownName {
+                    text: "X".to_owned(),
+                    span: quoted(src, "\"D X\"", 0, 2..3)?,
+                })
+            },
+        ),
+        (
+            "an undefined name in a latch's enable",
+            sequential_cell(&["D"], &latch("IQ, IQN", "      enable : \"G\";\n      data_in : \"D\";\n"), &[]),
+            |src| {
+                Ok(LibertyError::UnknownName {
+                    text: "G".to_owned(),
+                    span: quoted(src, "\"G\"", 0, 0..1)?,
+                })
+            },
+        ),
+        (
+            "clocked_on given twice",
+            sequential_cell(&d_flip_flop, &ff("IQ, IQN", "      clocked_on : \"CP\";\n      next_state : \"D\";\n      clocked_on : \"CP\";\n"), &[]),
+            |src| {
+                Ok(LibertyError::DuplicateAttribute {
+                    attribute: "clocked_on",
+                    span: span_of(src, "clocked_on : \"CP\";", 1)?,
+                })
+            },
+        ),
+        (
+            "a function written as a list",
+            library("  cell (c) {\n    pin (A) { direction : input; }\n    pin (Y) { direction : output; function ( \"A\" ); }\n  }\n"),
+            |src| {
+                Ok(LibertyError::AttributeForm {
+                    attribute: "function",
+                    span: span_of(src, "function ( \"A\" );", 0)?,
+                })
+            },
+        ),
+        (
+            "a function of an empty list",
+            library("  cell (c) {\n    pin (A) { direction : input; }\n    pin (Y) { direction : output; function : A; }\n    pin (Z) { direction : output; function : \"\"; }\n  }\n"),
+            |src| {
+                Ok(LibertyError::Expression {
+                    attribute: "function",
+                    source: parse_error(quoted(src, "\"\"", 0, 0..0)?, "expected an expression, found the end of the expression"),
+                })
+            },
+        ),
+    ];
+
+    let mut seen = std::collections::BTreeSet::new();
+    for (name, src, expected) in &cases {
+        assert!(seen.insert(*name), "two cases named {name:?}");
+        let got = load(src).err();
+        let wanted = expected(src);
+        match wanted {
+            Ok(expected) => assert_eq!(got, Some(expected), "{name}:\n{src}"),
+            Err(why) => {
+                panic!("{name}: its expected error is not well-formed ({why}); got {got:?}\n{src}")
+            }
+        }
+    }
+    assert_eq!(cases.len(), 20, "every case above ran");
+}
+
+#[test]
+fn expression_errors_display_like_compiler_diagnostics() -> R<()> {
+    let src = sequential_cell(&["A"], "", &[("Y", "A B")]);
+    let error = load(&src).expect_err("B is no pin of the cell");
+    let at = quoted(&src, "\"A B\"", 0, 2..3)?;
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "{}: \"B\" names no pin or state variable of the cell",
+            at.start
+        )
+    );
+    assert_eq!(error.span(), at);
+    assert!(std::error::Error::source(&error).is_none());
+
+    let src = sequential_cell(&["A"], "", &[("Y", "(A")]);
+    let error = load(&src).expect_err("an unbalanced parenthesis");
+    let at = quoted(&src, "\"(A\"", 0, 2..2)?;
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "{}: \"function\" is not a boolean expression: expected ')', found the end of the expression",
+            at.start
+        )
+    );
+    assert_eq!(error.span(), at);
+    let source = std::error::Error::source(&error).ok_or("an expression error has a source")?;
+    assert!(source.is::<ParseError>());
+    assert_eq!(
+        source.downcast_ref::<ParseError>(),
+        Some(&parse_error(
+            at,
+            "expected ')', found the end of the expression"
+        ))
+    );
+
+    let src = sequential_cell(
+        &["D", "CP"],
+        &ff(
+            "IQ",
+            "      clocked_on : \"CP\";\n      next_state : \"D\";\n",
+        ),
+        &[],
+    );
+    let error = load(&src).expect_err("one state variable");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "{}: ff group needs exactly two state variable names",
+            span_of(&src, "ff", 0)?.start
+        )
+    );
+
+    let src = sequential_cell(
+        &["D", "CP"],
+        &format!(
+            "{}{}",
+            ff(
+                "IQ, IQN",
+                "      clocked_on : \"CP\";\n      next_state : \"D\";\n"
+            ),
+            ff(
+                "IQ, IQN",
+                "      clocked_on : \"CP\";\n      next_state : \"D\";\n"
+            )
+        ),
+        &[],
+    );
+    let error = load(&src).expect_err("two ff groups");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "{}: ff group is given twice in one cell",
+            span_of(&src, "ff", 1)?.start
+        )
+    );
+
+    let src = sequential_cell(&["G"], &latch("IQ, IQN", "      enable : \"G\";\n"), &[]);
+    let error = load(&src).expect_err("enable without data_in");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "{}: latch group without data_in",
+            span_of(&src, "enable : \"G\";", 0)?.start
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn long_functions_and_deep_nesting_read_or_error_without_a_crash() -> R<()> {
+    // 4,000 inputs ANDed into one output: one node, read in one pass.
+    let count = 4_000;
+    let mut body = String::new();
+    for n in 0..count {
+        body.push_str(&format!("    pin (I{n}) {{ direction : input; }}\n"));
+    }
+    let text: Vec<String> = (0..count).map(|n| format!("I{n}")).collect();
+    body.push_str(&format!(
+        "    pin (Y) {{ direction : output; function : \"{}\"; }}\n",
+        text.join(" & ")
+    ));
+    let loaded = load(&cell(&body))?;
+    let cell = cell_of(&loaded, "c")?;
+    let y = function(pin_of(cell, "Y")?)?;
+    assert!(matches!(y, Expr::And(terms) if terms.len() == count));
+    assert!(y.eval(&|_| Some(true)));
+    assert!(!y.eval(&|name| Some(name != "I7")));
+
+    // As many levels of parentheses, and of inversions, as the limit read;
+    // one more is an error at the operator that is one too many.
+    let parens = |depth: usize| format!("{}A{}", "(".repeat(depth), ")".repeat(depth));
+    let inversions = |depth: usize| format!("{}A", "!".repeat(depth));
+    let forms: [fn(usize) -> String; 2] = [parens, inversions];
+    for make in forms {
+        let src = sequential_cell(&["A"], "", &[("Y", &make(MAX_NESTING))]);
+        let at_limit = load(&src)?;
+        assert_eq!(
+            function(pin_of(cell_of(&at_limit, "c")?, "Y")?)?,
+            &Expr::parse(&make(MAX_NESTING))?
+        );
+
+        let too_deep = make(MAX_NESTING + 1);
+        let src = sequential_cell(&["A"], "", &[("Y", &too_deep)]);
+        let error = load(&src).expect_err("one level too deep");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "{}: \"function\" is not a boolean expression: parentheses and inversions may not nest deeper than {MAX_NESTING} levels",
+                quoted(&src, &format!("\"{too_deep}\""), 0, MAX_NESTING..MAX_NESTING + 1)?.start
+            )
+        );
+    }
+    // A chain far longer than the limit is still one flat node.
+    let text = format!("A{}", " ^ A".repeat(5_000));
+    let loaded = load(&sequential_cell(&["A"], "", &[("Y", &text)]))?;
+    let cell = cell_of(&loaded, "c")?;
+    assert!(matches!(function(pin_of(cell, "Y")?)?, Expr::Xor(_)));
+    Ok(())
+}
+
+#[test]
+fn random_function_texts_load_or_error_without_panicking() -> R<()> {
+    /// A small deterministic generator, so the test needs no dependency.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    let tokens = [
+        "A", "B", "IQ", "IQN", "X", "!", "'", "&", "*", "|", "+", "^", "(", ")", " ", "", "\t",
+        "\\", "\\\"", "0", "1", "é", "~",
+    ];
+    let mut rng = Rng(0x59);
+    let (mut loaded, mut rejected) = (0, 0);
+    for _ in 0..8_000 {
+        let count = (rng.next() % 14) as usize;
+        let text: String = (0..count)
+            .map(|_| tokens[(rng.next() % tokens.len() as u64) as usize])
+            .collect();
+        let (written, next_state) = if rng.next().is_multiple_of(2) {
+            (text.as_str(), "D")
+        } else {
+            ("A", text.as_str())
+        };
+        let src = sequential_cell(
+            &["A", "B", "D", "CP"],
+            &ff(
+                "IQ, IQN",
+                &format!("      clocked_on : \"CP\";\n      next_state : \"{next_state}\";\n"),
+            ),
+            &[("Y", written)],
+        );
+        match load(&src) {
+            Ok(library) => {
+                loaded += 1;
+                let cell = cell_of(&library, "c")?;
+                let _ = function(pin_of(cell, "Y")?)?.eval(&|name| Some(name == "A"));
+                let _ = flip_flop(cell)?.next_state.eval(&|_| Some(false));
+            }
+            Err(error) => {
+                rejected += 1;
+                assert!(error.span().end.offset <= src.len(), "{text:?}: {error}");
+                assert!(!error.to_string().is_empty(), "{text:?}");
+            }
+        }
+    }
+    assert!(
+        loaded > 100 && rejected > 100,
+        "{loaded} loaded, {rejected} rejected"
+    );
+    Ok(())
+}
+
+#[test]
+fn every_truncation_of_the_stdcells_fixture_loads_or_errors_without_panicking() -> R<()> {
+    let src = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(STDCELLS))?;
+    assert!(load(&src).is_ok());
+
+    let (mut whole, mut cut) = (0, 0);
+    for (offset, _) in src.char_indices() {
+        let outcome = parse(&src[..offset])
+            .map_err(LibertyError::from)
+            .and_then(|file| Library::from_ast(&file));
+        match outcome {
+            Ok(library) => {
+                assert_eq!(library.cells.len(), count_groups(&src, "  cell ("));
+                whole += 1;
+            }
+            Err(error) => {
+                assert!(error.span().end.offset <= offset, "{error}");
+                assert!(!error.to_string().is_empty());
+                cut += 1;
+            }
+        }
+    }
+    assert_eq!(whole, 1, "only the text without its final newline loads");
+    assert!(cut > 900, "{cut}");
     Ok(())
 }
