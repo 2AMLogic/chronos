@@ -58,6 +58,8 @@
 //! its capture clock network beside it, a period later under `Max`.
 //!
 //! A recovery or removal check is not analyzed: it is a [`StaError::Sequential`].
+//! Neither is a setup or hold check whose clock pin no clock reaches, whether
+//! or not data reaches the checked pin: it is a [`StaError::NoCaptureClock`].
 //!
 //! Nothing here panics on input. What cannot be analyzed is a [`StaError`].
 
@@ -79,6 +81,8 @@ use crate::netlist::{NetId, Netlist, Terminal};
 /// Returns a [`StaError::ForeignGraph`] when a vertex, an edge or an order
 /// entry of `graph` does not fit `netlist` or the graph; a
 /// [`StaError::Sequential`] when a pin carries a recovery or removal check; a
+/// [`StaError::NoCaptureClock`] when the clock pin of a setup or hold check is
+/// reached by no clock; a
 /// [`StaError::NoEdges`] or a [`StaError::NonFinite`] when a constraint states
 /// no usable number; a [`StaError::UnknownInputPort`], a
 /// [`StaError::UnknownOutputPort`], a [`StaError::UnknownNet`] or a
@@ -516,6 +520,14 @@ pub enum StaError {
         /// The port, or `instance.pin`.
         pin: String,
     },
+    /// A pin carries a setup or hold check whose clock pin no clock reaches,
+    /// so the check has no edge to capture on.
+    NoCaptureClock {
+        /// The checked pin, as `instance.pin`.
+        pin: String,
+        /// The clock pin of the check, as `instance.pin`.
+        clock_pin: String,
+    },
     /// A clock states no edges.
     NoEdges {
         /// The name of the clock.
@@ -611,6 +623,10 @@ impl fmt::Display for StaError {
             Self::Sequential { pin } => {
                 write!(f, "{pin} has a recovery or removal check, which is not analyzed")
             }
+            Self::NoCaptureClock { pin, clock_pin } => write!(
+                f,
+                "no clock reaches {clock_pin:?}, the clock pin of the check at {pin:?}"
+            ),
             Self::NoEdges { clock } => write!(f, "clock {clock:?} states no edges"),
             Self::NonFinite { what } => write!(f, "{what} is not a finite number"),
             Self::UnknownInputPort { port } => {
@@ -1263,6 +1279,17 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         }
     }
 
+    /// The error for the check `check` on `v` whose clock pin no clock
+    /// reaches.
+    fn no_capture_clock(&self, v: VertexId, check: &TimingCheck) -> StaError {
+        StaError::NoCaptureClock {
+            pin: self.netlist.name(self.graph.vertices[v.0].terminal),
+            clock_pin: self
+                .netlist
+                .name(self.graph.vertices[check.related.0].terminal),
+        }
+    }
+
     /// Where the arc `arc` on `v` sits, as the errors name it: its cell, the
     /// pin as `instance.pin`, and its related pin.
     fn site(&self, v: VertexId, arc: &TimingArc) -> (String, String, String) {
@@ -1329,6 +1356,12 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// The path to a pin with checks: among its two data edges and the checks
     /// the analysis times, the one with the least slack, against the arrival
     /// of the capture clock edge under the other analysis.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StaError::NoCaptureClock`] when the clock pin of a check
+    /// the analysis times is reached by no clock, whether or not anything
+    /// reaches the checked pin.
     fn check_path(
         &self,
         endpoint: &Endpoint<'_>,
@@ -1337,23 +1370,29 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let arrivals = &self.arrivals[analysis.index()];
         let capture = &self.arrivals[analysis.opposite().index()];
         let vertex = &self.graph.vertices[endpoint.vertex.0];
+        // The capture of each check is found before the data is looked at,
+        // since the checked pin may be reached by nothing.
+        let mut captures = Vec::new();
+        for check in &vertex.checks {
+            if !timed_under(check.timing_type, analysis) {
+                continue;
+            }
+            let clock_edge = clock_edge_of(check.timing_type);
+            // Only a clock that reaches the related pin captures.
+            let clock = capture[check.related.0][clock_edge.index()]
+                .ok_or_else(|| self.no_capture_clock(endpoint.vertex, check))?;
+            let launch = clock
+                .launched
+                .and_then(|index| self.launches.get(index))
+                .ok_or_else(|| self.no_capture_clock(endpoint.vertex, check))?;
+            captures.push((check, clock_edge, clock, launch));
+        }
         let mut worst: Option<Path> = None;
         for edge in EDGES {
             let Some(data) = arrivals[endpoint.vertex.0][edge.index()] else {
                 continue;
             };
-            for check in &vertex.checks {
-                if !timed_under(check.timing_type, analysis) {
-                    continue;
-                }
-                let clock_edge = clock_edge_of(check.timing_type);
-                // Only a clock that reaches the related pin captures.
-                let Some(clock) = capture[check.related.0][clock_edge.index()] else {
-                    continue;
-                };
-                let Some(launch) = clock.launched.and_then(|index| self.launches.get(index)) else {
-                    continue;
-                };
+            for &(check, clock_edge, clock, launch) in &captures {
                 let value = self.constraint(endpoint.vertex, check, edge, clock.slew, data.slew)?;
                 let (adjustment, shift) = match analysis {
                     Analysis::Max => (Adjustment::Setup(value), launch.clock.period),
@@ -3042,7 +3081,7 @@ mod tests {
     }
 
     #[test]
-    fn a_register_no_clock_reaches_launches_data_but_is_not_checked() -> R<()> {
+    fn a_register_no_clock_reaches_is_refused() -> R<()> {
         let library = library_with(
             CONSTRAINT_TEMPLATES,
             &flipflop("DFF", "rising_edge", "setup_rising", "hold_rising", "c"),
@@ -3050,16 +3089,57 @@ mod tests {
         let src =
             "module top (ck, d, q);\n  input ck, d;\n  output q;\n  DFF ff1 (.CK(ck), .D(d), .Q(q));\nendmodule\n";
         let (netlist, graph) = design(src, &library)?;
-        let timing = analyze(&netlist, &graph, &constrained(&["ck", "d"], &["q"]))?;
+        let refused = |inputs: &[&str], outputs: &[&str]| {
+            analyze(&netlist, &graph, &constrained(inputs, outputs))
+                .expect_err("a register no clock reaches is not timed")
+        };
 
-        // ck arrives at 10 ps like any input: 10 + 20 + 0.4 * 10 = 34 ps.
+        // ck is an ordinary constrained input: its arrival reaches the clock
+        // pin as data, which no check captures on.
+        let error = refused(&["ck", "d"], &["q"]);
         assert_eq!(
-            summary(&timing),
-            [("q", Analysis::Min), ("q", Analysis::Max)]
+            error,
+            StaError::NoCaptureClock {
+                pin: "ff1.D".to_owned(),
+                clock_pin: "ff1.CK".to_owned()
+            }
         );
-        assert_eq!(timing.paths[1].startpoint, "ff1");
-        check(&timing.paths[1], 34.0, 95.0, 61.0);
-        check(&timing.paths[0], 28.0, -1.0, 29.0);
+        assert_eq!(
+            error.to_string(),
+            "no clock reaches \"ff1.CK\", the clock pin of the check at \"ff1.D\""
+        );
+        assert_eq!(
+            refused(&["ck"], &["q"]),
+            error,
+            "nothing reaches the checked pin"
+        );
+        assert_eq!(
+            refused(&["d"], &["q"]),
+            error,
+            "nothing reaches the clock pin"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_clock_tree_that_reaches_no_register_is_refused() -> R<()> {
+        let library = library_with(
+            CONSTRAINT_TEMPLATES,
+            &flipflop("DFF", "rising_edge", "setup_rising", "hold_rising", "c"),
+        )?;
+        // The clock tree lacks the cell that would carry clk to ff1.
+        let src = "module top (clk, din, dout);\n  input clk, din;\n  output dout;\n  wire c1;\n  DFF ff1 (.CK(c1), .D(din), .Q(dout));\nendmodule\n";
+        let (netlist, graph) = design(src, &library)?;
+        for propagation in [ClockPropagation::Ideal, ClockPropagation::Propagated] {
+            assert_eq!(
+                analyze(&netlist, &graph, &sequential(propagation))
+                    .expect_err("a register no clock reaches is not timed"),
+                StaError::NoCaptureClock {
+                    pin: "ff1.D".to_owned(),
+                    clock_pin: "ff1.CK".to_owned()
+                }
+            );
+        }
         Ok(())
     }
 }
