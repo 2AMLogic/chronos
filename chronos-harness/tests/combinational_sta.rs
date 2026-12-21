@@ -1,8 +1,8 @@
-//! The combinational fixtures through `chronos::sta`: the constraints of each
-//! fixture's `.sdc` transcribed into `TimingConstraints`, the analysis
-//! converted into a `TimingReport` and compared with the `golden.json` next to
-//! the fixture. The endpoint times, the slack totals and the path identities
-//! asserted below are the hand-derived values of each fixture's `README.md`.
+//! The fixtures through `chronos::sta`: the constraints of each fixture's
+//! `.sdc` transcribed into `TimingConstraints`, the analysis converted into a
+//! `TimingReport` and compared with the `golden.json` next to the fixture.
+//! The endpoint times, the slack totals and the path identities asserted
+//! below are the hand-derived values of each fixture's `README.md`.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -56,6 +56,7 @@ fn vclk() -> BTreeMap<String, Clock> {
             period: 100.0,
             waveform: vec![0.0, 50.0],
             propagation: ClockPropagation::Ideal,
+            sources: Vec::new(),
         },
     )]
     .into()
@@ -96,10 +97,20 @@ fn path<'a>(result: &'a TimingResult, endpoint: &str, analysis: Analysis) -> &'a
         .unwrap_or_else(|| panic!("no {analysis} path to {endpoint}"))
 }
 
-/// The pins along `path`, from its startpoint to its endpoint.
+/// The pins along `path`, from its startpoint to its endpoint. A register
+/// launch lists its clock network first: its startpoint is then the instance
+/// of the clock pin its clock-to-output arc leaves.
 fn route(path: &Path) -> Vec<String> {
-    assert_eq!(path.points[0].pin, path.startpoint);
-    path.points.iter().map(|point| point.pin.clone()).collect()
+    let pins: Vec<String> = path.points.iter().map(|point| point.pin.clone()).collect();
+    let instance = |pin: &str| pin.split('/').next() == Some(path.startpoint.as_str());
+    assert!(
+        pins.iter()
+            .any(|pin| pin == &path.startpoint || instance(pin)),
+        "{} does not start at {}",
+        pins.join(" > "),
+        path.startpoint
+    );
+    pins
 }
 
 #[track_caller]
@@ -107,14 +118,13 @@ fn endpoint(
     result: &TimingResult,
     endpoint: &str,
     analysis: Analysis,
+    clock: &str,
     startpoint: &str,
-    arrival: f64,
-    required: f64,
-    slack: f64,
+    [arrival, required, slack]: [f64; 3],
 ) {
     let path = path(result, endpoint, analysis);
     assert_eq!(path.startpoint, startpoint);
-    assert_eq!(path.clock, "vclk");
+    assert_eq!(path.clock, clock);
     near(path.arrival, arrival);
     near(path.required, required);
     near(path.slack, slack);
@@ -153,19 +163,17 @@ fn inv_chain_matches_its_golden_report() -> R<()> {
         &result,
         "out1",
         Analysis::Max,
+        "vclk",
         "in1",
-        167.432,
-        50.0,
-        -117.432,
+        [167.432, 50.0, -117.432],
     );
     endpoint(
         &result,
         "out1",
         Analysis::Min,
+        "vclk",
         "in1",
-        166.144,
-        -30.0,
-        196.144,
+        [166.144, -30.0, 196.144],
     );
     let pins = [
         "in1", "u1/A", "u1/ZN", "u2/A", "u2/ZN", "u3/A", "u3/ZN", "u4/A", "u4/ZN", "out1",
@@ -203,10 +211,38 @@ fn comb_mux_adder_matches_its_golden_report() -> R<()> {
     assert_eq!(result.paths.len(), 4, "one path per output and analysis");
     near(result.worst_negative_slack(), -106.2);
     near(result.total_negative_slack(), -196.25);
-    endpoint(&result, "sum", Analysis::Max, "sel", 146.2, 40.0, -106.2);
-    endpoint(&result, "cout", Analysis::Max, "sel", 130.05, 40.0, -90.05);
-    endpoint(&result, "sum", Analysis::Min, "ci", 45.8, -20.0, 65.8);
-    endpoint(&result, "cout", Analysis::Min, "ci", 48.7, -20.0, 68.7);
+    endpoint(
+        &result,
+        "sum",
+        Analysis::Max,
+        "vclk",
+        "sel",
+        [146.2, 40.0, -106.2],
+    );
+    endpoint(
+        &result,
+        "cout",
+        Analysis::Max,
+        "vclk",
+        "sel",
+        [130.05, 40.0, -90.05],
+    );
+    endpoint(
+        &result,
+        "sum",
+        Analysis::Min,
+        "vclk",
+        "ci",
+        [45.8, -20.0, 65.8],
+    );
+    endpoint(
+        &result,
+        "cout",
+        Analysis::Min,
+        "vclk",
+        "ci",
+        [48.7, -20.0, 68.7],
+    );
 
     let through_mux = [
         "sel", "umux/S", "umux/Z", "ubuf/A", "ubuf/Z", "un1/A", "un1/ZN",
@@ -230,4 +266,137 @@ fn comb_mux_adder_matches_its_golden_report() -> R<()> {
     let differences = compare(&report, &golden(fixture)?, TOLERANCE);
     assert!(differences.is_empty(), "{}", differences);
     Ok(())
+}
+
+#[test]
+fn reg_to_reg_matches_its_golden_report() -> R<()> {
+    let fixture = &fixtures::ALL[2];
+    let constraints = TimingConstraints {
+        clocks: [(
+            "clk".to_owned(),
+            Clock {
+                period: 100.0,
+                waveform: vec![0.0, 50.0],
+                propagation: ClockPropagation::Propagated,
+                sources: vec!["clk".to_owned()],
+            },
+        )]
+        .into(),
+        inputs: [
+            ("clk".to_owned(), input(0.0)),
+            ("din".to_owned(), input(50.0)),
+        ]
+        .into(),
+        outputs: [(
+            "dout".to_owned(),
+            OutputConstraint {
+                clock: "clk".to_owned(),
+                delay_min: 20.0,
+                delay_max: 10.0,
+                pin_load: 10.0,
+            },
+        )]
+        .into(),
+        wire_caps: [
+            ("clk1".to_owned(), 3.0),
+            ("clk2".to_owned(), 9.0),
+            ("q1".to_owned(), 2.0),
+            ("n1".to_owned(), 2.0),
+            ("n2".to_owned(), 3.0),
+            ("dout".to_owned(), 2.0),
+        ]
+        .into(),
+    };
+    let (result, report) = analyze(fixture, &constraints)?;
+
+    assert_eq!(result.paths.len(), 6, "one path per endpoint and analysis");
+    near(result.worst_negative_slack(), 0.0);
+    near(result.total_negative_slack(), 0.0);
+    endpoint(
+        &result,
+        "dout",
+        Analysis::Max,
+        "clk",
+        "ff2",
+        [64.275, 90.0, 25.725],
+    );
+    endpoint(
+        &result,
+        "dout",
+        Analysis::Min,
+        "clk",
+        "ff2",
+        [61.275, -20.0, 81.275],
+    );
+    endpoint(
+        &result,
+        "ff1/D",
+        Analysis::Max,
+        "clk",
+        "din",
+        [50.0, 109.7, 59.7],
+    );
+    endpoint(
+        &result,
+        "ff1/D",
+        Analysis::Min,
+        "clk",
+        "din",
+        [50.0, 27.7, 22.3],
+    );
+    endpoint(
+        &result,
+        "ff2/D",
+        Analysis::Max,
+        "clk",
+        "ff1",
+        [102.79, 114.4225, 11.6325],
+    );
+    endpoint(
+        &result,
+        "ff2/D",
+        Analysis::Min,
+        "clk",
+        "ff1",
+        [98.465, 29.851, 68.614],
+    );
+
+    // The launch clock network comes first on a path a register launches, and
+    // the capture clock network is reported beside a register's check.
+    let launch = ["clk", "ckbuf1/A", "ckbuf1/Z", "ff1/CK"];
+    let capture = ["clk", "ckbuf2/A", "ckbuf2/Z", "ff2/CK"];
+    let to_d = path(&result, "ff2/D", Analysis::Max);
+    assert_eq!(
+        route(to_d),
+        [
+            "clk", "ckbuf1/A", "ckbuf1/Z", "ff1/CK", "ff1/Q", "u1/A", "u1/ZN", "ubuf/A", "ubuf/Z",
+            "ff2/D"
+        ]
+    );
+    assert_eq!(capture_route(to_d), capture);
+    let to_out = path(&result, "dout", Analysis::Max);
+    assert_eq!(
+        route(to_out),
+        ["clk", "ckbuf2/A", "ckbuf2/Z", "ff2/CK", "ff2/Q", "dout"]
+    );
+    assert!(
+        capture_route(to_out).is_empty(),
+        "an output port has no capture clock network"
+    );
+    let from_input = path(&result, "ff1/D", Analysis::Min);
+    assert_eq!(route(from_input), ["din", "ff1/D"]);
+    assert_eq!(capture_route(from_input), launch);
+
+    report.validate()?;
+    let differences = compare(&report, &golden(fixture)?, TOLERANCE);
+    assert!(differences.is_empty(), "{}", differences);
+    Ok(())
+}
+
+/// The pins along the capture clock network of `path`.
+fn capture_route(path: &Path) -> Vec<String> {
+    path.capture_points
+        .iter()
+        .map(|point| point.pin.clone())
+        .collect()
 }
