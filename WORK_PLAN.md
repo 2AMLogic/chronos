@@ -7,24 +7,24 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-21T02:59:05Z (snapshot; compare against live labels)_
+_Generated: 2026-12-21T04:43:10Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-_None._
+- **#74**: Bump Repo Skills 0.29.20 -> 0.29.29 *(held: champion merge-risk hold)*
 
 ## Very Important
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-- **#43**: sta: clock-to-Q, propagated clocks, setup/hold checks for reg_to_reg
+_None._
 
 ## Important
 
 `loom:important`; taken before unlabelled work.
 
-- **#44**: sta: OpenSTA differential tests for chronos::sta on the three fixtures *(held)*
+_None._
 
 ## Ready
 
@@ -42,8 +42,7 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#43**: sta: clock-to-Q, propagated clocks, setup/hold checks for reg_to_reg
-- **#66**: liberty: resolve bus and bundle pin names in function expressions
+_None._
 
 ## PRs Awaiting Review
 
@@ -55,14 +54,13 @@ _None._
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#67**: feat: add clock-to-Q, propagated clocks and setup/hold checks to sta — closes #43
+- **#74**: Bump Repo Skills 0.29.20 -> 0.29.29 *(held: champion merge-risk hold)*
 
 ## Proposed
 
 Issues carrying `loom:curated`.
 
-- **#43**: sta: clock-to-Q, propagated clocks, setup/hold checks for reg_to_reg *(curated)*
-- **#66**: liberty: resolve bus and bundle pin names in function expressions *(curated)*
+_None._
 
 ## Proposed (Architect / Hermit)
 
@@ -76,15 +74,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 0 |
-| Very important | 1 |
-| Important | 1 |
+| Operator merge-risk holds | 1 |
+| Very important | 0 |
+| Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 2 |
-| Held, no other bucket | 4 |
+| In Progress (`loom:building`) | 0 |
+| Held, no other bucket | 1 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 1 |
-| Curated | 2 |
+| Curated | 0 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
