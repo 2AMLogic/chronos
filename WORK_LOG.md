@@ -10,6 +10,12 @@ _None yet._
 
 ## Entries
 
+### 2026-12-21
+
+- **PR #65**: feat: read Liberty pin functions and ff/latch groups into the model
+- **PR #63**: perf: deduplicate STA net loads in one pass
+- **Issue #59** (closed): liberty: read pin function and ff / latch groups into a typed boolean-expression model
+- **Issue #50** (closed): sta: lump high-fanout net loads without the quadratic dedup scan
 ### 2026-12-20
 
 - **PR #48**: feat: add combinational STA with constraints, slews and slack
