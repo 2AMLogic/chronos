@@ -37,12 +37,14 @@
 //! a setup or hold check. Its capture time is the arrival of the clock edge it
 //! is captured on: at an output port, time zero of its clock under `Min` and
 //! one period under `Max`; at a checked pin, the arrival of the clock at the
-//! related clock pin, one period later under `Max`. The [`Adjustment`]s turn
-//! the capture time into the required time: the external delay and a setup
-//! time come off it, a hold time adds to it. A setup check is timed under
-//! `Max` and a hold check under `Min`; `rise_constraint` and `fall_constraint`
-//! are read at the transition of the clock edge and that of the data edge, and
-//! of the two data edges the one with the least slack is reported.
+//! related clock pin under the other analysis, one period later under `Max`,
+//! so that a setup check captures the earliest clock and a hold check the
+//! latest one. The [`Adjustment`]s turn the capture time into the required
+//! time: the external delay and a setup time come off it, a hold time adds to
+//! it. A setup check is timed under `Max` and a hold check under `Min`;
+//! `rise_constraint` and `fall_constraint` are read at the transition of the
+//! clock edge and that of the data edge, and of the two data edges the one
+//! with the least slack is reported.
 //!
 //! A clock is ideal or propagated. An ideal one reaches every pin its network
 //! leads to as stated: each edge at the time of its waveform, with the
@@ -453,6 +455,15 @@ impl Analysis {
         match self {
             Self::Min => 0,
             Self::Max => 1,
+        }
+    }
+
+    /// The analysis the capture clock of a check timed under this one is
+    /// read from: the earliest one under `Max`, the latest one under `Min`.
+    fn opposite(self) -> Self {
+        match self {
+            Self::Min => Self::Max,
+            Self::Max => Self::Min,
         }
     }
 
@@ -1317,13 +1328,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
 
     /// The path to a pin with checks: among its two data edges and the checks
     /// the analysis times, the one with the least slack, against the arrival
-    /// of the capture clock edge.
+    /// of the capture clock edge under the other analysis.
     fn check_path(
         &self,
         endpoint: &Endpoint<'_>,
         analysis: Analysis,
     ) -> Result<Option<Path>, StaError> {
         let arrivals = &self.arrivals[analysis.index()];
+        let capture = &self.arrivals[analysis.opposite().index()];
         let vertex = &self.graph.vertices[endpoint.vertex.0];
         let mut worst: Option<Path> = None;
         for edge in EDGES {
@@ -1336,7 +1348,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 }
                 let clock_edge = clock_edge_of(check.timing_type);
                 // Only a clock that reaches the related pin captures.
-                let Some(clock) = arrivals[check.related.0][clock_edge.index()] else {
+                let Some(clock) = capture[check.related.0][clock_edge.index()] else {
                     continue;
                 };
                 let Some(launch) = clock.launched.and_then(|index| self.launches.get(index)) else {
@@ -1349,7 +1361,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 };
                 let (Some(data_points), Some(capture_points)) = (
                     self.trace(analysis, endpoint.vertex, edge, data),
-                    self.trace(analysis, check.related, clock_edge, clock),
+                    self.trace(analysis.opposite(), check.related, clock_edge, clock),
                 ) else {
                     continue;
                 };
@@ -2681,6 +2693,111 @@ mod tests {
         }
         near(timing.worst_negative_slack(), -22.7);
         near(timing.total_negative_slack(), -22.7);
+        Ok(())
+    }
+
+    #[test]
+    fn a_setup_check_captures_the_earliest_clock_and_a_hold_check_the_latest() -> R<()> {
+        let cells = format!(
+            "{}{}",
+            cell(
+                "BUF",
+                &input_pin("A", "capacitance : 2.0;"),
+                &[("A", "positive_unate")],
+            ),
+            flipflop("DFF", "rising_edge", "setup_rising", "hold_rising", "c")
+        );
+        let library = library_with(CONSTRAINT_TEMPLATES, &cells)?;
+        let (netlist, graph) = design(PIPELINE, &library)?;
+        let mut constraints = sequential(ClockPropagation::Propagated);
+        constraints.wire_caps.insert("c1".to_owned(), 1.0);
+        constraints
+            .inputs
+            .get_mut("clk")
+            .expect("the source port of the clock")
+            .arrival_max = 20.0;
+        let timing = analyze(&netlist, &graph, &constraints)?;
+        assert_eq!(
+            summary(&timing),
+            [
+                ("dout", Analysis::Min),
+                ("dout", Analysis::Max),
+                ("ff1/D", Analysis::Min),
+                ("ff1/D", Analysis::Max),
+                ("ff2/D", Analysis::Min),
+                ("ff2/D", Analysis::Max)
+            ]
+        );
+
+        // The latest data launches from the clock at 20 + 28 = 48 ps, and is
+        // captured by the earliest clock, at 28 ps a period later.
+        let setup = path(&timing, "ff2/D", Analysis::Max);
+        check(setup, 73.6, 115.4, 41.8);
+        assert_eq!(
+            (setup.points[0].arrival, setup.points[3].arrival),
+            (20.0, 48.0)
+        );
+        near(setup.capture, 128.0);
+        adjusted(setup, Adjustment::Setup(0.0), -12.6);
+        assert_eq!(
+            capture(setup),
+            [
+                ("clk", 100.0),
+                ("ckbuf/A", 100.0),
+                ("ckbuf/ZN", 128.0),
+                ("ff2/CK", 128.0)
+            ]
+        );
+
+        // The earliest data launches from the clock at 28 ps, and is captured
+        // by the latest clock, at 48 ps: the hold check fails.
+        let hold = path(&timing, "ff2/D", Analysis::Min);
+        check(hold, 47.2, 51.98, -4.78);
+        assert_eq!(
+            (hold.points[0].arrival, hold.points[3].arrival),
+            (0.0, 28.0)
+        );
+        near(hold.capture, 48.0);
+        adjusted(hold, Adjustment::Hold(0.0), 3.98);
+        assert_eq!(
+            capture(hold),
+            [
+                ("clk", 20.0),
+                ("ckbuf/A", 20.0),
+                ("ckbuf/ZN", 48.0),
+                ("ff2/CK", 48.0)
+            ]
+        );
+
+        check(path(&timing, "ff1/D", Analysis::Max), 10.0, 116.1, 106.1);
+        check(path(&timing, "ff1/D", Analysis::Min), 10.0, 52.7, -42.7);
+        // An output port keeps the capture edge of its own analysis.
+        let to_output = path(&timing, "dout", Analysis::Max);
+        check(to_output, 73.6, 95.0, 21.4);
+        check(path(&timing, "dout", Analysis::Min), 47.2, -1.0, 48.2);
+        assert_eq!(
+            (
+                to_output.capture,
+                path(&timing, "dout", Analysis::Min).capture
+            ),
+            (100.0, 0.0)
+        );
+
+        for path in &timing.paths {
+            let required = path.capture
+                + path
+                    .adjustments
+                    .iter()
+                    .map(|adjustment| adjustment.signed())
+                    .sum::<f64>();
+            near(path.required, required);
+            near(path.slack, path.analysis.slack(path.arrival, path.required));
+            if let Some(last) = path.capture_points.last() {
+                near(last.arrival, path.capture);
+            }
+        }
+        near(timing.worst_negative_slack(), -42.7);
+        near(timing.total_negative_slack(), -47.48);
         Ok(())
     }
 
