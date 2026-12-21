@@ -22,9 +22,10 @@
 //! Description and Syntax", "bus Group"). So a subscript is read as part of
 //! the name: a member number, or the first and last of a range around a
 //! colon, which the manual lets run from high to low, with no white space in
-//! it. White space before the bracket ends the name, `A [0]` being an error
-//! at the bracket, and a bracket without a member number or a range in it is
-//! an error inside it. Which members a cell declares is for the model to say
+//! it. Both endpoints are signed integers (ch. 1, "type Group"), so a
+//! subscript may include a minus sign. White space before the bracket ends
+//! the name. A missing or malformed index is reported inside the bracket.
+//! Which members a cell declares is for the model to say
 //! ([`Library::from_ast`](super::Library::from_ast)).
 //!
 //! The manual fixes the precedence in one sentence: "The precedence of the
@@ -497,10 +498,10 @@ impl<'a> Parser<'a> {
     /// and the last of a range of members around a colon, up to its `]`.
     fn subscript(&mut self) -> Result<(), ParseError> {
         self.bump();
-        self.member_digits()?;
+        self.member_index()?;
         if self.peek() == Some(b':') {
             self.bump();
-            self.member_digits()?;
+            self.member_index()?;
         }
         if self.peek() != Some(b']') {
             return Err(self.expected("']'"));
@@ -509,8 +510,11 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// Reads the digits of a member number at the cursor.
-    fn member_digits(&mut self) -> Result<(), ParseError> {
+    /// Reads a decimal member index, including its optional minus sign.
+    fn member_index(&mut self) -> Result<(), ParseError> {
+        if self.peek() == Some(b'-') {
+            self.bump();
+        }
         if !self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
             return Err(self.expected("a member number"));
         }
@@ -526,29 +530,34 @@ fn is_name(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-/// The member number `digits` names, when it is written as one is written:
-/// decimal digits, with no leading zero.
-pub(crate) fn member_number(digits: &str) -> Option<u64> {
-    let number: u64 = digits.parse().ok()?;
-    (number.to_string() == digits).then_some(number)
+/// Canonically spelled signed decimal indices. Keep the full magnitude of
+/// previously supported unsigned indices when comparing signed intervals.
+fn member_number(text: &str) -> Option<i128> {
+    let number: i128 = text.parse().ok()?;
+    (number.unsigned_abs() <= u128::from(u64::MAX) && number.to_string() == text).then_some(number)
+}
+
+/// The number field of a member name, independent of the bus naming style.
+pub(crate) fn member_range(field: &str) -> Option<RangeInclusive<i128>> {
+    let Some((first, last)) = field.split_once(':') else {
+        let n = member_number(field)?;
+        return Some(n..=n);
+    };
+    let first = member_number(first)?;
+    let last = member_number(last)?;
+    Some(first.min(last)..=first.max(last))
 }
 
 /// The bus and the member numbers a subscripted name names: `A[3]` is
 /// member 3 of bus `A`, and `A[0:3]` its members from 0 to 3, whichever way
 /// the range is written. A name without such a subscript gives `None`.
-pub(crate) fn bus_members(name: &str) -> Option<(&str, RangeInclusive<u64>)> {
+pub(crate) fn bus_members(name: &str) -> Option<(&str, RangeInclusive<i128>)> {
     let (bus, index) = name.split_once('[')?;
     let index = index.strip_suffix(']')?;
     if bus.is_empty() || bus.contains(']') || index.contains(['[', ']']) {
         return None;
     }
-    match index.split_once(':') {
-        None => member_number(index).map(|number| (bus, number..=number)),
-        Some((first, last)) => match (member_number(first), member_number(last)) {
-            (Some(first), Some(last)) => Some((bus, first.min(last)..=first.max(last))),
-            _ => None,
-        },
-    }
+    Some((bus, member_range(index)?))
 }
 
 #[cfg(test)]
@@ -1010,7 +1019,7 @@ mod tests {
             ("A[0:", "a member number", None, 0),
             ("A[0:x]", "a member number", Some("x"), 0),
             ("A[0:1:2]", "']'", Some(":"), 1),
-            ("A[-1]", "a member number", Some("-"), 0),
+            ("A[-]", "a member number", Some("]"), 0),
             ("A[ 0]", "a member number", Some(" "), 0),
             // One subscript ends the name: the next bracket is an operator expected.
             (
@@ -1138,7 +1147,7 @@ mod tests {
     fn a_subscript_makes_a_bus_member_or_a_range_part_of_the_name() -> R<()> {
         // A member and a range of members are names, read bare, and the
         // escaped quotes around the same name give the same expression.
-        for text in ["A[3]", "A[0:3]", "A[3:0]"] {
+        for text in ["A[3]", "A[0:3]", "A[3:0]", "A[-1]", "A[1:-2]"] {
             let bare = Expr::parse(text)?;
             assert_eq!(bare, var(text), "{text}");
             assert_eq!(bare, Expr::parse(&format!(r#"\"{text}\""#))?, "{text}");
@@ -1195,7 +1204,7 @@ mod tests {
         assert_eq!(bus_members("A[7:7]"), Some(("A", 7..=7)));
         assert_eq!(
             bus_members("A[0:18446744073709551615]"),
-            Some(("A", 0..=u64::MAX))
+            Some(("A", 0..=i128::from(u64::MAX)))
         );
         // Anything else is a name without a subscript: not a bus, or numbers
         // that are not written as the reader writes them.
@@ -1210,7 +1219,8 @@ mod tests {
             "A[0:]",
             "A[:3]",
             "A[0:3:4]",
-            "A[-1]",
+            "A[-0]",
+            "A[-01]",
             "A[+1]",
             "A[ 3]",
             "A[03]",

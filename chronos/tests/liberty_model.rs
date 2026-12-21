@@ -4007,11 +4007,16 @@ fn bus_members_are_declared_by_pin_groups_by_the_bus_type_and_by_the_naming_styl
             &[
                 ("Y0", r#"\"0_of_A\""#, "0_of_A"),
                 ("Y1", r#"\"1_of_A\""#, "1_of_A"),
+                ("Y2", r#"\"1:0_of_A\""#, "1:0_of_A"),
             ],
         ),
         (
             "%s{%d}",
-            &[("Y0", r#"\"A{0}\""#, "A{0}"), ("Y1", r#"\"A{1}\""#, "A{1}")],
+            &[
+                ("Y0", r#"\"A{0}\""#, "A{0}"),
+                ("Y1", r#"\"A{1}\""#, "A{1}"),
+                ("Y2", r#"\"A{0:1}\""#, "A{0:1}"),
+            ],
         ),
     ];
     for (style, outputs) in &styles {
@@ -4097,6 +4102,124 @@ fn a_range_of_members_is_one_name_that_must_be_wholly_declared() -> R<()> {
     let loaded = load(&src)?;
     let cell = cell_of(&loaded, "c")?;
     assert_eq!(function(pin_of(cell, "Y")?)?, &Expr::parse("A[0:4]")?);
+    Ok(())
+}
+
+#[test]
+fn styled_ranges_combine_explicit_and_implicit_members() -> R<()> {
+    let items = format!("bus_naming_style : \"%s{{%d}}\";\n{}", bus_type("t", PAIR));
+    let mut pins = bus("A", "bus_type : t; pin (\"A{3:2}\") {} pin (\"A{5}\") {}");
+    pins.push_str(&bundle("D", r#"members ("C{0}", "C{1:2}");"#));
+    let read = |name: &str| {
+        let body = format!("{pins}{}", output("Y", &format!(r#"\"{name}\""#)));
+        load(&bus_library(&items, &body))
+    };
+    for name in ["A{2}", "A{3:0}", "C{2:0}"] {
+        let loaded = read(name)?;
+        truth_table(
+            function(pin_of(cell_of(&loaded, "c")?, "Y")?)?,
+            &[name],
+            |v| v[0],
+        );
+    }
+    assert!(
+        matches!(read("A{3:5}"), Err(LibertyError::UnknownName { text, .. }) if text == "A{3:5}")
+    );
+    Ok(())
+}
+
+#[test]
+fn signed_bus_indices_span_zero() -> R<()> {
+    for kind in [
+        "bit_from : -1; bit_to : 1; bit_width : 3;",
+        "bit_from : 1; bit_width : 3; downto : true;",
+    ] {
+        let items = bus_type("t", kind);
+        let bus = bus("A", "bus_type : t;");
+        for (text, name) in [
+            ("A[0]", "A[0]"),
+            (r#"\"A[-1]\""#, "A[-1]"),
+            ("A[-1:1]", "A[-1:1]"),
+            ("A[1:-1]", "A[1:-1]"),
+        ] {
+            let src = bus_library(&items, &format!("{bus}{}", output("Y", text)));
+            let loaded = load(&src)?;
+            truth_table(
+                function(pin_of(cell_of(&loaded, "c")?, "Y")?)?,
+                &[name],
+                |v| v[0],
+            );
+        }
+        let src = bus_library(&items, &format!("{bus}{}", output("Y", "A[-2]")));
+        assert_eq!(
+            load(&src).unwrap_err(),
+            LibertyError::UnknownName {
+                text: "A[-2]".into(),
+                span: span_of(&src, "A[-2]", 0)?,
+            }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn scalar_declarations_with_range_spellings_are_exact_names() -> R<()> {
+    let args = r#""A[0:3]", IQN"#;
+    for group in [
+        ff(args, "clocked_on : \"1\"; next_state : \"0\";"),
+        latch(args, ""),
+        input(r#""A[0:3]""#),
+        bus(r#""A[0:3]""#, ""),
+        bundle(r#""A[0:3]""#, ""),
+    ] {
+        let src = bus_library("", &format!("{group}{}", output("Y", r#"\"A[0:3]\""#)));
+        let loaded = load(&src)?;
+        assert_eq!(
+            function(pin_of(cell_of(&loaded, "c")?, "Y")?)?,
+            &var("A[0:3]")
+        );
+        let src = bus_library("", &format!("{group}{}", output("Y", r#"\"A[1]\""#)));
+        assert_eq!(
+            load(&src).unwrap_err(),
+            LibertyError::UnknownName {
+                text: "A[1]".into(),
+                span: span_of(&src, "A[1]", 0)?,
+            }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_type_or_style_leaves_only_explicit_members() -> R<()> {
+    for (kind, style, unknown) in [
+        ("bit_width : four;", "%s[%d]", "A[0]"),
+        ("bit_width : four; bit_to : 1;", "%s[%d]", "A[0]"),
+        ("bit_from : first;", "%s[%d]", "A[0]"),
+        ("bit_to : last;", "%s[%d]", "A[0]"),
+        ("bit_to (last);", "%s[%d]", "A[0]"),
+        ("downto : maybe;", "%s[%d]", "A[0]"),
+        (PAIR, "%s?%d", "A?1"),
+        (PAIR, "@%s_%d", "@A_1"),
+        (PAIR, "%d_%s!", "1_A!"),
+    ] {
+        let items = format!("bus_naming_style : \"{style}\";\n{}", bus_type("t", kind));
+        let pins = bus("A", "bus_type : t; pin (A[7:8]) {}");
+        let src = bus_library(&items, &format!("{pins}{}", output("Y", "A[8]")));
+        load(&src)?;
+        let src = bus_library(
+            &items,
+            &format!("{pins}{}", output("Y", &format!(r#"\"{unknown}\""#))),
+        );
+        assert_eq!(
+            load(&src).unwrap_err(),
+            LibertyError::UnknownName {
+                text: unknown.into(),
+                span: span_of(&src, unknown, 0)?,
+            },
+            "{kind} {style}"
+        );
+    }
     Ok(())
 }
 
