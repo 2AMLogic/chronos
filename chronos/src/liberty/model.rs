@@ -11,19 +11,22 @@
 //! and each number was scaled once, as it was read. A pin's `function` and
 //! the expression attributes of a cell's `ff` and `latch` groups are read as
 //! [`Expr`] boolean expressions, and every name in them must be a pin of the
-//! cell or a state variable of one of those groups, wherever in the cell it
-//! is declared. What the model does not read, such as a `pg_pin` or a
-//! `statetable` group, is passed over without being checked.
+//! cell, a member of one of its `bus` or `bundle` groups, or a state variable
+//! of one of those groups, wherever in the cell it is declared. The `bus`,
+//! `bundle` and `type` groups are read for those names only: their timing,
+//! power and capacitance are passed over, like a `pg_pin` or a `statetable`
+//! group, which are not read at all.
 //!
 //! Nothing here panics on input. A file that lacks something the model needs,
 //! or that says something the model cannot read, gives a [`LibertyError`]
 //! with the span of the statement at fault.
 
+use std::collections::BTreeMap;
 use std::fmt;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 use super::ast::{Attr, ComplexAttr, File, Group, Item, Pos, Span, Value, ValueKind};
-use super::expr::Expr;
+use super::expr::{bus_members, member_range, Expr};
 use super::units::{self, Quantity, Scale, UnitPart, Units};
 use super::ParseError;
 use crate::nldm::{NldmError, Table1d, Table2d};
@@ -57,8 +60,13 @@ impl Library {
     ///
     /// A pin's `function` and the expressions of a cell's `ff` and `latch`
     /// groups are read as [`Expr`] boolean expressions. Every name in them
-    /// must be a pin of the cell or a state variable of one of those groups,
-    /// wherever in the cell it is declared.
+    /// must be a pin of the cell, a member of one of its `bus` or `bundle`
+    /// groups, or a state variable of one of those groups, wherever in the
+    /// cell it is declared. A bus declares its members in the `pin` groups
+    /// inside it, and by its `bus_type` (Liberty Reference Manual R-2020.09,
+    /// ch. 2, "bus Group"); a bundle in its `members` attribute and in the
+    /// `pin` groups inside it (ch. 2, "bundle Group"). A range of members,
+    /// `A[0:3]`, is declared when every member in it is.
     ///
     /// # Errors
     ///
@@ -66,9 +74,9 @@ impl Library {
     /// has no single library group, when a unit is missing or unknown, when a
     /// template, cell, pin, timing arc, sequential or power group lacks
     /// something the model reads or says something it cannot read, when an
-    /// expression is malformed or names no pin or state variable of its cell,
-    /// or when a table's values do not fit its axes or the NLDM evaluator
-    /// rejects the table.
+    /// expression is malformed or names no pin, bus or bundle member, or
+    /// state variable of its cell, or when a table's values do not fit its
+    /// axes or the NLDM evaluator rejects the table.
     ///
     /// # Examples
     ///
@@ -150,6 +158,7 @@ impl Library {
         let units = Units::of(group)?;
         let templates = ParsedTemplate::collect(&group.items, units, TIMING_TEMPLATE)?;
         let power_templates = ParsedTemplate::collect(&group.items, units, POWER_TEMPLATE)?;
+        let buses = Buses::of(group);
         let cells = Cell::collect(
             &group.items,
             units,
@@ -157,6 +166,7 @@ impl Library {
                 timing: &templates,
                 power: &power_templates,
             },
+            &buses,
         )?;
         Ok(Self {
             name,
@@ -424,12 +434,13 @@ impl Cell {
         items: &[Item<'_>],
         units: Units,
         templates: Templates<'_>,
+        buses: &Buses,
     ) -> Result<Vec<Self>, LibertyError> {
         let mut cells: Vec<Self> = Vec::new();
         for item in items {
             if let Item::Group(group) = item {
                 if group.name == "cell" {
-                    let cell = Self::from_group(group, units, templates)?;
+                    let cell = Self::from_group(group, units, templates, buses)?;
                     if cells.iter().any(|other| other.name == cell.name) {
                         return Err(LibertyError::DuplicateName {
                             group: "cell",
@@ -447,14 +458,16 @@ impl Cell {
     /// Reads a `cell` group.
     ///
     /// The expressions of the cell's pins and of its `ff` and `latch` groups
-    /// may name any pin of the cell and any state variable of those groups,
-    /// wherever in the cell it is declared.
+    /// may name any pin of the cell, any member of its `bus` and `bundle`
+    /// groups, and any state variable of those groups, wherever in the cell
+    /// it is declared.
     fn from_group(
         group: &Group<'_>,
         units: Units,
         templates: Templates<'_>,
+        buses: &Buses,
     ) -> Result<Self, LibertyError> {
-        let names = Names::of(group);
+        let names = Names::of(group, buses);
         let mut pins: Vec<Pin> = Vec::new();
         let mut leakage_power: Vec<LeakagePower> = Vec::new();
         let mut latches: Vec<Latch> = Vec::new();
@@ -506,29 +519,347 @@ impl Cell {
     }
 }
 
-/// The names the expressions of one cell may use: the argument of each of its
-/// `pin` groups and of each of its `ff` and `latch` groups, taken as written
-/// before anything is checked, so that an expression may name a pin or a
-/// state variable declared after it.
-struct Names<'a>(Vec<&'a str>);
+/// The names the expressions of one cell may use, taken as written before
+/// anything is checked, so that an expression may name a pin, a bus or a
+/// bundle member, or a state variable declared after it.
+struct Names<'a> {
+    /// Each name as written: the argument of a `pin`, `ff`, `latch`, `bus`
+    /// or `bundle` group of the cell, of a `pin` group inside a bus or a
+    /// bundle, and of a bundle's `members` attribute.
+    written: Vec<&'a str>,
+    /// Intervals with the same spelling, sorted by their first index.
+    members: BTreeMap<MemberSpelling, Vec<RangeInclusive<i128>>>,
+}
 
 impl<'a> Names<'a> {
-    fn of(cell: &Group<'a>) -> Self {
-        let mut names = Vec::new();
+    fn of(cell: &Group<'a>, buses: &Buses) -> Self {
+        let local = BusType::collect(&cell.items);
+        let mut names = Self {
+            written: Vec::new(),
+            members: BTreeMap::new(),
+        };
         for item in &cell.items {
             let Item::Group(group) = item else {
                 continue;
             };
-            if matches!(group.name, "pin" | "ff" | "latch") {
-                names.extend(group.args.iter().map(|arg| arg.unquoted()));
+            match group.name {
+                "pin" | "ff" | "latch" | "bus" | "bundle" => {
+                    names.written.extend(group.args.iter().map(Value::unquoted));
+                }
+                _ => continue,
+            }
+            if !matches!(group.name, "bus" | "bundle") {
+                continue;
+            }
+            let spelling = buses
+                .style
+                .as_ref()
+                .zip(group.args.first())
+                .map(|(style, arg)| style.for_bus(arg.unquoted()));
+            for item in &group.items {
+                let values = match item {
+                    Item::Group(pin) if pin.name == "pin" => &pin.args,
+                    Item::ComplexAttr(attr) if group.name == "bundle" && attr.name == "members" => {
+                        &attr.values
+                    }
+                    _ => continue,
+                };
+                for arg in values {
+                    names.declare_member(arg.unquoted(), spelling.as_ref(), buses.style.as_ref());
+                }
+            }
+            if group.name == "bus" {
+                // A cell-local type shadows the library type even when its
+                // attributes cannot be read.
+                let kind = written(&group.items, "bus_type")
+                    .ok()
+                    .flatten()
+                    .and_then(|name| {
+                        local
+                            .iter()
+                            .chain(&buses.types)
+                            .find(|kind| kind.name == name)
+                    });
+                if let (Some(spelling), Some(range)) =
+                    (spelling, kind.and_then(|kind| kind.numbers.clone()))
+                {
+                    names.members.entry(spelling).or_default().push(range);
+                }
             }
         }
-        Self(names)
+        for ranges in names.members.values_mut() {
+            ranges.sort_unstable_by_key(|range| *range.start());
+        }
+        names
+    }
+
+    /// Only member declarations can expand to other names. Keep the literal
+    /// spelling as well, including when the type or the style is unreadable.
+    fn declare_member(
+        &mut self,
+        name: &'a str,
+        owner: Option<&MemberSpelling>,
+        style: Option<&NamingStyle>,
+    ) {
+        self.written.push(name);
+        let declared = owner
+            .and_then(|spelling| spelling.range(name).map(|range| (spelling.clone(), range)))
+            .or_else(|| {
+                bus_members(name).map(|(bus, range)| {
+                    (
+                        MemberSpelling {
+                            prefix: format!("{bus}["),
+                            suffix: "]".into(),
+                        },
+                        range,
+                    )
+                })
+            })
+            .or_else(|| style?.explicit_member(name));
+        if let Some((spelling, range)) = declared {
+            self.members.entry(spelling).or_default().push(range);
+        }
     }
 
     fn has(&self, name: &str) -> bool {
-        self.0.contains(&name)
+        self.written.contains(&name)
+            || self.members.iter().any(|(spelling, ranges)| {
+                spelling
+                    .range(name)
+                    .is_some_and(|wanted| Self::covered(ranges, wanted))
+            })
     }
+
+    /// Walk the declarations in order so even a very wide query needs no
+    /// enumeration of individual members.
+    fn covered(ranges: &[RangeInclusive<i128>], wanted: RangeInclusive<i128>) -> bool {
+        let mut next = *wanted.start();
+        for range in ranges {
+            if *range.start() > next {
+                return false;
+            }
+            if *range.end() >= *wanted.end() {
+                return true;
+            }
+            if *range.end() >= next {
+                next = range.end() + 1;
+            }
+        }
+        false
+    }
+}
+
+/// The fixed parts of a member name once the owning bus is known.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct MemberSpelling {
+    prefix: String,
+    suffix: String,
+}
+
+impl MemberSpelling {
+    fn range(&self, name: &str) -> Option<RangeInclusive<i128>> {
+        member_range(
+            name.strip_prefix(&self.prefix)?
+                .strip_suffix(&self.suffix)?,
+        )
+    }
+}
+
+/// What a cell needs to read the buses in it: the `type` groups of its
+/// library and the library's `bus_naming_style`.
+struct Buses {
+    /// The `type` groups of the library, in file order.
+    types: Vec<BusType>,
+    /// How the library spells a bus member, or `None` when it declares a
+    /// `bus_naming_style` that is not one: no bus then has members by number.
+    style: Option<NamingStyle>,
+}
+
+impl Buses {
+    fn of(library: &Group<'_>) -> Self {
+        Self {
+            types: BusType::collect(&library.items),
+            style: NamingStyle::of(library),
+        }
+    }
+}
+
+/// A `type` group: the members a bus of that type has (Liberty Reference
+/// Manual R-2020.09, ch. 1, "Library Group Description and Syntax", "type
+/// Group").
+///
+/// Only what names the members is read: `base_type` and `data_type` are not
+/// looked at. An unreadable member attribute leaves the type without an
+/// implicit interval.
+struct BusType {
+    name: String,
+    numbers: Option<RangeInclusive<i128>>,
+}
+
+impl BusType {
+    /// The `type` groups among `items`, in file order.
+    fn collect(items: &[Item<'_>]) -> Vec<Self> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Group(group) if group.name == "type" => Some(Self::from_group(group)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The group as written, each attribute taken at its first occurrence.
+    fn from_group(group: &Group<'_>) -> Self {
+        Self {
+            name: group.args.first().map_or("", Value::unquoted).to_owned(),
+            numbers: Self::numbers(&group.items),
+        }
+    }
+
+    /// The explicit endpoints set the interval. With no last endpoint, use
+    /// the width and direction (ch. 1, "type Group", Examples 11 and 12).
+    fn numbers(items: &[Item<'_>]) -> Option<RangeInclusive<i128>> {
+        let value = |attribute| written(items, attribute).ok();
+        let from: i64 = value("bit_from")?.unwrap_or("0").parse().ok()?;
+        let width: i64 = value("bit_width")?.unwrap_or("1").parse().ok()?;
+        let downto: bool = value("downto")?.unwrap_or("false").parse().ok()?;
+        if width < 1 {
+            return None;
+        }
+        let to = match value("bit_to")? {
+            Some(text) => text.parse().ok()?,
+            None if downto => from.checked_sub(width - 1)?,
+            None => from.checked_add(width - 1)?,
+        };
+        Some(i128::from(from.min(to))..=i128::from(from.max(to)))
+    }
+}
+
+/// The library's `bus_naming_style`: how the name of a bus and a member's
+/// number spell the member's name (Liberty Reference Manual R-2020.09, ch. 1,
+/// "Library Group Description and Syntax", "bus_naming_style Simple
+/// Attribute").
+#[derive(Debug, Clone, PartialEq)]
+struct NamingStyle {
+    /// What comes before the first of the bus name and the member number.
+    before: String,
+    /// Whether the bus name comes first.
+    bus_first: bool,
+    /// What comes between them.
+    between: String,
+    /// What comes after them both.
+    after: String,
+}
+
+impl NamingStyle {
+    /// The style of a library that declares none: member 1 of bus `A` is
+    /// `A[1]`.
+    const DEFAULT: &'static str = "%s[%d]";
+
+    /// The style the `library` group declares, the default when it declares
+    /// none, or `None` when it declares one the manual does not allow.
+    fn of(library: &Group<'_>) -> Option<Self> {
+        Self::parse(
+            written(&library.items, "bus_naming_style")
+                .ok()?
+                .unwrap_or(Self::DEFAULT),
+        )
+    }
+
+    fn for_bus(&self, bus: &str) -> MemberSpelling {
+        if self.bus_first {
+            MemberSpelling {
+                prefix: format!("{}{bus}{}", self.before, self.between),
+                suffix: self.after.clone(),
+            }
+        } else {
+            MemberSpelling {
+                prefix: self.before.clone(),
+                suffix: format!("{}{bus}{}", self.between, self.after),
+            }
+        }
+    }
+
+    /// Bundle members may name a bus other than the enclosing group. Find
+    /// the number field in the explicit declaration using the same literals
+    /// as a typed bus. Prefer the longest valid index (a minus sign can
+    /// also occur in the separator).
+    fn explicit_member(&self, name: &str) -> Option<(MemberSpelling, RangeInclusive<i128>)> {
+        let body = name.strip_prefix(&self.before)?.strip_suffix(&self.after)?;
+        // At most two signed u64 magnitudes and a colon fit the field.
+        // Limit the candidate splits independently of the bus name's length.
+        const INDEX_LEN: usize = 1 + (u64::MAX.ilog10() as usize + 1);
+        let max_len = body.len().min(2 * INDEX_LEN + 1);
+        (1..=max_len).rev().find_map(|len| {
+            let (bus, field) = if self.bus_first {
+                let (prefix, field) = body.split_at_checked(body.len() - len)?;
+                (prefix.strip_suffix(&self.between)?, field)
+            } else {
+                let (field, suffix) = body.split_at_checked(len)?;
+                (suffix.strip_prefix(&self.between)?, field)
+            };
+            if bus.is_empty() {
+                return None;
+            }
+            let range = member_range(field)?;
+            Some((self.for_bus(bus), range))
+        })
+    }
+
+    /// The style `text` names, when it follows the manual's rule: one `%s`
+    /// and one `%d`, a nonnumeric character between them, and no colon.
+    fn parse(text: &str) -> Option<Self> {
+        let (before, rest) = text.split_once('%')?;
+        let first = rest.get(..1)?;
+        let rest = &rest[1..];
+        let (between, rest) = rest.split_once('%')?;
+        let second = rest.get(..1)?;
+        let rest = &rest[1..];
+        let bus_first = match (first, second) {
+            ("s", "d") => true,
+            ("d", "s") => false,
+            _ => return None,
+        };
+        // The manual lists braces and shows square brackets in the default.
+        let literal = |byte: u8| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'_' | b'-' | b'{' | b'}' | b'[' | b']' | b'(' | b')')
+        };
+        if !before
+            .bytes()
+            .chain(between.bytes())
+            .chain(rest.bytes())
+            .all(literal)
+        {
+            return None;
+        }
+        // "At least one nonnumeric character in between".
+        if between.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        Self {
+            before: before.to_owned(),
+            bus_first,
+            between: between.to_owned(),
+            after: rest.to_owned(),
+        }
+        .into()
+    }
+}
+
+/// Preserve the distinction between an omitted bus attribute (which may
+/// have a default) and one written in an unreadable form. As before, the
+/// first declaration supplies its value.
+fn written<'a>(items: &[Item<'a>], name: &str) -> Result<Option<&'a str>, ()> {
+    for item in items {
+        match item {
+            Item::Attr(attr) if attr.name == name => return Ok(Some(attr.value.unquoted())),
+            Item::ComplexAttr(attr) if attr.name == name => return Err(()),
+            Item::Group(group) if group.name == name => return Err(()),
+            _ => {}
+        }
+    }
+    Ok(None)
 }
 
 /// A `leakage_power` group of a cell: what the cell leaks in the state its
@@ -891,7 +1222,8 @@ fn expression(
 }
 
 /// A simple attribute `name` as a boolean expression, in which every name is
-/// a pin of the cell or a state variable of one of its `ff` or `latch` groups.
+/// a pin of the cell, a member of one of its `bus` or `bundle` groups, or a
+/// state variable of one of its `ff` or `latch` groups.
 fn parsed(attr: &Attr<'_>, name: &'static str, names: &Names<'_>) -> Result<Expr, LibertyError> {
     let value = &attr.value;
     // The first character of a string value sits after its opening quote.
@@ -1923,8 +2255,9 @@ pub enum LibertyError {
         /// What is wrong with the expression, and where.
         source: ParseError,
     },
-    /// A name in an expression that is neither a pin of the cell nor a state
-    /// variable of one of its `ff` or `latch` groups.
+    /// A name in an expression that is neither a pin of the cell, a member
+    /// of one of its `bus` or `bundle` groups, nor a state variable of one
+    /// of its `ff` or `latch` groups.
     UnknownName {
         /// The name as written.
         text: String,

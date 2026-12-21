@@ -11,6 +11,23 @@
 //! operator `^`, and parentheses. Inside an attribute string a pin name may
 //! be enclosed in escaped quotes, as in `\"bus[0]\"`.
 //!
+//! A name may carry a subscript, read bare: `A[3]` is member 3 of the bus
+//! `A`, and `A[0:3]` the members from 0 to 3, one name that an assignment is
+//! asked for as written. The manual asks for the escaped quotes around a pin
+//! name that begins with a number or contains special characters (ch. 3,
+//! "pin Group Description and Syntax", `function` Simple Attribute), but its
+//! own function statements write bus members bare: `(A[0] & B[0])` in
+//! "Grouped Pins in a function Statement" (ch. 3), and `!A[0:1]`, `A[2]` and
+//! `!A[3]` in Example 18, "Bus Description" (ch. 2, "cell and model Group
+//! Description and Syntax", "bus Group"). So a subscript is read as part of
+//! the name: a member number, or the first and last of a range around a
+//! colon, which the manual lets run from high to low, with no white space in
+//! it. Both endpoints are signed integers (ch. 1, "type Group"), so a
+//! subscript may include a minus sign. White space before the bracket ends
+//! the name. A missing or malformed index is reported inside the bracket.
+//! Which members a cell declares is for the model to say
+//! ([`Library::from_ast`](super::Library::from_ast)).
+//!
 //! The manual fixes the precedence in one sentence: "The precedence of the
 //! operators is left to right, with inversion performed first, then XOR, then
 //! AND, then OR." Inversion binds tightest and OR loosest, as in most
@@ -24,7 +41,7 @@
 //! expression is dropped. A chain of one operator is one node however long.
 
 use std::cell::Cell;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 use super::ast::{Pos, Span};
 use super::ParseError;
@@ -40,7 +57,8 @@ const ESCAPED_QUOTE: &str = r#"\""#;
 pub enum Expr {
     /// `0` or `1`.
     Const(bool),
-    /// A pin of the cell or a state variable of its `ff` or `latch` group.
+    /// A pin of the cell, a bus member or a range of them as written, `A[3]`
+    /// or `A[0:3]`, or a state variable of its `ff` or `latch` group.
     Var(String),
     /// `!a` or `a'`.
     Not(Box<Expr>),
@@ -72,9 +90,10 @@ impl Expr {
     /// Returns a [`ParseError`] at the text at fault when `text` is empty or
     /// is not an expression of the grammar: a parenthesis that is not closed,
     /// an operator without its operand, text after a complete expression, a
-    /// character that is neither an operator nor part of a name, or
-    /// parentheses and inversions nested deeper than [`MAX_NESTING`]. The
-    /// input is never panicked on.
+    /// character that is neither an operator nor part of a name, a subscript
+    /// that is not a member number or a range of them, or parentheses and
+    /// inversions nested deeper than [`MAX_NESTING`]. The input is never
+    /// panicked on.
     ///
     /// # Examples
     ///
@@ -87,6 +106,10 @@ impl Expr {
     ///
     /// // Inversion comes first, and either spelling gives the same tree.
     /// assert_eq!(Expr::parse("!A B'")?, Expr::parse("A' & !B")?);
+    ///
+    /// // A subscript is part of the name, read bare or inside escaped quotes.
+    /// assert_eq!(Expr::parse("A[0:1] + B[3]")?, Expr::parse(r#"\"A[0:1]\" + B[3]"#)?);
+    /// assert_eq!(Expr::parse("B[3]")?, Expr::Var("B[3]".to_owned()));
     ///
     /// let of = |a, b, c, d| {
     ///     expr.eval(&|name| match name {
@@ -136,8 +159,10 @@ impl Expr {
     /// Give the value of every name the expression uses for a complete
     /// assignment. A name the assignment does not know, answering `None`,
     /// reads as `false`: the value is then the one the expression has with
-    /// that name low. An `And`, `Or` or `Xor` without operands, which the
-    /// parser never makes, is its identity: `true`, `false` and `false`.
+    /// that name low. A name is asked for as written, a subscripted one
+    /// included: `A[0:3]` is asked for as `A[0:3]`, never as `A[0]`. An
+    /// `And`, `Or` or `Xor` without operands, which the parser never makes,
+    /// is its identity: `true`, `false` and `false`.
     pub fn eval(&self, assignment: &dyn Fn(&str) -> Option<bool>) -> bool {
         match self {
             Self::Const(value) => *value,
@@ -398,7 +423,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 inner
             }
-            Some(byte) if is_name(byte) => self.name(),
+            Some(byte) if is_name(byte) => self.name()?,
             Some(b'\\') if self.at_quoted_name() => self.quoted_name()?,
             _ => return Err(self.expected("an expression")),
         };
@@ -442,24 +467,97 @@ impl<'a> Parser<'a> {
         Expr::Var(name.to_owned())
     }
 
-    /// The name or constant at the cursor.
-    fn name(&mut self) -> Expr {
+    /// The name or constant at the cursor, with the subscript after a name:
+    /// `A[3]` is member 3 of bus `A`, and `A[0:3]` its members from 0 to 3.
+    /// The constants `0` and `1` take no subscript.
+    ///
+    /// # Errors
+    ///
+    /// A bracket that is not closed, or that does not hold a member number
+    /// or two around a colon, is reported where it goes wrong.
+    fn name(&mut self) -> Result<Expr, ParseError> {
         let start = self.at;
         while self.peek().is_some_and(is_name) {
             self.at += 1;
         }
         let text = self.text.get(start..self.at).unwrap_or("");
         match text {
-            "0" => Expr::Const(false),
-            "1" => Expr::Const(true),
-            _ => self.variable(start..self.at, text),
+            "0" => Ok(Expr::Const(false)),
+            "1" => Ok(Expr::Const(true)),
+            _ => {
+                if self.peek() == Some(b'[') {
+                    self.subscript()?;
+                }
+                let text = self.text.get(start..self.at).unwrap_or("");
+                Ok(self.variable(start..self.at, text))
+            }
         }
+    }
+
+    /// Reads `[3]` or `[0:3]` at the cursor: a member number, or the first
+    /// and the last of a range of members around a colon, up to its `]`.
+    fn subscript(&mut self) -> Result<(), ParseError> {
+        self.bump();
+        self.member_index()?;
+        if self.peek() == Some(b':') {
+            self.bump();
+            self.member_index()?;
+        }
+        if self.peek() != Some(b']') {
+            return Err(self.expected("']'"));
+        }
+        self.bump();
+        Ok(())
+    }
+
+    /// Reads a decimal member index, including its optional minus sign.
+    fn member_index(&mut self) -> Result<(), ParseError> {
+        if self.peek() == Some(b'-') {
+            self.bump();
+        }
+        if !self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+            return Err(self.expected("a member number"));
+        }
+        while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+            self.at += 1;
+        }
+        Ok(())
     }
 }
 
 /// Whether `byte` is part of a name, as `A`, `_B` or `A0` are written.
 fn is_name(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Canonically spelled signed decimal indices. Keep the full magnitude of
+/// previously supported unsigned indices when comparing signed intervals.
+fn member_number(text: &str) -> Option<i128> {
+    let number: i128 = text.parse().ok()?;
+    (number.unsigned_abs() <= u128::from(u64::MAX) && number.to_string() == text).then_some(number)
+}
+
+/// The number field of a member name, independent of the bus naming style.
+pub(crate) fn member_range(field: &str) -> Option<RangeInclusive<i128>> {
+    let Some((first, last)) = field.split_once(':') else {
+        let n = member_number(field)?;
+        return Some(n..=n);
+    };
+    let first = member_number(first)?;
+    let last = member_number(last)?;
+    Some(first.min(last)..=first.max(last))
+}
+
+/// The bus and the member numbers a subscripted name names: `A[3]` is
+/// member 3 of bus `A`, and `A[0:3]` its members from 0 to 3, whichever way
+/// the range is written. A name without such a subscript gives `None`.
+pub(crate) fn bus_members(name: &str) -> Option<(&str, RangeInclusive<i128>)> {
+    let (bus, index) = name.split_once('[')?;
+    let index = index.strip_suffix(']')?;
+    if bus.is_empty() || bus.contains(']') || index.contains(['[', ']']) {
+        return None;
+    }
+    Some((bus, member_range(index)?))
 }
 
 #[cfg(test)]
@@ -912,6 +1010,37 @@ mod tests {
                 Some("["),
                 0,
             ),
+            // A subscript that is not a member number or a range of them.
+            ("A[0", "']'", None, 0),
+            ("A[0:3", "']'", None, 0),
+            ("A[", "a member number", None, 0),
+            ("A[]", "a member number", Some("]"), 0),
+            ("A[x]", "a member number", Some("x"), 0),
+            ("A[0:", "a member number", None, 0),
+            ("A[0:x]", "a member number", Some("x"), 0),
+            ("A[0:1:2]", "']'", Some(":"), 1),
+            ("A[-]", "a member number", Some("]"), 0),
+            ("A[ 0]", "a member number", Some(" "), 0),
+            // One subscript ends the name: the next bracket is an operator expected.
+            (
+                "A[0][1]",
+                "an operator or the end of the expression",
+                Some("["),
+                1,
+            ),
+            // The constants take no subscript.
+            (
+                "0[1]",
+                "an operator or the end of the expression",
+                Some("["),
+                0,
+            ),
+            (
+                "1[0:1]",
+                "an operator or the end of the expression",
+                Some("["),
+                0,
+            ),
             ("\"1A\"", "an expression", Some("\""), 0),
             (
                 "A \"2B\"",
@@ -1012,6 +1141,97 @@ mod tests {
             Span::at(at(empty, ESCAPED_QUOTE, 1)?.start)
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_subscript_makes_a_bus_member_or_a_range_part_of_the_name() -> R<()> {
+        // A member and a range of members are names, read bare, and the
+        // escaped quotes around the same name give the same expression.
+        for text in ["A[3]", "A[0:3]", "A[3:0]", "A[-1]", "A[1:-2]"] {
+            let bare = Expr::parse(text)?;
+            assert_eq!(bare, var(text), "{text}");
+            assert_eq!(bare, Expr::parse(&format!(r#"\"{text}\""#))?, "{text}");
+        }
+        // Inverted on either side, and among the operators.
+        assert_eq!(Expr::parse("A[3]'")?, not(var("A[3]")));
+        assert_eq!(Expr::parse("!A[3]")?, not(var("A[3]")));
+        assert_eq!(Expr::parse("A[3]''")?, not(not(var("A[3]"))));
+        assert_eq!(
+            Expr::parse("A[0:1] B[2] + C")?,
+            or(vec![and(vec![var("A[0:1]"), var("B[2]")]), var("C")])
+        );
+        assert_eq!(
+            Expr::parse("(A[3] ^ B[0:1]) & !C")?,
+            and(vec![xor(vec![var("A[3]"), var("B[0:1]")]), not(var("C"))])
+        );
+        // A long member number is a name like any other.
+        let long = format!("A[{}]", "9".repeat(40));
+        assert_eq!(Expr::parse(&long)?, var(&long));
+
+        // The value comes from the assignment, asked for the name as written.
+        let expr = Expr::parse("!A[0:1] + B[2]")?;
+        for (high, value) in [("A[0:1]", false), ("B[2]", true), ("", true)] {
+            assert_eq!(
+                expr.eval(&|name| Some(name == high)),
+                value,
+                "only {high:?} high"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_subscripted_name_carries_the_span_of_its_whole_text() -> R<()> {
+        let src = "A[3] B[0:1]' +\n  (C7 A[18446744073709551615])";
+        let names = Expr::read(src, Pos::START)?.names;
+        let read: Vec<_> = names.iter().map(|(_, name)| *name).collect();
+        assert_eq!(read, ["A[3]", "B[0:1]", "C7", "A[18446744073709551615]"]);
+        for (span, name) in names {
+            assert_eq!(&src[span.start.offset..span.end.offset], name);
+            assert_eq!(span, at(src, name, 0)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_subscripted_name_splits_into_its_bus_and_its_member_numbers() {
+        assert_eq!(bus_members("A[3]"), Some(("A", 3..=3)));
+        assert_eq!(bus_members("A_0[12]"), Some(("A_0", 12..=12)));
+        // A range runs from its lesser number to its greater, whichever way
+        // it is written.
+        assert_eq!(bus_members("A[0:3]"), Some(("A", 0..=3)));
+        assert_eq!(bus_members("A[3:0]"), Some(("A", 0..=3)));
+        assert_eq!(bus_members("A[7:7]"), Some(("A", 7..=7)));
+        assert_eq!(
+            bus_members("A[0:18446744073709551615]"),
+            Some(("A", 0..=i128::from(u64::MAX)))
+        );
+        // Anything else is a name without a subscript: not a bus, or numbers
+        // that are not written as the reader writes them.
+        for name in [
+            "A",
+            "A3",
+            "A]",
+            "A[3",
+            "A[3]]",
+            "[3]",
+            "A[]",
+            "A[0:]",
+            "A[:3]",
+            "A[0:3:4]",
+            "A[-0]",
+            "A[-01]",
+            "A[+1]",
+            "A[ 3]",
+            "A[03]",
+            "A[0:03]",
+            "A[3.0]",
+            "A[18446744073709551616]",
+            "A[0:99999999999999999999]",
+            "BusAPin3",
+        ] {
+            assert_eq!(bus_members(name), None, "{name:?}");
+        }
     }
 
     #[test]
@@ -1143,7 +1363,8 @@ mod tests {
     fn random_token_strings_parse_or_error_without_panicking() {
         let tokens = [
             "A", "B", "C", "D", "E", "0", "1", "A0", "_x", "!", "'", "&", "*", "|", "+", "^", "(",
-            ")", " ", "", "\t", "\n", "\\", "\\\n", "\"", "é", "’", "@", "~", "-",
+            ")", " ", "", "\t", "\n", "\\", "\\\n", "\"", "é", "’", "@", "~", "-", "[", "]", ":",
+            "A[0:3]",
         ];
         let mut rng = Rng(0x59_2026_1221);
         let (mut parsed, mut rejected) = (0, 0);
@@ -1171,7 +1392,7 @@ mod tests {
             "{parsed} parsed, {rejected} rejected"
         );
         // Every prefix of one expression that uses every construct.
-        let src = " !A (B C' + (D * !E ^ 1)') (0 + A0 _x) \\\n & F' ";
+        let src = " !A (B C' + (D * !E ^ 1)') (0 + A0 _x) \\\n & F' A[3] B[0:1]' ";
         for (end, _) in src.char_indices() {
             let prefix = &src[..end];
             if let Err(error) = Expr::parse(prefix) {

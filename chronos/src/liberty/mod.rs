@@ -17,8 +17,8 @@
 //! femtojoules, and it reports what it cannot read as a [`LibertyError`] at
 //! the span of the statement at fault. A function or a sequential group's
 //! expression is parsed by the grammar of [`Expr`], and every name it uses
-//! must be a pin of its cell or a state variable of one of its `ff` or
-//! `latch` groups.
+//! must be a pin of its cell, a member of one of its `bus` or `bundle`
+//! groups, or a state variable of one of its `ff` or `latch` groups.
 
 mod ast;
 mod expr;

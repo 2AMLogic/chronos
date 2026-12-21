@@ -8,7 +8,8 @@
 //! expected span is located by `span_of`, which counts lines and characters
 //! from the start of the source on its own. A pin function and the
 //! expressions of an `ff` or `latch` group are checked against `Expr::parse`
-//! and against truth tables evaluated by hand.
+//! and against truth tables evaluated by hand, as are the bus and bundle
+//! members a function names.
 
 use std::error::Error;
 use std::fs;
@@ -26,6 +27,7 @@ type R<T> = Result<T, Box<dyn Error>>;
 const SYNTHETIC: &str = "synthetic_multi_cell_nldm.lib";
 const IHP_EXCERPT: &str = "ihp_sg13g2_buf_1_excerpt.lib";
 const ALTERNATE: &str = "synthetic_alternate_units.lib";
+const BUS_BUNDLE: &str = "synthetic_bus_bundle.lib";
 
 const UNITS: &str = "  time_unit : \"1ns\";\n  capacitive_load_unit (1, pf);\n  voltage_unit : \"1V\";\n  current_unit : \"1mA\";\n  pulling_resistance_unit (1, kohm);\n  leakage_power_unit : \"nW\";\n";
 
@@ -1286,7 +1288,7 @@ fn read_rise(library: &Library) -> R<(Vec<f64>, Vec<f64>)> {
 
 #[test]
 fn every_truncation_of_a_fixture_loads_or_errors_without_panicking() -> R<()> {
-    for name in [SYNTHETIC, IHP_EXCERPT, ALTERNATE] {
+    for name in [SYNTHETIC, IHP_EXCERPT, ALTERNATE, BUS_BUNDLE] {
         let src = fixture(name)?;
         assert!(load(&src).is_ok(), "{name}");
 
@@ -3748,5 +3750,644 @@ fn every_truncation_of_the_stdcells_fixture_loads_or_errors_without_panicking() 
     }
     assert_eq!(whole, 1, "only the text without its final newline loads");
     assert!(cut > 900, "{cut}");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Bus and bundle members named by functions.
+// ---------------------------------------------------------------------------
+
+/// The body of a `type` group of two members, 0 and 1: a width alone.
+const PAIR: &str = "    base_type : array;\n    data_type : bit;\n    bit_width : 2;\n";
+
+/// The body of a `type` group of the four members 3, 2, 1 and 0.
+const WORD4: &str =
+    "    base_type : array;\n    data_type : bit;\n    bit_width : 4;\n    bit_from : 3;\n    bit_to : 0;\n    downto : true;\n";
+
+/// A `type` group called `name` at the library level, whose body is `items`.
+fn bus_type(name: &str, items: &str) -> String {
+    format!("  type ({name}) {{\n{items}  }}\n")
+}
+
+/// A `bus` group called `name` in a cell, whose body is `items`.
+fn bus(name: &str, items: &str) -> String {
+    format!("    bus ({name}) {{\n{items}    }}\n")
+}
+
+/// A `bundle` group called `name` in a cell, whose body is `items`.
+fn bundle(name: &str, items: &str) -> String {
+    format!("    bundle ({name}) {{\n{items}    }}\n")
+}
+
+/// An input pin of a cell.
+fn input(name: &str) -> String {
+    format!("    pin ({name}) {{ direction : input; }}\n")
+}
+
+/// An output pin of a cell whose function is `function`.
+fn output(name: &str, function: &str) -> String {
+    format!("    pin ({name}) {{ direction : output; function : \"{function}\"; }}\n")
+}
+
+/// A library with `UNITS`, `TEMPLATE`, the library-level text `items` and
+/// one cell `c` whose body is `body`.
+fn bus_library(items: &str, body: &str) -> String {
+    library(&format!("{items}  cell (c) {{\n{body}  }}\n"))
+}
+
+/// A library whose bus `A` has the two members of `PAIR`, and a cell with an
+/// output whose function is `member`.
+fn beyond(member: &str) -> String {
+    bus_library(
+        &bus_type("t", PAIR),
+        &format!(
+            "{}{}",
+            bus("A", "      bus_type : t;\n"),
+            output("Y", member)
+        ),
+    )
+}
+
+#[test]
+fn the_bus_bundle_fixture_loads_and_its_functions_evaluate() -> R<()> {
+    let library = load(&fixture(BUS_BUNDLE)?)?;
+    let names: Vec<_> = library
+        .cells
+        .iter()
+        .map(|cell| cell.name.as_str())
+        .collect();
+    assert_eq!(names, ["bus_inv", "bundle_buf"]);
+
+    // Members named by pin groups of the bus, one inside a range the bus
+    // names, one that the bus type alone declares, and the bus itself.
+    let inv = cell_of(&library, "bus_inv")?;
+    for (pin, text) in [
+        ("Y0", "A[0]'"),
+        ("Y1", "!A[1]"),
+        ("Y2", "!A[2] & OE"),
+        ("YQ", "A[3]"),
+        ("ANY", "A + OE"),
+        ("S1", "S[1]"),
+    ] {
+        assert_eq!(function(pin_of(inv, pin)?)?, &Expr::parse(text)?, "{pin}");
+    }
+    truth_table(function(pin_of(inv, "Y0")?)?, &["A[0]"], |v| !v[0]);
+    truth_table(function(pin_of(inv, "Y1")?)?, &["A[1]"], |v| !v[0]);
+    truth_table(function(pin_of(inv, "Y2")?)?, &["A[2]", "OE"], |v| {
+        !v[0] & v[1]
+    });
+    // The quoted spelling names the same member as the bare one.
+    truth_table(function(pin_of(inv, "YQ")?)?, &["A[3]"], |v| v[0]);
+    // The bus is a name too, answered by the assignment as written.
+    truth_table(function(pin_of(inv, "ANY")?)?, &["A", "OE"], |v| {
+        v[0] | v[1]
+    });
+    // `pair` gives only a width: its members are 0 and 1.
+    truth_table(function(pin_of(inv, "S1")?)?, &["S[1]"], |v| v[0]);
+    // The buses are read for their names only: no member is a pin of the model.
+    let pins: Vec<_> = inv.pins.iter().map(|pin| pin.name.as_str()).collect();
+    assert_eq!(pins, ["OE", "Y0", "Y1", "Y2", "YQ", "ANY", "S1"]);
+
+    // The members of the bundle, one of which has a pin group of its own,
+    // and the bundle itself.
+    let buf = cell_of(&library, "bundle_buf")?;
+    for (pin, text) in [
+        ("Q0", "D0"),
+        ("Q3", "D3 & EN"),
+        ("QN1", "D1'"),
+        ("ALL", "D EN"),
+    ] {
+        assert_eq!(function(pin_of(buf, pin)?)?, &Expr::parse(text)?, "{pin}");
+    }
+    truth_table(function(pin_of(buf, "Q0")?)?, &["D0"], |v| v[0]);
+    truth_table(function(pin_of(buf, "Q3")?)?, &["D3", "EN"], |v| {
+        v[0] & v[1]
+    });
+    truth_table(function(pin_of(buf, "QN1")?)?, &["D1"], |v| !v[0]);
+    truth_table(function(pin_of(buf, "ALL")?)?, &["D", "EN"], |v| {
+        v[0] & v[1]
+    });
+    let pins: Vec<_> = buf.pins.iter().map(|pin| pin.name.as_str()).collect();
+    assert_eq!(pins, ["EN", "Q0", "Q3", "QN1", "ALL"]);
+    Ok(())
+}
+
+#[test]
+fn a_function_names_the_members_of_a_bus_and_of_a_bundle() -> R<()> {
+    // (the output, its function, the names the function uses, and its table)
+    type Named = (
+        &'static str,
+        &'static str,
+        &'static [&'static str],
+        fn(&[bool]) -> bool,
+    );
+    let cases: Vec<Named> = vec![
+        ("Y", "Z[2]'", &["Z[2]"], |v| !v[0]),
+        ("W", "Z & EN", &["Z", "EN"], |v| v[0] & v[1]),
+        ("V", "D1 + EN", &["D1", "EN"], |v| v[0] | v[1]),
+        ("U", "D'", &["D"], |v| !v[0]),
+    ];
+    let mut body = input("EN");
+    body.push_str(&bus(
+        "Z",
+        "      bus_type : word;\n      direction : input;\n",
+    ));
+    body.push_str(&bundle(
+        "D",
+        "      members (D0, D1);\n      direction : input;\n",
+    ));
+    for (pin, text, _, _) in &cases {
+        body.push_str(&output(pin, text));
+    }
+    let loaded = load(&bus_library(&bus_type("word", WORD4), &body))?;
+    let cell = cell_of(&loaded, "c")?;
+    for (pin, text, names, table) in &cases {
+        let expr = function(pin_of(cell, pin)?)?;
+        assert_eq!(expr, &Expr::parse(text)?, "{pin}");
+        // The assignment is asked for each name by the text it was written
+        // with: a name it does not list reads as false.
+        truth_table(expr, names, table);
+    }
+    Ok(())
+}
+
+#[test]
+fn bus_members_are_declared_by_pin_groups_by_the_bus_type_and_by_the_naming_style() -> R<()> {
+    // An output pin and the function it was written with.
+    type Loaded = (String, &'static str);
+    let read = |src: &str, cases: &[Loaded]| -> R<()> {
+        let loaded =
+            load(src).map_err(|why| -> Box<dyn Error> { format!("{why}\n{src}").into() })?;
+        let cell = cell_of(&loaded, "c")?;
+        for (pin, text) in cases {
+            assert_eq!(function(pin_of(cell, pin)?)?, &Expr::parse(text)?, "{pin}");
+        }
+        Ok(())
+    };
+    let outputs = |members: &[&'static str]| -> Vec<Loaded> {
+        members
+            .iter()
+            .enumerate()
+            .map(|(n, member)| (format!("Y{n}"), *member))
+            .collect()
+    };
+
+    // A pin group of the bus names its member, quoted or bare, and a range
+    // of members as well, whichever way the range runs.
+    let mut body = bus(
+        "Z",
+        "      direction : input;\n      pin (\"Z[0]\") { direction : input; }\n      pin (Z[3]) { direction : input; }\n      pin (Z[5:6]) { direction : input; }\n      pin (Z[9:8]) { direction : input; }\n",
+    );
+    let explicit = [
+        ("A", "Z[0]"),
+        ("B", "Z[3]"),
+        ("C", "Z[5] Z[6]"),
+        ("D", "Z[9] + Z[8]"),
+        ("E", "Z"),
+    ];
+    for (pin, text) in explicit {
+        body.push_str(&output(pin, text));
+    }
+    let cases: Vec<Loaded> = explicit
+        .iter()
+        .map(|&(pin, text)| (pin.to_owned(), text))
+        .collect();
+    read(&bus_library("", &body), &cases)?;
+
+    // The bus type declares the members, however its attributes are given.
+    let kinds: Vec<(&str, &[&str])> = vec![
+        // From 0 to 3, low to high: the manual's Example 11.
+        ("    base_type : array;\n    data_type : bit;\n    bit_width : 4;\n    bit_from : 0;\n    bit_to : 3;\n    downto : false;\n", &["A[0]", "A[1]", "A[2]", "A[3]"]),
+        // From 3, four members, high to low: the manual's Example 12.
+        ("    base_type : array;\n    data_type : bit;\n    bit_width : 4;\n    bit_from : 3;\n    downto : true;\n", &["A[0]", "A[1]", "A[2]", "A[3]"]),
+        // A width alone counts up from 0: the manual's Example 17.
+        (PAIR, &["A[0]", "A[1]"]),
+        // From 7 to 0 with no `downto`: the two ends fix the members.
+        ("    base_type : array;\n    data_type : bit;\n    bit_width : 8;\n    bit_from : 7;\n    bit_to : 0;\n", &["A[0]", "A[4]", "A[7]"]),
+    ];
+    for (kind, members) in &kinds {
+        let cases = outputs(members);
+        let mut body = bus("A", "      bus_type : t;\n      direction : input;\n");
+        for (pin, text) in &cases {
+            body.push_str(&output(pin, text));
+        }
+        read(&bus_library(&bus_type("t", kind), &body), &cases)?;
+    }
+
+    // The type may be defined in the cell itself, and every name may be quoted.
+    let src = bus_library(
+        "",
+        &format!(
+            "    type (\"local\") {{\n      base_type : array;\n      data_type : bit;\n      bit_width : 2;\n    }}\n{}{}{}",
+            bus("\"A\"", "      bus_type : \"local\";\n      direction : input;\n"),
+            output("Y0", "A[0]"),
+            output("Y1", "A[1]")
+        ),
+    );
+    read(&src, &outputs(&["A[0]", "A[1]"]))?;
+
+    // The library's `bus_naming_style` spells each member's name. A member
+    // the grammar cannot write bare, or one that begins with a number, is
+    // written in escaped quotes (the manual's "Pin Names as Function
+    // Arguments").
+    type Styled = (
+        &'static str,
+        &'static [(&'static str, &'static str, &'static str)],
+    );
+    let styles: Vec<Styled> = vec![
+        (
+            "Bus%sPin%d",
+            &[
+                ("Y0", "BusAPin0", "BusAPin0"),
+                ("Y1", r#"\"BusAPin1\""#, "BusAPin1"),
+            ],
+        ),
+        (
+            "%d_of_%s",
+            &[
+                ("Y0", r#"\"0_of_A\""#, "0_of_A"),
+                ("Y1", r#"\"1_of_A\""#, "1_of_A"),
+                ("Y2", r#"\"1:0_of_A\""#, "1:0_of_A"),
+            ],
+        ),
+        (
+            "%s{%d}",
+            &[
+                ("Y0", r#"\"A{0}\""#, "A{0}"),
+                ("Y1", r#"\"A{1}\""#, "A{1}"),
+                ("Y2", r#"\"A{0:1}\""#, "A{0:1}"),
+            ],
+        ),
+    ];
+    for (style, outputs) in &styles {
+        let mut body = bus("A", "      bus_type : t;\n      direction : input;\n");
+        for (pin, text, _) in outputs.iter() {
+            body.push_str(&output(pin, text));
+        }
+        let items = format!("  bus_naming_style : \"{style}\";\n{}", bus_type("t", PAIR));
+        let loaded = load(&bus_library(&items, &body))
+            .map_err(|why| -> Box<dyn Error> { format!("{why}\n{items}{body}").into() })?;
+        let cell = cell_of(&loaded, "c")?;
+        for (pin, text, member) in outputs.iter() {
+            let expr = function(pin_of(cell, pin)?)?;
+            assert_eq!(expr, &Expr::parse(text)?, "{style}: {pin}");
+            assert!(expr.eval(&|name| Some(name == *member)), "{style}: {pin}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_range_of_members_is_one_name_that_must_be_wholly_declared() -> R<()> {
+    // A bus type of the four members 3 to 0: the whole range and any part of
+    // it are declared, and the range is read as written.
+    let src = bus_library(
+        &bus_type("t", WORD4),
+        &format!(
+            "{}{}{}{}",
+            bus("A", "      bus_type : t;\n"),
+            output("Y", "!A[0:3]"),
+            output("Z", "A[3:0]"),
+            output("W", "A[1:2] & A[0]")
+        ),
+    );
+    let loaded = load(&src)?;
+    let cell = cell_of(&loaded, "c")?;
+    assert_eq!(function(pin_of(cell, "Y")?)?, &Expr::parse("!A[0:3]")?);
+    assert_eq!(
+        function(pin_of(cell, "Z")?)?,
+        &Expr::parse(r#"\"A[3:0]\""#)?
+    );
+    // The range is one name, and an assignment is asked for it as written.
+    let whole = function(pin_of(cell, "Y")?)?;
+    assert!(whole.eval(&|name| Some(name != "A[0:3]")));
+    assert!(!whole.eval(&|name| Some(name == "A[0:3]")));
+    // A member of the range is not the range: asked for `A[0:3]`, an
+    // assignment that knows only `A[0]` answers nothing.
+    assert!(whole.eval(&|name| Some(name == "A[0]")));
+    truth_table(function(pin_of(cell, "W")?)?, &["A[1:2]", "A[0]"], |v| {
+        v[0] & v[1]
+    });
+
+    // Members declared apart cover the range that spans them: the bus `Z` of
+    // the manual's Example 18.
+    let src = bus_library(
+        "",
+        &format!(
+            "{}{}{}",
+            bus("Z", "      direction : output;\n      pin (Z[0:1]) { direction : output; }\n      pin (Z[2]) { direction : output; }\n      pin (Z[3]) { direction : output; }\n"),
+            output("Y", "Z[0:3]"),
+            output("W", "Z[1:2]")
+        ),
+    );
+    let loaded = load(&src)?;
+    let cell = cell_of(&loaded, "c")?;
+    assert_eq!(function(pin_of(cell, "Y")?)?, &Expr::parse("Z[0:3]")?);
+    assert_eq!(function(pin_of(cell, "W")?)?, &Expr::parse("Z[1:2]")?);
+
+    // A bus type and a pin group of the same bus together cover a range that
+    // needs them both.
+    let three = "    base_type : array;\n    data_type : bit;\n    bit_width : 3;\n    bit_from : 2;\n    bit_to : 0;\n";
+    let src = bus_library(
+        &bus_type("t", three),
+        &format!(
+            "{}{}",
+            bus(
+                "A",
+                "      bus_type : t;\n      pin (A[3:4]) { direction : input; }\n"
+            ),
+            output("Y", "A[0:4]")
+        ),
+    );
+    let loaded = load(&src)?;
+    let cell = cell_of(&loaded, "c")?;
+    assert_eq!(function(pin_of(cell, "Y")?)?, &Expr::parse("A[0:4]")?);
+    Ok(())
+}
+
+#[test]
+fn styled_ranges_combine_explicit_and_implicit_members() -> R<()> {
+    let items = format!("bus_naming_style : \"%s{{%d}}\";\n{}", bus_type("t", PAIR));
+    let mut pins = bus("A", "bus_type : t; pin (\"A{3:2}\") {} pin (\"A{5}\") {}");
+    pins.push_str(&bundle("D", r#"members ("C{0}", "C{1:2}");"#));
+    let read = |name: &str| {
+        let body = format!("{pins}{}", output("Y", &format!(r#"\"{name}\""#)));
+        load(&bus_library(&items, &body))
+    };
+    for name in ["A{2}", "A{3:0}", "C{2:0}"] {
+        let loaded = read(name)?;
+        truth_table(
+            function(pin_of(cell_of(&loaded, "c")?, "Y")?)?,
+            &[name],
+            |v| v[0],
+        );
+    }
+    assert!(
+        matches!(read("A{3:5}"), Err(LibertyError::UnknownName { text, .. }) if text == "A{3:5}")
+    );
+    Ok(())
+}
+
+#[test]
+fn signed_bus_indices_span_zero() -> R<()> {
+    for kind in [
+        "bit_from : -1; bit_to : 1; bit_width : 3;",
+        "bit_from : 1; bit_width : 3; downto : true;",
+    ] {
+        let items = bus_type("t", kind);
+        let bus = bus("A", "bus_type : t;");
+        for (text, name) in [
+            ("A[0]", "A[0]"),
+            (r#"\"A[-1]\""#, "A[-1]"),
+            ("A[-1:1]", "A[-1:1]"),
+            ("A[1:-1]", "A[1:-1]"),
+        ] {
+            let src = bus_library(&items, &format!("{bus}{}", output("Y", text)));
+            let loaded = load(&src)?;
+            truth_table(
+                function(pin_of(cell_of(&loaded, "c")?, "Y")?)?,
+                &[name],
+                |v| v[0],
+            );
+        }
+        let src = bus_library(&items, &format!("{bus}{}", output("Y", "A[-2]")));
+        assert_eq!(
+            load(&src).unwrap_err(),
+            LibertyError::UnknownName {
+                text: "A[-2]".into(),
+                span: span_of(&src, "A[-2]", 0)?,
+            }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn scalar_declarations_with_range_spellings_are_exact_names() -> R<()> {
+    let args = r#""A[0:3]", IQN"#;
+    for group in [
+        ff(args, "clocked_on : \"1\"; next_state : \"0\";"),
+        latch(args, ""),
+        input(r#""A[0:3]""#),
+        bus(r#""A[0:3]""#, ""),
+        bundle(r#""A[0:3]""#, ""),
+    ] {
+        let src = bus_library("", &format!("{group}{}", output("Y", r#"\"A[0:3]\""#)));
+        let loaded = load(&src)?;
+        assert_eq!(
+            function(pin_of(cell_of(&loaded, "c")?, "Y")?)?,
+            &var("A[0:3]")
+        );
+        let src = bus_library("", &format!("{group}{}", output("Y", r#"\"A[1]\""#)));
+        assert_eq!(
+            load(&src).unwrap_err(),
+            LibertyError::UnknownName {
+                text: "A[1]".into(),
+                span: span_of(&src, "A[1]", 0)?,
+            }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_type_or_style_leaves_only_explicit_members() -> R<()> {
+    for (kind, style, unknown) in [
+        ("bit_width : four;", "%s[%d]", "A[0]"),
+        ("bit_width : four; bit_to : 1;", "%s[%d]", "A[0]"),
+        ("bit_from : first;", "%s[%d]", "A[0]"),
+        ("bit_to : last;", "%s[%d]", "A[0]"),
+        ("bit_to (last);", "%s[%d]", "A[0]"),
+        ("downto : maybe;", "%s[%d]", "A[0]"),
+        (PAIR, "%s?%d", "A?1"),
+        (PAIR, "@%s_%d", "@A_1"),
+        (PAIR, "%d_%s!", "1_A!"),
+    ] {
+        let items = format!("bus_naming_style : \"{style}\";\n{}", bus_type("t", kind));
+        let pins = bus("A", "bus_type : t; pin (A[7:8]) {}");
+        let src = bus_library(&items, &format!("{pins}{}", output("Y", "A[8]")));
+        load(&src)?;
+        let src = bus_library(
+            &items,
+            &format!("{pins}{}", output("Y", &format!(r#"\"{unknown}\""#))),
+        );
+        assert_eq!(
+            load(&src).unwrap_err(),
+            LibertyError::UnknownName {
+                text: unknown.into(),
+                span: span_of(&src, unknown, 0)?,
+            },
+            "{kind} {style}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_member_no_group_declares_is_an_unknown_name_at_its_span() {
+    // A cell beside another that owns the bus `A`, whose members are 0 and 1.
+    let beside_bus = |function: &str| {
+        library(&format!(
+            "{}  cell (d) {{\n{}  }}\n  cell (c) {{\n{}  }}\n",
+            bus_type("t", PAIR),
+            bus("A", "      bus_type : t;\n"),
+            output("Y", function)
+        ))
+    };
+    // A cell with the bundle `D` of the members D0 and D1, and one output.
+    let beside_bundle = |function: &str| {
+        bus_library(
+            "",
+            &format!(
+                "{}{}",
+                bundle("D", "      members (D0, D1);\n      direction : input;\n"),
+                output("Y", function)
+            ),
+        )
+    };
+    let pieces = bus_library(
+        "",
+        &format!(
+            "{}{}",
+            bus(
+                "Z",
+                "      direction : output;\n      pin (Z[0]) { direction : output; }\n      pin (Z[2:3]) { direction : output; }\n"
+            ),
+            output("Y", "Z[0:2]")
+        ),
+    );
+    let unreadable = bus_library(
+        &bus_type("t", "    base_type : array;\n    bit_width : four;\n"),
+        &format!(
+            "{}{}",
+            bus("Z", "      bus_type : t;\n"),
+            output("Y", "Z[1]")
+        ),
+    );
+    let styled = bus_library(
+        &format!("  bus_naming_style : \"%s%d\";\n{}", bus_type("t", PAIR)),
+        &format!(
+            "{}{}",
+            bus("A", "      bus_type : t;\n"),
+            output("Y", "A[0]")
+        ),
+    );
+    // (what is undeclared, the source, the function as it stands in it)
+    let cases: Vec<(&str, String, String)> = vec![
+        (
+            "a member beyond the bus type",
+            beyond("A[2]"),
+            "\"A[2]\"".into(),
+        ),
+        (
+            "a range beyond the bus type",
+            beyond("A[1:2]"),
+            "\"A[1:2]\"".into(),
+        ),
+        (
+            "a range whose members are declared all but one",
+            pieces,
+            "\"Z[0:2]\"".into(),
+        ),
+        (
+            "a bus without a bus_type",
+            bus_library(
+                "",
+                &format!(
+                    "{}{}",
+                    bus("Z", "      pin (\"Z[0]\") { direction : input; }\n"),
+                    output("Y", "Z[1]")
+                ),
+            ),
+            "\"Z[1]\"".into(),
+        ),
+        (
+            "a bus_type that names no type of the library",
+            bus_library(
+                "",
+                &format!(
+                    "{}{}",
+                    bus("Z", "      bus_type : none;\n"),
+                    output("Y", "Z[0]")
+                ),
+            ),
+            "\"Z[0]\"".into(),
+        ),
+        (
+            "a bus_type whose width is not a number",
+            unreadable,
+            "\"Z[1]\"".into(),
+        ),
+        (
+            "a member number with a leading zero",
+            beyond("A[01]"),
+            "\"A[01]\"".into(),
+        ),
+        (
+            "a range without an end in reach",
+            beyond("A[0:18446744073709551615]"),
+            "\"A[0:18446744073709551615]\"".into(),
+        ),
+        (
+            "a range too large to be a number",
+            beyond("A[0:99999999999999999999]"),
+            "\"A[0:99999999999999999999]\"".into(),
+        ),
+        (
+            "a bus_naming_style the manual does not allow",
+            styled,
+            "\"A[0]\"".into(),
+        ),
+        (
+            "a member of another cell's bus",
+            beside_bus("A[0]"),
+            "\"A[0]\"".into(),
+        ),
+        ("a bus of another cell", beside_bus("A"), "\"A\"".into()),
+        (
+            "a bundle member that is not listed",
+            beside_bundle("D2"),
+            "\"D2\"".into(),
+        ),
+        (
+            "a bundle that no group declares",
+            bus_library("", &output("Y", "D")),
+            "\"D\"".into(),
+        ),
+    ];
+
+    let mut seen = std::collections::BTreeSet::new();
+    for (name, src, quoted) in &cases {
+        assert!(seen.insert(*name), "two cases named {name:?}");
+        let got = load(src)
+            .err()
+            .unwrap_or_else(|| panic!("{name}: loaded\n{src}"));
+        let at = quoted.len() - 2;
+        assert_eq!(
+            got,
+            LibertyError::UnknownName {
+                text: quoted[1..=at].to_owned(),
+                span: self::quoted(src, quoted, 0, 0..at).unwrap(),
+            },
+            "{name}:\n{src}"
+        );
+    }
+    assert_eq!(cases.len(), 14, "every case above ran");
+}
+
+#[test]
+fn an_undeclared_member_displays_like_a_compiler_diagnostic() -> R<()> {
+    let src = beyond("A[2]");
+    let error = load(&src).expect_err("the bus has the members 0 and 1 only");
+    let at = quoted(&src, "\"A[2]\"", 0, 0..4)?;
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "{}: \"A[2]\" names no pin or state variable of the cell",
+            at.start
+        )
+    );
+    assert_eq!(error.span(), at);
+    assert!(std::error::Error::source(&error).is_none());
     Ok(())
 }
