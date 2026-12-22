@@ -96,6 +96,54 @@ fn a_rooted_tree_adds_pin_capacitances_at_their_nodes() {
 }
 
 #[test]
+fn public_elmore_matches_equivalent_node_spellings() {
+    // The 1 kΩ wire charges half the 2 fF coupling plus the 2 fF receiver pin.
+    for (connection, coupling, resistor, driver, pin) in [
+        ("u2:A", "u1:ZN u2:A", "u1:ZN u2:A", "u1:ZN", "u2:A"),
+        ("u2:A", r"u1:ZN u\2:A", "u1:ZN u2:A", "u1:ZN", "u2:A"),
+        (r"u\2:A", "u2:A u1:ZN", r"u\1:ZN u2:A", r"u1:Z\N", r"u2:\A"),
+    ] {
+        let body = format!(
+            "{HEADER}*D_NET n 2\n*CONN\n*I u1:ZN O\n*I {connection} I\n\
+             *CAP\n1 {coupling} 2\n*RES\n1 {resistor} 1\n*END"
+        );
+        let net = &parse(&body).unwrap().nets[0];
+        let delays = net.elmore_delays_from_ps(driver, &[(pin, 2.)]).unwrap();
+        assert_eq!(delays[connection], 3., "{coupling}");
+        assert_eq!(net.elmore_delays_ps().unwrap()[connection], 1.);
+    }
+}
+
+#[test]
+fn public_elmore_uses_the_files_pin_and_bus_delimiters() {
+    let header = HEADER
+        .replace("*DELIMITER :", "*DELIMITER .")
+        .replace("[ ]", "< >");
+    // A bus bit, a name with literal angle brackets, and a name with a
+    // literal dot are three different leaves. Each wire has 1 kΩ resistance.
+    let body = r"*D_NET n 6
+*CONN
+*P src I
+*I u.A<1> I
+*I u.A\<1\> I
+*P u\.A<1> O
+*CAP
+1 u.A<01> 1
+2 u.A\<1\> 2
+3 u\.A<1> 3
+*RES
+1 src u.A<1> 1
+2 src u.A\<1\> 1
+3 src u\.A<1> 1
+*END";
+    let net = &parse(&format!("{header}{body}")).unwrap().nets[0];
+    let delays = net.elmore_delays_ps().unwrap();
+    assert_eq!(delays["u.A<1>"], 1.);
+    assert_eq!(delays[r"u.A\<1\>"], 2.);
+    assert_eq!(delays[r"u\.A<1>"], 3.);
+}
+
+#[test]
 fn unit_headers_convert_quantities_once() {
     let header = HEADER
         .replace("1 PS", "2 NS")

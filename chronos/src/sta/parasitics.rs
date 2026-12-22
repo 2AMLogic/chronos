@@ -11,7 +11,8 @@ use std::fmt;
 
 use crate::graph::{EdgeKind, TimingGraph};
 use crate::netlist::{bit_name, NetId, Netlist, Terminal};
-use crate::spef::{Connection, ConnectionKind, Header, Spef, TreeError};
+use crate::spef::names::unescaped;
+use crate::spef::{Connection, ConnectionKind, Header, NameDelimiters, Spef, TreeError};
 
 /// What the `*D_NET` blocks of a SPEF file give the analysis.
 pub(super) struct Annotation {
@@ -115,7 +116,7 @@ pub(super) fn annotate(
 
         let driver = bit.driver.map(node).transpose()?;
         let delays = block
-            .elmore_delays_by(driver, &pin_caps, |name| names.rc_node(name))
+            .elmore_delays(driver, &pin_caps, names.delimiters)
             .map_err(|error| AnnotationError::NotATree { net: net(), error })?;
         for &load in &bit.loads {
             let (Some(&delay), Some(&vertex)) = (delays.get(node(load)?), vertices.get(&load))
@@ -133,18 +134,9 @@ pub(super) fn annotate(
     Ok(annotation)
 }
 
-/// A bus select is separate from literal delimiters in an identifier.
-type BitName<'a> = (Cow<'a, str>, Option<i64>);
-
-#[derive(PartialEq, Eq, Hash)]
-struct RcNode<'a> {
-    owner: Option<BitName<'a>>,
-    node: BitName<'a>,
-}
-
 /// The names of a netlist as a SPEF file with one header spells them.
 struct Names<'a> {
-    header: &'a Header,
+    delimiters: NameDelimiters,
     netlist: &'a Netlist<'a>,
     /// Each net bit by its Verilog spelling.
     nets: HashMap<&'a str, NetId>,
@@ -153,9 +145,9 @@ struct Names<'a> {
 }
 
 impl<'a> Names<'a> {
-    fn of(netlist: &'a Netlist<'_>, header: &'a Header) -> Self {
+    fn of(netlist: &'a Netlist<'_>, header: &Header) -> Self {
         Self {
-            header,
+            delimiters: header.into(),
             netlist,
             nets: netlist
                 .nets
@@ -174,7 +166,7 @@ impl<'a> Names<'a> {
 
     /// The net bit a net or a port of the file names.
     fn net(&self, name: &str) -> Option<NetId> {
-        let (identifier, index) = self.bit(name)?;
+        let (identifier, index) = self.delimiters.bit(name)?;
         self.nets
             .get(bit_name(&identifier, index).as_str())
             .copied()
@@ -188,10 +180,10 @@ impl<'a> Names<'a> {
                 self.netlist.nets[id.0].port.map(|_| Terminal::Port(id))
             }
             ConnectionKind::InstancePin => {
-                let (instance, pin) = self.split_pin(&connection.node)?;
+                let (instance, pin) = self.delimiters.split_pin(&connection.node)?;
                 let &instance = self.instances.get(unescaped(instance)?.as_ref())?;
                 // A library names a member of a bus with square brackets.
-                let pin = match self.bit(pin)? {
+                let pin = match self.delimiters.bit(pin)? {
                     (identifier, Some(index)) => Cow::Owned(format!("{identifier}[{index}]")),
                     (identifier, None) => identifier,
                 };
@@ -203,87 +195,6 @@ impl<'a> Names<'a> {
             }
         }
     }
-
-    /// Identify a connection or internal RC node with the same delimiter and
-    /// escape rules as netlist matching. Keep malformed names distinct by
-    /// their original spelling.
-    fn rc_node<'n>(&self, name: &'n str) -> Result<RcNode<'n>, &'n str> {
-        let (owner, node) = match self.split_pin(name) {
-            Some((owner, node)) => (Some(self.bit(owner).ok_or(name)?), node),
-            None => (None, name),
-        };
-        Ok(RcNode {
-            owner,
-            node: self.bit(node).ok_or(name)?,
-        })
-    }
-
-    /// The identifier and, for a bit of a bus, the index that `name` spells.
-    /// `None` for a name that is empty or ends in a lone backslash.
-    fn bit<'n>(&self, name: &'n str) -> Option<BitName<'n>> {
-        match self.indexed(name) {
-            Some((stem, index)) => Some((unescaped(stem)?, Some(index))),
-            None => Some((unescaped(name)?, None)),
-        }
-    }
-
-    /// What comes before the index of a name that ends in one, and the
-    /// index: a decimal number between the bus delimiters of the header,
-    /// neither of them behind a backslash.
-    fn indexed<'n>(&self, name: &'n str) -> Option<(&'n str, i64)> {
-        let (open, close) = self.header.bus_delimiter;
-        let body = match close {
-            Some(close) => name
-                .strip_suffix(close)
-                .filter(|body| !ends_escaped(body))?,
-            None => name,
-        };
-        let digits = body.bytes().rev().take_while(u8::is_ascii_digit).count();
-        let unsigned = body.len() - digits;
-        let start = unsigned - usize::from(body[..unsigned].ends_with('-'));
-        let stem = body[..start]
-            .strip_suffix(open)
-            .filter(|stem| !ends_escaped(stem))?;
-        Some((stem, body[start..].parse().ok()?))
-    }
-
-    /// The instance and the pin either side of the last pin delimiter of
-    /// `name` that no backslash escapes.
-    fn split_pin<'n>(&self, name: &'n str) -> Option<(&'n str, &'n str)> {
-        let mut at = None;
-        let mut escaped = false;
-        for (offset, c) in name.char_indices() {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == self.header.delimiter {
-                at = Some(offset);
-            }
-        }
-        let at = at?;
-        Some((&name[..at], &name[at + self.header.delimiter.len_utf8()..]))
-    }
-}
-
-/// Whether `text` ends in a backslash that escapes what follows it: an odd
-/// number of them.
-fn ends_escaped(text: &str) -> bool {
-    text.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
-}
-
-/// `name` without the backslashes that escape its characters. `None` for a
-/// name that is empty or ends in a lone backslash.
-fn unescaped(name: &str) -> Option<Cow<'_, str>> {
-    if !name.contains('\\') {
-        return (!name.is_empty()).then_some(Cow::Borrowed(name));
-    }
-    let mut plain = String::with_capacity(name.len());
-    let mut chars = name.chars();
-    while let Some(c) = chars.next() {
-        plain.push(if c == '\\' { chars.next()? } else { c });
-    }
-    Some(Cow::Owned(plain))
 }
 
 /// Why a SPEF file does not annotate a netlist. `net` is the name of the

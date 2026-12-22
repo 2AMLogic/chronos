@@ -5,9 +5,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::hash::Hash;
 
-use super::{Connection, ConnectionKind, Direction, Net};
+use super::{Connection, ConnectionKind, Direction, NameDelimiters, Net};
 
 const OHM_FF_TO_PS: f64 = 1e-3;
 
@@ -61,7 +60,9 @@ impl Net {
     /// states for it. Each entry of `pin_caps_ff` adds a capacitance in fF at
     /// the node it names, beside the extracted capacitance there: the
     /// capacitance of a pin, which `*CAP` records do not hold. Couplings are
-    /// grounded as for [`Net::elmore_delays_ps`].
+    /// grounded as for [`Net::elmore_delays_ps`]. All node references use the
+    /// net’s SPEF delimiters and backslash escapes. Result keys retain the
+    /// spellings from `*CONN`.
     ///
     /// # Errors
     ///
@@ -74,46 +75,53 @@ impl Net {
         driver: &str,
         pin_caps_ff: &[(&str, f64)],
     ) -> Result<BTreeMap<String, f64>, TreeError> {
-        self.elmore_delays_by(Some(driver), pin_caps_ff, |name| name)
+        self.elmore_delays(Some(driver), pin_caps_ff, self.delimiters)
     }
 
-    /// Match all RC endpoints by the supplied key and keep connection
+    /// Match all RC endpoints with the supplied delimiters and keep connection
     /// spellings in the result. With no driver, validate the network only.
-    pub(crate) fn elmore_delays_by<'a, K: Eq + Hash>(
+    pub(crate) fn elmore_delays<'a>(
         &'a self,
         driver: Option<&str>,
         pin_caps_ff: &[(&'a str, f64)],
-        node_key: impl Fn(&'a str) -> K,
+        delimiters: NameDelimiters,
     ) -> Result<BTreeMap<String, f64>, TreeError> {
         let mut ids = HashMap::new();
         let mut names = Vec::new();
-        let mut intern = |name| {
-            *ids.entry(node_key(name)).or_insert_with(|| {
+        let mut intern = |ids: &mut HashMap<_, _>, name: &'a str| {
+            ids.entry(delimiters.rc_node(name)).or_insert_with(|| {
                 names.push(name);
                 names.len() - 1
-            })
+            });
         };
-        let mut root = None;
         for pin in &self.connections {
-            let id = intern(pin.node.as_str());
-            if driver == Some(pin.node.as_str()) {
-                root = Some(id);
-            }
+            intern(&mut ids, &pin.node);
         }
+        // Look up the driver before adding internal nodes: only a connection
+        // may drive. For validation alone any node can root a nonempty tree.
+        let root = match driver {
+            Some(name) => *ids
+                .get(&delimiters.rc_node(name))
+                .ok_or(TreeError::MissingDriver)?,
+            None => 0,
+        };
         for res in &self.resistors {
-            intern(&res.from);
-            intern(&res.to);
+            intern(&mut ids, &res.from);
+            intern(&mut ids, &res.to);
         }
         for cap in &self.capacitors {
             if cap.other.is_none() {
-                intern(&cap.node);
+                intern(&mut ids, &cap.node);
             }
         }
         for (node, _) in pin_caps_ff {
-            intern(node);
+            intern(&mut ids, node);
         }
 
-        let node_id = |name| ids[&node_key(name)];
+        if names.is_empty() {
+            return Err(TreeError::MissingDriver);
+        }
+        let node_id = |name| ids[&delimiters.rc_node(name)];
         let mut edges = vec![Vec::new(); names.len()];
         for (id, res) in self.resistors.iter().enumerate() {
             let from = node_id(&res.from);
@@ -121,17 +129,13 @@ impl Net {
             edges[from].push((to, res.ohms, id));
             edges[to].push((from, res.ohms, id));
         }
-        // Connectedness and cycles are independent of the traversal root.
-        if driver.is_none() && !names.is_empty() {
-            root = Some(0);
-        }
-        let root = root.ok_or(TreeError::MissingDriver)?;
+
         let order = tree_order(root, &names, &edges)?;
         let mut downstream = vec![0.; names.len()];
         for cap in &self.capacitors {
             if let Some(other) = &cap.other {
-                let local = ids.get(&node_key(&cap.node)).copied();
-                match (local, ids.get(&node_key(other)).copied()) {
+                let local = ids.get(&delimiters.rc_node(&cap.node)).copied();
+                match (local, ids.get(&delimiters.rc_node(other)).copied()) {
                     (Some(a), Some(b)) => {
                         downstream[a] += cap.cap_ff / 2.;
                         downstream[b] += cap.cap_ff / 2.;
