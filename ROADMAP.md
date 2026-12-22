@@ -11,7 +11,8 @@ ngspice, run as external black-box programs, with none of their code in this
 repository ([`README.md` §Correctness](README.md#correctness),
 [`CONTRIBUTING.md`](CONTRIBUTING.md)).
 
-Status as of 2026-12-21, `main` @ `b807561`. This file orders the work. It is
+Initial status as of 2026-12-21, `main` @ `b807561`, with SDC progress
+updated for #84. This file orders the work. It is
 not the evidence: that is the code and tests under [`chronos/`](chronos/) and
 [`chronos-harness/`](chronos-harness/), the fixtures under
 [`fixtures/`](fixtures/README.md), and the merged pull requests cited below.
@@ -41,11 +42,11 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    [`chronos-harness/tests/combinational_sta.rs`](chronos-harness/tests/combinational_sta.rs)).
    Recovery and removal checks are refused with an error, not analyzed
    ([`chronos/src/sta.rs`](chronos/src/sta.rs)).
-4. **SDC: read, not yet evaluated.** `chronos::sdc` parses clocks, I/O delays,
-   transitions, loads and the timing exceptions into a typed model (#39, #56).
-   `chronos::sta` does not consume that model: it takes programmatic
-   `TimingConstraints`, and the fixture tests transcribe each `.sdc` by hand.
-   Applying exceptions during propagation was explicitly out of scope of #56.
+4. **SDC drives fixture timing.** The three fixtures use
+   `TimingConstraints::try_from` to analyze the clocks, I/O delays, transitions
+   and loads in their committed `.sdc` files. Conversion returns a typed error
+   for constraints the analysis cannot represent, including all four timing
+   exception commands (#39, #56, #84).
 5. **SPEF: read, not yet in the analysis.** `chronos::spef` parses `*D_NET`
    blocks and computes Elmore tree delays (#41, #52). In `chronos::sta` a net
    is still one lumped capacitance that delays nothing
@@ -67,14 +68,8 @@ Also true on `main`:
 
 ## Now
 
-The tracker has no open work item as of this date (the one open issue, #22, is
-an automated digest). What follows is the unfinished remainder of plan steps
-already begun, in plan order. None has an issue yet, and the repository does
-not rank them against each other (see the open questions).
+The remaining work on plan steps already begun is listed in plan order.
 
-- **Drive the analysis from SDC text** (plan steps 3 and 4): build the
-  constraints of `chronos::sta` from a parsed `chronos::sdc` model, so the
-  fixtures run from their `.sdc` files instead of a hand transcription.
 - **Evaluate timing exceptions** (plan step 4): apply `set_false_path`,
   `set_multicycle_path`, `set_max_delay` and `set_min_delay` during
   propagation, where the model leaves overlap resolution "to the analysis"
@@ -131,7 +126,7 @@ Only what the repository already rules out
 
 ## Open direction questions
 
-1. The tracker is empty and three plan steps are partly done. Which comes first: driving `chronos::sta` from parsed SDC, evaluating timing exceptions, or using SPEF parasitics in the analysis?
+1. Should evaluating timing exceptions or using SPEF parasitics in the analysis come first?
 2. Should the cell characterizer (plan step 6) wait until plan steps 3 to 5 are complete, or start in parallel now, and is there an agreed interface to capsaicin for batched SPICE runs that this repository should link to?
 3. In-process multi-corner STA is the first reason the README gives for building chronos, but the plan has no step for it. Where does it sit in the order, and what is its acceptance test?
 4. Should the engine crate own the JSON report schema and a command-line binary (the crate is categorised `command-line-utilities` but has no binary), or does the schema stay in `chronos-harness`?

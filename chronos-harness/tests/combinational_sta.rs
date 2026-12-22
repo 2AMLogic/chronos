@@ -1,5 +1,5 @@
-//! The fixtures through `chronos::sta`: the constraints of each fixture's
-//! `.sdc` transcribed into `TimingConstraints`, the analysis converted into a
+//! The fixtures through `chronos::sta`: each fixture's SDC file parsed
+//! against its linked netlist, the analysis converted into a
 //! `TimingReport` and compared with the `golden.json` next to the fixture.
 //! The endpoint times, the slack totals and the path identities asserted
 //! below are the hand-derived values of each fixture's `README.md`.
@@ -8,16 +8,13 @@
 //! the golden report in between: with the text the oracle printed for each
 //! fixture, and with a live run of it when the `sta` executable is installed.
 
-use std::collections::BTreeMap;
 use std::error::Error;
 
 use chronos::graph::build;
 use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse};
-use chronos::sta::{
-    self, Analysis, Clock, ClockPropagation, InputConstraint, OutputConstraint, Path,
-    TimingConstraints, TimingResult,
-};
+use chronos::sdc;
+use chronos::sta::{self, Analysis, Path, TimingConstraints, TimingResult};
 use chronos_harness::compare::{compare, Tolerance};
 use chronos_harness::fixtures::{self, Fixture};
 use chronos_harness::opensta::{parse_report, OpenSta, StaRun};
@@ -42,7 +39,6 @@ fn golden(fixture: &Fixture) -> R<TimingReport> {
 /// The analysis of `fixture` under the constraints of its `.sdc`, and the
 /// report made of it.
 fn analyze(fixture: &Fixture) -> R<(TimingResult, TimingReport)> {
-    let constraints = constraints(fixture);
     let library = library()?;
     let source = std::fs::read_to_string(fixture.verilog())?;
     let design = parse(&source)?;
@@ -50,121 +46,13 @@ fn analyze(fixture: &Fixture) -> R<(TimingResult, TimingReport)> {
         .module(fixture.top())
         .ok_or("the fixture is missing its module")?;
     let netlist = link(module, &library)?;
+    let source = std::fs::read_to_string(fixture.sdc())?;
+    let parsed = sdc::parse(&source, &netlist, &library)?;
+    let constraints = TimingConstraints::try_from(&parsed)?;
     let graph = build(&netlist)?;
     let result = sta::analyze(&netlist, &graph, &constraints)?;
     let report = TimingReport::from_sta(&netlist.module, &constraints, &result);
     Ok((result, report))
-}
-
-/// The constraints of `fixture`'s `.sdc`, transcribed for `chronos::sta`.
-fn constraints(fixture: &Fixture) -> TimingConstraints {
-    match fixture.name {
-        "inv_chain" => TimingConstraints {
-            clocks: vclk(),
-            inputs: [("in1".to_owned(), input(50.0))].into(),
-            outputs: [(
-                "out1".to_owned(),
-                OutputConstraint {
-                    clock: "vclk".to_owned(),
-                    delay_min: 30.0,
-                    delay_max: 50.0,
-                    pin_load: 10.0,
-                },
-            )]
-            .into(),
-            wire_caps: [
-                ("n1".to_owned(), 4.0),
-                ("n2".to_owned(), 4.0),
-                ("n3".to_owned(), 4.0),
-                ("out1".to_owned(), 4.0),
-            ]
-            .into(),
-        },
-        "comb_mux_adder" => TimingConstraints {
-            clocks: vclk(),
-            inputs: [
-                ("a".to_owned(), input(20.0)),
-                ("b".to_owned(), input(30.0)),
-                ("sel".to_owned(), input(40.0)),
-                ("ci".to_owned(), input(10.0)),
-            ]
-            .into(),
-            outputs: [
-                ("sum".to_owned(), output(8.0)),
-                ("cout".to_owned(), output(6.0)),
-            ]
-            .into(),
-            wire_caps: BTreeMap::new(),
-        },
-        "reg_to_reg" => TimingConstraints {
-            clocks: [(
-                "clk".to_owned(),
-                Clock {
-                    period: 100.0,
-                    waveform: vec![0.0, 50.0],
-                    propagation: ClockPropagation::Propagated,
-                    sources: vec!["clk".to_owned()],
-                },
-            )]
-            .into(),
-            inputs: [
-                ("clk".to_owned(), input(0.0)),
-                ("din".to_owned(), input(50.0)),
-            ]
-            .into(),
-            outputs: [(
-                "dout".to_owned(),
-                OutputConstraint {
-                    clock: "clk".to_owned(),
-                    delay_min: 20.0,
-                    delay_max: 10.0,
-                    pin_load: 10.0,
-                },
-            )]
-            .into(),
-            wire_caps: [
-                ("clk1".to_owned(), 3.0),
-                ("clk2".to_owned(), 9.0),
-                ("q1".to_owned(), 2.0),
-                ("n1".to_owned(), 2.0),
-                ("n2".to_owned(), 3.0),
-                ("dout".to_owned(), 2.0),
-            ]
-            .into(),
-        },
-        other => panic!("no transcribed constraints for {other}"),
-    }
-}
-
-fn vclk() -> BTreeMap<String, Clock> {
-    [(
-        "vclk".to_owned(),
-        Clock {
-            period: 100.0,
-            waveform: vec![0.0, 50.0],
-            propagation: ClockPropagation::Ideal,
-            sources: Vec::new(),
-        },
-    )]
-    .into()
-}
-
-fn input(arrival: f64) -> InputConstraint {
-    InputConstraint {
-        arrival_min: arrival,
-        arrival_max: arrival,
-        transition_rise: 20.0,
-        transition_fall: 20.0,
-    }
-}
-
-fn output(pin_load: f64) -> OutputConstraint {
-    OutputConstraint {
-        clock: "vclk".to_owned(),
-        delay_min: 20.0,
-        delay_max: 60.0,
-        pin_load,
-    }
 }
 
 #[track_caller]

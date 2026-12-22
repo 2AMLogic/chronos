@@ -9,9 +9,9 @@
 //! combinational loop detection, [`sdc`], the SDC constraint reader and the
 //! typed constraint model it builds, [`spef`], the parasitic RC net reader
 //! and Elmore tree delay calculator, and [`sta`], the static timing analysis
-//! of a netlist under programmatic constraints, with register-to-register
-//! setup and hold checks on ideal or propagated clocks. Recovery and removal
-//! checks are not analyzed. The analysis matches all three fixtures
+//! of a netlist under parsed SDC or programmatic constraints, with
+//! register-to-register setup and hold checks on ideal or propagated clocks.
+//! Recovery and removal checks are not analyzed. The analysis matches all three fixtures
 //! (`inv_chain`, `comb_mux_adder`, `reg_to_reg`).
 
 mod cursor;
