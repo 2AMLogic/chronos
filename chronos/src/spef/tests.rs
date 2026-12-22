@@ -2,6 +2,7 @@ use super::*;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
 const HEADER: &str = r#"*SPEF "IEEE 1481-1999"
 *DESIGN "chip"
@@ -545,10 +546,22 @@ fn dense_moments(circuit: &Circuit) -> (Vec<f64>, Vec<f64>) {
     )
 }
 
-fn ngspice_on_path(caller: &Path, search_path: &OsStr) -> Option<PathBuf> {
-    std::env::split_paths(search_path)
-        .map(|dir| caller.join(dir).join("ngspice"))
-        .find(|path| path.is_file())
+fn ngspice_on_path(caller: &Path, search_path: &OsStr) -> Option<(PathBuf, Output)> {
+    use std::io::ErrorKind::{NotFound, PermissionDenied};
+
+    let name = format!("ngspice{}", std::env::consts::EXE_SUFFIX);
+    for dir in std::env::split_paths(search_path) {
+        let path = caller.join(dir).join(&name);
+        if !path.is_file() {
+            continue;
+        }
+        match Command::new(&path).arg("--version").output() {
+            Ok(version) => return Some((path, version)),
+            Err(err) if matches!(err.kind(), PermissionDenied | NotFound) => continue,
+            Err(err) => panic!("could not run {}: {err}", path.display()),
+        }
+    }
+    None
 }
 
 struct ScratchDir(PathBuf);
@@ -574,18 +587,27 @@ impl Drop for ScratchDir {
     }
 }
 
+#[cfg(unix)]
 #[test]
-fn ngspice_lookup_resolves_a_relative_path_entry() {
+fn ngspice_lookup_skips_non_executables_and_resolves_relative_entries() {
+    use std::os::unix::fs::PermissionsExt;
+
     let dir = ScratchDir::new_in(&std::env::temp_dir());
     let caller = dir.0.canonicalize().unwrap();
+    let shadow = caller.join("ngspice");
+    fs::write(&shadow, "").unwrap();
+    fs::set_permissions(&shadow, fs::Permissions::from_mode(0o644)).unwrap();
+    let search_path = std::env::join_paths([".", "bin"]).unwrap();
+    assert!(ngspice_on_path(&caller, &search_path).is_none());
+
     let bin = caller.join("bin");
     fs::create_dir(&bin).unwrap();
     let executable = bin.join("ngspice");
-    fs::write(&executable, "").unwrap();
-    assert_eq!(
-        ngspice_on_path(&caller, OsStr::new("bin")),
-        Some(executable)
-    );
+    fs::write(&executable, "#!/bin/sh\necho \"$1\"\n").unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    let (found, version) = ngspice_on_path(&caller, &search_path).unwrap();
+    assert_eq!(found, executable);
+    assert_eq!(version.stdout, b"--version\n");
 }
 
 #[test]
@@ -639,7 +661,7 @@ fn deck(name: &str, circuit: &Circuit, elmore_ps: f64) -> String {
 
 fn run_ngspice(ngspice: &Path, dir: &Path, file: &str, deck: &str) -> String {
     fs::write(dir.join(file), deck).unwrap();
-    let output = std::process::Command::new(ngspice)
+    let output = Command::new(ngspice)
         .arg("-b")
         .arg(file)
         .current_dir(dir)
@@ -875,16 +897,13 @@ fn a_ladder_of_100_000_nodes_needs_no_recursion() {
 #[test]
 fn ngspice_step_responses_stay_within_the_stated_bounds() {
     let caller = std::env::current_dir().unwrap();
-    let Some(ngspice) = std::env::var_os("PATH").and_then(|path| ngspice_on_path(&caller, &path))
+    let Some((ngspice, version)) =
+        std::env::var_os("PATH").and_then(|path| ngspice_on_path(&caller, &path))
     else {
         println!("skipping: ngspice is not on PATH, so the estimates were not compared with a simulated step response");
         return;
     };
     let dir = ScratchDir::new_in(&std::env::temp_dir());
-    let version = std::process::Command::new(&ngspice)
-        .arg("--version")
-        .output()
-        .unwrap();
     let banner = String::from_utf8_lossy(&version.stdout);
     println!(
         "{}",

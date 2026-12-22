@@ -56,8 +56,8 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    estimates are poor. In `chronos::sta` a net is still one lumped
    capacitance that delays nothing
    ([`chronos/src/sta.rs`](chronos/src/sta.rs)). SDF emission is not started.
-6. **Batched `.lib` cell characterizer: not started.** No code in the tree
-   invokes a SPICE simulator.
+6. **Batched `.lib` cell characterizer: not started.** The SPEF tests invoke
+   ngspice to measure RC step responses.
 
 Also true on `main`:
 

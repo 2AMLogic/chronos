@@ -132,8 +132,8 @@ impl Net {
     /// `spef::tests::ngspice_step_responses_stay_within_the_stated_bounds`, which
     /// asserts 25 % for the delay and 80 % for the slew at every load of its first
     /// four nets. Reproduce with `cargo test -p chronos --lib spef::tests::ngspice
-    /// -- --nocapture`. Each net is one nominal circuit, without a corner, and the
-    /// comparison does not depend on the host.
+    /// -- --nocapture`. Each net is one nominal circuit, without a corner. The
+    /// measurements were reproduced on an x86-64 Intel Xeon Platinum 8488C.
     ///
     /// # Errors
     ///
