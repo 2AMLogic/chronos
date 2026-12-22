@@ -62,15 +62,10 @@ fn main() -> ExitCode {
             .verilog(fixture.verilog())
             .sdc(fixture.sdc());
         if raw {
-            let scratch =
-                std::env::temp_dir().join(format!("chronos-harness-example-{}.tcl", fixture.name));
-            std::fs::write(&scratch, run.command_file()).unwrap();
-            let status = std::process::Command::new(std::path::absolute(sta.path()).unwrap())
-                .args(["-no_init", "-no_splash", "-exit"])
-                .arg(&scratch)
-                .status()
-                .unwrap();
-            let _ = std::fs::remove_file(&scratch);
+            let status = sta.run_raw(&run).unwrap_or_else(|e| {
+                eprintln!("{}: {e}", fixture.name);
+                std::process::exit(1);
+            });
             if !status.success() {
                 return ExitCode::FAILURE;
             }

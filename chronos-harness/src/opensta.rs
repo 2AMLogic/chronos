@@ -2,10 +2,12 @@
 //!
 //! [`OpenSta::report`] writes a small Tcl command file, runs the `sta`
 //! executable on it as a separate process, and parses the text report it
-//! prints into a [`TimingReport`]. The adapter depends only on the program's
-//! documented command line and report text: nothing of the tool is linked,
-//! embedded or vendored, and its licence splash is switched off so that no
-//! tool text reaches the output. Tested with OpenSTA 3.1.0.
+//! prints into a [`TimingReport`]. [`OpenSta::run_raw`] runs the same command
+//! file and lets what the program prints pass through unchanged. The adapter
+//! depends only on the program's documented command line and report text:
+//! nothing of the tool is linked, embedded or vendored, and its licence
+//! splash is switched off so that no tool text reaches the output. Tested
+//! with OpenSTA 3.1.0.
 //!
 //! [`TimingReport`]: crate::report::TimingReport
 
@@ -266,25 +268,7 @@ impl OpenSta {
     /// Times the run and parses the report. Relative input and executable
     /// paths are resolved from the caller's working directory.
     pub fn report(&self, run: &StaRun) -> Result<OracleOutput, OracleError> {
-        let caller_dir = std::env::current_dir()?;
-        let scratch = caller_dir.join(std::env::temp_dir()).join(format!(
-            "chronos-harness-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        fs::create_dir_all(&scratch)?;
-        let command_file = scratch.join("report.tcl");
-        let started = fs::write(&command_file, run.command_file_from(&caller_dir)).and_then(|()| {
-            Command::new(caller_dir.join(&self.bin))
-                .args(["-no_init", "-no_splash", "-exit"])
-                .arg(&command_file)
-                .current_dir(&caller_dir)
-                .output()
-        });
-        let _ = fs::remove_dir_all(&scratch);
-        let output = started?;
+        let output = self.with_command_file(run, Command::output)?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
         if !output.status.success() {
@@ -307,6 +291,48 @@ impl OpenSta {
             errors,
             warnings,
         })
+    }
+
+    /// Runs the same command file as [`Self::report`] and returns the exit
+    /// status of the program, which alone says whether the run succeeded.
+    /// What the program prints is not captured: its stdout and stderr are
+    /// this process's own, so that its text can be taken down as it came,
+    /// as the captured reports were. Paths resolve as for [`Self::report`].
+    pub fn run_raw(&self, run: &StaRun) -> Result<ExitStatus, OracleError> {
+        self.with_command_file(run, Command::status)
+    }
+
+    /// Writes the command file of `run` into a scratch directory of this
+    /// invocation, has `start` run `sta` on it from the caller's working
+    /// directory, and removes the directory again once the program has
+    /// exited, however it fared. Two runs of one fixture that overlap in
+    /// time thereby read two command files, and neither takes the other's
+    /// away.
+    fn with_command_file<T>(
+        &self,
+        run: &StaRun,
+        start: impl FnOnce(&mut Command) -> io::Result<T>,
+    ) -> Result<T, OracleError> {
+        let caller_dir = std::env::current_dir()?;
+        let scratch = caller_dir.join(std::env::temp_dir()).join(format!(
+            "chronos-harness-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::create_dir_all(&scratch)?;
+        let command_file = scratch.join("report.tcl");
+        let done = fs::write(&command_file, run.command_file_from(&caller_dir)).and_then(|()| {
+            start(
+                Command::new(caller_dir.join(&self.bin))
+                    .args(["-no_init", "-no_splash", "-exit"])
+                    .arg(&command_file)
+                    .current_dir(&caller_dir),
+            )
+        });
+        let _ = fs::remove_dir_all(&scratch);
+        Ok(done?)
     }
 }
 

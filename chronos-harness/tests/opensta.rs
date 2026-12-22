@@ -1010,6 +1010,184 @@ fn a_stand_in_report_retries_only_a_busy_executable() {
     );
 }
 
+/// Environment variable that makes the test below run as one capture, in a
+/// copy of this test binary that the test spawned: its value is the
+/// directory of the stand-in.
+#[cfg(unix)]
+const RAW_CAPTURE: &str = "CHRONOS_HARNESS_RAW_CAPTURE";
+
+/// Environment variable that marks the capture whose program holds its
+/// command file unread until the other capture is over.
+#[cfg(unix)]
+const RAW_CAPTURE_WAITS: &str = "CHRONOS_HARNESS_RAW_CAPTURE_WAITS";
+
+/// A stand-in for a raw capture. When [`RAW_CAPTURE_WAITS`] is set, it says
+/// that it has started and reads the command file it was given (`$4`) only
+/// once `go` is in `dir`. It checks that every input its command file names
+/// can be read, prints the file's text on stdout and its path on both
+/// streams.
+#[cfg(unix)]
+fn raw_stand_in(dir: &Path) -> String {
+    format!(
+        r#"#!/bin/sh
+set -eu
+if [ -n "${{CHRONOS_HARNESS_RAW_CAPTURE_WAITS:-}}" ]; then
+    echo started >> '{dir}/started'
+    waited=0
+    while [ ! -e '{dir}/go' ]; do
+        if [ "$waited" -eq 3000 ]; then
+            echo 'the other capture never ended' >&2
+            exit 5
+        fi
+        sleep 0.01
+        waited=$((waited + 1))
+    done
+fi
+for command in read_liberty read_verilog read_sdc; do
+    input=$(sed -n "s/^${{command}} \"\(.*\)\"$/\1/p" "$4")
+    test -r "$input"
+done
+printf 'CHRONOS_RAW_STDOUT\t%s\n' "$4"
+cat "$4"
+printf 'CHRONOS_RAW_STDERR\t%s\n' "$4" >&2
+"#,
+        dir = dir.display()
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn two_overlapping_raw_captures_stream_their_own_output_and_leave_no_command_file() {
+    if let Ok(dir) = std::env::var(RAW_CAPTURE) {
+        // One capture, in a copy of this binary the test spawned with pipes
+        // of its own, so that what the program streams can be read back.
+        // The executable and the inputs are named as a caller may, relative
+        // to the working directory.
+        let sta = OpenSta::from_path(Path::new(&dir).join("sta"));
+        let run = StaRun::new("inv_chain")
+            .liberty("../fixtures/chronos_test_stdcells.lib")
+            .verilog("../fixtures/inv_chain/inv_chain.v")
+            .sdc("../fixtures/inv_chain/inv_chain.sdc");
+        let status = sta.run_raw(&run).unwrap();
+        assert!(status.success(), "the stand-in exited with {status}");
+        return;
+    }
+
+    /// Stops both captures and fails the test with what they printed.
+    fn abort(mut first: std::process::Child, mut second: std::process::Child, what: &str) -> ! {
+        let (mut stdout, mut stderr) = (String::new(), String::new());
+        for capture in [&mut first, &mut second] {
+            let _ = capture.kill();
+        }
+        for capture in [first, second] {
+            let output = capture.wait_with_output().unwrap();
+            stdout.push_str(&String::from_utf8_lossy(&output.stdout));
+            stderr.push_str(&String::from_utf8_lossy(&output.stderr));
+        }
+        panic!("{what}:\n{stdout}{stderr}");
+    }
+
+    let dir = Path::new("target").join(format!("chronos-harness-raw-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    install_stand_in(&dir.join("sta"), &raw_stand_in(&dir));
+    let spawn = |waits: &str| {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "two_overlapping_raw_captures_stream_their_own_output_and_leave_no_command_file",
+            ])
+            .env(RAW_CAPTURE, &dir)
+            .env(RAW_CAPTURE_WAITS, waits)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let first = spawn("");
+    let mut second = spawn("1");
+
+    // The second program is to hold its command file unread from before
+    // the first capture has run until after it has ended and its command
+    // file is gone.
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !dir.join("started").exists() {
+        if let Some(status) = second.try_wait().unwrap() {
+            abort(
+                first,
+                second,
+                &format!("the second capture ended with {status} before its program started"),
+            );
+        }
+        if std::time::Instant::now() >= give_up {
+            abort(first, second, "the second program did not start");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let first = first.wait_with_output().unwrap();
+    std::fs::write(dir.join("go"), "").unwrap();
+    let second = second.wait_with_output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut command_files = Vec::new();
+    for output in [first, second] {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "a capture failed:\n{stdout}{stderr}"
+        );
+        let streamed = stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix("CHRONOS_RAW_STDOUT\t"))
+            .collect::<Vec<_>>();
+        let announced = stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("CHRONOS_RAW_STDERR\t"))
+            .collect::<Vec<_>>();
+        assert_eq!(streamed.len(), 1, "stdout:\n{stdout}");
+        assert_eq!(announced, streamed, "stderr:\n{stderr}");
+        assert!(stdout.contains("set top \"inv_chain\"\n"));
+        assert!(stdout.contains("link_design $top\n"));
+        assert!(stdout.contains(&format!(
+            "read_sdc \"{}/../fixtures/inv_chain/inv_chain.sdc\"\n",
+            std::env::current_dir().unwrap().display()
+        )));
+        command_files.push(PathBuf::from(streamed[0]));
+    }
+    assert_ne!(command_files[0], command_files[1]);
+    for command_file in &command_files {
+        let scratch = command_file.parent().unwrap();
+        assert!(!scratch.exists(), "{} is left behind", scratch.display());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_raw_capture_fails_with_the_program_and_still_removes_its_command_file() {
+    let dir =
+        Path::new("target").join(format!("chronos-harness-raw-failed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stand_in = dir.join("sta");
+    let given = dir.join("given");
+    install_stand_in(
+        &stand_in,
+        &format!(
+            "#!/bin/sh\necho \"$4\" > '{}'\necho 'Error: the design has no clocks'\nexit 3\n",
+            given.display()
+        ),
+    );
+    let sta = OpenSta::from_path(&stand_in);
+    let status = sta.run_raw(&StaRun::new("inv_chain")).unwrap();
+    let command_file = PathBuf::from(std::fs::read_to_string(&given).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(status.code(), Some(3));
+    assert!(
+        !command_file.parent().unwrap().exists(),
+        "{} is left behind",
+        command_file.display()
+    );
+}
+
 #[test]
 fn the_live_oracle_report_matches_the_golden_reports() {
     let Some(sta) = OpenSta::discover().unwrap() else {
