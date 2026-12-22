@@ -590,7 +590,7 @@ impl Drop for ScratchDir {
 #[cfg(unix)]
 #[test]
 fn ngspice_lookup_skips_non_executables_and_resolves_relative_entries() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{symlink, PermissionsExt};
 
     let dir = ScratchDir::new_in(&std::env::temp_dir());
     let caller = dir.0.canonicalize().unwrap();
@@ -603,11 +603,12 @@ fn ngspice_lookup_skips_non_executables_and_resolves_relative_entries() {
     let bin = caller.join("bin");
     fs::create_dir(&bin).unwrap();
     let executable = bin.join("ngspice");
-    fs::write(&executable, "#!/bin/sh\necho \"$1\"\n").unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    // TMPDIR may be mounted noexec. Keep only the link on that filesystem.
+    symlink("/bin/sh", &executable).unwrap();
+    let expected = Command::new(&executable).arg("--version").output().unwrap();
     let (found, version) = ngspice_on_path(&caller, &search_path).unwrap();
     assert_eq!(found, executable);
-    assert_eq!(version.stdout, b"--version\n");
+    assert_eq!(version, expected);
 }
 
 #[test]
