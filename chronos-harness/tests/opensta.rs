@@ -796,6 +796,14 @@ fn install_stand_in(stand_in: &Path, script: &str) {
     std::fs::set_permissions(stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// Checks the paths in the generated Tcl command file. Decode the escapes
+/// used in its double-quoted arguments before checking them on disk.
+#[cfg(unix)]
+const CHECK_TCL_INPUTS: &str = r#"for command in read_liberty read_verilog read_sdc; do
+    input=$(sed -n "s/^$command \"\(.*\)\"$/\1/p" "$4" | sed 's/\\\([[$"\\]\)/\1/g')
+    test -r "$input"
+done"#;
+
 /// Whether the executable could not be run because some process still
 /// holds it open for writing: `execve` then fails with `ETXTBSY`.
 #[cfg(unix)]
@@ -896,10 +904,7 @@ fn a_stand_in_uses_caller_relative_paths_and_reports_diagnostics_from_both_strea
     let script = format!(
         r#"#!/bin/sh
 set -eu
-for command in read_liberty read_verilog read_sdc; do
-    input=$(sed -n "s/^${{command}} \"\(.*\)\"$/\1/p" "$4")
-    test -r "$input"
-done
+{CHECK_TCL_INPUTS}
 printf '%s\n' 'Warning stdout diagnostic' 'Error stdout diagnostic'
 printf '%s\n' 'Warning stderr diagnostic' 'Error stderr diagnostic' >&2
 exec cat '{}'
@@ -1011,8 +1016,7 @@ fn a_stand_in_report_retries_only_a_busy_executable() {
 }
 
 /// Environment variable that makes the test below run as one capture, in a
-/// copy of this test binary that the test spawned: its value is the
-/// directory of the stand-in.
+/// copy of this test binary that the test spawned.
 #[cfg(unix)]
 const RAW_CAPTURE: &str = "CHRONOS_HARNESS_RAW_CAPTURE";
 
@@ -1023,18 +1027,18 @@ const RAW_CAPTURE_WAITS: &str = "CHRONOS_HARNESS_RAW_CAPTURE_WAITS";
 
 /// A stand-in for a raw capture. When [`RAW_CAPTURE_WAITS`] is set, it says
 /// that it has started and reads the command file it was given (`$4`) only
-/// once `go` is in `dir`. It checks that every input its command file names
-/// can be read, prints the file's text on stdout and its path on both
-/// streams.
+/// after the caller creates `../go`. It checks that the named inputs can be
+/// read, prints the file's text on stdout and its path on both streams.
 #[cfg(unix)]
-fn raw_stand_in(dir: &Path) -> String {
+fn raw_stand_in() -> String {
     format!(
         r#"#!/bin/sh
 set -eu
 if [ -n "${{CHRONOS_HARNESS_RAW_CAPTURE_WAITS:-}}" ]; then
-    echo started >> '{dir}/started'
+    test -r "$4"
+    : > ../started
     waited=0
-    while [ ! -e '{dir}/go' ]; do
+    while [ ! -e ../go ]; do
         if [ "$waited" -eq 3000 ]; then
             echo 'the other capture never ended' >&2
             exit 5
@@ -1043,27 +1047,27 @@ if [ -n "${{CHRONOS_HARNESS_RAW_CAPTURE_WAITS:-}}" ]; then
         waited=$((waited + 1))
     done
 fi
-for command in read_liberty read_verilog read_sdc; do
-    input=$(sed -n "s/^${{command}} \"\(.*\)\"$/\1/p" "$4")
-    test -r "$input"
-done
-printf 'CHRONOS_RAW_STDOUT\t%s\n' "$4"
+{CHECK_TCL_INPUTS}
+# Start the marker on its own line even when libtest has printed progress.
+printf '\nCHRONOS_RAW_STDOUT\t%s\n' "$4"
 cat "$4"
 printf 'CHRONOS_RAW_STDERR\t%s\n' "$4" >&2
-"#,
-        dir = dir.display()
+"#
     )
 }
 
 #[cfg(unix)]
 #[test]
 fn two_overlapping_raw_captures_stream_their_own_output_and_leave_no_command_file() {
-    if let Ok(dir) = std::env::var(RAW_CAPTURE) {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    if std::env::var_os(RAW_CAPTURE).is_some() {
         // One capture, in a copy of this binary the test spawned with pipes
         // of its own, so that what the program streams can be read back.
         // The executable and the inputs are named as a caller may, relative
         // to the working directory.
-        let sta = OpenSta::from_path(Path::new(&dir).join("sta"));
+        let sta = OpenSta::from_path("../sta");
         let run = StaRun::new("inv_chain")
             .liberty("../fixtures/chronos_test_stdcells.lib")
             .verilog("../fixtures/inv_chain/inv_chain.v")
@@ -1073,63 +1077,56 @@ fn two_overlapping_raw_captures_stream_their_own_output_and_leave_no_command_fil
         return;
     }
 
-    /// Stops both captures and fails the test with what they printed.
-    fn abort(mut first: std::process::Child, mut second: std::process::Child, what: &str) -> ! {
-        let (mut stdout, mut stderr) = (String::new(), String::new());
-        for capture in [&mut first, &mut second] {
-            let _ = capture.kill();
-        }
-        for capture in [first, second] {
-            let output = capture.wait_with_output().unwrap();
-            stdout.push_str(&String::from_utf8_lossy(&output.stdout));
-            stderr.push_str(&String::from_utf8_lossy(&output.stderr));
-        }
-        panic!("{what}:\n{stdout}{stderr}");
-    }
-
     let dir = Path::new("target").join(format!("chronos-harness-raw-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    install_stand_in(&dir.join("sta"), &raw_stand_in(&dir));
+    std::fs::create_dir_all("target").unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    let caller = dir.join("caller [review]");
+    std::fs::create_dir(&caller).unwrap();
+    std::os::unix::fs::symlink(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures"),
+        dir.join("fixtures"),
+    )
+    .unwrap();
+    install_stand_in(&dir.join("sta"), &raw_stand_in());
     let spawn = |waits: &str| {
-        std::process::Command::new(std::env::current_exe().unwrap())
+        Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "two_overlapping_raw_captures_stream_their_own_output_and_leave_no_command_file",
             ])
-            .env(RAW_CAPTURE, &dir)
+            .current_dir(&caller)
+            .env(RAW_CAPTURE, "1")
             .env(RAW_CAPTURE_WAITS, waits)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap()
     };
-    let first = spawn("");
-    let mut second = spawn("1");
-
-    // The second program is to hold its command file unread from before
-    // the first capture has run until after it has ended and its command
-    // file is gone.
-    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    // The waiting capture holds its command file unread throughout the
+    // faster capture's entire run, including cleanup.
+    let mut waiting = spawn("1");
+    let give_up = Instant::now() + Duration::from_secs(30);
     while !dir.join("started").exists() {
-        if let Some(status) = second.try_wait().unwrap() {
-            abort(
-                first,
-                second,
-                &format!("the second capture ended with {status} before its program started"),
+        if waiting.try_wait().unwrap().is_some() || Instant::now() >= give_up {
+            let _ = waiting.kill();
+            let output = waiting.wait_with_output().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            panic!(
+                "the waiting capture did not signal readiness ({}):\n{}{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
             );
         }
-        if std::time::Instant::now() >= give_up {
-            abort(first, second, "the second program did not start");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(10));
     }
-    let first = first.wait_with_output().unwrap();
+    let fast = spawn("").wait_with_output().unwrap();
     std::fs::write(dir.join("go"), "").unwrap();
-    let second = second.wait_with_output().unwrap();
+    let waiting = waiting.wait_with_output().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 
     let mut command_files = Vec::new();
-    for output in [first, second] {
+    for output in [fast, waiting] {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
@@ -1148,10 +1145,11 @@ fn two_overlapping_raw_captures_stream_their_own_output_and_leave_no_command_fil
         assert_eq!(announced, streamed, "stderr:\n{stderr}");
         assert!(stdout.contains("set top \"inv_chain\"\n"));
         assert!(stdout.contains("link_design $top\n"));
-        assert!(stdout.contains(&format!(
-            "read_sdc \"{}/../fixtures/inv_chain/inv_chain.sdc\"\n",
-            std::env::current_dir().unwrap().display()
-        )));
+        assert!(
+            stdout.lines().any(|line| line.starts_with("read_sdc \"")
+                && line.ends_with(r#"/caller \[review]/../fixtures/inv_chain/inv_chain.sdc""#)),
+            "missing the quoted caller-relative SDC path:\n{stdout}"
+        );
         command_files.push(PathBuf::from(streamed[0]));
     }
     assert_ne!(command_files[0], command_files[1]);
