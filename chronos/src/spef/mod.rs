@@ -17,9 +17,12 @@
 //! gives the first moment at each load pin for a resistive tree. Each edge on
 //! the path from driver to load contributes its resistance times the total
 //! capacitance downstream of that edge (W. C. Elmore, J. Appl. Phys. 19,
-//! 55–63, 1948).
+//! 55–63, 1948). [`Net::two_moment_delays_ps`] adds the 50 % delay and the
+//! 10–90 % slew that the first two moments estimate, which are poor at a load
+//! near the driver.
 
 mod elmore;
+mod moments;
 pub(crate) mod names;
 mod parser;
 mod records;
@@ -29,6 +32,7 @@ use std::collections::BTreeMap;
 use crate::liberty::Span;
 pub use crate::liberty::{Direction, ParseError, Scale};
 pub use elmore::TreeError;
+pub use moments::{combine_slews_ps, TreeDelay};
 pub use names::NameDelimiters;
 pub use parser::parse;
 

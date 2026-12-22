@@ -1,7 +1,8 @@
 //! First moment of the RC tree impulse response, after W. C. Elmore,
 //! “The Transient Response of Damped Linear Networks with Particular Regard
 //! to Wideband Amplifiers”, J. Appl. Phys. 19, 55–63 (1948),
-//! doi:10.1063/1.1697872.
+//! doi:10.1063/1.1697872. The tree assembled here also carries the second
+//! moment behind [`Net::two_moment_delays_ps`].
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -18,6 +19,8 @@ pub enum TreeError {
     Disconnected { node: String },
     NoLocalCouplingTerminal { from: String, to: String },
     DelayOverflow { node: String },
+    MomentOverflow { node: String },
+    InvalidExtraCap { node: String },
 }
 
 impl fmt::Display for TreeError {
@@ -33,6 +36,15 @@ impl fmt::Display for TreeError {
             ),
             Self::DelayOverflow { node } => {
                 write!(f, "Elmore delay at {node} exceeds the finite range")
+            }
+            Self::MomentOverflow { node } => {
+                write!(
+                    f,
+                    "a delay derived from the second moment at {node} is not finite"
+                )
+            }
+            Self::InvalidExtraCap { node } => {
+                write!(f, "extra capacitance at {node} is negative or not finite")
             }
         }
     }
@@ -87,101 +99,14 @@ impl Net {
         pin_caps_ff: &[(&'a str, f64)],
         delimiters: NameDelimiters,
     ) -> Result<BTreeMap<String, f64>, TreeError> {
-        let mut ids = HashMap::new();
-        let mut names = Vec::new();
-        let mut intern = |ids: &mut HashMap<_, _>, name: &'a str| {
-            ids.entry(delimiters.rc_node(name)).or_insert_with(|| {
-                names.push(name);
-                names.len() - 1
-            });
-        };
-        for pin in &self.connections {
-            intern(&mut ids, &pin.node);
-        }
-        // Look up the driver before adding internal nodes: only a connection
-        // may drive. For validation alone any node can root a nonempty tree.
-        let root = match driver {
-            Some(name) => *ids
-                .get(&delimiters.rc_node(name))
-                .ok_or(TreeError::MissingDriver)?,
-            None => 0,
-        };
-        for res in &self.resistors {
-            intern(&mut ids, &res.from);
-            intern(&mut ids, &res.to);
-        }
-        for cap in &self.capacitors {
-            if cap.other.is_none() {
-                intern(&mut ids, &cap.node);
-            }
-        }
-        for (node, _) in pin_caps_ff {
-            intern(&mut ids, node);
-        }
-
-        if names.is_empty() {
-            return Err(TreeError::MissingDriver);
-        }
-        let node_id = |name| ids[&delimiters.rc_node(name)];
-        let mut edges = vec![Vec::new(); names.len()];
-        for (id, res) in self.resistors.iter().enumerate() {
-            let from = node_id(&res.from);
-            let to = node_id(&res.to);
-            edges[from].push((to, res.ohms, id));
-            edges[to].push((from, res.ohms, id));
-        }
-
-        let order = tree_order(root, &names, &edges)?;
-        let mut downstream = vec![0.; names.len()];
-        for cap in &self.capacitors {
-            if let Some(other) = &cap.other {
-                let local = ids.get(&delimiters.rc_node(&cap.node)).copied();
-                match (local, ids.get(&delimiters.rc_node(other)).copied()) {
-                    (Some(a), Some(b)) => {
-                        downstream[a] += cap.cap_ff / 2.;
-                        downstream[b] += cap.cap_ff / 2.;
-                    }
-                    (Some(i), None) | (None, Some(i)) => downstream[i] += cap.cap_ff,
-                    (None, None) => {
-                        return Err(TreeError::NoLocalCouplingTerminal {
-                            from: cap.node.clone(),
-                            to: other.clone(),
-                        })
-                    }
-                }
-            } else {
-                downstream[node_id(&cap.node)] += cap.cap_ff;
-            }
-        }
+        let tree = Tree::rooted(self, driver, pin_caps_ff, delimiters)?;
         if driver.is_none() {
             return Ok(BTreeMap::new());
         }
-        for (node, cap_ff) in pin_caps_ff {
-            downstream[node_id(node)] += cap_ff;
-        }
-
-        // Children precede parents on the reverse walk. At the end, the
-        // child's subtotal is exactly the capacitance below its incoming edge.
-        for step in order.iter().skip(1).rev() {
-            downstream[step.parent] += downstream[step.node];
-        }
-        let mut delay = vec![0.; names.len()];
-        for step in order.iter().skip(1) {
-            let tau = delay[step.parent] + (step.ohms * OHM_FF_TO_PS) * downstream[step.node];
-            if !tau.is_finite() {
-                return Err(TreeError::DelayOverflow {
-                    node: names[step.node].into(),
-                });
-            }
-            delay[step.node] = tau;
-        }
-        Ok(self
-            .connections
-            .iter()
-            .filter_map(|pin| {
-                let id = node_id(&pin.node);
-                (id != root).then(|| (pin.node.clone(), delay[id]))
-            })
+        let first = tree.first_moments_ps()?;
+        Ok(tree
+            .loads()
+            .map(|(name, node)| (name.to_owned(), first[node]))
             .collect())
     }
 
@@ -209,6 +134,193 @@ impl Net {
             (None, _) => Err(TreeError::MissingDriver),
             _ => Err(TreeError::MultipleDrivers),
         }
+    }
+}
+
+/// The resistive tree behind [`Net::elmore_delays_ps`] and
+/// [`Net::two_moment_delays_ps`], assembled under their shared rules.
+pub(super) struct Tree<'a> {
+    names: Vec<&'a str>,
+    loads: Vec<(&'a Connection, usize)>,
+    order: Vec<Step>,
+    /// Capacitance to ground at each node, in fF.
+    cap: Vec<f64>,
+}
+
+impl<'a> Tree<'a> {
+    /// Finds the driver, orders the tree and grounds every capacitor. Each
+    /// load connection receives what `extra_cap_ff` returns for it, in fF.
+    pub(super) fn build(
+        net: &'a Net,
+        extra_cap_ff: &dyn Fn(&Connection) -> f64,
+    ) -> Result<Self, TreeError> {
+        let driver = &net.driver()?.node;
+        let mut tree = Self::rooted(net, Some(driver), &[], net.delimiters)?;
+        for &(pin, id) in &tree.loads {
+            let extra = extra_cap_ff(pin);
+            if !(extra.is_finite() && extra >= 0.) {
+                return Err(TreeError::InvalidExtraCap {
+                    node: pin.node.clone(),
+                });
+            }
+            tree.cap[id] += extra;
+        }
+        Ok(tree)
+    }
+
+    /// Assemble the RC tree using the caller's node naming rules. An
+    /// undriven net still needs a connected, acyclic resistor network.
+    fn rooted(
+        net: &'a Net,
+        driver: Option<&str>,
+        pin_caps_ff: &[(&'a str, f64)],
+        delimiters: NameDelimiters,
+    ) -> Result<Self, TreeError> {
+        let mut ids = HashMap::new();
+        let mut names = Vec::new();
+        let mut intern = |ids: &mut HashMap<_, _>, name: &'a str| {
+            *ids.entry(delimiters.rc_node(name)).or_insert_with(|| {
+                names.push(name);
+                names.len() - 1
+            })
+        };
+        let mut loads: Vec<_> = net
+            .connections
+            .iter()
+            .map(|pin| (pin, intern(&mut ids, &pin.node)))
+            .collect();
+        // Look up the driver before adding internal nodes: only a connection
+        // may drive. For validation alone any node can root a nonempty tree.
+        let root = match driver {
+            Some(name) => *ids
+                .get(&delimiters.rc_node(name))
+                .ok_or(TreeError::MissingDriver)?,
+            None => 0,
+        };
+        loads.retain(|&(_, id)| id != root);
+        for res in &net.resistors {
+            intern(&mut ids, &res.from);
+            intern(&mut ids, &res.to);
+        }
+        for cap in &net.capacitors {
+            if cap.other.is_none() {
+                intern(&mut ids, &cap.node);
+            }
+        }
+        for (node, _) in pin_caps_ff {
+            intern(&mut ids, node);
+        }
+
+        if names.is_empty() {
+            return Err(TreeError::MissingDriver);
+        }
+        let node_id = |name| ids[&delimiters.rc_node(name)];
+        let mut edges = vec![Vec::new(); names.len()];
+        for (id, res) in net.resistors.iter().enumerate() {
+            let from = node_id(&res.from);
+            let to = node_id(&res.to);
+            edges[from].push((to, res.ohms, id));
+            edges[to].push((from, res.ohms, id));
+        }
+
+        let order = tree_order(root, &names, &edges)?;
+        let mut cap_at_node = vec![0.; names.len()];
+        for cap in &net.capacitors {
+            if let Some(other) = &cap.other {
+                let local = ids.get(&delimiters.rc_node(&cap.node)).copied();
+                match (local, ids.get(&delimiters.rc_node(other)).copied()) {
+                    (Some(a), Some(b)) => {
+                        cap_at_node[a] += cap.cap_ff / 2.;
+                        cap_at_node[b] += cap.cap_ff / 2.;
+                    }
+                    (Some(i), None) | (None, Some(i)) => cap_at_node[i] += cap.cap_ff,
+                    (None, None) => {
+                        return Err(TreeError::NoLocalCouplingTerminal {
+                            from: cap.node.clone(),
+                            to: other.clone(),
+                        })
+                    }
+                }
+            } else {
+                cap_at_node[node_id(&cap.node)] += cap.cap_ff;
+            }
+        }
+        for (node, cap_ff) in pin_caps_ff {
+            cap_at_node[node_id(node)] += cap_ff;
+        }
+
+        Ok(Self {
+            names,
+            loads,
+            order,
+            cap: cap_at_node,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn names(&self) -> &[&'a str] {
+        &self.names
+    }
+
+    /// The first moment at every node, in ps.
+    pub(super) fn first_moments_ps(&self) -> Result<Vec<f64>, TreeError> {
+        let mut downstream = self.cap.clone();
+        // Children precede parents on the reverse walk. At the end, the
+        // child's subtotal is exactly the capacitance below its incoming edge.
+        for step in self.order.iter().skip(1).rev() {
+            downstream[step.parent] += downstream[step.node];
+        }
+        let mut first = vec![0.; self.names.len()];
+        for step in self.order.iter().skip(1) {
+            let cap = downstream[step.node];
+            // Keep the resistance conversion from rounding a small edge to zero.
+            let edge_ps = if step.ohms < f64::MIN_POSITIVE / OHM_FF_TO_PS {
+                step.ohms * (cap * OHM_FF_TO_PS)
+            } else {
+                (step.ohms * OHM_FF_TO_PS) * cap
+            };
+            let tau = first[step.parent] + edge_ps;
+            if !tau.is_finite() {
+                return Err(TreeError::DelayOverflow {
+                    node: self.names[step.node].into(),
+                });
+            }
+            first[step.node] = tau;
+        }
+        Ok(first)
+    }
+
+    /// Square root of the second moment at each node, in ps. Carry both
+    /// downstream weights and moments as square roots: hypot adds their
+    /// squares without forming C × m1, which can underflow or overflow
+    /// before multiplication by the edge resistance brings it back in range.
+    pub(super) fn sqrt_second_moments_ps(&self, first_ps: &[f64]) -> Result<Vec<f64>, TreeError> {
+        let mut sqrt_weight: Vec<f64> = self
+            .cap
+            .iter()
+            .zip(first_ps)
+            .map(|(cap, first)| cap.sqrt() * first.sqrt())
+            .collect();
+        for step in self.order.iter().skip(1).rev() {
+            sqrt_weight[step.parent] = sqrt_weight[step.parent].hypot(sqrt_weight[step.node]);
+        }
+        let mut roots = vec![0_f64; self.names.len()];
+        for step in self.order.iter().skip(1) {
+            let edge = (step.ohms.sqrt() * OHM_FF_TO_PS.sqrt()) * sqrt_weight[step.node];
+            let root = roots[step.parent].hypot(edge);
+            if !(root * root).is_finite() {
+                return Err(TreeError::MomentOverflow {
+                    node: self.names[step.node].into(),
+                });
+            }
+            roots[step.node] = root;
+        }
+        Ok(roots)
+    }
+
+    /// Each load connection with the id of its node.
+    pub(super) fn loads(&self) -> impl Iterator<Item = (&'a str, usize)> + '_ {
+        self.loads.iter().map(|&(pin, id)| (pin.node.as_str(), id))
     }
 }
 
