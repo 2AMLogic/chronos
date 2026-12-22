@@ -334,7 +334,7 @@ fn differential(fixture: &Fixture, oracle: &TimingReport) -> R<()> {
 
 #[test]
 fn the_fixtures_match_the_captured_oracle_reports() -> R<()> {
-    for fixture in fixtures::ALL {
+    for fixture in fixtures::lumped() {
         let report =
             parse_report(&captured(fixture)?).unwrap_or_else(|e| panic!("{}: {e}", fixture.name));
         differential(fixture, &report)?;
@@ -351,7 +351,7 @@ fn the_fixtures_match_the_live_oracle_report() -> R<()> {
         return Ok(());
     };
     eprintln!("running oracle {}", sta.path().display());
-    for fixture in fixtures::ALL {
+    for fixture in fixtures::lumped() {
         let run = StaRun::new(fixture.top())
             .liberty(fixtures::cells())
             .verilog(fixture.verilog())

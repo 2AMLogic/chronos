@@ -1,0 +1,78 @@
+*SPEF "IEEE 1481-1999"
+*DESIGN "rc_pipeline"
+*DATE "synthetic"
+*VENDOR "chronos"
+*PROGRAM "written by hand"
+*VERSION "1"
+*DESIGN_FLOW "PIN_CAP NONE"
+*DIVIDER /
+*DELIMITER :
+*BUS_DELIMITER [ ]
+*T_UNIT 1 PS
+*C_UNIT 1 FF
+*R_UNIT 1 KOHM
+*L_UNIT 1 HENRY
+
+// rc_pipeline.spef: the extracted RC trees of the nets ck, tap and n1.
+//
+// Written by hand for this repository; no extraction tool produced it and
+// every value is arbitrary. MIT licensed, like the rest of the repository.
+// With resistances in kilohms and capacitances in femtofarads, a product of
+// the two is a time in picoseconds. The capacitances are wire capacitance
+// only: pin capacitances come from the cell library and the SDC file.
+
+*NAME_MAP
+*1 ck
+*2 tap
+*3 n1
+
+// ckbuf/Z -0.5- ck:1 -+-1.0- ff1/CK
+//                     +-2.0- ff2/CK
+*D_NET *1 4.5
+*CONN
+*I ckbuf:Z O
+*I ff1:CK I
+*I ff2:CK I
+*CAP
+1 *1:1 2
+2 ff1:CK 1
+3 ff2:CK 1.5
+*RES
+1 ckbuf:Z *1:1 0.5
+2 *1:1 ff1:CK 1
+3 *1:1 ff2:CK 2
+*END
+
+// ff1/Q -0.5- tap:1 -+-1.0- u1/A
+//                    +-2.0- tap (the output port)
+// tap:1 couples to n1:1 through 1 fF.
+*D_NET *2 4.5
+*CONN
+*I ff1:Q O
+*I u1:A I
+*P *2 O
+*CAP
+1 *2:1 2
+2 u1:A 1
+3 *2 0.5
+4 *2:1 *3:1 1
+*RES
+1 ff1:Q *2:1 0.5
+2 *2:1 u1:A 1
+3 *2:1 *2 2
+*END
+
+// u1/ZN -1.0- n1:1 -1.0- ff2/D
+// The coupling capacitor of the net tap, stated from this side.
+*D_NET *3 3
+*CONN
+*I u1:ZN O
+*I ff2:D I
+*CAP
+1 *3:1 1.5
+2 ff2:D 0.5
+3 *2:1 *3:1 1
+*RES
+1 u1:ZN *3:1 1
+2 *3:1 ff2:D 1
+*END

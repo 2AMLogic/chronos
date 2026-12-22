@@ -286,3 +286,106 @@ fn comb_mux_adder_golden_matches_the_hand_derivation() {
         (Transition::Rise, 48.7, 20.7, 16.4, 6.0, 1),
     );
 }
+
+/// A pin at the far end of a wire: its arrival and the Elmore delay of the
+/// wire that reaches it. Such a pin drives nothing, so it has no load.
+#[track_caller]
+fn check_wire(q: &PathPoint, arrival: f64, delay: f64, slew: f64) {
+    let pin = q.pin.as_str();
+    assert_eq!(q.arrival_ps, arrival, "{pin} arrival");
+    assert_eq!(q.delay_ps, delay, "{pin} wire delay");
+    assert_eq!(q.slew_ps, Some(slew), "{pin} slew");
+    assert_eq!((q.cap_ff, q.fanout), (None, None), "{pin} drives nothing");
+}
+
+#[test]
+fn rc_pipeline_golden_matches_the_hand_derivation() {
+    let g = golden(&fixtures::RC_PIPELINE);
+    let clk = &g.clocks[0];
+    assert_eq!(
+        (clk.name.as_str(), clk.period_ps, clk.sources.clone()),
+        ("clk", 80.0, vec!["clk".to_string()])
+    );
+    assert_eq!(
+        (g.worst_negative_slack_ps, g.total_negative_slack_ps),
+        (-8.135, -11.66)
+    );
+
+    let setup = path(&g, "ff2/D", Analysis::Max);
+    endpoint(setup, "ff1", -8.135, 110.345, 102.21);
+    check(setup, "clk", (Transition::Rise, 0.0, 0.0, 20.0, 2.0, 1));
+    check(
+        setup,
+        "ckbuf/Z",
+        (Transition::Rise, 24.5, 24.5, 17.75, 7.5, 2),
+    );
+    check_wire(point(setup, "ff1/CK"), 30.75, 6.25, 17.75);
+    check(
+        setup,
+        "ff1/Q",
+        (Transition::Fall, 63.775, 33.025, 18.3, 9.5, 2),
+    );
+    check_wire(point(setup, "u1/A"), 71.525, 7.75, 18.3);
+    check(
+        setup,
+        "u1/ZN",
+        (Transition::Rise, 102.845, 31.32, 16.16, 5.0, 1),
+    );
+    check_wire(point(setup, "ff2/D"), 110.345, 7.5, 16.16);
+    check_capture(
+        setup,
+        "ckbuf/Z",
+        (Transition::Rise, 104.5, 24.5, 17.75, 7.5, 2),
+    );
+    check_wire(capture_point(setup, "ff2/CK"), 114.25, 9.75, 17.75);
+    assert_eq!(setup.adjustments[0].label, "library setup time");
+    assert_eq!(setup.adjustments[0].delay_ps, -12.04);
+
+    let hold = path(&g, "ff2/D", Analysis::Min);
+    endpoint(hold, "ff1", 67.649, 105.515, 37.866);
+    check(
+        hold,
+        "ff1/Q",
+        (Transition::Rise, 66.775, 36.025, 18.3, 9.5, 2),
+    );
+    check_wire(point(hold, "u1/A"), 74.525, 7.75, 18.3);
+    check(
+        hold,
+        "u1/ZN",
+        (Transition::Fall, 98.015, 23.49, 16.16, 5.0, 1),
+    );
+    check_wire(point(hold, "ff2/D"), 105.515, 7.5, 16.16);
+    check_wire(capture_point(hold, "ff2/CK"), 34.25, 9.75, 17.75);
+    assert_eq!(hold.adjustments[0].label, "library hold time");
+    assert_eq!(hold.adjustments[0].delay_ps, 3.616);
+
+    endpoint(path(&g, "ff1/D", Analysis::Min), "din", 4.25, 40.0, 35.75);
+    let ff1_max = path(&g, "ff1/D", Analysis::Max);
+    endpoint(ff1_max, "din", 57.75, 40.0, 97.75);
+    check_wire(capture_point(ff1_max, "ff1/CK"), 110.75, 6.25, 17.75);
+
+    let tap_max = path(&g, "tap", Analysis::Max);
+    endpoint(tap_max, "ff1", -3.525, 78.525, 75.0);
+    check_wire(point(tap_max, "tap"), 78.525, 11.75, 18.3);
+    let tap_min = path(&g, "tap", Analysis::Min);
+    endpoint(tap_min, "ff1", 77.525, 75.525, -2.0);
+    check_wire(point(tap_min, "tap"), 75.525, 11.75, 18.3);
+
+    let dout_max = path(&g, "dout", Analysis::Max);
+    endpoint(dout_max, "ff2", 3.225, 71.775, 75.0);
+    check_wire(point(dout_max, "ff2/CK"), 34.25, 9.75, 17.75);
+    check(
+        dout_max,
+        "ff2/Q",
+        (Transition::Rise, 71.775, 37.525, 19.55, 12.0, 1),
+    );
+    // `dout` has no SPEF block: its wire load is lumped and its wire is free.
+    check_wire(point(dout_max, "dout"), 71.775, 0.0, 19.55);
+    let dout_min = path(&g, "dout", Analysis::Min);
+    endpoint(dout_min, "ff2", 70.775, 68.775, -2.0);
+    check(
+        dout_min,
+        "ff2/Q",
+        (Transition::Fall, 68.775, 34.525, 19.55, 12.0, 1),
+    );
+}

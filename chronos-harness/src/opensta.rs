@@ -6,8 +6,9 @@
 //! file and lets what the program prints pass through unchanged. The adapter
 //! depends only on the program's documented command line and report text:
 //! nothing of the tool is linked, embedded or vendored, and its licence
-//! splash is switched off so that no tool text reaches the output. Tested
-//! with OpenSTA 3.1.0.
+//! splash is switched off so that no tool text reaches the output. A run
+//! may also read SPEF parasitics and choose the program's delay calculator.
+//! Tested with OpenSTA 3.1.0.
 //!
 //! [`TimingReport`]: crate::report::TimingReport
 
@@ -61,6 +62,8 @@ pub struct StaRun {
     liberty: Vec<PathBuf>,
     verilog: Vec<PathBuf>,
     sdc: Option<PathBuf>,
+    spef: Option<PathBuf>,
+    delay_calculator: Option<String>,
     digits: u32,
 }
 
@@ -72,6 +75,8 @@ impl StaRun {
             liberty: Vec::new(),
             verilog: Vec::new(),
             sdc: None,
+            spef: None,
+            delay_calculator: None,
             digits: DEFAULT_TIME_DIGITS,
         }
     }
@@ -99,14 +104,33 @@ impl StaRun {
         self
     }
 
+    /// Sets the SPEF parasitics to read after the constraints. The file is
+    /// read with the program's defaults: its capacitances are taken as wire
+    /// capacitance, to which the program adds the pin capacitances of the
+    /// library, and a coupling capacitor is grounded at its full value.
+    pub fn spef(mut self, path: impl Into<PathBuf>) -> Self {
+        self.spef = Some(path.into());
+        self
+    }
+
+    /// Chooses the delay calculator of the program by name, such as
+    /// `lumped_cap` or `dmp_ceff_elmore`, in place of its default. The run
+    /// prints the name on a `CHRONOS_DELAY_CALCULATOR` line of its own, so
+    /// that captured text records the setting it was produced with.
+    pub fn delay_calculator(mut self, name: impl Into<String>) -> Self {
+        self.delay_calculator = Some(name.into());
+        self
+    }
+
     /// Number of decimals the report prints; at least 1.
     pub fn digits(mut self, digits: u32) -> Self {
         self.digits = digits.max(1);
         self
     }
 
-    /// The Tcl commands the run consists of: read, link, constrain, then
-    /// report every endpoint's worst early and late path in ps and fF.
+    /// The Tcl commands the run consists of: read, link, constrain, read
+    /// the parasitics and choose the delay calculator if the run has them,
+    /// then report every endpoint's worst early and late path in ps and fF.
     pub fn command_file(&self) -> String {
         self.command_file_from(Path::new(""))
     }
@@ -133,6 +157,19 @@ impl StaRun {
             tcl.push_str(&format!(
                 "read_sdc {}\n",
                 tcl_word(&base.join(sdc).to_string_lossy())
+            ));
+        }
+        if let Some(spef) = &self.spef {
+            tcl.push_str(&format!(
+                "read_spef {}\n",
+                tcl_word(&base.join(spef).to_string_lossy())
+            ));
+        }
+        if let Some(name) = &self.delay_calculator {
+            tcl.push_str(&format!(
+                "set delay_calculator {}\nset_delay_calculator $delay_calculator\n\
+                 puts \"{DELAY_CALCULATOR_LINE}\\t$delay_calculator\"\n",
+                tcl_word(name)
             ));
         }
         tcl.push_str(&format!("set sta_report_default_digits {}\n", self.digits));
@@ -369,6 +406,9 @@ fn is_diagnostic(line: &str, kind: &str) -> bool {
         .is_some_and(|rest| rest.starts_with(|c: char| !c.is_alphanumeric() && c != '_'))
 }
 
+/// The marker a run prints before the name of the delay calculator it was
+/// told to use.
+pub const DELAY_CALCULATOR_LINE: &str = "CHRONOS_DELAY_CALCULATOR";
 const DESIGN_LINE: &str = "CHRONOS_DESIGN\t";
 const CLOCK_LINE: &str = "CHRONOS_CLOCK\t";
 const SOURCE_LINE: &str = "CHRONOS_SOURCE\t";

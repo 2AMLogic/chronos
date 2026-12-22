@@ -23,6 +23,7 @@
 
 mod elmore;
 mod moments;
+pub(crate) mod names;
 mod parser;
 mod records;
 
@@ -32,6 +33,7 @@ use crate::liberty::Span;
 pub use crate::liberty::{Direction, ParseError, Scale};
 pub use elmore::TreeError;
 pub use moments::{combine_slews_ps, TreeDelay};
+pub use names::NameDelimiters;
 pub use parser::parse;
 
 /// Parsed SPEF data in file order. Name-map keys omit the leading star.
@@ -74,6 +76,8 @@ pub struct Header {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Net {
+    /// Name syntax from the source header, retained for standalone delay calculations.
+    pub delimiters: NameDelimiters,
     pub name: String,
     pub declared_cap_ff: f64,
     pub connections: Vec<Connection>,

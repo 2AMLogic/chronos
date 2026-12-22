@@ -65,6 +65,174 @@ fn asymmetric_branch_with_name_map_and_coupling() {
 }
 
 #[test]
+fn a_rooted_tree_adds_pin_capacitances_at_their_nodes() {
+    let spef = parse(&format!("{HEADER}{BRANCH}")).unwrap();
+    let net = &spef.nets[0];
+    let (left, right) = (r"top/\left.block:A", "right:B");
+    // 10 fF at the left leaf: 1 kΩ and then 2 kΩ carry it as well.
+    let delays = net.elmore_delays_from_ps("src", &[(left, 10.)]).unwrap();
+    assert_eq!(delays[left], 9. + 2. * 3. + (1. + 2.) * 10.);
+    assert_eq!(delays[right], 9. + 4. * 5. + 1. * 10.);
+    // A capacitance at the driver is behind no resistor.
+    assert_eq!(
+        net.elmore_delays_from_ps("src", &[("src", 10.)]).unwrap(),
+        net.elmore_delays_ps().unwrap()
+    );
+
+    // Rooted at a leaf, whatever direction the file gives it: the 9 fF of
+    // the net less the 3 fF at that leaf lie beyond its 2 kΩ.
+    let delays = net.elmore_delays_from_ps(left, &[]).unwrap();
+    assert_eq!(delays.len(), 2);
+    assert_eq!(delays["src"], 2. * 6. + 1. * 0.);
+    assert_eq!(delays[right], 2. * 6. + 4. * 5.);
+
+    // Only a connection can drive, and a pin sits on a node of the tree.
+    assert_eq!(
+        net.elmore_delays_from_ps("data[3]:1", &[]),
+        Err(TreeError::MissingDriver)
+    );
+    assert_eq!(
+        net.elmore_delays_from_ps("src", &[("elsewhere:Z", 1.)]),
+        Err(TreeError::Disconnected {
+            node: "elsewhere:Z".into()
+        })
+    );
+}
+
+#[test]
+fn a_rooted_tree_refuses_a_pin_capacitance_that_is_negative_or_not_finite() {
+    let spef = parse(&format!("{HEADER}{BRANCH}")).unwrap();
+    let net = &spef.nets[0];
+    let (left, right) = (r"top/\left.block:A", "right:B");
+    // At a load under either spelling, at the driver and at an internal node.
+    // Each entry is checked by itself: 10 fF beside it at the same node does
+    // not make a negative one a capacitance.
+    for node in [left, r"righ\t:B", "src", "data[3]:1"] {
+        for cap_ff in [
+            -3.,
+            -f64::MIN_POSITIVE,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            assert_eq!(
+                net.elmore_delays_from_ps("src", &[(left, 10.), (node, cap_ff)]),
+                Err(TreeError::InvalidExtraCap { node: node.into() }),
+                "{cap_ff} fF at {node}"
+            );
+        }
+    }
+    // The two-moment model refuses the same capacitance at the same load.
+    assert_eq!(
+        net.two_moment_delays_ps(|load| if load.node == left { -3. } else { 0. })
+            .unwrap_err(),
+        net.elmore_delays_from_ps("src", &[(left, -3.)])
+            .unwrap_err()
+    );
+    // Zero of either sign is a capacitance, and adds nothing.
+    assert_eq!(
+        net.elmore_delays_from_ps("src", &[(left, 0.), (right, -0.)]),
+        net.elmore_delays_ps()
+    );
+}
+
+#[test]
+fn both_delay_models_match_equivalent_node_spellings() {
+    // The 1 kΩ wire charges half the 2 fF coupling plus the 2 fF receiver pin.
+    for (connection, coupling, resistor, driver, pin) in [
+        ("u2:A", "u1:ZN u2:A", "u1:ZN u2:A", "u1:ZN", "u2:A"),
+        ("u2:A", r"u1:ZN u\2:A", "u1:ZN u2:A", "u1:ZN", "u2:A"),
+        (r"u\2:A", "u2:A u1:ZN", r"u\1:ZN u2:A", r"u1:Z\N", r"u2:\A"),
+    ] {
+        let body = format!(
+            "{HEADER}*D_NET n 2\n*CONN\n*I u1:ZN O\n*I {connection} I\n\
+             *CAP\n1 {coupling} 2\n*RES\n1 {resistor} 1\n*END"
+        );
+        let net = &parse(&body).unwrap().nets[0];
+        let delays = net.elmore_delays_from_ps(driver, &[(pin, 2.)]).unwrap();
+        assert_eq!(delays[connection], 3., "{coupling}");
+        assert_eq!(net.elmore_delays_ps().unwrap()[connection], 1.);
+        let moments = net
+            .two_moment_delays_ps(|load| {
+                assert_eq!(load.node, connection);
+                2.
+            })
+            .unwrap();
+        assert_eq!(moments[connection].elmore_ps, delays[connection]);
+    }
+}
+
+#[test]
+fn public_elmore_keeps_coupling_to_a_literal_divider_outside_the_tree() {
+    for divider in ['/', '|'] {
+        let header = HEADER.replace("*DIVIDER /", &format!("*DIVIDER {divider}"));
+        let local = format!("top{divider}u:A");
+        let external = format!(r"top\{divider}u:A");
+        let text = format!(
+            "{header}*D_NET n 4\n*CONN\n*P src I\n*I {local} I\n\
+             *CAP\n1 {local} 2\n2 src {external} 2\n*RES\n1 src {local} 1\n*END"
+        );
+        let net = &parse(&text).unwrap().nets[0];
+        // Only the grounded 2 fF is behind the receiver's 1 kΩ resistor.
+        assert_eq!(net.elmore_delays_ps().unwrap()[&local], 2.);
+        assert_eq!(
+            net.elmore_delays_from_ps(&external, &[]),
+            Err(TreeError::MissingDriver)
+        );
+    }
+}
+
+#[test]
+fn public_elmore_keeps_hierarchical_and_literal_branches_distinct() {
+    for divider in ['/', '|'] {
+        let header = HEADER.replace("*DIVIDER /", &format!("*DIVIDER {divider}"));
+        // Cover both an instance pin and a port with no pin delimiter.
+        for (kind, pin, direction) in [("*I", ":A", "I"), ("*P", "", "O")] {
+            let path = format!("top{divider}u{pin}");
+            let literal = format!(r"top\{divider}u{pin}");
+            let text = format!(
+                "{header}*D_NET n 3\n*CONN\n*P src I\n{kind} {path} {direction}\n{kind} {literal} {direction}\n\
+                 *CAP\n1 {path} 1\n2 {literal} 2\n*RES\n1 src {path} 1\n2 src {literal} 1\n*END"
+            );
+            let net = &parse(&text).unwrap().nets[0];
+            let delays = net.elmore_delays_ps().unwrap();
+            assert_eq!((delays[&path], delays[&literal]), (1., 2.));
+            let loaded = net.elmore_delays_from_ps("src", &[(&literal, 3.)]).unwrap();
+            assert_eq!((loaded[&path], loaded[&literal]), (1., 5.));
+        }
+    }
+}
+
+#[test]
+fn public_elmore_uses_the_files_pin_and_bus_delimiters() {
+    let header = HEADER
+        .replace("*DELIMITER :", "*DELIMITER .")
+        .replace("[ ]", "< >");
+    // A bus bit, a name with literal angle brackets, and a name with a
+    // literal dot are three different leaves. Each wire has 1 kΩ resistance.
+    let body = r"*D_NET n 6
+*CONN
+*P src I
+*I u.A<1> I
+*I u.A\<1\> I
+*P u\.A<1> O
+*CAP
+1 u.A<01> 1
+2 u.A\<1\> 2
+3 u\.A<1> 3
+*RES
+1 src u.A<1> 1
+2 src u.A\<1\> 1
+3 src u\.A<1> 1
+*END";
+    let net = &parse(&format!("{header}{body}")).unwrap().nets[0];
+    let delays = net.elmore_delays_ps().unwrap();
+    assert_eq!(delays["u.A<1>"], 1.);
+    assert_eq!(delays[r"u.A\<1\>"], 2.);
+    assert_eq!(delays[r"u\.A<1>"], 3.);
+}
+
+#[test]
 fn unit_headers_convert_quantities_once() {
     let header = HEADER
         .replace("1 PS", "2 NS")

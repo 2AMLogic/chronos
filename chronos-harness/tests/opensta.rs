@@ -767,6 +767,43 @@ fn the_command_file_preserves_the_literal_module_name_and_clock_precision() {
 }
 
 #[test]
+fn the_command_file_reads_parasitics_and_names_the_delay_calculator() {
+    let plain = StaRun::new("inv_chain").sdc("constraints.sdc");
+    let tcl = plain.command_file();
+    assert!(!tcl.contains("read_spef"));
+    assert!(!tcl.contains("set_delay_calculator"));
+    assert!(!tcl.contains("CHRONOS_DELAY_CALCULATOR"));
+
+    let tcl = plain
+        .spef("wires[1].spef")
+        .delay_calculator("lumped_cap")
+        .command_file();
+    let lines: Vec<&str> = tcl.lines().collect();
+    let at = |line: &str| {
+        lines
+            .iter()
+            .position(|l| *l == line)
+            .unwrap_or_else(|| panic!("no line {line:?} in\n{tcl}"))
+    };
+    // The parasitics are read with the program's defaults, once the design
+    // is linked and constrained, and before anything is reported.
+    let spef = at(r#"read_spef "wires\[1].spef""#);
+    assert!(at(r#"read_sdc "constraints.sdc""#) < spef);
+    let calculator = at("set_delay_calculator $delay_calculator");
+    assert_eq!(at(r#"set delay_calculator "lumped_cap""#) + 1, calculator);
+    // The run says which calculator it used, in a record of its own.
+    assert_eq!(
+        at(r#"puts "CHRONOS_DELAY_CALCULATOR\t$delay_calculator""#),
+        calculator + 1
+    );
+    let report = lines
+        .iter()
+        .position(|l| l.starts_with("report_checks "))
+        .unwrap();
+    assert!(spef < report && calculator < report);
+}
+
+#[test]
 fn the_binary_is_looked_up_from_the_environment() {
     let missing = Path::new("/nonexistent/sta-for-the-test");
     assert!(matches!(
@@ -1204,7 +1241,7 @@ fn the_live_oracle_report_matches_the_golden_reports() {
         return;
     };
     eprintln!("running oracle {}", sta.path().display());
-    for fixture in fixtures::ALL {
+    for fixture in fixtures::lumped() {
         let run = StaRun::new(fixture.top())
             .liberty(fixtures::cells())
             .verilog(fixture.verilog())
@@ -1273,7 +1310,7 @@ fn the_live_oracle_reads_generated_wide_and_error_named_clocks() {
     eprintln!("running oracle {}", sta.path().display());
 
     // Seven decimals fill every field of a path row, so neighbours touch.
-    for case in fixtures::ALL {
+    for case in fixtures::lumped() {
         let out = sta
             .report(&fixture_run(case, case.sdc()).digits(7))
             .unwrap_or_else(|e| panic!("{} at seven decimals: {e}", case.name));

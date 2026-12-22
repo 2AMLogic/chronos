@@ -552,7 +552,7 @@ impl<'a, 'lib> Linker<'a, 'lib> {
 }
 
 /// Canonical Verilog spelling keeps identifier characters separate from a select.
-fn bit_name(identifier: &str, index: Option<i64>) -> String {
+pub(crate) fn bit_name(identifier: &str, index: Option<i64>) -> String {
     let mut bytes = identifier.bytes();
     let simple = bytes
         .next()
