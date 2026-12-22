@@ -203,7 +203,14 @@ impl<'a> Tree<'a> {
         }
         let mut first = vec![0.; self.names.len()];
         for step in self.order.iter().skip(1) {
-            let tau = first[step.parent] + (step.ohms * OHM_FF_TO_PS) * downstream[step.node];
+            let cap = downstream[step.node];
+            // Keep the resistance conversion from rounding a small edge to zero.
+            let edge_ps = if step.ohms < f64::MIN_POSITIVE / OHM_FF_TO_PS {
+                step.ohms * (cap * OHM_FF_TO_PS)
+            } else {
+                (step.ohms * OHM_FF_TO_PS) * cap
+            };
+            let tau = first[step.parent] + edge_ps;
             if !tau.is_finite() {
                 return Err(TreeError::DelayOverflow {
                     node: self.names[step.node].into(),
@@ -214,30 +221,32 @@ impl<'a> Tree<'a> {
         Ok(first)
     }
 
-    /// The second moment at every node, in ps², from the first ones: each
-    /// edge contributes its resistance times the downstream capacitance
-    /// weighted by the first moment at its node.
-    pub(super) fn second_moments_ps2(&self, first_ps: &[f64]) -> Result<Vec<f64>, TreeError> {
-        let mut weighted: Vec<f64> = self
+    /// Square root of the second moment at each node, in ps. Carry both
+    /// downstream weights and moments as square roots: hypot adds their
+    /// squares without forming C × m1, which can underflow or overflow
+    /// before multiplication by the edge resistance brings it back in range.
+    pub(super) fn sqrt_second_moments_ps(&self, first_ps: &[f64]) -> Result<Vec<f64>, TreeError> {
+        let mut sqrt_weight: Vec<f64> = self
             .cap
             .iter()
             .zip(first_ps)
-            .map(|(cap, first)| cap * first)
+            .map(|(cap, first)| cap.sqrt() * first.sqrt())
             .collect();
         for step in self.order.iter().skip(1).rev() {
-            weighted[step.parent] += weighted[step.node];
+            sqrt_weight[step.parent] = sqrt_weight[step.parent].hypot(sqrt_weight[step.node]);
         }
-        let mut second = vec![0.; self.names.len()];
+        let mut roots = vec![0_f64; self.names.len()];
         for step in self.order.iter().skip(1) {
-            let tau = second[step.parent] + (step.ohms * OHM_FF_TO_PS) * weighted[step.node];
-            if !tau.is_finite() {
+            let edge = (step.ohms.sqrt() * OHM_FF_TO_PS.sqrt()) * sqrt_weight[step.node];
+            let root = roots[step.parent].hypot(edge);
+            if !(root * root).is_finite() {
                 return Err(TreeError::MomentOverflow {
                     node: self.names[step.node].into(),
                 });
             }
-            second[step.node] = tau;
+            roots[step.node] = root;
         }
-        Ok(second)
+        Ok(roots)
     }
 
     /// Each load connection with the id of its node.

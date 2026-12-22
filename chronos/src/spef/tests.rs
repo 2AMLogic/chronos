@@ -1,4 +1,7 @@
 use super::*;
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 const HEADER: &str = r#"*SPEF "IEEE 1481-1999"
 *DESIGN "chip"
@@ -542,16 +545,61 @@ fn dense_moments(circuit: &Circuit) -> (Vec<f64>, Vec<f64>) {
     )
 }
 
-fn ngspice_on_path() -> Option<std::path::PathBuf> {
-    std::env::var_os("PATH")
-        .as_deref()
-        .map(std::env::split_paths)
-        .map(|paths| {
-            paths
-                .map(|dir| dir.join("ngspice"))
-                .find(|path| path.is_file())
-        })
-        .unwrap_or(None)
+fn ngspice_on_path(caller: &Path, search_path: &OsStr) -> Option<PathBuf> {
+    std::env::split_paths(search_path)
+        .map(|dir| caller.join(dir).join("ngspice"))
+        .find(|path| path.is_file())
+}
+
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new_in(parent: &Path) -> Self {
+        let pid = std::process::id();
+        let mut attempt = 0_u64;
+        loop {
+            let path = parent.join(format!("chronos-spef-{pid}-{attempt}"));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
+                Err(err) => panic!("could not create {}: {err}", path.display()),
+            }
+        }
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn ngspice_lookup_resolves_a_relative_path_entry() {
+    let dir = ScratchDir::new_in(&std::env::temp_dir());
+    let caller = dir.0.canonicalize().unwrap();
+    let bin = caller.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let executable = bin.join("ngspice");
+    fs::write(&executable, "").unwrap();
+    assert_eq!(
+        ngspice_on_path(&caller, OsStr::new("bin")),
+        Some(executable)
+    );
+}
+
+#[test]
+fn scratch_cleanup_preserves_an_existing_directory() {
+    let parent = ScratchDir::new_in(&std::env::temp_dir());
+    let existing = ScratchDir::new_in(&parent.0);
+    let marker = existing.0.join("keep");
+    fs::write(&marker, "original").unwrap();
+    let acquired = ScratchDir::new_in(&parent.0);
+    let path = acquired.0.clone();
+    assert_ne!(path, existing.0);
+    drop(acquired);
+    assert!(!path.exists());
+    assert_eq!(fs::read_to_string(marker).unwrap(), "original");
 }
 
 // The circuit as an ngspice deck: a 1 V step with a 1 fs edge, the same
@@ -589,12 +637,11 @@ fn deck(name: &str, circuit: &Circuit, elmore_ps: f64) -> String {
     text
 }
 
-fn run_ngspice(ngspice: &std::path::Path, dir: &std::path::Path, file: &str, deck: &str) -> String {
-    let path = dir.join(file);
-    std::fs::write(&path, deck).unwrap();
+fn run_ngspice(ngspice: &Path, dir: &Path, file: &str, deck: &str) -> String {
+    fs::write(dir.join(file), deck).unwrap();
     let output = std::process::Command::new(ngspice)
         .arg("-b")
-        .arg(&path)
+        .arg(file)
         .current_dir(dir)
         .output()
         .unwrap();
@@ -622,23 +669,44 @@ fn measurement(output: &str, name: &str) -> f64 {
 
 #[test]
 fn a_single_section_is_exact_with_and_without_receiver_capacitance() {
-    for pin in [0., 3.] {
+    for (ohms, cap, pin) in [
+        (2e3, 5., 0.),
+        (2e3, 5., 3.),
+        (1e197, 1e-260, 0.), // C × m1 underflows.
+        (1e-195, 1e260, 0.), // C × m1 overflows.
+        (1e-200, 1., 0.),    // m2 underflows, but its square root is representable.
+    ] {
         let circuit = Circuit {
             parent: vec![0, 0],
-            resistor: vec![0., 2e3],
-            cap: vec![0., 5.],
+            resistor: vec![0., ohms],
+            cap: vec![0., cap],
             coupling: vec![],
             pin: vec![0., pin],
             loads: vec![1],
         };
         let net = &parse(&net_text(&circuit)).unwrap().nets[0];
-        let tau = 2e3 * (5. + pin) * 1e-3;
+        let tau = ohms * (cap + pin) * 1e-3;
         let delay = net.two_moment_delays_ps(pin_caps(&circuit)).unwrap()["n1"];
-        assert_eq!(delay.elmore_ps, tau);
         let error = |value: f64, exact: f64| (value / exact - 1.).abs();
-        assert!(error(delay.delay_ps, LN_2 * tau) < 1e-12);
+        assert!(error(delay.elmore_ps, tau) < 1e-12);
+        assert!(
+            error(delay.delay_ps, LN_2 * tau) < 1e-12,
+            "{delay:?}, τ = {tau}"
+        );
         assert!(error(delay.slew_ps, LN_9 * tau) < 1e-12);
     }
+}
+
+#[test]
+fn a_subnormal_resistance_can_drive_a_finite_delay() {
+    let mut net = parse(&net_text(&ladder(1, &[1]))).unwrap().nets.remove(0);
+    net.resistors[0].ohms = 1e-320;
+    net.capacitors[0].cap_ff = 1e260;
+    let tau = (1e-320 * 1e260) * 1e-3;
+    let delay = net.two_moment_delays_ps(|_| 0.).unwrap()["n1"];
+    assert!((delay.elmore_ps / tau - 1.).abs() < 1e-12);
+    assert!((delay.delay_ps / (LN_2 * tau) - 1.).abs() < 1e-12);
+    assert!((delay.slew_ps / (LN_9 * tau) - 1.).abs() < 1e-12);
 }
 
 #[test]
@@ -675,7 +743,10 @@ fn the_moments_match_a_dense_solve_on_a_branched_tree() {
     let (first, second) = dense_moments(&circuit);
     for (id, name) in tree.names().iter().enumerate() {
         if *name == "n0" {
-            assert_eq!((moments.first_ps[id], moments.second_ps2[id]), (0., 0.));
+            assert_eq!(
+                (moments.first_ps[id], moments.sqrt_second_ps[id].powi(2)),
+                (0., 0.)
+            );
             continue;
         }
         let k = node_id(name) - 1;
@@ -686,9 +757,9 @@ fn the_moments_match_a_dense_solve_on_a_branched_tree() {
             first[k]
         );
         assert!(
-            (moments.second_ps2[id] / second[k] - 1.).abs() < 1e-10,
+            (moments.sqrt_second_ps[id].powi(2) / second[k] - 1.).abs() < 1e-10,
             "{name}: m2 {} against {}",
-            moments.second_ps2[id],
+            moments.sqrt_second_ps[id].powi(2),
             second[k]
         );
     }
@@ -803,12 +874,13 @@ fn a_ladder_of_100_000_nodes_needs_no_recursion() {
 
 #[test]
 fn ngspice_step_responses_stay_within_the_stated_bounds() {
-    let Some(ngspice) = ngspice_on_path() else {
+    let caller = std::env::current_dir().unwrap();
+    let Some(ngspice) = std::env::var_os("PATH").and_then(|path| ngspice_on_path(&caller, &path))
+    else {
         println!("skipping: ngspice is not on PATH, so the estimates were not compared with a simulated step response");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("chronos-spef-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new_in(&std::env::temp_dir());
     let version = std::process::Command::new(&ngspice)
         .arg("--version")
         .output()
@@ -841,7 +913,7 @@ fn ngspice_step_responses_stay_within_the_stated_bounds() {
             .fold(0., f64::max);
         let output = run_ngspice(
             &ngspice,
-            &dir,
+            &dir.0,
             &format!("case{index}.cir"),
             &deck(name, circuit, elmore),
         );
@@ -882,5 +954,4 @@ fn ngspice_step_responses_stay_within_the_stated_bounds() {
             }
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
