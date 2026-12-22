@@ -141,6 +141,9 @@ pub use parasitics::AnnotationError;
 ///
 /// # Errors
 ///
+/// Returns a [`StaError::NegativeCapacitance`] if a wire or a load terminal
+/// contributes a negative capacitance to its net.
+///
 /// Returns a [`StaError::ForeignGraph`] when a vertex, an edge or an order
 /// entry of `graph` does not fit `netlist` or the graph; a
 /// [`StaError::Sequential`] when a pin carries a recovery or removal check; a
@@ -720,6 +723,13 @@ pub enum StaError {
         /// What the number is, for example `period of clock "vclk"`.
         what: String,
     },
+    /// A wire or load terminal contributes a negative capacitance to its net.
+    NegativeCapacitance {
+        /// The wire or pin load and its location.
+        what: String,
+        /// The offending capacitance in fF.
+        value: f64,
+    },
     /// An input constraint names a port that is not an input port of the
     /// module.
     UnknownInputPort {
@@ -814,6 +824,7 @@ impl fmt::Display for StaError {
             ),
             Self::NoEdges { clock } => write!(f, "clock {clock:?} states no edges"),
             Self::NonFinite { what } => write!(f, "{what} is not a finite number"),
+            Self::NegativeCapacitance { what, value } => write!(f, "{what} is negative ({value} fF)"),
             Self::UnknownInputPort { port } => {
                 write!(f, "no input port {port:?} for an input constraint")
             }
@@ -1020,7 +1031,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             }
             self.wire_delays = annotation.delays;
         }
-        self.find_loads(&wire);
+        self.find_loads(&wire)?;
         let sweeps = ANALYSES.map(|analysis| self.sweep(analysis, &starts));
         self.arrivals = sweeps.into_iter().collect::<Result<Vec<_>, StaError>>()?;
         let mut paths = Vec::new();
@@ -1298,9 +1309,15 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
 
     /// Finds the capacitance and the fanout of every net bit: the wire
     /// capacitance `wire` of each, and the capacitance of its load terminals.
-    fn find_loads(&mut self, wire: &[f64]) {
+    fn find_loads(&mut self, wire: &[f64]) -> Result<(), StaError> {
         let netlist = self.netlist;
         for (bit, wire) in netlist.nets.iter().zip(wire) {
+            if *wire < 0.0 {
+                return Err(StaError::NegativeCapacitance {
+                    what: format!("wire capacitance of net {:?}", bit.name),
+                    value: *wire,
+                });
+            }
             let mut cap = *wire;
             let mut fanout = 0;
             let mut seen = HashSet::new();
@@ -1309,11 +1326,19 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     continue;
                 }
                 fanout += 1;
-                cap += self.terminal_cap(load);
+                let pin_load = self.terminal_cap(load);
+                if pin_load < 0.0 {
+                    return Err(StaError::NegativeCapacitance {
+                        what: format!("pin load at {:?}", pin_name(netlist, load)),
+                        value: pin_load,
+                    });
+                }
+                cap += pin_load;
             }
             self.caps.push(cap);
             self.fanout.push(fanout);
         }
+        Ok(())
     }
 
     /// The capacitance in fF a load terminal charges its net bit with: that
@@ -2322,6 +2347,65 @@ mod tests {
             "the pin load of the output port"
         );
         assert_eq!((min.points[5].cap, min.points[5].fanout), (None, None));
+        Ok(())
+    }
+
+    #[test]
+    fn a_positive_net_total_cannot_hide_a_negative_port_or_wire_load() -> R<()> {
+        let library = library(&inverter())?;
+        let (netlist, graph) = design(
+            "module top(input a, output b); INV u1(.A(a), .ZN(b)); endmodule",
+            &library,
+        )?;
+        for (port, wire, what) in [
+            (-1.0, 2.0, "pin load at \"b\""),
+            (2.0, -1.0, "wire capacitance of net \"b\""),
+        ] {
+            let mut constraints = constrained(&["a"], &["b"]);
+            constraints.outputs.get_mut("b").unwrap().pin_load = port;
+            constraints.wire_caps.insert("b".into(), wire);
+            assert_eq!(
+                analyze(&netlist, &graph, &constraints),
+                Err(StaError::NegativeCapacitance {
+                    what: what.into(),
+                    value: -1.0
+                })
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_effective_receiver_pin_capacitance_is_checked() -> R<()> {
+        let mut constraints = constrained(&["a"], &["b"]);
+        constraints.wire_caps.insert("a".into(), 2.0);
+        for (attributes, effective) in [
+            ("capacitance : -1; rise_capacitance : 3;", -1.0),
+            ("rise_capacitance : -2; fall_capacitance : -1;", -1.0),
+            ("rise_capacitance : -1; fall_capacitance : 3;", 3.0),
+        ] {
+            let library = library(&cell(
+                "INV",
+                &input_pin("A", attributes),
+                &[("A", "negative_unate")],
+            ))?;
+            let (netlist, graph) = design(
+                "module top(input a, output b); INV u1(.A(a), .ZN(b)); endmodule",
+                &library,
+            )?;
+            let result = analyze(&netlist, &graph, &constraints);
+            if effective < 0.0 {
+                assert_eq!(
+                    result,
+                    Err(StaError::NegativeCapacitance {
+                        what: "pin load at \"u1/A\"".into(),
+                        value: effective
+                    })
+                );
+            } else {
+                assert_eq!(result?.paths[0].points[0].cap, Some(2.0 + effective));
+            }
+        }
         Ok(())
     }
 

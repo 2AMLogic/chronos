@@ -713,6 +713,16 @@ fn a_net_with_parasitics_and_a_wire_load_is_refused() {
     let timing = analyze_with_spef(&netlist, &graph, &constraints, &spef).unwrap();
     let last = point(path(&timing, "b", Analysis::Max), "u2/ZN");
     assert_eq!(last.cap, Some(7.0));
+
+    // The 4 fF of wire on lumped net b cannot mask its negative pin load.
+    constraints.outputs.get_mut("b").unwrap().pin_load = -1.0;
+    assert_eq!(
+        analyze_with_spef(&netlist, &graph, &constraints, &spef),
+        Err(StaError::NegativeCapacitance {
+            what: "pin load at \"b\"".into(),
+            value: -1.0
+        })
+    );
 }
 
 #[test]
