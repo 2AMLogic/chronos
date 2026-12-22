@@ -11,8 +11,11 @@
 //! and RC tree delay and slew calculator, and [`sta`], the static timing analysis
 //! of a netlist under parsed SDC or programmatic constraints, with
 //! register-to-register setup and hold checks on ideal or propagated clocks.
-//! Recovery and removal checks are not analyzed. The analysis matches all three fixtures
-//! (`inv_chain`, `comb_mux_adder`, `reg_to_reg`).
+//! Recovery and removal checks are not analyzed. The analysis matches the
+//! three fixtures without parasitics (`inv_chain`, `comb_mux_adder`,
+//! `reg_to_reg`). With a SPEF file it takes net load and Elmore wire delay
+//! from the extracted RC trees and matches the hand derivation of a fourth
+//! fixture, `rc_pipeline`; a transition does not degrade along a wire.
 
 mod cursor;
 

@@ -303,6 +303,7 @@ fn read_net(
     declared_cap_ff: f64,
 ) -> Result<Net, ParseError> {
     let mut net = Net {
+        delimiters: (&spef.header).into(),
         name,
         declared_cap_ff,
         connections: Vec::new(),

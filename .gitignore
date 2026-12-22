@@ -12,6 +12,8 @@ __pycache__/
 *.fst
 *.raw
 *.spef
+# ...but the hand-written SPEF files of the fixture corpus are sources.
+!fixtures/**/*.spef
 
 # Environment
 .env

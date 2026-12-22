@@ -1,14 +1,71 @@
 //! Static timing analysis of a netlist: what [`analyze`] computes from a
 //! linked [`Netlist`], the [`TimingGraph`] that [`build`](crate::graph::build)
-//! made of it, and a [`TimingConstraints`].
+//! made of it, and a [`TimingConstraints`], and what [`analyze_with_spef`]
+//! computes when it is also given the extracted parasitics of a [`Spef`].
 //!
 //! # The model
 //!
 //! A net bit is one lumped capacitance: the capacitance of the pins that load
 //! it, the wire capacitance stated for it, and the pin load of an output port
 //! it reaches. Its fanout is its number of load terminals, an output port
-//! included. A net delays nothing: the edge from the driver of a net bit to one
-//! of its loads passes the arrival and the slew on unchanged.
+//! included. Without parasitics a net delays nothing: the edge from the driver
+//! of a net bit to one of its loads passes the arrival and the slew on
+//! unchanged.
+//!
+//! # Extracted parasitics
+//!
+//! [`analyze_with_spef`] reads the wire of a net bit from its `*D_NET` block
+//! in a SPEF file, where it has one. The `*CAP` records of a block are wire
+//! capacitance: the capacitance of a pin comes from the library and the pin
+//! load of an output port from the constraints, as for any other net bit, and
+//! a block does not restate them. A coupling capacitor counts at its full
+//! value, as if its other terminal were held still.
+//!
+//! * The load on the driver of an annotated net bit is the sum of its `*CAP`
+//!   records, the capacitance of the pins that load it and the pin load of
+//!   an output port it reaches. A delay arc reads its tables at that load,
+//!   as it does at a lumped one: the resistance of the wire hides none of it
+//!   from the driver.
+//! * The edge from the driver to a load is delayed by the Elmore delay of
+//!   the load: each resistor on the way from the driver adds its resistance
+//!   times all the capacitance beyond it, the capacitance of the pins and of
+//!   the port at their nodes included
+//!   ([`Net::elmore_delays_from_ps`](crate::spef::Net::elmore_delays_from_ps)).
+//! * The slew passes through the wire unchanged. A wire does slow an edge
+//!   down, and the analysis does not model that yet: the transition at a
+//!   load is the transition at the driver.
+//! * An ideal clock ignores the wire delay of its network, as it ignores the
+//!   delay of the cells in it. A propagated clock is delayed by the wires on
+//!   the way to a clock pin, which moves the launch and the capture alike.
+//!
+//! A net bit without a block keeps the lumped model above. A net bit with
+//! both a block and a wire capacitance in the constraints is refused, so
+//! that no wire is counted twice, and so is a block that does not fit the
+//! netlist: an [`AnnotationError`] names it.
+//!
+//! The connections of a block must be the terminals the netlist ties to the
+//! net bit, each once: its driver (if any) and its loads. Its resistors must
+//! form a connected tree over the local nodes, even on an undriven net.
+//! The capacitance each load terminal adds at its node, that of a library
+//! pin or the pin load of an output port, must be finite and not negative:
+//! a negative one could have a load switch before its driver, so the block
+//! is refused. Only a driven tree contributes wire delays. The netlist
+//! identifies the driver. The analysis ignores the connection direction, its
+//! `*L` load (Liberty supplies the pin capacitance), its `*S` slew, and the
+//! total on the `*D_NET` line.
+//!
+//! A name of the file is read with the delimiters of its header, after the
+//! name map is expanded. A backslash makes the character after it a
+//! character of the name, whatever it is. A net is named as the netlist
+//! spells the net bit: a name that ends in an index between the bus
+//! delimiters of the header, such as `data[3]`, is that bit of a bus, and
+//! any other name is a scalar net. A `*P` connection names a port the same
+//! way. A `*I` connection is an instance and a pin either side of its last
+//! pin delimiter, and a pin that is a member of a bus is named with its
+//! index between the bus delimiters. The linked netlist is one flat module,
+//! so the hierarchy divider separates nothing in it: it is a character of
+//! the name like any other, and `blk/u1:A` is the pin `A` of the instance
+//! the netlist spells `\blk/u1`.
 //!
 //! Timing starts at an input port with an [`InputConstraint`], and at each
 //! source port of a clock, where every edge of the clock's waveform arrives
@@ -69,9 +126,12 @@ use std::fmt;
 use crate::graph::{build, EdgeId, EdgeKind, TimingCheck, TimingGraph, VertexId};
 use crate::liberty::{Direction, Pin, Table, TimingArc, TimingSense, TimingType, Variable};
 use crate::netlist::{NetId, Netlist, Terminal};
+use crate::spef::Spef;
 
 mod from_sdc;
+mod parasitics;
 pub use from_sdc::SdcConversionError;
+pub use parasitics::AnnotationError;
 
 /// Analyzes the timing of the netlist that `graph` was built from, under
 /// `constraints`.
@@ -194,17 +254,135 @@ pub fn analyze<'a, 'lib>(
     graph: &'a TimingGraph<'lib>,
     constraints: &TimingConstraints,
 ) -> Result<TimingResult, StaError> {
-    Analyzer {
-        netlist,
-        graph,
-        constraints,
-        launches: Vec::new(),
-        driven: Vec::new(),
-        caps: Vec::new(),
-        fanout: Vec::new(),
-        arrivals: Vec::new(),
-    }
-    .run()
+    Analyzer::new(netlist, graph, constraints, None).run()
+}
+
+/// Analyzes the timing of the netlist that `graph` was built from, under
+/// `constraints`, with the wires that `spef` holds extracted parasitics for.
+///
+/// A net bit with a `*D_NET` block in `spef` takes its wire capacitance and
+/// its wire delay from that block, as the [module documentation](self)
+/// describes; every other net bit is the lumped capacitance [`analyze`]
+/// makes of it. A file without such a block gives the result of [`analyze`].
+///
+/// # Errors
+///
+/// Returns the errors of [`analyze`], and a [`StaError::Annotation`] when
+/// `spef` does not annotate the netlist: an [`AnnotationError`] names the
+/// block and the connection at fault.
+///
+/// # Examples
+///
+/// ```
+/// use chronos::graph::build;
+/// use chronos::liberty::{parse as parse_library, Library};
+/// use chronos::netlist::{link, parse};
+/// use chronos::spef;
+/// use chronos::sta::{analyze, analyze_with_spef, InputConstraint, TimingConstraints};
+/// # use chronos::sta::{Clock, ClockPropagation, OutputConstraint};
+///
+/// let library_src = r#"
+///   library (demo) {
+///     time_unit : "1ps"; capacitive_load_unit (1, ff); voltage_unit : "1V";
+///     current_unit : "1mA"; pulling_resistance_unit (1, kohm); leakage_power_unit : "1nW";
+///     lu_table_template (t) {
+///       variable_1 : input_net_transition;
+///       index_1 ( "5.0, 50.0" );
+///     }
+///     cell (INV) {
+///       pin (A) { direction : input; capacitance : 2.0; }
+///       pin (ZN) {
+///         direction : output;
+///         timing () {
+///           related_pin : "A"; timing_sense : negative_unate;
+///           cell_rise (t) { values ( "22.0, 40.0" ); }
+///           cell_fall (t) { values ( "16.5, 30.0" ); }
+///           rise_transition (t) { values ( "11.0, 20.0" ); }
+///           fall_transition (t) { values ( "11.0, 20.0" ); }
+///         }
+///       }
+///     }
+///   }
+/// "#;
+/// let library = Library::from_ast(&parse_library(library_src)?)?;
+/// let netlist_src = "module top (a, b);\n  input a;\n  output b;\n  wire n;\n  INV u1 (.A(a), .ZN(n));\n  INV u2 (.A(n), .ZN(b));\nendmodule\n";
+/// let netlist = link(&parse(netlist_src)?.modules[0], &library)?;
+/// let graph = build(&netlist)?;
+/// # let constraints = TimingConstraints {
+/// #     clocks: [(
+/// #         "vclk".to_owned(),
+/// #         Clock {
+/// #             period: 100.0,
+/// #             waveform: vec![0.0, 50.0],
+/// #             propagation: ClockPropagation::Ideal,
+/// #             sources: Vec::new(),
+/// #         },
+/// #     )].into(),
+/// #     inputs: [(
+/// #         "a".to_owned(),
+/// #         InputConstraint {
+/// #             arrival_min: 10.0,
+/// #             arrival_max: 10.0,
+/// #             transition_rise: 10.0,
+/// #             transition_fall: 10.0,
+/// #         },
+/// #     )].into(),
+/// #     outputs: [(
+/// #         "b".to_owned(),
+/// #         OutputConstraint {
+/// #             clock: "vclk".to_owned(),
+/// #             delay_min: 1.0,
+/// #             delay_max: 5.0,
+/// #             pin_load: 3.0,
+/// #         },
+/// #     )].into(),
+/// #     wire_caps: Default::default(),
+/// # };
+///
+/// // One 4 kilohm resistor from u1/ZN to u2/A, with 3 fF of wire at its far end.
+/// let parasitics = spef::parse(
+///     r#"*SPEF "IEEE 1481-1999"
+/// *DESIGN "top"
+/// *DIVIDER /
+/// *DELIMITER :
+/// *BUS_DELIMITER [ ]
+/// *T_UNIT 1 PS
+/// *C_UNIT 1 FF
+/// *R_UNIT 1 KOHM
+/// *L_UNIT 1 HENRY
+/// *D_NET n 3
+/// *CONN
+/// *I u1:ZN O
+/// *I u2:A I
+/// *CAP
+/// 1 u2:A 3
+/// *RES
+/// 1 u1:ZN u2:A 4
+/// *END
+/// "#,
+/// )?;
+/// let wired = analyze_with_spef(&netlist, &graph, &constraints, &parasitics)?;
+///
+/// let max = &wired.paths[1];
+/// let (driver, receiver) = (&max.points[2], &max.points[3]);
+/// assert_eq!((driver.pin.as_str(), receiver.pin.as_str()), ("u1/ZN", "u2/A"));
+/// // u1 drives the 3 fF of the wire and the 2 fF of the pin u2/A.
+/// assert_eq!(driver.cap, Some(5.0));
+/// // The wire takes 4 kilohms * (3 fF + 2 fF) = 20 ps to charge them.
+/// assert!((receiver.delay - 20.0).abs() < 1e-9);
+/// assert!((receiver.arrival - driver.arrival - 20.0).abs() < 1e-9);
+/// // Without the parasitics the path is that much shorter.
+/// let lumped = analyze(&netlist, &graph, &constraints)?;
+/// assert!((max.arrival - lumped.paths[1].arrival - 20.0).abs() < 1e-9);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn analyze_with_spef<'a, 'lib>(
+    netlist: &'a Netlist<'lib>,
+    graph: &'a TimingGraph<'lib>,
+    constraints: &TimingConstraints,
+    spef: &Spef,
+) -> Result<TimingResult, StaError> {
+    Analyzer::new(netlist, graph, constraints, Some(spef)).run()
 }
 
 /// The timing constraints of a design. Construct them directly or use
@@ -401,8 +579,9 @@ pub struct PathPoint {
     pub transition: Transition,
     /// The arrival time at the pin in ps.
     pub arrival: f64,
-    /// The delay in ps of the arc that produced the edge: zero at the
-    /// startpoint and at a pin that only receives a net.
+    /// The delay in ps of what produced the edge: of the arc of a cell, or
+    /// of the wire of a net bit with extracted parasitics. Zero at the
+    /// startpoint, and at a pin that receives a net bit without parasitics.
     pub delay: f64,
     /// The slew at the pin in ps.
     pub slew: f64,
@@ -617,6 +796,9 @@ pub enum StaError {
         /// What the axis holds.
         variable: Variable,
     },
+    /// The SPEF file given to [`analyze_with_spef`] does not annotate the
+    /// netlist.
+    Annotation(AnnotationError),
 }
 
 impl fmt::Display for StaError {
@@ -677,11 +859,18 @@ impl fmt::Display for StaError {
                 f,
                 "the {table} table of the arc from {related_pin:?} to {pin:?} of cell {cell:?} is indexed by {variable:?} along {axis}, not a pin transition"
             ),
+            Self::Annotation(error) => error.fmt(f),
         }
     }
 }
 
 impl std::error::Error for StaError {}
+
+impl From<AnnotationError> for StaError {
+    fn from(error: AnnotationError) -> Self {
+        Self::Annotation(error)
+    }
+}
 
 /// The arrival and the slew at one vertex for one edge.
 #[derive(Debug, Clone, Copy)]
@@ -706,7 +895,7 @@ struct Via {
     edge: EdgeId,
     /// The edge at the vertex the edge starts from.
     from: Transition,
-    /// The delay the edge added: zero for a net.
+    /// The delay the edge added: zero for a net bit without parasitics.
     delay: f64,
 }
 
@@ -781,17 +970,56 @@ struct Analyzer<'a, 'lib> {
     fanout: Vec<u32>,
     /// For each analysis, the arrival at every vertex on each edge.
     arrivals: Vec<Vec<[Option<Arrival>; 2]>>,
+    /// The extracted parasitics, if the analysis was given any.
+    spef: Option<&'a Spef>,
+    /// The delay in ps of the wire along each edge of the graph that is an
+    /// annotated net bit; `None` along a delay arc and a net bit without
+    /// parasitics. Empty without parasitics.
+    wire_delays: Vec<Option<f64>>,
 }
 
 impl<'a, 'lib> Analyzer<'a, 'lib> {
+    fn new(
+        netlist: &'a Netlist<'lib>,
+        graph: &'a TimingGraph<'lib>,
+        constraints: &'a TimingConstraints,
+        spef: Option<&'a Spef>,
+    ) -> Self {
+        Self {
+            netlist,
+            graph,
+            constraints,
+            launches: Vec::new(),
+            driven: Vec::new(),
+            caps: Vec::new(),
+            fanout: Vec::new(),
+            arrivals: Vec::new(),
+            spef,
+            wire_delays: Vec::new(),
+        }
+    }
+
     fn run(mut self) -> Result<TimingResult, StaError> {
         self.check_graph()?;
         self.check_checks()?;
         self.check_numbers()?;
         let starts = self.starts()?;
         let endpoints = self.endpoints()?;
-        let wire = self.wire()?;
+        let mut wire = self.wire()?;
         self.find_driven();
+        if let Some(spef) = self.spef {
+            let annotation = parasitics::annotate(
+                self.netlist,
+                self.graph,
+                spef,
+                |net| self.constraints.wire_caps.contains_key(net),
+                |load| self.terminal_cap(load),
+            )?;
+            for (net, cap) in annotation.caps {
+                wire[net.0] = cap;
+            }
+            self.wire_delays = annotation.delays;
+        }
         self.find_loads(&wire);
         let sweeps = ANALYSES.map(|analysis| self.sweep(analysis, &starts));
         self.arrivals = sweeps.into_iter().collect::<Result<Vec<_>, StaError>>()?;
@@ -1068,10 +1296,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             .collect();
     }
 
-    /// Finds the lumped capacitance and the fanout of every net bit.
+    /// Finds the capacitance and the fanout of every net bit: the wire
+    /// capacitance `wire` of each, and the capacitance of its load terminals.
     fn find_loads(&mut self, wire: &[f64]) {
         let netlist = self.netlist;
-        let outputs = &self.constraints.outputs;
         for (bit, wire) in netlist.nets.iter().zip(wire) {
             let mut cap = *wire;
             let mut fanout = 0;
@@ -1081,18 +1309,42 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     continue;
                 }
                 fanout += 1;
-                cap += match load {
-                    Terminal::Pin { instance, pin } => {
-                        pin_cap(netlist.instances[instance].pins[pin].pin)
-                    }
-                    Terminal::Port(net) => outputs
-                        .get(&netlist.nets[net.0].name)
-                        .map_or(0.0, |output| output.pin_load),
-                };
+                cap += self.terminal_cap(load);
             }
             self.caps.push(cap);
             self.fanout.push(fanout);
         }
+    }
+
+    /// The capacitance in fF a load terminal charges its net bit with: that
+    /// of an input pin, or the pin load of a constrained output port.
+    fn terminal_cap(&self, load: Terminal) -> f64 {
+        match load {
+            Terminal::Pin { instance, pin } => {
+                pin_cap(self.netlist.instances[instance].pins[pin].pin)
+            }
+            Terminal::Port(net) => self
+                .constraints
+                .outputs
+                .get(&self.netlist.nets[net.0].name)
+                .map_or(0.0, |output| output.pin_load),
+        }
+    }
+
+    /// The delay in ps of the wire along the net edge `e` for the arrival
+    /// `source` at its driver: the Elmore delay of an annotated net bit.
+    /// `None` where the wire delays nothing: along a net bit without
+    /// parasitics, and inside the network of an ideal clock, whose edges
+    /// reach every pin as the waveform states them.
+    fn wire_delay(&self, e: EdgeId, source: &Arrival) -> Option<f64> {
+        let ideal = source
+            .launched
+            .and_then(|index| self.launches.get(index))
+            .is_some_and(|launch| launch.clock.propagation == ClockPropagation::Ideal);
+        if ideal {
+            return None;
+        }
+        self.wire_delays.get(e.0).copied().flatten()
     }
 
     /// The capacitance in fF of the net bit `v` drives, if it drives one.
@@ -1134,8 +1386,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 for to in EDGES {
                     for from in EDGES {
                         let carried = match &edge.kind {
+                            // A wire delays an edge and leaves its slew as it is.
                             EdgeKind::Net(_) if from == to => {
-                                on(to).map(|source| (source, source.slew, source.time, 0.0))
+                                on(to).map(|source| match self.wire_delay(e, &source) {
+                                    Some(delay) => {
+                                        (source, source.slew, source.time + delay, delay)
+                                    }
+                                    None => (source, source.slew, source.time, 0.0),
+                                })
                             }
                             EdgeKind::Arc { sense, arc }
                                 if propagates(*sense, arc.timing_type, from, to) =>

@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
-use super::{Connection, ConnectionKind, Direction, Net};
+use super::{Connection, ConnectionKind, Direction, NameDelimiters, Net};
 
 const OHM_FF_TO_PS: f64 = 1e-3;
 
@@ -61,9 +61,51 @@ impl Net {
     /// terminal. If both terminals belong to this net, divide that one load
     /// equally between them. Membership comes from `*CONN`, `*RES` and grounded
     /// `*CAP` records, independent of coupling terminal order. Only extracted
-    /// capacitances enter the first moment.
+    /// capacitances enter the first moment: [`Net::elmore_delays_from_ps`]
+    /// adds the capacitance of the pins the wire also charges.
     pub fn elmore_delays_ps(&self) -> Result<BTreeMap<String, f64>, TreeError> {
-        let tree = Tree::build(self, &|_| 0.)?;
+        self.elmore_delays_from_ps(&self.driver()?.node, &[])
+    }
+
+    /// First-moment delay in ps to every connection but `driver`, for the
+    /// tree rooted at the connection `driver` whatever direction the file
+    /// states for it. Each entry of `pin_caps_ff` adds a capacitance in fF at
+    /// the node it names, beside the extracted capacitance there: the
+    /// capacitance of a pin, which `*CAP` records do not hold. Couplings are
+    /// grounded as for [`Net::elmore_delays_ps`]. All node references use the
+    /// net’s SPEF delimiters and backslash escapes. An unescaped `*DIVIDER`
+    /// separates hierarchy components, while an escaped divider belongs to
+    /// the component name. Result keys retain the spellings from `*CONN`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`TreeError::MissingDriver`] when `driver` is not a
+    /// connection of the net, and the other [`TreeError`]s when the resistors
+    /// do not form a tree that reaches every node from it. A node only
+    /// `pin_caps_ff` names is such a node. An entry of `pin_caps_ff` that is
+    /// negative or not finite is a [`TreeError::InvalidExtraCap`] naming its
+    /// node as the entry spells it: each entry is checked by itself, whatever
+    /// else lies at that node.
+    pub fn elmore_delays_from_ps(
+        &self,
+        driver: &str,
+        pin_caps_ff: &[(&str, f64)],
+    ) -> Result<BTreeMap<String, f64>, TreeError> {
+        self.elmore_delays(Some(driver), pin_caps_ff, self.delimiters)
+    }
+
+    /// Match all RC endpoints with the supplied delimiters and keep connection
+    /// spellings in the result. With no driver, validate the network only.
+    pub(crate) fn elmore_delays<'a>(
+        &'a self,
+        driver: Option<&str>,
+        pin_caps_ff: &[(&'a str, f64)],
+        delimiters: NameDelimiters,
+    ) -> Result<BTreeMap<String, f64>, TreeError> {
+        let tree = Tree::rooted(self, driver, pin_caps_ff, delimiters)?;
+        if driver.is_none() {
+            return Ok(BTreeMap::new());
+        }
         let first = tree.first_moments_ps()?;
         Ok(tree
             .loads()
@@ -101,13 +143,11 @@ impl Net {
 /// The resistive tree behind [`Net::elmore_delays_ps`] and
 /// [`Net::two_moment_delays_ps`], assembled under their shared rules.
 pub(super) struct Tree<'a> {
-    net: &'a Net,
     names: Vec<&'a str>,
-    ids: HashMap<&'a str, usize>,
+    loads: Vec<(&'a Connection, usize)>,
     order: Vec<Step>,
     /// Capacitance to ground at each node, in fF.
     cap: Vec<f64>,
-    root: usize,
 }
 
 impl<'a> Tree<'a> {
@@ -117,74 +157,100 @@ impl<'a> Tree<'a> {
         net: &'a Net,
         extra_cap_ff: &dyn Fn(&Connection) -> f64,
     ) -> Result<Self, TreeError> {
-        let driver = net.driver()?;
+        let driver = &net.driver()?.node;
+        let mut tree = Self::rooted(net, Some(driver), &[], net.delimiters)?;
+        for &(pin, id) in &tree.loads {
+            tree.cap[id] += extra_cap(&pin.node, extra_cap_ff(pin))?;
+        }
+        Ok(tree)
+    }
+
+    /// Assemble the RC tree using the caller's node naming rules. An
+    /// undriven net still needs a connected, acyclic resistor network.
+    fn rooted(
+        net: &'a Net,
+        driver: Option<&str>,
+        pin_caps_ff: &[(&'a str, f64)],
+        delimiters: NameDelimiters,
+    ) -> Result<Self, TreeError> {
         let mut ids = HashMap::new();
         let mut names = Vec::new();
-        let mut intern = |name| {
-            ids.entry(name).or_insert_with(|| {
+        let mut intern = |ids: &mut HashMap<_, _>, name: &'a str| {
+            *ids.entry(delimiters.rc_node(name)).or_insert_with(|| {
                 names.push(name);
                 names.len() - 1
-            });
+            })
         };
-        for pin in &net.connections {
-            intern(pin.node.as_str());
-        }
+        let mut loads: Vec<_> = net
+            .connections
+            .iter()
+            .map(|pin| (pin, intern(&mut ids, &pin.node)))
+            .collect();
+        // Look up the driver before adding internal nodes: only a connection
+        // may drive. For validation alone any node can root a nonempty tree.
+        let root = match driver {
+            Some(name) => *ids
+                .get(&delimiters.rc_node(name))
+                .ok_or(TreeError::MissingDriver)?,
+            None => 0,
+        };
+        loads.retain(|&(_, id)| id != root);
         for res in &net.resistors {
-            intern(&res.from);
-            intern(&res.to);
+            intern(&mut ids, &res.from);
+            intern(&mut ids, &res.to);
         }
         for cap in &net.capacitors {
             if cap.other.is_none() {
-                intern(&cap.node);
+                intern(&mut ids, &cap.node);
             }
         }
+        for (node, _) in pin_caps_ff {
+            intern(&mut ids, node);
+        }
 
+        if names.is_empty() {
+            return Err(TreeError::MissingDriver);
+        }
+        let node_id = |name| ids[&delimiters.rc_node(name)];
         let mut edges = vec![Vec::new(); names.len()];
         for (id, res) in net.resistors.iter().enumerate() {
-            let from = ids[res.from.as_str()];
-            let to = ids[res.to.as_str()];
+            let from = node_id(&res.from);
+            let to = node_id(&res.to);
             edges[from].push((to, res.ohms, id));
             edges[to].push((from, res.ohms, id));
         }
-        let root = ids[driver.node.as_str()];
+
         let order = tree_order(root, &names, &edges)?;
-        let mut cap = vec![0.; names.len()];
-        for capacitor in &net.capacitors {
-            let local = ids.get(capacitor.node.as_str()).copied();
-            if let Some(other) = &capacitor.other {
-                match (local, ids.get(other.as_str()).copied()) {
+        let mut cap_at_node = vec![0.; names.len()];
+        for cap in &net.capacitors {
+            if let Some(other) = &cap.other {
+                let local = ids.get(&delimiters.rc_node(&cap.node)).copied();
+                match (local, ids.get(&delimiters.rc_node(other)).copied()) {
                     (Some(a), Some(b)) => {
-                        cap[a] += capacitor.cap_ff / 2.;
-                        cap[b] += capacitor.cap_ff / 2.;
+                        cap_at_node[a] += cap.cap_ff / 2.;
+                        cap_at_node[b] += cap.cap_ff / 2.;
                     }
-                    (Some(i), None) | (None, Some(i)) => cap[i] += capacitor.cap_ff,
+                    (Some(i), None) | (None, Some(i)) => cap_at_node[i] += cap.cap_ff,
                     (None, None) => {
                         return Err(TreeError::NoLocalCouplingTerminal {
-                            from: capacitor.node.clone(),
+                            from: cap.node.clone(),
                             to: other.clone(),
                         })
                     }
                 }
             } else {
-                cap[ids[capacitor.node.as_str()]] += capacitor.cap_ff;
+                cap_at_node[node_id(&cap.node)] += cap.cap_ff;
             }
         }
-        for pin in net.connections.iter().filter(|pin| pin.node != driver.node) {
-            let extra = extra_cap_ff(pin);
-            if !(extra.is_finite() && extra >= 0.) {
-                return Err(TreeError::InvalidExtraCap {
-                    node: pin.node.clone(),
-                });
-            }
-            cap[ids[pin.node.as_str()]] += extra;
+        for &(node, cap_ff) in pin_caps_ff {
+            cap_at_node[node_id(node)] += extra_cap(node, cap_ff)?;
         }
+
         Ok(Self {
-            net,
             names,
-            ids,
+            loads,
             order,
-            cap,
-            root,
+            cap: cap_at_node,
         })
     }
 
@@ -251,10 +317,18 @@ impl<'a> Tree<'a> {
 
     /// Each load connection with the id of its node.
     pub(super) fn loads(&self) -> impl Iterator<Item = (&'a str, usize)> + '_ {
-        self.net.connections.iter().filter_map(|pin| {
-            let id = self.ids[pin.node.as_str()];
-            (id != self.root).then_some((pin.node.as_str(), id))
-        })
+        self.loads.iter().map(|&(pin, id)| (pin.node.as_str(), id))
+    }
+}
+
+/// `cap_ff` when a caller may add it at `node` beside the extracted
+/// capacitance: a finite capacitance that is not negative. A negative one
+/// would let a load switch before its driver.
+fn extra_cap(node: &str, cap_ff: f64) -> Result<f64, TreeError> {
+    if cap_ff.is_finite() && cap_ff >= 0. {
+        Ok(cap_ff)
+    } else {
+        Err(TreeError::InvalidExtraCap { node: node.into() })
     }
 }
 
