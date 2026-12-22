@@ -4,10 +4,11 @@ use std::borrow::Cow;
 
 use super::Header;
 
-/// Delimiters that distinguish pin references and bus selects from escaped
-/// literal characters in a SPEF node name.
+/// Delimiters for hierarchy paths, pin references and bus selects in SPEF names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NameDelimiters {
+    /// The source header's `*DIVIDER`, or `None` for flat netlist matching.
+    pub hierarchy: Option<char>,
     /// The `*DELIMITER` character between an instance and a pin.
     pub pin: char,
     /// The opening and optional closing characters of `*BUS_DELIMITER`.
@@ -17,6 +18,7 @@ pub struct NameDelimiters {
 impl From<&Header> for NameDelimiters {
     fn from(header: &Header) -> Self {
         Self {
+            hierarchy: Some(header.divider),
             pin: header.delimiter,
             bus: header.bus_delimiter,
         }
@@ -28,20 +30,36 @@ type BitName<'a> = (Cow<'a, str>, Option<i64>);
 
 #[derive(PartialEq, Eq, Hash)]
 pub(super) struct RcNode<'a> {
+    hierarchy: Vec<BitName<'a>>,
     owner: Option<BitName<'a>>,
     node: BitName<'a>,
 }
 
 impl NameDelimiters {
-    /// Identify a connection or internal RC node with the same delimiter and
-    /// escape rules as netlist matching. Keep malformed names distinct by
-    /// their original spelling.
+    /// Split the path before unescaping its components, so a literal divider
+    /// stays in its identifier. Keep malformed names distinct by source spelling.
     pub(super) fn rc_node<'n>(&self, name: &'n str) -> Result<RcNode<'n>, &'n str> {
-        let (owner, node) = match self.split_pin(name) {
+        let mut hierarchy = Vec::new();
+        let mut start = 0;
+        if let Some(divider) = self.hierarchy {
+            for (end, separator) in unescaped_delimiters(name, divider) {
+                let part = &name[start..end];
+                // A leading divider contributes an empty root component.
+                hierarchy.push(if part.is_empty() {
+                    (Cow::Borrowed(""), None)
+                } else {
+                    self.bit(part).ok_or(name)?
+                });
+                start = end + separator.len();
+            }
+        }
+        let leaf = &name[start..];
+        let (owner, node) = match self.split_pin(leaf) {
             Some((owner, node)) => (Some(self.bit(owner).ok_or(name)?), node),
-            None => (None, name),
+            None => (None, leaf),
         };
         Ok(RcNode {
+            hierarchy,
             owner,
             node: self.bit(node).ok_or(name)?,
         })
@@ -79,20 +97,18 @@ impl NameDelimiters {
     /// The instance and the pin either side of the last pin delimiter of
     /// `name` that no backslash escapes.
     pub(crate) fn split_pin<'n>(&self, name: &'n str) -> Option<(&'n str, &'n str)> {
-        let mut at = None;
-        let mut escaped = false;
-        for (offset, c) in name.char_indices() {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == self.pin {
-                at = Some(offset);
-            }
-        }
-        let at = at?;
-        Some((&name[..at], &name[at + self.pin.len_utf8()..]))
+        let (at, delimiter) = unescaped_delimiters(name, self.pin).next_back()?;
+        Some((&name[..at], &name[at + delimiter.len()..]))
     }
+}
+
+/// Occurrences of a delimiter with an even number of preceding backslashes.
+fn unescaped_delimiters(
+    name: &str,
+    delimiter: char,
+) -> impl DoubleEndedIterator<Item = (usize, &str)> {
+    name.match_indices(delimiter)
+        .filter(move |(at, _)| delimiter != '\\' && !ends_escaped(&name[..*at]))
 }
 
 /// Whether `text` ends in a backslash that escapes what follows it: an odd

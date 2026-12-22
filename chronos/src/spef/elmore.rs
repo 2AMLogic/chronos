@@ -61,8 +61,9 @@ impl Net {
     /// the node it names, beside the extracted capacitance there: the
     /// capacitance of a pin, which `*CAP` records do not hold. Couplings are
     /// grounded as for [`Net::elmore_delays_ps`]. All node references use the
-    /// net’s SPEF delimiters and backslash escapes. Result keys retain the
-    /// spellings from `*CONN`.
+    /// net’s SPEF delimiters and backslash escapes. An unescaped `*DIVIDER`
+    /// separates hierarchy components, while an escaped divider belongs to
+    /// the component name. Result keys retain the spellings from `*CONN`.
     ///
     /// # Errors
     ///

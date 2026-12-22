@@ -147,7 +147,12 @@ struct Names<'a> {
 impl<'a> Names<'a> {
     fn of(netlist: &'a Netlist<'_>, header: &Header) -> Self {
         Self {
-            delimiters: header.into(),
+            // The linked design is flat, even when an instance name contains
+            // the SPEF hierarchy divider.
+            delimiters: NameDelimiters {
+                hierarchy: None,
+                ..header.into()
+            },
             netlist,
             nets: netlist
                 .nets

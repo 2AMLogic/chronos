@@ -361,6 +361,14 @@ fn names_are_matched_through_the_delimiters_of_the_header() {
     // 1 kilohm into 1 fF of wire and the 2 fF of u2/A.
     near(point(path(&plain, "b", Analysis::Max), "u2/A").delay, 3.0);
 
+    // In the flat netlist, an escaped slash in a resistor endpoint still
+    // names the same instance as the unescaped slash in its connection.
+    let mixed = net.replace("1 blk/u1:ZN u2:A", r"1 blk\/u1:ZN u2:A");
+    assert_eq!(
+        analyze_with_spef(&netlist, &graph, &constraints, &parasitics(&mixed)).unwrap(),
+        plain
+    );
+
     // The same net behind a name map, with the divider escaped.
     let mapped = format!(
         "{HEADER}*NAME_MAP\n*7 d[1]\n*8 blk\\/u1\n{}",

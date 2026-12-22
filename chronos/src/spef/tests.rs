@@ -115,6 +115,47 @@ fn public_elmore_matches_equivalent_node_spellings() {
 }
 
 #[test]
+fn public_elmore_keeps_coupling_to_a_literal_divider_outside_the_tree() {
+    for divider in ['/', '|'] {
+        let header = HEADER.replace("*DIVIDER /", &format!("*DIVIDER {divider}"));
+        let local = format!("top{divider}u:A");
+        let external = format!(r"top\{divider}u:A");
+        let text = format!(
+            "{header}*D_NET n 4\n*CONN\n*P src I\n*I {local} I\n\
+             *CAP\n1 {local} 2\n2 src {external} 2\n*RES\n1 src {local} 1\n*END"
+        );
+        let net = &parse(&text).unwrap().nets[0];
+        // Only the grounded 2 fF is behind the receiver's 1 kΩ resistor.
+        assert_eq!(net.elmore_delays_ps().unwrap()[&local], 2.);
+        assert_eq!(
+            net.elmore_delays_from_ps(&external, &[]),
+            Err(TreeError::MissingDriver)
+        );
+    }
+}
+
+#[test]
+fn public_elmore_keeps_hierarchical_and_literal_branches_distinct() {
+    for divider in ['/', '|'] {
+        let header = HEADER.replace("*DIVIDER /", &format!("*DIVIDER {divider}"));
+        // Cover both an instance pin and a port with no pin delimiter.
+        for (kind, pin, direction) in [("*I", ":A", "I"), ("*P", "", "O")] {
+            let path = format!("top{divider}u{pin}");
+            let literal = format!(r"top\{divider}u{pin}");
+            let text = format!(
+                "{header}*D_NET n 3\n*CONN\n*P src I\n{kind} {path} {direction}\n{kind} {literal} {direction}\n\
+                 *CAP\n1 {path} 1\n2 {literal} 2\n*RES\n1 src {path} 1\n2 src {literal} 1\n*END"
+            );
+            let net = &parse(&text).unwrap().nets[0];
+            let delays = net.elmore_delays_ps().unwrap();
+            assert_eq!((delays[&path], delays[&literal]), (1., 2.));
+            let loaded = net.elmore_delays_from_ps("src", &[(&literal, 3.)]).unwrap();
+            assert_eq!((loaded[&path], loaded[&literal]), (1., 5.));
+        }
+    }
+}
+
+#[test]
 fn public_elmore_uses_the_files_pin_and_bus_delimiters() {
     let header = HEADER
         .replace("*DELIMITER :", "*DELIMITER .")
