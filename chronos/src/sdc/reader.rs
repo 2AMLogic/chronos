@@ -618,54 +618,52 @@ impl<'a, 'n> Reader<'a, 'n> {
         let mut at = 0;
         while at < args.len() {
             match &args[at] {
-                Arg::Flag(flag) => {
-                    if !flags(command.text).contains(&flag.text) {
-                        return Err(unknown_flag(command.text, *flag));
+                Arg::Flag(flag) => match (command.text, flag.text) {
+                    (
+                        "set_input_delay" | "set_output_delay" | "set_input_transition",
+                        "-min" | "-max",
+                    ) => {
+                        let bound = if flag.text == "-min" {
+                            Bound::Min
+                        } else {
+                            Bound::Max
+                        };
+                        once(&mut bounds, bound, command, *flag)?;
                     }
-                    match flag.text {
-                        "-min" | "-max" => {
-                            let bound = if flag.text == "-min" {
-                                Bound::Min
-                            } else {
-                                Bound::Max
-                            };
-                            once(&mut bounds, bound, command, *flag)?;
-                        }
-                        "-rise" | "-fall" => {
-                            let edge = if flag.text == "-rise" {
-                                Edge::Rise
-                            } else {
-                                Edge::Fall
-                            };
-                            once(&mut edges, edge, command, *flag)?;
-                        }
-                        "-pin_load" | "-wire_load" => {
-                            let kind = if flag.text == "-pin_load" {
-                                LoadKind::Pin
-                            } else {
-                                LoadKind::Wire
-                            };
-                            if load.replace(kind).is_some() {
-                                return Err(SdcError::new(
-                                    flag.span,
-                                    SdcErrorKind::Unexpected {
-                                        expected: "one of -pin_load and -wire_load, not both"
-                                            .to_owned(),
-                                        found: describe(*flag),
-                                    },
-                                ));
-                            }
-                        }
-                        _ => {
-                            if clock.is_some() {
-                                return Err(duplicate_flag(command.text, *flag));
-                            }
-                            clock =
-                                Some(self.value(*flag, "a clock name", args.get(at + 1), end)?);
-                            at += 1;
+                    ("set_input_transition", "-rise" | "-fall") => {
+                        let edge = if flag.text == "-rise" {
+                            Edge::Rise
+                        } else {
+                            Edge::Fall
+                        };
+                        once(&mut edges, edge, command, *flag)?;
+                    }
+                    ("set_load", "-pin_load" | "-wire_load") => {
+                        let kind = if flag.text == "-pin_load" {
+                            LoadKind::Pin
+                        } else {
+                            LoadKind::Wire
+                        };
+                        if load.replace(kind).is_some() {
+                            return Err(SdcError::new(
+                                flag.span,
+                                SdcErrorKind::Unexpected {
+                                    expected: "one of -pin_load and -wire_load, not both"
+                                        .to_owned(),
+                                    found: describe(*flag),
+                                },
+                            ));
                         }
                     }
-                }
+                    ("set_input_delay" | "set_output_delay", "-clock") => {
+                        if clock.is_some() {
+                            return Err(duplicate_flag(command.text, *flag));
+                        }
+                        clock = Some(self.value(*flag, "a clock name", args.get(at + 1), end)?);
+                        at += 1;
+                    }
+                    _ => return Err(unknown_flag(command.text, *flag)),
+                },
                 Arg::Literal(token) => {
                     let expected = if number.is_none() {
                         number = Some(*token);
@@ -781,8 +779,8 @@ impl<'a, 'n> Reader<'a, 'n> {
         let mut at = 0;
         while at < args.len() {
             match &args[at] {
-                Arg::Flag(flag) => match flag.text {
-                    "-from" | "-rise_from" | "-fall_from" => {
+                Arg::Flag(flag) => match (command.text, flag.text) {
+                    (_, "-from" | "-rise_from" | "-fall_from") => {
                         let selector = selector(*flag, args.get(at + 1), end)?;
                         one_of(
                             &mut from,
@@ -791,13 +789,13 @@ impl<'a, 'n> Reader<'a, 'n> {
                             "-from, -rise_from and -fall_from",
                             selector,
                         )?;
-                        at += 2;
+                        at += 1;
                     }
-                    "-through" | "-rise_through" | "-fall_through" => {
+                    (_, "-through" | "-rise_through" | "-fall_through") => {
                         through.push(selector(*flag, args.get(at + 1), end)?);
-                        at += 2;
+                        at += 1;
                     }
-                    "-to" | "-rise_to" | "-fall_to" => {
+                    (_, "-to" | "-rise_to" | "-fall_to") => {
                         let selector = selector(*flag, args.get(at + 1), end)?;
                         one_of(
                             &mut to,
@@ -806,34 +804,31 @@ impl<'a, 'n> Reader<'a, 'n> {
                             "-to, -rise_to and -fall_to",
                             selector,
                         )?;
-                        at += 2;
-                    }
-                    _ => {
-                        if !qualifiers(command.text).contains(&flag.text) {
-                            return Err(unknown_flag(command.text, *flag));
-                        }
-                        match flag.text {
-                            "-setup" => once(&mut checks, Checks::Setup, command, *flag)?,
-                            "-hold" => once(&mut checks, Checks::Hold, command, *flag)?,
-                            "-rise" => once(&mut edges, Edge::Rise, command, *flag)?,
-                            "-fall" => once(&mut edges, Edge::Fall, command, *flag)?,
-                            _ => {
-                                let which = if flag.text == "-start" {
-                                    Reference::Start
-                                } else {
-                                    Reference::End
-                                };
-                                one_of(
-                                    &mut reference,
-                                    *flag,
-                                    command.text,
-                                    "-start and -end",
-                                    which,
-                                )?
-                            }
-                        }
                         at += 1;
                     }
+                    ("set_false_path" | "set_multicycle_path", "-setup") => {
+                        once(&mut checks, Checks::Setup, command, *flag)?;
+                    }
+                    ("set_false_path" | "set_multicycle_path", "-hold") => {
+                        once(&mut checks, Checks::Hold, command, *flag)?;
+                    }
+                    (_, "-rise") => once(&mut edges, Edge::Rise, command, *flag)?,
+                    (_, "-fall") => once(&mut edges, Edge::Fall, command, *flag)?,
+                    ("set_multicycle_path", "-start" | "-end") => {
+                        let which = if flag.text == "-start" {
+                            Reference::Start
+                        } else {
+                            Reference::End
+                        };
+                        one_of(
+                            &mut reference,
+                            *flag,
+                            command.text,
+                            "-start and -end",
+                            which,
+                        )?;
+                    }
+                    _ => return Err(unknown_flag(command.text, *flag)),
                 },
                 Arg::Literal(token) => {
                     // The number of the command, where it takes one and has
@@ -848,7 +843,6 @@ impl<'a, 'n> Reader<'a, 'n> {
                         };
                         return Err(unexpected(expected, *token));
                     }
-                    at += 1;
                 }
                 Arg::Query { span, .. } => {
                     return Err(SdcError::new(
@@ -860,6 +854,7 @@ impl<'a, 'n> Reader<'a, 'n> {
                     ));
                 }
             }
+            at += 1;
         }
         let path = Path {
             from: from.map(|(_, selector)| selector),
@@ -1037,16 +1032,6 @@ fn objects_after<'a>(
     }
 }
 
-/// The qualifier flags of each exception command, beyond the path selectors
-/// they share; none takes a value.
-fn qualifiers(command: &str) -> &'static [&'static str] {
-    match command {
-        "set_false_path" => &["-setup", "-hold", "-rise", "-fall"],
-        "set_multicycle_path" => &["-setup", "-hold", "-rise", "-fall", "-start", "-end"],
-        _ => &["-rise", "-fall"],
-    }
-}
-
 /// Sets `slot` to `value`, unless a flag of the same family set it first: the
 /// same flag twice is a duplicate, and two different ones conflict.
 fn one_of<'a, T>(
@@ -1080,16 +1065,6 @@ fn resolved(objects: &PathObjects) -> &'static str {
         PathObjects::Clocks(_) => "a query for clocks",
         PathObjects::Cells(_) => "a query for cells",
         PathObjects::Pins(_) => "a query for pins",
-    }
-}
-
-/// The flags of each command that takes a number and the objects it applies
-/// to; `-clock` is the only one that takes a value.
-fn flags(command: &str) -> &'static [&'static str] {
-    match command {
-        "set_input_delay" | "set_output_delay" => &["-min", "-max", "-clock"],
-        "set_input_transition" => &["-min", "-max", "-rise", "-fall"],
-        _ => &["-pin_load", "-wire_load"],
     }
 }
 
