@@ -788,13 +788,21 @@ fn the_binary_is_looked_up_from_the_environment() {
 
 /// Writes `script` to `stand_in` and makes it executable, for the tests
 /// that stand in for the oracle with a shell script. Run the result
-/// through [`stand_in_report`], never [`OpenSta::report`] itself.
+/// through [`run_stand_in`].
 #[cfg(unix)]
 fn install_stand_in(stand_in: &Path, script: &str) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::write(stand_in, script).unwrap();
     std::fs::set_permissions(stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
+
+/// Checks the paths in the generated Tcl command file. Decode the escapes
+/// used in its double-quoted arguments before checking them on disk.
+#[cfg(unix)]
+const CHECK_TCL_INPUTS: &str = r#"for command in read_liberty read_verilog read_sdc; do
+    input=$(sed -n "s/^$command \"\(.*\)\"$/\1/p" "$4" | sed 's/\\\([[$"\\]\)/\1/g')
+    test -r "$input"
+done"#;
 
 /// Whether the executable could not be run because some process still
 /// holds it open for writing: `execve` then fails with `ETXTBSY`.
@@ -803,18 +811,18 @@ fn executable_is_busy(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::ExecutableFileBusy
 }
 
-/// The pause before [`stand_in_report`] first retries a busy executable;
+/// The pause before [`run_stand_in`] first retries a busy executable;
 /// it doubles with every further attempt.
 #[cfg(unix)]
 const STAND_IN_FIRST_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
 
-/// The last pause [`stand_in_report`] makes. An executable still busy
+/// The last pause [`run_stand_in`] makes. An executable still busy
 /// after it is reported, so a run is tried six times, with 155 ms of
 /// pauses in all.
 #[cfg(unix)]
 const STAND_IN_LAST_PAUSE: std::time::Duration = std::time::Duration::from_millis(80);
 
-/// Times `run` through `sta`, a stand-in that [`install_stand_in`] wrote.
+/// Runs a raw capture or parsed report with a shell stand-in.
 ///
 /// The tests of this binary run on several threads of one process, and a
 /// fork on another thread while the stand-in was open for writing
@@ -824,13 +832,10 @@ const STAND_IN_LAST_PAUSE: std::time::Duration = std::time::Duration::from_milli
 /// retried after a doubling pause and reported once the last pause is
 /// spent; any other outcome is returned at once.
 #[cfg(unix)]
-fn stand_in_report(
-    sta: &OpenSta,
-    run: &StaRun,
-) -> Result<chronos_harness::opensta::OracleOutput, OracleError> {
+fn run_stand_in<T>(mut run: impl FnMut() -> Result<T, OracleError>) -> Result<T, OracleError> {
     let mut pause = STAND_IN_FIRST_PAUSE;
     loop {
-        match sta.report(run) {
+        match run() {
             Err(OracleError::Io(error))
                 if executable_is_busy(&error) && pause <= STAND_IN_LAST_PAUSE =>
             {
@@ -877,7 +882,8 @@ fn a_stand_in_report_retries_while_another_thread_holds_the_executable_open_for_
     let is_open = held_open_for_writing(&stand_in, std::time::Duration::from_millis(50));
     is_open.recv().unwrap();
     let sta = OpenSta::from_path(&stand_in);
-    let out = stand_in_report(&sta, &StaRun::new("inv_chain"));
+    let run = StaRun::new("inv_chain");
+    let out = run_stand_in(|| sta.report(&run));
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(
         out.unwrap().report,
@@ -896,10 +902,7 @@ fn a_stand_in_uses_caller_relative_paths_and_reports_diagnostics_from_both_strea
     let script = format!(
         r#"#!/bin/sh
 set -eu
-for command in read_liberty read_verilog read_sdc; do
-    input=$(sed -n "s/^${{command}} \"\(.*\)\"$/\1/p" "$4")
-    test -r "$input"
-done
+{CHECK_TCL_INPUTS}
 printf '%s\n' 'Warning stdout diagnostic' 'Error stdout diagnostic'
 printf '%s\n' 'Warning stderr diagnostic' 'Error stderr diagnostic' >&2
 exec cat '{}'
@@ -918,13 +921,13 @@ exec cat '{}'
         .liberty("../fixtures/chronos_test_stdcells.lib")
         .verilog("../fixtures/inv_chain/inv_chain.v")
         .sdc("../fixtures/inv_chain/inv_chain.sdc");
-    let out = stand_in_report(&sta, &run);
+    let out = run_stand_in(|| sta.report(&run));
 
     // The clock table row of a clock named `ErrorClk` starts with `Error`, as
     // a diagnostic record does, and must not be taken for one.
     let error_clk = captured("inv_chain").replace("vclk", "ErrorClk");
     std::fs::write(&report, &error_clk).unwrap();
-    let named = stand_in_report(&sta, &run);
+    let named = run_stand_in(|| sta.report(&run));
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(on_path.path(), stand_in);
     let out = out.unwrap();
@@ -965,7 +968,7 @@ fn a_stand_in_runs_in_the_caller_directory_and_failures_carry_stdout() {
         .liberty("../fixtures/chronos_test_stdcells.lib")
         .verilog("../fixtures/inv_chain/inv_chain.v")
         .sdc("../fixtures/inv_chain/inv_chain.sdc");
-    let err = stand_in_report(&sta, &run);
+    let err = run_stand_in(|| sta.report(&run));
     let _ = std::fs::remove_dir_all(&dir);
     let message = err.expect_err("the stand-in exits nonzero").to_string();
     assert!(
@@ -988,12 +991,12 @@ fn a_stand_in_report_retries_only_a_busy_executable() {
     let sta = OpenSta::from_path(&stand_in);
     let run = StaRun::new("inv_chain");
 
-    let failed = stand_in_report(&sta, &run);
+    let failed = run_stand_in(|| sta.report(&run));
     let runs = std::fs::read_to_string(&runs).unwrap_or_default();
 
     let is_open = held_open_for_writing(&stand_in, std::time::Duration::from_secs(2));
     is_open.recv().unwrap();
-    let busy = stand_in_report(&sta, &run);
+    let busy = run_stand_in(|| sta.report(&run));
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
         matches!(failed, Err(OracleError::Failed { .. })),
@@ -1007,6 +1010,188 @@ fn a_stand_in_report_retries_only_a_busy_executable() {
     assert!(
         matches!(&busy, Err(OracleError::Io(error)) if executable_is_busy(error)),
         "{busy:?}"
+    );
+}
+
+/// Environment variable that makes the test below run as one capture, in a
+/// copy of this test binary that the test spawned.
+#[cfg(unix)]
+const RAW_CAPTURE: &str = "CHRONOS_HARNESS_RAW_CAPTURE";
+
+/// Environment variable that marks the capture whose program holds its
+/// command file unread until the other capture is over.
+#[cfg(unix)]
+const RAW_CAPTURE_WAITS: &str = "CHRONOS_HARNESS_RAW_CAPTURE_WAITS";
+
+/// A stand-in for a raw capture. When [`RAW_CAPTURE_WAITS`] is set, it says
+/// that it has started and reads the command file it was given (`$4`) only
+/// after the caller creates `../go`. It checks that the named inputs can be
+/// read, prints the file's text on stdout and its path on both streams.
+#[cfg(unix)]
+fn raw_stand_in() -> String {
+    format!(
+        r#"#!/bin/sh
+set -eu
+if [ -n "${{CHRONOS_HARNESS_RAW_CAPTURE_WAITS:-}}" ]; then
+    test -r "$4"
+    : > ../started
+    waited=0
+    while [ ! -e ../go ]; do
+        if [ "$waited" -eq 3000 ]; then
+            echo 'the other capture never ended' >&2
+            exit 5
+        fi
+        sleep 0.01
+        waited=$((waited + 1))
+    done
+fi
+{CHECK_TCL_INPUTS}
+# Start the marker on its own line even when libtest has printed progress.
+printf '\nCHRONOS_RAW_STDOUT\t%s\n' "$4"
+cat "$4"
+printf 'CHRONOS_RAW_STDERR\t%s\n' "$4" >&2
+"#
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn two_overlapping_raw_captures_stream_their_own_output_and_leave_no_command_file() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    if std::env::var_os(RAW_CAPTURE).is_some() {
+        // One capture, in a copy of this binary the test spawned with pipes
+        // of its own, so that what the program streams can be read back.
+        // The executable and the inputs are named as a caller may, relative
+        // to the working directory.
+        let sta = OpenSta::from_path("../sta");
+        let run = StaRun::new("inv_chain")
+            .liberty("../fixtures/chronos_test_stdcells.lib")
+            .verilog("../fixtures/inv_chain/inv_chain.v")
+            .sdc("../fixtures/inv_chain/inv_chain.sdc");
+        let status = run_stand_in(|| sta.run_raw(&run)).unwrap();
+        assert!(status.success(), "the stand-in exited with {status}");
+        return;
+    }
+
+    let dir = Path::new("target").join(format!("chronos-harness-raw-{}", std::process::id()));
+    std::fs::create_dir_all("target").unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    let caller = dir.join("caller [review]");
+    std::fs::create_dir(&caller).unwrap();
+    std::os::unix::fs::symlink(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures"),
+        dir.join("fixtures"),
+    )
+    .unwrap();
+    install_stand_in(&dir.join("sta"), &raw_stand_in());
+    let spawn = |waits: &str| {
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "two_overlapping_raw_captures_stream_their_own_output_and_leave_no_command_file",
+            ])
+            .current_dir(&caller)
+            .env(RAW_CAPTURE, "1")
+            .env(RAW_CAPTURE_WAITS, waits)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    // The waiting capture holds its command file unread throughout the
+    // faster capture's entire run, including cleanup.
+    let mut waiting = spawn("1");
+    let give_up = Instant::now() + Duration::from_secs(30);
+    while !dir.join("started").exists() {
+        if waiting.try_wait().unwrap().is_some() || Instant::now() >= give_up {
+            let _ = waiting.kill();
+            let output = waiting.wait_with_output().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            panic!(
+                "the waiting capture did not signal readiness ({}):\n{}{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let fast = spawn("").wait_with_output().unwrap();
+    std::fs::write(dir.join("go"), "").unwrap();
+    let waiting = waiting.wait_with_output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut command_files = Vec::new();
+    for output in [fast, waiting] {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "a capture failed:\n{stdout}{stderr}"
+        );
+        let streamed = stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix("CHRONOS_RAW_STDOUT\t"))
+            .collect::<Vec<_>>();
+        let announced = stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("CHRONOS_RAW_STDERR\t"))
+            .collect::<Vec<_>>();
+        assert_eq!(streamed.len(), 1, "stdout:\n{stdout}");
+        assert_eq!(announced, streamed, "stderr:\n{stderr}");
+        assert!(stdout.contains("set top \"inv_chain\"\n"));
+        assert!(stdout.contains("link_design $top\n"));
+        assert!(
+            stdout.lines().any(|line| line.starts_with("read_sdc \"")
+                && line.ends_with(r#"/caller \[review]/../fixtures/inv_chain/inv_chain.sdc""#)),
+            "missing the quoted caller-relative SDC path:\n{stdout}"
+        );
+        command_files.push(PathBuf::from(streamed[0]));
+    }
+    assert_ne!(command_files[0], command_files[1]);
+    for command_file in &command_files {
+        let scratch = command_file.parent().unwrap();
+        assert!(!scratch.exists(), "{} is left behind", scratch.display());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_raw_capture_fails_with_the_program_and_still_removes_its_command_file() {
+    let dir =
+        Path::new("target").join(format!("chronos-harness-raw-failed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stand_in = dir.join("sta");
+    let given = dir.join("given");
+    install_stand_in(
+        &stand_in,
+        &format!(
+            "#!/bin/sh\necho \"$4\" >> '{}'\necho 'Error: the design has no clocks'\nexit 3\n",
+            given.display()
+        ),
+    );
+    let sta = OpenSta::from_path(&stand_in);
+    // Model a second test thread's fork retaining the write descriptor.
+    let is_open = held_open_for_writing(&stand_in, std::time::Duration::from_millis(50));
+    is_open.recv().unwrap();
+    let run = StaRun::new("inv_chain");
+    let status = run_stand_in(|| sta.run_raw(&run));
+    let invocations = std::fs::read_to_string(&given);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(status.unwrap().code(), Some(3));
+    let invocations = invocations.unwrap();
+    let mut command_files = invocations.lines();
+    let command_file = Path::new(command_files.next().expect("the stand-in must run"));
+    assert!(
+        command_files.next().is_none(),
+        "a failing stand-in must run once"
+    );
+    assert!(
+        !command_file.parent().unwrap().exists(),
+        "{} is left behind",
+        command_file.display()
     );
 }
 
