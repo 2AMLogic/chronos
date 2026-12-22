@@ -34,6 +34,20 @@ impl Pos {
         col: 1,
         offset: 0,
     };
+
+    /// The position reached by reading `text` from this position.
+    pub(crate) fn after(mut self, text: &str) -> Self {
+        self.offset += text.len();
+        for c in text.chars() {
+            if c == '\n' {
+                self.line += 1;
+                self.col = 1;
+            } else {
+                self.col += 1;
+            }
+        }
+        self
+    }
 }
 
 impl fmt::Display for Pos {
@@ -158,4 +172,35 @@ pub struct File<'a> {
     pub items: Vec<Item<'a>>,
     /// The whole input, from the first byte to the end of the last.
     pub span: Span,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Pos;
+
+    #[test]
+    fn after_tracks_bytes_lines_and_character_columns() {
+        let start = Pos {
+            line: 3,
+            col: 7,
+            offset: 20,
+        };
+        assert_eq!(start.after(""), start);
+        assert_eq!(
+            start.after("é\t"),
+            Pos {
+                line: 3,
+                col: 9,
+                offset: 23,
+            }
+        );
+        assert_eq!(
+            start.after("é\n\n界"),
+            Pos {
+                line: 5,
+                col: 2,
+                offset: 27,
+            }
+        );
+    }
 }

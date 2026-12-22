@@ -2576,23 +2576,12 @@ fn tokens(text: &str) -> Vec<(Range<usize>, &str)> {
 /// list.
 fn within(value: &Value<'_>, range: Range<usize>) -> Span {
     let quote = usize::from(value.kind == ValueKind::String);
+    let start = value.span.start;
     let position = |end: usize| {
-        let offset = value.span.start.offset + quote + end;
-        match value.text.get(..quote + end) {
-            Some(before) => match before.rfind('\n') {
-                Some(line_break) => Pos {
-                    line: value.span.start.line + before.matches('\n').count(),
-                    col: before[line_break + 1..].chars().count() + 1,
-                    offset,
-                },
-                None => Pos {
-                    line: value.span.start.line,
-                    col: value.span.start.col + before.chars().count(),
-                    offset,
-                },
-            },
-            None => value.span.start,
-        }
+        value
+            .text
+            .get(..quote + end)
+            .map_or(start, |before| start.after(before))
     };
     Span::new(position(range.start), position(range.end))
 }

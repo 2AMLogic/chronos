@@ -29,7 +29,6 @@
 //!
 //! Nothing here panics on input.
 
-use crate::cursor::Cursor;
 use crate::liberty::{Quantity, Span, Units};
 use crate::netlist::{NetId, Netlist, Terminal};
 
@@ -1160,16 +1159,8 @@ fn piece(src: &str, token: Token<'_>, name: &str, from: usize, len: usize) -> Sp
         + quoted
         + (name.as_ptr() as usize - token.text.as_ptr() as usize)
         + from;
-    let mut cursor = Cursor::new(src);
-    cursor.rewind_to(token.span.start);
-    while cursor.pos().offset < at {
-        cursor.bump();
-    }
-    let start = cursor.pos();
-    while cursor.pos().offset < at + len {
-        cursor.bump();
-    }
-    Span::new(start, cursor.pos())
+    let start = token.span.start.after(&src[token.span.start.offset..at]);
+    Span::new(start, start.after(&src[at..at + len]))
 }
 
 /// The most characters of a token shown in an error message before it is cut
