@@ -788,7 +788,7 @@ fn the_binary_is_looked_up_from_the_environment() {
 
 /// Writes `script` to `stand_in` and makes it executable, for the tests
 /// that stand in for the oracle with a shell script. Run the result
-/// through [`stand_in_report`], never [`OpenSta::report`] itself.
+/// through [`run_stand_in`].
 #[cfg(unix)]
 fn install_stand_in(stand_in: &Path, script: &str) {
     use std::os::unix::fs::PermissionsExt;
@@ -811,18 +811,18 @@ fn executable_is_busy(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::ExecutableFileBusy
 }
 
-/// The pause before [`stand_in_report`] first retries a busy executable;
+/// The pause before [`run_stand_in`] first retries a busy executable;
 /// it doubles with every further attempt.
 #[cfg(unix)]
 const STAND_IN_FIRST_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
 
-/// The last pause [`stand_in_report`] makes. An executable still busy
+/// The last pause [`run_stand_in`] makes. An executable still busy
 /// after it is reported, so a run is tried six times, with 155 ms of
 /// pauses in all.
 #[cfg(unix)]
 const STAND_IN_LAST_PAUSE: std::time::Duration = std::time::Duration::from_millis(80);
 
-/// Times `run` through `sta`, a stand-in that [`install_stand_in`] wrote.
+/// Runs a raw capture or parsed report with a shell stand-in.
 ///
 /// The tests of this binary run on several threads of one process, and a
 /// fork on another thread while the stand-in was open for writing
@@ -832,13 +832,10 @@ const STAND_IN_LAST_PAUSE: std::time::Duration = std::time::Duration::from_milli
 /// retried after a doubling pause and reported once the last pause is
 /// spent; any other outcome is returned at once.
 #[cfg(unix)]
-fn stand_in_report(
-    sta: &OpenSta,
-    run: &StaRun,
-) -> Result<chronos_harness::opensta::OracleOutput, OracleError> {
+fn run_stand_in<T>(mut run: impl FnMut() -> Result<T, OracleError>) -> Result<T, OracleError> {
     let mut pause = STAND_IN_FIRST_PAUSE;
     loop {
-        match sta.report(run) {
+        match run() {
             Err(OracleError::Io(error))
                 if executable_is_busy(&error) && pause <= STAND_IN_LAST_PAUSE =>
             {
@@ -885,7 +882,8 @@ fn a_stand_in_report_retries_while_another_thread_holds_the_executable_open_for_
     let is_open = held_open_for_writing(&stand_in, std::time::Duration::from_millis(50));
     is_open.recv().unwrap();
     let sta = OpenSta::from_path(&stand_in);
-    let out = stand_in_report(&sta, &StaRun::new("inv_chain"));
+    let run = StaRun::new("inv_chain");
+    let out = run_stand_in(|| sta.report(&run));
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(
         out.unwrap().report,
@@ -923,13 +921,13 @@ exec cat '{}'
         .liberty("../fixtures/chronos_test_stdcells.lib")
         .verilog("../fixtures/inv_chain/inv_chain.v")
         .sdc("../fixtures/inv_chain/inv_chain.sdc");
-    let out = stand_in_report(&sta, &run);
+    let out = run_stand_in(|| sta.report(&run));
 
     // The clock table row of a clock named `ErrorClk` starts with `Error`, as
     // a diagnostic record does, and must not be taken for one.
     let error_clk = captured("inv_chain").replace("vclk", "ErrorClk");
     std::fs::write(&report, &error_clk).unwrap();
-    let named = stand_in_report(&sta, &run);
+    let named = run_stand_in(|| sta.report(&run));
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(on_path.path(), stand_in);
     let out = out.unwrap();
@@ -970,7 +968,7 @@ fn a_stand_in_runs_in_the_caller_directory_and_failures_carry_stdout() {
         .liberty("../fixtures/chronos_test_stdcells.lib")
         .verilog("../fixtures/inv_chain/inv_chain.v")
         .sdc("../fixtures/inv_chain/inv_chain.sdc");
-    let err = stand_in_report(&sta, &run);
+    let err = run_stand_in(|| sta.report(&run));
     let _ = std::fs::remove_dir_all(&dir);
     let message = err.expect_err("the stand-in exits nonzero").to_string();
     assert!(
@@ -993,12 +991,12 @@ fn a_stand_in_report_retries_only_a_busy_executable() {
     let sta = OpenSta::from_path(&stand_in);
     let run = StaRun::new("inv_chain");
 
-    let failed = stand_in_report(&sta, &run);
+    let failed = run_stand_in(|| sta.report(&run));
     let runs = std::fs::read_to_string(&runs).unwrap_or_default();
 
     let is_open = held_open_for_writing(&stand_in, std::time::Duration::from_secs(2));
     is_open.recv().unwrap();
-    let busy = stand_in_report(&sta, &run);
+    let busy = run_stand_in(|| sta.report(&run));
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
         matches!(failed, Err(OracleError::Failed { .. })),
@@ -1072,7 +1070,7 @@ fn two_overlapping_raw_captures_stream_their_own_output_and_leave_no_command_fil
             .liberty("../fixtures/chronos_test_stdcells.lib")
             .verilog("../fixtures/inv_chain/inv_chain.v")
             .sdc("../fixtures/inv_chain/inv_chain.sdc");
-        let status = sta.run_raw(&run).unwrap();
+        let status = run_stand_in(|| sta.run_raw(&run)).unwrap();
         assert!(status.success(), "the stand-in exited with {status}");
         return;
     }
@@ -1170,15 +1168,26 @@ fn a_raw_capture_fails_with_the_program_and_still_removes_its_command_file() {
     install_stand_in(
         &stand_in,
         &format!(
-            "#!/bin/sh\necho \"$4\" > '{}'\necho 'Error: the design has no clocks'\nexit 3\n",
+            "#!/bin/sh\necho \"$4\" >> '{}'\necho 'Error: the design has no clocks'\nexit 3\n",
             given.display()
         ),
     );
     let sta = OpenSta::from_path(&stand_in);
-    let status = sta.run_raw(&StaRun::new("inv_chain")).unwrap();
-    let command_file = PathBuf::from(std::fs::read_to_string(&given).unwrap());
+    // Model a second test thread's fork retaining the write descriptor.
+    let is_open = held_open_for_writing(&stand_in, std::time::Duration::from_millis(50));
+    is_open.recv().unwrap();
+    let run = StaRun::new("inv_chain");
+    let status = run_stand_in(|| sta.run_raw(&run));
+    let invocations = std::fs::read_to_string(&given);
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(status.code(), Some(3));
+    assert_eq!(status.unwrap().code(), Some(3));
+    let invocations = invocations.unwrap();
+    let mut command_files = invocations.lines();
+    let command_file = Path::new(command_files.next().expect("the stand-in must run"));
+    assert!(
+        command_files.next().is_none(),
+        "a failing stand-in must run once"
+    );
     assert!(
         !command_file.parent().unwrap().exists(),
         "{} is left behind",
