@@ -44,12 +44,12 @@
 //! netlist: an [`AnnotationError`] names it.
 //!
 //! The connections of a block must be the terminals the netlist ties to the
-//! net bit, each once: its driver and its loads. Its resistors must form a
-//! tree that reaches every node from the driver; a block of capacitors alone
-//! is not one. The direction letter of a connection is not read, since the
-//! netlist says which terminal drives. Neither is the `*L` load of a
-//! connection, which is a pin capacitance the library already gives, its
-//! `*S` slew, or the total on the `*D_NET` line.
+//! net bit, each once: its driver (if any) and its loads. Its resistors must
+//! form a connected tree over the local nodes, even on an undriven net.
+//! Only a driven tree contributes wire delays. The netlist identifies the
+//! driver. The analysis ignores the connection direction, its `*L` load
+//! (Liberty supplies the pin capacitance), its `*S` slew, and the total on
+//! the `*D_NET` line.
 //!
 //! A name of the file is read with the delimiters of its header, after the
 //! name map is expanded. A backslash makes the character after it a

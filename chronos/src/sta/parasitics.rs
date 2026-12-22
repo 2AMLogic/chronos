@@ -5,6 +5,7 @@
 //! file, and how its names are matched, is stated once, in the documentation
 //! of the [`sta`](super) module.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -112,15 +113,14 @@ pub(super) fn annotate(
         }
         annotation.caps.push((id, block.total_cap_ff()));
 
-        // A net bit that nothing drives carries no edge to delay.
-        let Some(driver) = bit.driver else { continue };
+        let driver = bit.driver.map(node).transpose()?;
         let delays = block
-            .elmore_delays_from_ps(node(driver)?, &pin_caps)
+            .elmore_delays_by(driver, &pin_caps, |name| names.rc_node(name))
             .map_err(|error| AnnotationError::NotATree { net: net(), error })?;
         for &load in &bit.loads {
             let (Some(&delay), Some(&vertex)) = (delays.get(node(load)?), vertices.get(&load))
             else {
-                // The driver itself, which an `inout` terminal also loads.
+                // An undriven net or the driver itself (an `inout` load).
                 continue;
             };
             for &edge in &graph.vertices[vertex].fanin {
@@ -131,6 +131,15 @@ pub(super) fn annotate(
         }
     }
     Ok(annotation)
+}
+
+/// A bus select is separate from literal delimiters in an identifier.
+type BitName<'a> = (Cow<'a, str>, Option<i64>);
+
+#[derive(PartialEq, Eq, Hash)]
+struct RcNode<'a> {
+    owner: Option<BitName<'a>>,
+    node: BitName<'a>,
 }
 
 /// The names of a netlist as a SPEF file with one header spells them.
@@ -180,10 +189,10 @@ impl<'a> Names<'a> {
             }
             ConnectionKind::InstancePin => {
                 let (instance, pin) = self.split_pin(&connection.node)?;
-                let &instance = self.instances.get(unescaped(instance)?.as_str())?;
+                let &instance = self.instances.get(unescaped(instance)?.as_ref())?;
                 // A library names a member of a bus with square brackets.
                 let pin = match self.bit(pin)? {
-                    (identifier, Some(index)) => format!("{identifier}[{index}]"),
+                    (identifier, Some(index)) => Cow::Owned(format!("{identifier}[{index}]")),
                     (identifier, None) => identifier,
                 };
                 self.netlist.instances[instance]
@@ -195,9 +204,23 @@ impl<'a> Names<'a> {
         }
     }
 
+    /// Identify a connection or internal RC node with the same delimiter and
+    /// escape rules as netlist matching. Keep malformed names distinct by
+    /// their original spelling.
+    fn rc_node<'n>(&self, name: &'n str) -> Result<RcNode<'n>, &'n str> {
+        let (owner, node) = match self.split_pin(name) {
+            Some((owner, node)) => (Some(self.bit(owner).ok_or(name)?), node),
+            None => (None, name),
+        };
+        Ok(RcNode {
+            owner,
+            node: self.bit(node).ok_or(name)?,
+        })
+    }
+
     /// The identifier and, for a bit of a bus, the index that `name` spells.
     /// `None` for a name that is empty or ends in a lone backslash.
-    fn bit(&self, name: &str) -> Option<(String, Option<i64>)> {
+    fn bit<'n>(&self, name: &'n str) -> Option<BitName<'n>> {
         match self.indexed(name) {
             Some((stem, index)) => Some((unescaped(stem)?, Some(index))),
             None => Some((unescaped(name)?, None)),
@@ -251,13 +274,16 @@ fn ends_escaped(text: &str) -> bool {
 
 /// `name` without the backslashes that escape its characters. `None` for a
 /// name that is empty or ends in a lone backslash.
-fn unescaped(name: &str) -> Option<String> {
+fn unescaped(name: &str) -> Option<Cow<'_, str>> {
+    if !name.contains('\\') {
+        return (!name.is_empty()).then_some(Cow::Borrowed(name));
+    }
     let mut plain = String::with_capacity(name.len());
     let mut chars = name.chars();
     while let Some(c) = chars.next() {
         plain.push(if c == '\\' { chars.next()? } else { c });
     }
-    (!plain.is_empty()).then_some(plain)
+    Some(Cow::Owned(plain))
 }
 
 /// Why a SPEF file does not annotate a netlist. `net` is the name of the
@@ -314,8 +340,7 @@ pub enum AnnotationError {
         /// [`Netlist::name`]: crate::netlist::Netlist::name
         pin: String,
     },
-    /// The resistors of a block are not a tree that reaches every node of
-    /// the net from its driver.
+    /// The RC network of a block does not form a valid resistive tree.
     NotATree {
         /// The name of the block.
         net: String,

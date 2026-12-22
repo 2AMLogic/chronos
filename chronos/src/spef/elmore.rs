@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::hash::Hash;
 
 use super::{Connection, ConnectionKind, Direction, Net};
 
@@ -73,21 +74,31 @@ impl Net {
         driver: &str,
         pin_caps_ff: &[(&str, f64)],
     ) -> Result<BTreeMap<String, f64>, TreeError> {
-        let driver = self
-            .connections
-            .iter()
-            .find(|pin| pin.node == driver)
-            .ok_or(TreeError::MissingDriver)?;
+        self.elmore_delays_by(Some(driver), pin_caps_ff, |name| name)
+    }
+
+    /// Match all RC endpoints by the supplied key and keep connection
+    /// spellings in the result. With no driver, validate the network only.
+    pub(crate) fn elmore_delays_by<'a, K: Eq + Hash>(
+        &'a self,
+        driver: Option<&str>,
+        pin_caps_ff: &[(&'a str, f64)],
+        node_key: impl Fn(&'a str) -> K,
+    ) -> Result<BTreeMap<String, f64>, TreeError> {
         let mut ids = HashMap::new();
         let mut names = Vec::new();
         let mut intern = |name| {
-            ids.entry(name).or_insert_with(|| {
+            *ids.entry(node_key(name)).or_insert_with(|| {
                 names.push(name);
                 names.len() - 1
-            });
+            })
         };
+        let mut root = None;
         for pin in &self.connections {
-            intern(pin.node.as_str());
+            let id = intern(pin.node.as_str());
+            if driver == Some(pin.node.as_str()) {
+                root = Some(id);
+            }
         }
         for res in &self.resistors {
             intern(&res.from);
@@ -102,20 +113,25 @@ impl Net {
             intern(node);
         }
 
+        let node_id = |name| ids[&node_key(name)];
         let mut edges = vec![Vec::new(); names.len()];
         for (id, res) in self.resistors.iter().enumerate() {
-            let from = ids[res.from.as_str()];
-            let to = ids[res.to.as_str()];
+            let from = node_id(&res.from);
+            let to = node_id(&res.to);
             edges[from].push((to, res.ohms, id));
             edges[to].push((from, res.ohms, id));
         }
-        let root = ids[driver.node.as_str()];
+        // Connectedness and cycles are independent of the traversal root.
+        if driver.is_none() && !names.is_empty() {
+            root = Some(0);
+        }
+        let root = root.ok_or(TreeError::MissingDriver)?;
         let order = tree_order(root, &names, &edges)?;
         let mut downstream = vec![0.; names.len()];
         for cap in &self.capacitors {
-            let local = ids.get(cap.node.as_str()).copied();
             if let Some(other) = &cap.other {
-                match (local, ids.get(other.as_str()).copied()) {
+                let local = ids.get(&node_key(&cap.node)).copied();
+                match (local, ids.get(&node_key(other)).copied()) {
                     (Some(a), Some(b)) => {
                         downstream[a] += cap.cap_ff / 2.;
                         downstream[b] += cap.cap_ff / 2.;
@@ -129,11 +145,14 @@ impl Net {
                     }
                 }
             } else {
-                downstream[ids[cap.node.as_str()]] += cap.cap_ff;
+                downstream[node_id(&cap.node)] += cap.cap_ff;
             }
         }
+        if driver.is_none() {
+            return Ok(BTreeMap::new());
+        }
         for (node, cap_ff) in pin_caps_ff {
-            downstream[ids[node]] += cap_ff;
+            downstream[node_id(node)] += cap_ff;
         }
 
         // Children precede parents on the reverse walk. At the end, the
@@ -154,8 +173,10 @@ impl Net {
         Ok(self
             .connections
             .iter()
-            .filter(|p| p.node != driver.node)
-            .map(|pin| (pin.node.clone(), delay[ids[pin.node.as_str()]]))
+            .filter_map(|pin| {
+                let id = node_id(&pin.node);
+                (id != root).then(|| (pin.node.clone(), delay[id]))
+            })
             .collect())
     }
 

@@ -413,6 +413,43 @@ fn chain_net(conn: &str) -> String {
 const CHAIN_CONN: &str = "*I u1:ZN O\n*I u2:A I\n";
 
 #[test]
+fn equivalent_node_spellings_give_the_same_wire_delay() {
+    let library = stdcells();
+    let (netlist, graph) = design(CHAIN, &library);
+    let constraints = combinational(&["a"], &["b"]);
+    // Half the 2 fF coupling and the 2 fF pin are behind the 1 kilohm resistor.
+    for (receiver, coupling, resistor) in [
+        ("u2:A", "u1:ZN u2:A", "u1:ZN u2:A"),
+        ("u2:A", r"u1:ZN u\2:A", "u1:ZN u2:A"),
+        ("u2:A", r"u\2:A u1:ZN", "u1:ZN u2:A"),
+        (r"u\2:A", "u1:ZN u2:A", "u1:ZN u2:A"),
+        ("u2:A", "u1:ZN u2:A", r"u\1:ZN u\2:A"),
+    ] {
+        let net = format!("*D_NET n 2\n*CONN\n*I u1:ZN O\n*I {receiver} I\n*CAP\n1 {coupling} 2\n*RES\n1 {resistor} 1\n*END\n");
+        let timing = analyze_with_spef(&netlist, &graph, &constraints, &parasitics(&net)).unwrap();
+        near(point(path(&timing, "b", Analysis::Max), "u2/A").delay, 3.0);
+    }
+
+    // Grounded capacitance and internal resistor nodes use the same names.
+    let net = parasitics(&format!("*D_NET n 1\n*CONN\n{CHAIN_CONN}*CAP\n1 u\\2:A 1\n*RES\n1 u1:ZN n:1 0\n2 \\n:1 u2:A 1\n*END\n"));
+    let timing = analyze_with_spef(&netlist, &graph, &constraints, &net).unwrap();
+    near(point(path(&timing, "b", Analysis::Max), "u2/A").delay, 3.0);
+}
+
+#[test]
+fn escaped_delimiters_keep_distinct_rc_nodes() {
+    let library = stdcells();
+    let (netlist, graph) = design(CHAIN, &library);
+    let constraints = combinational(&["a"], &["b"]);
+    // A capacitor to a different node puts its full 2 fF on the receiver.
+    for (internal, external) in [(r"n\:1", "n:1"), (r"n\[1\]:2", "n[1]:2")] {
+        let net = format!("*D_NET n 2\n*CONN\n{CHAIN_CONN}*CAP\n1 {external} u2:A 2\n*RES\n1 u1:ZN {internal} 0\n2 {internal} u2:A 1\n*END\n");
+        let timing = analyze_with_spef(&netlist, &graph, &constraints, &parasitics(&net)).unwrap();
+        near(point(path(&timing, "b", Analysis::Max), "u2/A").delay, 4.0);
+    }
+}
+
+#[test]
 fn a_net_or_a_pin_the_design_lacks_is_refused() {
     let library = stdcells();
     let (netlist, graph) = design(CHAIN, &library);
@@ -557,6 +594,30 @@ fn a_net_that_is_not_a_resistive_tree_is_refused() {
         error.to_string(),
         "SPEF net \"n\" is not a resistive tree: u2:A is disconnected from the driver"
     );
+}
+
+#[test]
+fn an_undriven_net_must_still_be_a_tree() {
+    let library = stdcells();
+    let (netlist, graph) = design(&CHAIN.replace("wire n;", "wire n, spare;"), &library);
+    let constraints = combinational(&["a"], &["b"]);
+    let spare = |extra: &str| {
+        parasitics(&format!(
+            "*D_NET spare 0\n*RES\n1 spare:1 spare:2 1\n{extra}*END\n"
+        ))
+    };
+    assert_eq!(
+        analyze_with_spef(&netlist, &graph, &constraints, &spare("")).unwrap(),
+        analyze(&netlist, &graph, &constraints).unwrap()
+    );
+    assert!(matches!(
+        refused(&netlist, &graph, &constraints, &spare("2 spare:1 spare:2 1\n")),
+        AnnotationError::NotATree { net, error: TreeError::Cycle { .. } } if net == "spare"
+    ));
+    assert!(matches!(
+        refused(&netlist, &graph, &constraints, &spare("2 spare:3 spare:4 1\n")),
+        AnnotationError::NotATree { net, error: TreeError::Disconnected { .. } } if net == "spare"
+    ));
 }
 
 #[test]
