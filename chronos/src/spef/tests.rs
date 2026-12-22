@@ -61,6 +61,41 @@ fn asymmetric_branch_with_name_map_and_coupling() {
 }
 
 #[test]
+fn a_rooted_tree_adds_pin_capacitances_at_their_nodes() {
+    let spef = parse(&format!("{HEADER}{BRANCH}")).unwrap();
+    let net = &spef.nets[0];
+    let (left, right) = (r"top/\left.block:A", "right:B");
+    // 10 fF at the left leaf: 1 kΩ and then 2 kΩ carry it as well.
+    let delays = net.elmore_delays_from_ps("src", &[(left, 10.)]).unwrap();
+    assert_eq!(delays[left], 9. + 2. * 3. + (1. + 2.) * 10.);
+    assert_eq!(delays[right], 9. + 4. * 5. + 1. * 10.);
+    // A capacitance at the driver is behind no resistor.
+    assert_eq!(
+        net.elmore_delays_from_ps("src", &[("src", 10.)]).unwrap(),
+        net.elmore_delays_ps().unwrap()
+    );
+
+    // Rooted at a leaf, whatever direction the file gives it: the 9 fF of
+    // the net less the 3 fF at that leaf lie beyond its 2 kΩ.
+    let delays = net.elmore_delays_from_ps(left, &[]).unwrap();
+    assert_eq!(delays.len(), 2);
+    assert_eq!(delays["src"], 2. * 6. + 1. * 0.);
+    assert_eq!(delays[right], 2. * 6. + 4. * 5.);
+
+    // Only a connection can drive, and a pin sits on a node of the tree.
+    assert_eq!(
+        net.elmore_delays_from_ps("data[3]:1", &[]),
+        Err(TreeError::MissingDriver)
+    );
+    assert_eq!(
+        net.elmore_delays_from_ps("src", &[("elsewhere:Z", 1.)]),
+        Err(TreeError::Disconnected {
+            node: "elsewhere:Z".into()
+        })
+    );
+}
+
+#[test]
 fn unit_headers_convert_quantities_once() {
     let header = HEADER
         .replace("1 PS", "2 NS")

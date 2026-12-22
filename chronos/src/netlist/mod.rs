@@ -28,6 +28,7 @@ use lexer::{Token, TokenKind};
 pub use crate::liberty::Direction;
 use crate::liberty::ParseError;
 pub use crate::liberty::{Pos, Span};
+pub(crate) use link::bit_name;
 pub use link::{link, BitNet, CellInstance, InstancePin, LinkError, NetId, Netlist, Terminal};
 
 /// Verilog keywords (IEEE 1364-2005, Annex B), in lexical order.

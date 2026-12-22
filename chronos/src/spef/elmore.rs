@@ -49,9 +49,35 @@ impl Net {
     /// terminal. If both terminals belong to this net, divide that one load
     /// equally between them. Membership comes from `*CONN`, `*RES` and grounded
     /// `*CAP` records, independent of coupling terminal order. Only extracted
-    /// capacitances enter the first moment.
+    /// capacitances enter the first moment: [`Net::elmore_delays_from_ps`]
+    /// adds the capacitance of the pins the wire also charges.
     pub fn elmore_delays_ps(&self) -> Result<BTreeMap<String, f64>, TreeError> {
-        let driver = self.driver()?;
+        self.elmore_delays_from_ps(&self.driver()?.node, &[])
+    }
+
+    /// First-moment delay in ps to every connection but `driver`, for the
+    /// tree rooted at the connection `driver` whatever direction the file
+    /// states for it. Each entry of `pin_caps_ff` adds a capacitance in fF at
+    /// the node it names, beside the extracted capacitance there: the
+    /// capacitance of a pin, which `*CAP` records do not hold. Couplings are
+    /// grounded as for [`Net::elmore_delays_ps`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`TreeError::MissingDriver`] when `driver` is not a
+    /// connection of the net, and the other [`TreeError`]s when the resistors
+    /// do not form a tree that reaches every node from it. A node only
+    /// `pin_caps_ff` names is such a node.
+    pub fn elmore_delays_from_ps(
+        &self,
+        driver: &str,
+        pin_caps_ff: &[(&str, f64)],
+    ) -> Result<BTreeMap<String, f64>, TreeError> {
+        let driver = self
+            .connections
+            .iter()
+            .find(|pin| pin.node == driver)
+            .ok_or(TreeError::MissingDriver)?;
         let mut ids = HashMap::new();
         let mut names = Vec::new();
         let mut intern = |name| {
@@ -71,6 +97,9 @@ impl Net {
             if cap.other.is_none() {
                 intern(&cap.node);
             }
+        }
+        for (node, _) in pin_caps_ff {
+            intern(node);
         }
 
         let mut edges = vec![Vec::new(); names.len()];
@@ -102,6 +131,9 @@ impl Net {
             } else {
                 downstream[ids[cap.node.as_str()]] += cap.cap_ff;
             }
+        }
+        for (node, cap_ff) in pin_caps_ff {
+            downstream[ids[node]] += cap_ff;
         }
 
         // Children precede parents on the reverse walk. At the end, the
