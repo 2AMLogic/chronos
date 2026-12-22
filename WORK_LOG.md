@@ -25,7 +25,7 @@ _None yet._
 - **Issue #40** (closed): Add static arrival, slew, required-time, and setup/hold slack propagation over TimingGraph
 - **Issue #44** (closed): sta: OpenSTA differential tests for chronos::sta on the three fixtures
 - **Issue #68** (closed): sta: setup and hold read the capture clock from their own analysis, not the pessimistic one
-- **Issue #43** (closed): sta: clock-to-Q, propagated clocks and setup/hold checks for reg_to_reg
+- **Issue #43** (closed): sta: clock-to-Q, propagated clocks, setup/hold checks for reg_to_reg
 - **PR #65**: feat: read Liberty pin functions and ff/latch groups into the model
 - **PR #63**: perf: deduplicate STA net loads in one pass
 - **Issue #59** (closed): liberty: read pin function and ff / latch groups into a typed boolean-expression model
