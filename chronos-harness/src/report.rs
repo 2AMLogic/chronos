@@ -109,7 +109,8 @@ pub struct PathPoint {
     /// Arrival time at the pin in ps.
     pub arrival_ps: f64,
     /// Signed delay in ps of the arc that produced this edge. Zero for the first pin
-    /// of a path and for a pin that only receives a net.
+    /// of a path. For a pin that only receives a net it is the delay of the
+    /// wire from the driver, zero where the net has no wire resistance.
     pub delay_ps: f64,
     /// Slew at the pin in ps.
     pub slew_ps: Option<f64>,

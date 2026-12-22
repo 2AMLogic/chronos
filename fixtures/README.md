@@ -11,16 +11,19 @@ silicon.
 | [`inv_chain/`](inv_chain/README.md) | A 4-stage inverter chain with explicit wire loads: one setup violation |
 | [`comb_mux_adder/`](comb_mux_adder/README.md) | A 2:1 multiplexer feeding a half adder built from NAND gates: `positive_unate`, `negative_unate` and `non_unate` arcs converge on two violating endpoints |
 | [`reg_to_reg/`](reg_to_reg/README.md) | A two-flop pipeline behind a buffered, propagated clock tree: setup and hold checks with clock skew |
+| [`rc_pipeline/`](rc_pipeline/README.md) | A two-flop pipeline whose clock and data nets carry extracted RC trees from a SPEF file, with two branched nets and a coupling capacitor: net load and Elmore wire delay on a propagated clock and on data |
 
 Every fixture directory holds `<name>.v` (gate-level Verilog), `<name>.sdc`
 (constraints), `golden.json` (the expected timing report) and a `README.md`
-deriving the expected numbers by hand.
+deriving the expected numbers by hand. A fixture with extracted parasitics
+also holds `<name>.spef` (IEEE 1481), written by hand like the rest.
 
 ## Units
 
 Times are picoseconds and capacitances femtofarads everywhere: in the cell
 library (`time_unit : "1ps"`, `capacitive_load_unit (1, ff)`), in the
-constraints and in `golden.json`.
+constraints and in `golden.json`. A SPEF file states resistances in kilohms,
+so a resistance times a capacitance is a time in picoseconds.
 
 ## Cells
 
@@ -60,10 +63,24 @@ One JSON timing report in the schema of `chronos-harness/src/report.rs`: the
 clocks, every endpoint's worst early and late path with its pins, arrival,
 slew, arc delay and required time, and the worst and total negative slack.
 
-The numbers are derived by hand in each fixture's `README.md`. The files
-themselves were serialized through the harness from a report of the external
-oracle and then checked against those hand values, to the 0.0001 ps the oracle
-prints, by `chronos-harness/tests/golden.rs`.
+The numbers are derived by hand in each fixture's `README.md`. The files of
+the three fixtures without parasitics were serialized through the harness
+from a report of the external oracle and then checked against those hand
+values, to the 0.0001 ps the oracle prints, by
+`chronos-harness/tests/golden.rs`.
+
+The file of `rc_pipeline` is checked against its hand values by the same
+test, but it was serialized from `chronos::sta`, not from the oracle:
+
+```sh
+cargo run -p chronos-harness --example chronos_report -- rc_pipeline
+```
+
+The oracle has no delay calculator that times a wire as `chronos::sta` does,
+by its Elmore delay with the driver loaded by the total capacitance of the
+net, so no report of the oracle holds the hand-derived numbers.
+[`rc_pipeline/README.md`](rc_pipeline/README.md#comparison-with-opensta)
+records how far the oracle is from them, and why.
 
 ## The oracle
 
@@ -75,7 +92,9 @@ OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- <f
 ```
 
 prints the JSON report parsed from the oracle's text, which is how the
-`golden.json` files were produced and how to reproduce them. The harness
+`golden.json` files of the fixtures without parasitics were produced and how
+to reproduce them. A fixture with a SPEF file is run with it, and
+`--delay-calculator <name>` sets the oracle's delay calculator. The harness
 tests do the same comparison automatically whenever `OPENSTA_BIN` is set or
 `sta` is on `PATH`, and skip with a message otherwise. The committed reports
 were produced with OpenSTA 3.1.0.
