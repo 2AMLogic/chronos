@@ -138,7 +138,7 @@ impl Expr {
             text,
             at: 0,
             origin,
-            counted: Cell::new((0, 0, 0)),
+            counted: Cell::new((0, origin)),
             names: Vec::new(),
         };
         let mut deepest = 0;
@@ -220,10 +220,9 @@ struct Parser<'a> {
     at: usize,
     /// The position of the first byte of `text` in the file.
     origin: Pos,
-    /// How far [`Parser::pos`] has counted: the offset, the line it is on,
-    /// and the characters from that line's start to it. Positions are asked
-    /// for in order, so each is one short step from the last.
-    counted: Cell<(usize, usize, usize)>,
+    /// The last byte index and its source position. Positions are usually
+    /// requested in order, so each advances from the previous one.
+    counted: Cell<(usize, Pos)>,
     names: Vec<(Span, &'a str)>,
 }
 
@@ -279,34 +278,17 @@ impl<'a> Parser<'a> {
 
     /// The position of the byte `index` bytes into the text.
     fn pos(&self, index: usize) -> Pos {
-        if self.text.get(..index).is_none() {
+        let Some(prefix) = self.text.get(..index) else {
             return self.origin;
-        }
-        let (mut at, mut line, mut chars) = self.counted.get();
-        if index < at {
-            at = 0;
-            line = 0;
-            chars = 0;
-        }
-        for c in self.text[at..index].chars() {
-            if c == '\n' {
-                line += 1;
-                chars = 0;
-            } else {
-                chars += 1;
-            }
-        }
-        self.counted.set((index, line, chars));
-        let col = if line == 0 {
-            self.origin.col + chars
-        } else {
-            chars + 1
         };
-        Pos {
-            line: self.origin.line + line,
-            col,
-            offset: self.origin.offset + index,
-        }
+        let (at, last) = self.counted.get();
+        let pos = if at <= index {
+            last.after(&prefix[at..])
+        } else {
+            self.origin.after(prefix)
+        };
+        self.counted.set((index, pos));
+        pos
     }
 
     fn span(&self, range: Range<usize>) -> Span {
