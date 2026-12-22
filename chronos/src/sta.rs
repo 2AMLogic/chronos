@@ -70,6 +70,9 @@ use crate::graph::{build, EdgeId, EdgeKind, TimingCheck, TimingGraph, VertexId};
 use crate::liberty::{Direction, Pin, Table, TimingArc, TimingSense, TimingType, Variable};
 use crate::netlist::{NetId, Netlist, Terminal};
 
+mod from_sdc;
+pub use from_sdc::SdcConversionError;
+
 /// Analyzes the timing of the netlist that `graph` was built from, under
 /// `constraints`.
 ///
@@ -204,10 +207,10 @@ pub fn analyze<'a, 'lib>(
     .run()
 }
 
-/// The timing constraints of a design, stated programmatically and
-/// independently of any SDC reader. Every time is in picoseconds and every
-/// capacitance in femtofarads; a port or a net is named as the Verilog writes
-/// it.
+/// The timing constraints of a design. Construct them directly or use
+/// `TimingConstraints::try_from(&parsed)` with [parsed SDC](crate::sdc::Constraints).
+/// Times are in picoseconds, capacitances in femtofarads, and port and net
+/// names use their Verilog spelling.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TimingConstraints {
     /// The clocks, by name.
