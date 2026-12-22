@@ -10,6 +10,14 @@ _None yet._
 
 ## Entries
 
+### 2026-12-22
+
+- **PR #85**: feat: build STA constraints from parsed SDC
+- **PR #82**: fix: run raw OpenSTA captures through the adapter's launcher
+- **PR #74**: Bump Repo Skills 0.29.20 -> 0.29.29
+- **Issue #84** (closed): Build STA constraints from a parsed SDC file
+- **Issue #81** (closed): Share OpenSTA process setup between raw and JSON fixture reports
+
 ### 2026-12-21
 
 - **PR #79**: docs: describe register-to-register STA in README and crate overview
