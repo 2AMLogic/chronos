@@ -5,7 +5,7 @@ use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse as parse_design};
 use chronos::sdc;
 use chronos::sta::{
-    analyze, Analysis, ClockPropagation, InputConstraint, SdcConversionError as Error,
+    analyze, Analysis, ClockPropagation, InputConstraint, SdcConversionError as Error, StaError,
     TimingConstraints,
 };
 
@@ -116,6 +116,49 @@ fn pin_load_requires_a_timed_output_even_if_the_load_is_zero() {
             Err(Error::PinLoadWithoutOutputDelay { net: net.into() })
         );
     }
+}
+
+#[test]
+fn analysis_checks_the_output_pin_load_from_sdc() {
+    let library = stdcells();
+    let design = parse_design(DESIGN).unwrap();
+    let netlist = link(&design.modules[0], &library).unwrap();
+    let graph = build(&netlist).unwrap();
+    let run = |load: i32| {
+        let source = format!(
+            "create_clock -name vclk -period 200
+            set_input_delay 10 -clock vclk [get_ports a]
+            set_input_transition 10 [get_ports a]
+            set_output_delay 5 -clock vclk [get_ports b]
+            set_load -pin_load {load} [get_ports b]"
+        );
+        let parsed = sdc::parse(&source, &netlist, &library).unwrap();
+        let constraints = TimingConstraints::try_from(&parsed).unwrap();
+        analyze(&netlist, &graph, &constraints)
+    };
+
+    assert_eq!(
+        run(-40),
+        Err(StaError::NegativeCapacitance {
+            what: "pin load at \"b\"".into(),
+            value: -40.0
+        })
+    );
+    run(0).unwrap();
+    let result = run(3).unwrap();
+    let max = result
+        .paths
+        .iter()
+        .find(|p| p.analysis == Analysis::Max)
+        .unwrap();
+    let zn = max
+        .points
+        .iter()
+        .find(|point| point.pin == "u2/ZN")
+        .unwrap();
+    assert_eq!(zn.cap, Some(3.0));
+    assert!((zn.delay - 27.6).abs() < 1e-9);
+    assert!((zn.slew - 14.1).abs() < 1e-9);
 }
 
 #[test]
