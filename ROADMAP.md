@@ -12,12 +12,12 @@ repository ([`README.md` §Correctness](README.md#correctness),
 [`CONTRIBUTING.md`](CONTRIBUTING.md)).
 
 Initial status as of 2026-12-21, `main` @ `b807561`, with SDC progress
-updated for #84. This file orders the work. It is
-not the evidence: that is the code and tests under [`chronos/`](chronos/) and
-[`chronos-harness/`](chronos-harness/), the fixtures under
-[`fixtures/`](fixtures/README.md), and the merged pull requests cited below.
-[`WORK_PLAN.md`](WORK_PLAN.md) is a generated snapshot of the tracker, not
-direction.
+updated for #84 and RC tree delay and slew for #91. This file orders the
+work. It is not the evidence: that is the code and tests under
+[`chronos/`](chronos/) and [`chronos-harness/`](chronos-harness/), the
+fixtures under [`fixtures/`](fixtures/README.md), and the merged pull
+requests cited below. [`WORK_PLAN.md`](WORK_PLAN.md) is a generated snapshot
+of the tracker, not direction.
 
 ## Where it stands
 
@@ -48,23 +48,31 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    for constraints the analysis cannot represent, including all four timing
    exception commands (#39, #56, #84).
 5. **SPEF: read, not yet in the analysis.** `chronos::spef` parses `*D_NET`
-   blocks and computes Elmore tree delays (#41, #52). In `chronos::sta` a net
-   is still one lumped capacitance that delays nothing
-   ([`chronos/src/sta.rs`](chronos/src/sta.rs)). Reduced-order RC delay and
-   SDF emission are not started.
-6. **Batched `.lib` cell characterizer: not started.** No code in the tree
-   invokes a SPICE simulator.
+   blocks, computes Elmore tree delays (#41, #52), and estimates the 50 %
+   delay and the 10–90 % slew of each load from two moments (#91). The module
+   documentation of
+   [`chronos/src/spef/moments.rs`](chronos/src/spef/moments.rs) states, with
+   its circuits, ngspice version and reproducing command, where those
+   estimates are poor. In `chronos::sta` a net is still one lumped
+   capacitance that delays nothing
+   ([`chronos/src/sta.rs`](chronos/src/sta.rs)). SDF emission is not started.
+6. **Batched `.lib` cell characterizer: not started.** The SPEF tests invoke
+   ngspice to measure RC step responses.
 
 Also true on `main`:
 
 - The licence gate (cargo-deny, copyleft-notice scan, spec-route path check)
   runs in CI (#1, #11). No specification has been written under the spec
   route: [`docs/specs/`](docs/specs/README.md) holds only its README.
-- CI does not install OpenSTA. The live-oracle test skips there, and the
-  differential evidence in CI is the comparison against the captured reports
+- CI does not install OpenSTA or ngspice. The live-oracle test and the
+  ngspice step-response test skip there, and the differential evidence in CI
+  is the comparison against the captured reports
   ([`chronos-harness/tests/data/opensta/`](chronos-harness/tests/data/opensta/README.md)).
-- No speed or accuracy claim has been made, so none needs a benchmark citation
-  yet ([`CLAUDE.md`](CLAUDE.md), "No unmeasured performance claims").
+- No speed claim has been made. The only accuracy figures are the errors of
+  the two-moment delay and slew against ngspice step responses, which
+  [`chronos/src/spef/moments.rs`](chronos/src/spef/moments.rs) states with
+  its circuits, tool version and reproducing command (#91)
+  ([`CLAUDE.md`](CLAUDE.md), "No unmeasured performance claims").
 
 ## Now
 
@@ -82,7 +90,8 @@ The remaining work on plan steps already begun is listed in plan order.
 
 The rest of plan step 5, each with a differential comparison:
 
-- Reduced-order RC tree delay and slew propagation beyond Elmore.
+- Propagating RC tree delay and slew in the analysis, beyond Elmore: the
+  two-moment estimates of #91 reach each load, but no timing path uses them.
 - SDF emission (IEEE 1497), which the README pairs with
   [iapyx](https://github.com/2AMLogic/iapyx).
 

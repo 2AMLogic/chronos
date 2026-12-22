@@ -1,4 +1,8 @@
 use super::*;
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
 const HEADER: &str = r#"*SPEF "IEEE 1481-1999"
 *DESIGN "chip"
@@ -359,5 +363,615 @@ fn skipped_net_requires_end_before_the_next_net() {
         assert_eq!(spef.nets[0].name, "keep");
         let skipped = format!("{block} old 0\n*END");
         assert_eq!(skipped_text(&spef, &src), [(block, skipped.as_str())]);
+    }
+}
+
+const LN_2: f64 = std::f64::consts::LN_2;
+const LN_9: f64 = 2.197_224_577_336_219_6;
+
+// Relative error allowed between the two-moment estimate and the ngspice step
+// response at every load of the nets marked bounded in the ngspice test. With
+// ngspice-47 the widest were 19 % for the delay and 76 % for the slew, both at
+// the light end of the uneven net.
+const DELAY_ERROR_BOUND: f64 = 0.25;
+const SLEW_ERROR_BOUND: f64 = 0.80;
+
+// A resistive tree for the two-moment tests. Node `n0` is the driver. Node
+// `nk` hangs from `n{parent[k]}` through `resistor[k]` ohms and has `cap[k]`
+// fF to ground.
+struct Circuit {
+    parent: Vec<usize>,
+    resistor: Vec<f64>,
+    cap: Vec<f64>,
+    // The second terminal is None when the partner belongs to another net.
+    coupling: Vec<(usize, Option<usize>, f64)>,
+    // Receiver pin capacitance per node in fF, passed as extra capacitance.
+    pin: Vec<f64>,
+    loads: Vec<usize>,
+}
+
+fn ladder(sections: usize, loads: &[usize]) -> Circuit {
+    let mut resistor = vec![0.];
+    resistor.extend(std::iter::repeat_n(1e3, sections));
+    let mut cap = vec![0.];
+    cap.extend(std::iter::repeat_n(10., sections));
+    Circuit {
+        parent: std::iter::once(0).chain(0..sections).collect(),
+        resistor,
+        cap,
+        coupling: vec![],
+        pin: vec![0.; sections + 1],
+        loads: loads.to_vec(),
+    }
+}
+
+// A trunk of four sections, then branches of three, two and two sections.
+fn branched() -> Circuit {
+    Circuit {
+        parent: vec![0, 0, 1, 2, 3, 4, 5, 6, 4, 8, 4, 10],
+        resistor: vec![
+            0., 250., 250., 250., 250., 600., 600., 600., 800., 800., 1000., 1000.,
+        ],
+        cap: vec![0., 5., 5., 5., 5., 6., 6., 15., 7., 7., 4., 30.],
+        coupling: vec![],
+        pin: vec![0.; 12],
+        loads: vec![7, 9, 11],
+    }
+}
+
+// Two stubs from one node: a light sink, and a sink with a 30 fF receiver.
+fn uneven() -> Circuit {
+    Circuit {
+        parent: vec![0, 0, 1, 1],
+        resistor: vec![0., 200., 900., 900.],
+        cap: vec![0., 8., 3., 3.],
+        coupling: vec![],
+        pin: vec![0., 0., 0., 30.],
+        loads: vec![2, 3],
+    }
+}
+
+fn ohm_header() -> String {
+    HEADER.replace("*R_UNIT 1 KOHM", "*R_UNIT 1 OHM")
+}
+
+// The circuit as one `*D_NET` block.
+fn net_text(circuit: &Circuit) -> String {
+    let declared = circuit.cap.iter().sum::<f64>()
+        + circuit.coupling.iter().map(|(_, _, cap)| cap).sum::<f64>();
+    let mut text = format!("{}*D_NET t {declared}\n*CONN\n*P n0 I\n", ohm_header());
+    for k in &circuit.loads {
+        text.push_str(&format!("*I n{k} I\n"));
+    }
+    text.push_str("*CAP\n");
+    let mut index = 1;
+    for (k, cap) in circuit.cap.iter().enumerate().skip(1) {
+        if *cap > 0. {
+            text.push_str(&format!("{index} n{k} {cap}\n"));
+            index += 1;
+        }
+    }
+    for (a, b, cap) in &circuit.coupling {
+        let other = b.map_or_else(|| "other".to_owned(), |b| format!("n{b}"));
+        text.push_str(&format!("{index} n{a} {other} {cap}\n"));
+        index += 1;
+    }
+    text.push_str("*RES\n");
+    for k in 1..circuit.parent.len() {
+        text.push_str(&format!(
+            "{index} n{k} n{} {}\n",
+            circuit.parent[k], circuit.resistor[k]
+        ));
+        index += 1;
+    }
+    text.push_str("*END\n");
+    text
+}
+
+fn node_id(node: &str) -> usize {
+    node[1..].parse().unwrap()
+}
+
+fn pin_caps(circuit: &Circuit) -> impl Fn(&Connection) -> f64 + '_ {
+    move |connection| circuit.pin[node_id(&connection.node)]
+}
+
+// Gaussian elimination with partial pivoting: the `x` of `a x = b`.
+fn solve(a: &[Vec<f64>], b: &[f64]) -> Vec<f64> {
+    let n = b.len();
+    let mut rows: Vec<Vec<f64>> = a
+        .iter()
+        .zip(b)
+        .map(|(row, value)| {
+            let mut row = row.clone();
+            row.push(*value);
+            row
+        })
+        .collect();
+    for col in 0..n {
+        let pivot = (col..n)
+            .max_by(|&x, &y| rows[x][col].abs().total_cmp(&rows[y][col].abs()))
+            .unwrap();
+        rows.swap(col, pivot);
+        for r in col + 1..n {
+            let factor = rows[r][col] / rows[col][col];
+            for c in col..=n {
+                rows[r][c] -= factor * rows[col][c];
+            }
+        }
+    }
+    let mut x = vec![0.; n];
+    for r in (0..n).rev() {
+        let rest: f64 = (r + 1..n).map(|c| rows[r][c] * x[c]).sum();
+        x[r] = (rows[r][n] - rest) / rows[r][r];
+    }
+    x
+}
+
+// `G^-1 C 1` and `G^-1 C G^-1 C 1` for every node but the driver, indexed by
+// node minus one, in ps and ps^2. The driver is an ideal source, so only the
+// other nodes form `G`.
+fn dense_moments(circuit: &Circuit) -> (Vec<f64>, Vec<f64>) {
+    let nodes = circuit.cap.len();
+    let mut ground = vec![0.; nodes];
+    for k in 0..nodes {
+        ground[k] = circuit.cap[k] + circuit.pin[k];
+    }
+    for (a, b, cap) in &circuit.coupling {
+        match b {
+            Some(b) => {
+                ground[*a] += cap / 2.;
+                ground[*b] += cap / 2.;
+            }
+            None => ground[*a] += cap,
+        }
+    }
+    let mut g = vec![vec![0.; nodes - 1]; nodes - 1];
+    for k in 1..nodes {
+        let conductance = 1. / circuit.resistor[k];
+        g[k - 1][k - 1] += conductance;
+        if circuit.parent[k] != 0 {
+            let p = circuit.parent[k] - 1;
+            g[p][p] += conductance;
+            g[k - 1][p] -= conductance;
+            g[p][k - 1] -= conductance;
+        }
+    }
+    let first = solve(&g, &ground[1..]);
+    let weighted: Vec<f64> = first.iter().zip(&ground[1..]).map(|(m, c)| m * c).collect();
+    let second = solve(&g, &weighted);
+    (
+        first.iter().map(|m| m * 1e-3).collect(),
+        second.iter().map(|m| m * 1e-6).collect(),
+    )
+}
+
+fn ngspice_on_path(caller: &Path, search_path: &OsStr) -> Option<(PathBuf, Output)> {
+    use std::io::ErrorKind::{NotFound, PermissionDenied};
+
+    let name = format!("ngspice{}", std::env::consts::EXE_SUFFIX);
+    for dir in std::env::split_paths(search_path) {
+        let path = caller.join(dir).join(&name);
+        if !path.is_file() {
+            continue;
+        }
+        match Command::new(&path).arg("--version").output() {
+            Ok(version) => return Some((path, version)),
+            Err(err) if matches!(err.kind(), PermissionDenied | NotFound) => continue,
+            Err(err) => panic!("could not run {}: {err}", path.display()),
+        }
+    }
+    None
+}
+
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new_in(parent: &Path) -> Self {
+        let pid = std::process::id();
+        let mut attempt = 0_u64;
+        loop {
+            let path = parent.join(format!("chronos-spef-{pid}-{attempt}"));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
+                Err(err) => panic!("could not create {}: {err}", path.display()),
+            }
+        }
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ngspice_lookup_skips_non_executables_and_resolves_relative_entries() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = ScratchDir::new_in(&std::env::temp_dir());
+    let caller = dir.0.canonicalize().unwrap();
+    let shadow = caller.join("ngspice");
+    fs::write(&shadow, "").unwrap();
+    fs::set_permissions(&shadow, fs::Permissions::from_mode(0o644)).unwrap();
+    let search_path = std::env::join_paths([".", "bin"]).unwrap();
+    assert!(ngspice_on_path(&caller, &search_path).is_none());
+
+    let bin = caller.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let executable = bin.join("ngspice");
+    // TMPDIR may be mounted noexec. Keep only the link on that filesystem.
+    symlink("/bin/sh", &executable).unwrap();
+    let expected = Command::new(&executable).arg("--version").output().unwrap();
+    let (found, version) = ngspice_on_path(&caller, &search_path).unwrap();
+    assert_eq!(found, executable);
+    assert_eq!(version, expected);
+}
+
+#[test]
+fn scratch_cleanup_preserves_an_existing_directory() {
+    let parent = ScratchDir::new_in(&std::env::temp_dir());
+    let existing = ScratchDir::new_in(&parent.0);
+    let marker = existing.0.join("keep");
+    fs::write(&marker, "original").unwrap();
+    let acquired = ScratchDir::new_in(&parent.0);
+    let path = acquired.0.clone();
+    assert_ne!(path, existing.0);
+    drop(acquired);
+    assert!(!path.exists());
+    assert_eq!(fs::read_to_string(marker).unwrap(), "original");
+}
+
+// The circuit as an ngspice deck: a 1 V step with a 1 fs edge, the same
+// resistances in ohms and capacitances in fF, and tight tolerances. The
+// simulation runs for ten times the largest Elmore delay of its loads.
+fn deck(name: &str, circuit: &Circuit, elmore_ps: f64) -> String {
+    let stop = 10. * elmore_ps.max(1.);
+    let step = stop / 40_000.;
+    let mut text = format!(
+        "* {name}\nVstep src 0 PULSE(0 1 1p 1f 1f {}p {}p\n",
+        2. * stop,
+        3. * stop
+    );
+    for k in 1..circuit.parent.len() {
+        let from = if circuit.parent[k] == 0 {
+            "src".to_owned()
+        } else {
+            format!("n{}", circuit.parent[k])
+        };
+        text.push_str(&format!("R{k} {from} n{k} {}\n", circuit.resistor[k]));
+        let cap = circuit.cap[k] + circuit.pin[k];
+        if cap > 0. {
+            text.push_str(&format!("C{k} n{k} 0 {cap}f\n"));
+        }
+    }
+    text.push_str(".option reltol=1e-7 abstol=1e-22 vntol=1e-12 chgtol=1e-28\n");
+    text.push_str(&format!(".tran {step}p {stop}p\n"));
+    for k in &circuit.loads {
+        text.push_str(&format!(
+            ".meas tran d{k} TRIG v(src) VAL=0.5 RISE=1 TARG v(n{k}) VAL=0.5 RISE=1\n\
+             .meas tran s{k} TRIG v(n{k}) VAL=0.1 RISE=1 TARG v(n{k}) VAL=0.9 RISE=1\n"
+        ));
+    }
+    text.push_str(".end\n");
+    text
+}
+
+fn run_ngspice(ngspice: &Path, dir: &Path, file: &str, deck: &str) -> String {
+    fs::write(dir.join(file), deck).unwrap();
+    let output = Command::new(ngspice)
+        .arg("-b")
+        .arg(file)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "ngspice failed on {file}:\n{text}");
+    text
+}
+
+// A `.meas tran` result in the ngspice output, in seconds.
+fn measurement(output: &str, name: &str) -> f64 {
+    for line in output.lines() {
+        let mut words = line.split_whitespace();
+        if words.next() == Some(name) && words.next() == Some("=") {
+            if let Some(value) = words.next().and_then(|value| value.parse().ok()) {
+                return value;
+            }
+        }
+    }
+    panic!("no measurement {name} in the ngspice output:\n{output}")
+}
+
+#[test]
+fn a_single_section_is_exact_with_and_without_receiver_capacitance() {
+    for (ohms, cap, pin) in [
+        (2e3, 5., 0.),
+        (2e3, 5., 3.),
+        (1e197, 1e-260, 0.), // C × m1 underflows.
+        (1e-195, 1e260, 0.), // C × m1 overflows.
+        (1e-200, 1., 0.),    // m2 underflows, but its square root is representable.
+    ] {
+        let circuit = Circuit {
+            parent: vec![0, 0],
+            resistor: vec![0., ohms],
+            cap: vec![0., cap],
+            coupling: vec![],
+            pin: vec![0., pin],
+            loads: vec![1],
+        };
+        let net = &parse(&net_text(&circuit)).unwrap().nets[0];
+        let tau = ohms * (cap + pin) * 1e-3;
+        let delay = net.two_moment_delays_ps(pin_caps(&circuit)).unwrap()["n1"];
+        let error = |value: f64, exact: f64| (value / exact - 1.).abs();
+        assert!(error(delay.elmore_ps, tau) < 1e-12);
+        assert!(
+            error(delay.delay_ps, LN_2 * tau) < 1e-12,
+            "{delay:?}, τ = {tau}"
+        );
+        assert!(error(delay.slew_ps, LN_9 * tau) < 1e-12);
+    }
+}
+
+#[test]
+fn a_subnormal_resistance_can_drive_a_finite_delay() {
+    let mut net = parse(&net_text(&ladder(1, &[1]))).unwrap().nets.remove(0);
+    net.resistors[0].ohms = 1e-320;
+    net.capacitors[0].cap_ff = 1e260;
+    let tau = (1e-320 * 1e260) * 1e-3;
+    let delay = net.two_moment_delays_ps(|_| 0.).unwrap()["n1"];
+    assert!((delay.elmore_ps / tau - 1.).abs() < 1e-12);
+    assert!((delay.delay_ps / (LN_2 * tau) - 1.).abs() < 1e-12);
+    assert!((delay.slew_ps / (LN_9 * tau) - 1.).abs() < 1e-12);
+}
+
+#[test]
+fn the_two_section_ladder_reproduces_the_issue_tables() {
+    let circuit = ladder(2, &[1, 2]);
+    let net = &parse(&net_text(&circuit)).unwrap().nets[0];
+    let delays = net.two_moment_delays_ps(|_| 0.).unwrap();
+    for (node, elmore, delay, slew) in [
+        ("n1", 20.000, 12.399, 53.821),
+        ("n2", 30.000, 22.056, 58.133),
+    ] {
+        let at = &delays[node];
+        assert_eq!((at.elmore_ps * 1e3).round(), elmore * 1e3, "{node}");
+        assert_eq!((at.delay_ps * 1e3).round(), delay * 1e3, "{node}");
+        assert_eq!((at.slew_ps * 1e3).round(), slew * 1e3, "{node}");
+    }
+}
+
+#[test]
+fn the_moments_match_a_dense_solve_on_a_branched_tree() {
+    let circuit = Circuit {
+        parent: vec![0, 0, 1, 2, 3, 4, 5, 6, 4, 8, 4, 10],
+        resistor: vec![
+            0., 250., 250., 250., 250., 600., 600., 600., 800., 800., 1000., 1000.,
+        ],
+        cap: vec![0., 5., 5., 0., 5., 6., 6., 15., 7., 7., 4., 30.],
+        coupling: vec![(3, None, 3.), (5, Some(8), 2.)],
+        pin: vec![0., 0., 0., 0., 0., 0., 0., 15., 0., 5., 0., 30.],
+        loads: vec![7, 9, 11],
+    };
+    let net = &parse(&net_text(&circuit)).unwrap().nets[0];
+    let tree = elmore::Tree::build(net, &pin_caps(&circuit)).unwrap();
+    let moments = moments::Moments::of(&tree).unwrap();
+    let (first, second) = dense_moments(&circuit);
+    for (id, name) in tree.names().iter().enumerate() {
+        if *name == "n0" {
+            assert_eq!(
+                (moments.first_ps[id], moments.sqrt_second_ps[id].powi(2)),
+                (0., 0.)
+            );
+            continue;
+        }
+        let k = node_id(name) - 1;
+        assert!(
+            (moments.first_ps[id] / first[k] - 1.).abs() < 1e-10,
+            "{name}: m1 {} against {}",
+            moments.first_ps[id],
+            first[k]
+        );
+        assert!(
+            (moments.sqrt_second_ps[id].powi(2) / second[k] - 1.).abs() < 1e-10,
+            "{name}: m2 {} against {}",
+            moments.sqrt_second_ps[id].powi(2),
+            second[k]
+        );
+    }
+    let elmore = net.elmore_delays_ps().unwrap();
+    for (node, delay) in &net.two_moment_delays_ps(|_| 0.).unwrap() {
+        assert_eq!(delay.elmore_ps, elmore[node]);
+    }
+    let with_pins = net.two_moment_delays_ps(pin_caps(&circuit)).unwrap();
+    for k in circuit.loads {
+        let elmore = with_pins[&format!("n{k}")].elmore_ps;
+        assert!((elmore / first[k - 1] - 1.).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn slews_add_in_quadrature() {
+    assert_eq!(combine_slews_ps(0., 4.), 4.);
+    assert_eq!(combine_slews_ps(3., 0.), 3.);
+    assert_eq!(combine_slews_ps(3., 4.), 5.);
+    assert_eq!(combine_slews_ps(0., 0.), 0.);
+}
+
+#[test]
+fn degenerate_nets_report_zero_and_bad_nets_are_typed_errors() {
+    let zero_resistance = Circuit {
+        parent: vec![0, 0, 1, 1],
+        resistor: vec![0.; 4],
+        cap: vec![0., 4., 3., 7.],
+        coupling: vec![],
+        pin: vec![0., 0., 2., 5.],
+        loads: vec![2, 3],
+    };
+    let mut no_capacitance = ladder(3, &[2, 3]);
+    no_capacitance.cap = vec![0.; 4];
+    for circuit in [zero_resistance, no_capacitance] {
+        let net = &parse(&net_text(&circuit)).unwrap().nets[0];
+        let delays = net.two_moment_delays_ps(pin_caps(&circuit)).unwrap();
+        assert_eq!(delays.len(), circuit.loads.len());
+        for delay in delays.values() {
+            assert_eq!(
+                delay,
+                &TreeDelay {
+                    elmore_ps: 0.,
+                    delay_ps: 0.,
+                    slew_ps: 0.
+                }
+            );
+        }
+    }
+
+    let prefix = format!(
+        "{}*D_NET n 0\n*CONN\n*I d O\n*P s O\n*RES\n1 d s 1\n",
+        ohm_header()
+    );
+    for edge in ["2 s d 2", "2 s s 0", "2 s x 2\n3 x d 2"] {
+        let net = &parse(&format!("{prefix}{edge}\n*END")).unwrap().nets[0];
+        assert!(matches!(
+            net.two_moment_delays_ps(|_| 0.),
+            Err(TreeError::Cycle { .. })
+        ));
+    }
+    for body in ["*CONN\n*P d I\n*I s I", "*CONN\n*P d I\n*CAP\n1 s 2"] {
+        let net = &parse(&format!("{}*D_NET n 2\n{body}\n*END", ohm_header()))
+            .unwrap()
+            .nets[0];
+        assert_eq!(
+            net.two_moment_delays_ps(|_| 0.),
+            Err(TreeError::Disconnected { node: "s".into() })
+        );
+    }
+    for (pins, error) in [
+        ("*P s O", TreeError::MissingDriver),
+        ("*P d I\n*I x O", TreeError::MultipleDrivers),
+    ] {
+        let net = &parse(&format!("{}*D_NET n 0\n*CONN\n{pins}\n*END", ohm_header()))
+            .unwrap()
+            .nets[0];
+        assert_eq!(net.two_moment_delays_ps(|_| 0.), Err(error));
+    }
+
+    let good = parse(&net_text(&ladder(1, &[1]))).unwrap().nets[0].clone();
+    for extra in [-1., f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            good.two_moment_delays_ps(|_| extra),
+            Err(TreeError::InvalidExtraCap { node: "n1".into() })
+        );
+    }
+    let mut net = good;
+    net.resistors[0].ohms = 1e200;
+    net.capacitors[0].cap_ff = 1e200;
+    assert_eq!(
+        net.two_moment_delays_ps(|_| 0.),
+        Err(TreeError::DelayOverflow { node: "n1".into() })
+    );
+    net.resistors[0].ohms = 1e100;
+    net.capacitors[0].cap_ff = 1e100;
+    assert_eq!(
+        net.two_moment_delays_ps(|_| 0.),
+        Err(TreeError::MomentOverflow { node: "n1".into() })
+    );
+}
+
+#[test]
+fn a_ladder_of_100_000_nodes_needs_no_recursion() {
+    let net = &parse(&net_text(&ladder(100_000, &[100_000]))).unwrap().nets[0];
+    let far = &net.two_moment_delays_ps(|_| 0.).unwrap()["n100000"];
+    let elmore = 1e3 * 10e-3 * 100_000. * 100_001. / 2.;
+    assert!((far.elmore_ps / elmore - 1.).abs() < 1e-9);
+    assert!(far.delay_ps > 0. && far.delay_ps < far.elmore_ps);
+    assert!(far.slew_ps > 0. && far.slew_ps.is_finite());
+}
+
+#[test]
+fn ngspice_step_responses_stay_within_the_stated_bounds() {
+    let caller = std::env::current_dir().unwrap();
+    let Some((ngspice, version)) =
+        std::env::var_os("PATH").and_then(|path| ngspice_on_path(&caller, &path))
+    else {
+        println!("skipping: ngspice is not on PATH, so the estimates were not compared with a simulated step response");
+        return;
+    };
+    let dir = ScratchDir::new_in(&std::env::temp_dir());
+    let banner = String::from_utf8_lossy(&version.stdout);
+    println!(
+        "{}",
+        banner
+            .lines()
+            .find(|line| line.contains("ngspice-"))
+            .unwrap_or("ngspice")
+    );
+    let cases = [
+        ("two-section ladder", ladder(2, &[1, 2]), true),
+        ("eight-section ladder", ladder(8, &[4, 8]), true),
+        ("branched tree", branched(), true),
+        ("uneven load", uneven(), true),
+        (
+            "16-section ladder from its first node",
+            ladder(16, &[1, 16]),
+            false,
+        ),
+    ];
+    for (index, (name, circuit, bounded)) in cases.iter().enumerate() {
+        let net = &parse(&net_text(circuit)).unwrap().nets[0];
+        let delays = net.two_moment_delays_ps(pin_caps(circuit)).unwrap();
+        let elmore = delays
+            .values()
+            .map(|delay| delay.elmore_ps)
+            .fold(0., f64::max);
+        let output = run_ngspice(
+            &ngspice,
+            &dir.0,
+            &format!("case{index}.cir"),
+            &deck(name, circuit, elmore),
+        );
+        for k in &circuit.loads {
+            let delay = &delays[&format!("n{k}")];
+            let sim_delay = measurement(&output, &format!("d{k}")) * 1e12;
+            let sim_slew = measurement(&output, &format!("s{k}")) * 1e12;
+            let delay_error = delay.delay_ps / sim_delay - 1.;
+            let slew_error = delay.slew_ps / sim_slew - 1.;
+            println!(
+                "{name}, n{k}: delay {:.4} ps against {sim_delay:.4} ps ({:+.2} %); \
+                 slew {:.4} ps against {sim_slew:.4} ps ({:+.2} %)",
+                delay.delay_ps,
+                100. * delay_error,
+                delay.slew_ps,
+                100. * slew_error
+            );
+            let lower = (delay.elmore_ps - delay.slew_ps / LN_9).max(0.);
+            let slack = 1e-3 * delay.elmore_ps;
+            assert!(
+                sim_delay >= lower - slack,
+                "{name}, n{k}: simulated delay {sim_delay} is below the lower bound {lower}"
+            );
+            assert!(
+                sim_delay <= delay.elmore_ps * (1. + 1e-3),
+                "{name}, n{k}: simulated delay {sim_delay} exceeds the Elmore delay {}",
+                delay.elmore_ps
+            );
+            if *bounded {
+                assert!(
+                    delay_error.abs() <= DELAY_ERROR_BOUND,
+                    "{name}, n{k}: delay error {delay_error:+.2} exceeds {DELAY_ERROR_BOUND}"
+                );
+                assert!(
+                    slew_error.abs() <= SLEW_ERROR_BOUND,
+                    "{name}, n{k}: slew error {slew_error:+.2} exceeds {SLEW_ERROR_BOUND}"
+                );
+            }
+        }
     }
 }
