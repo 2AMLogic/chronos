@@ -82,7 +82,10 @@ impl Net {
     /// Returns a [`TreeError::MissingDriver`] when `driver` is not a
     /// connection of the net, and the other [`TreeError`]s when the resistors
     /// do not form a tree that reaches every node from it. A node only
-    /// `pin_caps_ff` names is such a node.
+    /// `pin_caps_ff` names is such a node. An entry of `pin_caps_ff` that is
+    /// negative or not finite is a [`TreeError::InvalidExtraCap`] naming its
+    /// node as the entry spells it: each entry is checked by itself, whatever
+    /// else lies at that node.
     pub fn elmore_delays_from_ps(
         &self,
         driver: &str,
@@ -157,13 +160,7 @@ impl<'a> Tree<'a> {
         let driver = &net.driver()?.node;
         let mut tree = Self::rooted(net, Some(driver), &[], net.delimiters)?;
         for &(pin, id) in &tree.loads {
-            let extra = extra_cap_ff(pin);
-            if !(extra.is_finite() && extra >= 0.) {
-                return Err(TreeError::InvalidExtraCap {
-                    node: pin.node.clone(),
-                });
-            }
-            tree.cap[id] += extra;
+            tree.cap[id] += extra_cap(&pin.node, extra_cap_ff(pin))?;
         }
         Ok(tree)
     }
@@ -245,8 +242,8 @@ impl<'a> Tree<'a> {
                 cap_at_node[node_id(&cap.node)] += cap.cap_ff;
             }
         }
-        for (node, cap_ff) in pin_caps_ff {
-            cap_at_node[node_id(node)] += cap_ff;
+        for &(node, cap_ff) in pin_caps_ff {
+            cap_at_node[node_id(node)] += extra_cap(node, cap_ff)?;
         }
 
         Ok(Self {
@@ -321,6 +318,17 @@ impl<'a> Tree<'a> {
     /// Each load connection with the id of its node.
     pub(super) fn loads(&self) -> impl Iterator<Item = (&'a str, usize)> + '_ {
         self.loads.iter().map(|&(pin, id)| (pin.node.as_str(), id))
+    }
+}
+
+/// `cap_ff` when a caller may add it at `node` beside the extracted
+/// capacitance: a finite capacitance that is not negative. A negative one
+/// would let a load switch before its driver.
+fn extra_cap(node: &str, cap_ff: f64) -> Result<f64, TreeError> {
+    if cap_ff.is_finite() && cap_ff >= 0. {
+        Ok(cap_ff)
+    } else {
+        Err(TreeError::InvalidExtraCap { node: node.into() })
     }
 }
 

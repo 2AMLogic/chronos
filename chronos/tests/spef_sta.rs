@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use chronos::graph::{build, TimingGraph};
 use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse as parse_design, Netlist};
+use chronos::sdc;
 use chronos::spef::{self, Spef, TreeError};
 use chronos::sta::{
     analyze, analyze_with_spef, Analysis, AnnotationError, Clock, ClockPropagation,
@@ -626,6 +627,70 @@ fn an_undriven_net_must_still_be_a_tree() {
         refused(&netlist, &graph, &constraints, &spare("2 spare:3 spare:4 1\n")),
         AnnotationError::NotATree { net, error: TreeError::Disconnected { .. } } if net == "spare"
     ));
+}
+
+#[test]
+fn a_pin_capacitance_that_is_negative_or_not_finite_is_refused() {
+    let library = stdcells();
+    // u1 drives the output port b over 3 kilohms, and u2 over 2 kilohms.
+    let source = "module top (a, b, c);\n  input a;\n  output b, c;\n  INV u1 (.A(a), .ZN(b));\n  INV u2 (.A(b), .ZN(c));\nendmodule\n";
+    let (netlist, graph) = design(source, &library);
+    let spef = parasitics(
+        "*D_NET b 1\n*CONN\n*I u1:ZN O\n*I u2:A I\n*P b O\n*CAP\n1 b 1\n*RES\n1 u1:ZN u2:A 2\n2 u1:ZN b 3\n*END\n",
+    );
+    // The pin load of the port as the SDC reader and the conversion give it.
+    let constrained = |pin_load: &str| {
+        let commands = format!(
+            "create_clock -name vclk -period 200\n\
+             set_input_delay 10 -clock vclk [get_ports a]\n\
+             set_input_transition 10 [get_ports a]\n\
+             set_output_delay 5 -clock vclk [get_ports {{b c}}]\n\
+             set_load -pin_load {pin_load} [get_ports b]\n"
+        );
+        TimingConstraints::try_from(&sdc::parse(&commands, &netlist, &library).unwrap()).unwrap()
+    };
+    let timing = analyze_with_spef(&netlist, &graph, &constrained("3"), &spef).unwrap();
+    near(
+        point(path(&timing, "b", Analysis::Max), "b").delay,
+        3.0 * (1.0 + 3.0),
+    );
+    // 3 * (1 - 3) ps would have the port switch 6 ps before its driver.
+    let error = refused(&netlist, &graph, &constrained("-3"), &spef);
+    assert_eq!(
+        error,
+        AnnotationError::NotATree {
+            net: "b".to_owned(),
+            error: TreeError::InvalidExtraCap {
+                node: "b".to_owned()
+            }
+        }
+    );
+    // The message names the capacitance at fault, not the tree.
+    assert_eq!(
+        StaError::from(error).to_string(),
+        "SPEF net \"b\" cannot be annotated: the pin capacitance or pin load at b is negative or not finite"
+    );
+
+    // The capacitance of a library pin, named as the block spells its node.
+    for capacitance in [-2.0, f64::NAN, f64::INFINITY] {
+        let mut library = stdcells();
+        let inv = library.cells.iter_mut().find(|cell| cell.name == "INV");
+        let pin = inv.unwrap().pins.iter_mut().find(|pin| pin.name == "A");
+        pin.unwrap().capacitance = Some(capacitance);
+        let (netlist, graph) = design(CHAIN, &library);
+        let constraints = combinational(&["a"], &["b"]);
+        let spef = parasitics(&chain_net("*I u1:ZN O\n*I u\\2:A I\n"));
+        assert_eq!(
+            refused(&netlist, &graph, &constraints, &spef),
+            AnnotationError::NotATree {
+                net: "n".to_owned(),
+                error: TreeError::InvalidExtraCap {
+                    node: "u\\2:A".to_owned()
+                }
+            },
+            "{capacitance}"
+        );
+    }
 }
 
 #[test]

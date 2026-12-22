@@ -46,10 +46,13 @@
 //! The connections of a block must be the terminals the netlist ties to the
 //! net bit, each once: its driver (if any) and its loads. Its resistors must
 //! form a connected tree over the local nodes, even on an undriven net.
-//! Only a driven tree contributes wire delays. The netlist identifies the
-//! driver. The analysis ignores the connection direction, its `*L` load
-//! (Liberty supplies the pin capacitance), its `*S` slew, and the total on
-//! the `*D_NET` line.
+//! The capacitance each load terminal adds at its node, that of a library
+//! pin or the pin load of an output port, must be finite and not negative:
+//! a negative one could have a load switch before its driver, so the block
+//! is refused. Only a driven tree contributes wire delays. The netlist
+//! identifies the driver. The analysis ignores the connection direction, its
+//! `*L` load (Liberty supplies the pin capacitance), its `*S` slew, and the
+//! total on the `*D_NET` line.
 //!
 //! A name of the file is read with the delimiters of its header, after the
 //! name map is expanded. A backslash makes the character after it a

@@ -100,6 +100,43 @@ fn a_rooted_tree_adds_pin_capacitances_at_their_nodes() {
 }
 
 #[test]
+fn a_rooted_tree_refuses_a_pin_capacitance_that_is_negative_or_not_finite() {
+    let spef = parse(&format!("{HEADER}{BRANCH}")).unwrap();
+    let net = &spef.nets[0];
+    let (left, right) = (r"top/\left.block:A", "right:B");
+    // At a load under either spelling, at the driver and at an internal node.
+    // Each entry is checked by itself: 10 fF beside it at the same node does
+    // not make a negative one a capacitance.
+    for node in [left, r"righ\t:B", "src", "data[3]:1"] {
+        for cap_ff in [
+            -3.,
+            -f64::MIN_POSITIVE,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            assert_eq!(
+                net.elmore_delays_from_ps("src", &[(left, 10.), (node, cap_ff)]),
+                Err(TreeError::InvalidExtraCap { node: node.into() }),
+                "{cap_ff} fF at {node}"
+            );
+        }
+    }
+    // The two-moment model refuses the same capacitance at the same load.
+    assert_eq!(
+        net.two_moment_delays_ps(|load| if load.node == left { -3. } else { 0. })
+            .unwrap_err(),
+        net.elmore_delays_from_ps("src", &[(left, -3.)])
+            .unwrap_err()
+    );
+    // Zero of either sign is a capacitance, and adds nothing.
+    assert_eq!(
+        net.elmore_delays_from_ps("src", &[(left, 0.), (right, -0.)]),
+        net.elmore_delays_ps()
+    );
+}
+
+#[test]
 fn both_delay_models_match_equivalent_node_spellings() {
     // The 1 kΩ wire charges half the 2 fF coupling plus the 2 fF receiver pin.
     for (connection, coupling, resistor, driver, pin) in [

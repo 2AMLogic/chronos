@@ -34,7 +34,8 @@ pub(super) struct Annotation {
 /// which a load terminal charges its net bit: that of a pin, or the pin load
 /// of an output port. The delay to a load is the first moment of the tree of
 /// its block rooted at the driver of the net bit, with the capacitance of
-/// every load terminal added at its node.
+/// every load terminal added at its node. A block is refused when one of
+/// those capacitances is negative or not finite.
 pub(super) fn annotate(
     netlist: &Netlist<'_>,
     graph: &TimingGraph<'_>,
@@ -256,11 +257,14 @@ pub enum AnnotationError {
         /// [`Netlist::name`]: crate::netlist::Netlist::name
         pin: String,
     },
-    /// The RC network of a block does not form a valid resistive tree.
+    /// The RC network of a block gives no Elmore delays: it does not form a
+    /// valid resistive tree, or a load terminal of its net bit would add a
+    /// capacitance that is negative or not finite at its node, which is a
+    /// [`TreeError::InvalidExtraCap`] naming that node.
     NotATree {
         /// The name of the block.
         net: String,
-        /// What is wrong with the network.
+        /// What is wrong with the network, or with a capacitance added to it.
         error: TreeError,
     },
 }
@@ -295,6 +299,14 @@ impl fmt::Display for AnnotationError {
             Self::MissingPin { net, pin } => write!(
                 f,
                 "SPEF net {net:?} does not connect {pin:?}, which the netlist ties to that net"
+            ),
+            // The tree itself may be sound: name what the netlist adds to it.
+            Self::NotATree {
+                net,
+                error: TreeError::InvalidExtraCap { node },
+            } => write!(
+                f,
+                "SPEF net {net:?} cannot be annotated: the pin capacitance or pin load at {node} is negative or not finite"
             ),
             Self::NotATree { net, error } => {
                 write!(f, "SPEF net {net:?} is not a resistive tree: {error}")
