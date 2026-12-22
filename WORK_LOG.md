@@ -12,9 +12,11 @@ _None yet._
 
 ### 2026-12-22
 
+- **PR #86**: refactor: share source position calculations across Liberty and SDC
 - **PR #85**: feat: build STA constraints from parsed SDC
 - **PR #82**: fix: run raw OpenSTA captures through the adapter's launcher
 - **PR #74**: Bump Repo Skills 0.29.20 -> 0.29.29
+- **Issue #83** (closed): Compute source positions from byte offsets with one shared Pos helper
 - **Issue #84** (closed): Build STA constraints from a parsed SDC file
 - **Issue #81** (closed): Share OpenSTA process setup between raw and JSON fixture reports
 
