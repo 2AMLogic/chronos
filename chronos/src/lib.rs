@@ -8,7 +8,7 @@
 //! timing graph built from a linked netlist, with topological levels and
 //! combinational loop detection, [`sdc`], the SDC constraint reader and the
 //! typed constraint model it builds, [`spef`], the parasitic RC net reader
-//! and Elmore tree delay calculator, and [`sta`], the static timing analysis
+//! and RC tree delay and slew calculator, and [`sta`], the static timing analysis
 //! of a netlist under parsed SDC or programmatic constraints, with
 //! register-to-register setup and hold checks on ideal or propagated clocks.
 //! Recovery and removal checks are not analyzed. The analysis matches all three fixtures

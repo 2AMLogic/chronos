@@ -14,8 +14,8 @@ from SDC or built in Rust, with register-to-register setup and hold checks
 on ideal or propagated clocks, and matches all three fixtures (`inv_chain`,
 `comb_mux_adder`, `reg_to_reg`). Recovery and removal checks are not
 analyzed. The SDC reader models clocks, I/O delays and timing exceptions,
-the SPEF reader computes Elmore tree delays, and the Liberty model reads
-leakage and internal power data.
+the SPEF reader computes Elmore and two-moment RC tree delays and slews, and
+the Liberty model reads leakage and internal power data.
 
 ## Why build this
 
