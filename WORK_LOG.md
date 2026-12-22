@@ -12,6 +12,20 @@ _None yet._
 
 ### 2026-12-21
 
+- **PR #79**: docs: describe register-to-register STA in README and crate overview
+- **PR #77**: docs: write the roadmap
+- **PR #75**: fix: refuse a setup or hold check whose clock pin no clock reaches
+- **PR #71**: feat: resolve Liberty bus and bundle members in pin functions
+- **PR #73**: test: compare chronos::sta directly with the OpenSTA oracle
+- **PR #72**: fix: capture setup with the earliest clock and hold with the latest
+- **PR #67**: feat: add clock-to-Q, propagated clocks and setup/hold checks to sta
+- **Issue #78** (closed): Document register-to-register STA in the README and crate overview
+- **Issue #69** (closed): sta: a register no clock reaches is dropped from the report without a diagnostic
+- **Issue #66** (closed): liberty: resolve bus and bundle pin names in function expressions
+- **Issue #40** (closed): Add static arrival, slew, required-time, and setup/hold slack propagation over TimingGraph
+- **Issue #44** (closed): sta: OpenSTA differential tests for chronos::sta on the three fixtures
+- **Issue #68** (closed): sta: setup and hold read the capture clock from their own analysis, not the pessimistic one
+- **Issue #43** (closed): sta: clock-to-Q, propagated clocks, setup/hold checks for reg_to_reg
 - **PR #65**: feat: read Liberty pin functions and ff/latch groups into the model
 - **PR #63**: perf: deduplicate STA net loads in one pass
 - **Issue #59** (closed): liberty: read pin function and ff / latch groups into a typed boolean-expression model
