@@ -12,6 +12,14 @@ _None yet._
 
 ### 2026-12-22
 
+- **PR #99**: refactor(sdc): match command flags where they are handled
+- **PR #97**: fix(sta): reject negative lumped capacitance contributions
+- **PR #92**: feat(sta): take net load and Elmore wire delay from SPEF parasitics
+- **PR #93**: feat: estimate RC tree delay and slew from two moments
+- **Issue #98** (closed): Remove the SDC reader’s duplicate flag tables
+- **Issue #96** (closed): sta: the lumped model accepts a negative pin load and reports a negative load, delay and slew
+- **Issue #90** (closed): Use SPEF parasitics in STA: net load and Elmore wire delay
+- **Issue #91** (closed): Compute RC tree delay and slew from two moments in chronos::spef
 - **PR #86**: refactor: share source position calculations across Liberty and SDC
 - **PR #85**: feat: build STA constraints from parsed SDC
 - **PR #82**: fix: run raw OpenSTA captures through the adapter's launcher
