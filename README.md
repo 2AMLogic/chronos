@@ -11,16 +11,21 @@ The structural Verilog reader links netlists against the Liberty model, and
 the timing graph supports topological levelization and combinational loop
 detection. STA propagates arrivals, slews and slack under constraints read
 from SDC or built in Rust, with register-to-register setup and hold checks
-on ideal or propagated clocks, and matches the three fixtures without
-parasitics (`inv_chain`, `comb_mux_adder`, `reg_to_reg`). Recovery and
-removal checks are not analyzed. The SDC reader models clocks, I/O delays and
-timing exceptions. The SPEF reader computes Elmore delays and estimates delay
-and slew from two moments. STA uses the extracted net load and, by default,
-the Elmore wire delay, and reproduces the hand derivation of a fourth fixture
-(`rc_pipeline`); a second wire model propagates the two-moment delay and
-degrades the slew along a wire, between the thresholds of the library and
-those of the wire. The Liberty model reads the slew thresholds and the slew
-derate of a library, and its leakage and internal power data.
+and with the recovery and removal checks of asynchronous resets, on ideal or
+propagated clocks, and matches the four fixtures without parasitics
+(`inv_chain`, `comb_mux_adder`, `reg_to_reg`, `async_reset`). The SDC reader
+models clocks, I/O delays and timing exceptions. The SPEF reader computes
+Elmore delays and estimates delay and slew from two moments. STA uses the
+extracted net load and, by default, the Elmore wire delay, and reproduces the
+hand derivation of a fifth fixture (`rc_pipeline`). By default a slew passes
+through a wire unchanged; a second wire model propagates the two-moment delay
+and degrades the slew along a wire, between the thresholds of the library and
+those of the wire.
+The analysis returns the delay of every cell arc and wire and the value of
+every check that an arrival reaches, and `chronos::sdf` writes them as an
+SDF 3.0 file for back-annotation.
+The Liberty model reads the slew thresholds and the slew derate of a library,
+and its leakage and internal power data.
 
 ## Why build this
 

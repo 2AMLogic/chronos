@@ -2,10 +2,10 @@
 //!
 //! Every fixture is one directory named after its top module, holding
 //! `<name>.v` (gate-level Verilog), `<name>.sdc` (constraints),
-//! `golden.json` (hand-derived expected timing report) and a `README.md` with
-//! the derivation. A fixture with extracted parasitics also holds
-//! `<name>.spef`. All fixtures share the cell library
-//! `fixtures/chronos_test_stdcells.lib`.
+//! `golden.json` (hand-derived expected timing report), `golden.sdf` (the
+//! SDF file of the same analysis) and a `README.md` with the derivation. A
+//! fixture with extracted parasitics also holds `<name>.spef`. All fixtures
+//! share the cell library `fixtures/chronos_test_stdcells.lib`.
 
 use std::path::{Path, PathBuf};
 
@@ -64,6 +64,12 @@ impl Fixture {
     pub fn golden(&self) -> PathBuf {
         self.dir().join("golden.json")
     }
+
+    /// Path of `golden.sdf`, the SDF file `chronos::sdf` writes for the
+    /// fixture's analysis.
+    pub fn golden_sdf(&self) -> PathBuf {
+        self.dir().join("golden.sdf")
+    }
 }
 
 /// Every fixture, in a fixed order.
@@ -78,6 +84,10 @@ pub const ALL: &[Fixture] = &[
     },
     Fixture {
         name: "reg_to_reg",
+        parasitics: false,
+    },
+    Fixture {
+        name: "async_reset",
         parasitics: false,
     },
     RC_PIPELINE,

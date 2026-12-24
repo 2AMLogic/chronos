@@ -12,7 +12,8 @@ repository ([`README.md` §Correctness](README.md#correctness),
 [`CONTRIBUTING.md`](CONTRIBUTING.md)).
 
 Initial status as of 2026-12-21, `main` @ `b807561`, with SDC progress
-updated for #84 and SPEF progress for #90, #91 and #103. This file orders the work.
+updated for #84, SPEF progress for #90, #91 and #103, and SDF emission for
+#104. This file orders the work.
 The evidence is in the code and tests under [`chronos/`](chronos/) and
 [`chronos-harness/`](chronos-harness/), the fixtures under
 [`fixtures/`](fixtures/README.md), and the merged pull requests cited below.
@@ -24,12 +25,12 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
 
 1. **Differential harness and fixtures: done.** `chronos-harness` holds the
    JSON report schema, a tolerance comparator and a black-box OpenSTA adapter
-   (#2, #16). Three hand-derived fixtures (`inv_chain`, `comb_mux_adder`,
-   `reg_to_reg`) carry golden reports produced with OpenSTA 3.1.0
-   ([`fixtures/README.md`](fixtures/README.md)). A fourth, `rc_pipeline`,
-   adds a SPEF file to the corpus (#90); its golden report is its hand
-   derivation, because no delay calculator of the oracle uses the wire model
-   of the analysis
+   (#2, #16). Four hand-derived fixtures (`inv_chain`, `comb_mux_adder`,
+   `reg_to_reg`, `async_reset`) carry golden reports produced with OpenSTA
+   3.1.0 ([`fixtures/README.md`](fixtures/README.md)). A fifth,
+   `rc_pipeline`, adds a SPEF file to the corpus (#90); its golden report is
+   its hand derivation, because no delay calculator of the oracle uses the
+   wire model of the analysis
    ([`fixtures/rc_pipeline/README.md`](fixtures/rc_pipeline/README.md)).
 2. **Liberty and netlist front end: done.** Lossless group parser, unit
    normalization, typed cell/pin/arc model and NLDM 1D/2D interpolation (#3,
@@ -41,16 +42,19 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    construction, levelization and loop detection (#25); arrival, slew and
    slack propagation (#42); clock-to-Q arcs, ideal and propagated clocks, and
    setup and hold checks (#43). `chronos::sta` matches the captured OpenSTA
-   reports of those three fixtures within 1e-4 ps and 1e-4 fF (#44,
+   reports of those four fixtures within 1e-4 ps and 1e-4 fF (#44, #101,
    [`chronos-harness/tests/combinational_sta.rs`](chronos-harness/tests/combinational_sta.rs)).
-   Recovery and removal checks are refused with an error, not analyzed
-   ([`chronos/src/sta.rs`](chronos/src/sta.rs)).
+   Recovery and removal checks are timed like setup and hold checks, on the
+   clock edge their `timing_type` names, and a data edge without a constraint
+   table has no check (#101,
+   [`fixtures/async_reset/README.md`](fixtures/async_reset/README.md)).
+   Propagation through `clear` and `preset` arcs is not analyzed.
 4. **SDC drives fixture timing.** The fixtures use
    `TimingConstraints::try_from` to analyze the clocks, I/O delays, transitions
    and loads in their committed `.sdc` files. Conversion returns a typed error
    for constraints the analysis cannot represent, including all four timing
    exception commands (#39, #56, #84).
-5. **SPEF net load and Elmore wire delay in the analysis.** `chronos::spef`
+5. **SPEF net load and wire delay in the analysis.** `chronos::spef`
    parses `*D_NET` blocks and computes Elmore tree delays (#41, #52).
    `chronos::sta::analyze_with_spef` matches the nets of a SPEF file to the
    netlist, loads each driver with the extracted capacitance and the pin
@@ -65,11 +69,12 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    differences and reproducing commands
    ([`fixtures/rc_pipeline/README.md`](fixtures/rc_pipeline/README.md#comparison-with-opensta)).
    Both wire models load a driver with the total capacitance of its net, and
-   STA takes one SPEF file per corner. SDF emission is not started.
-6. **Two-moment wire delay and slew in the analysis.** The SPEF module
-   estimates each load's 50 % delay and 10–90 % slew from two moments (#91);
-   its documentation gives the circuits, ngspice version and reproducing
-   command for the measured errors
+   STA takes one SPEF file per corner. By default a slew passes through a wire
+   unchanged.
+
+   The SPEF module estimates each load's 50 % delay and 10–90 % slew from two
+   moments (#91); its documentation gives the circuits, ngspice version and
+   reproducing command for the measured errors
    ([`chronos/src/spef/moments.rs`](chronos/src/spef/moments.rs)). The Liberty
    model reads the four `slew_*_threshold_pct_*` attributes and
    `slew_derate_from_library`, at the defaults of the format otherwise, and
@@ -79,15 +84,27 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    put on 10–90 %: not at all where the library states a derate, its slews
    being then normalized, else by the ratio `ln 9 / ln 4` that the step
    response of one RC section gives between 20 % and 80 % (#103,
-   [`chronos/src/sta.rs`](chronos/src/sta.rs)). On
-   `rc_pipeline` its arrivals are within 1.1927 ps of the default
-   `dmp_ceff_elmore` report of OpenSTA 3.1.0 (4.2899 ps under Elmore) and its
-   slews at the receivers within 1.92 ps (7.15 ps). Behind a ramp of the
-   driver's slew, ngspice-47 puts its wire delays 20.3 to 29.1 % above the
-   model, where the Elmore delay is 4.1 to 7.9 % above them, so the default
-   stays Elmore
+   [`chronos/src/sta.rs`](chronos/src/sta.rs)). On `rc_pipeline` its arrivals
+   are within 1.1927 ps of the default `dmp_ceff_elmore` report of OpenSTA
+   3.1.0 (4.2899 ps under Elmore) and its slews at the receivers within 1.92 ps
+   (7.15 ps). Behind a ramp of the driver's slew, ngspice-47 puts its wire
+   delays 20.3 to 29.1 % above the model, where the Elmore delay is 4.1 to 7.9
+   % above them, so the default stays Elmore
    ([`fixtures/rc_pipeline/README.md`](fixtures/rc_pipeline/README.md#the-two-moment-wire-model)).
-7. **Batched `.lib` cell characterizer: not started.** The SPEF tests invoke
+
+   `chronos::sdf` writes the delays and the checks of an analysis as an SDF 3.0
+   file (#104). The analysis returns them as `TimingResult::annotations` in
+   [`chronos/src/sta.rs`](chronos/src/sta.rs), which state every arc delay,
+   wire delay and check value an arrival reaches under both analyses. Each
+   fixture has a `golden.sdf` that equals the analysis byte for byte, and whose
+   arc delays and checks equal its hand-derived report
+   ([`chronos-harness/tests/sdf.rs`](chronos-harness/tests/sdf.rs)). On the
+   four fixtures without parasitics, every `IOPATH`, `SETUP`, `HOLD`,
+   `RECOVERY` and `REMOVAL` value agrees with what OpenSTA 3.1.0 writes with
+   `write_sdf` within 0.0001 ps, and OpenSTA reads the files back with
+   `read_sdf` and reports the golden slacks within 0.001 ps
+   ([`chronos-harness/tests/data/opensta/`](chronos-harness/tests/data/opensta/README.md)).
+6. **Batched `.lib` cell characterizer: not started.** The SPEF tests invoke
    ngspice to measure RC step responses.
 
 Also true on `main`:
@@ -122,8 +139,6 @@ The rest of plan step 5, each with a differential comparison:
   two-moment wire model of #103 from the default OpenSTA calculator on
   `rc_pipeline`, and the second keeps its wire delay 20 to 29 % below ngspice
   behind the ramp of the fixture's drivers.
-- SDF emission (IEEE 1497), which the README pairs with
-  [iapyx](https://github.com/2AMLogic/iapyx).
 
 ## Later
 

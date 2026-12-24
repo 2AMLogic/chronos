@@ -1,0 +1,72 @@
+(DELAYFILE
+ (SDFVERSION "3.0")
+ (DESIGN "reg_to_reg")
+ (DIVIDER /)
+ (TIMESCALE 1ps)
+ (CELL
+  (CELLTYPE "BUF")
+  (INSTANCE ckbuf1)
+  (DELAY
+   (ABSOLUTE
+    (IOPATH A Z (22.700000::22.700000) (22.700000::22.700000))
+   )
+  )
+ )
+ (CELL
+  (CELLTYPE "BUF")
+  (INSTANCE ckbuf2)
+  (DELAY
+   (ABSOLUTE
+    (IOPATH A Z (26.300000::26.300000) (26.300000::26.300000))
+   )
+  )
+ )
+ (CELL
+  (CELLTYPE "DFF")
+  (INSTANCE ff1)
+  (DELAY
+   (ABSOLUTE
+    (IOPATH CK Q (32.275000::32.275000) (29.275000::29.275000))
+   )
+  )
+  (TIMINGCHECK
+    (SETUP (posedge D) (posedge CK) (13.000000::13.000000))
+    (SETUP (negedge D) (posedge CK) (10.000000::10.000000))
+    (HOLD (posedge D) (posedge CK) (5.000000::5.000000))
+    (HOLD (negedge D) (posedge CK) (4.000000::4.000000))
+  )
+ )
+ (CELL
+  (CELLTYPE "INV")
+  (INSTANCE u1)
+  (DELAY
+   (ABSOLUTE
+    (IOPATH A ZN (29.300000::29.300000) (21.975000::21.975000))
+   )
+  )
+ )
+ (CELL
+  (CELLTYPE "BUF")
+  (INSTANCE ubuf)
+  (DELAY
+   (ABSOLUTE
+    (IOPATH A Z (21.515000::21.515000) (21.515000::21.515000))
+   )
+  )
+ )
+ (CELL
+  (CELLTYPE "DFF")
+  (INSTANCE ff2)
+  (DELAY
+   (ABSOLUTE
+    (IOPATH CK Q (37.975000::37.975000) (34.975000::34.975000))
+   )
+  )
+  (TIMINGCHECK
+    (SETUP (posedge D) (posedge CK) (11.877500::11.877500))
+    (SETUP (negedge D) (posedge CK) (9.102000::9.102000))
+    (HOLD (posedge D) (posedge CK) (4.551000::4.551000))
+    (HOLD (negedge D) (posedge CK) (3.551000::3.551000))
+  )
+ )
+)

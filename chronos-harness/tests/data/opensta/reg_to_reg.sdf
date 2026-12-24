@@ -1,0 +1,96 @@
+(DELAYFILE
+ (SDFVERSION "3.0")
+ (DESIGN "reg_to_reg")
+ (DATE "Thu Dec 24 10:35:38 2026")
+ (VENDOR "Parallax")
+ (PROGRAM "STA")
+ (VERSION "3.1.0")
+ (DIVIDER /)
+ (VOLTAGE 1.000::1.000)
+ (PROCESS "1.000::1.000")
+ (TEMPERATURE 25.000::25.000)
+ (TIMESCALE 1ps)
+ (CELL
+  (CELLTYPE "reg_to_reg")
+  (INSTANCE)
+  (DELAY
+   (ABSOLUTE
+    (INTERCONNECT clk ckbuf1/A (0.000000::0.000000))
+    (INTERCONNECT clk ckbuf2/A (0.000000::0.000000))
+    (INTERCONNECT din ff1/D (0.000000::0.000000))
+    (INTERCONNECT ckbuf1/Z ff1/CK (0.000000::0.000000))
+    (INTERCONNECT ckbuf2/Z ff2/CK (0.000000::0.000000))
+    (INTERCONNECT ff1/Q u1/A (0.000000::0.000000))
+    (INTERCONNECT ff2/Q dout (0.000000::0.000000))
+    (INTERCONNECT u1/ZN ubuf/A (0.000000::0.000000))
+    (INTERCONNECT ubuf/Z ff2/D (0.000000::0.000000))
+   )
+  )
+ )
+ (CELL
+  (CELLTYPE "BUF")
+  (INSTANCE ckbuf1)
+  (DELAY
+   (ABSOLUTE
+    (IOPATH A Z (22.700000::22.700000))
+   )
+  )
+ )
+ (CELL
+  (CELLTYPE "BUF")
+  (INSTANCE ckbuf2)
+  (DELAY
+   (ABSOLUTE
+    (IOPATH A Z (26.300000::26.300000))
+   )
+  )
+ )
+ (CELL
+  (CELLTYPE "DFF")
+  (INSTANCE ff1)
+  (DELAY
+   (ABSOLUTE
+    (IOPATH CK Q (32.274999::32.274999) (29.274999::29.274999))
+   )
+  )
+  (TIMINGCHECK
+    (HOLD (posedge D) (posedge CK) (5.000000::5.000000))
+    (HOLD (negedge D) (posedge CK) (4.000000::4.000000))
+    (SETUP (posedge D) (posedge CK) (13.000000::13.000000))
+    (SETUP (negedge D) (posedge CK) (10.000000::10.000000))
+  )
+ )
+ (CELL
+  (CELLTYPE "DFF")
+  (INSTANCE ff2)
+  (DELAY
+   (ABSOLUTE
+    (IOPATH CK Q (37.974998::37.974998) (34.974999::34.974999))
+   )
+  )
+  (TIMINGCHECK
+    (HOLD (posedge D) (posedge CK) (4.551000::4.551000))
+    (HOLD (negedge D) (posedge CK) (3.551000::3.551000))
+    (SETUP (posedge D) (posedge CK) (11.877500::11.877500))
+    (SETUP (negedge D) (posedge CK) (9.102000::9.102000))
+  )
+ )
+ (CELL
+  (CELLTYPE "INV")
+  (INSTANCE u1)
+  (DELAY
+   (ABSOLUTE
+    (IOPATH A ZN (29.300000::29.300000) (21.975000::21.975000))
+   )
+  )
+ )
+ (CELL
+  (CELLTYPE "BUF")
+  (INSTANCE ubuf)
+  (DELAY
+   (ABSOLUTE
+    (IOPATH A Z (21.515000::21.515000))
+   )
+  )
+ )
+)

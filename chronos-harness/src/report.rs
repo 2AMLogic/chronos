@@ -138,7 +138,8 @@ pub struct PathReport {
     /// Where the path starts: an input port, or the instance name of the
     /// launching flip-flop.
     pub startpoint: String,
-    /// Pin of the endpoint: an output port or the data pin of a flip-flop.
+    /// Pin of the endpoint: an output port, or the data or the reset pin of
+    /// a flip-flop.
     pub endpoint: String,
     /// Capture clock name, or an empty string for a path without a capture clock.
     pub clock: String,
@@ -168,7 +169,8 @@ impl PathReport {
 /// The result of one check: the worst path to a pin under one analysis.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Endpoint {
-    /// Pin checked: an output port or the data pin of a flip-flop.
+    /// Pin checked: an output port, or the data or the reset pin of a
+    /// flip-flop.
     pub pin: String,
     /// Analysis the check belongs to.
     pub analysis: Analysis,
@@ -206,8 +208,11 @@ pub struct TimingReport {
 }
 
 impl TimingReport {
-    /// Keeps the least-slack path to each (pin, analysis) across clock groups.
-    /// The endpoints and the two slack totals are derived from those paths.
+    /// Keeps the least-slack path to each (pin, analysis) across path groups.
+    /// The oracle reports the setup and the recovery check of one pin in two
+    /// groups, `clk` and `asynchronous`, where `chronos::sta` keeps the worst
+    /// of them. The endpoints and the two slack totals are derived from the
+    /// paths kept.
     pub fn from_paths(
         design: impl Into<String>,
         clocks: Vec<Clock>,
@@ -375,6 +380,8 @@ fn sta_path(path: &sta::Path) -> PathReport {
                     sta::Adjustment::OutputDelay(_) => "output external delay",
                     sta::Adjustment::Setup(_) => "library setup time",
                     sta::Adjustment::Hold(_) => "library hold time",
+                    sta::Adjustment::Recovery(_) => "library recovery time",
+                    sta::Adjustment::Removal(_) => "library removal time",
                 }
                 .to_string(),
                 delay_ps: adjustment.signed(),

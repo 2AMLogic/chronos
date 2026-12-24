@@ -253,7 +253,10 @@ impl Units {
 /// factor as that transition over the 10–90 % transition of the same edge.
 /// It is 1.0 where nothing is stated, and, by the guide, between 0.4 and 1.0
 /// and required as soon as the thresholds are not 10 and 90 %. The model
-/// reads any positive number.
+/// reads any positive number, and [`number`] has refused what is not finite.
+/// Only an exact 1.0 counts as no
+/// normalization: any other value, however close, says the slews are
+/// normalized.
 ///
 /// The delay thresholds, `input_threshold_pct_rise` and the other three, are
 /// not read.

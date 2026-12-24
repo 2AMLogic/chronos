@@ -11,12 +11,14 @@ silicon.
 | [`inv_chain/`](inv_chain/README.md) | A 4-stage inverter chain with explicit wire loads: one setup violation |
 | [`comb_mux_adder/`](comb_mux_adder/README.md) | A 2:1 multiplexer feeding a half adder built from NAND gates: `positive_unate`, `negative_unate` and `non_unate` arcs converge on two violating endpoints |
 | [`reg_to_reg/`](reg_to_reg/README.md) | A two-flop pipeline behind a buffered, propagated clock tree: setup and hold checks with clock skew |
+| [`async_reset/`](async_reset/README.md) | A flop with an asynchronous reset behind buffers on its clock and on its reset: a recovery and a removal check, both violated |
 | [`rc_pipeline/`](rc_pipeline/README.md) | A two-flop pipeline whose clock and data nets carry extracted RC trees from a SPEF file, with two branched nets and a coupling capacitor: net load and Elmore wire delay on a propagated clock and on data, and the two-moment wire model that degrades the slew along a wire |
 
 Every fixture directory holds `<name>.v` (gate-level Verilog), `<name>.sdc`
-(constraints), `golden.json` (the expected timing report) and a `README.md`
-deriving the expected numbers by hand. A fixture with extracted parasitics
-also holds `<name>.spef` (IEEE 1481), written by hand like the rest.
+(constraints), `golden.json` (the expected timing report), `golden.sdf` (the
+SDF file of the same analysis) and a `README.md` deriving the expected
+numbers by hand. A fixture with extracted parasitics also holds `<name>.spef`
+(IEEE 1481), written by hand like the rest.
 
 ## Units
 
@@ -40,6 +42,7 @@ input of the arc in ps and `c` the total load on the output net in fF:
 | `MUX2` | A → Z, B → Z | `positive_unate` | 18 + 0.30 s + 0.7 c | 16 + 0.25 s + 0.6 c |
 | `MUX2` | S → Z | `non_unate` | 22 + 0.40 s + 0.7 c | 20 + 0.35 s + 0.6 c |
 | `DFF` | CK → Q | `rising_edge` | 25 + 0.30 s + 0.6 c | 22 + 0.30 s + 0.6 c |
+| `DFFRN` | CK → Q | `rising_edge` | 25 + 0.30 s + 0.6 c | 22 + 0.30 s + 0.6 c |
 
 Every cell has the same output transition, `10 + 0.20 s + 0.5 c`, for both
 edges, so a net's rise and fall slews are equal. The `DFF` checks, with `d`
@@ -50,9 +53,20 @@ the transition at D:
 | `setup_rising` | 8 + 0.25 d | 6 + 0.20 d |
 | `hold_rising` | 3 + 0.10 d | 2 + 0.10 d |
 
-Input pin capacitances are 2.0 fF, except `MUX2/S` at 2.5 fF and `DFF/CK` at
-1.5 fF. The delay tables are evaluated at input transitions of 5 and 50 ps
-and loads of 1 and 20 fF; the fixtures stay inside that range.
+`DFFRN` is the `DFF` with an asynchronous reset pin `RN`, and its `D` carries
+the same two checks. On `RN`, with `rn` the transition at `RN` and `ck` the
+transition at `CK`, a recovery and a removal check are made against the rising
+edge of `CK`; each states the table of the one edge of `RN` it constrains:
+
+| Check | `rise_constraint` (ps) | `fall_constraint` (ps) |
+|---|---|---|
+| `recovery_rising` | 9 + 0.20 rn + 0.05 ck | none |
+| `removal_rising` | none | 4 + 0.10 rn + 0.05 ck |
+
+Input pin capacitances are 2.0 fF, except `MUX2/S` at 2.5 fF and the clock
+pins `DFF/CK` and `DFFRN/CK` at 1.5 fF. The delay tables are evaluated at
+input transitions of 5 and 50 ps and loads of 1 and 20 fF, and the constraint
+tables at transitions of 5 and 50 ps; the fixtures stay inside that range.
 
 The setup and hold groups sit on the data pin `D` with the clock as their
 related pin, as in open-PDK standard-cell libraries.
@@ -71,7 +85,7 @@ clocks, every endpoint's worst early and late path with its pins, arrival,
 slew, arc delay and required time, and the worst and total negative slack.
 
 The numbers are derived by hand in each fixture's `README.md`. The files of
-the three fixtures without parasitics were serialized through the harness
+the four fixtures without parasitics were serialized through the harness
 from a report of the external oracle and then checked against those hand
 values, to the 0.0001 ps the oracle prints, by
 `chronos-harness/tests/golden.rs`.
@@ -88,6 +102,25 @@ by its Elmore delay with the driver loaded by the total capacitance of the
 net, so no report of the oracle holds the hand-derived numbers.
 [`rc_pipeline/README.md`](rc_pipeline/README.md#comparison-with-opensta)
 records how far the oracle is from them, and why.
+
+## `golden.sdf`
+
+The SDF 3.0 file that `chronos::sdf::write` makes of the analysis of the
+fixture: the delay of every cell arc under `Min` and `Max`, the wire delay of
+every extracted net, and every setup, hold, recovery and removal value,
+each as the analysis computes it. It was serialized through the harness and is compared with a
+fresh analysis byte for byte by `chronos-harness/tests/sdf.rs`, which also
+checks every arc delay and check value on it against the hand-derived numbers
+in `golden.json`:
+
+```sh
+cargo run -q -p chronos-harness --example chronos_sdf -- rc_pipeline
+```
+
+The same test compares the files of the four fixtures without parasitics
+with OpenSTA's own SDF of them, value for value; the captured oracle files
+are in
+[`../chronos-harness/tests/data/opensta/`](../chronos-harness/tests/data/opensta/README.md).
 
 ## The oracle
 

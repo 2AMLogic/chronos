@@ -133,17 +133,26 @@
 //! kept, so a path is traced the same way every time.
 //!
 //! An endpoint is an output port with an [`OutputConstraint`], or a pin with
-//! a setup or hold check. Its capture time is the arrival of the clock edge it
-//! is captured on: at an output port, time zero of its clock under `Min` and
-//! one period under `Max`; at a checked pin, the arrival of the clock at the
-//! related clock pin under the other analysis, one period later under `Max`,
-//! so that a setup check captures the earliest clock and a hold check the
-//! latest one. The [`Adjustment`]s turn the capture time into the required
-//! time: the external delay and a setup time come off it, a hold time adds to
-//! it. A setup check is timed under `Max` and a hold check under `Min`;
+//! a timing check: setup, hold, recovery or removal. Its capture time is the
+//! arrival of the clock edge it is captured on: at an output port, time zero
+//! of its clock under `Min` and one period under `Max`; at a checked pin, the
+//! arrival of the clock at the related clock pin under the other analysis,
+//! one period later under `Max`, so that a setup or a recovery check
+//! captures the earliest clock and a hold or a removal check the latest one.
+//! The [`Adjustment`]s turn the capture time into the required time: the
+//! external delay, a setup time and a recovery time come off it, a hold time
+//! and a removal time add to it. A setup check and a recovery check are timed
+//! under `Max`, a hold check and a removal check under `Min`. The clock edge
+//! a check captures on is the one its `timing_type` names: the rising edge
+//! at the related pin for a `*_rising` type, the falling one for a
+//! `*_falling` type.
+//!
 //! `rise_constraint` and `fall_constraint` are read at the transition of the
-//! clock edge and that of the data edge, and of the two data edges the one
-//! with the least slack is reported.
+//! clock edge and that of the data edge, and of the data edges the one with
+//! the least slack is reported. A setup or hold check needs a table for each
+//! data edge. A recovery or removal check constrains one edge of its pin,
+//! the one that ends or begins the reset, and a cell states its table alone:
+//! a data edge without a table has no check, and that is not an error.
 //!
 //! A clock is ideal or propagated. An ideal one reaches every pin its network
 //! leads to as stated: each edge at the time of its waveform, with the
@@ -156,9 +165,13 @@
 //! clock's source port, and starts at the register; a check lists the pins of
 //! its capture clock network beside it, a period later under `Max`.
 //!
-//! A recovery or removal check is not analyzed: it is a [`StaError::Sequential`].
-//! Neither is a setup or hold check whose clock pin no clock reaches, whether
-//! or not data reaches the checked pin: it is a [`StaError::NoCaptureClock`].
+//! The result also holds what a back-annotation states ([`Annotations`]):
+//! the delay of every cell arc and wire and the value of every check that an
+//! arrival reaches, under both analyses. [`sdf::write`](crate::sdf::write)
+//! writes them as an SDF file.
+//!
+//! A check whose clock pin no clock reaches is not analyzed, whether or not
+//! data reaches the checked pin: it is a [`StaError::NoCaptureClock`].
 //!
 //! Nothing here panics on input. What cannot be analyzed is a [`StaError`].
 
@@ -183,7 +196,7 @@ use slew::SlewScale;
 /// `constraints`.
 ///
 /// The result holds the worst path to every endpoint that timing reaches,
-/// under both analyses.
+/// under both analyses, and the [`Annotations`] a back-annotation states.
 ///
 /// # Errors
 ///
@@ -192,9 +205,8 @@ use slew::SlewScale;
 ///
 /// Returns a [`StaError::ForeignGraph`] when a vertex, an edge or an order
 /// entry of `graph` does not fit `netlist` or the graph; a
-/// [`StaError::Sequential`] when a pin carries a recovery or removal check; a
-/// [`StaError::NoCaptureClock`] when the clock pin of a setup or hold check is
-/// reached by no clock; a
+/// [`StaError::NoCaptureClock`] when the clock pin of a check is reached by
+/// no clock; a
 /// [`StaError::NoEdges`] or a [`StaError::NonFinite`] when a constraint states
 /// no usable number; a [`StaError::UnknownInputPort`], a
 /// [`StaError::UnknownOutputPort`], a [`StaError::UnknownNet`] or a
@@ -736,8 +748,165 @@ pub struct TimingResult {
     /// The worst path to each endpoint that timing reaches, under each
     /// analysis: by endpoint name, the earliest paths before the latest ones.
     /// An endpoint is an output port with an [`OutputConstraint`] or a pin
-    /// with a setup or hold check. Empty when nothing reaches one.
+    /// with a timing check. Empty when nothing reaches one.
     pub paths: Vec<Path>,
+    /// The delay of every arc and wire and the value of every check that an
+    /// arrival reaches, under both analyses: what a back-annotation states.
+    pub annotations: Annotations,
+}
+
+/// A delay under each analysis. A field is `None` where no arrival under that
+/// analysis gives one.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct MinMax {
+    /// The delay under `Analysis::Min`.
+    pub min: Option<f64>,
+    /// The delay under `Analysis::Max`.
+    pub max: Option<f64>,
+}
+
+impl MinMax {
+    /// Whether either analysis gives a delay.
+    pub fn is_stated(self) -> bool {
+        self.min.is_some() || self.max.is_some()
+    }
+}
+
+/// What a back-annotation of an analysis states: the delay of every cell arc
+/// and every wire, and the value of every check, that an arrival reaches.
+/// [`sdf::write`](crate::sdf::write) turns it into an SDF file.
+///
+/// # Cell arcs
+///
+/// The arcs from one pin of an instance to another are stated together, as
+/// one entry, whether the cell states them in one `timing()` group or in
+/// several: a condition on an arc (`when`) is neither read nor written. For
+/// each output edge, the delay is read from the table of an arc at the
+/// transition the analysis kept at the pin the arc starts from, for the
+/// input edge that gives the output, and at the load of the net the arc
+/// ends in. Under `Min` the tables are read at the transitions of the `Min`
+/// analysis, under `Max` at those of the `Max` analysis.
+///
+/// * **One input edge per output edge.** A `positive_unate` or
+///   `negative_unate` arc gives each output edge from one input edge alone,
+///   and so does a `combinational_rise` or `combinational_fall` arc, which
+///   gives one output edge alone.
+/// * **Several input edges for one output edge.** A `non_unate` arc, and an
+///   arc that states no `timing_sense`, gives each output edge from both
+///   input edges, at the transition each of them has kept. The delay stated
+///   is the one on the arrival the analysis keeps at the pin: the earliest
+///   under `Min` and the latest under `Max`, and of two that arrive equally
+///   late the one visited last, a rising input edge before a falling one is
+///   visited, so the rising one is kept. The same choice is made over the
+///   arcs of several `timing()` groups between the same two pins. A delay
+///   so stated is the delay of that arc on the path a timing report lists.
+/// * **An arc that no arrival reaches** has no transition to read its tables
+///   at. It is left out, and so is an instance left with neither an arc nor
+///   a check. Where only one output edge of an arc is reached, the other is
+///   left empty under that analysis: `None` here, an empty triple `()` in
+///   the file, which annotates nothing. No value is invented for either.
+/// * **An ideal clock network** is stated with the table delays of its cells
+///   and the wire delays of its nets, although the analysis lets the clock
+///   through them unchanged. Each pin of such a network keeps the transition
+///   of the clock's source port, so the tables are read at that transition.
+///   An arc of the network without a delay table is left empty, since the
+///   analysis never reads it.
+///
+/// # Wires
+///
+/// A net bit with extracted parasitics states the delay from its driver to
+/// each of its loads after the [`WireModel`] of the analysis, the Elmore
+/// delay or the two-moment 50 % delay, the same under both analyses, whether
+/// the net carries data or an ideal clock. A net bit without parasitics
+/// delays nothing and states nothing. A wire's effect on the slew is not
+/// stated by itself: it is in the delays and check values that the tables
+/// give at the slew it leaves at a load.
+///
+/// # Checks
+///
+/// A check states a value for a rising and for a falling data edge that an
+/// arrival reaches and whose table the check states, which a recovery or
+/// removal check does for one edge alone. Each end of the two is read from
+/// the tables of the check the way the analysis reads them for a reported
+/// path: at the transition of the data edge under one analysis and at the
+/// transition of the clock edge under the other, the earliest clock with the
+/// latest data. The min end is the `Min` analysis, and the max end the `Max`
+/// analysis. So the setup time or the recovery time of a reported path is
+/// the max end of its check, and the hold time or the removal time of a
+/// reported path its min end. An end is `None` when no arrival reaches the
+/// data edge under its analysis, or the clock pin under the other. A check
+/// the cell states twice is stated twice.
+///
+/// Nothing here is read from a file. [`Annotations`] follows the netlist and
+/// the graph it was computed from: it names instances and pins by their
+/// indices in the netlist.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Annotations {
+    /// Each instance with an arc or a check that an arrival reaches, in the
+    /// order of [`Netlist::instances`].
+    pub cells: Vec<CellAnnotations>,
+    /// Each wire an extracted net bit delays, in the order of the graph's
+    /// net edges.
+    pub wires: Vec<WireDelay>,
+}
+
+/// The arcs and the checks of one instance that an arrival reaches.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CellAnnotations {
+    /// The instance, as an index into [`Netlist::instances`].
+    pub instance: usize,
+    /// The delay arcs from one pin of the instance to another, in the order
+    /// the cell first states each pair of pins.
+    pub arcs: Vec<ArcDelays>,
+    /// The checks on its pins, in the order the cell states them.
+    pub checks: Vec<CheckValues>,
+}
+
+/// The delay of the arcs from one pin of an instance to another, for each
+/// output edge and under each analysis.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArcDelays {
+    /// The pin the arcs start from, as an index into the instance's `pins`.
+    pub from: usize,
+    /// The pin they end at, likewise.
+    pub to: usize,
+    /// The delay to a rising edge at the pin the arcs end at.
+    pub rise: MinMax,
+    /// The delay to a falling edge there.
+    pub fall: MinMax,
+}
+
+/// The value of one timing check for each data edge and under each
+/// analysis.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckValues {
+    /// The checked pin, as an index into the instance's `pins`.
+    pub pin: usize,
+    /// The clock pin of the check, likewise.
+    pub related: usize,
+    /// Which check it is: [`TimingType::SetupRising`], [`TimingType::SetupFalling`],
+    /// [`TimingType::HoldRising`], [`TimingType::HoldFalling`],
+    /// [`TimingType::RecoveryRising`], [`TimingType::RecoveryFalling`],
+    /// [`TimingType::RemovalRising`] or [`TimingType::RemovalFalling`].
+    pub timing_type: TimingType,
+    /// The value for a rising data edge.
+    pub rise: MinMax,
+    /// The value for a falling data edge.
+    pub fall: MinMax,
+}
+
+/// The delay of the wire of an extracted net bit from its driver to one of
+/// its loads.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WireDelay {
+    /// The net bit whose wire delays.
+    pub net: NetId,
+    /// The terminal that drives the net bit.
+    pub driver: Terminal,
+    /// The load terminal the wire reaches.
+    pub load: Terminal,
+    /// The Elmore delay in ps, the same under both analyses.
+    pub delay: f64,
 }
 
 impl TimingResult {
@@ -803,14 +972,18 @@ pub enum Adjustment {
     Setup(f64),
     /// The hold time of a check in ps, which adds to the capture time.
     Hold(f64),
+    /// The recovery time of a check in ps, which comes off the capture time.
+    Recovery(f64),
+    /// The removal time of a check in ps, which adds to the capture time.
+    Removal(f64),
 }
 
 impl Adjustment {
     /// The term in ps as it enters the required time.
     pub fn signed(self) -> f64 {
         match self {
-            Self::OutputDelay(delay) | Self::Setup(delay) => -delay,
-            Self::Hold(delay) => delay,
+            Self::OutputDelay(delay) | Self::Setup(delay) | Self::Recovery(delay) => -delay,
+            Self::Hold(delay) | Self::Removal(delay) => delay,
         }
     }
 }
@@ -942,14 +1115,8 @@ pub enum StaError {
     /// A vertex, an edge or an order entry of the timing graph does not fit
     /// the netlist or the graph itself.
     ForeignGraph,
-    /// A pin carries a check that is not analyzed: a recovery or removal
-    /// check.
-    Sequential {
-        /// The port, or `instance.pin`.
-        pin: String,
-    },
-    /// A pin carries a setup or hold check whose clock pin no clock reaches,
-    /// so the check has no edge to capture on.
+    /// A pin carries a check whose clock pin no clock reaches, so the check
+    /// has no edge to capture on.
     NoCaptureClock {
         /// The checked pin, as `instance.pin`.
         pin: String,
@@ -1033,7 +1200,7 @@ pub enum StaError {
         /// `fall_constraint`, `rise_constraint` or `fall_transition`.
         table: &'static str,
     },
-    /// A setup or hold table is indexed by something other than the
+    /// A constraint table of a check is indexed by something other than the
     /// transition at the clock pin or at the checked pin.
     ConstraintVariable {
         /// The name of the cell.
@@ -1066,9 +1233,6 @@ impl fmt::Display for StaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ForeignGraph => f.write_str("the timing graph does not describe the netlist"),
-            Self::Sequential { pin } => {
-                write!(f, "{pin} has a recovery or removal check, which is not analyzed")
-            }
             Self::NoCaptureClock { pin, clock_pin } => write!(
                 f,
                 "no clock reaches {clock_pin:?}, the clock pin of the check at {pin:?}"
@@ -1202,7 +1366,7 @@ enum End<'a> {
         constraint: &'a OutputConstraint,
         capture: [f64; 2],
     },
-    /// A pin with setup and hold checks.
+    /// A pin with timing checks.
     Checks,
 }
 
@@ -1276,7 +1440,6 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
 
     fn run(mut self) -> Result<TimingResult, StaError> {
         self.check_graph()?;
-        self.check_checks()?;
         self.check_numbers()?;
         let starts = self.starts()?;
         let endpoints = self.endpoints()?;
@@ -1307,7 +1470,224 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 }
             }
         }
-        Ok(TimingResult { paths })
+        let annotations = self.annotations()?;
+        Ok(TimingResult { paths, annotations })
+    }
+
+    /// What a back-annotation of the delays and the checks states, once the
+    /// arrivals of both analyses are known: [`Annotations`].
+    fn annotations(&self) -> Result<Annotations, StaError> {
+        let instances = self.netlist.instances.len();
+        // The arcs from one pin to another of each instance, and the edges
+        // of the graph that carry them, in the order the cell first states
+        // each pair of pins.
+        let mut arcs: Vec<Vec<ArcDelays>> = vec![Vec::new(); instances];
+        let mut edges_of: Vec<Vec<Vec<EdgeId>>> = vec![Vec::new(); instances];
+        for (e, edge) in self.graph.edges.iter().enumerate() {
+            let EdgeKind::Arc { .. } = &edge.kind else {
+                continue;
+            };
+            let (instance, from, to) = match (self.terminal(edge.from.0), self.terminal(edge.to.0))
+            {
+                (Terminal::Pin { pin: from, .. }, Terminal::Pin { instance, pin: to }) => {
+                    (instance, from, to)
+                }
+                // A delay arc joins two pins of one instance.
+                _ => continue,
+            };
+            let at = arcs[instance]
+                .iter()
+                .position(|arc| arc.from == from && arc.to == to)
+                .unwrap_or_else(|| {
+                    arcs[instance].push(ArcDelays {
+                        from,
+                        to,
+                        rise: MinMax::default(),
+                        fall: MinMax::default(),
+                    });
+                    edges_of[instance].push(Vec::new());
+                    arcs[instance].len() - 1
+                });
+            edges_of[instance][at].push(EdgeId(e));
+        }
+        for (instance, pairs) in arcs.iter_mut().enumerate() {
+            for (pair, edges) in pairs.iter_mut().zip(&edges_of[instance]) {
+                pair.rise = self.arc_delays(edges, Transition::Rise)?;
+                pair.fall = self.arc_delays(edges, Transition::Fall)?;
+            }
+        }
+        // An arc that no arrival reaches on either output edge is left out.
+        let stated = |arc: &ArcDelays| arc.rise.is_stated() || arc.fall.is_stated();
+        let mut cells: Vec<CellAnnotations> = arcs
+            .into_iter()
+            .enumerate()
+            .map(|(instance, arcs)| CellAnnotations {
+                instance,
+                arcs: arcs.into_iter().filter(stated).collect(),
+                checks: Vec::new(),
+            })
+            .collect();
+        for (v, vertex) in self.graph.vertices.iter().enumerate() {
+            let Terminal::Pin { instance, pin } = vertex.terminal else {
+                continue;
+            };
+            for check in &vertex.checks {
+                let Terminal::Pin { pin: related, .. } = self.terminal(check.related.0) else {
+                    continue;
+                };
+                let mut values = CheckValues {
+                    pin,
+                    related,
+                    timing_type: check.timing_type,
+                    rise: MinMax::default(),
+                    fall: MinMax::default(),
+                };
+                for edge in EDGES_BY_INDEX {
+                    let value = self.check_values(VertexId(v), check, edge)?;
+                    match edge {
+                        Transition::Rise => values.rise = value,
+                        Transition::Fall => values.fall = value,
+                    }
+                }
+                // A check that no data edge reaches under either analysis is
+                // left out too.
+                if values.rise.is_stated() || values.fall.is_stated() {
+                    cells[instance].checks.push(values);
+                }
+            }
+        }
+        // And so is an instance left with neither an arc nor a check.
+        let cells = cells
+            .into_iter()
+            .filter(|cell| !cell.arcs.is_empty() || !cell.checks.is_empty())
+            .collect();
+        let wires = self
+            .graph
+            .edges
+            .iter()
+            .zip(&self.wires)
+            .filter_map(|(edge, wire)| {
+                let delay = wire.as_ref()?.delay_ps;
+                let EdgeKind::Net(net) = edge.kind else {
+                    return None;
+                };
+                Some(WireDelay {
+                    net,
+                    driver: self.terminal(edge.from.0),
+                    load: self.terminal(edge.to.0),
+                    delay,
+                })
+            })
+            .collect();
+        Ok(Annotations { cells, wires })
+    }
+
+    /// The terminal of the vertex `v`.
+    fn terminal(&self, v: usize) -> Terminal {
+        self.graph.vertices[v].terminal
+    }
+
+    /// The delays the arcs carried by the graph edges `edges` give the output
+    /// edge `to` of their pin, under each analysis: among the input edges
+    /// that reach it, the one on the arrival the analysis keeps at the pin,
+    /// as [`offer`] keeps it.
+    fn arc_delays(&self, edges: &[EdgeId], to: Transition) -> Result<MinMax, StaError> {
+        let mut values = MinMax::default();
+        for analysis in ANALYSES {
+            let mut kept: Option<(f64, f64)> = None;
+            for &e in edges {
+                let EdgeKind::Arc { sense, arc } = &self.graph.edges[e.0].kind else {
+                    continue;
+                };
+                for from in EDGES {
+                    if !propagates(*sense, arc.timing_type, from, to) {
+                        continue;
+                    }
+                    let Some(candidate) = self.carried(e, from, to, analysis)? else {
+                        continue;
+                    };
+                    if kept.is_none_or(|(_, time)| !analysis.is_worse(time, candidate.1)) {
+                        kept = Some(candidate);
+                    }
+                }
+            }
+            match (analysis, kept) {
+                (Analysis::Min, Some((delay, _))) => values.min = Some(delay),
+                (Analysis::Max, Some((delay, _))) => values.max = Some(delay),
+                _ => {}
+            }
+        }
+        Ok(values)
+    }
+
+    /// What the delay arc `e` gives its output edge `to` from its input edge
+    /// `from` under `analysis`: the delay its table states, and the arrival
+    /// that gives the pin. `None` when no arrival reaches the input edge, or
+    /// when an ideal clock reaches the pin through an arc without a table.
+    fn carried(
+        &self,
+        e: EdgeId,
+        from: Transition,
+        to: Transition,
+        analysis: Analysis,
+    ) -> Result<Option<(f64, f64)>, StaError> {
+        let edge = &self.graph.edges[e.0];
+        let EdgeKind::Arc { arc, .. } = &edge.kind else {
+            return Ok(None);
+        };
+        let Some(source) = self.arrivals[analysis.index()][edge.from.0][from.index()] else {
+            return Ok(None);
+        };
+        let ideal = self.ideal(&source, arc, to, analysis);
+        let table = match self.table(edge.to, arc, to, false) {
+            Ok(table) => Some(table),
+            Err(error) => {
+                // An ideal clock reaches the pin without the table, so the
+                // analysis never read it and there is no delay to state.
+                if ideal.is_some() {
+                    None
+                } else {
+                    return Err(error);
+                }
+            }
+        };
+        let Some(table) = table else {
+            return Ok(None);
+        };
+        let delay = eval(table, source.slew, self.load(edge.to));
+        let time = ideal.map_or(source.time + delay, |(time, _)| time);
+        Ok(Some((delay, time)))
+    }
+
+    /// The value of `check` on `v` for the data edge `edge` under each
+    /// analysis: its table at the transition of the data edge under that
+    /// analysis and at the transition of the clock edge under the other. A
+    /// recovery or removal check states nothing for a data edge whose table
+    /// the arc does not.
+    fn check_values(
+        &self,
+        v: VertexId,
+        check: &TimingCheck<'lib>,
+        edge: Transition,
+    ) -> Result<MinMax, StaError> {
+        let clock_edge = clock_edge_of(check.timing_type);
+        let mut values = MinMax::default();
+        for analysis in ANALYSES {
+            let (Some(data), Some(clock)) = (
+                self.arrivals[analysis.index()][v.0][edge.index()],
+                self.arrivals[analysis.opposite().index()][check.related.0][clock_edge.index()],
+            ) else {
+                continue;
+            };
+            let Some(value) = self.constraint(v, check, edge, clock.slew, data.slew)? else {
+                continue;
+            };
+            match analysis {
+                Analysis::Min => values.min = Some(value),
+                Analysis::Max => values.max = Some(value),
+            }
+        }
+        Ok(values)
     }
 
     /// Checks that every vertex, edge and order entry the walk follows lies
@@ -1356,26 +1736,6 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 .get(instance)
                 .is_some_and(|cell| cell.pins.get(pin).is_some()),
         }
-    }
-
-    /// Checks that no pin carries a recovery or removal check, the one check
-    /// the analysis does not time.
-    fn check_checks(&self) -> Result<(), StaError> {
-        self.graph
-            .vertices
-            .iter()
-            .enumerate()
-            .find(|(_, vertex)| {
-                vertex
-                    .checks
-                    .iter()
-                    .any(|check| !is_setup_or_hold(check.timing_type))
-            })
-            .map_or(Ok(()), |(v, _)| {
-                Err(StaError::Sequential {
-                    pin: self.netlist.name(self.graph.vertices[v].terminal),
-                })
-            })
     }
 
     /// Checks that every clock has an edge and that every number of the
@@ -1797,9 +2157,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             .ok_or_else(|| self.missing_table(v, arc, name))
     }
 
-    /// The setup or hold time of the check `check` on `v` for the data edge
-    /// `edge`: its table at the transition `clock` of the clock edge and the
+    /// The constraint of the check `check` on `v` for the data edge `edge`:
+    /// its table at the transition `clock` of the clock edge and the
     /// transition `data` of the data edge, each along the axis that holds it.
+    /// A recovery or removal check has none for a data edge whose table the
+    /// arc does not state.
     fn constraint(
         &self,
         v: VertexId,
@@ -1807,15 +2169,19 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         edge: Transition,
         clock: f64,
         data: f64,
-    ) -> Result<f64, StaError> {
+    ) -> Result<Option<f64>, StaError> {
         let arc = check.arc;
         let name = constraint_name(edge);
         let table = match edge {
             Transition::Rise => &arc.rise_constraint,
             Transition::Fall => &arc.fall_constraint,
-        }
-        .as_ref()
-        .ok_or_else(|| self.missing_table(v, arc, name))?;
+        };
+        let Some(table) = table else {
+            if is_recovery_or_removal(check.timing_type) {
+                return Ok(None);
+            }
+            return Err(self.missing_table(v, arc, name));
+        };
         let along = |variable: Variable, axis: &'static str| match variable {
             Variable::RelatedPinTransition => Ok(clock),
             Variable::ConstrainedPinTransition => Ok(data),
@@ -1835,7 +2201,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let y = table
             .variable_2()
             .map_or(Ok(0.0), |variable| along(variable, "variable_2"))?;
-        Ok(table.eval(x, y))
+        Ok(Some(table.eval(x, y)))
     }
 
     /// The error for the table `table` that the arc `arc` on `v` lacks.
@@ -1923,9 +2289,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         )
     }
 
-    /// The path to a pin with checks: among its two data edges and the checks
+    /// The path to a pin with checks: among its data edges and the checks
     /// the analysis times, the one with the least slack, against the arrival
-    /// of the capture clock edge under the other analysis.
+    /// of the capture clock edge under the other analysis. A data edge that a
+    /// recovery or removal check has no table for is not checked by it.
     ///
     /// # Errors
     ///
@@ -1963,11 +2330,13 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 continue;
             };
             for &(check, clock_edge, clock, launch) in &captures {
-                let value = self.constraint(endpoint.vertex, check, edge, clock.slew, data.slew)?;
-                let (adjustment, shift) = match analysis {
-                    Analysis::Max => (Adjustment::Setup(value), launch.clock.period),
-                    Analysis::Min => (Adjustment::Hold(value), 0.0),
+                let Some(value) =
+                    self.constraint(endpoint.vertex, check, edge, clock.slew, data.slew)?
+                else {
+                    continue;
                 };
+                let (adjustment, shift) =
+                    capture_rule(check.timing_type, value, launch.clock.period);
                 let (Some(data_points), Some(capture_points)) = (
                     self.trace(analysis, endpoint.vertex, edge, data),
                     self.trace(analysis.opposite(), check.related, clock_edge, clock),
@@ -2170,38 +2539,63 @@ fn clock_to_output(arc: &TimingArc) -> bool {
     )
 }
 
-/// Whether a check of this type is a setup or a hold check, the two the
-/// analysis times.
-fn is_setup_or_hold(timing_type: TimingType) -> bool {
-    matches!(
-        timing_type,
-        TimingType::SetupRising
-            | TimingType::SetupFalling
-            | TimingType::HoldRising
-            | TimingType::HoldFalling
-    )
-}
-
-/// Whether a check of this type is timed under `analysis`: a setup check
-/// under `Max`, a hold check under `Min`.
+/// Whether a check of this type is timed under `analysis`: a setup or a
+/// recovery check under `Max`, a hold or a removal check under `Min`.
 fn timed_under(timing_type: TimingType, analysis: Analysis) -> bool {
     matches!(
         (timing_type, analysis),
         (
-            TimingType::SetupRising | TimingType::SetupFalling,
+            TimingType::SetupRising
+                | TimingType::SetupFalling
+                | TimingType::RecoveryRising
+                | TimingType::RecoveryFalling,
             Analysis::Max
         ) | (
-            TimingType::HoldRising | TimingType::HoldFalling,
+            TimingType::HoldRising
+                | TimingType::HoldFalling
+                | TimingType::RemovalRising
+                | TimingType::RemovalFalling,
             Analysis::Min
         )
     )
 }
 
-/// The clock edge a check of this type is sensitive to.
+/// Whether a check of this type is a recovery or a removal check.
+fn is_recovery_or_removal(timing_type: TimingType) -> bool {
+    matches!(
+        timing_type,
+        TimingType::RecoveryRising
+            | TimingType::RecoveryFalling
+            | TimingType::RemovalRising
+            | TimingType::RemovalFalling
+    )
+}
+
+/// The clock edge a check of this type captures on: the one its name ends
+/// with, the falling edge for a `_falling` type and the rising one otherwise.
 fn clock_edge_of(timing_type: TimingType) -> Transition {
     match timing_type {
-        TimingType::SetupFalling | TimingType::HoldFalling => Transition::Fall,
+        TimingType::SetupFalling
+        | TimingType::HoldFalling
+        | TimingType::RecoveryFalling
+        | TimingType::RemovalFalling => Transition::Fall,
         _ => Transition::Rise,
+    }
+}
+
+/// What a check of one of the eight timed types makes of its constraint
+/// `value` ps: the adjustment it puts on the capture time, and how far the
+/// capture clock is moved to the edge it captures on. A check timed under
+/// `Max` captures one period after the launch edge, one timed under `Min` on
+/// the launch edge itself.
+fn capture_rule(timing_type: TimingType, value: f64, period: f64) -> (Adjustment, f64) {
+    match timing_type {
+        TimingType::SetupRising | TimingType::SetupFalling => (Adjustment::Setup(value), period),
+        TimingType::RecoveryRising | TimingType::RecoveryFalling => {
+            (Adjustment::Recovery(value), period)
+        }
+        TimingType::HoldRising | TimingType::HoldFalling => (Adjustment::Hold(value), 0.0),
+        _ => (Adjustment::Removal(value), 0.0),
     }
 }
 
@@ -2397,6 +2791,36 @@ mod tests {
     /// transition and an output load (`x`).
     const CONSTRAINT_TEMPLATES: &str = "    lu_table_template (t) {\n      variable_1 : input_net_transition;\n      index_1 ( \"5.0, 50.0\" );\n    }\n    lu_table_template (c) {\n      variable_1 : related_pin_transition;\n      variable_2 : constrained_pin_transition;\n      index_1 ( \"5.0, 50.0\" );\n      index_2 ( \"5.0, 50.0\" );\n    }\n    lu_table_template (s) {\n      variable_1 : constrained_pin_transition;\n      variable_2 : related_pin_transition;\n      index_1 ( \"5.0, 50.0\" );\n      index_2 ( \"5.0, 50.0\" );\n    }\n    lu_table_template (d) {\n      variable_1 : constrained_pin_transition;\n      index_1 ( \"5.0, 50.0\" );\n    }\n    lu_table_template (x) {\n      variable_1 : input_net_transition;\n      variable_2 : total_output_net_capacitance;\n      index_1 ( \"5.0, 50.0\" );\n      index_2 ( \"1.0, 20.0\" );\n    }\n";
 
+    /// A constraint table of the flip-flops: over the template `template`,
+    /// `a + on_data * d + on_clock * ck` ps for a data transition `d` and a
+    /// clock transition `ck`. The template `c` has the clock along its first
+    /// axis and the data along its second, the template `s` the two the other
+    /// way round, and the template `d` drops the clock term.
+    fn constraint_table(template: &str, kind: &str, a: f64, on_data: f64, on_clock: f64) -> String {
+        let at = |data: f64, clock: f64| a + on_data * data + on_clock * clock;
+        match template {
+            "c" => format!(
+                "{kind} ({template}) {{ values ( \"{}, {}\", \"{}, {}\" ); }}",
+                at(5.0, 5.0),
+                at(50.0, 5.0),
+                at(5.0, 50.0),
+                at(50.0, 50.0)
+            ),
+            "d" => format!(
+                "{kind} ({template}) {{ values ( \"{}, {}\" ); }}",
+                at(5.0, 0.0),
+                at(50.0, 0.0)
+            ),
+            _ => format!(
+                "{kind} ({template}) {{ values ( \"{}, {}\", \"{}, {}\" ); }}",
+                at(5.0, 5.0),
+                at(5.0, 50.0),
+                at(50.0, 5.0),
+                at(50.0, 50.0)
+            ),
+        }
+    }
+
     /// A flip-flop `name`: `CK` launches `Q` on `launch`, and a `setup` and
     /// a `hold` check time `D` against `CK`. Its delay is `20 + 0.4 s` ps to
     /// a rising and `15 + 0.3 s` ps to a falling output, and its output
@@ -2408,28 +2832,7 @@ mod tests {
     /// drops the clock term.
     fn flipflop(name: &str, launch: &str, setup: &str, hold: &str, template: &str) -> String {
         let table = |kind: &str, a: f64, on_data: f64, on_clock: f64| {
-            let at = |data: f64, clock: f64| a + on_data * data + on_clock * clock;
-            match template {
-                "c" => format!(
-                    "{kind} ({template}) {{ values ( \"{}, {}\", \"{}, {}\" ); }}",
-                    at(5.0, 5.0),
-                    at(50.0, 5.0),
-                    at(5.0, 50.0),
-                    at(50.0, 50.0)
-                ),
-                "d" => format!(
-                    "{kind} ({template}) {{ values ( \"{}, {}\" ); }}",
-                    at(5.0, 0.0),
-                    at(50.0, 0.0)
-                ),
-                _ => format!(
-                    "{kind} ({template}) {{ values ( \"{}, {}\", \"{}, {}\" ); }}",
-                    at(5.0, 5.0),
-                    at(5.0, 50.0),
-                    at(50.0, 5.0),
-                    at(50.0, 50.0)
-                ),
-            }
+            constraint_table(template, kind, a, on_data, on_clock)
         };
         format!(
             "  cell ({name}) {{\n    pin (CK) {{ direction : input; capacitance : 1.5; }}\n    pin (D) {{\n      direction : input; capacitance : 2.0;\n      timing () {{\n        related_pin : \"CK\"; timing_type : {setup};\n        {}\n        {}\n      }}\n      timing () {{\n        related_pin : \"CK\"; timing_type : {hold};\n        {}\n        {}\n      }}\n    }}\n    pin (Q) {{\n      direction : output;\n      timing () {{\n        related_pin : \"CK\"; timing_type : {launch}; timing_sense : non_unate;\n        cell_rise (t) {{ values ( \"22.0, 40.0\" ); }}\n        cell_fall (t) {{ values ( \"16.5, 30.0\" ); }}\n        rise_transition (t) {{ values ( \"11.0, 20.0\" ); }}\n        fall_transition (t) {{ values ( \"11.0, 20.0\" ); }}\n      }}\n    }}\n  }}\n",
@@ -2438,6 +2841,75 @@ mod tests {
             table("rise_constraint", 3.0, 0.1, 0.05),
             table("fall_constraint", 2.0, 0.1, 0.05),
         )
+    }
+
+    /// The reset pin `RN` of a flip-flop: a `recovery` and a `removal` check
+    /// against `CK`, the two over the template `template`. Each check states
+    /// the table of the one edge of `RN` it constrains, the rising edge that
+    /// ends the reset for recovery and the falling edge that begins it for
+    /// removal. The recovery time is `9 + 0.2 d + 0.05 ck` ps and the removal
+    /// time `4 + 0.1 d + 0.05 ck` ps, for a transition `d` at `RN` and `ck`
+    /// at `CK`.
+    fn reset_pin(recovery: &str, removal: &str, template: &str) -> String {
+        format!(
+            "    pin (RN) {{\n      direction : input; capacitance : 2.0;\n      timing () {{\n        related_pin : \"CK\"; timing_type : {recovery};\n        {}\n      }}\n      timing () {{\n        related_pin : \"CK\"; timing_type : {removal};\n        {}\n      }}\n    }}\n",
+            constraint_table(template, "rise_constraint", 9.0, 0.2, 0.05),
+            constraint_table(template, "fall_constraint", 4.0, 0.1, 0.05),
+        )
+    }
+
+    /// `pin`, the reset pin of a flip-flop, with each of its checks stating
+    /// a table for its other data edge too, of the same formula.
+    fn both_edges(pin: &str, template: &str) -> String {
+        pin.replacen(
+            "fall_constraint",
+            &format!(
+                "{}\n        fall_constraint",
+                constraint_table(template, "rise_constraint", 4.0, 0.1, 0.05)
+            ),
+            1,
+        )
+        .replacen(
+            "rise_constraint",
+            &format!(
+                "{}\n        rise_constraint",
+                constraint_table(template, "fall_constraint", 9.0, 0.2, 0.05)
+            ),
+            1,
+        )
+    }
+
+    /// The flip-flop `cells` with `groups` as further timing groups of its
+    /// pin `D`, and `pin` as a pin of its own, before `Q`. A group of `groups`
+    /// ends with a newline, as `pin` does.
+    fn with_reset(cells: &str, pin: &str, groups: &str) -> String {
+        cells.replacen(
+            "    }\n    pin (Q) {",
+            &format!("{groups}    }}\n{pin}    pin (Q) {{"),
+            1,
+        )
+    }
+
+    /// The constraints of `sequential`, with the input port `rn` of the reset
+    /// tests: it arrives at `arrival` ps under either analysis, with a `rise`
+    /// ps transition on its rising and a `fall` ps transition on its falling
+    /// edge.
+    fn with_rn(
+        mut constraints: TimingConstraints,
+        arrival: f64,
+        rise: f64,
+        fall: f64,
+    ) -> TimingConstraints {
+        constraints.inputs.insert(
+            "rn".to_owned(),
+            InputConstraint {
+                arrival_min: arrival,
+                arrival_max: arrival,
+                transition_rise: rise,
+                transition_fall: fall,
+            },
+        );
+        constraints
     }
 
     /// The constraints of the sequential tests: `clk` on port `clk`, 100 ps
@@ -2494,6 +2966,36 @@ mod tests {
 
     /// One flip-flop, clocked by the port and driving `dout`.
     const ONE_FLOP: &str = "module top (clk, din, dout);\n  input clk, din;\n  output dout;\n  DFF ff1 (.CK(clk), .D(din), .Q(dout));\nendmodule\n";
+
+    /// One flip-flop with an asynchronous reset `rn`, clocked by the port.
+    const ONE_RESET_FLOP: &str = "module top (clk, rn, din, dout);\n  input clk, rn, din;\n  output dout;\n  DFF ff1 (.CK(clk), .D(din), .RN(rn), .Q(dout));\nendmodule\n";
+
+    /// One flip-flop with an asynchronous reset `rn`, behind a buffer on
+    /// the clock.
+    const BUFFERED_RESET_FLOP: &str = "module top (clk, rn, din, dout);\n  input clk, rn, din;\n  output dout;\n  wire c1;\n  BUF ckbuf (.A(clk), .ZN(c1));\n  DFF ff1 (.CK(c1), .D(din), .RN(rn), .Q(dout));\nendmodule\n";
+
+    /// A flip-flop with the pins `CK`, `D` and `Q` of the test flops and a
+    /// reset pin `RN`, clocked on `edge`, the four checks of `flipflop` on
+    /// `D` and a recovery and a removal check on `RN`, all against the `edge`
+    /// edge of `CK`: the recovery check with its rise table alone and the
+    /// removal check with its fall table alone, over the template `template`.
+    fn reset_flipflop(edge: &str, template: &str) -> String {
+        with_reset(
+            &flipflop(
+                "DFF",
+                &format!("{edge}_edge"),
+                &format!("setup_{edge}"),
+                &format!("hold_{edge}"),
+                template,
+            ),
+            &reset_pin(
+                &format!("recovery_{edge}"),
+                &format!("removal_{edge}"),
+                template,
+            ),
+            "",
+        )
+    }
 
     /// Checks that `path` has the one adjustment of the kind of `kind`, of
     /// `value` ps as it enters the required time.
@@ -3019,32 +3521,328 @@ mod tests {
     }
 
     #[test]
-    fn a_recovery_check_is_refused() -> R<()> {
-        let cells = r#"
-  cell (DFF) {
-    pin (CK) { direction : input; capacitance : 1.5; }
-    pin (RN) {
-      direction : input;
-      timing () { related_pin : "CK"; timing_type : recovery_rising; }
+    fn a_recovery_check_is_timed_under_max_and_a_removal_check_under_min() -> R<()> {
+        let library = library_with(CONSTRAINT_TEMPLATES, &reset_flipflop("rising", "c"))?;
+        let (netlist, graph) = design(ONE_RESET_FLOP, &library)?;
+        let constraints = with_rn(sequential(ClockPropagation::Ideal), 80.0, 10.0, 50.0);
+        let timing = analyze(&netlist, &graph, &constraints)?;
+        assert_eq!(
+            summary(&timing),
+            [
+                ("dout", Analysis::Min),
+                ("dout", Analysis::Max),
+                ("ff1/D", Analysis::Min),
+                ("ff1/D", Analysis::Max),
+                ("ff1/RN", Analysis::Min),
+                ("ff1/RN", Analysis::Max)
+            ]
+        );
+
+        // The rising edge of rn ends the reset. A period after the clock
+        // edge, less a recovery time of 9 + 0.2 * 10 + 0.05 * 20 ps, it has
+        // to have arrived.
+        let recovery = path(&timing, "ff1/RN", Analysis::Max);
+        check(recovery, 80.0, 88.0, 8.0);
+        assert_eq!(
+            (recovery.startpoint.as_str(), recovery.clock.as_str()),
+            ("rn", "clk")
+        );
+        near(recovery.capture, 100.0);
+        adjusted(recovery, Adjustment::Recovery(0.0), -12.0);
+        assert_eq!(pins(recovery), ["rn", "ff1/RN"]);
+        let rising = [Transition::Rise; 2];
+        assert_eq!(edges(recovery), rising);
+        assert_eq!(capture(recovery), [("clk", 100.0), ("ff1/CK", 100.0)]);
+        assert_eq!(
+            recovery
+                .capture_points
+                .iter()
+                .map(|point| point.transition)
+                .collect::<Vec<_>>(),
+            rising
+        );
+
+        // The falling edge of rn begins the reset. The clock edge itself,
+        // plus a removal time of 4 + 0.1 * 50 + 0.05 * 20 ps, is when it may
+        // arrive.
+        let removal = path(&timing, "ff1/RN", Analysis::Min);
+        check(removal, 80.0, 10.0, 70.0);
+        near(removal.capture, 0.0);
+        adjusted(removal, Adjustment::Removal(0.0), 10.0);
+        assert_eq!(edges(removal), [Transition::Fall; 2]);
+        assert_eq!(capture(removal), [("clk", 0.0), ("ff1/CK", 0.0)]);
+
+        // The checks the flop had before its reset pin are as ever.
+        check(path(&timing, "ff1/D", Analysis::Max), 10.0, 87.5, 77.5);
+        check(path(&timing, "ff1/D", Analysis::Min), 10.0, 5.0, 5.0);
+        check(path(&timing, "dout", Analysis::Max), 28.0, 95.0, 67.0);
+        check(path(&timing, "dout", Analysis::Min), 21.0, -1.0, 22.0);
+        Ok(())
     }
-  }
-"#;
-        let library = library(cells)?;
-        let src =
-            "module top (ck, rn);\n  input ck, rn;\n  DFF ff1 (.CK(ck), .RN(rn));\nendmodule\n";
-        let (netlist, graph) = design(src, &library)?;
-        let error = analyze(&netlist, &graph, &TimingConstraints::default())
-            .expect_err("a recovery check is not timed");
+
+    #[test]
+    fn a_data_edge_without_a_table_has_no_recovery_or_removal_check() -> R<()> {
+        // rn arrives at 80 ps on either edge, and slowly on the falling one:
+        // the falling edge would be the tighter one wherever it is checked.
+        let constraints = with_rn(sequential(ClockPropagation::Ideal), 80.0, 10.0, 50.0);
+        let flop = flipflop("DFF", "rising_edge", "setup_rising", "hold_rising", "c");
+        let pin = reset_pin("recovery_rising", "removal_rising", "c");
+
+        let library = library_with(CONSTRAINT_TEMPLATES, &with_reset(&flop, &pin, ""))?;
+        let (netlist, graph) = design(ONE_RESET_FLOP, &library)?;
+        let timing = analyze(&netlist, &graph, &constraints)?;
+        // The recovery check states its rise table alone and the removal
+        // check its fall table alone, so the other edge of rn is not checked.
+        let recovery = path(&timing, "ff1/RN", Analysis::Max);
+        assert_eq!(edges(recovery).last(), Some(&Transition::Rise));
+        check(recovery, 80.0, 88.0, 8.0);
+        let removal = path(&timing, "ff1/RN", Analysis::Min);
+        assert_eq!(edges(removal).last(), Some(&Transition::Fall));
+        check(removal, 80.0, 10.0, 70.0);
+
+        // A table for each edge checks each: the falling edge is recovered
+        // with 9 + 0.2 * 50 + 0.05 * 20 ps and is the tighter one, and it is
+        // removed with 4 + 0.1 * 50 + 0.05 * 20 ps, still the tighter one.
+        let both = both_edges(&pin, "c");
+        let library = library_with(CONSTRAINT_TEMPLATES, &with_reset(&flop, &both, ""))?;
+        let (netlist, graph) = design(ONE_RESET_FLOP, &library)?;
+        let timing = analyze(&netlist, &graph, &constraints)?;
+        let recovery = path(&timing, "ff1/RN", Analysis::Max);
+        assert_eq!(edges(recovery), [Transition::Fall; 2]);
+        check(recovery, 80.0, 80.0, 0.0);
+        adjusted(recovery, Adjustment::Recovery(0.0), -20.0);
+        let removal = path(&timing, "ff1/RN", Analysis::Min);
+        assert_eq!(edges(removal), [Transition::Fall; 2]);
+        check(removal, 80.0, 10.0, 70.0);
+
+        // The table of an edge that is checked is still read along the axis
+        // that holds its transition.
+        let swapped = with_reset(
+            &flipflop("DFF", "rising_edge", "setup_rising", "hold_rising", "s"),
+            &reset_pin("recovery_rising", "removal_rising", "s"),
+            "",
+        );
+        let library = library_with(CONSTRAINT_TEMPLATES, &swapped)?;
+        let (netlist, graph) = design(ONE_RESET_FLOP, &library)?;
+        let timing = analyze(&netlist, &graph, &constraints)?;
+        check(path(&timing, "ff1/RN", Analysis::Max), 80.0, 88.0, 8.0);
+        check(path(&timing, "ff1/RN", Analysis::Min), 80.0, 10.0, 70.0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_falling_edge_reset_is_timed_against_the_falling_clock_edge() -> R<()> {
+        let library = library_with(CONSTRAINT_TEMPLATES, &reset_flipflop("falling", "c"))?;
+        let (netlist, graph) = design(ONE_RESET_FLOP, &library)?;
+        let timing = analyze(
+            &netlist,
+            &graph,
+            &with_rn(sequential(ClockPropagation::Ideal), 80.0, 10.0, 10.0),
+        )?;
+
+        // Captured by the falling edge at 50 ps, a period later for recovery.
+        let recovery = path(&timing, "ff1/RN", Analysis::Max);
+        check(recovery, 80.0, 138.0, 58.0);
+        near(recovery.capture, 150.0);
+        adjusted(recovery, Adjustment::Recovery(0.0), -12.0);
+        assert_eq!(capture(recovery), [("clk", 150.0), ("ff1/CK", 150.0)]);
         assert_eq!(
-            error,
-            StaError::Sequential {
-                pin: "ff1.RN".to_owned()
+            recovery
+                .capture_points
+                .iter()
+                .map(|point| point.transition)
+                .collect::<Vec<_>>(),
+            [Transition::Fall; 2]
+        );
+
+        // Captured by the falling edge at 50 ps, the launch edge itself, for
+        // removal.
+        let removal = path(&timing, "ff1/RN", Analysis::Min);
+        check(removal, 80.0, 56.0, 24.0);
+        near(removal.capture, 50.0);
+        adjusted(removal, Adjustment::Removal(0.0), 6.0);
+        assert_eq!(capture(removal), [("clk", 50.0), ("ff1/CK", 50.0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_recovery_or_removal_check_without_a_clock_is_refused() -> R<()> {
+        for kind in ["recovery_rising", "removal_rising"] {
+            let cells = format!(
+                "  cell (DFF) {{\n    pin (CK) {{ direction : input; capacitance : 1.5; }}\n    pin (RN) {{\n      direction : input;\n      timing () {{ related_pin : \"CK\"; timing_type : {kind}; {} }}\n    }}\n  }}\n",
+                constraint_table("c", "rise_constraint", 9.0, 0.2, 0.05)
+            );
+            let library = library_with(CONSTRAINT_TEMPLATES, &cells)?;
+            let src =
+                "module top (ck, rn);\n  input ck, rn;\n  DFF ff1 (.CK(ck), .RN(rn));\nendmodule\n";
+            let (netlist, graph) = design(src, &library)?;
+            let refused = StaError::NoCaptureClock {
+                pin: "ff1.RN".to_owned(),
+                clock_pin: "ff1.CK".to_owned(),
+            };
+            // ck is an ordinary constrained input: its arrival reaches the
+            // clock pin as data, which no check captures on.
+            for inputs in [&["ck", "rn"][..], &["rn"][..], &["ck"][..]] {
+                assert_eq!(
+                    analyze(&netlist, &graph, &constrained(inputs, &[])),
+                    Err(refused.clone()),
+                    "{kind}, inputs {inputs:?}"
+                );
             }
-        );
+            assert_eq!(
+                refused.to_string(),
+                "no clock reaches \"ff1.CK\", the clock pin of the check at \"ff1.RN\""
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_worst_of_setup_hold_recovery_and_removal_is_reported_per_analysis() -> R<()> {
+        // D carries a recovery and a removal check beside its setup and hold
+        // checks, with a table for each of its edges. With `base` of 30 ps
+        // they are the tighter checks of D under either analysis; with 1 ps
+        // the setup and the hold check are.
+        let timed = |base: f64| -> R<TimingResult> {
+            let (rise, fall) = ("rise_constraint", "fall_constraint");
+            let (a, b) = (base, base - 5.0);
+            let groups = format!(
+                "      timing () {{\n        related_pin : \"CK\"; timing_type : recovery_rising;\n        {}\n        {}\n      }}\n      timing () {{\n        related_pin : \"CK\"; timing_type : removal_rising;\n        {}\n        {}\n      }}\n",
+                constraint_table("c", fall, a, 0.2, 0.05),
+                constraint_table("c", rise, a, 0.2, 0.05),
+                constraint_table("c", rise, b, 0.1, 0.05),
+                constraint_table("c", fall, b, 0.1, 0.05),
+            );
+            let cells = with_reset(
+                &flipflop("DFF", "rising_edge", "setup_rising", "hold_rising", "c"),
+                "",
+                &groups,
+            );
+            let library = library_with(CONSTRAINT_TEMPLATES, &cells)?;
+            let (netlist, graph) = design(ONE_FLOP, &library)?;
+            Ok(analyze(
+                &netlist,
+                &graph,
+                &sequential(ClockPropagation::Ideal),
+            )?)
+        };
+
+        let tight = timed(30.0)?;
         assert_eq!(
-            error.to_string(),
-            "ff1.RN has a recovery or removal check, which is not analyzed"
+            summary(&tight),
+            [
+                ("dout", Analysis::Min),
+                ("dout", Analysis::Max),
+                ("ff1/D", Analysis::Min),
+                ("ff1/D", Analysis::Max)
+            ]
         );
+        // The data is at 10 ps with a 10 ps transition, the clock at 0 ps
+        // with 20 ps: 30 + 0.2 * 10 + 0.05 * 20 = 33 ps of recovery time
+        // come off the edge a period later, and 30 - 5 + 0.1 * 10 + 1 = 27
+        // ps of removal time add to the edge itself.
+        let recovery = path(&tight, "ff1/D", Analysis::Max);
+        check(recovery, 10.0, 67.0, 57.0);
+        adjusted(recovery, Adjustment::Recovery(0.0), -33.0);
+        let removal = path(&tight, "ff1/D", Analysis::Min);
+        check(removal, 10.0, 27.0, -17.0);
+        adjusted(removal, Adjustment::Removal(0.0), 27.0);
+
+        let loose = timed(1.0)?;
+        let setup = path(&loose, "ff1/D", Analysis::Max);
+        check(setup, 10.0, 87.5, 77.5);
+        adjusted(setup, Adjustment::Setup(0.0), -12.5);
+        let hold = path(&loose, "ff1/D", Analysis::Min);
+        check(hold, 10.0, 5.0, 5.0);
+        adjusted(hold, Adjustment::Hold(0.0), 5.0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_recovery_check_captures_the_earliest_clock_and_a_removal_check_the_latest() -> R<()> {
+        let cells = format!(
+            "{}{}",
+            cell(
+                "BUF",
+                &input_pin("A", "capacitance : 2.0;"),
+                &[("A", "positive_unate")],
+            ),
+            reset_flipflop("rising", "c")
+        );
+        let library = library_with(CONSTRAINT_TEMPLATES, &cells)?;
+        let (netlist, graph) = design(BUFFERED_RESET_FLOP, &library)?;
+        let mut constraints = with_rn(sequential(ClockPropagation::Propagated), 40.0, 10.0, 10.0);
+        constraints.wire_caps.insert("c1".to_owned(), 1.0);
+        constraints
+            .inputs
+            .get_mut("clk")
+            .expect("the source port of the clock")
+            .arrival_max = 20.0;
+        let timing = analyze(&netlist, &graph, &constraints)?;
+        assert_eq!(
+            summary(&timing),
+            [
+                ("dout", Analysis::Min),
+                ("dout", Analysis::Max),
+                ("ff1/D", Analysis::Min),
+                ("ff1/D", Analysis::Max),
+                ("ff1/RN", Analysis::Min),
+                ("ff1/RN", Analysis::Max)
+            ]
+        );
+
+        // The buffer delays the clock by 28 ps, to a 14 ps transition. The
+        // reset ends at 40 ps, and is recovered against the earliest clock,
+        // at 28 ps a period later.
+        let recovery = path(&timing, "ff1/RN", Analysis::Max);
+        check(recovery, 40.0, 116.3, 76.3);
+        near(recovery.capture, 128.0);
+        adjusted(recovery, Adjustment::Recovery(0.0), -11.7);
+        assert_eq!(
+            capture(recovery),
+            [
+                ("clk", 100.0),
+                ("ckbuf/A", 100.0),
+                ("ckbuf/ZN", 128.0),
+                ("ff1/CK", 128.0)
+            ]
+        );
+
+        // The reset begins at 40 ps too, and is removed against the latest
+        // clock, at 48 ps: the check fails.
+        let removal = path(&timing, "ff1/RN", Analysis::Min);
+        check(removal, 40.0, 53.7, -13.7);
+        adjusted(removal, Adjustment::Removal(0.0), 5.7);
+        assert_eq!(
+            capture(removal),
+            [
+                ("clk", 20.0),
+                ("ckbuf/A", 20.0),
+                ("ckbuf/ZN", 48.0),
+                ("ff1/CK", 48.0)
+            ]
+        );
+
+        check(path(&timing, "ff1/D", Analysis::Max), 10.0, 116.1, 106.1);
+        check(path(&timing, "ff1/D", Analysis::Min), 10.0, 52.7, -42.7);
+        check(path(&timing, "dout", Analysis::Max), 73.6, 95.0, 21.4);
+        check(path(&timing, "dout", Analysis::Min), 47.2, -1.0, 48.2);
+
+        for path in &timing.paths {
+            let required = path.capture
+                + path
+                    .adjustments
+                    .iter()
+                    .map(|adjustment| adjustment.signed())
+                    .sum::<f64>();
+            near(path.required, required);
+            near(path.slack, path.analysis.slack(path.arrival, path.required));
+            if let Some(last) = path.capture_points.last() {
+                near(last.arrival, path.capture);
+            }
+        }
+        near(timing.worst_negative_slack(), -42.7);
+        near(timing.total_negative_slack(), -56.4);
         Ok(())
     }
 

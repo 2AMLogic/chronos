@@ -321,8 +321,18 @@ fn an_ideal_clock_ignores_the_wire_delay_of_its_network() {
     let lumped = analyze(&netlist, &graph, &lumped).unwrap();
 
     // Every pin of the clock network sees the edge as the waveform states
-    // it, so the wire changes nothing at all.
-    assert_eq!(wired, lumped);
+    // it, so the wire changes no path, and the load it puts on the buffer
+    // is the lumped one. A back-annotation still states the wire.
+    assert_eq!(wired.paths, lumped.paths);
+    assert_eq!(wired.annotations.cells, lumped.annotations.cells);
+    let delays: Vec<f64> = wired
+        .annotations
+        .wires
+        .iter()
+        .map(|wire| wire.delay)
+        .collect();
+    assert_eq!(delays, [2.5, 7.0]);
+    assert!(lumped.annotations.wires.is_empty());
     let setup = path(&wired, "ff2/D", Analysis::Max);
     near(point(setup, "ff1/CK").arrival, 0.0);
     near(point(setup, "ff1/CK").delay, 0.0);
@@ -1065,10 +1075,14 @@ fn the_two_moment_model_leaves_the_options_default_to_the_elmore_model() {
     );
     let mut lumped = constraints.clone();
     lumped.wire_caps.insert("n".to_owned(), 1.0);
-    assert_eq!(
-        analyze_with_options(&netlist, &graph, &constraints, Some(&spef), &options).unwrap(),
-        analyze(&netlist, &graph, &lumped).unwrap()
-    );
+    let wired =
+        analyze_with_options(&netlist, &graph, &constraints, Some(&spef), &options).unwrap();
+    let lumped = analyze(&netlist, &graph, &lumped).unwrap();
+    assert_eq!(wired.paths, lumped.paths);
+    assert_eq!(wired.annotations.cells, lumped.annotations.cells);
+    // A back-annotation still states the wire, which delays nothing.
+    let delays: Vec<f64> = wired.annotations.wires.iter().map(|w| w.delay).collect();
+    assert_eq!(delays, [0.0]);
     // Without parasitics the wire model has nothing to act on.
     assert_eq!(
         analyze_with_options(&netlist, &graph, &constraints, None, &options).unwrap(),
@@ -1125,7 +1139,15 @@ fn a_propagated_clock_slows_down_along_its_wire() {
     let wired = two_moment(&library, &netlist, &graph, &ideal, &parasitics(CLOCK_NET));
     let mut lumped = ideal.clone();
     lumped.wire_caps.insert("ck".to_owned(), 3.0);
-    assert_eq!(wired, analyze(&netlist, &graph, &lumped).unwrap());
+    let lumped = analyze(&netlist, &graph, &lumped).unwrap();
+    assert_eq!(wired.paths, lumped.paths);
+    assert_eq!(wired.annotations.cells, lumped.annotations.cells);
+    // A back-annotation still states the wire, at its two-moment delay.
+    let [first, second] = &wired.annotations.wires[..] else {
+        panic!("two wires: {:?}", wired.annotations.wires);
+    };
+    within(first.delay, LN_2 * 2.5, 1e-9);
+    within(second.delay, LN_2 * 7.0, 1e-9);
 }
 
 #[test]
@@ -1195,6 +1217,63 @@ fn thresholds_that_are_not_a_pair_of_percentages_are_refused() {
                 matches!(result, Err(StaError::SlewThresholds { .. })),
                 "{slew_thresholds:?}: {result:?}"
             );
+        }
+    }
+}
+
+/// Recovery and removal cross an annotated wire like any other data edge,
+/// under both wire models, and the back-annotation states the delay of the
+/// model that was analyzed and the check values at the slew it leaves.
+#[test]
+fn recovery_and_removal_cross_a_wire_under_either_model() {
+    let library = stdcells();
+    let (netlist, graph) = design(
+        "module top (clk, rn, din, dout);\n  input clk, rn, din;\n  output dout;\n  wire rn1;\n  BUF rnbuf (.A(rn), .Z(rn1));\n  DFFRN ff1 (.CK(clk), .D(din), .RN(rn1), .Q(dout));\nendmodule\n",
+        &library,
+    );
+    let mut constraints = sequential(ClockPropagation::Propagated);
+    constraints
+        .inputs
+        .insert("rn".to_owned(), constraints.inputs["din"]);
+    // 1 kilohm to the 1 fF of wire and the 2 fF of the pin: 3 ps.
+    let wire = parasitics("*D_NET rn1 1\n*CONN\n*I rnbuf:Z O\n*I ff1:RN I\n*CAP\n1 ff1:RN 1\n*RES\n1 rnbuf:Z ff1:RN 1\n*END\n");
+    let mut lumped = constraints.clone();
+    lumped.wire_caps.insert("rn1".to_owned(), 1.0);
+    let lumped = analyze(&netlist, &graph, &lumped).unwrap();
+
+    // The buffer's output slew, 10 + 0.2 * 20 + 0.5 * 3, and at the load of
+    // one RC section, between 20 % and 80 %, ln 4 * 3 ps in quadrature.
+    let driver = 15.5_f64;
+    let degraded = driver.hypot(4.0_f64.ln() * 3.0);
+    for (wire_model, delay, slew) in [
+        (WireModel::Elmore, 3.0, driver),
+        (WireModel::TwoMoment, 2.0_f64.ln() * 3.0, degraded),
+    ] {
+        let options = AnalysisOptions {
+            wire_model,
+            slew_thresholds: library.slew_thresholds,
+        };
+        let timing =
+            analyze_with_options(&netlist, &graph, &constraints, Some(&wire), &options).unwrap();
+
+        // The recovery time is 9 + 0.2 rn + 0.05 ck and is taken from the
+        // required time; the removal time, 4 + 0.1 rn + 0.05 ck, is added.
+        for (analysis, per_slew) in [(Analysis::Max, -0.2), (Analysis::Min, 0.1)] {
+            let wired = path(&timing, "ff1/RN", analysis);
+            let base = path(&lumped, "ff1/RN", analysis);
+            near(point(wired, "ff1/RN").delay, delay);
+            near(wired.arrival, base.arrival + delay);
+            near(wired.required, base.required + per_slew * (slew - driver));
+        }
+
+        let [stated] = &timing.annotations.wires[..] else {
+            panic!("one wire: {:?}", timing.annotations.wires);
+        };
+        near(stated.delay, delay);
+        let file = chronos::sdf::write(&netlist, &timing.annotations).unwrap();
+        for value in [delay, 10.0 + 0.2 * slew, 5.0 + 0.1 * slew] {
+            let triple = format!("({value:.6}::{value:.6})");
+            assert!(file.contains(&triple), "{wire_model:?} {triple}: {file}");
         }
     }
 }
