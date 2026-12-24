@@ -628,7 +628,7 @@ set_output_delay -min 30 -clock vclk [get_ports out1]
 
 const state = {
   presetKey: "rc_pipeline",
-  activeTab: "verilog",
+  activeTab: "path",
   buffers: {
     verilog: "",
     sdc: "",
@@ -649,6 +649,10 @@ const state = {
 
 const dom = {};
 
+function isBufferTab(tab) {
+  return tab === "verilog" || tab === "sdc" || tab === "spef" || tab === "liberty";
+}
+
 function bindDom() {
   dom.engineStatus = document.getElementById("engine-status");
   dom.statusText = document.getElementById("status-text");
@@ -667,21 +671,20 @@ function bindDom() {
   dom.kpiEndpoints = document.getElementById("kpi-endpoints");
   dom.kpiWnsCard = document.getElementById("kpi-wns-card");
   dom.kpiWnsSetup = document.getElementById("kpi-wns-setup");
-  dom.kpiWorstSetup = document.getElementById("kpi-worst-setup");
   dom.kpiTns = document.getElementById("kpi-tns");
   dom.kpiHoldMargin = document.getElementById("kpi-hold-margin");
   dom.kpiCritDelay = document.getElementById("kpi-crit-delay");
   dom.kpiDelaySplit = document.getElementById("kpi-delay-split");
   dom.kpiLevels = document.getElementById("kpi-levels");
   dom.kpiCounts = document.getElementById("kpi-counts");
-  dom.kpiPower = document.getElementById("kpi-power");
-  dom.kpiPowerSub = document.getElementById("kpi-power-sub");
 
   dom.svg = document.getElementById("timing-svg");
   dom.inspectorText = document.getElementById("inspector-text");
   dom.inspectorRight = document.getElementById("inspector-right");
   dom.endpointStrip = document.getElementById("endpoint-strip");
 
+  dom.panePath = document.getElementById("pane-path");
+  dom.paneEditor = document.getElementById("pane-editor");
   dom.selectedPathBadge = document.getElementById("selected-path-badge");
   dom.pathSummaryBar = document.getElementById("path-summary-bar");
   dom.stagesTbody = document.getElementById("stages-tbody");
@@ -694,7 +697,6 @@ function bindDom() {
   dom.wasmSizeReadout = document.getElementById("wasm-size-readout");
   dom.reanalyzeBtn = document.getElementById("reanalyze-btn");
   dom.copyJsonBtn = document.getElementById("copy-json-btn");
-  dom.injectPowerBtn = document.getElementById("inject-power-btn");
   dom.tabBtns = Array.from(document.querySelectorAll(".tab-btn"));
 }
 
@@ -759,10 +761,19 @@ function buildStdinPayload(clockOverridePs) {
 }
 
 function flushEditorToState() {
-  state.buffers[state.activeTab] = dom.sourceEditor.value;
+  if (isBufferTab(state.activeTab)) {
+    state.buffers[state.activeTab] = dom.sourceEditor.value;
+  }
 }
 
 function syncEditorFromState() {
+  if (!isBufferTab(state.activeTab)) {
+    dom.panePath.hidden = false;
+    dom.paneEditor.hidden = true;
+    return;
+  }
+  dom.panePath.hidden = true;
+  dom.paneEditor.hidden = false;
   dom.sourceEditor.value = state.buffers[state.activeTab] || "";
   if (state.activeTab === "spef") {
     dom.sourceEditor.placeholder =
@@ -776,7 +787,7 @@ function syncEditorFromState() {
     spef: "SPEF (.spef)",
     liberty: "Liberty (.lib)"
   };
-  dom.editorHint.textContent = `Editing ${labels[state.activeTab]} buffer. Press Cmd/Ctrl+Enter or click Re-analyze in WASM to run.`;
+  dom.editorHint.textContent = `Editing ${labels[state.activeTab]} buffer. Press Cmd/Ctrl+Enter or click Re-analyze.`;
 }
 
 function setStatus(kind, text, metaText) {
@@ -815,7 +826,7 @@ function initWorker() {
       dom.wasmSizeReadout.textContent = `chronos_wasm.wasm (${(msg.wasmBytes / 1024).toFixed(1)} KB)`;
     }
     if (msg.type === "ready") {
-      setStatus("ready", "READY", "");
+      setStatus("ready", "WASM · READY", "");
       requestAnalysis(state.clockPs);
       return;
     }
@@ -825,12 +836,12 @@ function initWorker() {
     if (msg.type === "result") {
       dom.errorBanner.hidden = true;
       dom.errorBanner.textContent = "";
-      setStatus("ready", "READY", `${msg.wallMs.toFixed(1)} ms`);
+      setStatus("ready", "WASM · READY", `${msg.wallMs.toFixed(1)} ms`);
       handleAnalysisResponse(msg.response);
     } else if (msg.type === "error") {
       dom.errorBanner.hidden = false;
       dom.errorBanner.textContent = `chronos diagnostic: ${msg.error}`;
-      setStatus("error", "DIAGNOSTIC", "");
+      setStatus("error", "WASM · DIAGNOSTIC", "");
     }
 
     if (state.queuedRun && state.inFlightId === null) {
@@ -885,7 +896,7 @@ function handleAnalysisResponse(resp) {
       : null;
 
   state.lastResponse = resp;
-  dom.activeDesignBadge.textContent = `design: ${resp.design}${resp.has_spef ? ` (${resp.spef_net_count} SPEF RC nets)` : " (lumped)"}`;
+  dom.activeDesignBadge.textContent = `${resp.design}${resp.has_spef ? ` · ${resp.spef_net_count} SPEF RC` : " · lumped"}`;
 
   // Preserve user-selected endpoint across slider sweeps when that endpoint+analysis still exists.
   let nextIdx = 0;
@@ -922,54 +933,36 @@ function renderKpis(resp) {
 
   dom.kpiStatusCard.setAttribute("data-alert", violated ? "violated" : met ? "met" : "neutral");
   dom.kpiStatus.textContent = resp.status;
-  dom.kpiStatus.className = `kpi-value ${violated ? "val-violated" : met ? "val-met" : ""}`;
+  dom.kpiStatus.className = `ro-v ${violated ? "val-violated" : met ? "val-met" : ""}`;
   const passingCount = Math.max(0, s.endpoint_count - s.violating_endpoint_count);
-  dom.kpiEndpoints.textContent = `${passingCount} / ${s.endpoint_count} checks met`;
+  dom.kpiEndpoints.textContent = `(${passingCount}/${s.endpoint_count})`;
 
   const setupBad = s.wns_setup_ps < 0;
   dom.kpiWnsCard.setAttribute("data-alert", setupBad ? "violated" : "neutral");
-  dom.kpiWnsSetup.textContent = `${fmtPs(s.wns_setup_ps)} ps`;
-  dom.kpiWnsSetup.className = `kpi-value ${setupBad ? "val-violated" : "val-met"}`;
-  dom.kpiWorstSetup.textContent = `worst margin: ${fmtPs(s.worst_setup_slack_ps, true)} ps`;
+  dom.kpiWnsSetup.textContent = `${fmtPs(s.worst_setup_slack_ps, true)} ps`;
+  dom.kpiWnsSetup.className = `ro-v ${setupBad ? "val-violated" : "val-met"}`;
 
   const tnsBad = s.tns_ps < 0;
   dom.kpiTns.textContent = `${fmtPs(s.tns_ps)} ps`;
-  dom.kpiTns.className = `kpi-value ${tnsBad ? "val-violated" : "val-met"}`;
-  dom.kpiHoldMargin.textContent = `hold min: ${fmtPs(s.worst_hold_slack_ps, true)} ps`;
+  dom.kpiTns.className = `ro-v ${tnsBad ? "val-violated" : "val-met"}`;
+  dom.kpiHoldMargin.textContent = `/ hold ${fmtPs(s.worst_hold_slack_ps, true)} ps`;
 
   dom.kpiCritDelay.textContent =
     s.critical_path_delay_ps !== null ? `${fmtPs(s.critical_path_delay_ps)} ps` : "--";
   dom.kpiDelaySplit.textContent =
     s.critical_cell_delay_ps !== null
-      ? `cell ${fmtPs(s.critical_cell_delay_ps)} / wire ${fmtPs(s.critical_wire_delay_ps)} ps`
-      : "no constrained path";
+      ? `(${fmtPs(s.critical_cell_delay_ps)}c/${fmtPs(s.critical_wire_delay_ps)}w)`
+      : "";
 
-  dom.kpiLevels.textContent = `${s.topological_levels} levels`;
-  dom.kpiCounts.textContent = `${s.cell_count} cells / ${s.net_count} nets${resp.has_spef ? ` (${resp.spef_net_count} RC)` : ""}`;
-
-  const pwr = resp.power;
-  if (pwr.leakage_available || pwr.internal_available) {
-    const leakStr =
-      pwr.total_leakage_nw !== null ? `${fmtNum(pwr.total_leakage_nw, 2)} nW` : "0 nW";
-    dom.kpiPower.textContent = leakStr;
-    dom.kpiPower.className = "kpi-value val-met";
-    const swStr =
-      pwr.critical_switching_energy_fj !== null
-        ? `crit path: ${fmtNum(pwr.critical_switching_energy_fj, 2)} fJ`
-        : `${pwr.internal_power_groups} internal LUTs`;
-    dom.kpiPowerSub.textContent = swStr;
-  } else {
-    dom.kpiPower.textContent = "Timing-only .lib";
-    dom.kpiPower.className = "kpi-value";
-    dom.kpiPowerSub.textContent = "click Add Sample .lib Power below";
-  }
+  dom.kpiLevels.textContent = `${s.topological_levels}`;
+  dom.kpiCounts.textContent = `(${s.cell_count}c/${s.net_count}n)`;
 }
 
 function renderEndpoints(resp) {
   dom.endpointStrip.innerHTML = "";
   const label = document.createElement("span");
   label.className = "endpoint-strip-label";
-  label.textContent = "Checked Endpoints:";
+  label.textContent = "ENDPOINTS";
   dom.endpointStrip.appendChild(label);
 
   if (!resp.paths.length) {
@@ -1035,9 +1028,9 @@ function renderPathTables(resp) {
       tr.className = "row-data";
     }
 
-    const edgeGlyph = st.transition === "rise" ? "^ rise" : "v fall";
+    const edgeGlyph = st.transition === "rise" ? "^R" : "vF";
     const edgeCls = st.transition === "rise" ? "edge-rise" : "edge-fall";
-    const roleLabel = st.segment === "clock_launch" ? "CLK LAUNCH" : "DATA";
+    const roleLabel = st.segment === "clock_launch" ? "CLK" : "DAT";
     const roleCls = st.segment === "clock_launch" ? "role-clk" : "role-data";
 
     const wireStr = st.wire_delay_ps > 0 ? `+${fmtPs(st.wire_delay_ps)}` : "0.00";
@@ -1046,11 +1039,10 @@ function renderPathTables(resp) {
     const cellStyle = st.cell_delay_ps > 0 ? ' style="color:var(--fog-200)"' : ' style="color:var(--fog-400)"';
 
     tr.innerHTML = [
-      `<td><strong>${escapeHtml(st.pin)}</strong></td>`,
+      `<td title="net: ${st.net_name ? escapeHtml(st.net_name) : "--"}"><strong>${escapeHtml(st.pin)}</strong></td>`,
       `<td style="color:var(--fog-400)">${escapeHtml(st.cell_type)}</td>`,
       `<td><span class="role-badge ${roleCls}">${roleLabel}</span></td>`,
       `<td class="${edgeCls}">${edgeGlyph}</td>`,
-      `<td style="color:var(--fog-400)">${st.net_name ? escapeHtml(st.net_name) : "--"}</td>`,
       `<td class="num"${wireStyle}>${wireStr}</td>`,
       `<td class="num"${cellStyle}>${cellStr}</td>`,
       `<td class="num">${st.cap_ff !== null ? fmtPs(st.cap_ff) : "--"}</td>`,
@@ -1064,17 +1056,17 @@ function renderPathTables(resp) {
 
   if (path.capture_stages && path.capture_stages.length > 0) {
     dom.captureSection.hidden = false;
-    dom.captureSubhead.textContent = `Capture Clock Network Propagation (${path.clock} -> ${path.capture_stages[path.capture_stages.length - 1].pin})`;
+    dom.captureSubhead.textContent = `Capture Clock Network (${path.clock} -> ${path.capture_stages[path.capture_stages.length - 1].pin}) [units: ps, fF]`;
     path.capture_stages.forEach((st) => {
       const tr = document.createElement("tr");
-      const edgeGlyph = st.transition === "rise" ? "^ rise" : "v fall";
+      const edgeGlyph = st.transition === "rise" ? "^R" : "vF";
       const edgeCls = st.transition === "rise" ? "edge-rise" : "edge-fall";
       const wireStr = st.wire_delay_ps > 0 ? `+${fmtPs(st.wire_delay_ps)}` : "0.00";
       const cellStr = st.cell_delay_ps > 0 ? `+${fmtPs(st.cell_delay_ps)}` : "0.00";
       tr.innerHTML = [
         `<td><strong>${escapeHtml(st.pin)}</strong></td>`,
         `<td style="color:var(--fog-400)">${escapeHtml(st.cell_type)}</td>`,
-        `<td><span class="role-badge role-clk">CLK CAPTURE</span></td>`,
+        `<td><span class="role-badge role-clk">CAPT</span></td>`,
         `<td class="${edgeCls}">${edgeGlyph}</td>`,
         `<td style="color:var(--fog-400)">${st.net_name ? escapeHtml(st.net_name) : "--"}</td>`,
         `<td class="num">${wireStr}</td>`,
@@ -1277,19 +1269,19 @@ function renderTimingGraphSvg(resp) {
   }
 
   // 4. Assign pixel geometry.
-  const marginX = 36;
+  const marginX = 24;
   const marginY = 38;
-  const colGap = maxCol >= 6 ? 168 : 196;
-  const rowGap = 32;
+  const colGap = maxCol >= 6 ? 142 : 162;
+  const rowGap = 36;
 
   for (const b of blocks) {
     if (b.kind === "cell") {
       const pinRows = Math.max(b.inPins.length, b.outPins.length, 1);
-      b.width = 114;
+      b.width = 104;
       b.headerH = 22;
       b.height = b.headerH + Math.max(pinRows * 22 + 10, 38);
     } else {
-      b.width = 86;
+      b.width = 78;
       b.headerH = 0;
       b.height = 34;
     }
@@ -1304,8 +1296,8 @@ function renderTimingGraphSvg(resp) {
     return h;
   });
 
-  const svgWidth = Math.max(960, marginX * 2 + maxCol * colGap + 136);
-  const svgHeight = Math.max(232, marginY * 2 + maxColHeight + 44);
+  const svgWidth = Math.max(720, marginX * 2 + maxCol * colGap + 112);
+  const svgHeight = Math.max(290, marginY * 2 + maxColHeight + 48);
   dom.svg.setAttribute("viewBox", `0 0 ${svgWidth} ${svgHeight}`);
 
   const pinCoords = new Map(); // vertexId => { x, y }
@@ -1341,15 +1333,8 @@ function renderTimingGraphSvg(resp) {
   const parts = [];
   parts.push(`
     <defs>
-      <filter id="crit-glow" x="-25%" y="-25%" width="150%" height="150%">
-        <feGaussianBlur stdDeviation="3" result="blur" />
-        <feMerge>
-          <feMergeNode in="blur" />
-          <feMergeNode in="SourceGraphic" />
-        </feMerge>
-      </filter>
       <marker id="arrow-dim" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
-        <path d="M 0 1 L 7 4 L 0 7 z" fill="#4f5b6b" />
+        <path d="M 0 1 L 7 4 L 0 7 z" fill="#8d97a5" />
       </marker>
       <marker id="arrow-cyan" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
         <path d="M 0 1 L 7 4 L 0 7 z" fill="#3ee0e8" />
@@ -1387,7 +1372,7 @@ function renderTimingGraphSvg(resp) {
     const tb = vertexBlock.get(e.to);
     const spanCols = fb && tb ? Math.abs(tb.col - fb.col) : 1;
     const bendY =
-      spanCols >= 2 ? (fb && fb.isClockSourceOrBuf ? 42 : -32) : 0;
+      spanCols >= 2 ? (fb && fb.isClockSourceOrBuf ? 58 : -34) : 0;
     const dx = Math.max(32, Math.abs(p2.x - p1.x) * 0.44);
     const cy1 = p1.y + bendY;
     const cy2 = p2.y + bendY;
@@ -1404,7 +1389,7 @@ function renderTimingGraphSvg(resp) {
       const delayVal = onData ? activeDataEdges.get(key) : activeLaunchEdges.get(key);
       const dash = onLaunch ? ' stroke-dasharray="6 3"' : "";
       activeWires.push(
-        `<path d="${dPath}" fill="none" stroke="${activeMainColor}" stroke-width="2.4"${dash} filter="url(#crit-glow)" marker-end="url(#arrow-crit)" />`
+        `<path d="${dPath}" fill="none" stroke="${activeMainColor}" stroke-width="2.4"${dash} marker-end="url(#arrow-crit)" />`
       );
       if (delayVal > 0.001 || e.has_spef) {
         const txt = delayVal > 0.001 ? `+${fmtPs(delayVal)}ps RC` : `${e.net_name} RC`;
@@ -1421,7 +1406,7 @@ function renderTimingGraphSvg(resp) {
     } else {
       const dash = e.has_spef ? ' stroke-dasharray="3 3"' : "";
       bgWires.push(
-        `<path d="${dPath}" fill="none" stroke="#343e4f" stroke-width="1.25"${dash} marker-end="url(#arrow-dim)" />`
+        `<path d="${dPath}" fill="none" stroke="#232a36" stroke-width="1.25"${dash} marker-end="url(#arrow-dim)" />`
       );
     }
   }
@@ -1632,56 +1617,6 @@ function renderTimingGraphSvg(resp) {
   }
 }
 
-function injectSamplePowerTables() {
-  flushEditorToState();
-  let lib = state.buffers.liberty;
-  if (lib.includes("cell_leakage_power")) {
-    switchTab("liberty");
-    return;
-  }
-  const additions = [
-    ["cell ( INV ) {", "cell ( INV ) {\n    cell_leakage_power : 8.5;"],
-    ["cell ( BUF ) {", "cell ( BUF ) {\n    cell_leakage_power : 14.0;"],
-    ["cell ( NAND2 ) {", "cell ( NAND2 ) {\n    cell_leakage_power : 12.0;"],
-    ["cell ( MUX2 ) {", "cell ( MUX2 ) {\n    cell_leakage_power : 24.5;"],
-    ["cell ( DFF ) {", "cell ( DFF ) {\n    cell_leakage_power : 38.0;"]
-  ];
-  for (const [target, replacement] of additions) {
-    lib = lib.replace(target, replacement);
-  }
-  // Add internal_power on INV/ZN and BUF/Z and DFF/Q so switching energy along critical path evaluates too!
-  lib = lib.replace(
-    'function : "A\'";',
-    `function : "A'";
-      internal_power () {
-        related_pin : "A";
-        rise_power ( delay_2x2 ) { values ( "3.2, 7.8", "4.8, 9.6" ); }
-        fall_power ( delay_2x2 ) { values ( "2.9, 7.1", "4.4, 8.9" ); }
-      }`
-  );
-  lib = lib.replace(
-    'function : "A";',
-    `function : "A";
-      internal_power () {
-        related_pin : "A";
-        rise_power ( delay_2x2 ) { values ( "4.1, 9.2", "5.7, 11.4" ); }
-        fall_power ( delay_2x2 ) { values ( "4.0, 9.0", "5.5, 11.1" ); }
-      }`
-  );
-  lib = lib.replace(
-    'function : "IQ";',
-    `function : "IQ";
-      internal_power () {
-        related_pin : "CK";
-        rise_power ( delay_2x2 ) { values ( "6.5, 12.0", "8.4, 14.8" ); }
-        fall_power ( delay_2x2 ) { values ( "6.1, 11.4", "7.9, 14.1" ); }
-      }`
-  );
-  state.buffers.liberty = lib;
-  switchTab("liberty");
-  requestAnalysis(state.clockPs);
-}
-
 function switchTab(nextTab) {
   flushEditorToState();
   state.activeTab = nextTab;
@@ -1753,10 +1688,6 @@ function setupEvents() {
       flushEditorToState();
       requestAnalysis(null);
     }
-  });
-
-  dom.injectPowerBtn.addEventListener("click", () => {
-    injectSamplePowerTables();
   });
 
   dom.copyJsonBtn.addEventListener("click", async () => {

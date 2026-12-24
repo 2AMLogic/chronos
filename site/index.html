@@ -3,296 +3,237 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>chronos: Static Timing Analysis &amp; Liberty Engine | 2AM Logic</title>
-  <meta name="description" content="Interactive Rust to WebAssembly static timing analysis (STA) workbench for chronos: Liberty NLDM, structural Verilog, SDC clocks, and IEEE 1481 SPEF Elmore RC wire delays running in your browser." />
-  <meta property="og:title" content="chronos: Rust Static Timing Analysis Workbench | 2AM Logic" />
+  <title>chronos // Static Timing Analyzer | 2AM Logic</title>
+  <meta name="description" content="Interactive WebAssembly static timing analysis workbench for chronos: Liberty NLDM, structural Verilog, SDC clocks, and IEEE 1481 SPEF Elmore RC wire delays." />
+  <meta property="og:title" content="chronos // Static Timing Analyzer | 2AM Logic" />
   <meta property="og:description" content="Run Liberty (.lib) NLDM lookup, structural Verilog linking, SDC constraints, and SPEF Elmore RC static timing analysis live in WebAssembly." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://chronos.2amlogic.com/" />
   <meta name="theme-color" content="#0b0e13" />
+  <link rel="icon" type="image/webp" href="./assets/brand/2am.webp" />
   <link rel="stylesheet" href="./assets/styles.css" />
 </head>
 <body>
-  <div class="shell">
+  <div class="app-frame">
     <header class="topbar">
       <div class="brand-cluster">
-        <a class="brand-wordmark" href="https://2amlogic.com" rel="noopener">2AM LOGIC</a>
-        <span class="brand-sep">/</span>
-        <span class="artifact-title">chronos</span>
-        <span class="tag-pill accent-orange">MIT</span>
-        <span class="tag-pill">zero external crates</span>
-        <span class="tag-pill">wasm32-wasip1</span>
+        <a class="owl-sign" href="https://2amlogic.com" aria-label="2AM Logic">
+          <span class="owl-stack" aria-hidden="true">
+            <img src="./assets/brand/owl-hero.webp" alt="" class="owl-layer" />
+            <img src="./assets/brand/owl-hero-blink.webp" alt="" class="owl-layer owl-off" />
+          </span>
+        </a>
+        <a class="brand-wordmark" href="https://2amlogic.com">2AM LOGIC</a>
+        <span class="brand-sep">//</span>
+        <span class="instrument-id">chronos</span>
+        <span class="instrument-tag">STATIC TIMING ANALYZER</span>
       </div>
       <div class="topbar-right">
-        <div id="engine-status" class="engine-status" data-state="loading" aria-live="polite">
+        <div id="engine-status" class="status-pill" data-state="loading" aria-live="polite">
           <span class="status-dot"></span>
-          <span id="status-text" class="status-text">LOADING WASM</span>
-          <span id="status-meta" class="mono" style="color: var(--fog-400);"></span>
+          <span id="status-text" class="status-text">WASM · LOADING</span>
+          <span id="status-meta" class="status-meta"></span>
         </div>
-        <a class="nav-link" href="https://github.com/2AMLogic/chronos" rel="noopener">github.com/2AMLogic/chronos</a>
+        <a class="gh-link" href="https://github.com/2AMLogic/chronos" target="_blank" rel="noreferrer">GitHub ↗</a>
       </div>
     </header>
 
-    <section class="hero">
-      <h1 class="hero-headline">
-        From-scratch <span class="hl-mono">chronos</span> static timing analysis, running in-browser via pure-<span class="hl-mono">std</span> Rust WebAssembly.
-      </h1>
-      <p class="hero-copy">
-        We built <code class="mono">chronos</code> with zero third-party Rust dependencies to keep gate-level sign-off and Liberty (<code class="mono">.lib</code>) cell modeling inspectable end to end. Sweep the clock period below or edit the Verilog, SDC, SPEF, and Liberty buffers to run real NLDM interpolation, Kahn graph levelization, SPEF Elmore RC tree extraction, and setup/hold slack propagation locally in your browser.
-      </p>
-      <div class="capability-strip">
-        <span class="tag-pill accent-cyan">Liberty .lib NLDM + Power AST</span>
-        <span class="tag-pill accent-cyan">Structural IEEE 1364 Verilog</span>
-        <span class="tag-pill accent-cyan">SDC Clocks &amp; I/O Delays</span>
-        <span class="tag-pill accent-cyan">IEEE 1481 SPEF Elmore RC</span>
-        <span class="tag-pill accent-cyan">Min/Max Hold &amp; Setup Slack</span>
+    <section class="toolbar" aria-label="Circuit presets and live clock sweep">
+      <div class="toolbar-group">
+        <span class="ctrl-label">PRESET</span>
+        <div id="preset-grid" class="preset-pills" role="group" aria-label="Select circuit fixture">
+          <button type="button" class="preset-btn active" data-preset="rc_pipeline" title="2-flop pipeline + SPEF RC trees &amp; coupling cap">rc_pipeline</button>
+          <button type="button" class="preset-btn" data-preset="reg_to_reg" title="2-flop pipeline + asymmetric clock buffer skew">reg_to_reg</button>
+          <button type="button" class="preset-btn" data-preset="comb_mux_adder" title="2:1 MUX + NAND2 half-adder converging cones">comb_mux_adder</button>
+          <button type="button" class="preset-btn" data-preset="inv_chain" title="4-stage inverter chain with lumped wire loads">inv_chain</button>
+        </div>
+      </div>
+
+      <div class="toolbar-group clock-group">
+        <label class="ctrl-label" for="clock-slider">CLK PERIOD</label>
+        <input
+          id="clock-slider"
+          class="clock-slider"
+          type="range"
+          min="20"
+          max="260"
+          step="0.5"
+          value="80"
+          aria-label="Clock period in picoseconds"
+        />
+        <label class="clock-input-wrap">
+          <input
+            id="clock-number"
+            class="clock-number"
+            type="number"
+            min="1"
+            max="10000"
+            step="0.5"
+            value="80"
+            aria-label="Clock period numeric value in picoseconds"
+          />
+          <span class="clock-unit">ps</span>
+        </label>
+        <span id="clock-freq-readout" class="freq-readout">12.50 GHz</span>
+      </div>
+
+      <div class="toolbar-actions">
+        <button id="reset-preset-btn" type="button" class="btn" title="Restore preset defaults">Reset</button>
+        <button id="reanalyze-btn" type="button" class="btn btn-primary">Re-analyze</button>
+        <button id="copy-json-btn" type="button" class="btn">Copy JSON</button>
       </div>
     </section>
 
-    <section class="control-deck" aria-label="Circuit presets and live clock sweep">
-      <div class="panel">
-        <div class="panel-header">
-          <span class="panel-title">Fixture Corpus Presets</span>
-          <span id="active-design-badge" class="mono" style="font-size: 11px; color: var(--neon-orange);">design: rc_pipeline</span>
-        </div>
-        <div class="panel-body">
-          <div id="preset-grid" class="preset-grid" role="group" aria-label="Select circuit fixture">
-            <button type="button" class="preset-btn active" data-preset="rc_pipeline">
-              <span class="preset-name">rc_pipeline</span>
-              <span class="preset-desc">2-flop pipeline + SPEF RC trees &amp; coupling cap</span>
-            </button>
-            <button type="button" class="preset-btn" data-preset="reg_to_reg">
-              <span class="preset-name">reg_to_reg</span>
-              <span class="preset-desc">2-flop pipeline + asymmetric clock buffer skew</span>
-            </button>
-            <button type="button" class="preset-btn" data-preset="comb_mux_adder">
-              <span class="preset-name">comb_mux_adder</span>
-              <span class="preset-desc">2:1 MUX + NAND2 half-adder converging cones</span>
-            </button>
-            <button type="button" class="preset-btn" data-preset="inv_chain">
-              <span class="preset-name">inv_chain</span>
-              <span class="preset-desc">4-stage inverter chain with lumped wire loads</span>
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <div class="panel">
-        <div class="panel-header">
-          <span class="panel-title">Live Clock Period Sweep (SDC Override)</span>
-          <span id="clock-freq-readout" class="mono" style="font-size: 11px; color: var(--neon-cyan);">12.50 GHz</span>
-        </div>
-        <div class="panel-body clock-controls">
-          <div class="clock-row">
-            <input
-              id="clock-slider"
-              class="clock-slider"
-              type="range"
-              min="20"
-              max="260"
-              step="0.5"
-              value="80"
-              aria-label="Clock period in picoseconds"
-            />
-            <label class="clock-input-wrap">
-              <input
-                id="clock-number"
-                class="clock-number"
-                type="number"
-                min="1"
-                max="10000"
-                step="0.5"
-                value="80"
-                aria-label="Clock period numeric value in picoseconds"
-              />
-              <span class="clock-unit">ps</span>
-            </label>
-            <button id="reset-preset-btn" type="button" class="btn" title="Restore preset defaults">Reset</button>
-          </div>
-          <div class="clock-meta">
-            <span id="clock-domain-info">clk: 80.0 ps (propagated)</span>
-            <span>Drag to watch paths cut between MET and VIOLATED</span>
-          </div>
-        </div>
-      </div>
+    <section class="readout-strip" aria-label="Static timing analysis telemetry">
+      <span id="kpi-status-card" class="ro-item">
+        <span class="ro-k">SIGN-OFF</span>
+        <strong id="kpi-status" class="ro-v">--</strong>
+        <span id="kpi-endpoints" class="ro-sub">(0/0)</span>
+      </span>
+      <span class="ro-sep">·</span>
+      <span id="kpi-wns-card" class="ro-item">
+        <span class="ro-k">SETUP WNS</span>
+        <strong id="kpi-wns-setup" class="ro-v">--</strong>
+      </span>
+      <span class="ro-sep">·</span>
+      <span class="ro-item">
+        <span class="ro-k">TNS / HOLD</span>
+        <strong id="kpi-tns" class="ro-v">--</strong>
+        <span id="kpi-hold-margin" class="ro-sub">/ --</span>
+      </span>
+      <span class="ro-sep">·</span>
+      <span class="ro-item">
+        <span class="ro-k">CRIT DELAY</span>
+        <strong id="kpi-crit-delay" class="ro-v val-orange">--</strong>
+        <span id="kpi-delay-split" class="ro-sub"></span>
+      </span>
+      <span class="ro-sep">·</span>
+      <span class="ro-item">
+        <span class="ro-k">DAG LEVELS</span>
+        <strong id="kpi-levels" class="ro-v">--</strong>
+        <span id="kpi-counts" class="ro-sub"></span>
+      </span>
+      <span class="ro-spacer"></span>
+      <span id="clock-domain-info" class="ro-clock">clk: 80.0 ps (propagated)</span>
     </section>
 
     <div id="error-banner" class="error-banner" role="alert" hidden></div>
 
-    <section class="kpi-grid" aria-label="Static timing analysis telemetry">
-      <div id="kpi-status-card" class="kpi-card" data-alert="loading">
-        <span class="kpi-label">Timing Sign-off</span>
-        <span id="kpi-status" class="kpi-value">--</span>
-        <span id="kpi-endpoints" class="kpi-sub">0 / 0 checks met</span>
-      </div>
-      <div id="kpi-wns-card" class="kpi-card">
-        <span class="kpi-label">Setup WNS (Max)</span>
-        <span id="kpi-wns-setup" class="kpi-value">--</span>
-        <span id="kpi-worst-setup" class="kpi-sub">worst margin: --</span>
-      </div>
-      <div class="kpi-card">
-        <span class="kpi-label">Total Neg Slack / Hold</span>
-        <span id="kpi-tns" class="kpi-value">--</span>
-        <span id="kpi-hold-margin" class="kpi-sub">hold min slack: --</span>
-      </div>
-      <div class="kpi-card">
-        <span class="kpi-label">Critical Data Delay</span>
-        <span id="kpi-crit-delay" class="kpi-value val-orange">--</span>
-        <span id="kpi-delay-split" class="kpi-sub">cell -- / wire --</span>
-      </div>
-      <div class="kpi-card">
-        <span class="kpi-label">Timing Graph DAG</span>
-        <span id="kpi-levels" class="kpi-value">--</span>
-        <span id="kpi-counts" class="kpi-sub">-- cells / -- nets</span>
-      </div>
-      <div class="kpi-card">
-        <span class="kpi-label">Liberty Power Model</span>
-        <span id="kpi-power" class="kpi-value">--</span>
-        <span id="kpi-power-sub" class="kpi-sub">leakage &amp; internal tables</span>
-      </div>
-    </section>
-
-    <section class="panel graph-panel" aria-label="Interactive SVG timing graph and critical path">
-      <div class="panel-header">
-        <span class="panel-title">Timing Graph &amp; Critical-Path Schematic</span>
-        <div class="graph-legend">
-          <span class="legend-item"><span class="legend-swatch swatch-crit-viol"></span>Violated Path (&lt; 0 ps)</span>
-          <span class="legend-item"><span class="legend-swatch swatch-crit-met"></span>Met Active Path (&ge; 0 ps)</span>
-          <span class="legend-item"><span class="legend-swatch swatch-capture"></span>Capture Clock Network</span>
-          <span class="legend-item"><span class="legend-swatch swatch-dim"></span>Non-Critical Cone</span>
-        </div>
-      </div>
-      <div class="svg-viewport">
-        <svg
-          id="timing-svg"
-          class="timing-svg"
-          viewBox="0 0 1180 360"
-          xmlns="http://www.w3.org/2000/svg"
-          role="img"
-          aria-label="Levelized gate-level timing graph with critical path highlighted"
-        ></svg>
-      </div>
-      <div id="svg-inspector" class="svg-inspector">
-        <span id="inspector-text">Click any cell, port, or endpoint check below to inspect pin slews, loads, and path slack.</span>
-        <span id="inspector-right" class="mono" style="color: var(--fog-400);"></span>
-      </div>
-      <div id="endpoint-strip" class="endpoint-strip" aria-label="Endpoint timing checks">
-        <span class="endpoint-strip-label">Checked Endpoints:</span>
-      </div>
-    </section>
-
-    <section class="panel table-panel" aria-label="Stage-by-stage timing path table">
-      <div class="panel-header">
-        <span class="panel-title">Stage-by-Stage Timing Path Breakdown</span>
-        <span id="selected-path-badge" class="mono" style="font-size: 11px; color: var(--fog-200);"></span>
-      </div>
-      <div id="path-summary-bar" class="path-summary-bar"></div>
-      <div class="table-scroll">
-        <table class="sta-table">
-          <thead>
-            <tr>
-              <th>Pin / Terminal</th>
-              <th>Cell</th>
-              <th>Segment</th>
-              <th>Edge</th>
-              <th>Net</th>
-              <th class="num">Wire Elmore (ps)</th>
-              <th class="num">Cell NLDM (ps)</th>
-              <th class="num">Load (fF)</th>
-              <th class="num">Slew (ps)</th>
-              <th class="num">Arrival (ps)</th>
-              <th class="num">Required (ps)</th>
-              <th class="num">Slack (ps)</th>
-            </tr>
-          </thead>
-          <tbody id="stages-tbody"></tbody>
-        </table>
-      </div>
-      <div id="capture-section" hidden>
-        <div id="capture-subhead" class="capture-subhead">Capture Clock Network Propagation</div>
-        <div class="table-scroll">
-          <table class="sta-table">
-            <thead>
-              <tr>
-                <th>Capture Clock Pin</th>
-                <th>Cell</th>
-                <th>Segment</th>
-                <th>Edge</th>
-                <th>Net</th>
-                <th class="num">Wire Elmore (ps)</th>
-                <th class="num">Cell NLDM (ps)</th>
-                <th class="num">Load (fF)</th>
-                <th class="num">Slew (ps)</th>
-                <th class="num">Clock Arrival (ps)</th>
-              </tr>
-            </thead>
-            <tbody id="capture-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <section class="panel editor-panel" aria-label="Editable Verilog, SDC, SPEF, and Liberty source buffers">
-      <div class="tab-bar">
-        <div class="tabs-left" role="tablist" aria-label="EDA source format tabs">
-          <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="verilog">Verilog (.v)</button>
-          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="sdc">SDC (.sdc)</button>
-          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="spef">SPEF (.spef)</button>
-          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="liberty">Liberty (.lib)</button>
-        </div>
-        <div class="editor-actions">
-          <button id="inject-power-btn" type="button" class="btn" title="Annotate standard cells in Liberty buffer with sample leakage and internal power tables">Add Sample .lib Power</button>
-          <button id="copy-json-btn" type="button" class="btn">Copy Report JSON</button>
-          <button id="reanalyze-btn" type="button" class="btn btn-primary">Re-analyze in WASM</button>
-        </div>
-      </div>
-      <textarea
-        id="source-editor"
-        class="source-editor"
-        spellcheck="false"
-        autocapitalize="off"
-        autocomplete="off"
-        aria-label="Editable EDA source buffer"
-      ></textarea>
-      <div class="editor-footer">
-        <span id="editor-hint">Editing Verilog (.v) buffer. Press Cmd/Ctrl+Enter or click Re-analyze in WASM to run.</span>
-        <span id="wasm-size-readout">chronos_wasm.wasm</span>
-      </div>
-    </section>
-
-    <section class="scope-grid" aria-label="Current chronos capabilities and scope boundaries">
-      <div class="panel">
+    <main class="bench-grid">
+      <section class="panel graph-panel" aria-label="Interactive SVG timing graph and critical path">
         <div class="panel-header">
-          <span class="panel-title">Implemented Today in chronos</span>
+          <div class="panel-title-wrap">
+            <span class="panel-title">TIMING GRAPH &amp; CRITICAL-PATH SCHEMATIC</span>
+            <span id="active-design-badge" class="design-badge">rc_pipeline</span>
+          </div>
+          <div class="graph-legend">
+            <span class="legend-item"><span class="legend-swatch swatch-crit-viol"></span>Violated</span>
+            <span class="legend-item"><span class="legend-swatch swatch-crit-met"></span>Met</span>
+            <span class="legend-item"><span class="legend-swatch swatch-capture"></span>Capture Clk</span>
+            <span class="legend-item"><span class="legend-swatch swatch-dim"></span>Cone</span>
+          </div>
         </div>
-        <div class="panel-body">
-          <ul class="scope-list">
-            <li><strong>chronos::liberty &amp; chronos::nldm</strong>: Lossless Liberty group tokenizer and AST with source spans, canonical unit scaling (ps, fF, W, fJ), boolean pin/FF/latch function expressions, 1D/2D NLDM delay/slew/constraint interpolation and linear extrapolation, plus <code class="mono">cell_leakage_power</code>, <code class="mono">leakage_power</code>, and <code class="mono">internal_power</code> tables.</li>
-            <li><strong>chronos::netlist &amp; chronos::graph</strong>: Gate-level IEEE 1364 structural Verilog parser (ports, scalar and bus wires, named pin connections, escaped identifiers), library linker, Kahn topological levelization, and deterministic combinational loop reporting.</li>
-            <li><strong>chronos::sdc &amp; chronos::spef</strong>: Tcl-subset SDC reader (<code class="mono">create_clock</code>, <code class="mono">set_propagated_clock</code>, <code class="mono">set_input_delay</code>, <code class="mono">set_output_delay</code>, <code class="mono">set_input_transition</code>, <code class="mono">set_load</code>, timing exception AST) and IEEE 1481 <code class="mono">*D_NET</code> SPEF reader with resistive-tree validation and Elmore wire delays.</li>
-            <li><strong>chronos::sta</strong>: Min (hold and removal) and Max (setup and recovery) arrival, slew, required-time, and slack propagation across combinational cones and edge-triggered registers on ideal or propagated clock networks, with setup, hold, recovery and removal checks.</li>
-          </ul>
-        </div>
-      </div>
 
-      <div class="panel">
-        <div class="panel-header">
-          <span class="panel-title">Current Boundaries &amp; Verification</span>
+        <div class="svg-viewport">
+          <svg
+            id="timing-svg"
+            class="timing-svg"
+            viewBox="0 0 960 320"
+            xmlns="http://www.w3.org/2000/svg"
+            role="img"
+            aria-label="Levelized gate-level timing graph with critical path highlighted"
+          ></svg>
         </div>
-        <div class="panel-body">
-          <ul class="scope-list limits">
-            <li><strong>Recovery &amp; removal checks</strong>: The recovery and removal checks of an asynchronous reset are timed like setup and hold checks, on the clock edge the <code class="mono">timing_type</code> names; a data edge whose check states no constraint table has no check. Propagation through a <code class="mono">clear</code> or <code class="mono">preset</code> arc from the reset pin to Q, clock-gating checks and pulse-width checks are not analyzed.</li>
-            <li><strong>SDC timing exceptions</strong>: <code class="mono">set_false_path</code>, <code class="mono">set_multicycle_path</code>, <code class="mono">set_max_delay</code>, and <code class="mono">set_min_delay</code> parse into <code class="mono">chronos::sdc::Constraints</code> and return <code class="mono">SdcConversionError::TimingException</code> until graph exception pruning lands.</li>
-            <li><strong>Wire slew degradation</strong>: SPEF nets add extracted wire + coupling capacitance to driver NLDM lookups and Elmore flight time to each receiver pin, while passing driver transition slew unchanged along the wire.</li>
-            <li><strong>Differential testing</strong>: Every committed fixture (<code class="mono">inv_chain</code>, <code class="mono">comb_mux_adder</code>, <code class="mono">reg_to_reg</code>, <code class="mono">async_reset</code>, <code class="mono">rc_pipeline</code>) is verified against hand-derived golden reports and external black-box oracle runs.</li>
-          </ul>
+
+        <div id="svg-inspector" class="svg-inspector">
+          <span id="inspector-text">Click any cell, port, or endpoint chip to inspect pin slews, loads, and path slack.</span>
+          <span id="inspector-right" class="inspector-meta"></span>
         </div>
-      </div>
-    </section>
+
+        <div id="endpoint-strip" class="endpoint-strip" aria-label="Endpoint timing checks">
+          <span class="endpoint-strip-label">ENDPOINTS</span>
+        </div>
+      </section>
+
+      <section class="panel inspector-panel" aria-label="Timing path table and editable EDA source buffers">
+        <div class="tab-bar">
+          <div class="tabs-left" role="tablist" aria-label="Inspector and source format tabs">
+            <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="path">Timing Path Table</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="verilog">Verilog (.v)</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="sdc">SDC (.sdc)</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="spef">SPEF (.spef)</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="liberty">Liberty (.lib)</button>
+          </div>
+        </div>
+
+        <div id="pane-path" class="inspector-pane">
+          <div class="path-header-strip">
+            <span id="selected-path-badge" class="selected-path-badge"></span>
+          </div>
+          <div id="path-summary-bar" class="path-summary-bar"></div>
+          <div class="table-scroll">
+            <table class="sta-table">
+              <thead>
+                <tr>
+                  <th>Pin</th>
+                  <th>Cell</th>
+                  <th>Seg</th>
+                  <th>Edg</th>
+                  <th class="num">Wire</th>
+                  <th class="num">Cell</th>
+                  <th class="num">Cap</th>
+                  <th class="num">Slew</th>
+                  <th class="num">Arr</th>
+                  <th class="num">Req</th>
+                  <th class="num">Slack</th>
+                </tr>
+              </thead>
+              <tbody id="stages-tbody"></tbody>
+            </table>
+
+            <div id="capture-section" hidden>
+              <div id="capture-subhead" class="capture-subhead">Capture Clock Network Propagation</div>
+              <table class="sta-table">
+                <thead>
+                  <tr>
+                    <th>Capture Pin</th>
+                    <th>Cell</th>
+                    <th>Seg</th>
+                    <th>Edg</th>
+                    <th>Net</th>
+                    <th class="num">Wire</th>
+                    <th class="num">Cell</th>
+                    <th class="num">Cap</th>
+                    <th class="num">Slew</th>
+                    <th class="num">Clk Arr</th>
+                  </tr>
+                </thead>
+                <tbody id="capture-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div id="pane-editor" class="inspector-pane" hidden>
+          <textarea
+            id="source-editor"
+            class="source-editor"
+            spellcheck="false"
+            autocapitalize="off"
+            autocomplete="off"
+            aria-label="Editable EDA source buffer"
+          ></textarea>
+          <div class="editor-footer">
+            <span id="editor-hint">Editing Verilog (.v) buffer. Press Cmd/Ctrl+Enter or click Re-analyze.</span>
+            <span id="wasm-size-readout">chronos_wasm.wasm</span>
+          </div>
+        </div>
+      </section>
+    </main>
 
     <footer class="site-footer">
-      <span><a href="https://2amlogic.com" rel="noopener">Two AM Logic, Inc.</a> / <code class="mono">chronos</code> MIT-licensed Rust STA &amp; Liberty engine</span>
-      <span><a href="https://github.com/2AMLogic/chronos" rel="noopener">Source &amp; Specifications on GitHub</a></span>
+      <span><span class="mono">chronos</span> · MIT · 2AM Logic</span>
+      <span><a href="https://github.com/2AMLogic/chronos" target="_blank" rel="noreferrer">GitHub</a> · <a href="https://2amlogic.com">2amlogic.com</a></span>
     </footer>
   </div>
 

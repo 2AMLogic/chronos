@@ -3,30 +3,35 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>404: Route Not Found | chronos | 2AM Logic</title>
+  <title>404 // chronos | 2AM Logic</title>
   <meta name="theme-color" content="#0b0e13" />
+  <link rel="icon" type="image/webp" href="/assets/brand/2am.webp" />
   <link rel="stylesheet" href="/assets/styles.css" />
 </head>
 <body>
-  <div class="shell" style="padding-top: 48px;">
+  <div class="app-frame">
     <header class="topbar">
       <div class="brand-cluster">
-        <a class="brand-wordmark" href="https://2amlogic.com" rel="noopener">2AM LOGIC</a>
-        <span class="brand-sep">/</span>
-        <a class="artifact-title" href="/">chronos</a>
-        <span class="tag-pill accent-red">404</span>
+        <a class="owl-sign" href="https://2amlogic.com" aria-label="2AM Logic">
+          <span class="owl-stack" aria-hidden="true">
+            <img src="/assets/brand/owl-hero.webp" alt="" class="owl-layer" />
+            <img src="/assets/brand/owl-hero-blink.webp" alt="" class="owl-layer owl-off" />
+          </span>
+        </a>
+        <a class="brand-wordmark" href="https://2amlogic.com">2AM LOGIC</a>
+        <span class="brand-sep">//</span>
+        <a class="instrument-id" href="/">chronos</a>
+        <span class="instrument-tag">HTTP 404</span>
       </div>
     </header>
-    <section class="panel" style="margin-top: 32px; max-width: 620px;">
+    <section class="panel not-found-panel">
       <div class="panel-header">
-        <span class="panel-title">Unconstrained Endpoint (HTTP 404)</span>
+        <span class="panel-title">UNCONSTRAINED ENDPOINT (HTTP 404)</span>
       </div>
-      <div class="panel-body" style="display: flex; flex-direction: column; gap: 14px;">
-        <p style="margin: 0; color: var(--fog-200);">
-          No timing path reaches this URL. Return to the interactive <code class="mono">chronos</code> static timing analysis workbench at the root route.
-        </p>
+      <div class="not-found-body">
+        <p>No timing path reaches this URL. Return to the interactive <code class="mono">chronos</code> static timing analyzer at the root route.</p>
         <div>
-          <a class="btn btn-primary" href="/">Open chronos STA Workbench</a>
+          <a class="btn btn-primary" href="/">Open chronos Workbench</a>
         </div>
       </div>
     </section>
