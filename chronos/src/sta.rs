@@ -1714,9 +1714,16 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                                 }
                                 _ => (source.launched, source.tag),
                             };
-                            let tag =
+                            // An arrival still in the clock network is on
+                            // no path an exception names: it matches no
+                            // stage, and the capture clock stays in the one
+                            // state it is looked for in.
+                            let tag = if launched.is_some() {
+                                before
+                            } else {
                                 self.exceptions
-                                    .advance(self.netlist, before, v.0, terminal, to);
+                                    .advance(self.netlist, before, v.0, terminal, to)
+                            };
                             candidates.push(Candidate {
                                 edge: to,
                                 tag,
@@ -4353,6 +4360,13 @@ mod tests {
             error.to_string(),
             "the timing exceptions need 66 bits of state along a path, and 64 are kept"
         );
+        // Exactly 64 bits fit, with or without an exception that needs
+        // none placed after them.
+        let mut commands = String::from("set_false_path -from [get_ports din]");
+        commands.push_str(&" -through [get_pins ff1/D]".repeat(63));
+        commands.push_str("\nset_false_path -to [get_ports dout]\n");
+        exceptions(&mut constraints, &netlist, &library, &commands)?;
+        analyze(&netlist, &graph, &constraints)?;
         // 32 such exceptions do fit, and time as 32 false paths.
         let mut commands = String::new();
         for _ in 0..32 {

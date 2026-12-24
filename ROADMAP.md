@@ -28,7 +28,7 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    (#2, #16). Four hand-derived fixtures (`inv_chain`, `comb_mux_adder`,
    `reg_to_reg`, `false_reconverge`) carry golden reports produced with
    OpenSTA 3.1.0
-   ([`fixtures/README.md`](fixtures/README.md)). A fourth, `rc_pipeline`,
+   ([`fixtures/README.md`](fixtures/README.md)). A fifth, `rc_pipeline`,
    adds a SPEF file to the corpus (#90); its golden report is its hand
    derivation, because no delay calculator of the oracle uses the wire model
    of the analysis
@@ -56,10 +56,12 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    capture edge by the SDC convention, a false path wins over it and the more
    specific selectors win among multicycle paths; an exception that matches no
    path is listed. A fourth fixture, `false_reconverge`, has the false path as
-   the worst arrival at a shared pin and its `exceptions/` directory holds 25
-   constraint cases, each compared with OpenSTA 3.1.0 within 1e-4 ps
+   the worst arrival at a shared pin. The `exceptions/` directories of
+   `reg_to_reg` and `false_reconverge` hold 29 constraint cases, each compared with OpenSTA 3.1.0 within 1e-4 ps
    ([`chronos-harness/tests/exceptions_sta.rs`](chronos-harness/tests/exceptions_sta.rs)).
    `set_max_delay` and `set_min_delay` still return a typed error.
+   The exception budget limits the bits of state along a path, not the number
+   of arrivals a vertex keeps; a limit on those is still to be added.
 5. **SPEF net load and Elmore wire delay in the analysis.** `chronos::spef`
    parses `*D_NET` blocks and computes Elmore tree delays (#41, #52).
    `chronos::sta::analyze_with_spef` matches the nets of a SPEF file to the

@@ -20,7 +20,9 @@
 //!   count. Two stages in the reverse order match nothing.
 //! * A selector names pins, ports or cells, and a pin of the path matches it
 //!   by its connection: a connection of an instance, the port, or any pin of
-//!   the cell. `-rise_from`, `-rise_through`, `-rise_to` and their `-fall_`
+//!   the cell. A `-through` stage naming a cell is the exception: it matches
+//!   only the pins the cell drives, so a path that ends at an input of the
+//!   cell does not pass through it. `-rise_from`, `-rise_through`, `-rise_to` and their `-fall_`
 //!   forms match the rising or the falling edge at that pin. At the clock pin
 //!   of a register the edge is the edge that launches the path.
 //! * `-from` and `-to` can also name clocks. `-from` a clock matches the paths
@@ -83,6 +85,7 @@
 //! in [`TimingResult::unmatched`](super::TimingResult::unmatched), so that a
 //! mistyped name is seen.
 
+use crate::liberty::Direction;
 use crate::netlist::{NetId, Netlist, Terminal};
 use crate::sdc::{Checks, Edge, Exception, Path, PathObjects, Reference, Selector};
 
@@ -131,7 +134,12 @@ impl Entry<'_> {
     /// How many `-through` stages have matched, or `None` while `-from` can
     /// no longer match.
     fn progress(&self, tag: Tag) -> Option<usize> {
-        let raw = (tag >> self.offset) & mask(self.bits);
+        // An exception that takes no bits can sit just past the last one.
+        let shifted = u32::try_from(self.offset)
+            .ok()
+            .and_then(|offset| tag.checked_shr(offset))
+            .unwrap_or(0);
+        let raw = shifted & mask(self.bits);
         let from = usize::from(self.path.from.is_some());
         if from == 1 && raw & 1 == 0 {
             return None;
@@ -334,7 +342,7 @@ impl<'a> Exceptions<'a> {
                             .iter()
                             .enumerate()
                             .filter(|(_, selector)| {
-                                matches_pin(netlist, &selector.objects, *terminal)
+                                matches_through(netlist, &selector.objects, *terminal)
                             })
                             .map(move |(stage, _)| (index, stage))
                     })
@@ -376,7 +384,7 @@ impl<'a> Exceptions<'a> {
                 let entry = &self.entries[index];
                 entry.progress(tag) == Some(stage)
                     && edge_matches(&entry.path.through[stage], edge)
-                    && matches_pin(netlist, &entry.path.through[stage].objects, terminal)
+                    && matches_through(netlist, &entry.path.through[stage].objects, terminal)
             })
             .fold(tag, |tag, &(index, stage)| {
                 let entry = &self.entries[index];
@@ -463,9 +471,12 @@ impl<'a> Exceptions<'a> {
     }
 }
 
-/// The low `bits` bits, set.
+/// The low `bits` bits, set; all of them when `bits` is the width of a tag.
 fn mask(bits: usize) -> Tag {
-    (1 << bits) - 1
+    u32::try_from(bits)
+        .ok()
+        .and_then(|bits| Tag::MAX.checked_shr(Tag::BITS.saturating_sub(bits)))
+        .unwrap_or(0)
 }
 
 /// Whether the edge a selector names is `edge`, or it names none.
@@ -510,6 +521,22 @@ pub(super) fn matches_pin(
     }
 }
 
+/// Whether the pin `terminal` is one a `-through` stage naming `objects`
+/// matches: as [`matches_pin`], except that a cell is passed through at the
+/// pins it drives. A path that only ends at an input of the cell does not go
+/// through it.
+fn matches_through(netlist: &Netlist<'_>, objects: &PathObjects, terminal: Terminal) -> bool {
+    let driving = match (objects, terminal) {
+        (PathObjects::Cells(_), Terminal::Pin { instance, pin }) => netlist
+            .instances
+            .get(instance)
+            .and_then(|cell| cell.pins.get(pin))
+            .is_some_and(|pin| matches!(pin.pin.direction, Direction::Output | Direction::Inout)),
+        _ => true,
+    };
+    driving && matches_pin(netlist, objects, terminal)
+}
+
 /// The net bit a terminal is tied to, if any.
 fn net_of(netlist: &Netlist<'_>, terminal: Terminal) -> Option<NetId> {
     match terminal {
@@ -522,18 +549,18 @@ fn net_of(netlist: &Netlist<'_>, terminal: Terminal) -> Option<NetId> {
     }
 }
 
-/// Whether two exceptions name the same objects, whatever edges they name.
+/// Whether two exceptions name the same objects in the same selectors,
+/// whatever edges they name.
 fn same_objects(a: &Path, b: &Path) -> bool {
-    objects_of(a).eq(objects_of(b))
-}
-
-/// The objects of the selectors of a path, in command order.
-fn objects_of(path: &Path) -> impl Iterator<Item = &PathObjects> {
-    path.from
-        .iter()
-        .chain(&path.through)
-        .chain(path.to.iter())
-        .map(|selector| &selector.objects)
+    fn objects(selector: &Selector) -> &PathObjects {
+        &selector.objects
+    }
+    a.from.as_ref().map(objects) == b.from.as_ref().map(objects)
+        && a.through
+            .iter()
+            .map(objects)
+            .eq(b.through.iter().map(objects))
+        && a.to.as_ref().map(objects) == b.to.as_ref().map(objects)
 }
 
 /// How specific the selectors of a path are.

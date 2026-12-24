@@ -139,14 +139,16 @@ fn differential(
     Ok(())
 }
 
-/// The commands a case leaves unmatched: the case made for it, and the two
-/// `-through` stages in the reverse order, which no path passes through.
+/// The commands a case leaves unmatched: the case made for it, the two
+/// `-through` stages in the reverse order, which no path passes through, and
+/// a `-through` in the clock network, which is part of no path.
 fn expected_unmatched(case: &str) -> &'static [&'static str] {
     match case {
         "unmatched_exception" => &["set_false_path -from [get_ports din] -to [get_ports dout]"],
         "false_through_reversed" => {
             &["set_false_path -through [get_pins ubuf/A] -through [get_pins u1/ZN]"]
         }
+        "false_through_clock_buffer" => &["set_false_path -through [get_pins ckbuf1/A]"],
         _ => &[],
     }
 }
@@ -165,7 +167,7 @@ fn the_exception_cases_match_the_captured_oracle_reports() -> R<()> {
             count += 1;
         }
     }
-    assert_eq!(count, 25, "one captured report per case");
+    assert_eq!(count, 29, "one captured report per case");
     Ok(())
 }
 
