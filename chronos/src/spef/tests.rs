@@ -661,10 +661,12 @@ fn solve(a: &[Vec<f64>], b: &[f64]) -> Vec<f64> {
             .max_by(|&x, &y| rows[x][col].abs().total_cmp(&rows[y][col].abs()))
             .unwrap();
         rows.swap(col, pivot);
-        for r in col + 1..n {
-            let factor = rows[r][col] / rows[col][col];
-            for c in col..=n {
-                rows[r][c] -= factor * rows[col][c];
+        let (done, rest) = rows.split_at_mut(col + 1);
+        let pivot_row = &done[col];
+        for row in rest {
+            let factor = row[col] / pivot_row[col];
+            for (cell, &piv) in row[col..=n].iter_mut().zip(&pivot_row[col..=n]) {
+                *cell -= factor * piv;
             }
         }
     }
@@ -681,10 +683,12 @@ fn solve(a: &[Vec<f64>], b: &[f64]) -> Vec<f64> {
 // other nodes form `G`.
 fn dense_moments(circuit: &Circuit) -> (Vec<f64>, Vec<f64>) {
     let nodes = circuit.cap.len();
-    let mut ground = vec![0.; nodes];
-    for k in 0..nodes {
-        ground[k] = circuit.cap[k] + circuit.pin[k];
-    }
+    let mut ground: Vec<f64> = circuit
+        .cap
+        .iter()
+        .zip(&circuit.pin)
+        .map(|(c, p)| c + p)
+        .collect();
     for (a, b, cap) in &circuit.coupling {
         match b {
             Some(b) => {

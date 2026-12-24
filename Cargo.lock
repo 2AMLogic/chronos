@@ -16,6 +16,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "chronos-wasm"
+version = "0.0.0"
+dependencies = [
+ "chronos",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"

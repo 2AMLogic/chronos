@@ -1,0 +1,16 @@
+[package]
+name = "chronos-wasm"
+description = "Zero-dependency WASI WebAssembly static timing analysis runner for the chronos browser workbench."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[[bin]]
+name = "chronos_wasm"
+path = "src/main.rs"
+
+[dependencies]
+chronos = { path = "../chronos" }
