@@ -18,6 +18,9 @@ timing exceptions. The SPEF reader computes Elmore delays and estimates delay
 and slew from two moments. STA uses the extracted net load and Elmore wire
 delay and reproduces the hand derivation of a fourth fixture (`rc_pipeline`).
 STA passes slew through a wire unchanged.
+The analysis returns the delay of every cell arc and wire and the value of
+every check that an arrival reaches, and `chronos::sdf` writes them as an
+SDF 3.0 file for back-annotation.
 The Liberty model reads leakage and internal power data.
 
 ## Why build this

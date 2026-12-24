@@ -14,9 +14,10 @@ silicon.
 | [`rc_pipeline/`](rc_pipeline/README.md) | A two-flop pipeline whose clock and data nets carry extracted RC trees from a SPEF file, with two branched nets and a coupling capacitor: net load and Elmore wire delay on a propagated clock and on data |
 
 Every fixture directory holds `<name>.v` (gate-level Verilog), `<name>.sdc`
-(constraints), `golden.json` (the expected timing report) and a `README.md`
-deriving the expected numbers by hand. A fixture with extracted parasitics
-also holds `<name>.spef` (IEEE 1481), written by hand like the rest.
+(constraints), `golden.json` (the expected timing report), `golden.sdf` (the
+SDF file of the same analysis) and a `README.md` deriving the expected
+numbers by hand. A fixture with extracted parasitics also holds `<name>.spef`
+(IEEE 1481), written by hand like the rest.
 
 ## Units
 
@@ -81,6 +82,25 @@ by its Elmore delay with the driver loaded by the total capacitance of the
 net, so no report of the oracle holds the hand-derived numbers.
 [`rc_pipeline/README.md`](rc_pipeline/README.md#comparison-with-opensta)
 records how far the oracle is from them, and why.
+
+## `golden.sdf`
+
+The SDF 3.0 file that `chronos::sdf::write` makes of the analysis of the
+fixture: the delay of every cell arc under `Min` and `Max`, the wire delay of
+every extracted net, and every setup and hold value, each as the analysis
+computes it. It was serialized through the harness and is compared with a
+fresh analysis byte for byte by `chronos-harness/tests/sdf.rs`, which also
+checks every arc delay and check value on it against the hand-derived numbers
+in `golden.json`:
+
+```sh
+cargo run -q -p chronos-harness --example chronos_sdf -- rc_pipeline
+```
+
+The same test compares the files of the three fixtures without parasitics
+with OpenSTA's own SDF of them, value for value; the captured oracle files
+are in
+[`../chronos-harness/tests/data/opensta/`](../chronos-harness/tests/data/opensta/README.md).
 
 ## The oracle
 

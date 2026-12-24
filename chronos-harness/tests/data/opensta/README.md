@@ -37,3 +37,35 @@ is data derived from the fixture tables. Nothing here comes from the tool's
 source or repository. `tests/opensta.rs` and `tests/spef_sta.rs` parse these
 files to check the adapter and the analysis without needing the program
 installed.
+
+## Captured SDF files
+
+`<fixture>.sdf` is the file OpenSTA 3.1.0 writes with its `write_sdf` for
+each of the three fixtures without parasitics, with six decimals:
+
+```sh
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- <fixture> --write-sdf <fixture>.sdf
+```
+
+Only the `DATE` line changes from one run to the next. The files are data
+derived from the fixture tables; `tests/sdf.rs` compares them with the files
+`chronos::sdf` writes for the same analyses, in two ways.
+
+- **Values.** Every `IOPATH`, `SETUP` and `HOLD` value agrees within
+  0.0001 ps. The oracle computes in single precision and prints the noise
+  (`32.274999` for 32.275), so the files are compared as numbers, not as text.
+- **Structure.** The differences are these, and the test checks each: the
+  oracle states a `DATE`, `VENDOR`, `PROGRAM`, `VERSION`, `VOLTAGE`,
+  `PROCESS` and `TEMPERATURE` that the analysis does not compute and that
+  would change the bytes from run to run; it writes an `INTERCONNECT` of
+  zero for every net although none has parasitics, where `chronos::sdf`
+  writes one only for an extracted wire; it writes one value for an arc
+  whose rising and falling delays are equal, where `chronos::sdf` always
+  writes both; and it sorts its cells and its checks, where `chronos::sdf`
+  keeps the order of the netlist and of the cell.
+
+When `OPENSTA_BIN` names the program, the same test writes the files again
+and checks that only the date differs, and it has the oracle read the files
+`chronos::sdf` writes for the three fixtures with `read_sdf`: the slacks it
+then reports equal the golden reports within 0.001 ps, and they move by the
+28.485 ps a delay changed by hand adds.

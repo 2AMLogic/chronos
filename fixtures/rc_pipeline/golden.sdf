@@ -1,0 +1,67 @@
+(DELAYFILE
+ (SDFVERSION "3.0")
+ (DESIGN "rc_pipeline")
+ (DIVIDER /)
+ (TIMESCALE 1ps)
+ (CELL
+  (CELLTYPE "rc_pipeline")
+  (INSTANCE)
+  (DELAY
+   (ABSOLUTE
+    (INTERCONNECT ff1/Q tap (11.750000::11.750000))
+    (INTERCONNECT ff1/Q u1/A (7.750000::7.750000))
+    (INTERCONNECT ckbuf/Z ff1/CK (6.250000::6.250000))
+    (INTERCONNECT ckbuf/Z ff2/CK (9.750000::9.750000))
+    (INTERCONNECT u1/ZN ff2/D (7.500000::7.500000))
+   )
+  )
+ )
+ (CELL
+  (CELLTYPE "BUF")
+  (INSTANCE ckbuf)
+  (DELAY
+   (ABSOLUTE
+    (IOPATH A Z (24.500000::24.500000) (24.500000::24.500000))
+   )
+  )
+ )
+ (CELL
+  (CELLTYPE "DFF")
+  (INSTANCE ff1)
+  (DELAY
+   (ABSOLUTE
+    (IOPATH CK Q (36.025000::36.025000) (33.025000::33.025000))
+   )
+  )
+  (TIMINGCHECK
+    (SETUP (posedge D) (posedge CK) (13.000000::13.000000))
+    (SETUP (negedge D) (posedge CK) (10.000000::10.000000))
+    (HOLD (posedge D) (posedge CK) (5.000000::5.000000))
+    (HOLD (negedge D) (posedge CK) (4.000000::4.000000))
+  )
+ )
+ (CELL
+  (CELLTYPE "INV")
+  (INSTANCE u1)
+  (DELAY
+   (ABSOLUTE
+    (IOPATH A ZN (31.320000::31.320000) (23.490000::23.490000))
+   )
+  )
+ )
+ (CELL
+  (CELLTYPE "DFF")
+  (INSTANCE ff2)
+  (DELAY
+   (ABSOLUTE
+    (IOPATH CK Q (37.525000::37.525000) (34.525000::34.525000))
+   )
+  )
+  (TIMINGCHECK
+    (SETUP (posedge D) (posedge CK) (12.040000::12.040000))
+    (SETUP (negedge D) (posedge CK) (9.232000::9.232000))
+    (HOLD (posedge D) (posedge CK) (4.616000::4.616000))
+    (HOLD (negedge D) (posedge CK) (3.616000::3.616000))
+  )
+ )
+)

@@ -12,7 +12,8 @@ repository ([`README.md` §Correctness](README.md#correctness),
 [`CONTRIBUTING.md`](CONTRIBUTING.md)).
 
 Initial status as of 2026-12-21, `main` @ `b807561`, with SDC progress
-updated for #84 and SPEF progress for #90 and #91. This file orders the work.
+updated for #84 and SPEF progress for #90 and #91, and SDF emission for
+#104. This file orders the work.
 The evidence is in the code and tests under [`chronos/`](chronos/) and
 [`chronos-harness/`](chronos-harness/), the fixtures under
 [`fixtures/`](fixtures/README.md), and the merged pull requests cited below.
@@ -69,7 +70,19 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    each load's 50 % delay and 10–90 % slew from two moments (#91). Its
    documentation gives the circuits, ngspice version and reproducing command
    for the measured errors ([`chronos/src/spef/moments.rs`](chronos/src/spef/moments.rs)).
-   SDF emission is not started.
+   `chronos::sdf` writes the delays and the checks of an analysis as an SDF
+   3.0 file (#104). The analysis returns them as
+   `TimingResult::annotations` in [`chronos/src/sta.rs`](chronos/src/sta.rs),
+   which state every arc delay, wire delay and check value an arrival reaches
+   under both analyses. Each fixture has a `golden.sdf` that equals the
+   analysis byte for byte, and whose arc delays and checks equal its
+   hand-derived report
+   ([`chronos-harness/tests/sdf.rs`](chronos-harness/tests/sdf.rs)). On the
+   three fixtures without parasitics, every `IOPATH`, `SETUP` and `HOLD`
+   value agrees with what OpenSTA 3.1.0 writes with `write_sdf` within
+   0.0001 ps, and OpenSTA reads the files back with `read_sdf` and reports
+   the golden slacks within 0.001 ps
+   ([`chronos-harness/tests/data/opensta/`](chronos-harness/tests/data/opensta/README.md)).
 6. **Batched `.lib` cell characterizer: not started.** The SPEF tests invoke
    ngspice to measure RC step responses.
 
@@ -103,8 +116,6 @@ The rest of plan step 5, each with a differential comparison:
   paths, and model the effective capacitance a driver sees. Wire slew and
   effective capacitance contribute to the differences from the default
   OpenSTA calculator on `rc_pipeline`.
-- SDF emission (IEEE 1497), which the README pairs with
-  [iapyx](https://github.com/2AMLogic/iapyx).
 
 ## Later
 
