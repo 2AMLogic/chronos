@@ -36,10 +36,10 @@ library ( "chronos_test_stdcells" ) {
   input_threshold_pct_fall : 50.0;
   output_threshold_pct_rise : 50.0;
   output_threshold_pct_fall : 50.0;
-  slew_lower_rise_threshold : 20.0;
-  slew_upper_rise_threshold : 80.0;
-  slew_lower_fall_threshold : 20.0;
-  slew_upper_fall_threshold : 80.0;
+  slew_lower_threshold_pct_rise : 20.0;
+  slew_upper_threshold_pct_rise : 80.0;
+  slew_lower_threshold_pct_fall : 20.0;
+  slew_upper_threshold_pct_fall : 80.0;
   slew_derate_from_library : 1.0;
 
   lu_table_template ( delay_2x2 ) {

@@ -19,7 +19,8 @@
 //! capacitance downstream of that edge (W. C. Elmore, J. Appl. Phys. 19,
 //! 55–63, 1948). [`Net::two_moment_delays_ps`] adds the 50 % delay and the
 //! 10–90 % slew that the first two moments estimate, which are poor at a load
-//! near the driver.
+//! near the driver. [`crate::sta::analyze_with_options`] propagates either
+//! along the paths of a design.
 
 mod elmore;
 mod moments;

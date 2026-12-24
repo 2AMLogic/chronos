@@ -19,13 +19,16 @@ not timed and `set_multicycle_path` moves the capture edge, each against the
 oracle on 32 constraint cases. The `set_max_delay` and `set_min_delay` bounds
 are refused, not analyzed. The SDC reader models clocks, I/O delays and timing
 exceptions. The SPEF reader computes Elmore delays and estimates delay and
-slew from two moments. STA uses the extracted net load and Elmore wire delay
-and reproduces the hand derivation of a sixth fixture (`rc_pipeline`).
-STA passes slew through a wire unchanged.
+slew from two moments. STA uses the extracted net load and, by default, the
+Elmore wire delay, and reproduces the hand derivation of a sixth fixture
+(`rc_pipeline`). By default a slew passes through a wire unchanged; a second
+wire model propagates the two-moment delay and degrades the slew along a wire,
+between the thresholds of the library and those of the wire.
 The analysis returns the delay of every cell arc and wire and the value of
 every check that an arrival reaches, and `chronos::sdf` writes them as an
 SDF 3.0 file for back-annotation.
-The Liberty model reads leakage and internal power data.
+The Liberty model reads the slew thresholds and the slew derate of a library,
+and its leakage and internal power data.
 
 ## Why build this
 

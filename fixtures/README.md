@@ -12,7 +12,7 @@ silicon.
 | [`comb_mux_adder/`](comb_mux_adder/README.md) | A 2:1 multiplexer feeding a half adder built from NAND gates: `positive_unate`, `negative_unate` and `non_unate` arcs converge on two violating endpoints |
 | [`reg_to_reg/`](reg_to_reg/README.md) | A two-flop pipeline behind a buffered, propagated clock tree: setup and hold checks with clock skew |
 | [`async_reset/`](async_reset/README.md) | A flop with an asynchronous reset behind buffers on its clock and on its reset: a recovery and a removal check, both violated |
-| [`rc_pipeline/`](rc_pipeline/README.md) | A two-flop pipeline whose clock and data nets carry extracted RC trees from a SPEF file, with two branched nets and a coupling capacitor: net load and Elmore wire delay on a propagated clock and on data |
+| [`rc_pipeline/`](rc_pipeline/README.md) | A two-flop pipeline whose clock and data nets carry extracted RC trees from a SPEF file, with two branched nets and a coupling capacitor: net load and Elmore wire delay on a propagated clock and on data, and the two-moment wire model that degrades the slew along a wire |
 | [`false_reconverge/`](false_reconverge/README.md) | A register path and an input path reconverging on one pin, where a `set_false_path` hides the input path and leaves the register path: timing exceptions |
 
 ## Timing exceptions
@@ -90,6 +90,13 @@ tables at transitions of 5 and 50 ps; the fixtures stay inside that range.
 The setup and hold groups sit on the data pin `D` with the clock as their
 related pin, as in open-PDK standard-cell libraries.
 
+Every transition in the library is measured between 20 % and 80 % of the
+voltage swing, on both edges: the library states the four
+`slew_*_threshold_pct_*` attributes and no derate. `chronos::sta` carries a
+slew as the library states it, and converts between these thresholds and the
+10–90 % of a wire's step response only under its two-moment wire model
+([`rc_pipeline/README.md`](rc_pipeline/README.md#the-two-moment-wire-model)).
+
 ## `golden.json`
 
 One JSON timing report in the schema of `chronos-harness/src/report.rs`: the
@@ -146,7 +153,8 @@ OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- <f
 prints the JSON report parsed from the oracle's text, which is how the
 `golden.json` files of the fixtures without parasitics were produced and how
 to reproduce them. An `.sdc` file under a fixture's `exceptions/` directory
-in place of the fixture name runs one exception case. A fixture with a SPEF file is run with it, and
+in place of the fixture name runs one exception case. `chronos_report` takes `--wire-model two-moment` for the
+report of `chronos::sta` under its other wire model. A fixture with a SPEF file is run with it, and
 `--delay-calculator <name>` sets the oracle's delay calculator. The harness
 tests do the same comparison automatically whenever `OPENSTA_BIN` is set or
 `sta` is on `PATH`, and skip with a message otherwise. The committed reports
