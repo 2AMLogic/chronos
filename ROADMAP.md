@@ -12,8 +12,8 @@ repository ([`README.md` §Correctness](README.md#correctness),
 [`CONTRIBUTING.md`](CONTRIBUTING.md)).
 
 Initial status as of 2026-12-21, `main` @ `b807561`, with SDC progress
-updated for #84 and #102 and SPEF progress for #90 and #91. This file orders
-the work.
+updated for #84 and #102, SPEF progress for #90 and #91, and SDF emission
+for #104. This file orders the work.
 The evidence is in the code and tests under [`chronos/`](chronos/) and
 [`chronos-harness/`](chronos-harness/), the fixtures under
 [`fixtures/`](fixtures/README.md), and the merged pull requests cited below.
@@ -26,9 +26,9 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
 1. **Differential harness and fixtures: done.** `chronos-harness` holds the
    JSON report schema, a tolerance comparator and a black-box OpenSTA adapter
    (#2, #16). Four hand-derived fixtures (`inv_chain`, `comb_mux_adder`,
-   `reg_to_reg`, `false_reconverge`) carry golden reports produced with
-   OpenSTA 3.1.0
-   ([`fixtures/README.md`](fixtures/README.md)). A fifth, `rc_pipeline`,
+   `reg_to_reg`, `async_reset`, `false_reconverge`) carry golden reports
+   produced with OpenSTA 3.1.0
+   ([`fixtures/README.md`](fixtures/README.md)). A sixth, `rc_pipeline`,
    adds a SPEF file to the corpus (#90); its golden report is its hand
    derivation, because no delay calculator of the oracle uses the wire model
    of the analysis
@@ -43,10 +43,13 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    construction, levelization and loop detection (#25); arrival, slew and
    slack propagation (#42); clock-to-Q arcs, ideal and propagated clocks, and
    setup and hold checks (#43). `chronos::sta` matches the captured OpenSTA
-   reports of those three fixtures within 1e-4 ps and 1e-4 fF (#44,
+   reports of those five fixtures within 1e-4 ps and 1e-4 fF (#44, #101,
    [`chronos-harness/tests/combinational_sta.rs`](chronos-harness/tests/combinational_sta.rs)).
-   Recovery and removal checks are refused with an error, not analyzed
-   ([`chronos/src/sta.rs`](chronos/src/sta.rs)).
+   Recovery and removal checks are timed like setup and hold checks, on the
+   clock edge their `timing_type` names, and a data edge without a constraint
+   table has no check (#101,
+   [`fixtures/async_reset/README.md`](fixtures/async_reset/README.md)).
+   Propagation through `clear` and `preset` arcs is not analyzed.
 4. **SDC drives fixture timing, with timing exceptions.** The fixtures use
    `TimingConstraints::try_from` to analyze the clocks, I/O delays, transitions
    and loads in their committed `.sdc` files (#39, #56, #84). The analysis
@@ -55,9 +58,9 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    path leaves the worst timed path behind it; a multicycle path moves the
    capture edge by the SDC convention, a false path wins over it and the more
    specific selectors win among multicycle paths; an exception that matches no
-   path is listed. A fourth fixture, `false_reconverge`, has the false path as
+   path is listed. A further fixture, `false_reconverge`, has the false path as
    the worst arrival at a shared pin. The `exceptions/` directories of
-   `reg_to_reg` and `false_reconverge` hold 29 constraint cases, each compared with OpenSTA 3.1.0 within 1e-4 ps
+   `reg_to_reg`, `false_reconverge` and `async_reset` hold 32 constraint cases, each compared with OpenSTA 3.1.0 within 1e-4 ps
    ([`chronos-harness/tests/exceptions_sta.rs`](chronos-harness/tests/exceptions_sta.rs)).
    `set_max_delay` and `set_min_delay` still return a typed error.
    The exception budget limits the bits of state along a path, not the number
@@ -81,7 +84,19 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    each load's 50 % delay and 10–90 % slew from two moments (#91). Its
    documentation gives the circuits, ngspice version and reproducing command
    for the measured errors ([`chronos/src/spef/moments.rs`](chronos/src/spef/moments.rs)).
-   SDF emission is not started.
+   `chronos::sdf` writes the delays and the checks of an analysis as an SDF
+   3.0 file (#104). The analysis returns them as
+   `TimingResult::annotations` in [`chronos/src/sta.rs`](chronos/src/sta.rs),
+   which state every arc delay, wire delay and check value an arrival reaches
+   under both analyses. Each fixture has a `golden.sdf` that equals the
+   analysis byte for byte, and whose arc delays and checks equal its
+   hand-derived report
+   ([`chronos-harness/tests/sdf.rs`](chronos-harness/tests/sdf.rs)). On the
+   four fixtures without parasitics, every `IOPATH`, `SETUP`, `HOLD`,
+   `RECOVERY` and `REMOVAL` value agrees with what OpenSTA 3.1.0 writes with
+   `write_sdf` within 0.0001 ps, and OpenSTA reads the files back with `read_sdf` and reports
+   the golden slacks within 0.001 ps
+   ([`chronos-harness/tests/data/opensta/`](chronos-harness/tests/data/opensta/README.md)).
 6. **Batched `.lib` cell characterizer: not started.** The SPEF tests invoke
    ngspice to measure RC step responses.
 
@@ -115,8 +130,6 @@ The rest of plan step 5, each with a differential comparison:
   paths, and model the effective capacitance a driver sees. Wire slew and
   effective capacitance contribute to the differences from the default
   OpenSTA calculator on `rc_pipeline`.
-- SDF emission (IEEE 1497), which the README pairs with
-  [iapyx](https://github.com/2AMLogic/iapyx).
 
 ## Later
 

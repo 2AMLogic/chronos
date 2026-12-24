@@ -292,11 +292,18 @@ fn a_spef_of_zero_resistances_equals_the_wire_loads_of_a_lumped_fixture() -> R<(
             let mut extracted = constraints.clone();
             extracted.wire_caps.clear();
             let wired = sta::analyze_with_spef(netlist, &graph, &extracted, &parasitics)?;
-            assert_eq!(wired, lumped, "{}", fixture.name);
+            assert_eq!(wired.paths, lumped.paths, "{}", fixture.name);
+            assert_eq!(wired.annotations.cells, lumped.annotations.cells);
+            // The extracted wires state a delay of zero, as they delay nothing.
+            assert!(!wired.annotations.wires.is_empty());
+            assert!(wired.annotations.wires.iter().all(|wire| wire.delay == 0.0));
+            assert!(lumped.annotations.wires.is_empty());
 
             // Without either statement of its wires the fixture is another
             // one, so the file above is what carries them.
-            assert_ne!(sta::analyze(netlist, &graph, &extracted)?, lumped);
+            let bare = sta::analyze(netlist, &graph, &extracted)?;
+            assert_ne!(bare.paths, lumped.paths);
+            assert_ne!(bare.annotations.cells, lumped.annotations.cells);
 
             let report = TimingReport::from_sta(&netlist.module, &extracted, &wired);
             let differences = compare(&report, &golden(fixture)?, TOLERANCE);
@@ -304,8 +311,8 @@ fn a_spef_of_zero_resistances_equals_the_wire_loads_of_a_lumped_fixture() -> R<(
             Ok(())
         })?;
     }
-    // A combinational fixture, and one with a propagated clock tree.
-    assert_eq!(exercised, ["inv_chain", "reg_to_reg"]);
+    // A combinational fixture, and two with a propagated clock tree.
+    assert_eq!(exercised, ["inv_chain", "reg_to_reg", "async_reset"]);
     Ok(())
 }
 

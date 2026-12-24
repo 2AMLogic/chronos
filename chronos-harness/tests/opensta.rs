@@ -410,6 +410,110 @@ fn parses_the_captured_comb_mux_adder_report() {
     report.validate().unwrap();
 }
 
+#[test]
+fn parses_the_captured_async_reset_report() {
+    let report = parse_report(&captured("async_reset")).unwrap();
+    assert_eq!(report.design, "async_reset");
+    assert_eq!(report.clocks.len(), 1);
+    assert_eq!(report.clocks[0].sources, ["clk"]);
+    // The recovery and the removal check of the reset pin both fail, and
+    // are the only failures.
+    assert_eq!(
+        (
+            report.worst_negative_slack_ps,
+            report.total_negative_slack_ps
+        ),
+        (-2.7125, -4.425)
+    );
+    let slacks: Vec<(&str, Analysis, f64)> = report
+        .endpoints
+        .iter()
+        .map(|e| (e.pin.as_str(), e.analysis, e.slack_ps))
+        .collect();
+    assert_eq!(
+        slacks,
+        [
+            ("dout", Analysis::Min, 76.775),
+            ("dout", Analysis::Max, 30.225),
+            ("ff1/D", Analysis::Min, 22.3),
+            ("ff1/D", Analysis::Max, 59.7),
+            ("ff1/RN", Analysis::Min, -1.7125),
+            ("ff1/RN", Analysis::Max, -2.7125)
+        ]
+    );
+
+    // The recovery check: the rising edge of rn, against the clock edge a
+    // period later less the library recovery time.
+    let recovery = path(&report, "ff1/RN", Analysis::Max);
+    assert_eq!(recovery.startpoint, "rn");
+    assert_eq!(recovery.clock, "clk");
+    assert_eq!(
+        (recovery.arrival_ps, recovery.required_ps),
+        (112.4, 109.6875)
+    );
+    assert_eq!(
+        pins(&recovery.points),
+        ["rn", "rnbuf/A", "rnbuf/Z", "ff1/RN"]
+    );
+    let buffer = point(recovery, "rnbuf/Z");
+    assert_eq!(
+        (
+            buffer.transition,
+            buffer.arrival_ps,
+            buffer.delay_ps,
+            buffer.slew_ps,
+            buffer.cap_ff,
+            buffer.fanout
+        ),
+        (
+            Transition::Rise,
+            112.4,
+            22.4,
+            Some(16.0),
+            Some(4.0),
+            Some(1)
+        )
+    );
+    assert_eq!(
+        pins(&recovery.capture_points),
+        ["clk", "ckbuf/A", "ckbuf/Z", "ff1/CK"]
+    );
+    let capture = &recovery.capture_points[2];
+    assert_eq!(
+        (
+            capture.arrival_ps,
+            capture.delay_ps,
+            capture.slew_ps,
+            capture.cap_ff
+        ),
+        (122.7, 22.7, Some(16.25), Some(4.5))
+    );
+    assert_eq!(
+        recovery.adjustments,
+        [Adjustment {
+            label: "library recovery time".to_string(),
+            delay_ps: -13.0125
+        }]
+    );
+
+    // The removal check: the falling edge of rn, against the clock edge
+    // itself plus the library removal time.
+    let removal = path(&report, "ff1/RN", Analysis::Min);
+    assert_eq!(removal.startpoint, "rn");
+    assert_eq!(removal.clock, "clk");
+    assert_eq!((removal.arrival_ps, removal.required_ps), (27.4, 29.1125));
+    assert_eq!(point(removal, "ff1/RN").transition, Transition::Fall);
+    assert_eq!(removal.capture_points[2].arrival_ps, 22.7);
+    assert_eq!(
+        removal.adjustments,
+        [Adjustment {
+            label: "library removal time".to_string(),
+            delay_ps: 6.4125
+        }]
+    );
+    report.validate().unwrap();
+}
+
 const SIMPLE_PATHS: &str = "\
 Startpoint: in1 (input port clocked by vclk)
 Endpoint: out1 (output port clocked by capture_clk)

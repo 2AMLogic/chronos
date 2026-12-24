@@ -10,14 +10,17 @@
 //! typed constraint model it builds, [`spef`], the parasitic RC net reader
 //! and RC tree delay and slew calculator, and [`sta`], the static timing analysis
 //! of a netlist under parsed SDC or programmatic constraints, with
-//! register-to-register setup and hold checks on ideal or propagated clocks,
-//! and with the `set_false_path` and `set_multicycle_path` timing exceptions.
-//! Recovery and removal checks and the `set_max_delay` and `set_min_delay`
-//! bounds are not analyzed. The analysis matches the four fixtures without
-//! parasitics (`inv_chain`, `comb_mux_adder`, `reg_to_reg`,
-//! `false_reconverge`). With a SPEF file it takes net load and Elmore wire delay
-//! from the extracted RC trees and matches the hand derivation of a fourth
-//! fixture, `rc_pipeline`; a transition does not degrade along a wire.
+//! register-to-register setup and hold checks and with the recovery and
+//! removal checks of asynchronous resets, on ideal or propagated clocks, and
+//! with the `set_false_path` and `set_multicycle_path` timing exceptions.
+//! The `set_max_delay` and `set_min_delay` bounds are not analyzed. The
+//! analysis matches the five fixtures without parasitics (`inv_chain`,
+//! `comb_mux_adder`, `reg_to_reg`, `async_reset`, `false_reconverge`). With a
+//! SPEF file it takes net load and Elmore wire delay from the extracted RC
+//! trees and matches the hand derivation of a sixth fixture, `rc_pipeline`; a
+//! transition does not degrade along a wire.
+//! [`sdf`] writes the delays and the checks an analysis states as an SDF 3.0
+//! file, for back-annotation.
 
 mod cursor;
 
@@ -26,6 +29,7 @@ pub mod liberty;
 pub mod netlist;
 pub mod nldm;
 pub mod sdc;
+pub mod sdf;
 pub mod spef;
 pub mod sta;
 

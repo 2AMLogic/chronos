@@ -270,7 +270,7 @@
             <li><strong>chronos::liberty &amp; chronos::nldm</strong>: Lossless Liberty group tokenizer and AST with source spans, canonical unit scaling (ps, fF, W, fJ), boolean pin/FF/latch function expressions, 1D/2D NLDM delay/slew/constraint interpolation and linear extrapolation, plus <code class="mono">cell_leakage_power</code>, <code class="mono">leakage_power</code>, and <code class="mono">internal_power</code> tables.</li>
             <li><strong>chronos::netlist &amp; chronos::graph</strong>: Gate-level IEEE 1364 structural Verilog parser (ports, scalar and bus wires, named pin connections, escaped identifiers), library linker, Kahn topological levelization, and deterministic combinational loop reporting.</li>
             <li><strong>chronos::sdc &amp; chronos::spef</strong>: Tcl-subset SDC reader (<code class="mono">create_clock</code>, <code class="mono">set_propagated_clock</code>, <code class="mono">set_input_delay</code>, <code class="mono">set_output_delay</code>, <code class="mono">set_input_transition</code>, <code class="mono">set_load</code>, timing exception AST) and IEEE 1481 <code class="mono">*D_NET</code> SPEF reader with resistive-tree validation and Elmore wire delays.</li>
-            <li><strong>chronos::sta</strong>: Min (hold) and Max (setup) arrival, slew, required-time, and slack propagation across combinational cones and edge-triggered registers on ideal or propagated clock networks.</li>
+            <li><strong>chronos::sta</strong>: Min (hold and removal) and Max (setup and recovery) arrival, slew, required-time, and slack propagation across combinational cones and edge-triggered registers on ideal or propagated clock networks, with setup, hold, recovery and removal checks.</li>
           </ul>
         </div>
       </div>
@@ -281,10 +281,10 @@
         </div>
         <div class="panel-body">
           <ul class="scope-list limits">
-            <li><strong>Recovery &amp; removal arcs</strong>: Asynchronous clear/preset recovery and removal checks are recognized in the graph and refused as <code class="mono">StaError::Sequential</code> rather than silently skipped.</li>
+            <li><strong>Recovery &amp; removal checks</strong>: The recovery and removal checks of an asynchronous reset are timed like setup and hold checks, on the clock edge the <code class="mono">timing_type</code> names; a data edge whose check states no constraint table has no check. Propagation through a <code class="mono">clear</code> or <code class="mono">preset</code> arc from the reset pin to Q, clock-gating checks and pulse-width checks are not analyzed.</li>
             <li><strong>SDC timing exceptions</strong>: <code class="mono">set_false_path</code>, <code class="mono">set_multicycle_path</code>, <code class="mono">set_max_delay</code>, and <code class="mono">set_min_delay</code> parse into <code class="mono">chronos::sdc::Constraints</code> and return <code class="mono">SdcConversionError::TimingException</code> until graph exception pruning lands.</li>
             <li><strong>Wire slew degradation</strong>: SPEF nets add extracted wire + coupling capacitance to driver NLDM lookups and Elmore flight time to each receiver pin, while passing driver transition slew unchanged along the wire.</li>
-            <li><strong>Differential testing</strong>: Every committed fixture (<code class="mono">inv_chain</code>, <code class="mono">comb_mux_adder</code>, <code class="mono">reg_to_reg</code>, <code class="mono">rc_pipeline</code>) is verified against hand-derived golden reports and external black-box oracle runs.</li>
+            <li><strong>Differential testing</strong>: Every committed fixture (<code class="mono">inv_chain</code>, <code class="mono">comb_mux_adder</code>, <code class="mono">reg_to_reg</code>, <code class="mono">async_reset</code>, <code class="mono">rc_pipeline</code>) is verified against hand-derived golden reports and external black-box oracle runs.</li>
           </ul>
         </div>
       </div>

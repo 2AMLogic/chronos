@@ -904,13 +904,7 @@ fn format_response(
                 Analysis::Min => "min",
             },
         );
-        j.field_str(
-            "check_type",
-            match p.analysis {
-                Analysis::Max => "setup",
-                Analysis::Min => "hold",
-            },
-        );
+        j.field_str("check_type", check_type(p));
         j.field_str("startpoint", &p.startpoint);
         j.field_str("endpoint", &p.endpoint);
         j.field_str("clock", &p.clock);
@@ -930,6 +924,8 @@ fn format_response(
                 Adjustment::OutputDelay(_) => ("output_delay", "output external delay"),
                 Adjustment::Setup(_) => ("setup", "library setup time"),
                 Adjustment::Hold(_) => ("hold", "library hold time"),
+                Adjustment::Recovery(_) => ("recovery", "library recovery time"),
+                Adjustment::Removal(_) => ("removal", "library removal time"),
             };
             j.begin_obj();
             j.field_str("kind", kind);
@@ -1052,6 +1048,21 @@ fn format_response(
     j.end_obj(); // graph
     j.end_obj(); // root
     j.finish()
+}
+
+/// The check a path ends with, as its adjustment names it. A path to an
+/// output port, which has no check, keeps the one of its analysis.
+fn check_type(path: &Path) -> &'static str {
+    match path.adjustments.first() {
+        Some(Adjustment::Setup(_)) => "setup",
+        Some(Adjustment::Hold(_)) => "hold",
+        Some(Adjustment::Recovery(_)) => "recovery",
+        Some(Adjustment::Removal(_)) => "removal",
+        _ => match path.analysis {
+            Analysis::Max => "setup",
+            Analysis::Min => "hold",
+        },
+    }
 }
 
 fn write_stage(j: &mut JsonWriter, s: &EnrichedStage) {
@@ -1571,6 +1582,41 @@ mod tests {
         assert!(json.contains("\"wns_ps\":-8.135"), "{json}");
         assert!(json.contains("\"wire_delay_ps\":7.75"), "{json}");
         assert!(json.contains("\"wire_delay_ps\":7.5"), "{json}");
+    }
+
+    #[test]
+    fn preset_async_reset_emits_its_recovery_and_removal_checks() {
+        let req = build_payload(
+            "async_reset",
+            None,
+            include_str!("../../fixtures/async_reset/async_reset.v"),
+            include_str!("../../fixtures/async_reset/async_reset.sdc"),
+            "",
+        );
+        let json = run_sta_json(&req).expect("async_reset STA succeeds");
+        JsonValidator::validate(&json).expect("valid RFC 8259 JSON");
+        assert!(json.contains("\"design\":\"async_reset\""), "{json}");
+        assert!(json.contains("\"status\":\"VIOLATED\""), "{json}");
+        assert!(json.contains("\"wns_ps\":-2.7125"), "{json}");
+        assert!(json.contains("\"tns_ps\":-4.425"), "{json}");
+        // Each check of the reset pin is reported under its own name.
+        assert!(
+            json.contains("\"check_type\":\"recovery\"")
+                && json.contains("\"label\":\"library recovery time\"")
+                && json.contains("\"delay_ps\":-13.0125"),
+            "{json}"
+        );
+        assert!(
+            json.contains("\"check_type\":\"removal\"")
+                && json.contains("\"label\":\"library removal time\"")
+                && json.contains("\"delay_ps\":6.4125"),
+            "{json}"
+        );
+        // The other paths keep the check of their analysis.
+        assert!(
+            json.contains("\"check_type\":\"setup\"") && json.contains("\"check_type\":\"hold\""),
+            "{json}"
+        );
     }
 
     #[test]

@@ -323,8 +323,18 @@ fn an_ideal_clock_ignores_the_wire_delay_of_its_network() {
     let lumped = analyze(&netlist, &graph, &lumped).unwrap();
 
     // Every pin of the clock network sees the edge as the waveform states
-    // it, so the wire changes nothing at all.
-    assert_eq!(wired, lumped);
+    // it, so the wire changes no path, and the load it puts on the buffer
+    // is the lumped one. A back-annotation still states the wire.
+    assert_eq!(wired.paths, lumped.paths);
+    assert_eq!(wired.annotations.cells, lumped.annotations.cells);
+    let delays: Vec<f64> = wired
+        .annotations
+        .wires
+        .iter()
+        .map(|wire| wire.delay)
+        .collect();
+    assert_eq!(delays, [2.5, 7.0]);
+    assert!(lumped.annotations.wires.is_empty());
     let setup = path(&wired, "ff2/D", Analysis::Max);
     near(point(setup, "ff1/CK").arrival, 0.0);
     near(point(setup, "ff1/CK").delay, 0.0);

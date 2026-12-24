@@ -1,0 +1,41 @@
+(DELAYFILE
+ (SDFVERSION "3.0")
+ (DESIGN "async_reset")
+ (DIVIDER /)
+ (TIMESCALE 1ps)
+ (CELL
+  (CELLTYPE "BUF")
+  (INSTANCE ckbuf)
+  (DELAY
+   (ABSOLUTE
+    (IOPATH A Z (22.700000::22.700000) (22.700000::22.700000))
+   )
+  )
+ )
+ (CELL
+  (CELLTYPE "BUF")
+  (INSTANCE rnbuf)
+  (DELAY
+   (ABSOLUTE
+    (IOPATH A Z (22.400000::22.400000) (22.400000::22.400000))
+   )
+  )
+ )
+ (CELL
+  (CELLTYPE "DFFRN")
+  (INSTANCE ff1)
+  (DELAY
+   (ABSOLUTE
+    (IOPATH CK Q (37.075000::37.075000) (34.075000::34.075000))
+   )
+  )
+  (TIMINGCHECK
+    (SETUP (posedge D) (posedge CK) (13.000000::13.000000))
+    (SETUP (negedge D) (posedge CK) (10.000000::10.000000))
+    (HOLD (posedge D) (posedge CK) (5.000000::5.000000))
+    (HOLD (negedge D) (posedge CK) (4.000000::4.000000))
+    (RECOVERY (posedge RN) (posedge CK) (13.012500::13.012500))
+    (REMOVAL (negedge RN) (posedge CK) (6.412500::6.412500))
+  )
+ )
+)

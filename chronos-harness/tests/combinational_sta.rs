@@ -14,20 +14,19 @@ use chronos::graph::build;
 use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse};
 use chronos::sdc;
-use chronos::sta::{self, Analysis, Path, TimingConstraints, TimingResult};
-use chronos_harness::compare::{compare, Tolerance};
+use chronos::sta::{self, Adjustment, Analysis, Path, TimingConstraints, TimingResult, Transition};
+use chronos_harness::compare::{compare, Difference, Differences, Tolerance};
 use chronos_harness::fixtures::{self, Fixture};
 use chronos_harness::opensta::{parse_report, OpenSta, StaRun};
-use chronos_harness::report::TimingReport;
+use chronos_harness::report::{self, TimingReport};
 
 type R<T> = Result<T, Box<dyn Error>>;
 
 /// The last of the four decimals the oracle prints, in ps and in fF.
 const TOLERANCE: Tolerance = Tolerance { ps: 1e-4, ff: 1e-4 };
 
-fn library() -> R<Library> {
-    let source = std::fs::read_to_string(fixtures::cells())?;
-    Ok(Library::from_ast(&parse_library(&source)?)?)
+fn library(source: &str) -> R<Library> {
+    Ok(Library::from_ast(&parse_library(source)?)?)
 }
 
 fn golden(fixture: &Fixture) -> R<TimingReport> {
@@ -39,15 +38,23 @@ fn golden(fixture: &Fixture) -> R<TimingReport> {
 /// The analysis of `fixture` under the constraints of its `.sdc`, and the
 /// report made of it.
 fn analyze(fixture: &Fixture) -> R<(TimingResult, TimingReport)> {
-    let library = library()?;
+    analyze_with(
+        fixture,
+        &library(&std::fs::read_to_string(fixtures::cells())?)?,
+    )
+}
+
+/// The analysis of `fixture` under the constraints of its `.sdc`, with
+/// `library` in place of the shared cell library, and the report made of it.
+fn analyze_with(fixture: &Fixture, library: &Library) -> R<(TimingResult, TimingReport)> {
     let source = std::fs::read_to_string(fixture.verilog())?;
     let design = parse(&source)?;
     let module = design
         .module(fixture.top())
         .ok_or("the fixture is missing its module")?;
-    let netlist = link(module, &library)?;
+    let netlist = link(module, library)?;
     let source = std::fs::read_to_string(fixture.sdc())?;
-    let parsed = sdc::parse(&source, &netlist, &library)?;
+    let parsed = sdc::parse(&source, &netlist, library)?;
     let constraints = TimingConstraints::try_from(&parsed)?;
     let graph = build(&netlist)?;
     let result = sta::analyze(&netlist, &graph, &constraints)?;
@@ -359,6 +366,102 @@ fn false_reconverge_matches_its_golden_report() -> R<()> {
     Ok(())
 }
 
+#[test]
+fn async_reset_matches_its_golden_report() -> R<()> {
+    let fixture = &fixtures::ALL[3];
+    let (result, report) = analyze(fixture)?;
+
+    assert_eq!(result.paths.len(), 6, "one path per endpoint and analysis");
+    near(result.worst_negative_slack(), -2.7125);
+    near(result.total_negative_slack(), -4.425);
+    endpoint(
+        &result,
+        "dout",
+        Analysis::Max,
+        "clk",
+        "ff1",
+        [59.775, 90.0, 30.225],
+    );
+    endpoint(
+        &result,
+        "dout",
+        Analysis::Min,
+        "clk",
+        "ff1",
+        [56.775, -20.0, 76.775],
+    );
+    endpoint(
+        &result,
+        "ff1/D",
+        Analysis::Max,
+        "clk",
+        "din",
+        [50.0, 109.7, 59.7],
+    );
+    endpoint(
+        &result,
+        "ff1/D",
+        Analysis::Min,
+        "clk",
+        "din",
+        [50.0, 27.7, 22.3],
+    );
+    // The recovery and the removal check of the reset pin both fail.
+    endpoint(
+        &result,
+        "ff1/RN",
+        Analysis::Max,
+        "clk",
+        "rn",
+        [112.4, 109.6875, -2.7125],
+    );
+    endpoint(
+        &result,
+        "ff1/RN",
+        Analysis::Min,
+        "clk",
+        "rn",
+        [27.4, 29.1125, -1.7125],
+    );
+
+    // Recovery times the rising edge of rn, which ends the reset, against
+    // the clock edge a period later; removal its falling edge, which begins
+    // the reset, against the clock edge itself.
+    let reset = ["rn", "rnbuf/A", "rnbuf/Z", "ff1/RN"];
+    let capture = ["clk", "ckbuf/A", "ckbuf/Z", "ff1/CK"];
+    let recovery = path(&result, "ff1/RN", Analysis::Max);
+    assert_eq!(route(recovery), reset);
+    assert_eq!(capture_route(recovery), capture);
+    assert_eq!(
+        recovery.points.last().map(|point| point.transition),
+        Some(Transition::Rise)
+    );
+    near(recovery.capture, 122.7);
+    assert!(matches!(
+        recovery.adjustments.as_slice(),
+        [Adjustment::Recovery(_)]
+    ));
+    near(recovery.adjustments[0].signed(), -13.0125);
+    let removal = path(&result, "ff1/RN", Analysis::Min);
+    assert_eq!(route(removal), reset);
+    assert_eq!(capture_route(removal), capture);
+    assert_eq!(
+        removal.points.last().map(|point| point.transition),
+        Some(Transition::Fall)
+    );
+    near(removal.capture, 22.7);
+    assert!(matches!(
+        removal.adjustments.as_slice(),
+        [Adjustment::Removal(_)]
+    ));
+    near(removal.adjustments[0].signed(), 6.4125);
+
+    report.validate()?;
+    let differences = compare(&report, &golden(fixture)?, TOLERANCE);
+    assert!(differences.is_empty(), "{}", differences);
+    Ok(())
+}
+
 /// The pins along the capture clock network of `path`.
 fn capture_route(path: &Path) -> Vec<String> {
     path.capture_points
@@ -403,6 +506,88 @@ fn the_fixtures_match_the_captured_oracle_reports() -> R<()> {
             parse_report(&captured(fixture)?).unwrap_or_else(|e| panic!("{}: {e}", fixture.name));
         differential(fixture, &report)?;
     }
+    Ok(())
+}
+
+/// The field each difference of `differences` names.
+fn fields(differences: &Differences) -> Vec<&str> {
+    differences
+        .iter()
+        .map(|difference| match difference {
+            Difference::Number { field, .. } | Difference::Name { field, .. } => field.as_str(),
+            Difference::Only { item, .. } => item.as_str(),
+        })
+        .collect()
+}
+
+#[test]
+fn swapping_the_recovery_and_removal_tables_fails_the_captured_report() -> R<()> {
+    let fixture = &fixtures::ALL[3];
+    let oracle = parse_report(&captured(fixture)?)?;
+    oracle.validate()?;
+
+    // The cell states one table on each check of RN. Given to the other
+    // check, each makes the analysis disagree with the oracle on that check
+    // alone: the paths to dout and ff1/D are not touched.
+    let source = std::fs::read_to_string(fixtures::cells())?;
+    let (recovery, removal) = (
+        r#""10.25, 19.25", "12.50, 21.50""#,
+        r#""4.75, 9.25", "7.00, 11.50""#,
+    );
+    assert_eq!(source.matches(recovery).count(), 1);
+    assert_eq!(source.matches(removal).count(), 1);
+    let swapped = source
+        .replace(recovery, "swapped")
+        .replace(removal, recovery)
+        .replace("swapped", removal);
+    assert_ne!(swapped, source);
+    let (_, native) = analyze_with(fixture, &library(&swapped)?)?;
+    native.validate()?;
+
+    let differences = compare(&native, &oracle, TOLERANCE);
+    assert!(!differences.is_empty(), "the swapped tables were not read");
+    for field in fields(&differences) {
+        let reset_check = field.starts_with("endpoint ff1/RN") || field.starts_with("path ff1/RN");
+        let total = field.ends_with("_negative_slack_ps");
+        assert!(
+            reset_check || total,
+            "a path the tables of RN take no part in differs: {field}"
+        );
+    }
+    // What the swapped tables give: a recovery time of 4 + 0.10 * 16 +
+    // 0.05 * 16.25 = 6.4125 ps, which the release of rn at 112.4 ps meets,
+    // and a removal time of 13.0125 ps, which its assertion at 27.4 ps fails
+    // by more than the committed table makes it.
+    let swapped_check = |endpoint: &str, analysis: report::Analysis| {
+        native
+            .paths
+            .iter()
+            .find(|path| path.endpoint == endpoint && path.analysis == analysis)
+            .unwrap_or_else(|| panic!("no {analysis} path to {endpoint}"))
+    };
+    near(
+        swapped_check("ff1/RN", report::Analysis::Max).required_ps,
+        116.2875,
+    );
+    near(
+        swapped_check("ff1/RN", report::Analysis::Max).slack_ps,
+        3.8875,
+    );
+    near(
+        swapped_check("ff1/RN", report::Analysis::Min).required_ps,
+        35.7125,
+    );
+    near(
+        swapped_check("ff1/RN", report::Analysis::Min).slack_ps,
+        -8.3125,
+    );
+    near(native.worst_negative_slack_ps, -8.3125);
+    near(native.total_negative_slack_ps, -8.3125);
+
+    // The same comparison with the library as it is committed.
+    let (_, native) = analyze_with(fixture, &library(&source)?)?;
+    let differences = compare(&native, &oracle, TOLERANCE);
+    assert!(differences.is_empty(), "{differences}");
     Ok(())
 }
 
