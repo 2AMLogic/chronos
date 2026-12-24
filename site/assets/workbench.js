@@ -1268,22 +1268,22 @@ function renderTimingGraphSvg(resp) {
     cols[c].forEach((b, idx) => blockRankY.set(b.key, idx));
   }
 
-  // 4. Assign pixel geometry.
-  const marginX = 24;
-  const marginY = 38;
-  const colGap = maxCol >= 6 ? 142 : 162;
-  const rowGap = 36;
+  // 4. Assign pixel geometry with generous inter-stage wiring channels.
+  const marginX = 26;
+  const marginY = 44;
+  const colGap = maxCol >= 6 ? 218 : 234;
+  const rowGap = 42;
 
   for (const b of blocks) {
     if (b.kind === "cell") {
       const pinRows = Math.max(b.inPins.length, b.outPins.length, 1);
-      b.width = 104;
+      b.width = 114;
       b.headerH = 22;
-      b.height = b.headerH + Math.max(pinRows * 22 + 10, 38);
+      b.height = b.headerH + Math.max(pinRows * 24 + 12, 42);
     } else {
-      b.width = 78;
+      b.width = 82;
       b.headerH = 0;
-      b.height = 34;
+      b.height = 36;
     }
   }
 
@@ -1296,20 +1296,20 @@ function renderTimingGraphSvg(resp) {
     return h;
   });
 
-  const svgWidth = Math.max(720, marginX * 2 + maxCol * colGap + 112);
-  const svgHeight = Math.max(290, marginY * 2 + maxColHeight + 48);
-  dom.svg.setAttribute("viewBox", `0 0 ${svgWidth} ${svgHeight}`);
-
   const pinCoords = new Map(); // vertexId => { x, y }
-  const usableTop = Math.max(38, Math.round((svgHeight - maxColHeight) / 2));
+  const usableTop = 46;
+  let maxVisualBottom = 0;
 
   cols.forEach((colBlocks, cIdx) => {
     const xBase = marginX + cIdx * colGap;
     let yCursor = usableTop + Math.max(0, (maxColHeight - colHeights[cIdx]) * 0.45);
     for (const b of colBlocks) {
-      b.x = b.kind === "input" ? xBase + 14 : xBase;
+      b.x = b.kind === "input" ? xBase + 10 : xBase;
       b.y = Math.round(yCursor);
       yCursor += b.height + rowGap;
+
+      const visBottom = b.y + b.height + (b.kind === "cell" ? 26 : 8);
+      if (visBottom > maxVisualBottom) maxVisualBottom = visBottom;
 
       if (b.kind === "cell") {
         const bodyH = b.height - b.headerH;
@@ -1329,7 +1329,325 @@ function renderTimingGraphSvg(resp) {
     }
   });
 
-  // 5. Assemble SVG layers: defs -> reticle -> background nets -> capture nets -> critical nets -> cell boxes -> internal arcs -> active delay pills.
+  const svgWidth = Math.max(760, marginX * 2 + maxCol * colGap + 124);
+
+  // 5. Assemble SVG layers: defs -> reticle -> background nets -> capture nets -> critical nets -> cell boxes -> internal arcs -> foreground pin labels -> active delay pills.
+  const bgWires = [];
+  const captureWires = [];
+  const activeWires = [];
+  const delayBadges = [];
+  let lowerBusCount = 0;
+  let maxBusBottom = maxVisualBottom;
+
+  for (const e of edges) {
+    if (e.kind !== "net") continue;
+    const p1 = pinCoords.get(e.from);
+    const p2 = pinCoords.get(e.to);
+    if (!p1 || !p2) continue;
+
+    const fb = vertexBlock.get(e.from);
+    const tb = vertexBlock.get(e.to);
+    const spanCols = fb && tb ? Math.abs(tb.col - fb.col) : 1;
+    const key = `${e.from}->${e.to}`;
+
+    const onData = activeDataEdges.has(key);
+    const onLaunch = activeLaunchEdges.has(key);
+    const onCapt = activeCaptureEdges.has(key);
+
+    // Route multi-column clock / capture-clock trunks cleanly via an orthogonal rounded bus channel below all cells & NLDM badges.
+    const useLowerClockBus =
+      spanCols >= 2 && p2.x > p1.x + 60 && (onCapt || (fb && fb.isClockSourceOrBuf));
+
+    let dPath;
+    let badgeX;
+    let badgeY;
+
+    if (useLowerClockBus) {
+      const trunkY = Math.max(maxVisualBottom + 20, Math.max(p1.y, p2.y) + 28) + lowerBusCount * 22;
+      lowerBusCount += 1;
+      if (trunkY + 18 > maxBusBottom) maxBusBottom = trunkY + 18;
+
+      const xDrop = p1.x + 24;
+      const xRise = p2.x - 26;
+      const r = 10;
+      dPath = [
+        `M ${p1.x} ${p1.y}`,
+        `L ${xDrop - r} ${p1.y}`,
+        `Q ${xDrop} ${p1.y} ${xDrop} ${p1.y + r}`,
+        `L ${xDrop} ${trunkY - r}`,
+        `Q ${xDrop} ${trunkY} ${xDrop + r} ${trunkY}`,
+        `L ${xRise - r} ${trunkY}`,
+        `Q ${xRise} ${trunkY} ${xRise} ${trunkY - r}`,
+        `L ${xRise} ${p2.y + r}`,
+        `Q ${xRise} ${p2.y} ${xRise + r} ${p2.y}`,
+        `L ${p2.x} ${p2.y}`
+      ].join(" ");
+      badgeX = Math.round((xDrop + xRise) / 2);
+      badgeY = trunkY + 3;
+    } else {
+      const isLowOrigin = p1.y > usableTop + maxColHeight * 0.62;
+      const bendY = spanCols >= 2 ? (isLowOrigin ? 38 : -36) : 0;
+      const dx = Math.max(36, Math.abs(p2.x - p1.x) * 0.42);
+      const cy1 = p1.y + bendY;
+      const cy2 = p2.y + bendY;
+      dPath = `M ${p1.x} ${p1.y} C ${p1.x + dx} ${cy1}, ${p2.x - dx} ${cy2}, ${p2.x} ${p2.y}`;
+      const midX = Math.round((p1.x + p2.x) / 2);
+      const midY = Math.round(0.125 * p1.y + 0.375 * cy1 + 0.375 * cy2 + 0.125 * p2.y);
+      badgeX = midX;
+      badgeY = midY - 9;
+    }
+
+    if (onData || onLaunch) {
+      const delayVal = onData ? activeDataEdges.get(key) : activeLaunchEdges.get(key);
+      const dash = onLaunch ? ' stroke-dasharray="6 3"' : "";
+      activeWires.push(
+        `<path d="${dPath}" fill="none" stroke="${activeMainColor}" stroke-width="2.4"${dash} marker-end="url(#arrow-crit)" />`
+      );
+      if (delayVal > 0.001 || e.has_spef) {
+        const txt = delayVal > 0.001 ? `+${fmtPs(delayVal)}ps RC` : `${e.net_name} RC`;
+        delayBadges.push({ x: badgeX, y: badgeY, text: txt, color: activeMainColor, kind: "wire" });
+      }
+    } else if (onCapt) {
+      const delayVal = activeCaptureEdges.get(key);
+      captureWires.push(
+        `<path d="${dPath}" fill="none" stroke="#3ee0e8" stroke-width="1.7" stroke-dasharray="4 3" marker-end="url(#arrow-cyan)" />`
+      );
+      if (delayVal > 0.001) {
+        delayBadges.push({
+          x: badgeX,
+          y: useLowerClockBus ? badgeY : badgeY + 20,
+          text: `+${fmtPs(delayVal)}ps clk RC`,
+          color: "#3ee0e8",
+          kind: "wire"
+        });
+      }
+    } else {
+      const dash = e.has_spef ? ' stroke-dasharray="3 3"' : "";
+      bgWires.push(
+        `<path d="${dPath}" fill="none" stroke="#232a36" stroke-width="1.25"${dash} marker-end="url(#arrow-dim)" />`
+      );
+    }
+  }
+
+  const blockParts = [];
+
+  // Render Blocks (Cells + I/O Ports), shortened clear internal arcs, and foreground pin labels.
+  for (const b of blocks) {
+    const hasCritData = b.allNodes.some((n) => activeDataVertices.has(n.id));
+    const hasCritLaunch = b.allNodes.some((n) => activeLaunchVertices.has(n.id));
+    const hasCapt = b.allNodes.some((n) => activeCaptureVertices.has(n.id));
+    const isSelected = state.selectedBlockKey === b.key;
+
+    let borderColor = "#232a36";
+    let borderW = "1.2";
+    if (hasCritData || hasCritLaunch) {
+      borderColor = activeMainColor;
+      borderW = "1.9";
+    } else if (hasCapt) {
+      borderColor = "#2aa8b0";
+      borderW = "1.5";
+    }
+    if (isSelected) {
+      borderW = "2.3";
+    }
+
+    blockParts.push(`<g class="svg-node-group" data-block-key="${escapeXml(b.key)}">`);
+
+    if (b.kind === "cell") {
+      blockParts.push(
+        `<rect x="${b.x}" y="${b.y}" width="${b.width}" height="${b.height}" rx="2" fill="#10141b" stroke="${borderColor}" stroke-width="${borderW}" />`
+      );
+      blockParts.push(
+        `<rect x="${b.x + 1}" y="${b.y + 1}" width="${b.width - 2}" height="${b.headerH}" fill="#161b24" />`
+      );
+      blockParts.push(
+        `<line x1="${b.x}" y1="${b.y + b.headerH}" x2="${b.x + b.width}" y2="${b.y + b.headerH}" stroke="${borderColor}" stroke-width="1" />`
+      );
+      blockParts.push(
+        `<text x="${b.x + 7}" y="${b.y + 15}" fill="#c6cdd6" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">${escapeXml(b.title)}</text>`
+      );
+      blockParts.push(
+        `<text x="${b.x + b.width - 7}" y="${b.y + 15}" text-anchor="end" fill="#ffa028" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">${escapeXml(b.subtitle)}</text>`
+      );
+
+      // Internal timing arcs shortened past left/right pin label bounding boxes so zero lines strike through pin names.
+      for (const e of edges) {
+        if (e.kind !== "arc") continue;
+        if (vertexBlock.get(e.from) !== b || vertexBlock.get(e.to) !== b) continue;
+        const p1 = pinCoords.get(e.from);
+        const p2 = pinCoords.get(e.to);
+        if (!p1 || !p2) continue;
+        const fromNode = nodes[e.from];
+        const toNode = nodes[e.to];
+        const fromPinW = ((fromNode && fromNode.pin) ? fromNode.pin.length : 1) * 6.2;
+        const toPinW = ((toNode && toNode.pin) ? toNode.pin.length : 1) * 6.2;
+        const xStart = p1.x + (fromNode && fromNode.is_clock ? 11 : 9) + fromPinW + 5;
+        const xEnd = p2.x - (9 + toPinW + 5);
+        const xMid = (xStart + xEnd) * 0.5;
+        const arcPath = `M ${xStart.toFixed(1)} ${p1.y} C ${xMid.toFixed(1)} ${p1.y}, ${xMid.toFixed(1)} ${p2.y}, ${xEnd.toFixed(1)} ${p2.y}`;
+
+        const key = `${e.from}->${e.to}`;
+        const onData = activeDataEdges.has(key);
+        const onLaunch = activeLaunchEdges.has(key);
+        const onCapt = activeCaptureEdges.has(key);
+
+        if (onData || onLaunch) {
+          const dVal = onData ? activeDataEdges.get(key) : activeLaunchEdges.get(key);
+          blockParts.push(
+            `<path d="${arcPath}" fill="none" stroke="${activeMainColor}" stroke-width="2" />`
+          );
+          if (dVal > 0.001) {
+            delayBadges.push({
+              x: Math.round(b.x + b.width / 2),
+              y: b.y + b.height + 15,
+              text: `+${fmtPs(dVal)}ps NLDM`,
+              color: activeMainColor,
+              kind: "cell"
+            });
+          }
+        } else if (onCapt) {
+          blockParts.push(
+            `<path d="${arcPath}" fill="none" stroke="#3ee0e8" stroke-width="1.5" stroke-dasharray="3 2" />`
+          );
+        } else {
+          blockParts.push(
+            `<path d="${arcPath}" fill="none" stroke="#232a36" stroke-width="1" />`
+          );
+        }
+      }
+
+      // Pin pads
+      for (const p of b.inPins) {
+        const pt = pinCoords.get(p.id);
+        const active =
+          activeDataVertices.has(p.id) || activeLaunchVertices.has(p.id)
+            ? activeMainColor
+            : activeCaptureVertices.has(p.id)
+            ? "#3ee0e8"
+            : "#8d97a5";
+        if (p.is_clock) {
+          blockParts.push(
+            `<polygon points="${pt.x},${pt.y - 4} ${pt.x + 6},${pt.y} ${pt.x},${pt.y + 4}" fill="none" stroke="${active}" stroke-width="1.2" />`
+          );
+        } else {
+          blockParts.push(
+            `<rect x="${pt.x - 3}" y="${pt.y - 3}" width="6" height="6" fill="${active}" />`
+          );
+        }
+      }
+
+      for (const p of b.outPins) {
+        const pt = pinCoords.get(p.id);
+        const active =
+          activeDataVertices.has(p.id) || activeLaunchVertices.has(p.id)
+            ? activeMainColor
+            : activeCaptureVertices.has(p.id)
+            ? "#3ee0e8"
+            : "#8d97a5";
+        blockParts.push(
+          `<rect x="${pt.x - 3}" y="${pt.y - 3}" width="6" height="6" fill="${active}" />`
+        );
+      }
+
+      // Foreground pin labels with halo stroke so internal arcs never bleed through text
+      blockParts.push(
+        `<g paint-order="stroke" stroke="#10141b" stroke-width="3.5" stroke-linejoin="round" style="paint-order: stroke fill;">`
+      );
+      for (const p of b.inPins) {
+        const pt = pinCoords.get(p.id);
+        const active =
+          activeDataVertices.has(p.id) || activeLaunchVertices.has(p.id)
+            ? activeMainColor
+            : activeCaptureVertices.has(p.id)
+            ? "#3ee0e8"
+            : "#8d97a5";
+        const lx = p.is_clock ? pt.x + 9 : pt.x + 7;
+        blockParts.push(
+          `<text x="${lx}" y="${pt.y + 3.5}" fill="${active}" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">${escapeXml(p.pin)}</text>`
+        );
+      }
+      for (const p of b.outPins) {
+        const pt = pinCoords.get(p.id);
+        const active =
+          activeDataVertices.has(p.id) || activeLaunchVertices.has(p.id)
+            ? activeMainColor
+            : activeCaptureVertices.has(p.id)
+            ? "#3ee0e8"
+            : "#8d97a5";
+        blockParts.push(
+          `<text x="${pt.x - 7}" y="${pt.y + 3.5}" text-anchor="end" fill="${active}" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">${escapeXml(p.pin)}</text>`
+        );
+      }
+      blockParts.push(`</g>`);
+    } else {
+      // Input or Output Port Block
+      blockParts.push(
+        `<rect x="${b.x}" y="${b.y}" width="${b.width}" height="${b.height}" rx="2" fill="#161b24" stroke="${borderColor}" stroke-width="${borderW}" />`
+      );
+      blockParts.push(
+        `<text x="${b.x + 8}" y="${b.y + 15}" fill="#c6cdd6" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">${escapeXml(b.title)}</text>`
+      );
+      const subColor = b.isClockSourceOrBuf ? "#3ee0e8" : "#8d97a5";
+      blockParts.push(
+        `<text x="${b.x + 8}" y="${b.y + 28}" fill="${subColor}" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">${escapeXml(b.subtitle)}</text>`
+      );
+      const pinNode = b.kind === "input" ? b.outPins[0] : b.inPins[0];
+      const pt = pinCoords.get(pinNode.id);
+      const padColor =
+        activeDataVertices.has(pinNode.id) || activeLaunchVertices.has(pinNode.id)
+          ? activeMainColor
+          : activeCaptureVertices.has(pinNode.id)
+          ? "#3ee0e8"
+          : "#8d97a5";
+      blockParts.push(`<rect x="${pt.x - 3}" y="${pt.y - 3}" width="6" height="6" fill="${padColor}" />`);
+    }
+
+    blockParts.push("</g>");
+  }
+
+  // Ensure wire delay pills never touch gate borders or other delay pills.
+  const placedBadgeRects = [];
+  const blockRects = blocks.map((b) => ({
+    x0: b.x - 4,
+    y0: b.y - 4,
+    x1: b.x + b.width + 4,
+    y1: b.y + b.height + 4
+  }));
+
+  function rectsOverlap(a, c) {
+    return a.x0 < c.x1 && a.x1 > c.x0 && a.y0 < c.y1 && a.y1 > c.y0;
+  }
+
+  // Place cell NLDM badges first, then wire RC badges with collision nudging if needed.
+  delayBadges.sort((a, c) => (a.kind === c.kind ? 0 : a.kind === "cell" ? -1 : 1));
+  for (const badge of delayBadges) {
+    badge.w = Math.round(Math.max(54, badge.text.length * 6.4 + 10));
+    const halfW = badge.w / 2;
+    if (badge.kind === "wire") {
+      const candidates = [0, -10, 14, -20, 24, -30, 34];
+      for (const dy of candidates) {
+        const testY = badge.y + dy;
+        const box = { x0: badge.x - halfW - 2, y0: testY - 12, x1: badge.x + halfW + 2, y1: testY + 6 };
+        const hitBlock = blockRects.some((br) => rectsOverlap(box, br));
+        const hitBadge = placedBadgeRects.some((pr) => rectsOverlap(box, pr));
+        if (!hitBlock && !hitBadge) {
+          badge.y = testY;
+          break;
+        }
+      }
+    }
+    placedBadgeRects.push({
+      x0: badge.x - halfW - 2,
+      y0: badge.y - 12,
+      x1: badge.x + halfW + 2,
+      y1: badge.y + 6
+    });
+    if (badge.y + 12 > maxBusBottom) maxBusBottom = badge.y + 12;
+  }
+
+  const svgHeight = Math.max(300, Math.round(maxBusBottom + 20));
+  dom.svg.setAttribute("viewBox", `0 0 ${svgWidth} ${svgHeight}`);
+
   const parts = [];
   parts.push(`
     <defs>
@@ -1357,226 +1675,16 @@ function renderTimingGraphSvg(resp) {
     </text>
   `);
 
-  const bgWires = [];
-  const captureWires = [];
-  const activeWires = [];
-  const delayBadges = [];
-
-  for (const e of edges) {
-    if (e.kind !== "net") continue;
-    const p1 = pinCoords.get(e.from);
-    const p2 = pinCoords.get(e.to);
-    if (!p1 || !p2) continue;
-
-    const fb = vertexBlock.get(e.from);
-    const tb = vertexBlock.get(e.to);
-    const spanCols = fb && tb ? Math.abs(tb.col - fb.col) : 1;
-    const bendY =
-      spanCols >= 2 ? (fb && fb.isClockSourceOrBuf ? 58 : -34) : 0;
-    const dx = Math.max(32, Math.abs(p2.x - p1.x) * 0.44);
-    const cy1 = p1.y + bendY;
-    const cy2 = p2.y + bendY;
-    const dPath = `M ${p1.x} ${p1.y} C ${p1.x + dx} ${cy1}, ${p2.x - dx} ${cy2}, ${p2.x} ${p2.y}`;
-    const midX = Math.round((p1.x + p2.x) / 2);
-    const midY = Math.round(0.125 * p1.y + 0.375 * cy1 + 0.375 * cy2 + 0.125 * p2.y);
-    const key = `${e.from}->${e.to}`;
-
-    const onData = activeDataEdges.has(key);
-    const onLaunch = activeLaunchEdges.has(key);
-    const onCapt = activeCaptureEdges.has(key);
-
-    if (onData || onLaunch) {
-      const delayVal = onData ? activeDataEdges.get(key) : activeLaunchEdges.get(key);
-      const dash = onLaunch ? ' stroke-dasharray="6 3"' : "";
-      activeWires.push(
-        `<path d="${dPath}" fill="none" stroke="${activeMainColor}" stroke-width="2.4"${dash} marker-end="url(#arrow-crit)" />`
-      );
-      if (delayVal > 0.001 || e.has_spef) {
-        const txt = delayVal > 0.001 ? `+${fmtPs(delayVal)}ps RC` : `${e.net_name} RC`;
-        delayBadges.push({ x: midX, y: midY - 7, text: txt, color: activeMainColor });
-      }
-    } else if (onCapt) {
-      const delayVal = activeCaptureEdges.get(key);
-      captureWires.push(
-        `<path d="${dPath}" fill="none" stroke="#3ee0e8" stroke-width="1.7" stroke-dasharray="4 3" marker-end="url(#arrow-cyan)" />`
-      );
-      if (delayVal > 0.001) {
-        delayBadges.push({ x: midX, y: midY + 11, text: `+${fmtPs(delayVal)}ps clk RC`, color: "#3ee0e8" });
-      }
-    } else {
-      const dash = e.has_spef ? ' stroke-dasharray="3 3"' : "";
-      bgWires.push(
-        `<path d="${dPath}" fill="none" stroke="#232a36" stroke-width="1.25"${dash} marker-end="url(#arrow-dim)" />`
-      );
-    }
-  }
-
   parts.push(bgWires.join(""));
   parts.push(captureWires.join(""));
   parts.push(activeWires.join(""));
-
-  // Render Blocks (Cells + I/O Ports) and internal arcs.
-  for (const b of blocks) {
-    const hasCritData = b.allNodes.some((n) => activeDataVertices.has(n.id));
-    const hasCritLaunch = b.allNodes.some((n) => activeLaunchVertices.has(n.id));
-    const hasCapt = b.allNodes.some((n) => activeCaptureVertices.has(n.id));
-    const isSelected = state.selectedBlockKey === b.key;
-
-    let borderColor = "#232a36";
-    let borderW = "1.2";
-    if (hasCritData || hasCritLaunch) {
-      borderColor = activeMainColor;
-      borderW = "1.9";
-    } else if (hasCapt) {
-      borderColor = "#2aa8b0";
-      borderW = "1.5";
-    }
-    if (isSelected) {
-      borderW = "2.3";
-    }
-
-    parts.push(`<g class="svg-node-group" data-block-key="${escapeXml(b.key)}">`);
-
-    if (b.kind === "cell") {
-      parts.push(
-        `<rect x="${b.x}" y="${b.y}" width="${b.width}" height="${b.height}" rx="2" fill="#10141b" stroke="${borderColor}" stroke-width="${borderW}" />`
-      );
-      parts.push(
-        `<rect x="${b.x + 1}" y="${b.y + 1}" width="${b.width - 2}" height="${b.headerH}" fill="#161b24" />`
-      );
-      parts.push(
-        `<line x1="${b.x}" y1="${b.y + b.headerH}" x2="${b.x + b.width}" y2="${b.y + b.headerH}" stroke="${borderColor}" stroke-width="1" />`
-      );
-      parts.push(
-        `<text x="${b.x + 7}" y="${b.y + 15}" fill="#c6cdd6" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">${escapeXml(b.title)}</text>`
-      );
-      parts.push(
-        `<text x="${b.x + b.width - 7}" y="${b.y + 15}" text-anchor="end" fill="#ffa028" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">${escapeXml(b.subtitle)}</text>`
-      );
-
-      // Internal timing arcs inside this cell
-      for (const e of edges) {
-        if (e.kind !== "arc") continue;
-        if (vertexBlock.get(e.from) !== b || vertexBlock.get(e.to) !== b) continue;
-        const p1 = pinCoords.get(e.from);
-        const p2 = pinCoords.get(e.to);
-        if (!p1 || !p2) continue;
-        const key = `${e.from}->${e.to}`;
-        const onData = activeDataEdges.has(key);
-        const onLaunch = activeLaunchEdges.has(key);
-        const onCapt = activeCaptureEdges.has(key);
-
-        if (onData || onLaunch) {
-          const dVal = onData ? activeDataEdges.get(key) : activeLaunchEdges.get(key);
-          parts.push(
-            `<line x1="${p1.x + 4}" y1="${p1.y}" x2="${p2.x - 4}" y2="${p2.y}" stroke="${activeMainColor}" stroke-width="2" />`
-          );
-          if (dVal > 0.001) {
-            delayBadges.push({
-              x: Math.round(b.x + b.width / 2),
-              y: b.y + b.height + 13,
-              text: `+${fmtPs(dVal)}ps NLDM`,
-              color: activeMainColor
-            });
-          }
-        } else if (onCapt) {
-          parts.push(
-            `<line x1="${p1.x + 4}" y1="${p1.y}" x2="${p2.x - 4}" y2="${p2.y}" stroke="#3ee0e8" stroke-width="1.5" stroke-dasharray="3 2" />`
-          );
-        } else {
-          parts.push(
-            `<line x1="${p1.x + 4}" y1="${p1.y}" x2="${p2.x - 4}" y2="${p2.y}" stroke="#232a36" stroke-width="1" />`
-          );
-        }
-      }
-
-      // Internal setup/hold check markers (CK -> D)
-      for (const chk of checks) {
-        if (chk.instance !== b.title) continue;
-        const pClk = pinCoords.get(chk.clock_vertex);
-        const pPin = pinCoords.get(chk.pin_vertex);
-        if (!pClk || !pPin) continue;
-        const isCheckedEndpoint = activePath && activePath.endpoint === chk.pin;
-        const chkColor = isCheckedEndpoint ? activeMainColor : "#2aa8b0";
-        parts.push(
-          `<path d="M ${pClk.x + 14} ${pClk.y} L ${pPin.x + 14} ${pPin.y}" fill="none" stroke="${chkColor}" stroke-width="1.2" stroke-dasharray="2 2" />`
-        );
-      }
-
-      // Input pin pads & labels
-      for (const p of b.inPins) {
-        const pt = pinCoords.get(p.id);
-        const active =
-          activeDataVertices.has(p.id) || activeLaunchVertices.has(p.id)
-            ? activeMainColor
-            : activeCaptureVertices.has(p.id)
-            ? "#3ee0e8"
-            : "#8d97a5";
-        if (p.is_clock) {
-          parts.push(
-            `<polygon points="${pt.x},${pt.y - 4} ${pt.x + 6},${pt.y} ${pt.x},${pt.y + 4}" fill="none" stroke="${active}" stroke-width="1.2" />`
-          );
-          parts.push(
-            `<text x="${pt.x + 9}" y="${pt.y + 3.5}" fill="${active}" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">${escapeXml(p.pin)}</text>`
-          );
-        } else {
-          parts.push(
-            `<rect x="${pt.x - 3}" y="${pt.y - 3}" width="6" height="6" fill="${active}" />`
-          );
-          parts.push(
-            `<text x="${pt.x + 7}" y="${pt.y + 3.5}" fill="${active}" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">${escapeXml(p.pin)}</text>`
-          );
-        }
-      }
-
-      // Output pin pads & labels
-      for (const p of b.outPins) {
-        const pt = pinCoords.get(p.id);
-        const active =
-          activeDataVertices.has(p.id) || activeLaunchVertices.has(p.id)
-            ? activeMainColor
-            : activeCaptureVertices.has(p.id)
-            ? "#3ee0e8"
-            : "#8d97a5";
-        parts.push(
-          `<rect x="${pt.x - 3}" y="${pt.y - 3}" width="6" height="6" fill="${active}" />`
-        );
-        parts.push(
-          `<text x="${pt.x - 7}" y="${pt.y + 3.5}" text-anchor="end" fill="${active}" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">${escapeXml(p.pin)}</text>`
-        );
-      }
-    } else {
-      // Input or Output Port Block
-      parts.push(
-        `<rect x="${b.x}" y="${b.y}" width="${b.width}" height="${b.height}" rx="2" fill="#161b24" stroke="${borderColor}" stroke-width="${borderW}" />`
-      );
-      parts.push(
-        `<text x="${b.x + 8}" y="${b.y + 14}" fill="#c6cdd6" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">${escapeXml(b.title)}</text>`
-      );
-      const subColor = b.isClockSourceOrBuf ? "#3ee0e8" : "#8d97a5";
-      parts.push(
-        `<text x="${b.x + 8}" y="${b.y + 27}" fill="${subColor}" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">${escapeXml(b.subtitle)}</text>`
-      );
-      const pinNode = b.kind === "input" ? b.outPins[0] : b.inPins[0];
-      const pt = pinCoords.get(pinNode.id);
-      const padColor =
-        activeDataVertices.has(pinNode.id) || activeLaunchVertices.has(pinNode.id)
-          ? activeMainColor
-          : activeCaptureVertices.has(pinNode.id)
-          ? "#3ee0e8"
-          : "#8d97a5";
-      parts.push(`<rect x="${pt.x - 3}" y="${pt.y - 3}" width="6" height="6" fill="${padColor}" />`);
-    }
-
-    parts.push("</g>");
-  }
+  parts.push(blockParts.join(""));
 
   // Render crisp delay callout pills on top of wires.
   for (const b of delayBadges) {
-    const w = Math.max(54, b.text.length * 6.4 + 10);
     parts.push(
       `<g pointer-events="none">
-        <rect x="${Math.round(b.x - w / 2)}" y="${b.y - 10}" width="${Math.round(w)}" height="14" rx="1" fill="#0b0e13" stroke="${b.color}" stroke-width="0.9" />
+        <rect x="${Math.round(b.x - b.w / 2)}" y="${b.y - 10}" width="${b.w}" height="14" rx="1" fill="#0b0e13" stroke="${b.color}" stroke-width="0.9" />
         <text x="${b.x}" y="${b.y}" text-anchor="middle" fill="${b.color}" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700">${escapeXml(b.text)}</text>
       </g>`
     );
