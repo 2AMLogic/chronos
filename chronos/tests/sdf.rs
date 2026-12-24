@@ -10,7 +10,11 @@
 //! A `DFF` launches `Q` from `CK` after `25 + 0.30 s + 0.6 c` to a rising and
 //! `22 + 0.30 s + 0.6 c` to a falling edge, needs `8 + 0.25 d` ps of setup
 //! and `3 + 0.10 d` ps of hold before a rising data edge and `6 + 0.20 d` ps
-//! and `2 + 0.10 d` ps before a falling one, for a data transition `d`.
+//! and `2 + 0.10 d` ps before a falling one, for a data transition `d`. A
+//! `DFFRN` is the same flop with a reset pin that needs
+//! `9 + 0.20 r + 0.05 c` ps of recovery before its rising edge and
+//! `4 + 0.10 r + 0.05 c` ps of removal after its falling one, for a reset
+//! transition `r` and a clock transition `c`.
 
 use std::collections::BTreeMap;
 
@@ -69,6 +73,10 @@ fn fixture<'lib>(
         "reg_to_reg" => (
             include_str!("../../fixtures/reg_to_reg/reg_to_reg.v"),
             include_str!("../../fixtures/reg_to_reg/reg_to_reg.sdc"),
+        ),
+        "async_reset" => (
+            include_str!("../../fixtures/async_reset/async_reset.v"),
+            include_str!("../../fixtures/async_reset/async_reset.sdc"),
         ),
         _ => panic!("no fixture {name}"),
     };
@@ -474,6 +482,64 @@ const MUX_CELLS: &str = r#"
     }
   }
 "#;
+
+#[test]
+fn a_reset_flop_states_its_recovery_and_removal_checks() {
+    let library = stdcells();
+    let (netlist, graph, constraints) = fixture(&library, "async_reset");
+    let timing = analyze(&netlist, &graph, &constraints).unwrap();
+    let file = sdf::write(&netlist, &timing.annotations).unwrap();
+
+    // Each check of the reset pin states the one edge of it whose table the
+    // cell gives, 9 + 0.2 * 16 + 0.05 * 16.25 and 4 + 0.1 * 16 + 0.05 * 16.25,
+    // and the same under both analyses.
+    assert_eq!(
+        file,
+        sdf_file(
+            "async_reset",
+            &format!(
+                "{}{}{}",
+                cell(
+                    "ckbuf",
+                    "BUF",
+                    &delay(&[&format!("(IOPATH A Z {} {})", both(22.7), both(22.7))])
+                ),
+                cell(
+                    "rnbuf",
+                    "BUF",
+                    &delay(&[&format!("(IOPATH A Z {} {})", both(22.4), both(22.4))])
+                ),
+                cell(
+                    "ff1",
+                    "DFFRN",
+                    &format!(
+                        "{}{}",
+                        delay(&[&format!("(IOPATH CK Q {} {})", both(37.075), both(34.075))]),
+                        timingcheck(&[
+                            "(SETUP (posedge D) (posedge CK) (13.000000::13.000000))",
+                            "(SETUP (negedge D) (posedge CK) (10.000000::10.000000))",
+                            "(HOLD (posedge D) (posedge CK) (5.000000::5.000000))",
+                            "(HOLD (negedge D) (posedge CK) (4.000000::4.000000))",
+                            "(RECOVERY (posedge RN) (posedge CK) (13.012500::13.012500))",
+                            "(REMOVAL (negedge RN) (posedge CK) (6.412500::6.412500))",
+                        ])
+                    )
+                )
+            )
+        )
+    );
+    let ff1 = annotations(&netlist, &timing.annotations, "ff1");
+    let recovery = check(&netlist, ff1, "RN", "CK", TimingType::RecoveryRising);
+    near(recovery.rise.min.unwrap(), 13.0125);
+    near(recovery.rise.max.unwrap(), 13.0125);
+    // The rising edge alone ends the reset: the falling one states nothing.
+    assert_eq!(recovery.fall, MinMax::default());
+    let removal = check(&netlist, ff1, "RN", "CK", TimingType::RemovalRising);
+    near(removal.fall.min.unwrap(), 6.4125);
+    near(removal.fall.max.unwrap(), 6.4125);
+    assert_eq!(removal.rise, MinMax::default());
+    arcs_on_paths_agree(&netlist, &timing);
+}
 
 #[test]
 fn a_non_unate_arc_states_the_delay_of_the_arrival_kept_at_its_pin() {
@@ -1032,37 +1098,54 @@ fn an_entry_that_does_not_fit_the_netlist_is_refused() {
         ))
     );
 
-    for (timing_type, name) in [
-        (TimingType::RecoveryRising, "RecoveryRising"),
-        (TimingType::RemovalFalling, "RemovalFalling"),
-    ] {
-        let check = Annotations {
-            cells: vec![CellAnnotations {
-                instance: 0,
-                arcs: Vec::new(),
-                checks: vec![CheckValues {
-                    pin: 1,
-                    related: 0,
-                    timing_type,
-                    rise: MinMax {
-                        min: Some(1.0),
-                        max: None,
-                    },
-                    fall: MinMax::default(),
-                }],
-            }],
-            wires: Vec::new(),
-        };
-        assert_eq!(
-            sdf::write(&netlist, &check),
-            Err(SdfError::Check {
-                instance: "u1".to_owned(),
-                pin: "ZN".to_owned(),
+    // A recovery or a removal check is an entry of its own, for each data
+    // edge that states a value, at the clock edge its type names.
+    let check = |timing_type| Annotations {
+        cells: vec![CellAnnotations {
+            instance: 0,
+            arcs: Vec::new(),
+            checks: vec![CheckValues {
+                pin: 1,
+                related: 0,
                 timing_type,
-            }),
-            "{name}"
+                rise: MinMax {
+                    min: Some(1.0),
+                    max: None,
+                },
+                fall: MinMax::default(),
+            }],
+        }],
+        wires: Vec::new(),
+    };
+    for (timing_type, kind, clock) in [
+        (TimingType::RecoveryRising, "RECOVERY", "posedge"),
+        (TimingType::RecoveryFalling, "RECOVERY", "negedge"),
+        (TimingType::RemovalRising, "REMOVAL", "posedge"),
+        (TimingType::RemovalFalling, "REMOVAL", "negedge"),
+    ] {
+        assert_eq!(
+            sdf::write(&netlist, &check(timing_type)),
+            Ok(sdf_file(
+                "top",
+                &cell(
+                    "u1",
+                    "INV",
+                    &timingcheck(&[&format!("({kind} (posedge ZN) ({clock} A) (1.000000::))")])
+                )
+            )),
+            "{timing_type:?}"
         );
     }
+
+    // Any other check is refused, naming the one it is.
+    assert_eq!(
+        sdf::write(&netlist, &check(TimingType::Clear)),
+        Err(SdfError::Check {
+            instance: "u1".to_owned(),
+            pin: "ZN".to_owned(),
+            timing_type: TimingType::Clear,
+        })
+    );
 
     let wire = |net, driver, load| Annotations {
         cells: Vec::new(),

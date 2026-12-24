@@ -564,7 +564,10 @@ pub fn parse_report(text: &str) -> Result<TimingReport, ParseError> {
     Ok(report)
 }
 
-/// The terms between the capture clock edge and the required time.
+/// The terms between the capture clock edge and the required time: the
+/// `library setup time`, `library hold time`, `library recovery time` or
+/// `library removal time` of a check, the external delay of an output and
+/// the clock uncertainty.
 fn is_adjustment(description: &str) -> bool {
     (description.starts_with("library ") && description.ends_with(" time"))
         || matches!(description, "output external delay" | "clock uncertainty")

@@ -35,6 +35,13 @@
  *   rise_constraint / fall_constraint (ps) = a + b * data_transition (ps)
  *
  * evaluated at index_1 = index_2 = (5, 50) ps.
+ *
+ * The recovery and removal tables of DFFRN are linear in both transitions:
+ *
+ *   rise_constraint / fall_constraint (ps) = a + b * reset_transition (ps)
+ *                                             + c * clock_transition (ps)
+ *
+ * evaluated at index_1 = index_2 = (5, 50) ps as well.
  */
 library ( "chronos_test_stdcells" ) {
   delay_model : "table_lookup";
@@ -410,6 +417,123 @@ library ( "chronos_test_stdcells" ) {
           index_1 ( "5.0, 50.0" );
           index_2 ( "5.0, 50.0" );
           values ( "2.5, 7.0", "2.5, 7.0" );
+        }
+      }
+    }
+    pin ( Q ) {
+      direction : "output";
+      function : "IQ";
+      max_capacitance : 50.0;
+      max_transition : 100.0;
+      timing () {
+        related_pin : "CK";
+        timing_sense : non_unate;
+        timing_type : rising_edge;
+        cell_rise ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "27.1, 38.5", "40.6, 52.0" );
+        }
+        cell_fall ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "24.1, 35.5", "37.6, 49.0" );
+        }
+        rise_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "11.5, 21.0", "20.5, 30.0" );
+        }
+        fall_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "11.5, 21.0", "20.5, 30.0" );
+        }
+      }
+    }
+  }
+
+  /* Positive-edge-triggered D flip-flop with an asynchronous reset.
+   * Q = D sampled on the rising edge of CK; Q is cleared while RN is low.
+   * CK -> Q and the setup and hold checks of D are those of DFF.
+   * The reset pin RN has a recovery and a removal check against the same
+   * rising edge of CK, as the setup and hold checks do. Each states the
+   * table of the one edge of RN that it constrains, the edge that ends the
+   * reset for recovery and the edge that begins it for removal. With rn the
+   * transition at RN and ck the transition at CK:
+   *   recovery_rising (RN relative to CK):
+   *     rise_constraint  = 9 + 0.20 * rn + 0.05 * ck
+   *   removal_rising (RN relative to CK):
+   *     fall_constraint  = 4 + 0.10 * rn + 0.05 * ck
+   * The ff group states that RN clears the flop; no clear arc from RN to Q
+   * is stated.
+   */
+  cell ( DFFRN ) {
+    area : 7.0;
+    ff ( IQ, IQN ) {
+      clocked_on : "CK";
+      next_state : "D";
+      clear : "RN'";
+    }
+    pin ( CK ) {
+      direction : "input";
+      clock : true;
+      capacitance : 1.5;
+      max_transition : 100.0;
+    }
+    pin ( D ) {
+      direction : "input";
+      capacitance : 2.0;
+      max_transition : 100.0;
+      timing () {
+        related_pin : "CK";
+        timing_type : setup_rising;
+        rise_constraint ( constraint_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "5.0, 50.0" );
+          values ( "9.25, 20.5", "9.25, 20.5" );
+        }
+        fall_constraint ( constraint_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "5.0, 50.0" );
+          values ( "7.0, 16.0", "7.0, 16.0" );
+        }
+      }
+      timing () {
+        related_pin : "CK";
+        timing_type : hold_rising;
+        rise_constraint ( constraint_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "5.0, 50.0" );
+          values ( "3.5, 8.0", "3.5, 8.0" );
+        }
+        fall_constraint ( constraint_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "5.0, 50.0" );
+          values ( "2.5, 7.0", "2.5, 7.0" );
+        }
+      }
+    }
+    pin ( RN ) {
+      direction : "input";
+      capacitance : 2.0;
+      max_transition : 100.0;
+      timing () {
+        related_pin : "CK";
+        timing_type : recovery_rising;
+        rise_constraint ( constraint_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "5.0, 50.0" );
+          values ( "10.25, 19.25", "12.50, 21.50" );
+        }
+      }
+      timing () {
+        related_pin : "CK";
+        timing_type : removal_rising;
+        fall_constraint ( constraint_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "5.0, 50.0" );
+          values ( "4.75, 9.25", "7.00, 11.50" );
         }
       }
     }

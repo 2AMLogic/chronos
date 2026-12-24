@@ -25,12 +25,12 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
 
 1. **Differential harness and fixtures: done.** `chronos-harness` holds the
    JSON report schema, a tolerance comparator and a black-box OpenSTA adapter
-   (#2, #16). Three hand-derived fixtures (`inv_chain`, `comb_mux_adder`,
-   `reg_to_reg`) carry golden reports produced with OpenSTA 3.1.0
-   ([`fixtures/README.md`](fixtures/README.md)). A fourth, `rc_pipeline`,
-   adds a SPEF file to the corpus (#90); its golden report is its hand
-   derivation, because no delay calculator of the oracle uses the wire model
-   of the analysis
+   (#2, #16). Four hand-derived fixtures (`inv_chain`, `comb_mux_adder`,
+   `reg_to_reg`, `async_reset`) carry golden reports produced with OpenSTA
+   3.1.0 ([`fixtures/README.md`](fixtures/README.md)). A fifth,
+   `rc_pipeline`, adds a SPEF file to the corpus (#90); its golden report is
+   its hand derivation, because no delay calculator of the oracle uses the
+   wire model of the analysis
    ([`fixtures/rc_pipeline/README.md`](fixtures/rc_pipeline/README.md)).
 2. **Liberty and netlist front end: done.** Lossless group parser, unit
    normalization, typed cell/pin/arc model and NLDM 1D/2D interpolation (#3,
@@ -42,10 +42,13 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    construction, levelization and loop detection (#25); arrival, slew and
    slack propagation (#42); clock-to-Q arcs, ideal and propagated clocks, and
    setup and hold checks (#43). `chronos::sta` matches the captured OpenSTA
-   reports of those three fixtures within 1e-4 ps and 1e-4 fF (#44,
+   reports of those four fixtures within 1e-4 ps and 1e-4 fF (#44, #101,
    [`chronos-harness/tests/combinational_sta.rs`](chronos-harness/tests/combinational_sta.rs)).
-   Recovery and removal checks are refused with an error, not analyzed
-   ([`chronos/src/sta.rs`](chronos/src/sta.rs)).
+   Recovery and removal checks are timed like setup and hold checks, on the
+   clock edge their `timing_type` names, and a data edge without a constraint
+   table has no check (#101,
+   [`fixtures/async_reset/README.md`](fixtures/async_reset/README.md)).
+   Propagation through `clear` and `preset` arcs is not analyzed.
 4. **SDC drives fixture timing.** The fixtures use
    `TimingConstraints::try_from` to analyze the clocks, I/O delays, transitions
    and loads in their committed `.sdc` files. Conversion returns a typed error
@@ -78,9 +81,9 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    analysis byte for byte, and whose arc delays and checks equal its
    hand-derived report
    ([`chronos-harness/tests/sdf.rs`](chronos-harness/tests/sdf.rs)). On the
-   three fixtures without parasitics, every `IOPATH`, `SETUP` and `HOLD`
-   value agrees with what OpenSTA 3.1.0 writes with `write_sdf` within
-   0.0001 ps, and OpenSTA reads the files back with `read_sdf` and reports
+   four fixtures without parasitics, every `IOPATH`, `SETUP`, `HOLD`,
+   `RECOVERY` and `REMOVAL` value agrees with what OpenSTA 3.1.0 writes with
+   `write_sdf` within 0.0001 ps, and OpenSTA reads the files back with `read_sdf` and reports
    the golden slacks within 0.001 ps
    ([`chronos-harness/tests/data/opensta/`](chronos-harness/tests/data/opensta/README.md)).
 6. **Batched `.lib` cell characterizer: not started.** The SPEF tests invoke

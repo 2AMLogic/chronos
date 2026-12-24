@@ -2618,7 +2618,7 @@ fn the_stdcells_fixture_reads_its_functions_and_its_ff_group() -> R<()> {
         .iter()
         .map(|cell| cell.name.as_str())
         .collect();
-    assert_eq!(names, ["INV", "BUF", "NAND2", "MUX2", "DFF"]);
+    assert_eq!(names, ["INV", "BUF", "NAND2", "MUX2", "DFF", "DFFRN"]);
 
     // Every output has the function it was written with; an input has none.
     let inv = cell_of(&library, "INV")?;
@@ -2671,6 +2671,18 @@ fn the_stdcells_fixture_reads_its_functions_and_its_ff_group() -> R<()> {
     assert!(!q.eval(&|_| Some(false)));
     assert_eq!(pin_of(dff, "CK")?.function, None);
     assert_eq!(pin_of(dff, "D")?.function, None);
+
+    // The flip-flop with the asynchronous reset: the same state variables,
+    // clock and next state, and RN as its clear, of no preset.
+    let dffrn = cell_of(&library, "DFFRN")?;
+    let group = flip_flop(dffrn)?;
+    assert_eq!(states(group), ("IQ", "IQN"));
+    assert_eq!(group.clocked_on, Expr::parse("CK")?);
+    assert_eq!(group.next_state, Expr::parse("D")?);
+    assert_eq!(group.clear, Some(Expr::parse("RN'")?));
+    assert_eq!(group.preset, None);
+    assert_eq!(function(pin_of(dffrn, "Q")?)?, &Expr::parse("IQ")?);
+    assert!(dffrn.latches.is_empty());
 
     // A combinational cell has no sequential group.
     for name in ["INV", "BUF", "NAND2", "MUX2"] {
