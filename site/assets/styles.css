@@ -30,6 +30,7 @@ body {
   margin: 0;
   padding: 0;
   height: 100%;
+  max-width: 100%;
   background-color: var(--night-950);
   color: var(--fog-200);
   font-family: var(--sans);
@@ -56,7 +57,9 @@ pre,
 
 .app-frame {
   min-height: 100vh;
+  width: 100%;
   max-width: 1440px;
+  min-width: 0;
   margin: 0 auto;
   padding: 0 14px;
   display: flex;
@@ -165,6 +168,7 @@ pre,
   font-size: 0.95rem;
   color: #ffffff;
   text-decoration: none;
+  white-space: nowrap;
 }
 
 .instrument-tag {
@@ -194,6 +198,7 @@ pre,
   font-family: var(--mono);
   font-size: 11px;
   color: var(--fog-200);
+  white-space: nowrap;
 }
 
 .status-dot {
@@ -238,6 +243,7 @@ pre,
   border: 1px solid var(--night-700);
   background: var(--night-900);
   color: var(--fog-200);
+  white-space: nowrap;
 }
 
 .gh-link:hover {
@@ -763,6 +769,8 @@ pre,
 .table-scroll {
   flex: 1;
   min-height: 0;
+  width: 100%;
+  max-width: 100%;
   overflow: auto;
   background: var(--night-950);
 }
@@ -923,9 +931,58 @@ pre,
 /* Responsive Breakpoints */
 @media (max-width: 1120px) {
   .bench-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .inspector-panel {
     max-height: none;
+    min-height: 0;
+  }
+}
+
+@media (max-width: 900px) {
+  .svg-viewport {
+    min-height: 0;
+    flex: 0 0 auto;
+  }
+  .timing-svg {
+    max-height: none;
+  }
+  .table-scroll {
+    max-height: 420px;
+  }
+  .source-editor {
+    min-height: 280px;
+  }
+}
+
+@media (max-width: 760px) {
+  .app-frame {
+    padding: 0 10px;
+  }
+  .topbar {
+    height: auto !important;
+    min-height: 0;
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    padding: 8px 0;
+  }
+  .brand-cluster {
+    flex-wrap: wrap;
+    gap: 6px 8px;
+  }
+  .topbar-right {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .clock-group {
+    min-width: 0;
+    width: 100%;
+    max-width: none;
+  }
+}
+
+@media (max-width: 680px) {
+  .instrument-tag {
+    display: none;
   }
 }
