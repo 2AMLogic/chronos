@@ -3,7 +3,10 @@
 //! [`OpenSta::report`] writes a small Tcl command file, runs the `sta`
 //! executable on it as a separate process, and parses the text report it
 //! prints into a [`TimingReport`]. [`OpenSta::run_raw`] runs the same command
-//! file and lets what the program prints pass through unchanged. The adapter
+//! file and lets what the program prints pass through unchanged. A run may
+//! also read an SDF file, whose delays then replace the ones the program
+//! computes ([`StaRun::sdf`]), or end by writing one
+//! ([`StaRun::write_sdf`]) instead of reporting paths. The adapter
 //! depends only on the program's documented command line and report text:
 //! nothing of the tool is linked, embedded or vendored, and its licence
 //! splash is switched off so that no tool text reaches the output. A run
@@ -64,6 +67,8 @@ pub struct StaRun {
     sdc: Option<PathBuf>,
     spef: Option<PathBuf>,
     delay_calculator: Option<String>,
+    sdf: Option<PathBuf>,
+    write_sdf: Option<PathBuf>,
     digits: u32,
 }
 
@@ -77,6 +82,8 @@ impl StaRun {
             sdc: None,
             spef: None,
             delay_calculator: None,
+            sdf: None,
+            write_sdf: None,
             digits: DEFAULT_TIME_DIGITS,
         }
     }
@@ -122,15 +129,34 @@ impl StaRun {
         self
     }
 
-    /// Number of decimals the report prints; at least 1.
+    /// Sets the SDF file to read after the constraints and the parasitics,
+    /// with the program's `read_sdf`: its delays and check values annotate
+    /// the arcs of the cells they name, in place of the ones the program
+    /// computes. Only what a file states is annotated; the rest keeps its
+    /// computed value.
+    pub fn sdf(mut self, path: impl Into<PathBuf>) -> Self {
+        self.sdf = Some(path.into());
+        self
+    }
+
+    /// Has the run end by writing the SDF file of the delays and the checks
+    /// the program computes, with [`StaRun::digits`] decimals, to `path`,
+    /// instead of reporting paths.
+    pub fn write_sdf(mut self, path: impl Into<PathBuf>) -> Self {
+        self.write_sdf = Some(path.into());
+        self
+    }
+
+    /// Number of decimals the report and the SDF file print; at least 1.
     pub fn digits(mut self, digits: u32) -> Self {
         self.digits = digits.max(1);
         self
     }
 
     /// The Tcl commands the run consists of: read, link, constrain, read
-    /// the parasitics and choose the delay calculator if the run has them,
-    /// then report every endpoint's worst early and late path in ps and fF.
+    /// the parasitics, choose the delay calculator and read an SDF file if
+    /// the run has them, then report every endpoint's worst early and late
+    /// path in ps and fF, or write the run's SDF file.
     pub fn command_file(&self) -> String {
         self.command_file_from(Path::new(""))
     }
@@ -159,10 +185,16 @@ impl StaRun {
                 tcl_word(&base.join(sdc).to_string_lossy())
             ));
         }
-        if let Some(spef) = &self.spef {
+        if let Some(sdf) = &self.spef {
             tcl.push_str(&format!(
                 "read_spef {}\n",
-                tcl_word(&base.join(spef).to_string_lossy())
+                tcl_word(&base.join(sdf).to_string_lossy())
+            ));
+        }
+        if let Some(sdf) = &self.sdf {
+            tcl.push_str(&format!(
+                "read_sdf {}\n",
+                tcl_word(&base.join(sdf).to_string_lossy())
             ));
         }
         if let Some(name) = &self.delay_calculator {
@@ -171,6 +203,14 @@ impl StaRun {
                  puts \"{DELAY_CALCULATOR_LINE}\\t$delay_calculator\"\n",
                 tcl_word(name)
             ));
+        }
+        if let Some(path) = &self.write_sdf {
+            tcl.push_str(&format!(
+                "write_sdf -digits {} {}\n",
+                self.digits,
+                tcl_word(&base.join(path).to_string_lossy())
+            ));
+            return tcl;
         }
         tcl.push_str(&format!("set sta_report_default_digits {}\n", self.digits));
         tcl.push_str(

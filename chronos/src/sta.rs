@@ -114,6 +114,11 @@
 //! clock's source port, and starts at the register; a check lists the pins of
 //! its capture clock network beside it, a period later under `Max`.
 //!
+//! The result also holds what a back-annotation states ([`Annotations`]):
+//! the delay of every cell arc and wire and the value of every check that an
+//! arrival reaches, under both analyses. [`sdf::write`](crate::sdf::write)
+//! writes them as an SDF file.
+//!
 //! A recovery or removal check is not analyzed: it is a [`StaError::Sequential`].
 //! Neither is a setup or hold check whose clock pin no clock reaches, whether
 //! or not data reaches the checked pin: it is a [`StaError::NoCaptureClock`].
@@ -137,7 +142,7 @@ pub use parasitics::AnnotationError;
 /// `constraints`.
 ///
 /// The result holds the worst path to every endpoint that timing reaches,
-/// under both analyses.
+/// under both analyses, and the [`Annotations`] a back-annotation states.
 ///
 /// # Errors
 ///
@@ -495,6 +500,156 @@ pub struct TimingResult {
     /// An endpoint is an output port with an [`OutputConstraint`] or a pin
     /// with a setup or hold check. Empty when nothing reaches one.
     pub paths: Vec<Path>,
+    /// The delay of every arc and wire and the value of every check that an
+    /// arrival reaches, under both analyses: what a back-annotation states.
+    pub annotations: Annotations,
+}
+
+/// A delay under each analysis. A field is `None` where no arrival under that
+/// analysis gives one.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct MinMax {
+    /// The delay under `Analysis::Min`.
+    pub min: Option<f64>,
+    /// The delay under `Analysis::Max`.
+    pub max: Option<f64>,
+}
+
+impl MinMax {
+    /// Whether either analysis gives a delay.
+    pub fn is_stated(self) -> bool {
+        self.min.is_some() || self.max.is_some()
+    }
+}
+
+/// What a back-annotation of an analysis states: the delay of every cell arc
+/// and every wire, and the value of every check, that an arrival reaches.
+/// [`sdf::write`](crate::sdf::write) turns it into an SDF file.
+///
+/// # Cell arcs
+///
+/// The arcs from one pin of an instance to another are stated together, as
+/// one entry, whether the cell states them in one `timing()` group or in
+/// several: a condition on an arc (`when`) is neither read nor written. For
+/// each output edge, the delay is read from the table of an arc at the
+/// transition the analysis kept at the pin the arc starts from, for the
+/// input edge that gives the output, and at the load of the net the arc
+/// ends in. Under `Min` the tables are read at the transitions of the `Min`
+/// analysis, under `Max` at those of the `Max` analysis.
+///
+/// * **One input edge per output edge.** A `positive_unate` or
+///   `negative_unate` arc gives each output edge from one input edge alone,
+///   and so does a `combinational_rise` or `combinational_fall` arc, which
+///   gives one output edge alone.
+/// * **Several input edges for one output edge.** A `non_unate` arc, and an
+///   arc that states no `timing_sense`, gives each output edge from both
+///   input edges, at the transition each of them has kept. The delay stated
+///   is the one on the arrival the analysis keeps at the pin: the earliest
+///   under `Min` and the latest under `Max`, and of two that arrive equally
+///   late the one visited last, a rising input edge before a falling one is
+///   visited, so the rising one is kept. The same choice is made over the
+///   arcs of several `timing()` groups between the same two pins. A delay
+///   so stated is the delay of that arc on the path a timing report lists.
+/// * **An arc that no arrival reaches** has no transition to read its tables
+///   at. It is left out, and so is an instance left with neither an arc nor
+///   a check. Where only one output edge of an arc is reached, the other is
+///   left empty under that analysis: `None` here, an empty triple `()` in
+///   the file, which annotates nothing. No value is invented for either.
+/// * **An ideal clock network** is stated with the table delays of its cells
+///   and the wire delays of its nets, although the analysis lets the clock
+///   through them unchanged. Each pin of such a network keeps the transition
+///   of the clock's source port, so the tables are read at that transition.
+///   An arc of the network without a delay table is left empty, since the
+///   analysis never reads it.
+///
+/// # Wires
+///
+/// A net bit with extracted parasitics states the Elmore delay from its
+/// driver to each of its loads, the same under both analyses, whether the
+/// net carries data or an ideal clock. A net bit without parasitics delays
+/// nothing and states nothing.
+///
+/// # Checks
+///
+/// A setup or hold check states a value for a rising and for a falling data
+/// edge that an arrival reaches. Each end of the two is read from the
+/// tables of the check the way the analysis reads them for a reported path:
+/// at the transition of the data edge under one analysis and at the
+/// transition of the clock edge under the other, the earliest clock with the
+/// latest data. The min end is the `Min` analysis, and the max end the `Max`
+/// analysis. So the setup time of a reported path is the max end of its
+/// check and the hold time of a reported path its min end. An end is `None`
+/// when no arrival reaches the data edge under its analysis, or the clock
+/// pin under the other. A check the cell states twice is stated twice.
+///
+/// Nothing here is read from a file. [`Annotations`] follows the netlist and
+/// the graph it was computed from: it names instances and pins by their
+/// indices in the netlist.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Annotations {
+    /// Each instance with an arc or a check that an arrival reaches, in the
+    /// order of [`Netlist::instances`].
+    pub cells: Vec<CellAnnotations>,
+    /// Each wire an extracted net bit delays, in the order of the graph's
+    /// net edges.
+    pub wires: Vec<WireDelay>,
+}
+
+/// The arcs and the checks of one instance that an arrival reaches.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CellAnnotations {
+    /// The instance, as an index into [`Netlist::instances`].
+    pub instance: usize,
+    /// The delay arcs from one pin of the instance to another, in the order
+    /// the cell first states each pair of pins.
+    pub arcs: Vec<ArcDelays>,
+    /// The checks on its pins, in the order the cell states them.
+    pub checks: Vec<CheckValues>,
+}
+
+/// The delay of the arcs from one pin of an instance to another, for each
+/// output edge and under each analysis.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArcDelays {
+    /// The pin the arcs start from, as an index into the instance's `pins`.
+    pub from: usize,
+    /// The pin they end at, likewise.
+    pub to: usize,
+    /// The delay to a rising edge at the pin the arcs end at.
+    pub rise: MinMax,
+    /// The delay to a falling edge there.
+    pub fall: MinMax,
+}
+
+/// The value of one setup or hold check for each data edge and under each
+/// analysis.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckValues {
+    /// The checked pin, as an index into the instance's `pins`.
+    pub pin: usize,
+    /// The clock pin of the check, likewise.
+    pub related: usize,
+    /// Which check it is: [`TimingType::SetupRising`], [`TimingType::SetupFalling`],
+    /// [`TimingType::HoldRising`] or [`TimingType::HoldFalling`].
+    pub timing_type: TimingType,
+    /// The value for a rising data edge.
+    pub rise: MinMax,
+    /// The value for a falling data edge.
+    pub fall: MinMax,
+}
+
+/// The delay of the wire of an extracted net bit from its driver to one of
+/// its loads.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WireDelay {
+    /// The net bit whose wire delays.
+    pub net: NetId,
+    /// The terminal that drives the net bit.
+    pub driver: Terminal,
+    /// The load terminal the wire reaches.
+    pub load: Terminal,
+    /// The Elmore delay in ps, the same under both analyses.
+    pub delay: f64,
 }
 
 impl TimingResult {
@@ -1042,7 +1197,220 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 }
             }
         }
-        Ok(TimingResult { paths })
+        let annotations = self.annotations()?;
+        Ok(TimingResult { paths, annotations })
+    }
+
+    /// What a back-annotation of the delays and the checks states, once the
+    /// arrivals of both analyses are known: [`Annotations`].
+    fn annotations(&self) -> Result<Annotations, StaError> {
+        let instances = self.netlist.instances.len();
+        // The arcs from one pin to another of each instance, and the edges
+        // of the graph that carry them, in the order the cell first states
+        // each pair of pins.
+        let mut arcs: Vec<Vec<ArcDelays>> = vec![Vec::new(); instances];
+        let mut edges_of: Vec<Vec<Vec<EdgeId>>> = vec![Vec::new(); instances];
+        for (e, edge) in self.graph.edges.iter().enumerate() {
+            let EdgeKind::Arc { .. } = &edge.kind else {
+                continue;
+            };
+            let (instance, from, to) = match (self.terminal(edge.from.0), self.terminal(edge.to.0))
+            {
+                (Terminal::Pin { pin: from, .. }, Terminal::Pin { instance, pin: to }) => {
+                    (instance, from, to)
+                }
+                // A delay arc joins two pins of one instance.
+                _ => continue,
+            };
+            let at = arcs[instance]
+                .iter()
+                .position(|arc| arc.from == from && arc.to == to)
+                .unwrap_or_else(|| {
+                    arcs[instance].push(ArcDelays {
+                        from,
+                        to,
+                        rise: MinMax::default(),
+                        fall: MinMax::default(),
+                    });
+                    edges_of[instance].push(Vec::new());
+                    arcs[instance].len() - 1
+                });
+            edges_of[instance][at].push(EdgeId(e));
+        }
+        for (instance, pairs) in arcs.iter_mut().enumerate() {
+            for (pair, edges) in pairs.iter_mut().zip(&edges_of[instance]) {
+                pair.rise = self.arc_delays(edges, Transition::Rise)?;
+                pair.fall = self.arc_delays(edges, Transition::Fall)?;
+            }
+        }
+        // An arc that no arrival reaches on either output edge is left out.
+        let stated = |arc: &ArcDelays| arc.rise.is_stated() || arc.fall.is_stated();
+        let mut cells: Vec<CellAnnotations> = arcs
+            .into_iter()
+            .enumerate()
+            .map(|(instance, arcs)| CellAnnotations {
+                instance,
+                arcs: arcs.into_iter().filter(stated).collect(),
+                checks: Vec::new(),
+            })
+            .collect();
+        for (v, vertex) in self.graph.vertices.iter().enumerate() {
+            let Terminal::Pin { instance, pin } = vertex.terminal else {
+                continue;
+            };
+            for check in &vertex.checks {
+                let Terminal::Pin { pin: related, .. } = self.terminal(check.related.0) else {
+                    continue;
+                };
+                let mut values = CheckValues {
+                    pin,
+                    related,
+                    timing_type: check.timing_type,
+                    rise: MinMax::default(),
+                    fall: MinMax::default(),
+                };
+                for edge in EDGES_BY_INDEX {
+                    let value = self.check_values(VertexId(v), check, edge)?;
+                    match edge {
+                        Transition::Rise => values.rise = value,
+                        Transition::Fall => values.fall = value,
+                    }
+                }
+                // A check that no data edge reaches under either analysis is
+                // left out too.
+                if values.rise.is_stated() || values.fall.is_stated() {
+                    cells[instance].checks.push(values);
+                }
+            }
+        }
+        // And so is an instance left with neither an arc nor a check.
+        let cells = cells
+            .into_iter()
+            .filter(|cell| !cell.arcs.is_empty() || !cell.checks.is_empty())
+            .collect();
+        let wires = self
+            .graph
+            .edges
+            .iter()
+            .zip(&self.wire_delays)
+            .filter_map(|(edge, delay)| {
+                let delay = (*delay)?;
+                let EdgeKind::Net(net) = edge.kind else {
+                    return None;
+                };
+                Some(WireDelay {
+                    net,
+                    driver: self.terminal(edge.from.0),
+                    load: self.terminal(edge.to.0),
+                    delay,
+                })
+            })
+            .collect();
+        Ok(Annotations { cells, wires })
+    }
+
+    /// The terminal of the vertex `v`.
+    fn terminal(&self, v: usize) -> Terminal {
+        self.graph.vertices[v].terminal
+    }
+
+    /// The delays the arcs carried by the graph edges `edges` give the output
+    /// edge `to` of their pin, under each analysis: among the input edges
+    /// that reach it, the one on the arrival the analysis keeps at the pin,
+    /// as [`offer`] keeps it.
+    fn arc_delays(&self, edges: &[EdgeId], to: Transition) -> Result<MinMax, StaError> {
+        let mut values = MinMax::default();
+        for analysis in ANALYSES {
+            let mut kept: Option<(f64, f64)> = None;
+            for &e in edges {
+                let EdgeKind::Arc { sense, arc } = &self.graph.edges[e.0].kind else {
+                    continue;
+                };
+                for from in EDGES {
+                    if !propagates(*sense, arc.timing_type, from, to) {
+                        continue;
+                    }
+                    let Some(candidate) = self.carried(e, from, to, analysis)? else {
+                        continue;
+                    };
+                    if kept.is_none_or(|(_, time)| !analysis.is_worse(time, candidate.1)) {
+                        kept = Some(candidate);
+                    }
+                }
+            }
+            match (analysis, kept) {
+                (Analysis::Min, Some((delay, _))) => values.min = Some(delay),
+                (Analysis::Max, Some((delay, _))) => values.max = Some(delay),
+                _ => {}
+            }
+        }
+        Ok(values)
+    }
+
+    /// What the delay arc `e` gives its output edge `to` from its input edge
+    /// `from` under `analysis`: the delay its table states, and the arrival
+    /// that gives the pin. `None` when no arrival reaches the input edge, or
+    /// when an ideal clock reaches the pin through an arc without a table.
+    fn carried(
+        &self,
+        e: EdgeId,
+        from: Transition,
+        to: Transition,
+        analysis: Analysis,
+    ) -> Result<Option<(f64, f64)>, StaError> {
+        let edge = &self.graph.edges[e.0];
+        let EdgeKind::Arc { arc, .. } = &edge.kind else {
+            return Ok(None);
+        };
+        let Some(source) = self.arrivals[analysis.index()][edge.from.0][from.index()] else {
+            return Ok(None);
+        };
+        let ideal = self.ideal(&source, arc, to, analysis);
+        let table = match self.table(edge.to, arc, to, false) {
+            Ok(table) => Some(table),
+            Err(error) => {
+                // An ideal clock reaches the pin without the table, so the
+                // analysis never read it and there is no delay to state.
+                if ideal.is_some() {
+                    None
+                } else {
+                    return Err(error);
+                }
+            }
+        };
+        let Some(table) = table else {
+            return Ok(None);
+        };
+        let delay = eval(table, source.slew, self.load(edge.to));
+        let time = ideal.map_or(source.time + delay, |(time, _)| time);
+        Ok(Some((delay, time)))
+    }
+
+    /// The value of `check` on `v` for the data edge `edge` under each
+    /// analysis: its table at the transition of the data edge under that
+    /// analysis and at the transition of the clock edge under the other.
+    fn check_values(
+        &self,
+        v: VertexId,
+        check: &TimingCheck<'lib>,
+        edge: Transition,
+    ) -> Result<MinMax, StaError> {
+        let clock_edge = clock_edge_of(check.timing_type);
+        let mut values = MinMax::default();
+        for analysis in ANALYSES {
+            let (Some(data), Some(clock)) = (
+                self.arrivals[analysis.index()][v.0][edge.index()],
+                self.arrivals[analysis.opposite().index()][check.related.0][clock_edge.index()],
+            ) else {
+                continue;
+            };
+            let value = self.constraint(v, check, edge, clock.slew, data.slew)?;
+            match analysis {
+                Analysis::Min => values.min = Some(value),
+                Analysis::Max => values.max = Some(value),
+            }
+        }
+        Ok(values)
     }
 
     /// Checks that every vertex, edge and order entry the walk follows lies

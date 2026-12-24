@@ -16,6 +16,8 @@
 //! `reg_to_reg`). With a SPEF file it takes net load and Elmore wire delay
 //! from the extracted RC trees and matches the hand derivation of a fourth
 //! fixture, `rc_pipeline`; a transition does not degrade along a wire.
+//! [`sdf`] writes the delays and the checks an analysis states as an SDF 3.0
+//! file, for back-annotation.
 
 mod cursor;
 
@@ -24,6 +26,7 @@ pub mod liberty;
 pub mod netlist;
 pub mod nldm;
 pub mod sdc;
+pub mod sdf;
 pub mod spef;
 pub mod sta;
 
