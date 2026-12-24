@@ -1,7 +1,8 @@
 //! Extracted parasitics through the public SPEF reader and analysis APIs:
 //! the load and the Elmore wire delay an annotated net gives, on data and on
-//! clock nets, how the names of a SPEF file are matched to the netlist, and
-//! every way an annotation is refused.
+//! clock nets, the two-moment wire model and the thresholds it converts
+//! slews between, how the names of a SPEF file are matched to the netlist,
+//! and every way an annotation is refused.
 //!
 //! The cells are those of `fixtures/chronos_test_stdcells.lib`, whose tables
 //! are linear: with `s` the input transition in ps and `c` the load in fF, an
@@ -14,13 +15,14 @@
 use std::collections::BTreeMap;
 
 use chronos::graph::{build, TimingGraph};
-use chronos::liberty::{parse as parse_library, Library};
+use chronos::liberty::{parse as parse_library, Library, SlewThresholds};
 use chronos::netlist::{link, parse as parse_design, Netlist};
 use chronos::sdc;
 use chronos::spef::{self, Spef, TreeError};
 use chronos::sta::{
-    analyze, analyze_with_spef, Analysis, AnnotationError, Clock, ClockPropagation,
-    InputConstraint, OutputConstraint, Path, PathPoint, StaError, TimingConstraints, TimingResult,
+    analyze, analyze_with_options, analyze_with_spef, Analysis, AnalysisOptions, AnnotationError,
+    Clock, ClockPropagation, InputConstraint, OutputConstraint, Path, PathPoint, StaError,
+    TimingConstraints, TimingResult, Transition, WireModel,
 };
 
 const TOL: f64 = 1e-9;
@@ -829,6 +831,449 @@ fn no_name_or_value_of_a_spef_panics() {
                 ),
                 "{value}: {result:?}"
             );
+        }
+    }
+}
+
+/// The fixture library with its five slew attributes, the lines from
+/// `slew_lower_threshold_pct_rise` to `slew_derate_from_library`, replaced
+/// by `slew`.
+fn stdcells_with_slew(slew: &str) -> Library {
+    let source = include_str!("../../fixtures/chronos_test_stdcells.lib");
+    let mut text = String::with_capacity(source.len());
+    let mut replaced = false;
+    for line in source.lines() {
+        if line.trim_start().starts_with("slew_") {
+            if !replaced {
+                text.push_str(slew);
+                replaced = true;
+            }
+            continue;
+        }
+        text.push_str(line);
+        text.push('\n');
+    }
+    assert!(replaced, "the fixture library states its slews");
+    Library::from_ast(&parse_library(&text).unwrap()).unwrap()
+}
+
+/// Transitions measured between 10 % and 90 % of the swing on a rising edge
+/// and between 90 % and 10 % on a falling one: the defaults of the format.
+const TEN_NINETY: &str = "  slew_lower_threshold_pct_rise : 10.0;\n  slew_upper_threshold_pct_rise : 90.0;\n  slew_lower_threshold_pct_fall : 90.0;\n  slew_upper_threshold_pct_fall : 10.0;\n  slew_derate_from_library : 1.0;\n";
+
+/// Transitions measured between 20 % and 80 % on both edges, as the fixture
+/// library states them.
+const TWENTY_EIGHTY: &str = "  slew_lower_threshold_pct_rise : 20.0;\n  slew_upper_threshold_pct_rise : 80.0;\n  slew_lower_threshold_pct_fall : 20.0;\n  slew_upper_threshold_pct_fall : 80.0;\n  slew_derate_from_library : 1.0;\n";
+
+/// Transitions measured between 30 % and 70 % on both edges.
+const THIRTY_SEVENTY: &str = "  slew_lower_threshold_pct_rise : 30.0;\n  slew_upper_threshold_pct_rise : 70.0;\n  slew_lower_threshold_pct_fall : 30.0;\n  slew_upper_threshold_pct_fall : 70.0;\n  slew_derate_from_library : 1.0;\n";
+
+const LN_2: f64 = std::f64::consts::LN_2;
+const LN_9: f64 = 2.197_224_577_336_219_6;
+
+/// `n` of [`CHAIN`] as one section: 4 kilohms from u1/ZN to u2/A, into 3 fF
+/// of wire at the far end, 1 fF at the driver and the 2 fF of the pin.
+const SECTION: &str = "*D_NET n 4\n*CONN\n*I u1:ZN O\n*I u2:A I\n*CAP\n1 u2:A 3\n2 u1:ZN 1\n*RES\n1 u1:ZN u2:A 4\n*END\n";
+
+/// The time constant of [`SECTION`] in ps: 4 kilohms into 3 fF and 2 fF.
+const TAU: f64 = 20.0;
+
+/// The transition of u1/ZN in ps: `10 + 0.20 * 10 + 0.5 * 6` for the 10 ps
+/// at `a` and the 6 fF on `n`, on both edges.
+const DRIVER_SLEW: f64 = 15.0;
+
+/// The analysis of the design with extracted parasitics under the two-moment
+/// wire model, at the thresholds of `library`.
+fn two_moment(
+    library: &Library,
+    netlist: &Netlist<'_>,
+    graph: &TimingGraph<'_>,
+    constraints: &TimingConstraints,
+    spef: &Spef,
+) -> TimingResult {
+    let options = AnalysisOptions {
+        wire_model: WireModel::TwoMoment,
+        slew_thresholds: library.slew_thresholds,
+    };
+    analyze_with_options(netlist, graph, constraints, Some(spef), &options).unwrap()
+}
+
+/// Checks that `actual` is within `tolerance` of `expected`, relatively.
+#[track_caller]
+fn within(actual: f64, expected: f64, tolerance: f64) {
+    assert!(
+        (actual / expected - 1.0).abs() <= tolerance,
+        "{actual} is not within {tolerance} of {expected}"
+    );
+}
+
+/// The u2/A point of the latest path to `b` of `timing`.
+#[track_caller]
+fn receiver(timing: &TimingResult) -> &PathPoint {
+    point(path(timing, "b", Analysis::Max), "u2/A")
+}
+
+#[test]
+fn a_single_section_matches_the_closed_form_at_the_thresholds_of_the_library() {
+    let spef = parasitics(SECTION);
+    // The time the step response of one section takes from 10 % to 90 % of
+    // the swing is ln 9 time constants, from 20 % to 80 % it is ln 4.
+    for (slew, step) in [
+        (TEN_NINETY, LN_9 * TAU),
+        (TWENTY_EIGHTY, 4.0_f64.ln() * TAU),
+    ] {
+        let library = stdcells_with_slew(slew);
+        let (netlist, graph) = design(CHAIN, &library);
+        let timing = two_moment(
+            &library,
+            &netlist,
+            &graph,
+            &combinational(&["a"], &["b"]),
+            &spef,
+        );
+        for analysis in [Analysis::Min, Analysis::Max] {
+            let path = path(&timing, "b", analysis);
+            let (driver, receiver, cell) = (
+                point(path, "u1/ZN"),
+                point(path, "u2/A"),
+                point(path, "u2/ZN"),
+            );
+            // The slew at the driver is the table's; the load is the same as
+            // under the Elmore model.
+            near(driver.slew, DRIVER_SLEW);
+            assert_eq!((driver.cap, driver.fanout), (Some(6.0), Some(1)));
+            // The edge reaches 50 % ln 2 time constants after the step.
+            within(receiver.delay, LN_2 * TAU, 1e-12);
+            near(receiver.arrival, driver.arrival + receiver.delay);
+            // The closed form: the driver's slew and the step response's, at
+            // the thresholds of the library, in quadrature.
+            let closed_form = DRIVER_SLEW.hypot(step);
+            within(receiver.slew, closed_form, 1e-6);
+            // The cell behind reads its tables at that slew, on the edge
+            // that turns out to be the later one at b.
+            within(cell.slew, 10.0 + 0.20 * closed_form + 0.5 * 3.0, 1e-6);
+            let (a, on_slew, on_load) = match cell.transition {
+                Transition::Rise => (20.0, 0.40, 0.8),
+                Transition::Fall => (15.0, 0.30, 0.6),
+            };
+            within(cell.delay, a + on_slew * closed_form + on_load * 3.0, 1e-6);
+            near(path.arrival, receiver.arrival + cell.delay);
+        }
+    }
+}
+
+#[test]
+fn the_slew_of_a_20_80_library_is_put_on_the_thresholds_of_the_wire() {
+    let library = stdcells_with_slew(TWENTY_EIGHTY);
+    let (netlist, graph) = design(CHAIN, &library);
+    let constraints = combinational(&["a"], &["b"]);
+    let slew = receiver(&two_moment(
+        &library,
+        &netlist,
+        &graph,
+        &constraints,
+        &parasitics(SECTION),
+    ))
+    .slew;
+
+    // The step response adds its own transition between 20 % and 80 %.
+    within(slew, DRIVER_SLEW.hypot(4.0_f64.ln() * TAU), 1e-6);
+    // Skipping the conversion would combine the 20-80 % slew of the driver
+    // with the 10-90 % transition of the step response: half as large again.
+    let skipped = DRIVER_SLEW.hypot(LN_9 * TAU);
+    assert!(
+        (slew / skipped - 1.0).abs() > 0.3,
+        "{slew} is too near the unconverted {skipped}"
+    );
+    // A linear ramp between the same thresholds would give 80/60 of the
+    // 10-90 % transition, not ln 4 / ln 9 of it.
+    let ramp = DRIVER_SLEW.hypot(LN_9 * TAU * 60.0 / 80.0);
+    assert!(
+        (slew / ramp - 1.0).abs() > 0.05,
+        "{slew} is too near the ramp's {ramp}"
+    );
+}
+
+#[test]
+fn a_stated_derate_leaves_the_slews_of_the_library_as_they_are() {
+    // `slew_derate_from_library` is the factor a library normalized its
+    // slews with (Liberty User Guide R-2020.09, `slew_derate_from_library`):
+    // a transition in its tables is the one measured between its thresholds
+    // divided by 0.5, which is that transition over its 10-90 % transition.
+    // A table value is thus a 10-90 % transition already, and a wire adds its
+    // own 10-90 % transition to it as it is.
+    let spef = parasitics(SECTION);
+    for (thresholds, step) in [
+        (TWENTY_EIGHTY, 4.0_f64.ln() * TAU),
+        (THIRTY_SEVENTY, (7.0_f64 / 3.0).ln() * TAU),
+    ] {
+        let stated = thresholds.replace(
+            "slew_derate_from_library : 1.0;",
+            "slew_derate_from_library : 0.5;",
+        );
+        assert_ne!(stated, thresholds);
+        let library = stdcells_with_slew(&stated);
+        assert_eq!(library.slew_thresholds.derate, 0.5);
+        let (netlist, graph) = design(CHAIN, &library);
+        let constraints = combinational(&["a"], &["b"]);
+        let slew = receiver(&two_moment(&library, &netlist, &graph, &constraints, &spef)).slew;
+        within(slew, DRIVER_SLEW.hypot(LN_9 * TAU), 1e-6);
+        // Not the reading that takes a table value for the transition between
+        // the thresholds, which divides it by 0.5 to reach 10-90 % and
+        // multiplies the result back.
+        let divided = DRIVER_SLEW.hypot(LN_9 * TAU / 2.0);
+        assert!(
+            (slew / divided - 1.0).abs() > 0.5,
+            "{slew} is too near the divided {divided}"
+        );
+        // Nor the conversion from the thresholds alone, which the derate
+        // spares.
+        let model = DRIVER_SLEW.hypot(step);
+        assert!(
+            (slew / model - 1.0).abs() > 0.1,
+            "{slew} is too near the modelled {model}"
+        );
+    }
+}
+
+#[test]
+fn the_two_moment_model_leaves_the_options_default_to_the_elmore_model() {
+    let library = stdcells();
+    let (netlist, graph) = design(CHAIN, &library);
+    let constraints = combinational(&["a"], &["b"]);
+    let spef = parasitics(SECTION);
+    assert_eq!(
+        analyze_with_options(
+            &netlist,
+            &graph,
+            &constraints,
+            Some(&spef),
+            &AnalysisOptions::default()
+        )
+        .unwrap(),
+        analyze_with_spef(&netlist, &graph, &constraints, &spef).unwrap()
+    );
+    assert_eq!(
+        analyze_with_options(
+            &netlist,
+            &graph,
+            &constraints,
+            None,
+            &AnalysisOptions::default()
+        )
+        .unwrap(),
+        analyze(&netlist, &graph, &constraints).unwrap()
+    );
+    // A wire without resistance has no step response of its own: its load
+    // keeps the slew of its driver exactly.
+    let options = AnalysisOptions {
+        wire_model: WireModel::TwoMoment,
+        slew_thresholds: library.slew_thresholds,
+    };
+    let spef = parasitics(
+        "*D_NET n 1\n*CONN\n*I u1:ZN O\n*I u2:A I\n*CAP\n1 u2:A 1\n*RES\n1 u1:ZN u2:A 0\n*END\n",
+    );
+    let mut lumped = constraints.clone();
+    lumped.wire_caps.insert("n".to_owned(), 1.0);
+    let wired =
+        analyze_with_options(&netlist, &graph, &constraints, Some(&spef), &options).unwrap();
+    let lumped = analyze(&netlist, &graph, &lumped).unwrap();
+    assert_eq!(wired.paths, lumped.paths);
+    assert_eq!(wired.annotations.cells, lumped.annotations.cells);
+    // A back-annotation still states the wire, which delays nothing.
+    let delays: Vec<f64> = wired.annotations.wires.iter().map(|w| w.delay).collect();
+    assert_eq!(delays, [0.0]);
+    // Without parasitics the wire model has nothing to act on.
+    assert_eq!(
+        analyze_with_options(&netlist, &graph, &constraints, None, &options).unwrap(),
+        analyze(&netlist, &graph, &constraints).unwrap()
+    );
+}
+
+#[test]
+fn a_propagated_clock_slows_down_along_its_wire() {
+    let library = stdcells();
+    let (netlist, graph) = design(PIPELINE, &library);
+    let constraints = sequential(ClockPropagation::Propagated);
+    let wired = two_moment(
+        &library,
+        &netlist,
+        &graph,
+        &constraints,
+        &parasitics(CLOCK_NET),
+    );
+    let setup = path(&wired, "ff2/D", Analysis::Max);
+    let at = |pin| point(setup, pin);
+    let capture = setup.capture_points.last().unwrap();
+    assert_eq!(capture.pin, "ff2/CK");
+
+    // ckbuf/Z switches in 10 + 0.20 * 20 + 0.5 * 6 = 17 ps. The wire to
+    // ff1/CK is one section of 1 kilohm into 2.5 fF, the wire to ff2/CK one
+    // of 2 kilohms into 3.5 fF.
+    const CKBUF: f64 = 14.0 + 0.30 * 20.0 + 0.6 * 6.0;
+    let (ck1, ck2) = (
+        17.0_f64.hypot(4.0_f64.ln() * 2.5),
+        17.0_f64.hypot(4.0_f64.ln() * 7.0),
+    );
+    near(at("ckbuf/Z").slew, 17.0);
+    within(at("ff1/CK").slew, ck1, 1e-9);
+    within(capture.slew, ck2, 1e-9);
+    within(at("ff1/CK").delay, LN_2 * 2.5, 1e-9);
+    within(capture.delay, LN_2 * 7.0, 1e-9);
+
+    // The flops are clocked by the slowed edges: CK -> Q and its output
+    // transition read the tables at the slew at the clock pin.
+    let q = at("ff1/Q");
+    let rise = matches!(q.transition, Transition::Rise);
+    within(
+        q.delay,
+        if rise { 25.0 } else { 22.0 } + 0.30 * ck1 + 0.6 * 2.0,
+        1e-9,
+    );
+    within(q.slew, 10.0 + 0.20 * ck1 + 0.5 * 2.0, 1e-9);
+    near(q.arrival, CKBUF + LN_2 * 2.5 + q.delay);
+    near(capture.arrival, 100.0 + CKBUF + LN_2 * 7.0);
+
+    // An ideal clock ignores the wire, its effect on the slew included.
+    let ideal = sequential(ClockPropagation::Ideal);
+    let wired = two_moment(&library, &netlist, &graph, &ideal, &parasitics(CLOCK_NET));
+    let mut lumped = ideal.clone();
+    lumped.wire_caps.insert("ck".to_owned(), 3.0);
+    let lumped = analyze(&netlist, &graph, &lumped).unwrap();
+    assert_eq!(wired.paths, lumped.paths);
+    assert_eq!(wired.annotations.cells, lumped.annotations.cells);
+    // A back-annotation still states the wire, at its two-moment delay.
+    let [first, second] = &wired.annotations.wires[..] else {
+        panic!("two wires: {:?}", wired.annotations.wires);
+    };
+    within(first.delay, LN_2 * 2.5, 1e-9);
+    within(second.delay, LN_2 * 7.0, 1e-9);
+}
+
+#[test]
+fn a_moment_that_overflows_is_refused_under_the_two_moment_model() {
+    let library = stdcells();
+    let (netlist, graph) = design(CHAIN, &library);
+    let constraints = combinational(&["a"], &["b"]);
+    // 1e100 ohms into 1e100 fF: the first moment is finite, the second is
+    // not. The reader states no such number, so it is put into its result.
+    let mut spef = parasitics(SECTION);
+    spef.nets[0].resistors[0].ohms = 1e100;
+    spef.nets[0].capacitors[0].cap_ff = 1e100;
+    assert!(analyze_with_spef(&netlist, &graph, &constraints, &spef).is_ok());
+    let options = AnalysisOptions {
+        wire_model: WireModel::TwoMoment,
+        ..AnalysisOptions::default()
+    };
+    assert_eq!(
+        analyze_with_options(&netlist, &graph, &constraints, Some(&spef), &options),
+        Err(StaError::Annotation(AnnotationError::NotATree {
+            net: "n".to_owned(),
+            error: TreeError::MomentOverflow {
+                node: "u2:A".to_owned()
+            }
+        }))
+    );
+}
+
+#[test]
+fn thresholds_that_are_not_a_pair_of_percentages_are_refused() {
+    let library = stdcells();
+    let (netlist, graph) = design(CHAIN, &library);
+    let constraints = combinational(&["a"], &["b"]);
+    let spef = parasitics(SECTION);
+    for slew_thresholds in [
+        SlewThresholds::default(),
+        SlewThresholds {
+            lower_rise: 0.0,
+            ..SlewThresholds::default()
+        },
+        SlewThresholds {
+            upper_fall: 100.0,
+            ..SlewThresholds::default()
+        },
+        SlewThresholds {
+            lower_fall: f64::NAN,
+            ..SlewThresholds::default()
+        },
+        SlewThresholds {
+            upper_rise: 10.0,
+            ..SlewThresholds::default()
+        },
+        SlewThresholds {
+            derate: 0.0,
+            ..SlewThresholds::default()
+        },
+    ] {
+        let options = AnalysisOptions {
+            wire_model: WireModel::TwoMoment,
+            slew_thresholds,
+        };
+        let result = analyze_with_options(&netlist, &graph, &constraints, Some(&spef), &options);
+        if slew_thresholds == SlewThresholds::default() {
+            assert!(result.is_ok(), "{result:?}");
+        } else {
+            assert!(
+                matches!(result, Err(StaError::SlewThresholds { .. })),
+                "{slew_thresholds:?}: {result:?}"
+            );
+        }
+    }
+}
+
+/// Recovery and removal cross an annotated wire like any other data edge,
+/// under both wire models, and the back-annotation states the delay of the
+/// model that was analyzed and the check values at the slew it leaves.
+#[test]
+fn recovery_and_removal_cross_a_wire_under_either_model() {
+    let library = stdcells();
+    let (netlist, graph) = design(
+        "module top (clk, rn, din, dout);\n  input clk, rn, din;\n  output dout;\n  wire rn1;\n  BUF rnbuf (.A(rn), .Z(rn1));\n  DFFRN ff1 (.CK(clk), .D(din), .RN(rn1), .Q(dout));\nendmodule\n",
+        &library,
+    );
+    let mut constraints = sequential(ClockPropagation::Propagated);
+    constraints
+        .inputs
+        .insert("rn".to_owned(), constraints.inputs["din"]);
+    // 1 kilohm to the 1 fF of wire and the 2 fF of the pin: 3 ps.
+    let wire = parasitics("*D_NET rn1 1\n*CONN\n*I rnbuf:Z O\n*I ff1:RN I\n*CAP\n1 ff1:RN 1\n*RES\n1 rnbuf:Z ff1:RN 1\n*END\n");
+    let mut lumped = constraints.clone();
+    lumped.wire_caps.insert("rn1".to_owned(), 1.0);
+    let lumped = analyze(&netlist, &graph, &lumped).unwrap();
+
+    // The buffer's output slew, 10 + 0.2 * 20 + 0.5 * 3, and at the load of
+    // one RC section, between 20 % and 80 %, ln 4 * 3 ps in quadrature.
+    let driver = 15.5_f64;
+    let degraded = driver.hypot(4.0_f64.ln() * 3.0);
+    for (wire_model, delay, slew) in [
+        (WireModel::Elmore, 3.0, driver),
+        (WireModel::TwoMoment, 2.0_f64.ln() * 3.0, degraded),
+    ] {
+        let options = AnalysisOptions {
+            wire_model,
+            slew_thresholds: library.slew_thresholds,
+        };
+        let timing =
+            analyze_with_options(&netlist, &graph, &constraints, Some(&wire), &options).unwrap();
+
+        // The recovery time is 9 + 0.2 rn + 0.05 ck and is taken from the
+        // required time; the removal time, 4 + 0.1 rn + 0.05 ck, is added.
+        for (analysis, per_slew) in [(Analysis::Max, -0.2), (Analysis::Min, 0.1)] {
+            let wired = path(&timing, "ff1/RN", analysis);
+            let base = path(&lumped, "ff1/RN", analysis);
+            near(point(wired, "ff1/RN").delay, delay);
+            near(wired.arrival, base.arrival + delay);
+            near(wired.required, base.required + per_slew * (slew - driver));
+        }
+
+        let [stated] = &timing.annotations.wires[..] else {
+            panic!("one wire: {:?}", timing.annotations.wires);
+        };
+        near(stated.delay, delay);
+        let file = chronos::sdf::write(&netlist, &timing.annotations).unwrap();
+        for value in [delay, 10.0 + 0.2 * slew, 5.0 + 0.1 * slew] {
+            let triple = format!("({value:.6}::{value:.6})");
+            assert!(file.contains(&triple), "{wire_model:?} {triple}: {file}");
         }
     }
 }

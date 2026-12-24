@@ -12,7 +12,7 @@ repository ([`README.md` §Correctness](README.md#correctness),
 [`CONTRIBUTING.md`](CONTRIBUTING.md)).
 
 Initial status as of 2026-12-21, `main` @ `b807561`, with SDC progress
-updated for #84 and SPEF progress for #90 and #91, and SDF emission for
+updated for #84, SPEF progress for #90, #91 and #103, and SDF emission for
 #104. This file orders the work.
 The evidence is in the code and tests under [`chronos/`](chronos/) and
 [`chronos-harness/`](chronos-harness/), the fixtures under
@@ -54,7 +54,7 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    and loads in their committed `.sdc` files. Conversion returns a typed error
    for constraints the analysis cannot represent, including all four timing
    exception commands (#39, #56, #84).
-5. **SPEF net load and Elmore wire delay in the analysis.** `chronos::spef`
+5. **SPEF net load and wire delay in the analysis.** `chronos::spef`
    parses `*D_NET` blocks and computes Elmore tree delays (#41, #52).
    `chronos::sta::analyze_with_spef` matches the nets of a SPEF file to the
    netlist, loads each driver with the extracted capacitance and the pin
@@ -68,23 +68,41 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    `dmp_ceff_elmore` report by up to 4.2899 ps. The fixture documents the
    differences and reproducing commands
    ([`fixtures/rc_pipeline/README.md`](fixtures/rc_pipeline/README.md#comparison-with-opensta)).
-   STA uses total driver capacitance, passes slew through a wire unchanged,
-   and takes one SPEF file per corner. Separately, the SPEF module estimates
-   each load's 50 % delay and 10–90 % slew from two moments (#91). Its
-   documentation gives the circuits, ngspice version and reproducing command
-   for the measured errors ([`chronos/src/spef/moments.rs`](chronos/src/spef/moments.rs)).
-   `chronos::sdf` writes the delays and the checks of an analysis as an SDF
-   3.0 file (#104). The analysis returns them as
-   `TimingResult::annotations` in [`chronos/src/sta.rs`](chronos/src/sta.rs),
-   which state every arc delay, wire delay and check value an arrival reaches
-   under both analyses. Each fixture has a `golden.sdf` that equals the
-   analysis byte for byte, and whose arc delays and checks equal its
-   hand-derived report
+   Both wire models load a driver with the total capacitance of its net, and
+   STA takes one SPEF file per corner. By default a slew passes through a wire
+   unchanged.
+
+   The SPEF module estimates each load's 50 % delay and 10–90 % slew from two
+   moments (#91); its documentation gives the circuits, ngspice version and
+   reproducing command for the measured errors
+   ([`chronos/src/spef/moments.rs`](chronos/src/spef/moments.rs)). The Liberty
+   model reads the four `slew_*_threshold_pct_*` attributes and
+   `slew_derate_from_library`, at the defaults of the format otherwise, and
+   `chronos::sta::analyze_with_options` selects `WireModel::TwoMoment`, which
+   delays an edge by the two-moment 50 % delay and combines the slew at the
+   driver with the wire's step slew in quadrature, once the driver's slew is
+   put on 10–90 %: not at all where the library states a derate, its slews
+   being then normalized, else by the ratio `ln 9 / ln 4` that the step
+   response of one RC section gives between 20 % and 80 % (#103,
+   [`chronos/src/sta.rs`](chronos/src/sta.rs)). On `rc_pipeline` its arrivals
+   are within 1.1927 ps of the default `dmp_ceff_elmore` report of OpenSTA
+   3.1.0 (4.2899 ps under Elmore) and its slews at the receivers within 1.92 ps
+   (7.15 ps). Behind a ramp of the driver's slew, ngspice-47 puts its wire
+   delays 20.3 to 29.1 % above the model, where the Elmore delay is 4.1 to 7.9
+   % above them, so the default stays Elmore
+   ([`fixtures/rc_pipeline/README.md`](fixtures/rc_pipeline/README.md#the-two-moment-wire-model)).
+
+   `chronos::sdf` writes the delays and the checks of an analysis as an SDF 3.0
+   file (#104). The analysis returns them as `TimingResult::annotations` in
+   [`chronos/src/sta.rs`](chronos/src/sta.rs), which state every arc delay,
+   wire delay and check value an arrival reaches under both analyses. Each
+   fixture has a `golden.sdf` that equals the analysis byte for byte, and whose
+   arc delays and checks equal its hand-derived report
    ([`chronos-harness/tests/sdf.rs`](chronos-harness/tests/sdf.rs)). On the
    four fixtures without parasitics, every `IOPATH`, `SETUP`, `HOLD`,
    `RECOVERY` and `REMOVAL` value agrees with what OpenSTA 3.1.0 writes with
-   `write_sdf` within 0.0001 ps, and OpenSTA reads the files back with `read_sdf` and reports
-   the golden slacks within 0.001 ps
+   `write_sdf` within 0.0001 ps, and OpenSTA reads the files back with
+   `read_sdf` and reports the golden slacks within 0.001 ps
    ([`chronos-harness/tests/data/opensta/`](chronos-harness/tests/data/opensta/README.md)).
 6. **Batched `.lib` cell characterizer: not started.** The SPEF tests invoke
    ngspice to measure RC step responses.
@@ -94,13 +112,14 @@ Also true on `main`:
 - The licence gate (cargo-deny, copyleft-notice scan, spec-route path check)
   runs in CI (#1, #11). No specification has been written under the spec
   route: [`docs/specs/`](docs/specs/README.md) holds only its README.
-- CI does not install OpenSTA or ngspice. The live-oracle and ngspice
-  step-response tests skip there. CI compares against the captured reports
+- CI does not install OpenSTA or ngspice. The live-oracle test and the two
+  ngspice tests, the step responses and the ramp-driven wires, skip there. CI compares against the captured reports
   ([`chronos-harness/tests/data/opensta/`](chronos-harness/tests/data/opensta/README.md)).
 - No speed claim has been made. The accuracy comparisons above cover
-  `rc_pipeline` against OpenSTA (#90) and two-moment delay and slew against
-  ngspice step responses (#91)
-  ([`CLAUDE.md`](CLAUDE.md), "No unmeasured performance claims").
+  `rc_pipeline` against OpenSTA (#90), two-moment delay and slew against
+  ngspice step responses (#91), and the two-moment wire model on
+  `rc_pipeline` against OpenSTA and against ngspice driven by the driver's
+  ramp (#103) ([`CLAUDE.md`](CLAUDE.md), "No unmeasured performance claims").
 
 ## Now
 
@@ -115,10 +134,11 @@ The remaining work on plan steps already begun is listed in plan order.
 
 The rest of plan step 5, each with a differential comparison:
 
-- Propagate the two-moment RC tree delay and slew estimates of #91 along STA
-  paths, and model the effective capacitance a driver sees. Wire slew and
-  effective capacitance contribute to the differences from the default
-  OpenSTA calculator on `rc_pipeline`.
+- Model the effective capacitance a driver sees, and the response of a wire
+  to the ramp of its driver rather than to an ideal step. Both separate the
+  two-moment wire model of #103 from the default OpenSTA calculator on
+  `rc_pipeline`, and the second keeps its wire delay 20 to 29 % below ngspice
+  behind the ramp of the fixture's drivers.
 
 ## Later
 

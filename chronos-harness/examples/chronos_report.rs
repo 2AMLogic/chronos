@@ -1,7 +1,7 @@
 //! Runs `chronos::sta` on a fixture and prints the result.
 //!
 //! ```text
-//! cargo run -p chronos-harness --example chronos_report -- <fixture>
+//! cargo run -p chronos-harness --example chronos_report -- <fixture> [--wire-model <model>]
 //! ```
 //!
 //! The JSON timing report of the analysis is printed with every time and
@@ -10,11 +10,16 @@
 //! the oracle has no delay calculator with the wire model of `chronos::sta`,
 //! so its report cannot be that golden report. `tests/golden.rs` checks the
 //! file against the numbers derived by hand in the fixture's `README.md`.
+//!
+//! `--wire-model` is `elmore`, the default, or `two-moment`
+//! (`chronos::sta::WireModel`), and matters to a fixture with parasitics
+//! alone. The slews are those of the fixture library, between its own
+//! thresholds.
 
 use chronos::graph::build;
 use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse};
-use chronos::sta::{self, TimingConstraints};
+use chronos::sta::{self, TimingConstraints, WireModel};
 use chronos::{sdc, spef};
 use chronos_harness::fixtures::{self, Fixture};
 use chronos_harness::report::{PathPoint, TimingReport};
@@ -22,10 +27,24 @@ use std::error::Error;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let names: Vec<String> = std::env::args().skip(1).collect();
-    let [name] = names.as_slice() else {
-        eprintln!("usage: chronos_report <fixture>");
-        return ExitCode::from(2);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (name, wire_model) = match args.as_slice() {
+        [name] => (name, WireModel::default()),
+        [name, flag, model] if flag == "--wire-model" => {
+            let wire_model = match model.as_str() {
+                "elmore" => WireModel::Elmore,
+                "two-moment" => WireModel::TwoMoment,
+                _ => {
+                    eprintln!("unknown wire model {model:?}: elmore or two-moment");
+                    return ExitCode::from(2);
+                }
+            };
+            (name, wire_model)
+        }
+        _ => {
+            eprintln!("usage: chronos_report <fixture> [--wire-model <model>]");
+            return ExitCode::from(2);
+        }
     };
     let Some(fixture) = fixtures::ALL.iter().find(|f| f.name == name.as_str()) else {
         eprintln!(
@@ -38,7 +57,7 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     };
-    match report(fixture) {
+    match report(fixture, wire_model) {
         Ok(report) => {
             println!("{}", report.to_json().unwrap());
             ExitCode::SUCCESS
@@ -51,8 +70,9 @@ fn main() -> ExitCode {
 }
 
 /// The report of `chronos::sta` on `fixture`, under its SDC constraints and
-/// with its SPEF parasitics if it has any, rounded to four decimals.
-fn report(fixture: &Fixture) -> Result<TimingReport, Box<dyn Error>> {
+/// with its SPEF parasitics if it has any timed by `wire_model`, rounded to
+/// four decimals.
+fn report(fixture: &Fixture, wire_model: WireModel) -> Result<TimingReport, Box<dyn Error>> {
     let library = std::fs::read_to_string(fixtures::cells())?;
     let library = Library::from_ast(&parse_library(&library)?)?;
     let source = std::fs::read_to_string(fixture.verilog())?;
@@ -64,13 +84,21 @@ fn report(fixture: &Fixture) -> Result<TimingReport, Box<dyn Error>> {
     let source = std::fs::read_to_string(fixture.sdc())?;
     let constraints = TimingConstraints::try_from(&sdc::parse(&source, &netlist, &library)?)?;
     let graph = build(&netlist)?;
-    let result = match fixture.spef() {
-        Some(path) => {
-            let parasitics = spef::parse(&std::fs::read_to_string(path)?)?;
-            sta::analyze_with_spef(&netlist, &graph, &constraints, &parasitics)?
-        }
-        None => sta::analyze(&netlist, &graph, &constraints)?,
+    let options = sta::AnalysisOptions {
+        wire_model,
+        slew_thresholds: library.slew_thresholds,
     };
+    let parasitics = match fixture.spef() {
+        Some(path) => Some(spef::parse(&std::fs::read_to_string(path)?)?),
+        None => None,
+    };
+    let result = sta::analyze_with_options(
+        &netlist,
+        &graph,
+        &constraints,
+        parasitics.as_ref(),
+        &options,
+    )?;
     let mut report = TimingReport::from_sta(&netlist.module, &constraints, &result);
     report.worst_negative_slack_ps = rounded(report.worst_negative_slack_ps);
     report.total_negative_slack_ps = rounded(report.total_negative_slack_ps);

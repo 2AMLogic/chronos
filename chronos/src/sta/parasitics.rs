@@ -1,12 +1,12 @@
 //! Extracted parasitics in the analysis: matches the `*D_NET` blocks of a
 //! parsed [`Spef`] to the net bits of a linked [`Netlist`], and finds the
-//! wire capacitance and the Elmore delays an annotated net bit gives
-//! [`analyze_with_spef`](super::analyze_with_spef). What is read from a
-//! file, and how its names are matched, is stated once, in the documentation
-//! of the [`sta`](super) module.
+//! wire capacitance and the wire an annotated net bit gives
+//! [`analyze_with_spef`](super::analyze_with_spef) under a [`WireModel`].
+//! What is read from a file, and how its names are matched, is stated once,
+//! in the documentation of the [`sta`](super) module.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 use crate::graph::{EdgeKind, TimingGraph};
@@ -14,34 +14,75 @@ use crate::netlist::{bit_name, NetId, Netlist, Terminal};
 use crate::spef::names::unescaped;
 use crate::spef::{Connection, ConnectionKind, Header, NameDelimiters, Spef, TreeError};
 
+/// How the wire of a net bit with extracted parasitics acts on an edge that
+/// crosses it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WireModel {
+    /// The wire delays the edge by the Elmore delay of the load and leaves
+    /// its slew as it is. The default, and the model of
+    /// [`analyze_with_spef`](super::analyze_with_spef).
+    #[default]
+    Elmore,
+    /// The wire delays the edge by the two-moment estimate of the 50 % delay
+    /// of its step response, and slows the edge down: the 10–90 % transition
+    /// of that response adds to the slew at the driver in quadrature
+    /// ([`combine_slews_ps`](crate::spef::combine_slews_ps)), once the
+    /// driver's slew is put on the same thresholds
+    /// ([`AnalysisOptions::slew_thresholds`](super::AnalysisOptions::slew_thresholds)).
+    ///
+    /// The delay is that of the response to an ideal step: a driver that
+    /// switches slowly makes the 50 % crossing later than this, nearer the
+    /// Elmore delay. The estimates are poor at a load near the driver and
+    /// beside a much heavier one
+    /// ([`Net::two_moment_delays_ps`](crate::spef::Net::two_moment_delays_ps),
+    /// "Where the estimates are poor").
+    TwoMoment,
+}
+
+/// What the wire of an annotated net bit does to an edge along one net edge
+/// of the graph.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Wire {
+    /// The delay in ps the wire adds to the edge.
+    pub delay_ps: f64,
+    /// The 10–90 % transition in ps of the step response of the wire at its
+    /// load, when the wire slows the edge down; `None` when it does not.
+    pub step_slew_ps: Option<f64>,
+}
+
 /// What the `*D_NET` blocks of a SPEF file give the analysis.
 pub(super) struct Annotation {
     /// The extracted capacitance in fF of each annotated net bit: every
     /// `*CAP` record of its block once, a coupling capacitor at its full
     /// value.
     pub caps: Vec<(NetId, f64)>,
-    /// The Elmore delay in ps along each edge of the graph that is an
-    /// annotated net bit, from its driver to the load the edge ends at;
-    /// `None` along every other edge.
-    pub delays: Vec<Option<f64>>,
+    /// The wire along each edge of the graph that is an annotated net bit,
+    /// from its driver to the load the edge ends at; `None` along every
+    /// other edge.
+    pub wires: Vec<Option<Wire>>,
 }
 
 /// Matches the blocks of `spef` to the net bits of `netlist`, whose timing
-/// graph is `graph`.
+/// graph is `graph`, and times each wire under `model`.
 ///
 /// `wire_loads` holds the net bits with a wire capacitance in the
 /// constraints, by name, and `terminal_cap` gives the capacitance in fF with
 /// which a load terminal charges its net bit: that of a pin, or the pin load
-/// of an output port. The delay to a load is the first moment of the tree of
-/// its block rooted at the driver of the net bit, with the capacitance of
-/// every load terminal added at its node. A block is refused when one of
-/// those capacitances is negative or not finite.
+/// of an output port. The tree of a block is rooted at the driver of its net
+/// bit, with the capacitance of every load terminal added at its node. A
+/// block is refused when one of those capacitances is negative or not finite.
+///
+/// Under [`WireModel::Elmore`] the delay to a load is the first moment of
+/// the tree and nothing else; under [`WireModel::TwoMoment`] it is the
+/// two-moment estimate of the 50 % delay of the step response, with the
+/// 10–90 % transition of that response.
 pub(super) fn annotate(
     netlist: &Netlist<'_>,
     graph: &TimingGraph<'_>,
     spef: &Spef,
     wire_loads: impl Fn(&str) -> bool,
     terminal_cap: impl Fn(Terminal) -> f64,
+    model: WireModel,
 ) -> Result<Annotation, AnnotationError> {
     let names = Names::of(netlist, &spef.header);
     let vertices: HashMap<Terminal, usize> = graph
@@ -52,7 +93,7 @@ pub(super) fn annotate(
         .collect();
     let mut annotation = Annotation {
         caps: Vec::with_capacity(spef.nets.len()),
-        delays: vec![None; graph.edges.len()],
+        wires: vec![None; graph.edges.len()],
     };
     let mut annotated = HashSet::new();
     for block in &spef.nets {
@@ -116,18 +157,45 @@ pub(super) fn annotate(
         annotation.caps.push((id, block.total_cap_ff()));
 
         let driver = bit.driver.map(node).transpose()?;
-        let delays = block
-            .elmore_delays(driver, &pin_caps, names.delimiters)
-            .map_err(|error| AnnotationError::NotATree { net: net(), error })?;
+        let not_a_tree = |error| AnnotationError::NotATree { net: net(), error };
+        let wires: BTreeMap<_, Wire> = match model {
+            WireModel::Elmore => block
+                .elmore_delays(driver, &pin_caps, names.delimiters)
+                .map_err(not_a_tree)?
+                .into_iter()
+                .map(|(node, delay_ps)| {
+                    (
+                        node,
+                        Wire {
+                            delay_ps,
+                            step_slew_ps: None,
+                        },
+                    )
+                })
+                .collect(),
+            WireModel::TwoMoment => block
+                .two_moment_delays(driver, &pin_caps, names.delimiters)
+                .map_err(not_a_tree)?
+                .into_iter()
+                .map(|(node, delay)| {
+                    (
+                        node,
+                        Wire {
+                            delay_ps: delay.delay_ps,
+                            step_slew_ps: (delay.slew_ps > 0.0).then_some(delay.slew_ps),
+                        },
+                    )
+                })
+                .collect(),
+        };
         for &load in &bit.loads {
-            let (Some(&delay), Some(&vertex)) = (delays.get(node(load)?), vertices.get(&load))
-            else {
+            let (Some(&wire), Some(&vertex)) = (wires.get(node(load)?), vertices.get(&load)) else {
                 // An undriven net or the driver itself (an `inout` load).
                 continue;
             };
             for &edge in &graph.vertices[vertex].fanin {
                 if graph.edges[edge.0].kind == EdgeKind::Net(id) {
-                    annotation.delays[edge.0] = Some(delay);
+                    annotation.wires[edge.0] = Some(wire);
                 }
             }
         }
@@ -257,10 +325,11 @@ pub enum AnnotationError {
         /// [`Netlist::name`]: crate::netlist::Netlist::name
         pin: String,
     },
-    /// The RC network of a block gives no Elmore delays: it does not form a
-    /// valid resistive tree, or a load terminal of its net bit would add a
+    /// The RC network of a block gives no wire delays: it does not form a
+    /// valid resistive tree, a load terminal of its net bit would add a
     /// capacitance that is negative or not finite at its node, which is a
-    /// [`TreeError::InvalidExtraCap`] naming that node.
+    /// [`TreeError::InvalidExtraCap`] naming that node, or a delay derived
+    /// from its moments is not finite.
     NotATree {
         /// The name of the block.
         net: String,

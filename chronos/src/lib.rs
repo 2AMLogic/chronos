@@ -14,9 +14,13 @@
 //! removal checks of asynchronous resets, on ideal or propagated clocks.
 //! The analysis matches the four fixtures without parasitics (`inv_chain`,
 //! `comb_mux_adder`, `reg_to_reg`, `async_reset`). With a SPEF file it takes
-//! net load and Elmore wire delay from the extracted RC trees and matches the
-//! hand derivation of a fifth fixture, `rc_pipeline`; a transition does not
-//! degrade along a wire.
+//! the net load and, by default, the Elmore wire delay from the extracted RC
+//! trees and matches the hand derivation of a fifth fixture, `rc_pipeline`,
+//! where a transition does not degrade along a wire;
+//! [`sta::WireModel::TwoMoment`] propagates the two-moment delay instead and
+//! degrades the slew along a wire, putting the slews of the library, which it
+//! reads with [`liberty::SlewThresholds`], on the thresholds of the wire's
+//! step response and back.
 //! [`sdf`] writes the delays and the checks an analysis states as an SDF 3.0
 //! file, for back-annotation.
 
