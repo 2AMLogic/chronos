@@ -1,7 +1,9 @@
 //! Static timing analysis of a netlist: what [`analyze`] computes from a
 //! linked [`Netlist`], the [`TimingGraph`] that [`build`](crate::graph::build)
-//! made of it, and a [`TimingConstraints`], and what [`analyze_with_spef`]
-//! computes when it is also given the extracted parasitics of a [`Spef`].
+//! made of it, and a [`TimingConstraints`], what [`analyze_with_spef`]
+//! computes when it is also given the extracted parasitics of a [`Spef`], and
+//! what [`analyze_with_options`] computes under any [`WireModel`] and the
+//! thresholds of any library.
 //!
 //! # The model
 //!
@@ -26,17 +28,27 @@
 //!   an output port it reaches. A delay arc reads its tables at that load,
 //!   as it does at a lumped one: the resistance of the wire hides none of it
 //!   from the driver.
-//! * The edge from the driver to a load is delayed by the Elmore delay of
-//!   the load: each resistor on the way from the driver adds its resistance
-//!   times all the capacitance beyond it, the capacitance of the pins and of
-//!   the port at their nodes included
-//!   ([`Net::elmore_delays_from_ps`](crate::spef::Net::elmore_delays_from_ps)).
-//! * The slew passes through the wire unchanged. A wire does slow an edge
-//!   down, and the analysis does not model that yet: the transition at a
-//!   load is the transition at the driver.
-//! * An ideal clock ignores the wire delay of its network, as it ignores the
-//!   delay of the cells in it. A propagated clock is delayed by the wires on
-//!   the way to a clock pin, which moves the launch and the capture alike.
+//! * The wire from the driver to a load delays the edge, after the
+//!   [`WireModel`] of the analysis, which
+//!   [`analyze_with_options`] states and the other entry points leave at its
+//!   default:
+//!   * [`WireModel::Elmore`], the default, by the Elmore delay of the load:
+//!     each resistor on the way from the driver adds its resistance times all
+//!     the capacitance beyond it, the capacitance of the pins and of the port
+//!     at their nodes included
+//!     ([`Net::elmore_delays_from_ps`](crate::spef::Net::elmore_delays_from_ps)).
+//!     The slew passes through the wire unchanged.
+//!   * [`WireModel::TwoMoment`] by the two-moment estimate of the 50 % delay
+//!     of the step response of the load
+//!     ([`Net::two_moment_delays_ps`](crate::spef::Net::two_moment_delays_ps)).
+//!     The slew at the load is the slew at the driver combined with the
+//!     10–90 % transition of that response
+//!     ([`combine_slews_ps`](crate::spef::combine_slews_ps)): a wire slows
+//!     an edge down.
+//! * An ideal clock ignores the wire of its network, its delay and its
+//!   effect on the slew alike, as it ignores the delay of the cells in it. A
+//!   propagated clock is delayed and slowed down by the wires on the way to
+//!   a clock pin, which moves the launch and the capture alike.
 //!
 //! A net bit without a block keeps the lumped model above. A net bit with
 //! both a block and a wire capacitance in the constraints is refused, so
@@ -66,6 +78,36 @@
 //! so the hierarchy divider separates nothing in it: it is a character of
 //! the name like any other, and `blk/u1:A` is the pin `A` of the instance
 //! the netlist spells `\blk/u1`.
+//!
+//! # Slews and the thresholds of the library
+//!
+//! The analysis carries a slew as the library states it. A transition read
+//! from a `rise_transition` or `fall_transition` table is the time the edge
+//! takes between the thresholds of the library
+//! ([`SlewThresholds`](crate::liberty::SlewThresholds)), and a slew indexes
+//! the `input_net_transition` axis of a table and the transition axes of a
+//! check as it is. The transition of an [`InputConstraint`] is taken to be
+//! measured between the same thresholds: it has no library of its own, and
+//! the cells it reaches have no other. So a report states slews as the
+//! library does, whatever the wire model.
+//!
+//! The step response of a wire is known at 10–90 %. A library that states a
+//! `slew_derate_from_library` other than 1.0 has normalized its slews, so
+//! that a table value is a 10–90 % transition, and nothing is converted.
+//! Otherwise, under [`WireModel::TwoMoment`], the slew at the driver is put
+//! on those thresholds before the two are combined, and the result is put
+//! back: by 1 for the default thresholds and, for others, by
+//! `ln 9 / |ln(a / b)|`, the ratio of the times the step response of one RC
+//! section takes between the two pairs (`a` and `b`: the distances from the
+//! level the edge ends at, at the library's thresholds). That response is
+//! the one the two-moment slew is exact for. It is a model: the response of
+//! a wire to a ramp, and the output of a cell, have tails it has not, and a
+//! linear ramp would give another ratio, `80 / (upper − lower)`.
+//!
+//! The delay of an edge is whatever the library and the wire model state,
+//! and the two-moment delay is the time between the 50 % crossings of a step
+//! response. A library whose delay thresholds are not 50 % is analyzed as if
+//! they were.
 //!
 //! Timing starts at an input port with an [`InputConstraint`], and at each
 //! source port of a clock, where every edge of the clock's waveform arrives
@@ -124,14 +166,18 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use crate::graph::{build, EdgeId, EdgeKind, TimingCheck, TimingGraph, VertexId};
-use crate::liberty::{Direction, Pin, Table, TimingArc, TimingSense, TimingType, Variable};
+use crate::liberty::{
+    Direction, Pin, SlewThresholds, Table, TimingArc, TimingSense, TimingType, Variable,
+};
 use crate::netlist::{NetId, Netlist, Terminal};
-use crate::spef::Spef;
+use crate::spef::{combine_slews_ps, Spef};
 
 mod from_sdc;
 mod parasitics;
+mod slew;
 pub use from_sdc::SdcConversionError;
-pub use parasitics::AnnotationError;
+pub use parasitics::{AnnotationError, WireModel};
+use slew::SlewScale;
 
 /// Analyzes the timing of the netlist that `graph` was built from, under
 /// `constraints`.
@@ -257,7 +303,13 @@ pub fn analyze<'a, 'lib>(
     graph: &'a TimingGraph<'lib>,
     constraints: &TimingConstraints,
 ) -> Result<TimingResult, StaError> {
-    Analyzer::new(netlist, graph, constraints, None).run()
+    analyze_with_options(
+        netlist,
+        graph,
+        constraints,
+        None,
+        &AnalysisOptions::default(),
+    )
 }
 
 /// Analyzes the timing of the netlist that `graph` was built from, under
@@ -265,8 +317,11 @@ pub fn analyze<'a, 'lib>(
 ///
 /// A net bit with a `*D_NET` block in `spef` takes its wire capacitance and
 /// its wire delay from that block, as the [module documentation](self)
-/// describes; every other net bit is the lumped capacitance [`analyze`]
-/// makes of it. A file without such a block gives the result of [`analyze`].
+/// describes: timed by its Elmore delay, which leaves the slew as it is,
+/// which is [`WireModel::Elmore`] with the thresholds of a library that
+/// states none. [`analyze_with_options`] analyzes with other options. Every
+/// other net bit is the lumped capacitance [`analyze`] makes of it. A file
+/// without such a block gives the result of [`analyze`].
 ///
 /// # Errors
 ///
@@ -385,7 +440,191 @@ pub fn analyze_with_spef<'a, 'lib>(
     constraints: &TimingConstraints,
     spef: &Spef,
 ) -> Result<TimingResult, StaError> {
-    Analyzer::new(netlist, graph, constraints, Some(spef)).run()
+    analyze_with_options(
+        netlist,
+        graph,
+        constraints,
+        Some(spef),
+        &AnalysisOptions::default(),
+    )
+}
+
+/// What an analysis takes beyond its constraints: how the wire of a net bit
+/// with extracted parasitics acts on an edge, and between which thresholds
+/// the library measures a transition.
+///
+/// [`AnalysisOptions::default`] times a wire by its Elmore delay and takes
+/// the thresholds of a library that states none, which is what [`analyze`]
+/// and [`analyze_with_spef`] analyze with. A library that states other
+/// thresholds matters under [`WireModel::TwoMoment`] alone.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AnalysisOptions {
+    /// How the wire of an annotated net bit delays an edge and changes its
+    /// slew.
+    pub wire_model: WireModel,
+    /// The thresholds between which the library measures a transition, and
+    /// its slew derate:
+    /// [`Library::slew_thresholds`](crate::liberty::Library::slew_thresholds)
+    /// of the library the netlist was linked against.
+    pub slew_thresholds: SlewThresholds,
+}
+
+impl Default for AnalysisOptions {
+    /// The Elmore wire model and the thresholds of a library that states
+    /// none: 10 and 90 %, and no derate.
+    fn default() -> Self {
+        Self {
+            wire_model: WireModel::Elmore,
+            slew_thresholds: SlewThresholds::default(),
+        }
+    }
+}
+
+/// Analyzes the timing of the netlist that `graph` was built from, under
+/// `constraints`, with the wires that `spef` holds extracted parasitics for,
+/// after `options`.
+///
+/// This is [`analyze_with_spef`] with the [`WireModel`] and the
+/// [`SlewThresholds`] of `options`, or [`analyze`] when `spef` is `None`.
+/// The [module documentation](self) states what each wire model does and how
+/// the slews of the library are put on the thresholds of a wire's step
+/// response.
+///
+/// # Errors
+///
+/// Returns the errors of [`analyze`] and of [`analyze_with_spef`], and a
+/// [`StaError::SlewThresholds`] when the thresholds of `options` are not,
+/// for either edge, two distinct percentages strictly between 0 and 100, or
+/// when their derate is not positive.
+///
+/// # Examples
+///
+/// ```
+/// use chronos::graph::build;
+/// use chronos::liberty::{parse as parse_library, Library};
+/// use chronos::netlist::{link, parse};
+/// use chronos::spef;
+/// use chronos::sta::{
+///     analyze_with_options, AnalysisOptions, Clock, ClockPropagation, InputConstraint,
+///     OutputConstraint, TimingConstraints, WireModel,
+/// };
+///
+/// // The library of the `analyze_with_spef` example, measured between 20 % and 80 %.
+/// let library_src = r#"
+///   library (demo) {
+///     time_unit : "1ps"; capacitive_load_unit (1, ff); voltage_unit : "1V";
+///     current_unit : "1mA"; pulling_resistance_unit (1, kohm); leakage_power_unit : "1nW";
+///     slew_lower_threshold_pct_rise : 20.0;
+///     slew_upper_threshold_pct_rise : 80.0;
+///     slew_lower_threshold_pct_fall : 20.0;
+///     slew_upper_threshold_pct_fall : 80.0;
+///     lu_table_template (t) {
+///       variable_1 : input_net_transition;
+///       index_1 ( "5.0, 50.0" );
+///     }
+///     cell (INV) {
+///       pin (A) { direction : input; capacitance : 2.0; }
+///       pin (ZN) {
+///         direction : output;
+///         timing () {
+///           related_pin : "A"; timing_sense : negative_unate;
+///           cell_rise (t) { values ( "22.0, 40.0" ); }
+///           cell_fall (t) { values ( "16.5, 30.0" ); }
+///           rise_transition (t) { values ( "11.0, 20.0" ); }
+///           fall_transition (t) { values ( "11.0, 20.0" ); }
+///         }
+///       }
+///     }
+///   }
+/// "#;
+/// let library = Library::from_ast(&parse_library(library_src)?)?;
+/// let netlist_src = "module top (a, b);\n  input a;\n  output b;\n  wire n;\n  INV u1 (.A(a), .ZN(n));\n  INV u2 (.A(n), .ZN(b));\nendmodule\n";
+/// let netlist = link(&parse(netlist_src)?.modules[0], &library)?;
+/// let graph = build(&netlist)?;
+/// # let constraints = TimingConstraints {
+/// #     clocks: [(
+/// #         "vclk".to_owned(),
+/// #         Clock {
+/// #             period: 100.0,
+/// #             waveform: vec![0.0, 50.0],
+/// #             propagation: ClockPropagation::Ideal,
+/// #             sources: Vec::new(),
+/// #         },
+/// #     )].into(),
+/// #     inputs: [(
+/// #         "a".to_owned(),
+/// #         InputConstraint {
+/// #             arrival_min: 10.0,
+/// #             arrival_max: 10.0,
+/// #             transition_rise: 10.0,
+/// #             transition_fall: 10.0,
+/// #         },
+/// #     )].into(),
+/// #     outputs: [(
+/// #         "b".to_owned(),
+/// #         OutputConstraint {
+/// #             clock: "vclk".to_owned(),
+/// #             delay_min: 1.0,
+/// #             delay_max: 5.0,
+/// #             pin_load: 3.0,
+/// #         },
+/// #     )].into(),
+/// #     wire_caps: Default::default(),
+/// # };
+///
+/// // One 4 kilohm resistor from u1/ZN to u2/A, with 3 fF of wire at its far end.
+/// let parasitics = spef::parse(
+///     r#"*SPEF "IEEE 1481-1999"
+/// *DESIGN "top"
+/// *DIVIDER /
+/// *DELIMITER :
+/// *BUS_DELIMITER [ ]
+/// *T_UNIT 1 PS
+/// *C_UNIT 1 FF
+/// *R_UNIT 1 KOHM
+/// *L_UNIT 1 HENRY
+/// *D_NET n 3
+/// *CONN
+/// *I u1:ZN O
+/// *I u2:A I
+/// *CAP
+/// 1 u2:A 3
+/// *RES
+/// 1 u1:ZN u2:A 4
+/// *END
+/// "#,
+/// )?;
+/// let options = AnalysisOptions {
+///     wire_model: WireModel::TwoMoment,
+///     slew_thresholds: library.slew_thresholds,
+/// };
+/// let wired = analyze_with_options(&netlist, &graph, &constraints, Some(&parasitics), &options)?;
+///
+/// let (driver, receiver) = (&wired.paths[1].points[2], &wired.paths[1].points[3]);
+/// assert_eq!((driver.pin.as_str(), receiver.pin.as_str()), ("u1/ZN", "u2/A"));
+/// // One section of 4 kilohms into 5 fF: its step response takes ln 2 * 20 ps
+/// // to reach 50 %, ln 4 * 20 ps to go from 20 % to 80 %.
+/// assert!((receiver.delay - std::f64::consts::LN_2 * 20.0).abs() < 1e-9);
+/// // u1 switches in 12 ps. The wire adds its own 27.7 ps in quadrature.
+/// assert!((driver.slew - 12.0).abs() < 1e-9);
+/// let expected = (12.0_f64.powi(2) + (4.0_f64.ln() * 20.0).powi(2)).sqrt();
+/// assert!((receiver.slew - expected).abs() < 1e-9);
+///
+/// // The default model keeps the Elmore delay and the slew of the driver.
+/// let default = analyze_with_options(&netlist, &graph, &constraints, Some(&parasitics), &AnalysisOptions::default())?;
+/// let receiver = &default.paths[1].points[3];
+/// assert!((receiver.delay - 20.0).abs() < 1e-9);
+/// assert_eq!(receiver.slew, 12.0);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn analyze_with_options<'a, 'lib>(
+    netlist: &'a Netlist<'lib>,
+    graph: &'a TimingGraph<'lib>,
+    constraints: &TimingConstraints,
+    spef: Option<&Spef>,
+    options: &AnalysisOptions,
+) -> Result<TimingResult, StaError> {
+    Analyzer::new(netlist, graph, constraints, spef, options)?.run()
 }
 
 /// The timing constraints of a design. Construct them directly or use
@@ -446,6 +685,10 @@ pub enum ClockPropagation {
 
 /// What constrains an input port: when its signal arrives and how fast it
 /// switches.
+///
+/// The transitions are measured between the thresholds of the library the
+/// netlist was linked against, as the transitions of its cells are: a
+/// constraint has no thresholds of its own.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InputConstraint {
     /// The earliest arrival of either edge in ps: the `-min` input delay. At
@@ -809,6 +1052,14 @@ pub enum StaError {
     /// The SPEF file given to [`analyze_with_spef`] does not annotate the
     /// netlist.
     Annotation(AnnotationError),
+    /// The slew thresholds of the [`AnalysisOptions`] are not, for either
+    /// edge, two distinct percentages strictly between 0 and 100, or their
+    /// derate is not a positive number.
+    SlewThresholds {
+        /// What is wrong, for example `slew_derate_from_library of the
+        /// analysis options is 0`.
+        what: String,
+    },
 }
 
 impl fmt::Display for StaError {
@@ -871,6 +1122,11 @@ impl fmt::Display for StaError {
                 "the {table} table of the arc from {related_pin:?} to {pin:?} of cell {cell:?} is indexed by {variable:?} along {axis}, not a pin transition"
             ),
             Self::Annotation(error) => error.fmt(f),
+            Self::SlewThresholds { what } => write!(
+                f,
+                "{what}: the thresholds of a transition must differ and lie strictly between \
+                 0 and 100 %, and the derate must be a positive number"
+            ),
         }
     }
 }
@@ -983,10 +1239,15 @@ struct Analyzer<'a, 'lib> {
     arrivals: Vec<Vec<[Option<Arrival>; 2]>>,
     /// The extracted parasitics, if the analysis was given any.
     spef: Option<&'a Spef>,
-    /// The delay in ps of the wire along each edge of the graph that is an
-    /// annotated net bit; `None` along a delay arc and a net bit without
+    /// How the wire of an annotated net bit acts on an edge.
+    wire_model: WireModel,
+    /// The wire along each edge of the graph that is an annotated net bit:
+    /// its delay, and the 10–90 % transition of its step response where the
+    /// wire model states one; `None` along a delay arc and a net bit without
     /// parasitics. Empty without parasitics.
-    wire_delays: Vec<Option<f64>>,
+    wires: Vec<Option<parasitics::Wire>>,
+    /// Puts the slew of each edge on the 10–90 % thresholds and back.
+    slews: SlewScale,
 }
 
 impl<'a, 'lib> Analyzer<'a, 'lib> {
@@ -995,8 +1256,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         graph: &'a TimingGraph<'lib>,
         constraints: &'a TimingConstraints,
         spef: Option<&'a Spef>,
-    ) -> Self {
-        Self {
+        options: &AnalysisOptions,
+    ) -> Result<Self, StaError> {
+        Ok(Self {
             netlist,
             graph,
             constraints,
@@ -1006,8 +1268,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             fanout: Vec::new(),
             arrivals: Vec::new(),
             spef,
-            wire_delays: Vec::new(),
-        }
+            wire_model: options.wire_model,
+            wires: Vec::new(),
+            slews: SlewScale::new(&options.slew_thresholds)?,
+        })
     }
 
     fn run(mut self) -> Result<TimingResult, StaError> {
@@ -1025,11 +1289,12 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 spef,
                 |net| self.constraints.wire_caps.contains_key(net),
                 |load| self.terminal_cap(load),
+                self.wire_model,
             )?;
             for (net, cap) in annotation.caps {
                 wire[net.0] = cap;
             }
-            self.wire_delays = annotation.delays;
+            self.wires = annotation.wires;
         }
         self.find_loads(&wire)?;
         let sweeps = ANALYSES.map(|analysis| self.sweep(analysis, &starts));
@@ -1356,12 +1621,22 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         }
     }
 
-    /// The delay in ps of the wire along the net edge `e` for the arrival
-    /// `source` at its driver: the Elmore delay of an annotated net bit.
-    /// `None` where the wire delays nothing: along a net bit without
-    /// parasitics, and inside the network of an ideal clock, whose edges
-    /// reach every pin as the waveform states them.
-    fn wire_delay(&self, e: EdgeId, source: &Arrival) -> Option<f64> {
+    /// The wire along the net edge `e` for the arrival `source` at its
+    /// driver, on the edge `to`: the delay it adds in ps and, under the
+    /// two-moment model, the slew it leaves at the load. `None` where the
+    /// wire does nothing: along a net bit without parasitics, and inside the
+    /// network of an ideal clock, whose edges reach every pin as the waveform
+    /// states them.
+    ///
+    /// The slew at the load puts the slew at the driver on the 10–90 %
+    /// thresholds, combines it there with the step response of the wire, and
+    /// puts the result back on the thresholds of the library.
+    fn wire_crossing(
+        &self,
+        e: EdgeId,
+        source: &Arrival,
+        to: Transition,
+    ) -> Option<(f64, Option<f64>)> {
         let ideal = source
             .launched
             .and_then(|index| self.launches.get(index))
@@ -1369,7 +1644,12 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         if ideal {
             return None;
         }
-        self.wire_delays.get(e.0).copied().flatten()
+        let wire = self.wires.get(e.0).copied().flatten()?;
+        let slew = wire.step_slew_ps.map(|step| {
+            let driver = self.slews.on_10_90(to, source.slew);
+            self.slews.on_library(to, combine_slews_ps(driver, step))
+        });
+        Some((wire.delay_ps, slew))
     }
 
     /// The capacitance in fF of the net bit `v` drives, if it drives one.
@@ -1411,10 +1691,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 for to in EDGES {
                     for from in EDGES {
                         let carried = match &edge.kind {
-                            // A wire delays an edge and leaves its slew as it is.
+                            // A wire delays an edge, and under the two-moment
+                            // model slows it down.
                             EdgeKind::Net(_) if from == to => {
-                                on(to).map(|source| match self.wire_delay(e, &source) {
-                                    Some(delay) => {
+                                on(to).map(|source| match self.wire_crossing(e, &source, to) {
+                                    Some((delay, Some(slew))) => {
+                                        (source, slew, source.time + delay, delay)
+                                    }
+                                    Some((delay, None)) => {
                                         (source, source.slew, source.time + delay, delay)
                                     }
                                     None => (source, source.slew, source.time, 0.0),

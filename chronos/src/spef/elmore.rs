@@ -167,7 +167,7 @@ impl<'a> Tree<'a> {
 
     /// Assemble the RC tree using the caller's node naming rules. An
     /// undriven net still needs a connected, acyclic resistor network.
-    fn rooted(
+    pub(super) fn rooted(
         net: &'a Net,
         driver: Option<&str>,
         pin_caps_ff: &[(&'a str, f64)],

@@ -26,8 +26,10 @@ OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- rc
 | `rc_pipeline.dmp_ceff_elmore.txt` | `dmp_ceff_elmore`, which is also what the program uses when none is set |
 
 Each of the two names its setting on a `CHRONOS_DELAY_CALCULATOR` line.
-Neither equals the report of `chronos::sta`, whose wires have an Elmore
-delay: `tests/spef_sta.rs` holds the differences, and
+Neither equals the report of `chronos::sta`: under its default wire model a
+wire has an Elmore delay and leaves the slew alone, under its two-moment
+wire model a two-moment delay and a slower slew. `tests/spef_sta.rs` holds
+the differences of both, and
 [`fixtures/rc_pipeline/README.md`](../../../../fixtures/rc_pipeline/README.md#comparison-with-opensta)
 explains them.
 

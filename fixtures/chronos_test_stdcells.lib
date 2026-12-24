@@ -11,6 +11,10 @@
  * Units: times are picoseconds (time_unit "1ps"), capacitances are
  * femtofarads (capacitive_load_unit (1, ff)).
  *
+ * Every transition in the library is the time an edge takes between 20 % and
+ * 80 % of the voltage swing, on both edges (slew_lower_threshold_pct_* and
+ * slew_upper_threshold_pct_*), and no derate is stated.
+ *
  * Every delay and transition table is deliberately linear in both of its
  * indices, with no cross term, so a value can be derived by hand exactly
  * (bilinear interpolation is exact for such a table, and linear
@@ -63,10 +67,10 @@ library ( "chronos_test_stdcells" ) {
   input_threshold_pct_fall : 50.0;
   output_threshold_pct_rise : 50.0;
   output_threshold_pct_fall : 50.0;
-  slew_lower_rise_threshold : 20.0;
-  slew_upper_rise_threshold : 80.0;
-  slew_lower_fall_threshold : 20.0;
-  slew_upper_fall_threshold : 80.0;
+  slew_lower_threshold_pct_rise : 20.0;
+  slew_upper_threshold_pct_rise : 80.0;
+  slew_lower_threshold_pct_fall : 20.0;
+  slew_upper_threshold_pct_fall : 80.0;
   slew_derate_from_library : 1.0;
 
   lu_table_template ( delay_2x2 ) {

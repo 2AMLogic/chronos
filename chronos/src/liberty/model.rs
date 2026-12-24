@@ -1,6 +1,6 @@
-//! The typed model of a Liberty library: its units, timing and power
-//! templates, cells, pins, timing arcs with their NLDM tables, and power
-//! data.
+//! The typed model of a Liberty library: its units, its slew thresholds, its
+//! timing and power templates, cells, pins, timing arcs with their NLDM
+//! tables, and power data.
 //!
 //! [`Library::from_ast`] walks the tree that [`parse`](super::parse) made and
 //! reads what a timing or a power engine needs from it, by the published
@@ -43,6 +43,9 @@ pub struct Library {
     pub templates: Vec<TableTemplate>,
     /// The `power_lut_template` groups, in file order.
     pub power_templates: Vec<TableTemplate>,
+    /// The thresholds between which the library measures a transition, and
+    /// its slew derate: as stated, else at the defaults of the format.
+    pub slew_thresholds: SlewThresholds,
     /// The `cell` groups, in file order.
     pub cells: Vec<Cell>,
 }
@@ -57,6 +60,12 @@ impl Library {
     /// `power_lut_template` of that name, or a `lu_table_template` of it;
     /// `scalar`, the format's predefined template of one value, needs none.
     /// Power tables support at most two axes, including template overrides.
+    ///
+    /// The five slew attributes are read as written, each at its default
+    /// where the group does not state it ([`SlewThresholds`]). A threshold
+    /// that is not strictly between 0 and 100 %, a rising or a falling pair
+    /// whose thresholds are equal, and a derate that is not a positive number
+    /// are a [`LibertyError::InvalidSlew`].
     ///
     /// A pin's `function` and the expressions of a cell's `ff` and `latch`
     /// groups are read as [`Expr`] boolean expressions. Every name in them
@@ -173,6 +182,7 @@ impl Library {
             units,
             templates: templates.into_iter().map(|t| t.model).collect(),
             power_templates: power_templates.into_iter().map(|t| t.model).collect(),
+            slew_thresholds: SlewThresholds::of(group)?,
             cells,
         })
     }
@@ -208,6 +218,152 @@ impl Units {
             resistance: unit(items, "pulling_resistance_unit", Quantity::Resistance, at)?,
             power: unit(items, "leakage_power_unit", Quantity::Power, at)?,
         })
+    }
+}
+
+/// The thresholds between which a library measures a transition, and the
+/// factor that normalizes its slews to the 10–90 % thresholds.
+///
+/// A `library` group states them with five simple attributes (Liberty
+/// Reference Manual R-2020.09, ch. 2, "library Group"; Liberty User Guide
+/// R-2020.09, the `slew_derate_from_library` attribute of the `library` group):
+///
+/// | Attribute | Default | Field |
+/// |---|---|---|
+/// | `slew_lower_threshold_pct_rise` | 10.0 | [`lower_rise`](Self::lower_rise) |
+/// | `slew_upper_threshold_pct_rise` | 90.0 | [`upper_rise`](Self::upper_rise) |
+/// | `slew_lower_threshold_pct_fall` | 90.0 | [`lower_fall`](Self::lower_fall) |
+/// | `slew_upper_threshold_pct_fall` | 10.0 | [`upper_fall`](Self::upper_fall) |
+/// | `slew_derate_from_library` | 1.0 | [`derate`](Self::derate) |
+///
+/// The thresholds are percentages of the voltage swing. Every transition time
+/// of the library is the time an edge takes between them: along the
+/// `input_net_transition` axis of a template and in the `rise_transition`
+/// and `fall_transition` tables. The defaults name the lower threshold as
+/// the one the edge starts from, which for a falling edge is the larger
+/// percentage. Libraries also name the lower voltage on both edges, so the
+/// two thresholds are kept as written, and which ends the transition is left
+/// to whoever uses them.
+///
+/// The derate is the factor the library normalized its slews with: the
+/// multiplicative factor used to normalize the slews in the library (Liberty
+/// User Guide R-2020.09, `slew_derate_from_library`). A transition in a
+/// table is the one measured between the thresholds divided by it, so a
+/// table value times the derate is that transition; the guide gives the
+/// factor as that transition over the 10–90 % transition of the same edge.
+/// It is 1.0 where nothing is stated, and, by the guide, between 0.4 and 1.0
+/// and required as soon as the thresholds are not 10 and 90 %. The model
+/// reads any positive number.
+///
+/// The delay thresholds, `input_threshold_pct_rise` and the other three, are
+/// not read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SlewThresholds {
+    /// `slew_lower_threshold_pct_rise`, in percent.
+    pub lower_rise: f64,
+    /// `slew_upper_threshold_pct_rise`, in percent.
+    pub upper_rise: f64,
+    /// `slew_lower_threshold_pct_fall`, in percent.
+    pub lower_fall: f64,
+    /// `slew_upper_threshold_pct_fall`, in percent.
+    pub upper_fall: f64,
+    /// `slew_derate_from_library`: the library's transition at its
+    /// thresholds, as a multiple of its 10–90 % transition.
+    pub derate: f64,
+}
+
+impl Default for SlewThresholds {
+    /// The thresholds and the derate of a library that states none of them.
+    fn default() -> Self {
+        Self {
+            lower_rise: 10.0,
+            upper_rise: 90.0,
+            lower_fall: 90.0,
+            upper_fall: 10.0,
+            derate: 1.0,
+        }
+    }
+}
+
+impl SlewThresholds {
+    /// The five slew attributes of a `library` group, each at its default
+    /// where the group does not state it.
+    fn of(library: &Group<'_>) -> Result<Self, LibertyError> {
+        let items = &library.items[..];
+        let rise = pair(
+            items,
+            ("slew_lower_threshold_pct_rise", 10.0),
+            ("slew_upper_threshold_pct_rise", 90.0),
+        )?;
+        let fall = pair(
+            items,
+            ("slew_lower_threshold_pct_fall", 90.0),
+            ("slew_upper_threshold_pct_fall", 10.0),
+        )?;
+        let (derate, at) = stated(items, "slew_derate_from_library", 1.0)?;
+        if let Some(attr) = at.filter(|_| derate <= 0.0) {
+            return Err(invalid_slew("slew_derate_from_library", attr));
+        }
+        Ok(Self {
+            lower_rise: rise.0,
+            upper_rise: rise.1,
+            lower_fall: fall.0,
+            upper_fall: fall.1,
+            derate,
+        })
+    }
+}
+
+/// The lower and the upper threshold of one edge, each a percentage strictly
+/// between 0 and 100, and the two distinct: as the group states them, else
+/// at their defaults.
+fn pair(
+    items: &[Item<'_>],
+    (lower_name, lower_default): (&'static str, f64),
+    (upper_name, upper_default): (&'static str, f64),
+) -> Result<(f64, f64), LibertyError> {
+    let (lower, lower_at) = stated(items, lower_name, lower_default)?;
+    let (upper, upper_at) = stated(items, upper_name, upper_default)?;
+    let is_percent = |value| value > 0.0 && value < 100.0;
+    // A default is in range, so a value outside it was stated.
+    if let Some(attr) = lower_at.filter(|_| !is_percent(lower)) {
+        return Err(invalid_slew(lower_name, attr));
+    }
+    if let Some(attr) = upper_at.filter(|_| !is_percent(upper)) {
+        return Err(invalid_slew(upper_name, attr));
+    }
+    // The defaults differ, so of two equal thresholds one was stated.
+    if let Some(attr) = upper_at.or(lower_at).filter(|_| lower == upper) {
+        let name = if upper_at.is_some() {
+            upper_name
+        } else {
+            lower_name
+        };
+        return Err(invalid_slew(name, attr));
+    }
+    Ok((lower, upper))
+}
+
+/// The error for the slew attribute `name` stated by `attr`.
+fn invalid_slew(name: &'static str, attr: &Attr<'_>) -> LibertyError {
+    LibertyError::InvalidSlew {
+        attribute: name,
+        text: attr.value.unquoted().to_owned(),
+        span: attr.value.span,
+    }
+}
+
+/// The simple attribute called `name` as a number without a unit, at
+/// `default` when the group does not state it, with the attribute where it
+/// is stated.
+fn stated<'a>(
+    items: &'a [Item<'a>],
+    name: &'static str,
+    default: f64,
+) -> Result<(f64, Option<&'a Attr<'a>>), LibertyError> {
+    match simple(items, name)? {
+        Some(attr) => Ok((number(Scale::IDENTITY, &attr.value)?, Some(attr))),
+        None => Ok((default, None)),
     }
 }
 
@@ -2264,6 +2420,19 @@ pub enum LibertyError {
         /// The name.
         span: Span,
     },
+    /// A slew threshold of the `library` group that is not strictly between
+    /// 0 and 100 % or equals the other threshold of its edge, or a
+    /// `slew_derate_from_library` that is not positive.
+    InvalidSlew {
+        /// The name of the attribute at fault: the one whose stated value is
+        /// wrong or, of a pair that does not differ, the upper one where it
+        /// is stated and else the lower one.
+        attribute: &'static str,
+        /// The value as written.
+        text: String,
+        /// The value.
+        span: Span,
+    },
 }
 
 impl LibertyError {
@@ -2290,7 +2459,8 @@ impl LibertyError {
             | Self::InvalidTable { span, .. }
             | Self::StateVariables { span, .. }
             | Self::DuplicateGroup { span, .. }
-            | Self::UnknownName { span, .. } => *span,
+            | Self::UnknownName { span, .. }
+            | Self::InvalidSlew { span, .. } => *span,
             Self::Expression { source, .. } => source.span,
         }
     }
@@ -2373,6 +2543,13 @@ impl fmt::Display for LibertyError {
             Self::UnknownName { text, .. } => {
                 write!(f, "{text:?} names no pin or state variable of the cell")
             }
+            Self::InvalidSlew {
+                attribute, text, ..
+            } => write!(
+                f,
+                "{attribute} is {text}: a slew threshold lies strictly between 0 and 100 % and \
+                 differs from the other threshold of its edge, and a slew derate is positive"
+            ),
         }
     }
 }

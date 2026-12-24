@@ -15,10 +15,12 @@ on ideal or propagated clocks, and matches the three fixtures without
 parasitics (`inv_chain`, `comb_mux_adder`, `reg_to_reg`). Recovery and
 removal checks are not analyzed. The SDC reader models clocks, I/O delays and
 timing exceptions. The SPEF reader computes Elmore delays and estimates delay
-and slew from two moments. STA uses the extracted net load and Elmore wire
-delay and reproduces the hand derivation of a fourth fixture (`rc_pipeline`).
-STA passes slew through a wire unchanged.
-The Liberty model reads leakage and internal power data.
+and slew from two moments. STA uses the extracted net load and, by default,
+the Elmore wire delay, and reproduces the hand derivation of a fourth fixture
+(`rc_pipeline`); a second wire model propagates the two-moment delay and
+degrades the slew along a wire, between the thresholds of the library and
+those of the wire. The Liberty model reads the slew thresholds and the slew
+derate of a library, and its leakage and internal power data.
 
 ## Why build this
 

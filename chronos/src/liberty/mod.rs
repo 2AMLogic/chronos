@@ -10,9 +10,10 @@
 //!
 //! Nothing is interpreted beyond that: numbers, units and escape sequences
 //! stay as written, and every node has a span. [`Library::from_ast`] is the
-//! stage that converts them. It reads the units, timing and power templates,
-//! cells, pins with their [`Expr`] functions, timing arcs, power groups and
-//! the `ff` and `latch` groups of the file's `library` group into a
+//! stage that converts them. It reads the units, the slew thresholds, timing
+//! and power templates, cells, pins with their [`Expr`] functions, timing
+//! arcs, power groups and the `ff` and `latch` groups of the file's `library`
+//! group into a
 //! [`Library`] whose numbers are in picoseconds, femtofarads, watts and
 //! femtojoules, and it reports what it cannot read as a [`LibertyError`] at
 //! the span of the statement at fault. A function or a sequential group's
@@ -34,7 +35,8 @@ pub use ast::{Attr, ComplexAttr, File, Group, Item, Pos, Span, Value, ValueKind}
 pub use expr::{Expr, MAX_NESTING};
 pub use model::{
     Cell, ClearPreset, Direction, FlipFlop, InternalPower, Latch, LeakagePower, LibertyError,
-    Library, Pin, PowerTable, Table, TableTemplate, TimingArc, TimingSense, TimingType, Variable,
+    Library, Pin, PowerTable, SlewThresholds, Table, TableTemplate, TimingArc, TimingSense,
+    TimingType, Variable,
 };
 pub use units::{Quantity, Scale, Units};
 

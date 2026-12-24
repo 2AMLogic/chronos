@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use super::elmore::{Tree, TreeError};
-use super::{Connection, Net};
+use super::{Connection, NameDelimiters, Net};
 
 const LN_2: f64 = std::f64::consts::LN_2;
 const LN_9: f64 = 2.197_224_577_336_219_6;
@@ -160,6 +160,35 @@ impl Net {
             })
             .collect()
     }
+
+    /// The two-moment estimates of [`Net::two_moment_delays_ps`] for the tree
+    /// rooted at the connection `driver`, whatever direction the file states
+    /// for it, with the node naming rules [`Net::elmore_delays`] describes.
+    /// With no driver, the network is validated only.
+    pub(crate) fn two_moment_delays<'a>(
+        &'a self,
+        driver: Option<&str>,
+        pin_caps_ff: &[(&'a str, f64)],
+        delimiters: NameDelimiters,
+    ) -> Result<BTreeMap<String, TreeDelay>, TreeError> {
+        let tree = Tree::rooted(self, driver, pin_caps_ff, delimiters)?;
+        if driver.is_none() {
+            return Ok(BTreeMap::new());
+        }
+        let moments = Moments::of(&tree)?;
+        tree.loads()
+            .map(|(name, node)| {
+                Ok((
+                    name.to_owned(),
+                    TreeDelay::from_moments(
+                        name,
+                        moments.first_ps[node],
+                        moments.sqrt_second_ps[node],
+                    )?,
+                ))
+            })
+            .collect()
+    }
 }
 
 /// The 10–90 % slew at a load whose driver arrives with the 10–90 % slew
@@ -169,7 +198,8 @@ impl Net {
 /// and 32), so the `σ` behind both slews adds in quadrature. Both arguments
 /// must use the 10–90 % thresholds. For a single RC section the 10–90 %
 /// transition is `ln 9 / ln 4` times the 20–80 % one; a 20–80 % slew is not
-/// converted here.
+/// converted here. [`crate::sta::analyze_with_options`] puts the slews of a
+/// library on these thresholds before it calls this.
 pub fn combine_slews_ps(input_slew_ps: f64, step_slew_ps: f64) -> f64 {
     input_slew_ps.hypot(step_slew_ps)
 }

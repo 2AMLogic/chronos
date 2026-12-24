@@ -2,20 +2,27 @@
 //!
 //! `rc_pipeline` is analyzed with its SPEF file and checked against the
 //! loads, wire delays, arrivals and slacks its `README.md` derives by hand,
-//! and against its `golden.json`. The fixtures that state `set_load` wire
-//! loads are analyzed once more with those loads turned into a SPEF file
-//! whose resistances are all zero, which must change nothing.
+//! and against its `golden.json`: once under the default wire model, whose
+//! derivation is the golden report, and once under the two-moment wire
+//! model, which degrades the slew along a wire. The fixtures that state
+//! `set_load` wire loads are analyzed once more with those loads turned into
+//! a SPEF file whose resistances are all zero, which must change nothing.
 //!
 //! The analysis is then compared with the OpenSTA oracle. No delay
 //! calculator of that program uses the wire model of `chronos::sta`, so the
 //! two do not agree within [`TOLERANCE`], and the tolerance is not widened
 //! to make them: each test below states how far apart they are and why.
+//! The wires under the two-moment model are also simulated by ngspice, each
+//! driven by a ramp of the slew its driver has in that analysis; that test
+//! skips when ngspice is not installed.
 
 use std::error::Error;
 use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::process::Command;
 
 use chronos::graph::build;
-use chronos::liberty::{parse as parse_library, Library};
+use chronos::liberty::{parse as parse_library, Direction, Library};
 use chronos::netlist::{link, parse, Netlist, Terminal};
 use chronos::sta::{self, TimingConstraints, TimingResult};
 use chronos::{sdc, spef};
@@ -63,11 +70,24 @@ fn with_design<T>(
 /// The analysis of `rc_pipeline` under its `.sdc` and with its `.spef`, and
 /// the report made of it.
 fn rc_pipeline() -> R<(TimingResult, TimingReport)> {
+    rc_pipeline_with(sta::WireModel::default())
+}
+
+/// The analysis of `rc_pipeline` under its `.sdc` and with its `.spef`,
+/// whose wires act after `wire_model`, and the report made of it. The slews
+/// are those of the fixture library, between its own thresholds.
+fn rc_pipeline_with(wire_model: sta::WireModel) -> R<(TimingResult, TimingReport)> {
+    let slew_thresholds = library()?.slew_thresholds;
     with_design(&RC_PIPELINE, |netlist, constraints| {
         let path = RC_PIPELINE.spef().ok_or("the fixture has parasitics")?;
         let parasitics = spef::parse(&std::fs::read_to_string(path)?)?;
         let graph = build(netlist)?;
-        let result = sta::analyze_with_spef(netlist, &graph, &constraints, &parasitics)?;
+        let options = sta::AnalysisOptions {
+            wire_model,
+            slew_thresholds,
+        };
+        let result =
+            sta::analyze_with_options(netlist, &graph, &constraints, Some(&parasitics), &options)?;
         let report = TimingReport::from_sta(&netlist.module, &constraints, &result);
         Ok((result, report))
     })
@@ -530,5 +550,613 @@ fn the_live_oracle_reproduces_the_captured_reports_of_rc_pipeline() -> R<()> {
     let default = sta.report(&run).unwrap_or_else(|e| panic!("default: {e}"));
     let differences = compare(&default.report, &oracle("dmp_ceff_elmore")?, TOLERANCE);
     assert!(differences.is_empty(), "default: {differences}");
+    Ok(())
+}
+
+/// The slew at the driver of each annotated net of `rc_pipeline` under the
+/// two-moment wire model, in ps, as its `README.md` derives it: between the
+/// 20 % and 80 % thresholds of the fixture library, like every slew of the
+/// analysis.
+const TWO_MOMENT_DRIVERS: [(&str, f64); 3] =
+    [("ckbuf/Z", 17.75), ("ff1/Q", 18.7535), ("u1/ZN", 16.8668)];
+
+/// The delay of the wire to each receiver of an annotated net under the
+/// two-moment wire model, the 50 % delay of its step response, and the slew
+/// at the receiver: the driver's combined with the 10–90 % transition of that
+/// response on the 20 % and 80 % thresholds, in ps.
+const TWO_MOMENT_WIRES: [(&str, f64, f64); 5] = [
+    ("ff1/CK", 4.1873, 20.0176),
+    ("ff2/CK", 7.1602, 21.3981),
+    ("u1/A", 5.2635, 21.8342),
+    ("tap", 8.6796, 23.5288),
+    ("ff2/D", 5.5140, 19.1982),
+];
+
+#[test]
+fn rc_pipeline_under_the_two_moment_model_matches_its_hand_derivation() -> R<()> {
+    let (result, report) = rc_pipeline_with(sta::WireModel::TwoMoment)?;
+    report.validate()?;
+    assert_eq!(result.paths.len(), 8, "one path per endpoint and analysis");
+
+    // The same loads as under the Elmore model: the wire model moves no
+    // capacitance. The wires, wherever a path meets them.
+    let mut met = std::collections::BTreeSet::new();
+    for path in &report.paths {
+        for (pin, load) in LOADS {
+            for point in points(path, pin) {
+                let cap = point.cap_ff.expect("a driver states its load");
+                assert!((cap - load).abs() <= TOLERANCE.ff, "{pin}: {cap} fF");
+            }
+        }
+        for (pin, delay, slew) in TWO_MOMENT_WIRES {
+            for point in points(path, pin) {
+                near(point.delay_ps, delay, pin);
+                near(point.slew_ps.unwrap(), slew, pin);
+                met.insert(pin);
+            }
+        }
+        for (pin, slew) in TWO_MOMENT_DRIVERS {
+            for point in points(path, pin) {
+                near(point.slew_ps.unwrap(), slew, pin);
+            }
+        }
+    }
+    assert_eq!(met.len(), TWO_MOMENT_WIRES.len(), "{met:?}");
+
+    // Arrivals along the path that fails setup at ff2/D.
+    let setup = path(&report, "ff2/D", Analysis::Max);
+    for (pin, transition, arrival) in [
+        ("clk", Transition::Rise, 0.0),
+        ("ckbuf/Z", Transition::Rise, 24.5),
+        ("ff1/CK", Transition::Rise, 28.6873),
+        ("ff1/Q", Transition::Fall, 62.3926),
+        ("u1/A", Transition::Fall, 67.656),
+        ("u1/ZN", Transition::Rise, 100.3897),
+        ("ff2/D", Transition::Rise, 105.9037),
+    ] {
+        let point = setup.points.iter().find(|point| point.pin == pin);
+        let point = point.unwrap_or_else(|| panic!("no point {pin}"));
+        assert_eq!(point.transition, transition, "{pin}");
+        near(point.arrival_ps, arrival, pin);
+    }
+    let captured = setup.capture_points.last().ok_or("a capture network")?;
+    assert_eq!(captured.pin, "ff2/CK");
+    near(captured.arrival_ps, 80.0 + 31.6602, "the capture edge");
+
+    // Arrival, required time and slack of every endpoint.
+    for (endpoint, analysis, startpoint, arrival, required, slack) in [
+        ("dout", Analysis::Max, "ff2", 70.2796, 75.0, 4.7204),
+        ("dout", Analysis::Min, "ff2", 67.2796, -2.0, 69.2796),
+        ("tap", Analysis::Max, "ff1", 74.0722, 75.0, 0.9278),
+        ("tap", Analysis::Min, "ff1", 71.0722, -2.0, 73.0722),
+        ("ff1/D", Analysis::Max, "din", 40.0, 95.6873, 55.6873),
+        ("ff1/D", Analysis::Min, "din", 40.0, 33.6873, 6.3127),
+        ("ff2/D", Analysis::Max, "ff1", 105.9037, 98.8607, -7.043),
+        ("ff2/D", Analysis::Min, "ff1", 100.7202, 35.58, 65.1402),
+    ] {
+        let path = path(&report, endpoint, analysis);
+        assert_eq!(path.startpoint, startpoint, "{endpoint} {analysis}");
+        assert_eq!(path.clock, "clk");
+        near(path.arrival_ps, arrival, endpoint);
+        near(path.required_ps, required, endpoint);
+        near(path.slack_ps, slack, endpoint);
+    }
+    // Only ff2/D fails now, by less than under the Elmore model: its wire
+    // delays are shorter, which helps the data path more than the 3.5 ps
+    // shorter clock path to ff2 hurts.
+    near(report.worst_negative_slack_ps, -7.043, "WNS");
+    near(report.total_negative_slack_ps, -7.043, "TNS");
+    Ok(())
+}
+
+/// What the oracle reports for one endpoint of `rc_pipeline`, less what the
+/// two-moment model of `chronos::sta` reports, in ps: the endpoint and its
+/// analysis, then the differences in arrival, in required time and in slack.
+type TwoMomentRecorded = (&'static str, Analysis, f64, f64, f64);
+
+/// The differences of the two-moment model against `dmp_ceff_elmore`, the
+/// delay calculator the program uses when none is chosen (OpenSTA 3.1.0).
+///
+/// The two agree on every load and fanout. Of what separates the Elmore
+/// model from the oracle (`RECORDED`), the two-moment model removes the
+/// transition that passed through a wire unchanged: its slews at the five
+/// receivers are within 1.92 ps of the oracle's, where 7.15 ps separated
+/// them before. What remains has two causes, both outside the model
+/// (`fixtures/rc_pipeline/README.md`):
+///
+/// * The oracle switches a driver sooner than its table gives at the total
+///   capacitance of the net, as if into a smaller, effective one:
+///   `ckbuf/Z` after 23.2553 ps where the tables give 24.5 ps.
+/// * The oracle times a wire from the waveform of its driver, which its
+///   effective capacitance made slower still; the two-moment model from the
+///   response to an ideal step. Its wires are shorter: 4.1873 ps to `ff1/CK`
+///   where the oracle has 5.9406, 5.514 ps to `ff2/D` where it has 6.9553.
+///   The first moves every clock pin early, which loosens `ff1/D` and
+///   tightens `ff2/D`; the second brings the data to `ff2/D` in.
+///
+/// So the oracle arrives 0.1629 to 1.1927 ps after the analysis at six
+/// endpoints and with it at `ff1/D`. The worst slack is 0.7161 ps apart,
+/// against 0.3759 ps under the Elmore model: `ff2/D` fails by 7.043 ps here
+/// and by 7.7591 ps in the oracle, and `tap`, which fails by 3.525 ps under
+/// the Elmore model and meets by 0.7649 ps in the oracle, meets by 0.9278 ps.
+const TWO_MOMENT_RECORDED: [TwoMomentRecorded; 8] = [
+    ("dout", Analysis::Min, 0.6672, 0.0, 0.6672),
+    ("dout", Analysis::Max, 0.6672, 0.0, -0.6672),
+    ("ff1/D", Analysis::Min, 0.0, 0.5086, -0.5086),
+    ("ff1/D", Analysis::Max, 0.0, 0.5086, 0.5086),
+    ("ff2/D", Analysis::Min, 1.1927, 0.3749, 0.8178),
+    ("ff2/D", Analysis::Max, 0.8824, 0.1663, -0.7161),
+    ("tap", Analysis::Min, 0.1629, 0.0, 0.1629),
+    ("tap", Analysis::Max, 0.1629, 0.0, -0.1629),
+];
+
+/// The differences of the two-moment model against `lumped_cap`, which gives
+/// a wire no delay and no slew: what the wires of `rc_pipeline` take at
+/// every endpoint, the slower edges behind them included.
+const TWO_MOMENT_AGAINST_LUMPED: [TwoMomentRecorded; 8] = [
+    ("dout", Analysis::Min, -8.2546, 0.0, -8.2546),
+    ("dout", Analysis::Max, -8.2546, 0.0, 8.2546),
+    ("ff1/D", Analysis::Min, 0.0, -4.1873, 4.1873),
+    ("ff1/D", Analysis::Max, 0.0, -4.1873, -4.1873),
+    ("ff2/D", Analysis::Min, -16.7052, -7.464, -9.2412),
+    ("ff2/D", Analysis::Max, -17.0587, -6.4007, 10.658),
+    ("tap", Analysis::Min, -13.5472, 0.0, -13.5472),
+    ("tap", Analysis::Max, -13.5472, 0.0, 13.5472),
+];
+
+/// Oracle less native, for every endpoint: what [`TwoMomentRecorded`] holds.
+fn differences(native: &TimingReport, oracle: &TimingReport) -> Vec<TwoMomentRecorded> {
+    let all = [
+        ("dout", Analysis::Min),
+        ("dout", Analysis::Max),
+        ("ff1/D", Analysis::Min),
+        ("ff1/D", Analysis::Max),
+        ("ff2/D", Analysis::Min),
+        ("ff2/D", Analysis::Max),
+        ("tap", Analysis::Min),
+        ("tap", Analysis::Max),
+    ];
+    all.iter()
+        .map(|&(endpoint, analysis)| {
+            let (ours, theirs) = (
+                path(native, endpoint, analysis),
+                path(oracle, endpoint, analysis),
+            );
+            (
+                endpoint,
+                analysis,
+                theirs.arrival_ps - ours.arrival_ps,
+                theirs.required_ps - ours.required_ps,
+                theirs.slack_ps - ours.slack_ps,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn the_two_moment_model_differs_from_both_oracle_reports_by_the_recorded_amounts() -> R<()> {
+    let (_, native) = rc_pipeline_with(sta::WireModel::TwoMoment)?;
+    for (calculator, recorded) in [
+        ("dmp_ceff_elmore", &TWO_MOMENT_RECORDED),
+        ("lumped_cap", &TWO_MOMENT_AGAINST_LUMPED),
+    ] {
+        let oracle = oracle(calculator)?;
+        let actual = differences(&native, &oracle);
+        assert_eq!(actual.len(), recorded.len(), "{calculator}");
+        for ((endpoint, analysis, arrival, required, slack), &(at, under, a, r, s)) in
+            actual.iter().zip(recorded.iter())
+        {
+            assert_eq!((*endpoint, *analysis), (at, under), "{calculator}");
+            let what = format!("{calculator}: {endpoint} {analysis}");
+            near(*arrival, a, &what);
+            near(*required, r, &what);
+            near(*slack, s, &what);
+        }
+        // The same pins, on the same edges, with the same loads and fanouts.
+        for (ours, theirs) in native.paths.iter().zip(&oracle.paths) {
+            assert_eq!(ours.endpoint, theirs.endpoint, "{calculator}");
+            let what = format!("{calculator}: {}", ours.endpoint);
+            for (ours, theirs) in ours
+                .points
+                .iter()
+                .chain(&ours.capture_points)
+                .zip(theirs.points.iter().chain(&theirs.capture_points))
+            {
+                assert_eq!(
+                    (&ours.pin, ours.transition, ours.fanout),
+                    (&theirs.pin, theirs.transition, theirs.fanout),
+                    "{what}"
+                );
+                if let (Some(ours), Some(theirs)) = (ours.cap_ff, theirs.cap_ff) {
+                    assert!((ours - theirs).abs() <= TOLERANCE.ff);
+                }
+            }
+        }
+    }
+    let oracle = oracle("dmp_ceff_elmore")?;
+    near(oracle.worst_negative_slack_ps, -7.7591, "the oracle's WNS");
+
+    // Nearer than the Elmore model to the default calculator, at every
+    // receiver of an annotated net and in the worst arrival.
+    let (_, elmore) = rc_pipeline()?;
+    let native = &native;
+    let at = |report: &TimingReport, pin: &str| -> Vec<f64> {
+        report
+            .paths
+            .iter()
+            .flat_map(|path| points(path, pin))
+            .filter_map(|point| point.slew_ps)
+            .collect()
+    };
+    for (pin, _, _) in TWO_MOMENT_WIRES {
+        let theirs = at(&oracle, pin)[0];
+        let (ours, before) = (at(native, pin)[0], at(&elmore, pin)[0]);
+        assert!(
+            (ours - theirs).abs() < (before - theirs).abs(),
+            "{pin}: {ours} against {theirs}, was {before}"
+        );
+    }
+    let widest = |report: &TimingReport| {
+        differences(report, &oracle)
+            .iter()
+            .map(|&(_, _, arrival, _, _)| arrival.abs())
+            .fold(0.0, f64::max)
+    };
+    near(widest(native), 1.1927, "the widest arrival difference");
+    near(widest(&elmore), 4.2899, "under the Elmore model");
+    Ok(())
+}
+
+/// The wire of each annotated net of `rc_pipeline` simulated by ngspice-47,
+/// driven at the driver by a linear ramp whose transition between 20 % and
+/// 80 % is the slew the two-moment analysis reports there: the net, the
+/// load, the delay from the 50 % crossing at the driver to that at the load,
+/// and the transition at the load, in ps.
+const SIMULATED: [(&str, &str, f64, f64); 5] = [
+    ("ck", "ff1/CK", 5.9044, 18.8306),
+    ("ck", "ff2/CK", 9.1675, 20.1809),
+    ("tap", "u1/A", 7.2253, 20.2552),
+    ("tap", "tap", 10.893, 22.214),
+    ("n1", "ff2/D", 7.2023, 18.1495),
+];
+
+/// The widest error the test allows between the two-moment estimates and the
+/// simulated response to the ramp, over the five loads. With ngspice-47 the
+/// delay, the 50 % crossing of the response to a step, is low by 20.3 to
+/// 29.1 % where the Elmore delay is high by 4.1 to 7.9 %; the slew is high
+/// by 5.8 to 7.8 % where the slew passed on unchanged is low by 5.7 to
+/// 15.6 %.
+const SIMULATED_DELAY_ERROR: f64 = 0.30;
+const SIMULATED_SLEW_ERROR: f64 = 0.10;
+
+/// A directory under the system temporary directory, removed when dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> R<Self> {
+        let dir = std::env::temp_dir().join(format!("chronos-ramp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `ngspice` on `PATH`, with the first line of its banner.
+fn ngspice() -> Option<(PathBuf, String)> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("ngspice"))
+        .find(|ngspice| ngspice.is_file())
+        .map(|ngspice| {
+            let version = Command::new(&ngspice)
+                .arg("--version")
+                .output()
+                .ok()
+                .and_then(|output| {
+                    String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .find(|line| line.contains("ngspice-"))
+                        .map(|line| {
+                            line.trim_start_matches("* ")
+                                .split(" :")
+                                .next()
+                                .unwrap_or(line)
+                                .to_owned()
+                        })
+                })
+                .unwrap_or_else(|| "ngspice".to_owned());
+            (ngspice, version)
+        })
+}
+
+/// A node of a SPEF block as a name ngspice accepts and reports back.
+fn node(name: &str) -> String {
+    name.to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// The net `net` of `rc_pipeline` as an ngspice deck: its resistors in
+/// kilohms and its capacitors in femtofarads, a coupling capacitor grounded
+/// at its full value on whichever terminal belongs to the net, as the
+/// analysis grounds it, and at their nodes the capacitance of each library
+/// pin and the pin load of each port. The driver becomes an ideal source
+/// that ramps from 0 to 1 V in the time a linear edge of `driver_slew` ps
+/// between 20 % and 80 % takes. The simulation runs for the ramp and five
+/// times the sum of the resistances times the sum of the capacitances, in
+/// 20,000 steps. `.meas` records `d_<load>`, the time from the 50 % crossing
+/// at the source to that at the load, and `s_<load>`, the time between the
+/// 20 % and 80 % crossings at the load, for each name in `loads`.
+fn ramp_deck(
+    net: &spef::Net,
+    netlist: &Netlist<'_>,
+    constraints: &TimingConstraints,
+    driver_slew: f64,
+    loads: &[&str],
+) -> String {
+    let driver = net
+        .connections
+        .iter()
+        .find(|connection| connection.direction == Direction::Output)
+        .expect("a driving connection")
+        .node
+        .clone();
+    // The nodes of the tree: its connections, the ends of its resistors and
+    // its grounded capacitors. A terminal of a coupling capacitor that no
+    // record but its own names is not one, as in the analysis.
+    let is_local = |name: &str| {
+        net.connections
+            .iter()
+            .any(|connection| connection.node == name)
+            || net
+                .resistors
+                .iter()
+                .any(|resistor| resistor.from == name || resistor.to == name)
+            || net
+                .capacitors
+                .iter()
+                .any(|capacitor| capacitor.other.is_none() && capacitor.node == name)
+    };
+    let mut resistors = String::new();
+    let mut resistance = 0.0;
+    for (index, resistor) in net.resistors.iter().enumerate() {
+        let end = |at: &str| {
+            if at == driver {
+                "src".to_owned()
+            } else {
+                node(at)
+            }
+        };
+        writeln!(
+            resistors,
+            "R{index} {} {} {}k",
+            end(&resistor.from),
+            end(&resistor.to),
+            resistor.ohms / 1e3
+        )
+        .unwrap();
+        resistance += resistor.ohms / 1e3;
+    }
+    // A coupling capacitor lies at its full value on whichever terminal
+    // belongs to the net when only one does, and at half its value on each
+    // when both do.
+    let mut caps = Vec::new();
+    for capacitor in &net.capacitors {
+        let grounded = |at: &str| vec![(node(at), capacitor.cap_ff)];
+        caps.extend(match capacitor.other.as_deref() {
+            None => grounded(&capacitor.node),
+            Some(other) if is_local(&capacitor.node) && is_local(other) => {
+                vec![
+                    (node(&capacitor.node), capacitor.cap_ff / 2.0),
+                    (node(other), capacitor.cap_ff / 2.0),
+                ]
+            }
+            Some(other) if is_local(other) => grounded(other),
+            Some(_) => grounded(&capacitor.node),
+        });
+    }
+    // What each terminal loads its node with, as the analysis adds it.
+    for connection in net.connections.iter().filter(|c| c.node != driver) {
+        let pin_cap = match connection.kind {
+            spef::ConnectionKind::Port => constraints
+                .outputs
+                .get(&connection.node)
+                .map_or(0.0, |output| output.pin_load),
+            spef::ConnectionKind::InstancePin => connection
+                .node
+                .split_once(':')
+                .and_then(|(instance, pin)| {
+                    let pin = netlist
+                        .instance(instance)?
+                        .pins
+                        .iter()
+                        .find(|connected| connected.pin.name == pin)?;
+                    Some(pin.pin.capacitance.unwrap_or(0.0))
+                })
+                .unwrap_or(0.0),
+        };
+        if pin_cap > 0.0 {
+            caps.push((node(&connection.node), pin_cap));
+        }
+    }
+    let mut capacitors = String::new();
+    for (index, (at, cap_ff)) in caps.iter().enumerate() {
+        writeln!(capacitors, "C{index} {at} 0 {cap_ff}f").unwrap();
+    }
+    let capacitance = caps.iter().map(|&(_, cap_ff)| cap_ff).sum::<f64>();
+
+    let ramp = (driver_slew / 0.6 * 1e4).round() / 1e4;
+    let stop = (ramp + 5.0 * resistance * capacitance)
+        .mul_add(1e4, 0.0)
+        .round()
+        / 1e4;
+    let mut deck = format!(
+        "* rc_pipeline, net {}: a ramp of {driver_slew:.4} ps between 20 % and 80 %\nVsrc src 0 PWL(0 0 {ramp}p 1 {stop}p 1)\n{resistors}{capacitors}",
+        net.name
+    );
+    deck.push_str(".option reltol=1e-6 abstol=1e-20 vntol=1e-10 chgtol=1e-26\n");
+    writeln!(deck, ".tran {:.6}p {stop}p", stop / 20_000.0).unwrap();
+    for load in loads {
+        let load = node(load);
+        writeln!(
+            deck,
+            ".meas tran d_{load} TRIG v(src) VAL=0.5 RISE=1 TARG v({load}) VAL=0.5 RISE=1\n\
+             .meas tran s_{load} TRIG v({load}) VAL=0.2 RISE=1 TARG v({load}) VAL=0.8 RISE=1"
+        )
+        .unwrap();
+    }
+    deck.push_str(".end\n");
+    deck
+}
+
+/// A `.meas tran` result of an ngspice output, in ps.
+fn measurement(output: &str, name: &str) -> R<f64> {
+    let line = output
+        .lines()
+        .find(|line| line.split_whitespace().next() == Some(name));
+    let value = line
+        .and_then(|line| line.split_whitespace().nth(2))
+        .ok_or_else(|| format!("no measurement {name}:\n{output}"))?;
+    Ok(value.parse::<f64>()? * 1e12)
+}
+
+#[test]
+fn ngspice_drives_the_wires_of_rc_pipeline_with_a_ramp_of_the_driver_slew() -> R<()> {
+    // Reproduce with `cargo test -p chronos-harness --test spef_sta ngspice -- --nocapture`.
+    let Some((ngspice, version)) = ngspice() else {
+        eprintln!(
+            "skipping: ngspice is not on PATH, so the wires of rc_pipeline were not simulated"
+        );
+        return Ok(());
+    };
+    eprintln!("simulating with {version}");
+    let (_, native) = rc_pipeline_with(sta::WireModel::TwoMoment)?;
+    let (_, elmore) = rc_pipeline()?;
+    let scratch = Scratch::new()?;
+
+    // The analysis at each wire: the slew at its driver, and the delay and
+    // the slew at its load.
+    let wire = |report: &TimingReport, load: &str| -> (f64, f64, f64) {
+        for path in &report.paths {
+            for points in [&path.points, &path.capture_points] {
+                for pair in points.windows(2) {
+                    if pair[1].pin == load {
+                        return (
+                            pair[0].slew_ps.unwrap(),
+                            pair[1].delay_ps,
+                            pair[1].slew_ps.unwrap(),
+                        );
+                    }
+                }
+            }
+        }
+        panic!("no wire to {load}")
+    };
+    let spef = spef::parse(&std::fs::read_to_string(
+        RC_PIPELINE.spef().ok_or("the fixture has parasitics")?,
+    )?)?;
+    with_design(&RC_PIPELINE, |netlist, constraints| {
+        for (index, net) in ["ck", "tap", "n1"].iter().enumerate() {
+            let block = spef
+                .nets
+                .iter()
+                .find(|block| block.name == *net)
+                .ok_or("the SPEF file has no net {net}")?;
+            let loads: Vec<&str> = SIMULATED
+                .iter()
+                .filter(|(name, _, _, _)| name == net)
+                .map(|(_, load, _, _)| *load)
+                .collect();
+            let (driver_slew, _, _) = wire(&native, loads[0]);
+            let deck = ramp_deck(block, netlist, &constraints, driver_slew, &loads);
+            eprint!("{deck}");
+            let file = format!("ramp{index}.cir");
+            std::fs::write(scratch.0.join(&file), &deck)?;
+            let output = Command::new(&ngspice)
+                .arg("-b")
+                .arg(&file)
+                .current_dir(&scratch.0)
+                .output()?;
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.status.success(), "ngspice failed on {deck}:\n{text}");
+            for (_, load, simulated_delay, simulated_slew) in
+                SIMULATED.iter().filter(|(name, _, _, _)| name == net)
+            {
+                let (driver, delay, slew) = wire(&native, load);
+                near(driver, driver_slew, "the slew at the driver");
+                // The estimates are those the derivation states.
+                let (_, recorded, _) = TWO_MOMENT_WIRES
+                    .iter()
+                    .find(|&&(pin, _, _)| pin == *load)
+                    .unwrap();
+                near(delay, *recorded, load);
+                // This simulation is the recorded one, within a fiftieth.
+                let (measured_delay, measured_slew) = (
+                    measurement(&text, &format!("d_{}", node(load)))?,
+                    measurement(&text, &format!("s_{}", node(load)))?,
+                );
+                let near_recorded = |measured: f64, recorded: f64| {
+                    assert!(
+                        (measured / recorded - 1.0).abs() < 0.02,
+                        "{load}: simulated {measured}, recorded {recorded}"
+                    );
+                };
+                near_recorded(measured_delay, *simulated_delay);
+                near_recorded(measured_slew, *simulated_slew);
+                let (delay_error, slew_error) =
+                    (delay / measured_delay - 1.0, slew / measured_slew - 1.0);
+                eprintln!(
+                    "{net} to {load}: driver {driver_slew:.4} ps; delay {delay:.4} against {measured_delay:.4} ps \
+                     ({:+.1} %), Elmore {:.4}; slew {slew:.4} against {measured_slew:.4} ps ({:+.1} %), \
+                     passed on {driver_slew:.4}",
+                    100.0 * delay_error,
+                    wire(&elmore, load).1,
+                    100.0 * slew_error
+                );
+                // A crossing of the response to a step comes early behind a ramp;
+                // the combined slew is late.
+                assert!(
+                    (-SIMULATED_DELAY_ERROR..=0.0).contains(&delay_error),
+                    "{load}: delay error {delay_error:+.4}"
+                );
+                assert!(
+                    (0.0..=SIMULATED_SLEW_ERROR).contains(&slew_error),
+                    "{load}: slew error {slew_error:+.4}"
+                );
+                // Behind this ramp the Elmore delay is the closer estimate of the two.
+                let elmore = wire(&elmore, load).1;
+                assert!(
+                    elmore > measured_delay,
+                    "{load}: {elmore} against {measured_delay}"
+                );
+            }
+        }
+        Ok(())
+    })?;
+    let all = SIMULATED
+        .iter()
+        .map(|&(net, _, _, _)| net)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        all.len(),
+        spef.nets.len(),
+        "every annotated net is simulated"
+    );
     Ok(())
 }

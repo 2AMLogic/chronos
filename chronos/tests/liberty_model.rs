@@ -18,7 +18,8 @@ use std::path::Path;
 
 use chronos::liberty::{
     parse, ClearPreset, Direction, Expr, InternalPower, LibertyError, Library, ParseError, Pin,
-    Pos, PowerTable, Span, Table, TimingArc, TimingSense, TimingType, Variable, MAX_NESTING,
+    Pos, PowerTable, SlewThresholds, Span, Table, TimingArc, TimingSense, TimingType, Variable,
+    MAX_NESTING,
 };
 use chronos::nldm::NldmError;
 
@@ -2678,6 +2679,232 @@ fn the_stdcells_fixture_reads_its_functions_and_its_ff_group() -> R<()> {
         assert_eq!(cell.ff, None, "{name}");
         assert!(cell.latches.is_empty(), "{name}");
     }
+    Ok(())
+}
+
+/// A library whose only cell is empty, with `items` before it.
+fn bare(items: &str) -> String {
+    library(&format!(
+        "{items}  cell (c) {{\n    pin (A) {{ direction : input; }}\n  }}\n"
+    ))
+}
+
+#[test]
+fn slew_thresholds_are_read_under_their_names_and_default_otherwise() -> R<()> {
+    // Liberty Reference Manual R-2020.09, ch. 2, "library Group": the four
+    // thresholds default to 10, 90, 90 and 10 %, and the derate to 1.0. The
+    // lower threshold of a falling edge is the one the edge starts from.
+    let defaults = SlewThresholds {
+        lower_rise: 10.0,
+        upper_rise: 90.0,
+        lower_fall: 90.0,
+        upper_fall: 10.0,
+        derate: 1.0,
+    };
+    assert_eq!(SlewThresholds::default(), defaults);
+    assert_eq!(load(&bare(""))?.slew_thresholds, defaults);
+
+    let stated = SlewThresholds {
+        lower_rise: 20.0,
+        upper_rise: 80.0,
+        lower_fall: 70.0,
+        upper_fall: 30.0,
+        derate: 0.6,
+    };
+    let src = bare(
+        "  slew_lower_threshold_pct_rise : 20;\n  slew_upper_threshold_pct_rise : 80.0;\n  \
+         slew_lower_threshold_pct_fall : 70.0;\n  slew_upper_threshold_pct_fall : 30;\n  \
+         slew_derate_from_library : 0.6;\n",
+    );
+    assert_eq!(load(&src)?.slew_thresholds, stated);
+
+    // Each attribute stands on its own, beside the defaults of the others.
+    for (line, expected) in [
+        (
+            "  slew_lower_threshold_pct_rise : 5.0;\n",
+            SlewThresholds {
+                lower_rise: 5.0,
+                ..defaults
+            },
+        ),
+        (
+            "  slew_upper_threshold_pct_rise : 95;\n",
+            SlewThresholds {
+                upper_rise: 95.0,
+                ..defaults
+            },
+        ),
+        (
+            "  slew_lower_threshold_pct_fall : 95;\n",
+            SlewThresholds {
+                lower_fall: 95.0,
+                ..defaults
+            },
+        ),
+        (
+            "  slew_upper_threshold_pct_fall : 5.0;\n",
+            SlewThresholds {
+                upper_fall: 5.0,
+                ..defaults
+            },
+        ),
+        (
+            "  slew_derate_from_library : 0.5;\n",
+            SlewThresholds {
+                derate: 0.5,
+                ..defaults
+            },
+        ),
+    ] {
+        assert_eq!(load(&bare(line))?.slew_thresholds, expected, "{line}");
+    }
+
+    // The delay thresholds are not among them.
+    assert_eq!(
+        load(&bare(
+            "  input_threshold_pct_rise : 40;\n  output_threshold_pct_fall : 60;\n"
+        ))?
+        .slew_thresholds,
+        defaults
+    );
+
+    // The shared fixture library and the IHP excerpt measure between 20 % and
+    // 80 % on both edges, the lower voltage named first on each, and state a
+    // derate of 1.
+    let src = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(STDCELLS))?;
+    let twenty_eighty = SlewThresholds {
+        lower_rise: 20.0,
+        upper_rise: 80.0,
+        lower_fall: 20.0,
+        upper_fall: 80.0,
+        derate: 1.0,
+    };
+    assert_eq!(load(&src)?.slew_thresholds, twenty_eighty);
+    assert_eq!(load(&fixture(IHP_EXCERPT)?)?.slew_thresholds, twenty_eighty);
+    Ok(())
+}
+
+#[test]
+fn slew_attributes_outside_their_range_are_errors_at_their_value() -> R<()> {
+    // A threshold strictly between 0 and 100 %, unlike its pair; a derate
+    // that is positive.
+    for (line, attribute, text) in [
+        (
+            "slew_lower_threshold_pct_rise : 0;",
+            "slew_lower_threshold_pct_rise",
+            "0",
+        ),
+        (
+            "slew_lower_threshold_pct_rise : 100.0;",
+            "slew_lower_threshold_pct_rise",
+            "100.0",
+        ),
+        (
+            "slew_upper_threshold_pct_rise : -5;",
+            "slew_upper_threshold_pct_rise",
+            "-5",
+        ),
+        (
+            "slew_lower_threshold_pct_fall : 120;",
+            "slew_lower_threshold_pct_fall",
+            "120",
+        ),
+        (
+            "slew_upper_threshold_pct_fall : 1e2;",
+            "slew_upper_threshold_pct_fall",
+            "1e2",
+        ),
+        // Equal to the default lower threshold of a rising edge.
+        (
+            "slew_upper_threshold_pct_rise : 10;",
+            "slew_upper_threshold_pct_rise",
+            "10",
+        ),
+        // Equal to the default upper threshold of a falling edge.
+        (
+            "slew_lower_threshold_pct_fall : 10.0;",
+            "slew_lower_threshold_pct_fall",
+            "10.0",
+        ),
+        (
+            "slew_derate_from_library : 0;",
+            "slew_derate_from_library",
+            "0",
+        ),
+        (
+            "slew_derate_from_library : -1.0;",
+            "slew_derate_from_library",
+            "-1.0",
+        ),
+    ] {
+        let src = bare(&format!("  {line}\n"));
+        let start = offset_of(&src, line, 0)? + line.rfind(text).unwrap();
+        let span = Span::new(pos_at(&src, start), pos_at(&src, start + text.len()));
+        assert_eq!(
+            load(&src),
+            Err(LibertyError::InvalidSlew {
+                attribute,
+                text: text.to_owned(),
+                span,
+            }),
+            "{line}"
+        );
+        assert_eq!(
+            load(&src).unwrap_err().to_string(),
+            format!(
+                "{}:{}: {attribute} is {text}: a slew threshold lies strictly between 0 and 100 % \
+                 and differs from the other threshold of its edge, and a slew derate is positive",
+                span.start.line, span.start.col
+            ),
+            "{line}"
+        );
+    }
+
+    // A stated pair that does not differ, both at fault.
+    let src =
+        bare("  slew_lower_threshold_pct_fall : 30;\n  slew_upper_threshold_pct_fall : 30;\n");
+    assert_eq!(
+        load(&src),
+        Err(LibertyError::InvalidSlew {
+            attribute: "slew_upper_threshold_pct_fall",
+            text: "30".to_owned(),
+            span: span_of(&src, "30", 1)?,
+        })
+    );
+    // What is not a finite number is not a slew attribute either.
+    for (line, text) in [
+        ("slew_derate_from_library : x;", "x"),
+        ("slew_lower_threshold_pct_rise : inf;", "inf"),
+        ("slew_upper_threshold_pct_rise : 1e400;", "1e400"),
+    ] {
+        let src = bare(&format!("  {line}\n"));
+        let start = offset_of(&src, line, 0)? + line.rfind(text).unwrap();
+        assert_eq!(
+            load(&src).unwrap_err(),
+            LibertyError::InvalidNumber {
+                text: text.to_owned(),
+                span: Span::new(pos_at(&src, start), pos_at(&src, start + text.len())),
+            },
+            "{line}"
+        );
+    }
+    // Given twice, and in the form of a list.
+    let twice = bare("  slew_derate_from_library : 1;\n  slew_derate_from_library : 0.5;\n");
+    assert_eq!(
+        load(&twice).unwrap_err(),
+        LibertyError::DuplicateAttribute {
+            attribute: "slew_derate_from_library",
+            span: span_of(&twice, "slew_derate_from_library : 0.5;", 0)?,
+        }
+    );
+    let listed = bare("  slew_derate_from_library ( 0.5 );\n");
+    assert_eq!(
+        load(&listed).unwrap_err(),
+        LibertyError::AttributeForm {
+            attribute: "slew_derate_from_library",
+            span: span_of(&listed, "slew_derate_from_library ( 0.5 );", 0)?,
+        }
+    );
     Ok(())
 }
 

@@ -13,9 +13,14 @@
 //! register-to-register setup and hold checks on ideal or propagated clocks.
 //! Recovery and removal checks are not analyzed. The analysis matches the
 //! three fixtures without parasitics (`inv_chain`, `comb_mux_adder`,
-//! `reg_to_reg`). With a SPEF file it takes net load and Elmore wire delay
-//! from the extracted RC trees and matches the hand derivation of a fourth
-//! fixture, `rc_pipeline`; a transition does not degrade along a wire.
+//! `reg_to_reg`). With a SPEF file it takes the net load and, by default,
+//! the Elmore wire delay from the extracted RC trees and matches the hand
+//! derivation of a fourth fixture, `rc_pipeline`, where a transition does not
+//! degrade along a wire; [`sta::WireModel::TwoMoment`] propagates the
+//! two-moment delay instead and degrades the slew along a wire, putting the
+//! slews of the library, which it reads with
+//! [`liberty::SlewThresholds`], on the thresholds of the wire's step response
+//! and back.
 
 mod cursor;
 
