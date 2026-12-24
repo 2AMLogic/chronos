@@ -12,10 +12,9 @@ use std::error::Error;
 
 use chronos::graph::build;
 use chronos::liberty::{parse as parse_library, Library};
-use chronos::netlist::{link, parse};
-use chronos::sdc;
-use chronos::sta::{self, Adjustment, Analysis, Path, TimingConstraints, TimingResult, Transition};
+use chronos::sta::{self, Adjustment, Analysis, Path, TimingResult, Transition};
 use chronos_harness::compare::{compare, Difference, Differences, Tolerance};
+use chronos_harness::design;
 use chronos_harness::fixtures::{self, Fixture};
 use chronos_harness::opensta::{parse_report, OpenSta, StaRun};
 use chronos_harness::report::{self, TimingReport};
@@ -38,28 +37,17 @@ fn golden(fixture: &Fixture) -> R<TimingReport> {
 /// The analysis of `fixture` under the constraints of its `.sdc`, and the
 /// report made of it.
 fn analyze(fixture: &Fixture) -> R<(TimingResult, TimingReport)> {
-    analyze_with(
-        fixture,
-        &library(&std::fs::read_to_string(fixtures::cells())?)?,
-    )
+    analyze_with(fixture, &design::library()?)
 }
 
 /// The analysis of `fixture` under the constraints of its `.sdc`, with
 /// `library` in place of the shared cell library, and the report made of it.
 fn analyze_with(fixture: &Fixture, library: &Library) -> R<(TimingResult, TimingReport)> {
-    let source = std::fs::read_to_string(fixture.verilog())?;
-    let design = parse(&source)?;
-    let module = design
-        .module(fixture.top())
-        .ok_or("the fixture is missing its module")?;
-    let netlist = link(module, library)?;
-    let source = std::fs::read_to_string(fixture.sdc())?;
-    let parsed = sdc::parse(&source, &netlist, library)?;
-    let constraints = TimingConstraints::try_from(&parsed)?;
-    let graph = build(&netlist)?;
-    let result = sta::analyze(&netlist, &graph, &constraints)?;
-    let report = TimingReport::from_sta(&netlist.module, &constraints, &result);
-    Ok((result, report))
+    design::with_design(fixture, library, fixture.sdc(), |netlist, constraints| {
+        let result = sta::analyze(netlist, &build(netlist)?, &constraints)?;
+        let report = TimingReport::from_sta(&netlist.module, &constraints, &result);
+        Ok((result, report))
+    })
 }
 
 #[track_caller]

@@ -16,11 +16,8 @@
 //! alone. The slews are those of the fixture library, between its own
 //! thresholds.
 
-use chronos::graph::build;
-use chronos::liberty::{parse as parse_library, Library};
-use chronos::netlist::{link, parse};
-use chronos::sta::{self, TimingConstraints, WireModel};
-use chronos::{sdc, spef};
+use chronos::sta::{AnalysisOptions, WireModel};
+use chronos_harness::design;
 use chronos_harness::fixtures::{self, Fixture};
 use chronos_harness::report::{PathPoint, TimingReport};
 use std::error::Error;
@@ -73,53 +70,35 @@ fn main() -> ExitCode {
 /// with its SPEF parasitics if it has any timed by `wire_model`, rounded to
 /// four decimals.
 fn report(fixture: &Fixture, wire_model: WireModel) -> Result<TimingReport, Box<dyn Error>> {
-    let library = std::fs::read_to_string(fixtures::cells())?;
-    let library = Library::from_ast(&parse_library(&library)?)?;
-    let source = std::fs::read_to_string(fixture.verilog())?;
-    let design = parse(&source)?;
-    let module = design
-        .module(fixture.top())
-        .ok_or("the fixture is missing its module")?;
-    let netlist = link(module, &library)?;
-    let source = std::fs::read_to_string(fixture.sdc())?;
-    let constraints = TimingConstraints::try_from(&sdc::parse(&source, &netlist, &library)?)?;
-    let graph = build(&netlist)?;
-    let options = sta::AnalysisOptions {
+    let library = design::library()?;
+    let options = AnalysisOptions {
         wire_model,
         slew_thresholds: library.slew_thresholds,
     };
-    let parasitics = match fixture.spef() {
-        Some(path) => Some(spef::parse(&std::fs::read_to_string(path)?)?),
-        None => None,
-    };
-    let result = sta::analyze_with_options(
-        &netlist,
-        &graph,
-        &constraints,
-        parasitics.as_ref(),
-        &options,
-    )?;
-    let mut report = TimingReport::from_sta(&netlist.module, &constraints, &result);
-    report.worst_negative_slack_ps = rounded(report.worst_negative_slack_ps);
-    report.total_negative_slack_ps = rounded(report.total_negative_slack_ps);
-    for endpoint in &mut report.endpoints {
-        endpoint.slack_ps = rounded(endpoint.slack_ps);
-        endpoint.arrival_ps = rounded(endpoint.arrival_ps);
-        endpoint.required_ps = rounded(endpoint.required_ps);
-    }
-    for path in &mut report.paths {
-        path.slack_ps = rounded(path.slack_ps);
-        path.arrival_ps = rounded(path.arrival_ps);
-        path.required_ps = rounded(path.required_ps);
-        for point in path.points.iter_mut().chain(&mut path.capture_points) {
-            round_point(point);
+    design::with_design(fixture, &library, fixture.sdc(), |netlist, constraints| {
+        let result = design::analyze(netlist, fixture, &constraints, &options)?;
+        let mut report = TimingReport::from_sta(&netlist.module, &constraints, &result);
+        report.worst_negative_slack_ps = rounded(report.worst_negative_slack_ps);
+        report.total_negative_slack_ps = rounded(report.total_negative_slack_ps);
+        for endpoint in &mut report.endpoints {
+            endpoint.slack_ps = rounded(endpoint.slack_ps);
+            endpoint.arrival_ps = rounded(endpoint.arrival_ps);
+            endpoint.required_ps = rounded(endpoint.required_ps);
         }
-        for adjustment in &mut path.adjustments {
-            adjustment.delay_ps = rounded(adjustment.delay_ps);
+        for path in &mut report.paths {
+            path.slack_ps = rounded(path.slack_ps);
+            path.arrival_ps = rounded(path.arrival_ps);
+            path.required_ps = rounded(path.required_ps);
+            for point in path.points.iter_mut().chain(&mut path.capture_points) {
+                round_point(point);
+            }
+            for adjustment in &mut path.adjustments {
+                adjustment.delay_ps = rounded(adjustment.delay_ps);
+            }
         }
-    }
-    report.validate()?;
-    Ok(report)
+        report.validate()?;
+        Ok(report)
+    })
 }
 
 fn round_point(point: &mut PathPoint) {

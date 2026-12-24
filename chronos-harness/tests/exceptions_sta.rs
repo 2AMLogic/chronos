@@ -21,11 +21,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use chronos::graph::build;
-use chronos::liberty::{parse as parse_library, Library};
-use chronos::netlist::{link, parse};
-use chronos::sdc;
 use chronos::sta::{self, Analysis, TimingConstraints, TimingResult};
 use chronos_harness::compare::{compare, Tolerance};
+use chronos_harness::design;
 use chronos_harness::fixtures::{self, Fixture, FALSE_RECONVERGE};
 use chronos_harness::opensta::{parse_report, OpenSta, OracleError, ParseError, StaRun};
 use chronos_harness::report::TimingReport;
@@ -34,11 +32,6 @@ type R<T> = Result<T, Box<dyn Error>>;
 
 /// The last of the four decimals the oracle prints, in ps and in fF.
 const TOLERANCE: Tolerance = Tolerance { ps: 1e-4, ff: 1e-4 };
-
-fn library() -> R<Library> {
-    let source = fs::read_to_string(fixtures::cells())?;
-    Ok(Library::from_ast(&parse_library(&source)?)?)
-}
 
 /// The exception cases of `fixture`: each `.sdc` file under its
 /// `exceptions/` directory, by file name without the extension.
@@ -65,18 +58,11 @@ fn cases(fixture: &Fixture) -> R<Vec<(String, PathBuf)>> {
 /// The analysis of `fixture` under the constraints of `sdc`, and those
 /// constraints.
 fn analyze(fixture: &Fixture, sdc: &Path) -> R<(TimingConstraints, TimingResult)> {
-    let library = library()?;
-    let source = fs::read_to_string(fixture.verilog())?;
-    let design = parse(&source)?;
-    let module = design
-        .module(fixture.top())
-        .ok_or("the fixture is missing its module")?;
-    let netlist = link(module, &library)?;
-    let source = fs::read_to_string(sdc)?;
-    let parsed = sdc::parse(&source, &netlist, &library)?;
-    let constraints = TimingConstraints::try_from(&parsed)?;
-    let result = sta::analyze(&netlist, &build(&netlist)?, &constraints)?;
-    Ok((constraints, result))
+    let library = design::library()?;
+    design::with_design(fixture, &library, sdc, |netlist, constraints| {
+        let result = sta::analyze(netlist, &build(netlist)?, &constraints)?;
+        Ok((constraints, result))
+    })
 }
 
 /// The text the oracle printed for a case, captured from a real run of it.

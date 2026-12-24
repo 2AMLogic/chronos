@@ -22,11 +22,12 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use chronos::graph::build;
-use chronos::liberty::{parse as parse_library, Direction, Library};
-use chronos::netlist::{link, parse, Netlist, Terminal};
+use chronos::liberty::Direction;
+use chronos::netlist::{Netlist, Terminal};
+use chronos::spef;
 use chronos::sta::{self, TimingConstraints, TimingResult};
-use chronos::{sdc, spef};
 use chronos_harness::compare::{compare, Tolerance};
+use chronos_harness::design;
 use chronos_harness::fixtures::{self, Fixture};
 use chronos_harness::opensta::{parse_report, OpenSta, StaRun, DELAY_CALCULATOR_LINE};
 use chronos_harness::report::{Analysis, PathPoint, PathReport, TimingReport, Transition};
@@ -38,33 +39,10 @@ const TOLERANCE: Tolerance = Tolerance { ps: 1e-4, ff: 1e-4 };
 
 const RC_PIPELINE: Fixture = fixtures::RC_PIPELINE;
 
-fn library() -> R<Library> {
-    let source = std::fs::read_to_string(fixtures::cells())?;
-    Ok(Library::from_ast(&parse_library(&source)?)?)
-}
-
 fn golden(fixture: &Fixture) -> R<TimingReport> {
     Ok(TimingReport::from_json(&std::fs::read_to_string(
         fixture.golden(),
     )?)?)
-}
-
-/// What `with` makes of `fixture`: its netlist linked against the library,
-/// and the constraints of its `.sdc`.
-fn with_design<T>(
-    fixture: &Fixture,
-    with: impl FnOnce(&Netlist<'_>, TimingConstraints) -> R<T>,
-) -> R<T> {
-    let library = library()?;
-    let source = std::fs::read_to_string(fixture.verilog())?;
-    let design = parse(&source)?;
-    let module = design
-        .module(fixture.top())
-        .ok_or("the fixture is missing its module")?;
-    let netlist = link(module, &library)?;
-    let source = std::fs::read_to_string(fixture.sdc())?;
-    let constraints = TimingConstraints::try_from(&sdc::parse(&source, &netlist, &library)?)?;
-    with(&netlist, constraints)
 }
 
 /// The analysis of `rc_pipeline` under its `.sdc` and with its `.spef`, and
@@ -77,20 +55,21 @@ fn rc_pipeline() -> R<(TimingResult, TimingReport)> {
 /// whose wires act after `wire_model`, and the report made of it. The slews
 /// are those of the fixture library, between its own thresholds.
 fn rc_pipeline_with(wire_model: sta::WireModel) -> R<(TimingResult, TimingReport)> {
-    let slew_thresholds = library()?.slew_thresholds;
-    with_design(&RC_PIPELINE, |netlist, constraints| {
-        let path = RC_PIPELINE.spef().ok_or("the fixture has parasitics")?;
-        let parasitics = spef::parse(&std::fs::read_to_string(path)?)?;
-        let graph = build(netlist)?;
-        let options = sta::AnalysisOptions {
-            wire_model,
-            slew_thresholds,
-        };
-        let result =
-            sta::analyze_with_options(netlist, &graph, &constraints, Some(&parasitics), &options)?;
-        let report = TimingReport::from_sta(&netlist.module, &constraints, &result);
-        Ok((result, report))
-    })
+    let library = design::library()?;
+    let options = sta::AnalysisOptions {
+        wire_model,
+        slew_thresholds: library.slew_thresholds,
+    };
+    design::with_design(
+        &RC_PIPELINE,
+        &library,
+        RC_PIPELINE.sdc(),
+        |netlist, constraints| {
+            let result = design::analyze(netlist, &RC_PIPELINE, &constraints, &options)?;
+            let report = TimingReport::from_sta(&netlist.module, &constraints, &result);
+            Ok((result, report))
+        },
+    )
 }
 
 #[track_caller]
@@ -296,8 +275,9 @@ fn zero_resistance_spef(netlist: &Netlist<'_>, constraints: &TimingConstraints) 
 #[test]
 fn a_spef_of_zero_resistances_equals_the_wire_loads_of_a_lumped_fixture() -> R<()> {
     let mut exercised = Vec::new();
+    let library = design::library()?;
     for fixture in fixtures::lumped() {
-        with_design(fixture, |netlist, constraints| {
+        design::with_design(fixture, &library, fixture.sdc(), |netlist, constraints| {
             // comb_mux_adder states pin loads alone: it has no wire to move.
             if constraints.wire_caps.is_empty() {
                 return Ok(());
@@ -1079,61 +1059,66 @@ fn ngspice_drives_the_wires_of_rc_pipeline_with_a_ramp_of_the_driver_slew() -> R
     let spef = spef::parse(&std::fs::read_to_string(
         RC_PIPELINE.spef().ok_or("the fixture has parasitics")?,
     )?)?;
-    with_design(&RC_PIPELINE, |netlist, constraints| {
-        for (index, net) in ["ck", "tap", "n1"].iter().enumerate() {
-            let block = spef
-                .nets
-                .iter()
-                .find(|block| block.name == *net)
-                .ok_or("the SPEF file has no net {net}")?;
-            let loads: Vec<&str> = SIMULATED
-                .iter()
-                .filter(|(name, _, _, _)| name == net)
-                .map(|(_, load, _, _)| *load)
-                .collect();
-            let (driver_slew, _, _) = wire(&native, loads[0]);
-            let deck = ramp_deck(block, netlist, &constraints, driver_slew, &loads);
-            eprint!("{deck}");
-            let file = format!("ramp{index}.cir");
-            std::fs::write(scratch.0.join(&file), &deck)?;
-            let output = Command::new(&ngspice)
-                .arg("-b")
-                .arg(&file)
-                .current_dir(&scratch.0)
-                .output()?;
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(output.status.success(), "ngspice failed on {deck}:\n{text}");
-            for (_, load, simulated_delay, simulated_slew) in
-                SIMULATED.iter().filter(|(name, _, _, _)| name == net)
-            {
-                let (driver, delay, slew) = wire(&native, load);
-                near(driver, driver_slew, "the slew at the driver");
-                // The estimates are those the derivation states.
-                let (_, recorded, _) = TWO_MOMENT_WIRES
+    let library = design::library()?;
+    design::with_design(
+        &RC_PIPELINE,
+        &library,
+        RC_PIPELINE.sdc(),
+        |netlist, constraints| {
+            for (index, net) in ["ck", "tap", "n1"].iter().enumerate() {
+                let block = spef
+                    .nets
                     .iter()
-                    .find(|&&(pin, _, _)| pin == *load)
-                    .unwrap();
-                near(delay, *recorded, load);
-                // This simulation is the recorded one, within a fiftieth.
-                let (measured_delay, measured_slew) = (
-                    measurement(&text, &format!("d_{}", node(load)))?,
-                    measurement(&text, &format!("s_{}", node(load)))?,
+                    .find(|block| block.name == *net)
+                    .ok_or("the SPEF file has no net {net}")?;
+                let loads: Vec<&str> = SIMULATED
+                    .iter()
+                    .filter(|(name, _, _, _)| name == net)
+                    .map(|(_, load, _, _)| *load)
+                    .collect();
+                let (driver_slew, _, _) = wire(&native, loads[0]);
+                let deck = ramp_deck(block, netlist, &constraints, driver_slew, &loads);
+                eprint!("{deck}");
+                let file = format!("ramp{index}.cir");
+                std::fs::write(scratch.0.join(&file), &deck)?;
+                let output = Command::new(&ngspice)
+                    .arg("-b")
+                    .arg(&file)
+                    .current_dir(&scratch.0)
+                    .output()?;
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
                 );
-                let near_recorded = |measured: f64, recorded: f64| {
-                    assert!(
-                        (measured / recorded - 1.0).abs() < 0.02,
-                        "{load}: simulated {measured}, recorded {recorded}"
+                assert!(output.status.success(), "ngspice failed on {deck}:\n{text}");
+                for (_, load, simulated_delay, simulated_slew) in
+                    SIMULATED.iter().filter(|(name, _, _, _)| name == net)
+                {
+                    let (driver, delay, slew) = wire(&native, load);
+                    near(driver, driver_slew, "the slew at the driver");
+                    // The estimates are those the derivation states.
+                    let (_, recorded, _) = TWO_MOMENT_WIRES
+                        .iter()
+                        .find(|&&(pin, _, _)| pin == *load)
+                        .unwrap();
+                    near(delay, *recorded, load);
+                    // This simulation is the recorded one, within a fiftieth.
+                    let (measured_delay, measured_slew) = (
+                        measurement(&text, &format!("d_{}", node(load)))?,
+                        measurement(&text, &format!("s_{}", node(load)))?,
                     );
-                };
-                near_recorded(measured_delay, *simulated_delay);
-                near_recorded(measured_slew, *simulated_slew);
-                let (delay_error, slew_error) =
-                    (delay / measured_delay - 1.0, slew / measured_slew - 1.0);
-                eprintln!(
+                    let near_recorded = |measured: f64, recorded: f64| {
+                        assert!(
+                            (measured / recorded - 1.0).abs() < 0.02,
+                            "{load}: simulated {measured}, recorded {recorded}"
+                        );
+                    };
+                    near_recorded(measured_delay, *simulated_delay);
+                    near_recorded(measured_slew, *simulated_slew);
+                    let (delay_error, slew_error) =
+                        (delay / measured_delay - 1.0, slew / measured_slew - 1.0);
+                    eprintln!(
                     "{net} to {load}: driver {driver_slew:.4} ps; delay {delay:.4} against {measured_delay:.4} ps \
                      ({:+.1} %), Elmore {:.4}; slew {slew:.4} against {measured_slew:.4} ps ({:+.1} %), \
                      passed on {driver_slew:.4}",
@@ -1141,26 +1126,27 @@ fn ngspice_drives_the_wires_of_rc_pipeline_with_a_ramp_of_the_driver_slew() -> R
                     wire(&elmore, load).1,
                     100.0 * slew_error
                 );
-                // A crossing of the response to a step comes early behind a ramp;
-                // the combined slew is late.
-                assert!(
-                    (-SIMULATED_DELAY_ERROR..=0.0).contains(&delay_error),
-                    "{load}: delay error {delay_error:+.4}"
-                );
-                assert!(
-                    (0.0..=SIMULATED_SLEW_ERROR).contains(&slew_error),
-                    "{load}: slew error {slew_error:+.4}"
-                );
-                // Behind this ramp the Elmore delay is the closer estimate of the two.
-                let elmore = wire(&elmore, load).1;
-                assert!(
-                    elmore > measured_delay,
-                    "{load}: {elmore} against {measured_delay}"
-                );
+                    // A crossing of the response to a step comes early behind a ramp;
+                    // the combined slew is late.
+                    assert!(
+                        (-SIMULATED_DELAY_ERROR..=0.0).contains(&delay_error),
+                        "{load}: delay error {delay_error:+.4}"
+                    );
+                    assert!(
+                        (0.0..=SIMULATED_SLEW_ERROR).contains(&slew_error),
+                        "{load}: slew error {slew_error:+.4}"
+                    );
+                    // Behind this ramp the Elmore delay is the closer estimate of the two.
+                    let elmore = wire(&elmore, load).1;
+                    assert!(
+                        elmore > measured_delay,
+                        "{load}: {elmore} against {measured_delay}"
+                    );
+                }
             }
-        }
-        Ok(())
-    })?;
+            Ok(())
+        },
+    )?;
     let all = SIMULATED
         .iter()
         .map(|&(net, _, _, _)| net)

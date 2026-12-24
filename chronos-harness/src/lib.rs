@@ -12,8 +12,13 @@
 //!   schema. Nothing of that tool is linked, embedded or vendored here.
 //! - [`fixtures`]: paths into the MIT-licensed fixture corpus under
 //!   `fixtures/`.
+//! - [`design`]: a fixture of that corpus loaded for `chronos::sta`: its
+//!   netlist, its constraints and its analysis, as the examples and the
+//!   tests share them. That module calls `chronos::sta` and computes
+//!   nothing itself.
 
 pub mod compare;
+pub mod design;
 pub mod fixtures;
 pub mod opensta;
 pub mod report;
