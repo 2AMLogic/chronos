@@ -92,6 +92,7 @@
 //! let graph = build(&netlist)?;
 //!
 //! let constraints = TimingConstraints {
+//!     exceptions: Vec::new(),
 //!     clocks: [(
 //!         "vclk".to_owned(),
 //!         Clock {
@@ -108,6 +109,7 @@
 //!             arrival_max: 10.0,
 //!             transition_rise: 10.0,
 //!             transition_fall: 10.0,
+//!             clock: Some("vclk".to_owned()),
 //!         },
 //!     )].into(),
 //!     outputs: [(

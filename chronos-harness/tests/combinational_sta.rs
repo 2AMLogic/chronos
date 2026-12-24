@@ -303,6 +303,70 @@ fn reg_to_reg_matches_its_golden_report() -> R<()> {
 }
 
 #[test]
+fn false_reconverge_matches_its_golden_report() -> R<()> {
+    let fixture = &fixtures::FALSE_RECONVERGE;
+    let (result, report) = analyze(fixture)?;
+    assert_eq!(result.paths.len(), 8, "one path per endpoint and analysis");
+    assert!(result.unmatched.is_empty());
+    near(result.worst_negative_slack(), -3.02);
+    near(result.total_negative_slack(), -3.02);
+    // The false path from in2 hides the latest arrival at the shared pin
+    // un2/ZN; the register path behind it is reported.
+    for endpoint in ["ff2/D", "out1"] {
+        let kept = path(&result, endpoint, Analysis::Max);
+        assert_eq!(kept.startpoint, "ff1");
+        assert!(
+            route(kept).iter().any(|pin| pin == "un2/ZN"),
+            "the shared pin"
+        );
+    }
+    endpoint(
+        &result,
+        "ff2/D",
+        Analysis::Max,
+        "clk",
+        "ff1",
+        [68.28, 109.85, 41.57],
+    );
+    endpoint(
+        &result,
+        "ff2/D",
+        Analysis::Min,
+        "clk",
+        "ff1",
+        [67.175, 25.282, 41.893],
+    );
+    endpoint(
+        &result,
+        "out1",
+        Analysis::Max,
+        "clk",
+        "ff1",
+        [93.02, 90.0, -3.02],
+    );
+    endpoint(
+        &result,
+        "out1",
+        Analysis::Min,
+        "clk",
+        "ff1",
+        [91.621, -20.0, 111.621],
+    );
+    assert_eq!(
+        route(path(&result, "out1", Analysis::Max)),
+        [
+            "clk", "ckbuf/A", "ckbuf/Z", "ff1/CK", "ff1/Q", "un2/A", "un2/ZN", "ubuf/A", "ubuf/Z",
+            "out1"
+        ]
+    );
+
+    report.validate()?;
+    let differences = compare(&report, &golden(fixture)?, TOLERANCE);
+    assert!(differences.is_empty(), "{}", differences);
+    Ok(())
+}
+
+#[test]
 fn async_reset_matches_its_golden_report() -> R<()> {
     let fixture = &fixtures::ALL[3];
     let (result, report) = analyze(fixture)?;

@@ -57,6 +57,7 @@ fn combinational(inputs: &[&str], outputs: &[&str]) -> TimingConstraints {
         arrival_max: 10.0,
         transition_rise: 10.0,
         transition_fall: 10.0,
+        clock: None,
     };
     let output = OutputConstraint {
         clock: "vclk".to_owned(),
@@ -77,13 +78,14 @@ fn combinational(inputs: &[&str], outputs: &[&str]) -> TimingConstraints {
         .into(),
         inputs: inputs
             .iter()
-            .map(|&name| (name.to_owned(), input))
+            .map(|&name| (name.to_owned(), input.clone()))
             .collect(),
         outputs: outputs
             .iter()
             .map(|&name| (name.to_owned(), output.clone()))
             .collect(),
         wire_caps: BTreeMap::new(),
+        exceptions: Vec::new(),
     }
 }
 
@@ -229,6 +231,7 @@ fn sequential(propagation: ClockPropagation) -> TimingConstraints {
         arrival_max: arrival,
         transition_rise: 20.0,
         transition_fall: 20.0,
+        clock: None,
     };
     TimingConstraints {
         clocks: [(
@@ -257,6 +260,7 @@ fn sequential(propagation: ClockPropagation) -> TimingConstraints {
         )]
         .into(),
         wire_caps: BTreeMap::new(),
+        exceptions: Vec::new(),
     }
 }
 
@@ -1234,7 +1238,7 @@ fn recovery_and_removal_cross_a_wire_under_either_model() {
     let mut constraints = sequential(ClockPropagation::Propagated);
     constraints
         .inputs
-        .insert("rn".to_owned(), constraints.inputs["din"]);
+        .insert("rn".to_owned(), constraints.inputs["din"].clone());
     // 1 kilohm to the 1 fF of wire and the 2 fF of the pin: 3 ps.
     let wire = parasitics("*D_NET rn1 1\n*CONN\n*I rnbuf:Z O\n*I ff1:RN I\n*CAP\n1 ff1:RN 1\n*RES\n1 rnbuf:Z ff1:RN 1\n*END\n");
     let mut lumped = constraints.clone();

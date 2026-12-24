@@ -93,6 +93,7 @@ fn input(arrival: f64, transition: f64) -> InputConstraint {
         arrival_max: arrival,
         transition_rise: transition,
         transition_fall: transition,
+        clock: None,
     }
 }
 
@@ -101,6 +102,7 @@ fn input(arrival: f64, transition: f64) -> InputConstraint {
 /// checked against the clock with 5 ps of external delay, driving 3 fF.
 fn combinational(inputs: &[&str], outputs: &[&str]) -> TimingConstraints {
     TimingConstraints {
+        exceptions: Vec::new(),
         clocks: [(
             "vclk".to_owned(),
             Clock {
@@ -794,6 +796,7 @@ const IDEAL: &str = "module top (clk, din, dout);\n  input clk, din;\n  output d
 /// driving 3 fF.
 fn ideal_clock() -> TimingConstraints {
     TimingConstraints {
+        exceptions: Vec::new(),
         clocks: [(
             "clk".to_owned(),
             Clock {

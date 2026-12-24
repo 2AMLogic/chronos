@@ -11,7 +11,7 @@ OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- <f
 `<fixture>.txt` is that run for each of the four fixtures without
 parasitics, with the delay calculator left at the program's default.
 
-The first three were produced with OpenSTA 3.1.0 when their fixtures landed.
+`inv_chain.txt`, `comb_mux_adder.txt` and `reg_to_reg.txt` were produced with OpenSTA 3.1.0 when their fixtures landed.
 `async_reset.txt` was captured for the recovery and removal checks of
 `async_reset` with the `sta` executable of OpenSTA 3.1.0 as the OpenROAD
 build ships it: `bin/sta` beside `bin/openroad` in the public
@@ -22,6 +22,18 @@ executable prints `inv_chain.txt`, `comb_mux_adder.txt` and `reg_to_reg.txt`
 again, byte for byte, so its report of `async_reset` comes from the same
 program that produced them. It runs as an external program in a container;
 nothing of it is linked, embedded or vendored here.
+
+`<fixture>.<case>.txt` is the same run for each constraint case under
+`fixtures/<fixture>/exceptions/`, the constraints of the fixture with one or
+two timing exception commands in place of its own:
+
+```sh
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fixtures/reg_to_reg/exceptions/multicycle_setup_2.sdc --raw
+```
+
+`tests/exceptions_sta.rs` compares the analysis of each case with its file.
+`reg_to_reg.false_from_clock.txt` holds no path: the exception takes them
+all.
 
 `rc_pipeline` has a SPEF file, which the run reads with `read_spef` and no
 options. It was captured twice, once per delay calculator set with
@@ -55,7 +67,7 @@ installed.
 ## Captured SDF files
 
 `<fixture>.sdf` is the file OpenSTA 3.1.0 writes with its `write_sdf` for
-each of the four fixtures without parasitics, with six decimals:
+each of the five fixtures without parasitics, with six decimals:
 
 ```sh
 OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- <fixture> --write-sdf <fixture>.sdf
@@ -80,6 +92,9 @@ derived from the fixture tables; `tests/sdf.rs` compares them with the files
 
 When `OPENSTA_BIN` names the program, the same test writes the files again
 and checks that only the date differs, and it has the oracle read the files
-`chronos::sdf` writes for the three fixtures with `read_sdf`: the slacks it
+`chronos::sdf` writes for the five fixtures with `read_sdf`: the slacks it
 then reports equal the golden reports within 0.001 ps, and they move by the
-28.485 ps a delay changed by hand adds.
+28.485 ps a delay changed by hand adds. `false_reconverge` is the exception:
+the hold check on `ff2/D` states two different ends, and reading an SDF file
+the oracle takes the max end, from its own file as from ours, so the two
+reports it reads them into are compared with each other instead.

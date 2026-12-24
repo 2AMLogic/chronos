@@ -1,0 +1,99 @@
+(DELAYFILE
+ (SDFVERSION "3.0")
+ (DESIGN "false_reconverge")
+ (DATE "Thu Dec 24 11:59:49 2026")
+ (VENDOR "Parallax")
+ (PROGRAM "STA")
+ (VERSION "3.1.0")
+ (DIVIDER /)
+ (VOLTAGE 1.000::1.000)
+ (PROCESS "1.000::1.000")
+ (TEMPERATURE 25.000::25.000)
+ (TIMESCALE 1ps)
+ (CELL
+  (CELLTYPE "false_reconverge")
+  (INSTANCE)
+  (DELAY
+   (ABSOLUTE
+    (INTERCONNECT clk ckbuf/A (0.000000::0.000000))
+    (INTERCONNECT din ff1/D (0.000000::0.000000))
+    (INTERCONNECT in2 un1/A (0.000000::0.000000))
+    (INTERCONNECT ckbuf/Z ff1/CK (0.000000::0.000000))
+    (INTERCONNECT ckbuf/Z ff2/CK (0.000000::0.000000))
+    (INTERCONNECT ff1/Q un2/A (0.000000::0.000000))
+    (INTERCONNECT ff2/Q dout (0.000000::0.000000))
+    (INTERCONNECT ubuf/Z out1 (0.000000::0.000000))
+    (INTERCONNECT un1/ZN un2/B (0.000000::0.000000))
+    (INTERCONNECT un2/ZN ubuf/A (0.000000::0.000000))
+    (INTERCONNECT un2/ZN ff2/D (0.000000::0.000000))
+   )
+  )
+ )
+ (CELL
+  (CELLTYPE "BUF")
+  (INSTANCE ckbuf)
+  (DELAY
+   (ABSOLUTE
+    (IOPATH A Z (21.799999::21.799999))
+   )
+  )
+ )
+ (CELL
+  (CELLTYPE "DFF")
+  (INSTANCE ff1)
+  (DELAY
+   (ABSOLUTE
+    (IOPATH CK Q (30.850000::30.850000) (27.850000::27.850000))
+   )
+  )
+  (TIMINGCHECK
+    (HOLD (posedge D) (posedge CK) (5.000000::5.000000))
+    (HOLD (negedge D) (posedge CK) (4.000000::4.000000))
+    (SETUP (posedge D) (posedge CK) (13.000000::13.000000))
+    (SETUP (negedge D) (posedge CK) (10.000000::10.000000))
+  )
+ )
+ (CELL
+  (CELLTYPE "DFF")
+  (INSTANCE ff2)
+  (DELAY
+   (ABSOLUTE
+    (IOPATH CK Q (35.650000::35.650000) (32.649997::32.649997))
+   )
+  )
+  (TIMINGCHECK
+    (HOLD (posedge D) (posedge CK) (4.482000::4.580000))
+    (HOLD (negedge D) (posedge CK) (3.482000::3.580000))
+    (SETUP (posedge D) (posedge CK) (11.705000::11.950000))
+    (SETUP (negedge D) (posedge CK) (8.964000::9.160000))
+  )
+ )
+ (CELL
+  (CELLTYPE "BUF")
+  (INSTANCE ubuf)
+  (DELAY
+   (ABSOLUTE
+    (IOPATH A Z (24.445999::24.740000))
+   )
+  )
+ )
+ (CELL
+  (CELLTYPE "INV")
+  (INSTANCE un1)
+  (DELAY
+   (ABSOLUTE
+    (IOPATH A ZN (37.600000::37.600000) (28.200001::28.200001))
+   )
+  )
+ )
+ (CELL
+  (CELLTYPE "NAND2")
+  (INSTANCE un2)
+  (DELAY
+   (ABSOLUTE
+    (IOPATH A ZN (18.630000::18.630000) (14.524999::14.524999))
+    (IOPATH B ZN (20.100000::20.100000) (15.750000::15.750000))
+   )
+  )
+ )
+)

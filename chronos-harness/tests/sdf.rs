@@ -402,7 +402,17 @@ fn the_oracle_reading_our_sdf_reports_the_golden_slacks() {
         std::fs::write(&path, &text).unwrap();
         let out = sta.report(&fixture_run(fixture).sdf(&path)).unwrap();
         assert!(out.errors.is_empty(), "{}: {:?}", fixture.name, out.errors);
-        let diffs = compare(&out.report, &golden(fixture), tolerance);
+        // The oracle does not round-trip a hold check whose two ends differ:
+        // reading an SDF file it takes the max end, the one its own delay
+        // calculation calls the min. `false_reconverge` has one, on ff2/D, so
+        // its reference is what the oracle reports from its own SDF file.
+        let reference = if fixture.name == "false_reconverge" {
+            let own = data_dir().join(format!("{}.sdf", fixture.name));
+            sta.report(&fixture_run(fixture).sdf(&own)).unwrap().report
+        } else {
+            golden(fixture)
+        };
+        let diffs = compare(&out.report, &reference, tolerance);
         assert!(diffs.is_empty(), "{}: {diffs}", fixture.name);
     }
 

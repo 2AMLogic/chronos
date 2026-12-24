@@ -12,8 +12,8 @@ repository ([`README.md` §Correctness](README.md#correctness),
 [`CONTRIBUTING.md`](CONTRIBUTING.md)).
 
 Initial status as of 2026-12-21, `main` @ `b807561`, with SDC progress
-updated for #84, SPEF progress for #90, #91 and #103, and SDF emission for
-#104. This file orders the work.
+updated for #84 and #102, SPEF progress for #90, #91 and #103, and SDF
+emission for #104. This file orders the work.
 The evidence is in the code and tests under [`chronos/`](chronos/) and
 [`chronos-harness/`](chronos-harness/), the fixtures under
 [`fixtures/`](fixtures/README.md), and the merged pull requests cited below.
@@ -26,11 +26,12 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
 1. **Differential harness and fixtures: done.** `chronos-harness` holds the
    JSON report schema, a tolerance comparator and a black-box OpenSTA adapter
    (#2, #16). Four hand-derived fixtures (`inv_chain`, `comb_mux_adder`,
-   `reg_to_reg`, `async_reset`) carry golden reports produced with OpenSTA
-   3.1.0 ([`fixtures/README.md`](fixtures/README.md)). A fifth,
-   `rc_pipeline`, adds a SPEF file to the corpus (#90); its golden report is
-   its hand derivation, because no delay calculator of the oracle uses the
-   wire model of the analysis
+   `reg_to_reg`, `async_reset`, `false_reconverge`) carry golden reports
+   produced with OpenSTA 3.1.0
+   ([`fixtures/README.md`](fixtures/README.md)). A sixth, `rc_pipeline`,
+   adds a SPEF file to the corpus (#90); its golden report is its hand
+   derivation, because no delay calculator of the oracle uses the wire model
+   of the analysis
    ([`fixtures/rc_pipeline/README.md`](fixtures/rc_pipeline/README.md)).
 2. **Liberty and netlist front end: done.** Lossless group parser, unit
    normalization, typed cell/pin/arc model and NLDM 1D/2D interpolation (#3,
@@ -42,18 +43,28 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    construction, levelization and loop detection (#25); arrival, slew and
    slack propagation (#42); clock-to-Q arcs, ideal and propagated clocks, and
    setup and hold checks (#43). `chronos::sta` matches the captured OpenSTA
-   reports of those four fixtures within 1e-4 ps and 1e-4 fF (#44, #101,
+   reports of those five fixtures within 1e-4 ps and 1e-4 fF (#44, #101,
    [`chronos-harness/tests/combinational_sta.rs`](chronos-harness/tests/combinational_sta.rs)).
    Recovery and removal checks are timed like setup and hold checks, on the
    clock edge their `timing_type` names, and a data edge without a constraint
    table has no check (#101,
    [`fixtures/async_reset/README.md`](fixtures/async_reset/README.md)).
    Propagation through `clear` and `preset` arcs is not analyzed.
-4. **SDC drives fixture timing.** The fixtures use
+4. **SDC drives fixture timing, with timing exceptions.** The fixtures use
    `TimingConstraints::try_from` to analyze the clocks, I/O delays, transitions
-   and loads in their committed `.sdc` files. Conversion returns a typed error
-   for constraints the analysis cannot represent, including all four timing
-   exception commands (#39, #56, #84).
+   and loads in their committed `.sdc` files (#39, #56, #84). The analysis
+   applies `set_false_path` and `set_multicycle_path` (#102): a vertex keeps
+   the arrivals of the paths that matched different selectors apart, so a false
+   path leaves the worst timed path behind it; a multicycle path moves the
+   capture edge by the SDC convention, a false path wins over it and the more
+   specific selectors win among multicycle paths; an exception that matches no
+   path is listed. A further fixture, `false_reconverge`, has the false path as
+   the worst arrival at a shared pin. The `exceptions/` directories of
+   `reg_to_reg`, `false_reconverge` and `async_reset` hold 32 constraint cases, each compared with OpenSTA 3.1.0 within 1e-4 ps
+   ([`chronos-harness/tests/exceptions_sta.rs`](chronos-harness/tests/exceptions_sta.rs)).
+   `set_max_delay` and `set_min_delay` still return a typed error.
+   The exception budget limits the bits of state along a path, not the number
+   of arrivals a vertex keeps; a limit on those is still to be added.
 5. **SPEF net load and wire delay in the analysis.** `chronos::spef`
    parses `*D_NET` blocks and computes Elmore tree delays (#41, #52).
    `chronos::sta::analyze_with_spef` matches the nets of a SPEF file to the
@@ -125,10 +136,10 @@ Also true on `main`:
 
 The remaining work on plan steps already begun is listed in plan order.
 
-- **Evaluate timing exceptions** (plan step 4): apply `set_false_path`,
-  `set_multicycle_path`, `set_max_delay` and `set_min_delay` during
-  propagation, where the model leaves overlap resolution "to the analysis"
-  ([`chronos/src/sdc/mod.rs`](chronos/src/sdc/mod.rs)).
+- **Evaluate `set_max_delay` and `set_min_delay`** (plan step 4): apply the
+  two delay bounds during propagation, where `set_false_path` and
+  `set_multicycle_path` are applied now (#102,
+  [`chronos/src/sta.rs`](chronos/src/sta.rs)).
 
 ## Next
 
