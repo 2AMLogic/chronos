@@ -1,0 +1,7 @@
+CHRONOS_DESIGN	reg_to_reg
+CHRONOS_CLOCK	clk	100.000000
+CHRONOS_SOURCE	clk	clk
+Clock                   Period          Waveform
+----------------------------------------------------
+clk                   100.0000      0.0000   50.0000
+No paths found.

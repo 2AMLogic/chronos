@@ -8,8 +8,20 @@ inputs:
 OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- <fixture> --raw
 ```
 
-`<fixture>.txt` is that run for each of the three fixtures without
+`<fixture>.txt` is that run for each of the four fixtures without
 parasitics, with the delay calculator left at the program's default.
+
+`<fixture>.<case>.txt` is the same run for each constraint case under
+`fixtures/<fixture>/exceptions/`, the constraints of the fixture with one or
+two timing exception commands in place of its own:
+
+```sh
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fixtures/reg_to_reg/exceptions/multicycle_setup_2.sdc --raw
+```
+
+`tests/exceptions_sta.rs` compares the analysis of each case with its file.
+`reg_to_reg.false_from_clock.txt` holds no path: the exception takes them
+all.
 
 `rc_pipeline` has a SPEF file, which the run reads with `read_spef` and no
 options. It was captured twice, once per delay calculator set with

@@ -6,7 +6,7 @@ use chronos::netlist::{link, parse as parse_design};
 use chronos::sdc;
 use chronos::sta::{
     analyze, Analysis, ClockPropagation, InputConstraint, SdcConversionError as Error, StaError,
-    TimingConstraints,
+    TimingConstraints, TimingResult,
 };
 
 const DESIGN: &str = "module top(input a, input clk, output b);
@@ -43,7 +43,8 @@ fn clock_sources_start_at_zero_and_unconstrained_ports_stay_absent() {
             arrival_min: 0.0,
             arrival_max: 0.0,
             transition_rise: 2.0,
-            transition_fall: 3.0
+            transition_fall: 3.0,
+            clock: None
         }
     );
     assert_eq!(c.clocks["real"].sources, ["clk"]);
@@ -254,18 +255,68 @@ fn conversion_checks_clock_references_after_edits_to_the_model() {
 }
 
 #[test]
-fn each_exception_reports_its_command() {
-    for (command, value) in [
-        ("set_false_path", ""),
-        ("set_multicycle_path", "2"),
-        ("set_min_delay", "0"),
-        ("set_max_delay", "10"),
-    ] {
+fn a_delay_bound_is_still_refused_with_its_command() {
+    for (command, value) in [("set_min_delay", "0"), ("set_max_delay", "10")] {
         assert_eq!(
             convert(&format!("{command} {value} -to [get_ports b]")),
             Err(Error::TimingException { command })
         );
     }
+}
+
+#[test]
+fn false_paths_and_multicycle_paths_are_carried_into_the_analysis() {
+    let base = "set_input_delay 0 -clock v [get_ports a]\nset_input_transition 1 [get_ports a]\nset_output_delay 5 -clock v [get_ports b]";
+    let library = stdcells();
+    let design = parse_design(DESIGN).unwrap();
+    let netlist = link(&design.modules[0], &library).unwrap();
+    let graph = build(&netlist).unwrap();
+    let timing = |commands: &str| -> TimingResult {
+        let constraints = convert(&format!("{base}\n{commands}")).unwrap();
+        analyze(&netlist, &graph, &constraints).unwrap()
+    };
+
+    let false_path =
+        timing("set_false_path -from [get_ports a] -through [get_nets n] -to [get_ports b]");
+    assert!(false_path.unmatched.is_empty());
+    assert!(false_path.paths.is_empty(), "the only paths to b are false");
+
+    // A multicycle of 2 captures b two periods after the launch edge, and
+    // moves the hold check one period after it.
+    for command in [
+        "set_multicycle_path 2 -from [get_ports a] -to [get_ports b]",
+        "set_multicycle_path -setup 2 -from [get_ports a] -to [get_ports b]",
+    ] {
+        let timing = timing(command);
+        assert!(timing.unmatched.is_empty(), "{command}");
+        assert_eq!(timing.paths.len(), 2, "{command}");
+        let max = timing
+            .paths
+            .iter()
+            .find(|p| p.analysis == Analysis::Max)
+            .unwrap();
+        let min = timing
+            .paths
+            .iter()
+            .find(|p| p.analysis == Analysis::Min)
+            .unwrap();
+        assert_eq!(max.required, 195.0, "{command}");
+        assert_eq!(min.required, 95.0, "{command}");
+    }
+}
+
+#[test]
+fn an_input_port_keeps_the_clock_its_arrival_counts_from() {
+    let c =
+        convert("set_input_delay 0 -clock v [get_ports a]\nset_input_transition 1 [get_ports a]")
+            .unwrap();
+    assert_eq!(c.inputs["a"].clock.as_deref(), Some("v"));
+    // The source port of a clock is launched by no clock of a delay.
+    let c = convert(
+        "create_clock -name real -period 100 [get_ports clk]\nset_input_transition 1 [get_ports clk]",
+    )
+    .unwrap();
+    assert_eq!(c.inputs["clk"].clock, None);
 }
 
 #[test]

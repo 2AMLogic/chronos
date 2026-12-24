@@ -1,7 +1,7 @@
 //! The golden reports against the numbers derived by hand in each fixture's
 //! `README.md`. Every constant below is one of those hand-derived values.
 
-use chronos_harness::fixtures::{self, Fixture};
+use chronos_harness::fixtures::{self, Fixture, FALSE_RECONVERGE};
 use chronos_harness::report::*;
 
 fn golden(fixture: &Fixture) -> TimingReport {
@@ -388,4 +388,77 @@ fn rc_pipeline_golden_matches_the_hand_derivation() {
         "ff2/Q",
         (Transition::Fall, 68.775, 34.525, 19.55, 12.0, 1),
     );
+}
+
+#[test]
+fn false_reconverge_golden_matches_the_hand_derivation() {
+    let g = golden(&FALSE_RECONVERGE);
+    let clk = &g.clocks[0];
+    assert_eq!(
+        (clk.name.as_str(), clk.period_ps, clk.sources.clone()),
+        ("clk", 100.0, vec!["clk".to_string()])
+    );
+    assert_eq!(
+        (g.worst_negative_slack_ps, g.total_negative_slack_ps),
+        (-3.02, -3.02)
+    );
+
+    // The false path from in2 is the latest arrival at the shared pin n3;
+    // the register path behind it is reported at both endpoints.
+    let setup = path(&g, "ff2/D", Analysis::Max);
+    endpoint(setup, "ff1", 41.57, 68.28, 109.85);
+    check(
+        setup,
+        "ckbuf/Z",
+        (Transition::Rise, 21.8, 21.8, 15.5, 3.0, 2),
+    );
+    check(
+        setup,
+        "ff1/Q",
+        (Transition::Fall, 49.65, 27.85, 14.1, 2.0, 1),
+    );
+    // The transition at the shared pin is the 15.8 ps of the false branch.
+    check(
+        setup,
+        "un2/ZN",
+        (Transition::Rise, 68.28, 18.63, 15.8, 4.0, 2),
+    );
+    assert_eq!(setup.adjustments[0].label, "library setup time");
+    assert_eq!(setup.adjustments[0].delay_ps, -11.95);
+
+    let hold = path(&g, "ff2/D", Analysis::Min);
+    endpoint(hold, "ff1", 41.893, 67.175, 25.282);
+    check(
+        hold,
+        "un2/ZN",
+        (Transition::Fall, 67.175, 14.525, 14.82, 4.0, 2),
+    );
+    check_capture(
+        hold,
+        "ckbuf/Z",
+        (Transition::Rise, 21.8, 21.8, 15.5, 3.0, 2),
+    );
+    assert_eq!(hold.adjustments[0].label, "library hold time");
+    assert_eq!(hold.adjustments[0].delay_ps, 3.482);
+
+    let out1_max = path(&g, "out1", Analysis::Max);
+    endpoint(out1_max, "ff1", -3.02, 93.02, 90.0);
+    // Timed with the 15.8 ps the false path leaves at n3.
+    check(
+        out1_max,
+        "ubuf/Z",
+        (Transition::Rise, 93.02, 24.74, 18.16, 10.0, 1),
+    );
+    let out1_min = path(&g, "out1", Analysis::Min);
+    endpoint(out1_min, "ff1", 111.621, 91.621, -20.0);
+    check(
+        out1_min,
+        "ubuf/Z",
+        (Transition::Fall, 91.621, 24.446, 17.964, 10.0, 1),
+    );
+
+    endpoint(path(&g, "ff1/D", Analysis::Min), "din", 23.2, 50.0, 26.8);
+    endpoint(path(&g, "ff1/D", Analysis::Max), "din", 58.8, 50.0, 108.8);
+    endpoint(path(&g, "dout", Analysis::Min), "ff2", 74.45, 54.45, -20.0);
+    endpoint(path(&g, "dout", Analysis::Max), "ff2", 32.55, 57.45, 90.0);
 }

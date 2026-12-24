@@ -80,8 +80,18 @@ pub const ALL: &[Fixture] = &[
         name: "reg_to_reg",
         parasitics: false,
     },
+    FALSE_RECONVERGE,
     RC_PIPELINE,
 ];
+
+/// The fixture of the timing exceptions: a register path and an input path
+/// that reconverge on one pin, where a false path hides the register path.
+/// Its `exceptions/` directory holds one constraint file per exception case,
+/// each compared with the oracle by `tests/exceptions_sta.rs`.
+pub const FALSE_RECONVERGE: Fixture = Fixture {
+    name: "false_reconverge",
+    parasitics: false,
+};
 
 /// The fixture with extracted parasitics: a two-flop pipeline whose clock
 /// and data nets carry RC trees.
@@ -89,6 +99,22 @@ pub const RC_PIPELINE: Fixture = Fixture {
     name: "rc_pipeline",
     parasitics: true,
 };
+
+/// The fixture an SDC file belongs to: the directory `path` is in, or is
+/// under when it is one of a fixture's subdirectories, that holds the Verilog
+/// module of its own name. `None` when no directory up from `path` does.
+pub fn of_sdc(path: impl AsRef<Path>) -> Option<&'static Fixture> {
+    let mut dir = path.as_ref().parent();
+    while let Some(at) = dir {
+        if let Some(name) = at.file_name().and_then(|name| name.to_str()) {
+            if let Some(fixture) = ALL.iter().find(|fixture| fixture.name == name) {
+                return Some(fixture);
+            }
+        }
+        dir = at.parent();
+    }
+    None
+}
 
 /// The fixtures of [`ALL`] without parasitics, in which every net is one
 /// lumped capacitance. The oracle times these exactly as `chronos::sta`

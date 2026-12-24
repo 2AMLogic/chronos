@@ -55,6 +55,7 @@ fn combinational(inputs: &[&str], outputs: &[&str]) -> TimingConstraints {
         arrival_max: 10.0,
         transition_rise: 10.0,
         transition_fall: 10.0,
+        clock: None,
     };
     let output = OutputConstraint {
         clock: "vclk".to_owned(),
@@ -75,13 +76,14 @@ fn combinational(inputs: &[&str], outputs: &[&str]) -> TimingConstraints {
         .into(),
         inputs: inputs
             .iter()
-            .map(|&name| (name.to_owned(), input))
+            .map(|&name| (name.to_owned(), input.clone()))
             .collect(),
         outputs: outputs
             .iter()
             .map(|&name| (name.to_owned(), output.clone()))
             .collect(),
         wire_caps: BTreeMap::new(),
+        exceptions: Vec::new(),
     }
 }
 
@@ -227,6 +229,7 @@ fn sequential(propagation: ClockPropagation) -> TimingConstraints {
         arrival_max: arrival,
         transition_rise: 20.0,
         transition_fall: 20.0,
+        clock: None,
     };
     TimingConstraints {
         clocks: [(
@@ -255,6 +258,7 @@ fn sequential(propagation: ClockPropagation) -> TimingConstraints {
         )]
         .into(),
         wire_caps: BTreeMap::new(),
+        exceptions: Vec::new(),
     }
 }
 

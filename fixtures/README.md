@@ -12,6 +12,23 @@ silicon.
 | [`comb_mux_adder/`](comb_mux_adder/README.md) | A 2:1 multiplexer feeding a half adder built from NAND gates: `positive_unate`, `negative_unate` and `non_unate` arcs converge on two violating endpoints |
 | [`reg_to_reg/`](reg_to_reg/README.md) | A two-flop pipeline behind a buffered, propagated clock tree: setup and hold checks with clock skew |
 | [`rc_pipeline/`](rc_pipeline/README.md) | A two-flop pipeline whose clock and data nets carry extracted RC trees from a SPEF file, with two branched nets and a coupling capacitor: net load and Elmore wire delay on a propagated clock and on data |
+| [`false_reconverge/`](false_reconverge/README.md) | A register path and an input path reconverging on one pin, where a `set_false_path` hides the input path and leaves the register path: timing exceptions |
+
+## Timing exceptions
+
+Two fixtures carry one more directory, `exceptions/`, with one constraint
+file per case of the timing exceptions: the constraints of the fixture and
+one or two `set_false_path` or `set_multicycle_path` commands, or none.
+`reg_to_reg/exceptions/` covers the multicycle conventions, the selectors
+(`-from` a clock, a cell, a port or a clock pin, `-through` in order and
+reversed, `-to` a pin, `-rise_from`, `-rise_to`), and each precedence rule;
+`false_reconverge/exceptions/` covers the false path by `-through` instead of
+`-from`, the same design without it, a multicycle path to a register and to an
+output port, and an exception that matches no path. Each case was run through
+OpenSTA 3.1.0; its raw report is committed under
+`chronos-harness/tests/data/opensta/` and
+`chronos-harness/tests/exceptions_sta.rs` compares the analysis with it within
+0.0001 ps.
 
 Every fixture directory holds `<name>.v` (gate-level Verilog), `<name>.sdc`
 (constraints), `golden.json` (the expected timing report) and a `README.md`
@@ -64,7 +81,7 @@ clocks, every endpoint's worst early and late path with its pins, arrival,
 slew, arc delay and required time, and the worst and total negative slack.
 
 The numbers are derived by hand in each fixture's `README.md`. The files of
-the three fixtures without parasitics were serialized through the harness
+the four fixtures without parasitics were serialized through the harness
 from a report of the external oracle and then checked against those hand
 values, to the 0.0001 ps the oracle prints, by
 `chronos-harness/tests/golden.rs`.
@@ -93,7 +110,8 @@ OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- <f
 
 prints the JSON report parsed from the oracle's text, which is how the
 `golden.json` files of the fixtures without parasitics were produced and how
-to reproduce them. A fixture with a SPEF file is run with it, and
+to reproduce them. An `.sdc` file under a fixture's `exceptions/` directory
+in place of the fixture name runs one exception case. A fixture with a SPEF file is run with it, and
 `--delay-calculator <name>` sets the oracle's delay calculator. The harness
 tests do the same comparison automatically whenever `OPENSTA_BIN` is set or
 `sta` is on `PATH`, and skip with a message otherwise. The committed reports

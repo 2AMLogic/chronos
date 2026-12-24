@@ -11,10 +11,13 @@ The structural Verilog reader links netlists against the Liberty model, and
 the timing graph supports topological levelization and combinational loop
 detection. STA propagates arrivals, slews and slack under constraints read
 from SDC or built in Rust, with register-to-register setup and hold checks
-on ideal or propagated clocks, and matches the three fixtures without
-parasitics (`inv_chain`, `comb_mux_adder`, `reg_to_reg`). Recovery and
-removal checks are not analyzed. The SDC reader models clocks, I/O delays and
-timing exceptions. The SPEF reader computes Elmore delays and estimates delay
+on ideal or propagated clocks, and matches the four fixtures without
+parasitics (`inv_chain`, `comb_mux_adder`, `reg_to_reg`,
+`false_reconverge`). Timing exceptions are applied: a `set_false_path` is
+not timed and `set_multicycle_path` moves the capture edge, each against the
+oracle on 25 constraint cases. Recovery and removal checks and the
+`set_max_delay` and `set_min_delay` bounds are refused, not analyzed. The SDC
+reader models clocks, I/O delays and timing exceptions. The SPEF reader computes Elmore delays and estimates delay
 and slew from two moments. STA uses the extracted net load and Elmore wire
 delay and reproduces the hand derivation of a fourth fixture (`rc_pipeline`).
 STA passes slew through a wire unchanged.

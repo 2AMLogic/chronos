@@ -3,6 +3,7 @@
 //! ```text
 //! cargo run -p chronos-harness --example sta_report -- <fixture> [--raw]
 //!     [--delay-calculator <name>]
+//! cargo run -p chronos-harness --example sta_report -- <path/to/file.sdc> [--raw]
 //! ```
 //!
 //! Without `--raw` the JSON timing report parsed out of the oracle's text is
@@ -10,9 +11,12 @@
 //! parasitics was produced. With `--raw` the text the oracle printed is shown
 //! as is. A fixture with parasitics is run with its SPEF file, and
 //! `--delay-calculator` chooses the oracle's delay calculator in place of its
-//! default. The executable is taken from `OPENSTA_BIN`, else `sta` on `PATH`.
+//! default. An argument that names an `.sdc` file times the netlist of the
+//! fixture directory the file is in or under, such as the exception cases
+//! under `<fixture>/exceptions/`, with that file in place of the fixture's
+//! own. The executable is taken from `OPENSTA_BIN`, else `sta` on `PATH`.
 
-use chronos_harness::fixtures::{self, Fixture};
+use chronos_harness::fixtures;
 use chronos_harness::opensta::{OpenSta, StaRun};
 use std::process::ExitCode;
 
@@ -34,27 +38,60 @@ fn main() -> ExitCode {
             names.push(arg);
         }
     }
-    let chosen: Vec<&Fixture> = if names.is_empty() {
-        fixtures::ALL.iter().collect()
-    } else {
-        match names
-            .iter()
-            .map(|name| fixtures::ALL.iter().find(|f| f.name == name.as_str()))
-            .collect::<Option<Vec<_>>>()
-        {
-            Some(found) => found,
-            None => {
+    let mut runs: Vec<(String, StaRun)> = Vec::new();
+    for name in &names {
+        if name.ends_with(".sdc") {
+            let Some(fixture) = fixtures::of_sdc(name) else {
                 eprintln!(
-                    "unknown fixture; choose from: {}",
-                    fixtures::ALL
-                        .iter()
-                        .map(|f| f.name)
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    "unknown constraint file; choose a fixture name or an .sdc file under one: {}",
+                    name
                 );
                 return ExitCode::from(2);
-            }
+            };
+            let fixture = *fixture;
+            let run = StaRun::new(fixture.top())
+                .liberty(fixtures::cells())
+                .verilog(fixture.verilog())
+                .sdc(name);
+            runs.push((name.clone(), run));
+            continue;
         }
+        let Some(fixture) = fixtures::ALL.iter().find(|f| f.name == name.as_str()) else {
+            eprintln!(
+                "unknown fixture; choose from: {}",
+                fixtures::ALL
+                    .iter()
+                    .map(|f| f.name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            return ExitCode::from(2);
+        };
+        let mut run = StaRun::new(fixture.top())
+            .liberty(fixtures::cells())
+            .verilog(fixture.verilog())
+            .sdc(fixture.sdc());
+        if let Some(spef) = fixture.spef() {
+            run = run.spef(spef);
+        }
+        runs.push((fixture.name.to_owned(), run));
+    }
+    let chosen: Vec<(String, StaRun)> = if runs.is_empty() {
+        fixtures::ALL
+            .iter()
+            .map(|fixture| {
+                let mut run = StaRun::new(fixture.top())
+                    .liberty(fixtures::cells())
+                    .verilog(fixture.verilog())
+                    .sdc(fixture.sdc());
+                if let Some(spef) = fixture.spef() {
+                    run = run.spef(spef);
+                }
+                (fixture.name.to_owned(), run)
+            })
+            .collect()
+    } else {
+        runs
     };
     let sta = match OpenSta::discover() {
         Ok(sta) => sta,
@@ -67,20 +104,13 @@ fn main() -> ExitCode {
         eprintln!("skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH");
         return ExitCode::SUCCESS;
     };
-    for fixture in chosen {
-        let mut run = StaRun::new(fixture.top())
-            .liberty(fixtures::cells())
-            .verilog(fixture.verilog())
-            .sdc(fixture.sdc());
-        if let Some(spef) = fixture.spef() {
-            run = run.spef(spef);
-        }
-        if let Some(name) = &delay_calculator {
-            run = run.delay_calculator(name);
+    for (name, mut run) in chosen {
+        if let Some(calculator) = &delay_calculator {
+            run = run.delay_calculator(calculator);
         }
         if raw {
             let status = sta.run_raw(&run).unwrap_or_else(|e| {
-                eprintln!("{}: {e}", fixture.name);
+                eprintln!("{name}: {e}");
                 std::process::exit(1);
             });
             if !status.success() {
@@ -89,15 +119,15 @@ fn main() -> ExitCode {
             continue;
         }
         let out = sta.report(&run).unwrap_or_else(|e| {
-            eprintln!("{}: {e}", fixture.name);
+            eprintln!("{name}: {e}");
             std::process::exit(1);
         });
         for warning in &out.warnings {
-            eprintln!("{}: {warning}", fixture.name);
+            eprintln!("{name}: {warning}");
         }
         if !out.errors.is_empty() {
             for error in &out.errors {
-                eprintln!("{}: {error}", fixture.name);
+                eprintln!("{name}: {error}");
             }
             return ExitCode::FAILURE;
         }

@@ -12,7 +12,8 @@ repository ([`README.md` §Correctness](README.md#correctness),
 [`CONTRIBUTING.md`](CONTRIBUTING.md)).
 
 Initial status as of 2026-12-21, `main` @ `b807561`, with SDC progress
-updated for #84 and SPEF progress for #90 and #91. This file orders the work.
+updated for #84 and #102 and SPEF progress for #90 and #91. This file orders
+the work.
 The evidence is in the code and tests under [`chronos/`](chronos/) and
 [`chronos-harness/`](chronos-harness/), the fixtures under
 [`fixtures/`](fixtures/README.md), and the merged pull requests cited below.
@@ -24,8 +25,9 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
 
 1. **Differential harness and fixtures: done.** `chronos-harness` holds the
    JSON report schema, a tolerance comparator and a black-box OpenSTA adapter
-   (#2, #16). Three hand-derived fixtures (`inv_chain`, `comb_mux_adder`,
-   `reg_to_reg`) carry golden reports produced with OpenSTA 3.1.0
+   (#2, #16). Four hand-derived fixtures (`inv_chain`, `comb_mux_adder`,
+   `reg_to_reg`, `false_reconverge`) carry golden reports produced with
+   OpenSTA 3.1.0
    ([`fixtures/README.md`](fixtures/README.md)). A fourth, `rc_pipeline`,
    adds a SPEF file to the corpus (#90); its golden report is its hand
    derivation, because no delay calculator of the oracle uses the wire model
@@ -45,11 +47,19 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    [`chronos-harness/tests/combinational_sta.rs`](chronos-harness/tests/combinational_sta.rs)).
    Recovery and removal checks are refused with an error, not analyzed
    ([`chronos/src/sta.rs`](chronos/src/sta.rs)).
-4. **SDC drives fixture timing.** The fixtures use
+4. **SDC drives fixture timing, with timing exceptions.** The fixtures use
    `TimingConstraints::try_from` to analyze the clocks, I/O delays, transitions
-   and loads in their committed `.sdc` files. Conversion returns a typed error
-   for constraints the analysis cannot represent, including all four timing
-   exception commands (#39, #56, #84).
+   and loads in their committed `.sdc` files (#39, #56, #84). The analysis
+   applies `set_false_path` and `set_multicycle_path` (#102): a vertex keeps
+   the arrivals of the paths that matched different selectors apart, so a false
+   path leaves the worst timed path behind it; a multicycle path moves the
+   capture edge by the SDC convention, a false path wins over it and the more
+   specific selectors win among multicycle paths; an exception that matches no
+   path is listed. A fourth fixture, `false_reconverge`, has the false path as
+   the worst arrival at a shared pin and its `exceptions/` directory holds 25
+   constraint cases, each compared with OpenSTA 3.1.0 within 1e-4 ps
+   ([`chronos-harness/tests/exceptions_sta.rs`](chronos-harness/tests/exceptions_sta.rs)).
+   `set_max_delay` and `set_min_delay` still return a typed error.
 5. **SPEF net load and Elmore wire delay in the analysis.** `chronos::spef`
    parses `*D_NET` blocks and computes Elmore tree delays (#41, #52).
    `chronos::sta::analyze_with_spef` matches the nets of a SPEF file to the
@@ -90,10 +100,10 @@ Also true on `main`:
 
 The remaining work on plan steps already begun is listed in plan order.
 
-- **Evaluate timing exceptions** (plan step 4): apply `set_false_path`,
-  `set_multicycle_path`, `set_max_delay` and `set_min_delay` during
-  propagation, where the model leaves overlap resolution "to the analysis"
-  ([`chronos/src/sdc/mod.rs`](chronos/src/sdc/mod.rs)).
+- **Evaluate `set_max_delay` and `set_min_delay`** (plan step 4): apply the
+  two delay bounds during propagation, where `set_false_path` and
+  `set_multicycle_path` are applied now (#102,
+  [`chronos/src/sta.rs`](chronos/src/sta.rs)).
 
 ## Next
 
