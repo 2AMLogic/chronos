@@ -5,12 +5,10 @@
 
 use std::path::{Path, PathBuf};
 
-use chronos::graph::build;
-use chronos::liberty::{parse as parse_library, Library};
-use chronos::netlist::{link, parse, Netlist};
 use chronos::sdf;
-use chronos::sta::{self, TimingConstraints, TimingResult};
+use chronos::sta::AnalysisOptions;
 use chronos_harness::compare::{compare, Tolerance};
+use chronos_harness::design;
 use chronos_harness::fixtures::{self, Fixture};
 use chronos_harness::opensta::{OpenSta, StaRun};
 use chronos_harness::report::{Analysis, PathPoint, TimingReport, Transition};
@@ -20,30 +18,15 @@ use chronos_harness::report::{Analysis, PathPoint, TimingReport, Transition};
 /// single precision, which shows in the sixth one.
 const PRINTED: f64 = 1e-4;
 
-fn stdcells() -> Library {
-    Library::from_ast(&parse_library(&std::fs::read_to_string(fixtures::cells()).unwrap()).unwrap())
-        .unwrap()
-}
-
-/// The analysis of `fixture`: its netlist and its timing.
-fn analyzed(fixture: &Fixture) -> (Netlist<'static>, TimingResult) {
-    let library = Box::leak(Box::new(stdcells()));
-    let source = std::fs::read_to_string(fixture.verilog()).unwrap();
-    let design = parse(&source).unwrap();
-    let netlist = link(design.module(fixture.top()).unwrap(), library).unwrap();
-    let graph = build(&netlist).unwrap();
-    let source = std::fs::read_to_string(fixture.sdc()).unwrap();
-    let constraints =
-        TimingConstraints::try_from(&chronos::sdc::parse(&source, &netlist, library).unwrap())
-            .unwrap();
-    let timing = match fixture.spef() {
-        Some(path) => {
-            let parasitics = chronos::spef::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
-            sta::analyze_with_spef(&netlist, &graph, &constraints, &parasitics).unwrap()
-        }
-        None => sta::analyze(&netlist, &graph, &constraints).unwrap(),
-    };
-    (netlist, timing)
+/// The SDF file of the analysis of `fixture`, as `chronos_sdf` writes it.
+fn written(fixture: &Fixture) -> String {
+    let library = design::library().unwrap();
+    design::with_design(fixture, &library, fixture.sdc(), |netlist, constraints| {
+        let options = AnalysisOptions::default();
+        let timing = design::analyze(netlist, fixture, &constraints, &options)?;
+        Ok(sdf::write(netlist, &timing.annotations)?)
+    })
+    .unwrap()
 }
 
 fn golden(fixture: &Fixture) -> TimingReport {
@@ -98,8 +81,7 @@ impl Drop for Scratch {
 #[test]
 fn each_fixture_is_written_as_its_golden_sdf() {
     for fixture in fixtures::ALL {
-        let (netlist, timing) = analyzed(fixture);
-        let file = sdf::write(&netlist, &timing.annotations).unwrap();
+        let file = written(fixture);
         assert_eq!(
             file,
             std::fs::read_to_string(fixture.golden_sdf()).unwrap(),
@@ -207,8 +189,7 @@ fn arc_delay(file: &Sdf, from: &PathPoint, to: &PathPoint, analysis: Analysis) -
 #[test]
 fn the_oracle_sdf_agrees_with_ours_value_for_value() {
     for fixture in fixtures::lumped() {
-        let (netlist, timing) = analyzed(fixture);
-        let ours = Sdf::parse(&sdf::write(&netlist, &timing.annotations).unwrap());
+        let ours = Sdf::parse(&written(fixture));
         let oracle = Sdf::parse(&captured(fixture.name));
         assert_eq!(ours.design, oracle.design);
 
@@ -396,8 +377,7 @@ fn the_oracle_reading_our_sdf_reports_the_golden_slacks() {
         ff: 0.001,
     };
     for fixture in fixtures::lumped() {
-        let (netlist, timing) = analyzed(fixture);
-        let text = sdf::write(&netlist, &timing.annotations).unwrap();
+        let text = written(fixture);
         let path = scratch.file(&format!("{}.sdf", fixture.name));
         std::fs::write(&path, &text).unwrap();
         let out = sta.report(&fixture_run(fixture).sdf(&path)).unwrap();
@@ -421,8 +401,7 @@ fn the_oracle_reading_our_sdf_reports_the_golden_slacks() {
         .iter()
         .find(|f| f.name == "reg_to_reg")
         .unwrap();
-    let (netlist, timing) = analyzed(fixture);
-    let text = sdf::write(&netlist, &timing.annotations).unwrap().replacen(
+    let text = written(fixture).replacen(
         "(IOPATH A Z (21.515000::21.515000) (21.515000::21.515000))",
         "(IOPATH A Z (50.000000::50.000000) (50.000000::50.000000))",
         1,

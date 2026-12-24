@@ -54,30 +54,13 @@ fn main() -> ExitCode {
 
 /// The SDF file of `chronos::sta` on `fixture`.
 fn sdf(fixture: &chronos_harness::fixtures::Fixture) -> Result<String, Box<dyn Error>> {
-    use chronos::graph::build;
-    use chronos::liberty::{parse as parse_library, Library};
-    use chronos::netlist::{link, parse};
-    use chronos::sta::TimingConstraints;
-    use chronos::{sdc, sdf, spef, sta};
+    use chronos::sdf;
+    use chronos::sta::AnalysisOptions;
+    use chronos_harness::design;
 
-    let library = Library::from_ast(&parse_library(&std::fs::read_to_string(
-        chronos_harness::fixtures::cells(),
-    )?)?)?;
-    let source = std::fs::read_to_string(fixture.verilog())?;
-    let design = parse(&source)?;
-    let module = design
-        .module(fixture.top())
-        .ok_or("the fixture is missing its module")?;
-    let netlist = link(module, &library)?;
-    let graph = build(&netlist)?;
-    let source = std::fs::read_to_string(fixture.sdc())?;
-    let constraints = TimingConstraints::try_from(&sdc::parse(&source, &netlist, &library)?)?;
-    let result = match fixture.spef() {
-        Some(path) => {
-            let parasitics = spef::parse(&std::fs::read_to_string(path)?)?;
-            sta::analyze_with_spef(&netlist, &graph, &constraints, &parasitics)?
-        }
-        None => sta::analyze(&netlist, &graph, &constraints)?,
-    };
-    Ok(sdf::write(&netlist, &result.annotations)?)
+    let library = design::library()?;
+    design::with_design(fixture, &library, fixture.sdc(), |netlist, constraints| {
+        let result = design::analyze(netlist, fixture, &constraints, &AnalysisOptions::default())?;
+        Ok(sdf::write(netlist, &result.annotations)?)
+    })
 }
