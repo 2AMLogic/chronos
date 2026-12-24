@@ -311,8 +311,8 @@ fn a_spef_of_zero_resistances_equals_the_wire_loads_of_a_lumped_fixture() -> R<(
             Ok(())
         })?;
     }
-    // A combinational fixture, and one with a propagated clock tree.
-    assert_eq!(exercised, ["inv_chain", "reg_to_reg"]);
+    // A combinational fixture, and two with a propagated clock tree.
+    assert_eq!(exercised, ["inv_chain", "reg_to_reg", "async_reset"]);
     Ok(())
 }
 

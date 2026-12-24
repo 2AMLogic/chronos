@@ -86,6 +86,10 @@ pub const ALL: &[Fixture] = &[
         name: "reg_to_reg",
         parasitics: false,
     },
+    Fixture {
+        name: "async_reset",
+        parasitics: false,
+    },
     RC_PIPELINE,
 ];
 

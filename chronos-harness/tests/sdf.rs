@@ -139,6 +139,8 @@ fn the_golden_sdf_states_the_delays_and_the_checks_of_the_golden_report() {
                 let (kind, end, reported) = match adjustment.label.as_str() {
                     "library setup time" => ("SETUP", 1, -adjustment.delay_ps),
                     "library hold time" => ("HOLD", 0, adjustment.delay_ps),
+                    "library recovery time" => ("RECOVERY", 1, -adjustment.delay_ps),
+                    "library removal time" => ("REMOVAL", 0, adjustment.delay_ps),
                     _ => continue,
                 };
                 let data = match endpoint.transition {
@@ -254,9 +256,10 @@ fn the_oracle_sdf_agrees_with_ours_value_for_value() {
             .any(|entry| entry.kind == "INTERCONNECT"));
         assert!(!ours.entries.iter().any(|entry| entry.instance.is_empty()));
 
-        // * The oracle sorts its cells by instance name and its checks with
-        //   `HOLD` before `SETUP` and `negedge` before `posedge`; we keep the
-        //   order of the netlist and of the cell. The comparison is by name.
+        // * The oracle sorts its cells by instance name and its checks, with
+        //   `REMOVAL` before `RECOVERY` and `HOLD` before `SETUP`, and
+        //   `negedge` before `posedge`; we keep the order of the netlist and
+        //   of the cell. The comparison is by name.
         // * The oracle writes one value for an arc whose two delays are
         //   equal, which then states both; we always write a rising and a
         //   falling one.
@@ -451,7 +454,8 @@ fn without_date(text: &str) -> String {
 /// `(min::max)`: the min end and the max end, `None` where left empty.
 type Triple = [Option<f64>; 2];
 
-/// One `IOPATH`, `INTERCONNECT`, `SETUP` or `HOLD` entry.
+/// One `IOPATH`, `INTERCONNECT`, `SETUP`, `HOLD`, `RECOVERY` or `REMOVAL`
+/// entry.
 #[derive(Debug, Clone, PartialEq)]
 struct Entry {
     kind: String,
@@ -528,7 +532,7 @@ impl Sdf {
 }
 
 /// The `IOPATH` and `INTERCONNECT` entries of a `DELAY` section and the
-/// `SETUP` and `HOLD` entries of a `TIMINGCHECK` one.
+/// entries of a `TIMINGCHECK` one: `SETUP`, `HOLD`, `RECOVERY` and `REMOVAL`.
 fn read_entries(section: &[Expr], instance: &str) -> Vec<Entry> {
     let [Expr::Atom(kind), rest @ ..] = section else {
         return Vec::new();
@@ -557,7 +561,10 @@ fn read_entries(section: &[Expr], instance: &str) -> Vec<Entry> {
                 return None;
             };
             assert!(
-                matches!(kind.as_str(), "IOPATH" | "INTERCONNECT" | "SETUP" | "HOLD"),
+                matches!(
+                    kind.as_str(),
+                    "IOPATH" | "INTERCONNECT" | "SETUP" | "HOLD" | "RECOVERY" | "REMOVAL"
+                ),
                 "cannot read {entry:?}"
             );
             Some(Entry {

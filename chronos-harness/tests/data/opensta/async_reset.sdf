@@ -1,0 +1,62 @@
+(DELAYFILE
+ (SDFVERSION "3.0")
+ (DESIGN "async_reset")
+ (DATE "Thu Dec 24 11:03:31 2026")
+ (VENDOR "Parallax")
+ (PROGRAM "STA")
+ (VERSION "3.1.0")
+ (DIVIDER /)
+ (VOLTAGE 1.000::1.000)
+ (PROCESS "1.000::1.000")
+ (TEMPERATURE 25.000::25.000)
+ (TIMESCALE 1ps)
+ (CELL
+  (CELLTYPE "async_reset")
+  (INSTANCE)
+  (DELAY
+   (ABSOLUTE
+    (INTERCONNECT clk ckbuf/A (0.000000::0.000000))
+    (INTERCONNECT rn rnbuf/A (0.000000::0.000000))
+    (INTERCONNECT din ff1/D (0.000000::0.000000))
+    (INTERCONNECT ckbuf/Z ff1/CK (0.000000::0.000000))
+    (INTERCONNECT ff1/Q dout (0.000000::0.000000))
+    (INTERCONNECT rnbuf/Z ff1/RN (0.000000::0.000000))
+   )
+  )
+ )
+ (CELL
+  (CELLTYPE "BUF")
+  (INSTANCE ckbuf)
+  (DELAY
+   (ABSOLUTE
+    (IOPATH A Z (22.700000::22.700000))
+   )
+  )
+ )
+ (CELL
+  (CELLTYPE "DFFRN")
+  (INSTANCE ff1)
+  (DELAY
+   (ABSOLUTE
+    (IOPATH CK Q (37.074999::37.074999) (34.075000::34.075000))
+   )
+  )
+  (TIMINGCHECK
+    (REMOVAL (negedge RN) (posedge CK) (6.412500::6.412500))
+    (RECOVERY (posedge RN) (posedge CK) (13.012500::13.012500))
+    (HOLD (posedge D) (posedge CK) (5.000000::5.000000))
+    (HOLD (negedge D) (posedge CK) (4.000000::4.000000))
+    (SETUP (posedge D) (posedge CK) (13.000000::13.000000))
+    (SETUP (negedge D) (posedge CK) (10.000000::10.000000))
+  )
+ )
+ (CELL
+  (CELLTYPE "BUF")
+  (INSTANCE rnbuf)
+  (DELAY
+   (ABSOLUTE
+    (IOPATH A Z (22.400000::22.400000))
+   )
+  )
+ )
+)

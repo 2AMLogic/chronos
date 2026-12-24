@@ -206,6 +206,90 @@ fn reg_to_reg_golden_matches_the_hand_derivation() {
 }
 
 #[test]
+fn async_reset_golden_matches_the_hand_derivation() {
+    let g = golden(&fixtures::ALL[3]);
+    let clk = &g.clocks[0];
+    assert_eq!(
+        (clk.name.as_str(), clk.period_ps, clk.sources.clone()),
+        ("clk", 100.0, vec!["clk".to_string()])
+    );
+    assert_eq!(
+        g.endpoints
+            .iter()
+            .map(|e| (e.pin.as_str(), e.analysis, e.slack_ps))
+            .collect::<Vec<_>>(),
+        [
+            ("dout", Analysis::Min, 76.775),
+            ("dout", Analysis::Max, 30.225),
+            ("ff1/D", Analysis::Min, 22.3),
+            ("ff1/D", Analysis::Max, 59.7),
+            ("ff1/RN", Analysis::Min, -1.7125),
+            ("ff1/RN", Analysis::Max, -2.7125)
+        ]
+    );
+    assert_eq!(
+        (g.worst_negative_slack_ps, g.total_negative_slack_ps),
+        (-2.7125, -4.425)
+    );
+
+    // The rising edge of rn ends the reset: recovered against the clock
+    // edge a period later, less 9 + 0.20 * 16 + 0.05 * 16.25 ps.
+    let recovery = path(&g, "ff1/RN", Analysis::Max);
+    endpoint(recovery, "rn", -2.7125, 112.4, 109.6875);
+    check(recovery, "rn", (Transition::Rise, 90.0, 0.0, 20.0, 2.0, 1));
+    check(
+        recovery,
+        "rnbuf/Z",
+        (Transition::Rise, 112.4, 22.4, 16.0, 4.0, 1),
+    );
+    check_capture(
+        recovery,
+        "ckbuf/Z",
+        (Transition::Rise, 122.7, 22.7, 16.25, 4.5, 1),
+    );
+    assert_eq!(recovery.adjustments.len(), 1);
+    assert_eq!(recovery.adjustments[0].label, "library recovery time");
+    assert_eq!(recovery.adjustments[0].delay_ps, -13.0125);
+
+    // The falling edge of rn begins the reset: removed against the clock
+    // edge itself, plus 4 + 0.10 * 16 + 0.05 * 16.25 ps.
+    let removal = path(&g, "ff1/RN", Analysis::Min);
+    endpoint(removal, "rn", -1.7125, 27.4, 29.1125);
+    check(removal, "rn", (Transition::Fall, 5.0, 0.0, 20.0, 2.0, 1));
+    check(
+        removal,
+        "rnbuf/Z",
+        (Transition::Fall, 27.4, 22.4, 16.0, 4.0, 1),
+    );
+    check_capture(
+        removal,
+        "ckbuf/Z",
+        (Transition::Rise, 22.7, 22.7, 16.25, 4.5, 1),
+    );
+    assert_eq!(removal.adjustments.len(), 1);
+    assert_eq!(removal.adjustments[0].label, "library removal time");
+    assert_eq!(removal.adjustments[0].delay_ps, 6.4125);
+
+    endpoint(path(&g, "ff1/D", Analysis::Min), "din", 22.3, 50.0, 27.7);
+    endpoint(path(&g, "ff1/D", Analysis::Max), "din", 59.7, 50.0, 109.7);
+
+    let dout_min = path(&g, "dout", Analysis::Min);
+    endpoint(dout_min, "ff1", 76.775, 56.775, -20.0);
+    check(
+        dout_min,
+        "ff1/Q",
+        (Transition::Fall, 56.775, 34.075, 19.25, 12.0, 1),
+    );
+    let dout_max = path(&g, "dout", Analysis::Max);
+    endpoint(dout_max, "ff1", 30.225, 59.775, 90.0);
+    check(
+        dout_max,
+        "ff1/Q",
+        (Transition::Rise, 59.775, 37.075, 19.25, 12.0, 1),
+    );
+}
+
+#[test]
 fn comb_mux_adder_golden_matches_the_hand_derivation() {
     let g = golden(&fixtures::ALL[1]);
     assert_eq!(

@@ -22,10 +22,12 @@
 //!   delay at its output pin, an `INTERCONNECT` one delay. Which delay is
 //!   stated, and at which transition its table is read, is set out with
 //!   [`Annotations`].
-//! * **Checks.** The `CELL` of an instance with a setup or hold check holds
-//!   a `TIMINGCHECK` with one `SETUP` or `HOLD` entry per check and data
-//!   edge: `(posedge D) (posedge CK)`, `(negedge D) (posedge CK)`, and with
-//!   `negedge CK` for a check at a falling clock edge.
+//! * **Checks.** The `CELL` of an instance with a check holds a
+//!   `TIMINGCHECK` with one `SETUP`, `HOLD`, `RECOVERY` or `REMOVAL` entry
+//!   per check and data edge: `(posedge D) (posedge CK)`,
+//!   `(negedge D) (posedge CK)`, and with `negedge CK` for a check at a
+//!   falling clock edge. A recovery or removal check has an entry for each
+//!   data edge whose table the cell states, as a reset pin states one alone.
 //! * **Triples.** Every value is a triple `(min::max)`. The min end is what
 //!   the `Min` analysis states and the max end what the `Max` analysis
 //!   states; the typical value is left empty, since the analysis computes
@@ -163,7 +165,7 @@ const DECIMALS: usize = 6;
 ///
 /// Returns a [`SdfError::Unknown`] when an entry names an instance, a pin or
 /// a net bit that `netlist` does not have, and a [`SdfError::Check`] for a
-/// check that is neither a setup nor a hold check.
+/// check that is none of the four the analysis times.
 pub fn write(netlist: &Netlist<'_>, annotations: &Annotations) -> Result<String, SdfError> {
     let mut out = String::from("(DELAYFILE\n");
     let quoted = |text: &str| format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""));
@@ -274,7 +276,7 @@ pub enum SdfError {
         /// `net bit 2`.
         what: String,
     },
-    /// A check is neither a setup nor a hold check.
+    /// A check is neither a setup, a hold, a recovery nor a removal check.
     Check {
         /// The instance the check sits on, as the netlist spells it.
         instance: String,
@@ -295,7 +297,7 @@ impl fmt::Display for SdfError {
                 timing_type,
             } => write!(
                 f,
-                "the check on pin {pin:?} of instance {instance:?} is {timing_type:?}, not a setup or hold check"
+                "the check on pin {pin:?} of instance {instance:?} is {timing_type:?}, not a setup, hold, recovery or removal check"
             ),
         }
     }
@@ -307,16 +309,20 @@ fn unknown(what: String) -> SdfError {
     SdfError::Unknown { what }
 }
 
-/// The SDF keyword of a setup or hold check, and the clock edge it is
-/// sensitive to; `None` for any other check.
+/// The SDF keyword of a setup, hold, recovery or removal check, and the
+/// clock edge it is sensitive to; `None` for any other check.
 fn keyword(timing_type: TimingType) -> Option<(&'static str, &'static str)> {
-    match timing_type {
-        TimingType::SetupRising => Some(("SETUP", "posedge")),
-        TimingType::SetupFalling => Some(("SETUP", "negedge")),
-        TimingType::HoldRising => Some(("HOLD", "posedge")),
-        TimingType::HoldFalling => Some(("HOLD", "negedge")),
-        _ => None,
-    }
+    Some(match timing_type {
+        TimingType::SetupRising => ("SETUP", "posedge"),
+        TimingType::SetupFalling => ("SETUP", "negedge"),
+        TimingType::HoldRising => ("HOLD", "posedge"),
+        TimingType::HoldFalling => ("HOLD", "negedge"),
+        TimingType::RecoveryRising => ("RECOVERY", "posedge"),
+        TimingType::RecoveryFalling => ("RECOVERY", "negedge"),
+        TimingType::RemovalRising => ("REMOVAL", "posedge"),
+        TimingType::RemovalFalling => ("REMOVAL", "negedge"),
+        _ => return None,
+    })
 }
 
 /// `value` as a triple `(min::max)`, or `()` where it states nothing.
@@ -476,7 +482,7 @@ mod tests {
     }
 
     #[test]
-    fn only_setup_and_hold_checks_have_a_keyword() {
+    fn each_timed_check_has_its_keyword() {
         assert_eq!(keyword(TimingType::SetupRising), Some(("SETUP", "posedge")));
         assert_eq!(
             keyword(TimingType::SetupFalling),
@@ -484,8 +490,23 @@ mod tests {
         );
         assert_eq!(keyword(TimingType::HoldRising), Some(("HOLD", "posedge")));
         assert_eq!(keyword(TimingType::HoldFalling), Some(("HOLD", "negedge")));
-        assert_eq!(keyword(TimingType::RecoveryRising), None);
-        assert_eq!(keyword(TimingType::RemovalFalling), None);
+        assert_eq!(
+            keyword(TimingType::RecoveryRising),
+            Some(("RECOVERY", "posedge"))
+        );
+        assert_eq!(
+            keyword(TimingType::RecoveryFalling),
+            Some(("RECOVERY", "negedge"))
+        );
+        assert_eq!(
+            keyword(TimingType::RemovalRising),
+            Some(("REMOVAL", "posedge"))
+        );
+        assert_eq!(
+            keyword(TimingType::RemovalFalling),
+            Some(("REMOVAL", "negedge"))
+        );
+        assert_eq!(keyword(TimingType::Clear), None);
         assert_eq!(keyword(TimingType::MinimumPeriod), None);
     }
 
@@ -500,12 +521,12 @@ mod tests {
         );
         let error = SdfError::Check {
             instance: "ff1".to_owned(),
-            pin: "RN".to_owned(),
-            timing_type: TimingType::RecoveryRising,
+            pin: "Q".to_owned(),
+            timing_type: TimingType::Clear,
         };
         assert_eq!(
             error.to_string(),
-            "the check on pin \"RN\" of instance \"ff1\" is RecoveryRising, not a setup or hold check"
+            "the check on pin \"Q\" of instance \"ff1\" is Clear, not a setup, hold, recovery or removal check"
         );
     }
 }
