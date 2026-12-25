@@ -29,7 +29,6 @@
 use std::error::Error;
 use std::time::Instant;
 
-use chronos::graph::build;
 use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse};
 use chronos::sdc;
@@ -134,7 +133,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     for stages in sizes {
         let netlist = link(&parse(&netlist(stages))?.modules[0], &library)?;
-        let graph = build(&netlist)?;
         let mut sdc = String::from(
             "create_clock -name vclk -period 100\nset_input_delay 10 -clock vclk [get_ports in]\nset_input_transition 10 [get_ports in]\nset_output_delay 5 -clock vclk [get_ports out]\nset_load -pin_load 3 [get_ports out]\n",
         );
@@ -144,10 +142,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         let constraints = sta::TimingConstraints::try_from(&sdc::parse(&sdc, &netlist, &library)?)?;
         let start = Instant::now();
         let result = match &options {
-            Some(options) => {
-                sta::analyze_with_options(&netlist, &graph, &constraints, None, options)
-            }
-            None => sta::analyze(&netlist, &graph, &constraints),
+            Some(options) => sta::analyze_with_options(&netlist, &constraints, None, options),
+            None => sta::analyze(&netlist, &constraints),
         };
         let elapsed = start.elapsed();
         let outcome = match &result {

@@ -1,9 +1,10 @@
 //! Static timing analysis of a netlist: what [`analyze`] computes from a
-//! linked [`Netlist`], the [`TimingGraph`] that [`build`](crate::graph::build)
-//! made of it, and a [`TimingConstraints`], what [`analyze_with_spef`]
+//! linked [`Netlist`] and a [`TimingConstraints`], what [`analyze_with_spef`]
 //! computes when it is also given the extracted parasitics of a [`Spef`], and
 //! what [`analyze_with_options`] computes under any [`WireModel`] and the
-//! thresholds of any library.
+//! thresholds of any library. Each of them builds the
+//! [`TimingGraph`](crate::graph::TimingGraph) it walks from the netlist, with
+//! [`build`](crate::graph::build).
 //!
 //! # The model
 //!
@@ -227,7 +228,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
-use crate::graph::{build, EdgeId, EdgeKind, TimingCheck, TimingGraph, VertexId};
+use crate::graph::{build, EdgeId, EdgeKind, GraphError, TimingCheck, TimingGraph, VertexId};
 use crate::liberty::{
     Direction, Pin, SlewThresholds, Table, TimingArc, TimingSense, TimingType, Variable,
 };
@@ -245,8 +246,7 @@ use slew::SlewScale;
 
 use exceptions::{Capture, Multipliers, Origin, Tag};
 
-/// Analyzes the timing of the netlist that `graph` was built from, under
-/// `constraints`.
+/// Analyzes the timing of `netlist` under `constraints`.
 ///
 /// The result holds the worst path to every endpoint that timing reaches,
 /// under both analyses, and the [`Annotations`] a back-annotation states.
@@ -256,8 +256,8 @@ use exceptions::{Capture, Multipliers, Origin, Tag};
 /// Returns a [`StaError::NegativeCapacitance`] if a wire or a load terminal
 /// contributes a negative capacitance to its net.
 ///
-/// Returns a [`StaError::ForeignGraph`] when a vertex, an edge or an order
-/// entry of `graph` does not fit `netlist` or the graph; a
+/// Returns a [`StaError::Graph`] when the netlist has no timing graph, for
+/// one because of a combinational loop; a
 /// [`StaError::NoCaptureClock`] when the clock pin of a check is reached by
 /// no clock; a
 /// [`StaError::NoEdges`] or a [`StaError::NonFinite`] when a constraint states
@@ -279,7 +279,6 @@ use exceptions::{Capture, Multipliers, Origin, Tag};
 /// # Examples
 ///
 /// ```
-/// use chronos::graph::build;
 /// use chronos::liberty::{parse as parse_library, Library};
 /// use chronos::netlist::{link, parse};
 /// use chronos::sta::{
@@ -314,7 +313,6 @@ use exceptions::{Capture, Multipliers, Origin, Tag};
 /// let netlist_src =
 ///     "module top (a, b);\n  input a;\n  output b;\n  INV u1 (.A(a), .ZN(b));\nendmodule\n";
 /// let netlist = link(&parse(netlist_src)?.modules[0], &library)?;
-/// let graph = build(&netlist)?;
 ///
 /// let constraints = TimingConstraints {
 ///     clocks: [(
@@ -348,7 +346,7 @@ use exceptions::{Capture, Multipliers, Origin, Tag};
 ///     wire_caps: Default::default(),
 ///     exceptions: Vec::new(),
 /// };
-/// let timing = analyze(&netlist, &graph, &constraints)?;
+/// let timing = analyze(&netlist, &constraints)?;
 ///
 /// assert_eq!(timing.paths.len(), 2, "the earliest and the latest path to b");
 /// let max = &timing.paths[1];
@@ -370,22 +368,15 @@ use exceptions::{Capture, Multipliers, Origin, Tag};
 /// assert_eq!((zn.cap, zn.fanout), (Some(3.0), Some(1)));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub fn analyze<'a, 'lib>(
-    netlist: &'a Netlist<'lib>,
-    graph: &'a TimingGraph<'lib>,
+pub fn analyze(
+    netlist: &Netlist<'_>,
     constraints: &TimingConstraints,
 ) -> Result<TimingResult, StaError> {
-    analyze_with_options(
-        netlist,
-        graph,
-        constraints,
-        None,
-        &AnalysisOptions::default(),
-    )
+    analyze_with_options(netlist, constraints, None, &AnalysisOptions::default())
 }
 
-/// Analyzes the timing of the netlist that `graph` was built from, under
-/// `constraints`, with the wires that `spef` holds extracted parasitics for.
+/// Analyzes the timing of `netlist` under `constraints`, with the wires that
+/// `spef` holds extracted parasitics for.
 ///
 /// A net bit with a `*D_NET` block in `spef` takes its wire capacitance and
 /// its wire delay from that block, as the [module documentation](self)
@@ -404,7 +395,6 @@ pub fn analyze<'a, 'lib>(
 /// # Examples
 ///
 /// ```
-/// use chronos::graph::build;
 /// use chronos::liberty::{parse as parse_library, Library};
 /// use chronos::netlist::{link, parse};
 /// use chronos::spef;
@@ -437,7 +427,6 @@ pub fn analyze<'a, 'lib>(
 /// let library = Library::from_ast(&parse_library(library_src)?)?;
 /// let netlist_src = "module top (a, b);\n  input a;\n  output b;\n  wire n;\n  INV u1 (.A(a), .ZN(n));\n  INV u2 (.A(n), .ZN(b));\nendmodule\n";
 /// let netlist = link(&parse(netlist_src)?.modules[0], &library)?;
-/// let graph = build(&netlist)?;
 /// # let constraints = TimingConstraints {
 /// #     exceptions: Vec::new(),
 /// #     clocks: [(
@@ -493,7 +482,7 @@ pub fn analyze<'a, 'lib>(
 /// *END
 /// "#,
 /// )?;
-/// let wired = analyze_with_spef(&netlist, &graph, &constraints, &parasitics)?;
+/// let wired = analyze_with_spef(&netlist, &constraints, &parasitics)?;
 ///
 /// let max = &wired.paths[1];
 /// let (driver, receiver) = (&max.points[2], &max.points[3]);
@@ -504,19 +493,17 @@ pub fn analyze<'a, 'lib>(
 /// assert!((receiver.delay - 20.0).abs() < 1e-9);
 /// assert!((receiver.arrival - driver.arrival - 20.0).abs() < 1e-9);
 /// // Without the parasitics the path is that much shorter.
-/// let lumped = analyze(&netlist, &graph, &constraints)?;
+/// let lumped = analyze(&netlist, &constraints)?;
 /// assert!((max.arrival - lumped.paths[1].arrival - 20.0).abs() < 1e-9);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub fn analyze_with_spef<'a, 'lib>(
-    netlist: &'a Netlist<'lib>,
-    graph: &'a TimingGraph<'lib>,
+pub fn analyze_with_spef(
+    netlist: &Netlist<'_>,
     constraints: &TimingConstraints,
     spef: &Spef,
 ) -> Result<TimingResult, StaError> {
     analyze_with_options(
         netlist,
-        graph,
         constraints,
         Some(spef),
         &AnalysisOptions::default(),
@@ -575,8 +562,7 @@ impl Default for AnalysisOptions {
     }
 }
 
-/// Analyzes the timing of the netlist that `graph` was built from, under
-/// `constraints`, with the wires that `spef` holds extracted parasitics for,
+/// Analyzes the timing of `netlist` under `constraints`, with the wires that `spef` holds extracted parasitics for,
 /// after `options`.
 ///
 /// This is [`analyze_with_spef`] with the [`WireModel`] and the
@@ -598,7 +584,6 @@ impl Default for AnalysisOptions {
 /// # Examples
 ///
 /// ```
-/// use chronos::graph::build;
 /// use chronos::liberty::{parse as parse_library, Library};
 /// use chronos::netlist::{link, parse};
 /// use chronos::spef;
@@ -638,7 +623,6 @@ impl Default for AnalysisOptions {
 /// let library = Library::from_ast(&parse_library(library_src)?)?;
 /// let netlist_src = "module top (a, b);\n  input a;\n  output b;\n  wire n;\n  INV u1 (.A(a), .ZN(n));\n  INV u2 (.A(n), .ZN(b));\nendmodule\n";
 /// let netlist = link(&parse(netlist_src)?.modules[0], &library)?;
-/// let graph = build(&netlist)?;
 /// # let constraints = TimingConstraints {
 /// #     exceptions: Vec::new(),
 /// #     clocks: [(
@@ -699,7 +683,7 @@ impl Default for AnalysisOptions {
 ///     slew_thresholds: library.slew_thresholds,
 ///     ..AnalysisOptions::default()
 /// };
-/// let wired = analyze_with_options(&netlist, &graph, &constraints, Some(&parasitics), &options)?;
+/// let wired = analyze_with_options(&netlist, &constraints, Some(&parasitics), &options)?;
 ///
 /// let (driver, receiver) = (&wired.paths[1].points[2], &wired.paths[1].points[3]);
 /// assert_eq!((driver.pin.as_str(), receiver.pin.as_str()), ("u1/ZN", "u2/A"));
@@ -712,20 +696,20 @@ impl Default for AnalysisOptions {
 /// assert!((receiver.slew - expected).abs() < 1e-9);
 ///
 /// // The default model keeps the Elmore delay and the slew of the driver.
-/// let default = analyze_with_options(&netlist, &graph, &constraints, Some(&parasitics), &AnalysisOptions::default())?;
+/// let default = analyze_with_options(&netlist, &constraints, Some(&parasitics), &AnalysisOptions::default())?;
 /// let receiver = &default.paths[1].points[3];
 /// assert!((receiver.delay - 20.0).abs() < 1e-9);
 /// assert_eq!(receiver.slew, 12.0);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub fn analyze_with_options<'a, 'lib>(
-    netlist: &'a Netlist<'lib>,
-    graph: &'a TimingGraph<'lib>,
+pub fn analyze_with_options(
+    netlist: &Netlist<'_>,
     constraints: &TimingConstraints,
     spef: Option<&Spef>,
     options: &AnalysisOptions,
 ) -> Result<TimingResult, StaError> {
-    Analyzer::new(netlist, graph, constraints, spef, options)?.run()
+    let graph = build(netlist)?;
+    Analyzer::new(netlist, &graph, constraints, spef, options)?.run()
 }
 
 /// The timing constraints of a design. Construct them directly or use
@@ -953,9 +937,8 @@ impl MinMax {
 /// data edge under its analysis, or the clock pin under the other. A check
 /// the cell states twice is stated twice.
 ///
-/// Nothing here is read from a file. [`Annotations`] follows the netlist and
-/// the graph it was computed from: it names instances and pins by their
-/// indices in the netlist.
+/// Nothing here is read from a file. [`Annotations`] follows the netlist it
+/// was computed from: it names instances and pins by their indices in it.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Annotations {
     /// Each instance with an arc or a check that an arrival reaches, in the
@@ -1228,9 +1211,9 @@ const ANALYSES: [Analysis; 2] = [Analysis::Min, Analysis::Max];
 /// Why a netlist could not be analyzed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StaError {
-    /// A vertex, an edge or an order entry of the timing graph does not fit
-    /// the netlist or the graph itself.
-    ForeignGraph,
+    /// The netlist has no timing graph: [`build`](crate::graph::build)
+    /// refused it.
+    Graph(GraphError),
     /// A pin carries a check whose clock pin no clock reaches, so the check
     /// has no edge to capture on.
     NoCaptureClock {
@@ -1381,7 +1364,7 @@ pub enum StaError {
 impl fmt::Display for StaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ForeignGraph => f.write_str("the timing graph does not describe the netlist"),
+            Self::Graph(error) => error.fmt(f),
             Self::NoCaptureClock { pin, clock_pin } => write!(
                 f,
                 "no clock reaches {clock_pin:?}, the clock pin of the check at {pin:?}"
@@ -1460,6 +1443,12 @@ impl fmt::Display for StaError {
 }
 
 impl std::error::Error for StaError {}
+
+impl From<GraphError> for StaError {
+    fn from(error: GraphError) -> Self {
+        Self::Graph(error)
+    }
+}
 
 impl From<AnnotationError> for StaError {
     fn from(error: AnnotationError) -> Self {
@@ -1685,7 +1674,6 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     }
 
     fn run(mut self) -> Result<TimingResult, StaError> {
-        self.check_graph()?;
         self.check_numbers()?;
         let starts = self.starts()?;
         let endpoints = self.endpoints()?;
@@ -1997,54 +1985,6 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             }
         }
         Ok(values)
-    }
-
-    /// Checks that every vertex, edge and order entry the walk follows lies
-    /// inside the graph, and that every vertex is a terminal of the netlist.
-    /// Each analysis of a graph that passes these checks rebuilds the entire
-    /// graph for comparison, since valid indices alone cannot detect stale
-    /// connectivity.
-    fn check_graph(&self) -> Result<(), StaError> {
-        let vertices = self.graph.vertices.len();
-        let edges = self.graph.edges.len();
-        let fits = self.graph.order.iter().all(|&v| v.0 < vertices)
-            && self
-                .graph
-                .vertices
-                .iter()
-                .all(|vertex| vertex.fanin.iter().all(|&e| e.0 < edges))
-            && self
-                .graph
-                .edges
-                .iter()
-                .all(|edge| edge.from.0 < vertices && edge.to.0 < vertices)
-            && self
-                .graph
-                .vertices
-                .iter()
-                .all(|vertex| self.resolves(vertex.terminal));
-        let fits = fits && build(self.netlist).is_ok_and(|rebuilt| rebuilt == *self.graph);
-        if fits {
-            Ok(())
-        } else {
-            Err(StaError::ForeignGraph)
-        }
-    }
-
-    /// Whether `terminal` is a port bit or a pin connection of the netlist.
-    fn resolves(&self, terminal: Terminal) -> bool {
-        match terminal {
-            Terminal::Port(net) => self
-                .netlist
-                .nets
-                .get(net.0)
-                .is_some_and(|bit| bit.port.is_some()),
-            Terminal::Pin { instance, pin } => self
-                .netlist
-                .instances
-                .get(instance)
-                .is_some_and(|cell| cell.pins.get(pin).is_some()),
-        }
     }
 
     /// Checks that every clock has an edge and that every number of the
@@ -3215,11 +3155,9 @@ mod tests {
         }
     }
 
-    /// The linked netlist and the graph of the one module of `src`.
-    fn design<'a>(src: &str, library: &'a Library) -> R<(Netlist<'a>, TimingGraph<'a>)> {
-        let netlist = link(&parse(src)?.modules[0], library)?;
-        let graph = build(&netlist)?;
-        Ok((netlist, graph))
+    /// The linked netlist of the one module of `src`.
+    fn design<'a>(src: &str, library: &'a Library) -> R<Netlist<'a>> {
+        Ok(link(&parse(src)?.modules[0], library)?)
     }
 
     /// The ports, or `instance.pin`, along `path`.
@@ -3535,8 +3473,8 @@ mod tests {
         let library = library(&inverter())?;
         let src =
             "module top (a, b);\n  input a;\n  output b;\n  INV u1 (.A(a), .ZN(b));\nendmodule\n";
-        let (netlist, graph) = design(src, &library)?;
-        let timing = analyze(&netlist, &graph, &constrained(&["a"], &["b"]))?;
+        let netlist = design(src, &library)?;
+        let timing = analyze(&netlist, &constrained(&["a"], &["b"]))?;
 
         assert_eq!(timing.paths.len(), 2);
         let [min, max] = timing.paths.as_slice() else {
@@ -3605,10 +3543,10 @@ mod tests {
     fn a_wire_capacitance_adds_to_the_pin_capacitances() -> R<()> {
         let library = library(&inverter())?;
         let src = "module top (a, b);\n  input a;\n  output b;\n  wire n;\n  INV u1 (.A(a), .ZN(n));\n  INV u2 (.A(n), .ZN(b));\nendmodule\n";
-        let (netlist, graph) = design(src, &library)?;
+        let netlist = design(src, &library)?;
         let mut constraints = constrained(&["a"], &["b"]);
         constraints.wire_caps.insert("n".to_owned(), 4.0);
-        let timing = analyze(&netlist, &graph, &constraints)?;
+        let timing = analyze(&netlist, &constraints)?;
 
         let min = &timing.paths[0];
         assert_eq!(pins(min), ["a", "u1/A", "u1/ZN", "u2/A", "u2/ZN", "b"]);
@@ -3631,7 +3569,7 @@ mod tests {
     #[test]
     fn a_positive_net_total_cannot_hide_a_negative_port_or_wire_load() -> R<()> {
         let library = library(&inverter())?;
-        let (netlist, graph) = design(
+        let netlist = design(
             "module top(input a, output b); INV u1(.A(a), .ZN(b)); endmodule",
             &library,
         )?;
@@ -3643,7 +3581,7 @@ mod tests {
             constraints.outputs.get_mut("b").unwrap().pin_load = port;
             constraints.wire_caps.insert("b".into(), wire);
             assert_eq!(
-                analyze(&netlist, &graph, &constraints),
+                analyze(&netlist, &constraints),
                 Err(StaError::NegativeCapacitance {
                     what: what.into(),
                     value: -1.0
@@ -3667,11 +3605,11 @@ mod tests {
                 &input_pin("A", attributes),
                 &[("A", "negative_unate")],
             ))?;
-            let (netlist, graph) = design(
+            let netlist = design(
                 "module top(input a, output b); INV u1(.A(a), .ZN(b)); endmodule",
                 &library,
             )?;
-            let result = analyze(&netlist, &graph, &constraints);
+            let result = analyze(&netlist, &constraints);
             if effective < 0.0 {
                 assert_eq!(
                     result,
@@ -3692,12 +3630,12 @@ mod tests {
         let library = library(&inverter())?;
         let src =
             "module top (a, b);\n  inout a;\n  output b;\n  INV u1 (.A(a), .ZN(b));\nendmodule\n";
-        let (netlist, graph) = design(src, &library)?;
+        let netlist = design(src, &library)?;
         let mut constraints = constrained(&["a"], &["b"]);
         let mut port = constraints.outputs["b"].clone();
         port.pin_load = 7.0;
         constraints.outputs.insert("a".to_owned(), port);
-        let timing = analyze(&netlist, &graph, &constraints)?;
+        let timing = analyze(&netlist, &constraints)?;
 
         let a = &timing.paths[0].points[0];
         assert_eq!(a.pin, "a");
@@ -3717,8 +3655,7 @@ mod tests {
         let mut netlist = link(&parse(src)?.modules[0], &library)?;
         // Repeat both the bidirectional port and the input pin after their first entries.
         netlist.nets[0].loads.extend_from_within(..);
-        let graph = build(&netlist)?;
-        let timing = analyze(&netlist, &graph, &constrained(&["a"], &["a", "b"]))?;
+        let timing = analyze(&netlist, &constrained(&["a"], &["a", "b"]))?;
         let a = &timing.paths[0].points[0];
         assert_eq!(a.pin, "a");
         assert_eq!((a.cap, a.fanout), (Some(5.0), Some(2)));
@@ -3747,11 +3684,11 @@ mod tests {
         );
         let library = library(&cells)?;
 
-        let (netlist, graph) = design(
+        let netlist = design(
             "module top (s, z);\n  input s;\n  output z;\n  TWO u (.A(s), .B(s), .ZN(z));\nendmodule\n",
             &library,
         )?;
-        let timing = analyze(&netlist, &graph, &constrained(&["s"], &["z"]))?;
+        let timing = analyze(&netlist, &constrained(&["s"], &["z"]))?;
         assert_eq!(timing.paths.len(), 2);
         for path in &timing.paths {
             assert_eq!(
@@ -3761,11 +3698,11 @@ mod tests {
             );
         }
 
-        let (netlist, graph) = design(
+        let netlist = design(
             "module top (s, z);\n  input s;\n  output z;\n  SEL u (.S(s), .ZN(z));\nendmodule\n",
             &library,
         )?;
-        let timing = analyze(&netlist, &graph, &constrained(&["s"], &["z"]))?;
+        let timing = analyze(&netlist, &constrained(&["s"], &["z"]))?;
         assert_eq!(timing.paths.len(), 2);
         for path in &timing.paths {
             assert_eq!(pins(path), ["s", "u/S", "u/ZN", "z"]);
@@ -3798,8 +3735,8 @@ mod tests {
         let library = library(cells)?;
         let src =
             "module top (a, b);\n  input a;\n  output b;\n  INV u1 (.A(a), .ZN(b));\nendmodule\n";
-        let (netlist, graph) = design(src, &library)?;
-        let timing = analyze(&netlist, &graph, &constrained(&["a"], &["b"]))?;
+        let netlist = design(src, &library)?;
+        let timing = analyze(&netlist, &constrained(&["a"], &["b"]))?;
 
         assert_eq!(timing.paths.len(), 2);
         for path in &timing.paths {
@@ -3829,8 +3766,8 @@ mod tests {
         let library = library(cells)?;
         let src =
             "module top (a, b);\n  input a;\n  output b;\n  INV u1 (.A(a), .ZN(b));\nendmodule\n";
-        let (netlist, graph) = design(src, &library)?;
-        let timing = analyze(&netlist, &graph, &constrained(&["a"], &["b"]))?;
+        let netlist = design(src, &library)?;
+        let timing = analyze(&netlist, &constrained(&["a"], &["b"]))?;
 
         assert_eq!(timing.paths.len(), 2);
         for path in &timing.paths {
@@ -3869,12 +3806,12 @@ mod tests {
         let library = library(cells)?;
         let src =
             "module top (a, b);\n  input a;\n  output b;\n  INV u1 (.A(a), .ZN(b));\nendmodule\n";
-        let (netlist, graph) = design(src, &library)?;
+        let netlist = design(src, &library)?;
         let mut constraints = constrained(&["a"], &["b"]);
         let input = constraints.inputs.get_mut("a").expect("input a");
         input.transition_rise = 5.0;
         input.transition_fall = 50.0;
-        let timing = analyze(&netlist, &graph, &constraints)?;
+        let timing = analyze(&netlist, &constraints)?;
 
         let [min, max] = timing.paths.as_slice() else {
             panic!("the earliest and the latest path")
@@ -3893,10 +3830,10 @@ mod tests {
         let library = library(&inverter())?;
         let src =
             "module top (a, b);\n  input a;\n  output b;\n  INV u1 (.A(a), .ZN(b));\nendmodule\n";
-        let (netlist, graph) = design(src, &library)?;
+        let netlist = design(src, &library)?;
         let mut constraints = constrained(&["a"], &["b"]);
         vclk(&mut constraints).waveform = vec![10.0, 60.0];
-        let timing = analyze(&netlist, &graph, &constraints)?;
+        let timing = analyze(&netlist, &constraints)?;
 
         let [min, max] = timing.paths.as_slice() else {
             panic!("the earliest and the latest path")
@@ -3907,18 +3844,18 @@ mod tests {
     }
 
     #[test]
-    fn a_graph_with_stale_connectivity_is_refused() -> R<()> {
+    fn a_netlist_with_a_combinational_loop_returns_the_graph_error() -> R<()> {
         let library = library(&inverter())?;
-        let head = "module top (a, x, b);\n  input a;\n  input x;\n  output b;\n";
-        let built = format!("{head}  INV u1 (.A(a), .ZN(b));\nendmodule\n");
-        let rewired = format!("{head}  INV u1 (.A(x), .ZN(b));\nendmodule\n");
-        let (_, graph) = design(&built, &library)?;
-        let (netlist, _) = design(&rewired, &library)?;
+        let netlist = design(
+            "module top (b);\n  output b;\n  INV u1 (.A(n), .ZN(b));\n  INV u2 (.A(b), .ZN(n));\nendmodule\n",
+            &library,
+        )?;
+        let expected = build(&netlist).expect_err("the netlist is a loop");
+        assert!(matches!(expected, GraphError::Loop { .. }));
 
-        assert_eq!(
-            analyze(&netlist, &graph, &constrained(&["a"], &["b"])).unwrap_err(),
-            StaError::ForeignGraph
-        );
+        let error = analyze(&netlist, &constrained(&[], &["b"])).unwrap_err();
+        assert_eq!(error.to_string(), expected.to_string());
+        assert_eq!(error, StaError::Graph(expected));
         Ok(())
     }
 
@@ -3955,8 +3892,8 @@ mod tests {
         let library = library_with(templates, &cells)?;
         let src =
             "module top (a, b);\n  input a;\n  output b;\n  BUF u1 (.A(a), .Z(b));\nendmodule\n";
-        let (netlist, graph) = design(src, &library)?;
-        let timing = analyze(&netlist, &graph, &constrained(&["a"], &["b"]))?;
+        let netlist = design(src, &library)?;
+        let timing = analyze(&netlist, &constrained(&["a"], &["b"]))?;
 
         let [min, max] = timing.paths.as_slice() else {
             panic!("the earliest and the latest path")
@@ -3993,8 +3930,8 @@ mod tests {
         let library = library(cells)?;
         let src =
             "module top (a, b);\n  input a;\n  output b;\n  INV u1 (.A(a), .ZN(b));\nendmodule\n";
-        let (netlist, graph) = design(src, &library)?;
-        let error = analyze(&netlist, &graph, &constrained(&["a"], &["b"]))
+        let netlist = design(src, &library)?;
+        let error = analyze(&netlist, &constrained(&["a"], &["b"]))
             .expect_err("the falling output of u1 has no delay");
         assert_eq!(
             error,
@@ -4015,9 +3952,9 @@ mod tests {
     #[test]
     fn a_recovery_check_is_timed_under_max_and_a_removal_check_under_min() -> R<()> {
         let library = library_with(CONSTRAINT_TEMPLATES, &reset_flipflop("rising", "c"))?;
-        let (netlist, graph) = design(ONE_RESET_FLOP, &library)?;
+        let netlist = design(ONE_RESET_FLOP, &library)?;
         let constraints = with_rn(sequential(ClockPropagation::Ideal), 80.0, 10.0, 50.0);
-        let timing = analyze(&netlist, &graph, &constraints)?;
+        let timing = analyze(&netlist, &constraints)?;
         assert_eq!(
             summary(&timing),
             [
@@ -4081,8 +4018,8 @@ mod tests {
         let pin = reset_pin("recovery_rising", "removal_rising", "c");
 
         let library = library_with(CONSTRAINT_TEMPLATES, &with_reset(&flop, &pin, ""))?;
-        let (netlist, graph) = design(ONE_RESET_FLOP, &library)?;
-        let timing = analyze(&netlist, &graph, &constraints)?;
+        let netlist = design(ONE_RESET_FLOP, &library)?;
+        let timing = analyze(&netlist, &constraints)?;
         // The recovery check states its rise table alone and the removal
         // check its fall table alone, so the other edge of rn is not checked.
         let recovery = path(&timing, "ff1/RN", Analysis::Max);
@@ -4097,8 +4034,8 @@ mod tests {
         // removed with 4 + 0.1 * 50 + 0.05 * 20 ps, still the tighter one.
         let both = both_edges(&pin, "c");
         let library = library_with(CONSTRAINT_TEMPLATES, &with_reset(&flop, &both, ""))?;
-        let (netlist, graph) = design(ONE_RESET_FLOP, &library)?;
-        let timing = analyze(&netlist, &graph, &constraints)?;
+        let netlist = design(ONE_RESET_FLOP, &library)?;
+        let timing = analyze(&netlist, &constraints)?;
         let recovery = path(&timing, "ff1/RN", Analysis::Max);
         assert_eq!(edges(recovery), [Transition::Fall; 2]);
         check(recovery, 80.0, 80.0, 0.0);
@@ -4115,8 +4052,8 @@ mod tests {
             "",
         );
         let library = library_with(CONSTRAINT_TEMPLATES, &swapped)?;
-        let (netlist, graph) = design(ONE_RESET_FLOP, &library)?;
-        let timing = analyze(&netlist, &graph, &constraints)?;
+        let netlist = design(ONE_RESET_FLOP, &library)?;
+        let timing = analyze(&netlist, &constraints)?;
         check(path(&timing, "ff1/RN", Analysis::Max), 80.0, 88.0, 8.0);
         check(path(&timing, "ff1/RN", Analysis::Min), 80.0, 10.0, 70.0);
         Ok(())
@@ -4125,10 +4062,9 @@ mod tests {
     #[test]
     fn a_falling_edge_reset_is_timed_against_the_falling_clock_edge() -> R<()> {
         let library = library_with(CONSTRAINT_TEMPLATES, &reset_flipflop("falling", "c"))?;
-        let (netlist, graph) = design(ONE_RESET_FLOP, &library)?;
+        let netlist = design(ONE_RESET_FLOP, &library)?;
         let timing = analyze(
             &netlist,
-            &graph,
             &with_rn(sequential(ClockPropagation::Ideal), 80.0, 10.0, 10.0),
         )?;
 
@@ -4167,7 +4103,7 @@ mod tests {
             let library = library_with(CONSTRAINT_TEMPLATES, &cells)?;
             let src =
                 "module top (ck, rn);\n  input ck, rn;\n  DFF ff1 (.CK(ck), .RN(rn));\nendmodule\n";
-            let (netlist, graph) = design(src, &library)?;
+            let netlist = design(src, &library)?;
             let refused = StaError::NoCaptureClock {
                 pin: "ff1.RN".to_owned(),
                 clock_pin: "ff1.CK".to_owned(),
@@ -4176,7 +4112,7 @@ mod tests {
             // clock pin as data, which no check captures on.
             for inputs in [&["ck", "rn"][..], &["rn"][..], &["ck"][..]] {
                 assert_eq!(
-                    analyze(&netlist, &graph, &constrained(inputs, &[])),
+                    analyze(&netlist, &constrained(inputs, &[])),
                     Err(refused.clone()),
                     "{kind}, inputs {inputs:?}"
                 );
@@ -4211,12 +4147,8 @@ mod tests {
                 &groups,
             );
             let library = library_with(CONSTRAINT_TEMPLATES, &cells)?;
-            let (netlist, graph) = design(ONE_FLOP, &library)?;
-            Ok(analyze(
-                &netlist,
-                &graph,
-                &sequential(ClockPropagation::Ideal),
-            )?)
+            let netlist = design(ONE_FLOP, &library)?;
+            Ok(analyze(&netlist, &sequential(ClockPropagation::Ideal))?)
         };
 
         let tight = timed(30.0)?;
@@ -4262,7 +4194,7 @@ mod tests {
             reset_flipflop("rising", "c")
         );
         let library = library_with(CONSTRAINT_TEMPLATES, &cells)?;
-        let (netlist, graph) = design(BUFFERED_RESET_FLOP, &library)?;
+        let netlist = design(BUFFERED_RESET_FLOP, &library)?;
         let mut constraints = with_rn(sequential(ClockPropagation::Propagated), 40.0, 10.0, 10.0);
         constraints.wire_caps.insert("c1".to_owned(), 1.0);
         constraints
@@ -4270,7 +4202,7 @@ mod tests {
             .get_mut("clk")
             .expect("the source port of the clock")
             .arrival_max = 20.0;
-        let timing = analyze(&netlist, &graph, &constraints)?;
+        let timing = analyze(&netlist, &constraints)?;
         assert_eq!(
             summary(&timing),
             [
@@ -4339,43 +4271,13 @@ mod tests {
     }
 
     #[test]
-    fn a_graph_that_does_not_describe_the_netlist_is_refused() -> R<()> {
-        let library = library(&inverter())?;
-        let one =
-            "module top (a, b);\n  input a;\n  output b;\n  INV u1 (.A(a), .ZN(b));\nendmodule\n";
-        let two = "module top (a, c);\n  input a;\n  output c;\n  wire b;\n  INV u1 (.A(a), .ZN(b));\n  INV u2 (.A(b), .ZN(c));\nendmodule\n";
-        let (netlist, graph) = design(one, &library)?;
-        let (_, other) = design(two, &library)?;
-        let constraints = constrained(&["a"], &["b"]);
-
-        assert_eq!(
-            analyze(&netlist, &other, &constraints).unwrap_err(),
-            StaError::ForeignGraph
-        );
-        let broken = TimingGraph {
-            order: vec![VertexId(usize::MAX)],
-            ..graph.clone()
-        };
-        assert_eq!(
-            analyze(&netlist, &broken, &constraints).unwrap_err(),
-            StaError::ForeignGraph
-        );
-        assert_eq!(
-            StaError::ForeignGraph.to_string(),
-            "the timing graph does not describe the netlist"
-        );
-        assert!(analyze(&netlist, &graph, &constraints).is_ok());
-        Ok(())
-    }
-
-    #[test]
     fn constraints_naming_what_the_design_lacks_are_refused() -> R<()> {
         let library = library(&inverter())?;
         let src =
             "module top (a, y);\n  input a;\n  output y;\n  INV u1 (.A(a), .ZN(y));\nendmodule\n";
-        let (netlist, graph) = design(src, &library)?;
+        let netlist = design(src, &library)?;
         let refused = |constraints: &TimingConstraints| {
-            analyze(&netlist, &graph, constraints).expect_err("a constraint names nothing")
+            analyze(&netlist, constraints).expect_err("a constraint names nothing")
         };
 
         assert_eq!(
@@ -4434,9 +4336,9 @@ mod tests {
         let library = library(&inverter())?;
         let src =
             "module top (a, y);\n  input a;\n  output y;\n  INV u1 (.A(a), .ZN(y));\nendmodule\n";
-        let (netlist, graph) = design(src, &library)?;
+        let netlist = design(src, &library)?;
         let refused = |constraints: &TimingConstraints| {
-            analyze(&netlist, &graph, constraints).expect_err("a constraint states no number")
+            analyze(&netlist, constraints).expect_err("a constraint states no number")
         };
 
         let mut constraints = constrained(&["a"], &["y"]);
@@ -4505,8 +4407,8 @@ mod tests {
     fn only_constrained_ports_launch_and_end_paths() -> R<()> {
         let library = library(&inverter())?;
         let parallel = "module top (a, b, x, y);\n  input a, b;\n  output x, y;\n  INV u1 (.A(a), .ZN(x));\n  INV u2 (.A(b), .ZN(y));\nendmodule\n";
-        let (netlist, graph) = design(parallel, &library)?;
-        let timing = analyze(&netlist, &graph, &constrained(&["a"], &["x", "y"]))?;
+        let netlist = design(parallel, &library)?;
+        let timing = analyze(&netlist, &constrained(&["a"], &["x", "y"]))?;
         assert_eq!(
             timing.paths.len(),
             2,
@@ -4515,7 +4417,7 @@ mod tests {
         assert!(timing.paths.iter().all(|path| path.endpoint == "x"));
 
         let chain = "module top (a, x, y);\n  input a;\n  output x, y;\n  INV u1 (.A(a), .ZN(x));\n  INV u2 (.A(x), .ZN(y));\nendmodule\n";
-        let (netlist, graph) = design(chain, &library)?;
+        let netlist = design(chain, &library)?;
         let mut constraints = constrained(&["a"], &["x", "y"]);
         constraints
             .outputs
@@ -4527,7 +4429,7 @@ mod tests {
             .get_mut("y")
             .expect("the output")
             .delay_max = 100.0;
-        let timing = analyze(&netlist, &graph, &constraints)?;
+        let timing = analyze(&netlist, &constraints)?;
 
         let summary: Vec<(&str, Analysis)> = timing
             .paths
@@ -4571,10 +4473,10 @@ mod tests {
             flipflop("DFF", "rising_edge", "setup_rising", "hold_rising", "c")
         );
         let library = library_with(CONSTRAINT_TEMPLATES, &cells)?;
-        let (netlist, graph) = design(PIPELINE, &library)?;
+        let netlist = design(PIPELINE, &library)?;
         let mut constraints = sequential(ClockPropagation::Propagated);
         constraints.wire_caps.insert("c1".to_owned(), 1.0);
-        let timing = analyze(&netlist, &graph, &constraints)?;
+        let timing = analyze(&netlist, &constraints)?;
         assert_eq!(
             summary(&timing),
             [
@@ -4666,7 +4568,7 @@ mod tests {
             flipflop("DFF", "rising_edge", "setup_rising", "hold_rising", "c")
         );
         let library = library_with(CONSTRAINT_TEMPLATES, &cells)?;
-        let (netlist, graph) = design(PIPELINE, &library)?;
+        let netlist = design(PIPELINE, &library)?;
         let mut constraints = sequential(ClockPropagation::Propagated);
         constraints.wire_caps.insert("c1".to_owned(), 1.0);
         constraints
@@ -4674,7 +4576,7 @@ mod tests {
             .get_mut("clk")
             .expect("the source port of the clock")
             .arrival_max = 20.0;
-        let timing = analyze(&netlist, &graph, &constraints)?;
+        let timing = analyze(&netlist, &constraints)?;
         assert_eq!(
             summary(&timing),
             [
@@ -4771,8 +4673,8 @@ mod tests {
             flipflop("DFF", "rising_edge", "setup_rising", "hold_rising", "c")
         );
         let library = library_with(CONSTRAINT_TEMPLATES, &cells)?;
-        let (netlist, graph) = design(PIPELINE, &library)?;
-        let timing = analyze(&netlist, &graph, &sequential(ClockPropagation::Ideal))?;
+        let netlist = design(PIPELINE, &library)?;
+        let timing = analyze(&netlist, &sequential(ClockPropagation::Ideal))?;
 
         // Every pin of the clock network sees the edge at 0 ps, with the
         // 20 ps transition of the port.
@@ -4813,8 +4715,8 @@ mod tests {
     fn a_falling_edge_register_is_timed_against_the_falling_clock_edge() -> R<()> {
         let cells = flipflop("DFF", "falling_edge", "setup_falling", "hold_falling", "s");
         let library = library_with(CONSTRAINT_TEMPLATES, &cells)?;
-        let (netlist, graph) = design(ONE_FLOP, &library)?;
-        let timing = analyze(&netlist, &graph, &sequential(ClockPropagation::Ideal))?;
+        let netlist = design(ONE_FLOP, &library)?;
+        let timing = analyze(&netlist, &sequential(ClockPropagation::Ideal))?;
         assert_eq!(
             summary(&timing),
             [
@@ -4861,12 +4763,8 @@ mod tests {
     fn a_check_needs_its_tables_over_the_clock_and_data_transitions() -> R<()> {
         let timed = |cells: &str| -> R<Result<TimingResult, StaError>> {
             let library = library_with(CONSTRAINT_TEMPLATES, cells)?;
-            let (netlist, graph) = design(ONE_FLOP, &library)?;
-            Ok(analyze(
-                &netlist,
-                &graph,
-                &sequential(ClockPropagation::Ideal),
-            ))
+            let netlist = design(ONE_FLOP, &library)?;
+            Ok(analyze(&netlist, &sequential(ClockPropagation::Ideal)))
         };
 
         // Over the data transition alone, the clock transition drops out.
@@ -4930,9 +4828,9 @@ mod tests {
             CONSTRAINT_TEMPLATES,
             &flipflop("DFF", "rising_edge", "setup_rising", "hold_rising", "c"),
         )?;
-        let (netlist, graph) = design(ONE_FLOP, &library)?;
+        let netlist = design(ONE_FLOP, &library)?;
         let refused = |constraints: &TimingConstraints| {
-            analyze(&netlist, &graph, constraints).expect_err("a clock source is not as needed")
+            analyze(&netlist, constraints).expect_err("a clock source is not as needed")
         };
         let source = |port: &str| {
             let mut constraints = sequential(ClockPropagation::Propagated);
@@ -5007,9 +4905,9 @@ mod tests {
         )?;
         let src =
             "module top (ck, d, q);\n  input ck, d;\n  output q;\n  DFF ff1 (.CK(ck), .D(d), .Q(q));\nendmodule\n";
-        let (netlist, graph) = design(src, &library)?;
+        let netlist = design(src, &library)?;
         let refused = |inputs: &[&str], outputs: &[&str]| {
-            analyze(&netlist, &graph, &constrained(inputs, outputs))
+            analyze(&netlist, &constrained(inputs, outputs))
                 .expect_err("a register no clock reaches is not timed")
         };
 
@@ -5048,10 +4946,10 @@ mod tests {
         )?;
         // The clock tree lacks the cell that would carry clk to ff1.
         let src = "module top (clk, din, dout);\n  input clk, din;\n  output dout;\n  wire c1;\n  DFF ff1 (.CK(c1), .D(din), .Q(dout));\nendmodule\n";
-        let (netlist, graph) = design(src, &library)?;
+        let netlist = design(src, &library)?;
         for propagation in [ClockPropagation::Ideal, ClockPropagation::Propagated] {
             assert_eq!(
-                analyze(&netlist, &graph, &sequential(propagation))
+                analyze(&netlist, &sequential(propagation))
                     .expect_err("a register no clock reaches is not timed"),
                 StaError::NoCaptureClock {
                     pin: "ff1.D".to_owned(),
@@ -5090,7 +4988,7 @@ mod tests {
     #[test]
     fn a_false_path_leaves_the_path_behind_the_worst_arrival() -> R<()> {
         let library = merge_library()?;
-        let (netlist, graph) = design(MERGE, &library)?;
+        let netlist = design(MERGE, &library)?;
         // late arrives between 0 and 40 ps: its path is the latest at the
         // output of the gate under max and the earliest under min, and hides
         // the path from fast behind it in both analyses.
@@ -5105,7 +5003,7 @@ mod tests {
             .get_mut("late")
             .expect("the input")
             .arrival_max = 40.0;
-        let hidden = analyze(&netlist, &graph, &constraints)?;
+        let hidden = analyze(&netlist, &constraints)?;
         // 40 + 24 + 24.8 under max; 0 + 18 + 18.6 under min.
         for (analysis, arrival, slack) in [(Analysis::Max, 88.8, 6.2), (Analysis::Min, 36.6, 37.6)]
         {
@@ -5119,7 +5017,7 @@ mod tests {
             "set_false_path -through [get_pins u/B]",
         ] {
             exceptions(&mut constraints, &netlist, &library, command)?;
-            let timing = analyze(&netlist, &graph, &constraints)?;
+            let timing = analyze(&netlist, &constraints)?;
             assert!(timing.unmatched.is_empty(), "{command}");
             // 10 + 24 + 24.8 through the gate and the buffer under max, and
             // 10 + 18 + 18.6 under min: the other input is reported instead.
@@ -5138,9 +5036,9 @@ mod tests {
     #[test]
     fn through_stages_match_in_the_order_they_are_written() -> R<()> {
         let library = merge_library()?;
-        let (netlist, graph) = design(MERGE, &library)?;
+        let netlist = design(MERGE, &library)?;
         let mut constraints = constrained(&["fast", "late"], &["out"]);
-        let plain = analyze(&netlist, &graph, &constraints)?;
+        let plain = analyze(&netlist, &constraints)?;
         // Only the path from late passes u/B and then b/A.
         exceptions(
             &mut constraints,
@@ -5148,7 +5046,7 @@ mod tests {
             &library,
             "set_false_path -through [get_pins u/B] -through [get_pins b/A]",
         )?;
-        let in_order = analyze(&netlist, &graph, &constraints)?;
+        let in_order = analyze(&netlist, &constraints)?;
         let kept = path(&in_order, "out", Analysis::Max);
         assert_eq!(kept.startpoint, "fast");
         check(kept, 58.8, 95.0, 36.2);
@@ -5162,7 +5060,7 @@ mod tests {
             &library,
             "set_false_path -through [get_pins b/A] -through [get_pins u/B]",
         )?;
-        let reversed = analyze(&netlist, &graph, &constraints)?;
+        let reversed = analyze(&netlist, &constraints)?;
         assert_eq!(reversed.paths, plain.paths);
         assert_eq!(
             reversed.unmatched,
@@ -5187,7 +5085,7 @@ mod tests {
             flipflop("DFF", "rising_edge", "setup_rising", "hold_rising", "c")
         );
         let library = library_with(CONSTRAINT_TEMPLATES, &cells)?;
-        let (netlist, graph) = design(PIPELINE, &library)?;
+        let netlist = design(PIPELINE, &library)?;
         let mut constraints = sequential(ClockPropagation::Ideal);
         exceptions(
             &mut constraints,
@@ -5195,7 +5093,7 @@ mod tests {
             &library,
             &format!("create_clock -name clk -period 100\n{commands}"),
         )?;
-        Ok(analyze(&netlist, &graph, &constraints)?)
+        Ok(analyze(&netlist, &constraints)?)
     }
 
     #[test]
@@ -5476,7 +5374,7 @@ mod tests {
             flipflop("DFF", "rising_edge", "setup_rising", "hold_rising", "c")
         );
         let library = library_with(CONSTRAINT_TEMPLATES, &cells)?;
-        let (netlist, graph) = design(PIPELINE, &library)?;
+        let netlist = design(PIPELINE, &library)?;
         let clock = "create_clock -name clk -period 100\n";
         for (commands, command, what) in [
             (
@@ -5512,7 +5410,7 @@ mod tests {
                 &library,
                 &format!("{clock}{commands}"),
             )?;
-            let error = analyze(&netlist, &graph, &constraints).expect_err(commands);
+            let error = analyze(&netlist, &constraints).expect_err(commands);
             assert_eq!(
                 error,
                 StaError::UnsupportedException {
@@ -5540,7 +5438,7 @@ mod tests {
                 command: "set_max_delay"
             })
         );
-        let error = analyze(&netlist, &graph, &constraints).expect_err("a delay bound");
+        let error = analyze(&netlist, &constraints).expect_err("a delay bound");
         assert_eq!(
             error.to_string(),
             "the analysis cannot apply a delay bound of set_max_delay"
@@ -5553,7 +5451,7 @@ mod tests {
             commands.push_str("set_false_path -from [get_ports din] -through [get_pins ff1/D]\n");
         }
         exceptions(&mut constraints, &netlist, &library, &commands)?;
-        let error = analyze(&netlist, &graph, &constraints).expect_err("the budget");
+        let error = analyze(&netlist, &constraints).expect_err("the budget");
         assert_eq!(error, StaError::ExceptionBudget { needed: 66 });
         assert_eq!(
             error.to_string(),
@@ -5565,14 +5463,14 @@ mod tests {
         commands.push_str(&" -through [get_pins ff1/D]".repeat(63));
         commands.push_str("\nset_false_path -to [get_ports dout]\n");
         exceptions(&mut constraints, &netlist, &library, &commands)?;
-        analyze(&netlist, &graph, &constraints)?;
+        analyze(&netlist, &constraints)?;
         // 32 such exceptions do fit, and time as 32 false paths.
         let mut commands = String::new();
         for _ in 0..32 {
             commands.push_str("set_false_path -from [get_ports din] -through [get_pins ff1/D]\n");
         }
         exceptions(&mut constraints, &netlist, &library, &commands)?;
-        let timing = analyze(&netlist, &graph, &constraints)?;
+        let timing = analyze(&netlist, &constraints)?;
         assert!(timing.unmatched.is_empty());
         assert_eq!(summary(&timing).len(), 4);
         Ok(())
@@ -5646,15 +5544,15 @@ mod tests {
     fn reconverging_chain<'a>(
         stages: usize,
         library: &'a Library,
-    ) -> R<(Netlist<'a>, TimingGraph<'a>, TimingConstraints)> {
-        let (netlist, graph) = design(&reconverging(stages), library)?;
+    ) -> R<(Netlist<'a>, TimingConstraints)> {
+        let netlist = design(&reconverging(stages), library)?;
         let mut commands = String::new();
         for k in 1..=stages {
             commands.push_str(&format!("set_false_path -through [get_pins ua{k}/ZN]\n"));
         }
         let mut constraints = constrained(&["in"], &["out"]);
         exceptions(&mut constraints, &netlist, library, &commands)?;
-        Ok((netlist, graph, constraints))
+        Ok((netlist, constraints))
     }
 
     /// The options that let a vertex keep `limit` arrivals, and are
@@ -5672,11 +5570,11 @@ mod tests {
         // g3/ZN, and out behind it, keep 2^3 states on both edges: 16
         // arrivals under each analysis. At the limit the chain is analyzed
         // as without one.
-        let (netlist, graph, constraints) = reconverging_chain(3, &library)?;
-        let at_limit = analyze_with_options(&netlist, &graph, &constraints, None, &keeping(16))?;
+        let (netlist, constraints) = reconverging_chain(3, &library)?;
+        let at_limit = analyze_with_options(&netlist, &constraints, None, &keeping(16))?;
         assert_eq!(
             at_limit,
-            analyze_with_options(&netlist, &graph, &constraints, None, &keeping(usize::MAX))?
+            analyze_with_options(&netlist, &constraints, None, &keeping(usize::MAX))?
         );
         assert!(at_limit.unmatched.is_empty());
         assert_eq!(
@@ -5698,7 +5596,7 @@ mod tests {
         // One arrival less allowed: the 16th arrival at g3/ZN is refused,
         // and the error names the vertex, the analysis, the count and the
         // limit.
-        let error = analyze_with_options(&netlist, &graph, &constraints, None, &keeping(15))
+        let error = analyze_with_options(&netlist, &constraints, None, &keeping(15))
             .expect_err("one arrival above the limit");
         assert_eq!(
             error,
@@ -5727,7 +5625,7 @@ mod tests {
             )
         };
         let constrained_to = |src: &str| -> R<_> {
-            let (netlist, graph) = design(src, &library)?;
+            let netlist = design(src, &library)?;
             let mut constraints = constrained(&["in"], &["out"]);
             exceptions(
                 &mut constraints,
@@ -5735,25 +5633,25 @@ mod tests {
                 &library,
                 "set_false_path -through [get_pins u/ZN]",
             )?;
-            Ok::<_, Box<dyn std::error::Error>>((netlist, graph, constraints))
+            Ok::<_, Box<dyn std::error::Error>>((netlist, constraints))
         };
         // Through r a rising edge alone arrives: g/ZN keeps two arrivals of
         // the false path through u and one of the timed path through r.
         // Three is exactly the limit, and the fork is analyzed as without
         // one.
-        let (netlist, graph, constraints) = constrained_to(&fork("RISE"))?;
-        let timing = analyze_with_options(&netlist, &graph, &constraints, None, &keeping(3))?;
+        let (netlist, constraints) = constrained_to(&fork("RISE"))?;
+        let timing = analyze_with_options(&netlist, &constraints, None, &keeping(3))?;
         assert_eq!(
             timing,
-            analyze_with_options(&netlist, &graph, &constraints, None, &keeping(usize::MAX))?
+            analyze_with_options(&netlist, &constraints, None, &keeping(usize::MAX))?
         );
         let timed = path(&timing, "out", Analysis::Max);
         assert_eq!(pins(timed), ["in", "r/A", "r/ZN", "g/B", "g/ZN", "out"]);
         assert_eq!(edges(timed), [Transition::Rise; 6]);
         // A buffer in place of r brings its falling edge too: one arrival
         // more than the limit, refused.
-        let (netlist, graph, constraints) = constrained_to(&fork("BUF"))?;
-        let error = analyze_with_options(&netlist, &graph, &constraints, None, &keeping(3))
+        let (netlist, constraints) = constrained_to(&fork("BUF"))?;
+        let error = analyze_with_options(&netlist, &constraints, None, &keeping(3))
             .expect_err("one arrival more than the limit");
         assert_eq!(
             error,
@@ -5770,7 +5668,7 @@ mod tests {
     #[test]
     fn the_limit_counts_the_arrivals_a_path_starts_with() -> R<()> {
         let library = library(&reconverging_cells())?;
-        let (netlist, graph) = design(
+        let netlist = design(
             "module top (a, b);\n  input a;\n  output b;\n  BUF u1 (.A(a), .ZN(b));\nendmodule\n",
             &library,
         )?;
@@ -5779,7 +5677,7 @@ mod tests {
         // a limit of none refuses the first arrival, a limit of one the
         // second.
         for (limit, arrivals) in [(0, 1), (1, 2)] {
-            let error = analyze_with_options(&netlist, &graph, &constraints, None, &keeping(limit))
+            let error = analyze_with_options(&netlist, &constraints, None, &keeping(limit))
                 .expect_err("a path starts whatever the limit is");
             assert_eq!(
                 error,
@@ -5795,8 +5693,8 @@ mod tests {
         // Every vertex of a buffer keeps both edges in one state: at two the
         // design is analyzed as without a limit.
         assert_eq!(
-            analyze_with_options(&netlist, &graph, &constraints, None, &keeping(2))?,
-            analyze_with_options(&netlist, &graph, &constraints, None, &keeping(usize::MAX))?
+            analyze_with_options(&netlist, &constraints, None, &keeping(2))?,
+            analyze_with_options(&netlist, &constraints, None, &keeping(usize::MAX))?
         );
         Ok(())
     }
@@ -5808,15 +5706,15 @@ mod tests {
         assert_eq!(AnalysisOptions::default().max_arrivals_per_vertex, DEFAULT);
         // 2^12 states on both edges are the default: analyzed, as analyze
         // does without options.
-        let (netlist, graph, constraints) = reconverging_chain(12, &library)?;
-        let timing = analyze(&netlist, &graph, &constraints)?;
+        let (netlist, constraints) = reconverging_chain(12, &library)?;
+        let timing = analyze(&netlist, &constraints)?;
         assert_eq!(
             summary(&timing),
             [("out", Analysis::Min), ("out", Analysis::Max)]
         );
         // One stage more doubles the states: refused, and the vertex named.
-        let (netlist, graph, constraints) = reconverging_chain(13, &library)?;
-        let error = analyze(&netlist, &graph, &constraints).expect_err("twice the default limit");
+        let (netlist, constraints) = reconverging_chain(13, &library)?;
+        let error = analyze(&netlist, &constraints).expect_err("twice the default limit");
         assert_eq!(
             error,
             StaError::ArrivalBudget {

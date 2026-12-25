@@ -1,6 +1,5 @@
 //! SDC conversion through the public reader and analysis APIs.
 
-use chronos::graph::build;
 use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse as parse_design};
 use chronos::sdc;
@@ -124,7 +123,6 @@ fn analysis_checks_the_output_pin_load_from_sdc() {
     let library = stdcells();
     let design = parse_design(DESIGN).unwrap();
     let netlist = link(&design.modules[0], &library).unwrap();
-    let graph = build(&netlist).unwrap();
     let run = |load: i32| {
         let source = format!(
             "create_clock -name vclk -period 200
@@ -135,7 +133,7 @@ fn analysis_checks_the_output_pin_load_from_sdc() {
         );
         let parsed = sdc::parse(&source, &netlist, &library).unwrap();
         let constraints = TimingConstraints::try_from(&parsed).unwrap();
-        analyze(&netlist, &graph, &constraints)
+        analyze(&netlist, &constraints)
     };
 
     assert_eq!(
@@ -270,10 +268,9 @@ fn false_paths_and_multicycle_paths_are_carried_into_the_analysis() {
     let library = stdcells();
     let design = parse_design(DESIGN).unwrap();
     let netlist = link(&design.modules[0], &library).unwrap();
-    let graph = build(&netlist).unwrap();
     let timing = |commands: &str| -> TimingResult {
         let constraints = convert(&format!("{base}\n{commands}")).unwrap();
-        analyze(&netlist, &graph, &constraints).unwrap()
+        analyze(&netlist, &constraints).unwrap()
     };
 
     let false_path =
@@ -357,7 +354,7 @@ fn equivalent_units_give_identical_paths() -> Result<(), Box<dyn std::error::Err
             set_load -pin_load {ten} [get_ports b]"
         );
         let timing = TimingConstraints::try_from(&sdc::parse(&source, &netlist, &lib)?)?;
-        Ok(analyze(&netlist, &build(&netlist)?, &timing)?)
+        Ok(analyze(&netlist, &timing)?)
     };
     let ps = run("1ps", "ff", 1.0)?;
     assert_eq!(ps.paths.len(), 2);

@@ -10,7 +10,6 @@
 use std::error::Error;
 use std::path::Path;
 
-use chronos::graph::build;
 use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse, Netlist};
 use chronos::sdc;
@@ -62,10 +61,8 @@ pub fn analyze(
         Some(path) => Some(spef::parse(&std::fs::read_to_string(path)?)?),
         None => None,
     };
-    let graph = build(netlist)?;
     Ok(sta::analyze_with_options(
         netlist,
-        &graph,
         constraints,
         parasitics.as_ref(),
         options,

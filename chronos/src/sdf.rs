@@ -55,7 +55,6 @@
 //! # Examples
 //!
 //! ```
-//! use chronos::graph::build;
 //! use chronos::liberty::{parse as parse_library, Library};
 //! use chronos::netlist::{link, parse};
 //! use chronos::sta::{
@@ -89,7 +88,6 @@
 //! let netlist_src =
 //!     "module top (a, b);\n  input a;\n  output b;\n  INV u1 (.A(a), .ZN(b));\nendmodule\n";
 //! let netlist = link(&parse(netlist_src)?.modules[0], &library)?;
-//! let graph = build(&netlist)?;
 //!
 //! let constraints = TimingConstraints {
 //!     exceptions: Vec::new(),
@@ -123,7 +121,7 @@
 //!     )].into(),
 //!     wire_caps: Default::default(),
 //! };
-//! let timing = analyze(&netlist, &graph, &constraints)?;
+//! let timing = analyze(&netlist, &constraints)?;
 //! let file = chronos::sdf::write(&netlist, &timing.annotations)?;
 //!
 //! // The inverter rises after 20 + 0.4 * 10 ps and falls after 15 + 0.3 * 10 ps,

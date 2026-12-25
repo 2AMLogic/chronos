@@ -10,7 +10,6 @@
 
 use std::error::Error;
 
-use chronos::graph::build;
 use chronos::liberty::{parse as parse_library, Library};
 use chronos::sta::{self, Adjustment, Analysis, Path, TimingResult, Transition};
 use chronos_harness::compare::{compare, Difference, Differences, Tolerance};
@@ -44,7 +43,7 @@ fn analyze(fixture: &Fixture) -> R<(TimingResult, TimingReport)> {
 /// `library` in place of the shared cell library, and the report made of it.
 fn analyze_with(fixture: &Fixture, library: &Library) -> R<(TimingResult, TimingReport)> {
     design::with_design(fixture, library, fixture.sdc(), |netlist, constraints| {
-        let result = sta::analyze(netlist, &build(netlist)?, &constraints)?;
+        let result = sta::analyze(netlist, &constraints)?;
         let report = TimingReport::from_sta(&netlist.module, &constraints, &result);
         Ok((result, report))
     })
