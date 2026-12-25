@@ -40,9 +40,11 @@ be positive. Loads can start at zero.
   their own internal circuits. The models determine the process corner.
 - The Rust API takes a `Sweep` and a `Simulator`. `Ngspice::new` takes
   definitions as text, which can include `.include` directives. Relative
-  paths start in the caller's working directory. It sends up to 16
-  independent copies of the circuit in one transient deck to
-  `ngspice -n -b`, one process at a time per sweep.
+  paths start in the caller's working directory. It runs `ngspice -n -b`
+  once per stimulus, one process at a time, with a single instance of
+  the cell. Nodes that a model shares between instances, such as
+  `.global` ones, therefore cannot couple two measurements. The cost is
+  that each process reads the model files again.
 
 ## What the measurements mean
 
@@ -61,8 +63,8 @@ input ramps linearly from rail to rail. The other inputs stay at their
 assigned rails. Only the observed output has an external load. For an
 input slew S, derate D and input slew threshold separation W in percent,
 the full ramp takes S × D × 100 / W ps. The maximum step is the smaller
-of 0.1 ps and a hundredth of the shortest ramp in the batch. The run
-continues for 500 ps after the longest ramp. Change `Ngspice::step_ps`
+of 0.1 ps and a hundredth of the ramp. The run continues for 500 ps
+after the ramp. Change `Ngspice::step_ps`
 and `Ngspice::settle_ps` for circuits that need different limits.
 
 - Delay is the time of the first output crossing minus that of the
@@ -130,8 +132,8 @@ transistor simulation. Each row is measured from the input 50 % crossing.
 
 | Output edge | STA (ps) | ngspice (ps) | STA − ngspice (ps) |
 |---|---:|---:|---:|
-| Rise | 90.54738 | 88.10720 | +2.44018 |
-| Fall | 78.86845 | 79.58420 | −0.71575 |
+| Rise | 90.54743 | 88.10720 | +2.44023 |
+| Fall | 78.86859 | 79.58420 | −0.71561 |
 
 STA interpolates ramp-driven tables and represents the receiving gate by
 one input capacitance. The whole-chain simulation retains the nonlinear

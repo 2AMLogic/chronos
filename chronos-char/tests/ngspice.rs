@@ -208,6 +208,42 @@ fn ps(log: &str, name: &str) -> f64 {
     panic!("no {name} in {log}");
 }
 
+#[test]
+fn global_model_node_does_not_couple_sweep_points() {
+    if !installed() {
+        return;
+    }
+    let grid = Sweep {
+        corner: GRID.corner,
+        slews_ps: &[4.0, 16.0],
+        loads_ff: &[4.0, 8.0],
+    };
+    // Default thresholds, as in the hand-written deck.
+    let skeleton: String = BUFFER
+        .lines()
+        .filter(|line| !line.contains("_threshold_") && !line.contains("slew_derate"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let sim = Ngspice::new(".include tests/data/global-buffer.sp");
+    let text = characterize(&skeleton, &grid, &sim).unwrap();
+    let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
+    let arc = &lib.cell("BUF").unwrap().pin("Y").unwrap().timing[0];
+    let log = reference("global-buffer.cir");
+    for (table, name) in [
+        (&arc.cell_rise, "d_r"),
+        (&arc.cell_fall, "d_f"),
+        (&arc.rise_transition, "s_r"),
+        (&arc.fall_transition, "s_f"),
+    ] {
+        let actual = value(table, 4.0, 4.0);
+        let expected = ps(&log, name);
+        assert!(
+            (actual - expected).abs() <= 0.1,
+            "{name}: {actual} vs single instance {expected} ps"
+        );
+    }
+}
+
 fn compare_points(lib: &Library) {
     // The hand decks use both edges of one pulse at 0.04 ps resolution.
     // Allow 0.1 ps per interval for different breakpoints and settling.

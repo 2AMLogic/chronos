@@ -1,5 +1,6 @@
-//! Independent copies of one subcircuit share a transient analysis and
-//! ideal supply. The circuit and all measurements go to ngspice on stdin.
+//! Each stimulus has its own deck with one instance of the subcircuit, so
+//! that nodes a model shares between instances, such as `.global` ones,
+//! cannot couple two measurements. Decks go to ngspice on stdin.
 
 use super::{identifier, Corner, Error, Measurement, Simulator, Stimulus};
 use chronos::liberty::{Cell, Direction};
@@ -12,7 +13,7 @@ use std::process::{Command, Output, Stdio};
 
 /// The ngspice backend. Use only trusted SPICE input, including any files
 /// referenced by `.include`. Subcircuit terminals are in Liberty pin order
-/// followed by supply and ground. Runs one process at a time per sweep.
+/// followed by supply and ground. Runs one process per stimulus, one at a time.
 pub struct Ngspice<'a> {
     /// Model and subcircuit definitions, without a title, analyses or `.end`.
     pub source: &'a str,
@@ -31,64 +32,59 @@ impl<'a> Ngspice<'a> {
         }
     }
 
-    fn deck(&self, cell: &Cell, corner: Corner, points: &[Stimulus]) -> String {
+    fn deck(&self, cell: &Cell, corner: Corner, p: &Stimulus) -> String {
         // Start at the DC operating point, with a short flat lead-in.
         let start = 10.0;
-        let mut stop: f64 = 0.0;
-        let mut step = self.step_ps;
+        let end = start + p.ramp_ps;
+        let until = end + self.settle_ps;
+        let step = self.step_ps.min(p.ramp_ps / 100.0);
+        let (before, after) = if p.input_edge == Rise {
+            (0.0, corner.voltage)
+        } else {
+            (corner.voltage, 0.0)
+        };
         let mut deck = format!(
             "chronos combinational characterization\n{}\n.temp {}\n.options reltol=1e-5\nVdd supply 0 {}\n",
             self.source, corner.temperature, corner.voltage
         );
-        for (i, p) in points.iter().enumerate() {
-            let end = start + p.ramp_ps;
-            let until = end + self.settle_ps;
-            stop = stop.max(until);
-            step = step.min(p.ramp_ps / 100.0);
-            let (before, after) = if p.input_edge == Rise {
-                (0.0, corner.voltage)
-            } else {
-                (corner.voltage, 0.0)
-            };
-            writeln!(
-                deck,
-                "Vin{i} in{i} 0 PWL(0 {before} {start}p {before} {end}p {after})"
-            )
-            .unwrap();
-            if p.load_ff > 0.0 {
-                writeln!(deck, "Cload{i} out{i} 0 {}f", p.load_ff).unwrap();
-            }
-            write!(deck, "X{i}").unwrap();
-            for (j, pin) in cell.pins.iter().enumerate() {
-                if pin.name == p.input {
-                    write!(deck, " in{i}").unwrap();
-                } else if pin.name == p.output {
-                    write!(deck, " out{i}").unwrap();
-                } else if pin.direction == Direction::Output {
-                    write!(deck, " unused{i}_{j}").unwrap();
-                } else if p.high.contains(&pin.name.as_str()) {
-                    deck.push_str(" supply");
-                } else {
-                    deck.push_str(" 0");
-                }
-            }
-            writeln!(deck, " supply 0 {}", cell.name).unwrap();
-            let edge = p.output_edge;
-            writeln!(
-                deck,
-                ".meas tran d{i} TRIG v(in{i}) VAL={} {}=1 TARG v(out{i}) VAL={} {edge}=1",
-                p.input_v, p.input_edge, p.output_v
-            )
-            .unwrap();
-            writeln!(
-                deck,
-                ".meas tran s{i} TRIG v(out{i}) VAL={} {edge}=1 TARG v(out{i}) VAL={} {edge}=1",
-                p.slew_from_v, p.slew_to_v
-            )
-            .unwrap();
-            writeln!(deck, ".meas tran q{i} INTEG i(Vin{i}) FROM=0 TO={until}p").unwrap();
+        writeln!(
+            deck,
+            "Vin in 0 PWL(0 {before} {start}p {before} {end}p {after})"
+        )
+        .unwrap();
+        if p.load_ff > 0.0 {
+            writeln!(deck, "Cload out 0 {}f", p.load_ff).unwrap();
         }
-        writeln!(deck, ".tran {step}p {stop}p 0 {step}p\n.end").unwrap();
+        deck.push_str("Xcell");
+        for (j, pin) in cell.pins.iter().enumerate() {
+            if pin.name == p.input {
+                deck.push_str(" in");
+            } else if pin.name == p.output {
+                deck.push_str(" out");
+            } else if pin.direction == Direction::Output {
+                write!(deck, " unused{j}").unwrap();
+            } else if p.high.contains(&pin.name.as_str()) {
+                deck.push_str(" supply");
+            } else {
+                deck.push_str(" 0");
+            }
+        }
+        writeln!(deck, " supply 0 {}", cell.name).unwrap();
+        let edge = p.output_edge;
+        writeln!(
+            deck,
+            ".meas tran delay TRIG v(in) VAL={} {}=1 TARG v(out) VAL={} {edge}=1",
+            p.input_v, p.input_edge, p.output_v
+        )
+        .unwrap();
+        writeln!(
+            deck,
+            ".meas tran slew TRIG v(out) VAL={} {edge}=1 TARG v(out) VAL={} {edge}=1",
+            p.slew_from_v, p.slew_to_v
+        )
+        .unwrap();
+        writeln!(deck, ".meas tran charge INTEG i(Vin) FROM=0 TO={until}p").unwrap();
+        writeln!(deck, ".tran {step}p {until}p 0 {step}p\n.end").unwrap();
         deck
     }
 }
@@ -120,26 +116,24 @@ impl Simulator for Ngspice<'_> {
                 "ngspice transient step or settling time".into(),
             ));
         }
-        let mut results = Vec::with_capacity(points.len());
-        for batch in points.chunks(16) {
-            let deck = self.deck(cell, corner, batch);
-            let output = run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
-            let log = measurement_log(&output)?;
-            for (i, p) in batch.iter().enumerate() {
-                let read = |kind| {
-                    let key = format!("{kind}{i}");
-                    measurement(&log, &key).ok_or_else(|| {
+        points
+            .iter()
+            .map(|p| {
+                let deck = self.deck(cell, corner, p);
+                let output = run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
+                let log = measurement_log(&output)?;
+                let read = |key| {
+                    measurement(&log, key).ok_or_else(|| {
                         Error::Measurement(format!("{} {p:?}: missing or invalid {key}", cell.name))
                     })
                 };
-                results.push(Measurement {
-                    delay_ps: read('d')? * 1e12,
-                    slew_ps: read('s')? * 1e12,
-                    charge_fc: read('q')? * 1e15,
-                });
-            }
-        }
-        Ok(results)
+                Ok(Measurement {
+                    delay_ps: read("delay")? * 1e12,
+                    slew_ps: read("slew")? * 1e12,
+                    charge_fc: read("charge")? * 1e15,
+                })
+            })
+            .collect()
     }
 }
 

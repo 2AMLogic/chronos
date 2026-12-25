@@ -132,7 +132,7 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    ([`chronos-harness/tests/data/opensta/`](chronos-harness/tests/data/opensta/README.md)).
 6. **Batched `.lib` cell characterizer: combinational cells at one corner**
    (#116). [`chronos-char`](chronos-char/README.md) discovers the states that
-   sensitize an arc from the output function, runs batched ngspice transients
+   sensitize an arc from the output function, runs ngspice transients
    through a simulator trait and writes input capacitances and NLDM delay and
    slew tables. Its tests compare a controlled source with an RC ramp response,
    an inverter and a NAND2 with separate transistor decks, and STA on the
