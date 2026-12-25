@@ -70,6 +70,11 @@ pub struct Measurement {
 /// Simulate independent transitions. Return one measurement per stimulus,
 /// in request order, or an error if any measurement cannot be made.
 pub trait Simulator {
+    /// Check that each Liberty cell can select a distinct model in this backend.
+    fn validate_cells(&self, _cells: &[Cell]) -> Result<(), Error> {
+        Ok(())
+    }
+
     fn simulate(
         &self,
         cell: &Cell,
@@ -84,6 +89,7 @@ pub enum Error {
     Liberty(Box<LibertyError>),
     Invalid(String),
     UnusedInput { cell: String, pin: String },
+    AmbiguousSubcircuit(String),
     Simulation(String),
     Measurement(String),
 }
@@ -95,6 +101,12 @@ impl fmt::Display for Error {
             Self::Invalid(s) => write!(f, "invalid characterization input: {s}"),
             Self::UnusedInput { cell, pin } => {
                 write!(f, "no output of {cell} depends on input {pin}")
+            }
+            Self::AmbiguousSubcircuit(name) => {
+                write!(
+                    f,
+                    "ambiguous ngspice subcircuit {name:?} (names are case-insensitive)"
+                )
             }
             Self::Simulation(s) => write!(f, "simulation failed: {s}"),
             Self::Measurement(s) => write!(f, "measurement failed: {s}"),
@@ -229,6 +241,7 @@ pub fn characterize(
     if library.cells.is_empty() {
         return Err(Error::Invalid("no cells".into()));
     }
+    simulator.validate_cells(&library.cells)?;
     let thresholds = Thresholds::read(root, library.slew_thresholds)?;
     let mut text = write::header(&library.name, sweep, &thresholds);
     for (cell, group) in library.cells.iter().zip(groups(&root.items, "cell")) {

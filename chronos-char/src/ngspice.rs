@@ -4,9 +4,11 @@
 use super::{identifier, Corner, Error, Measurement, Simulator, Stimulus};
 use chronos::liberty::{Cell, Direction};
 use chronos::sta::Transition::Rise;
+use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::io::Write as _;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 /// The ngspice backend. Use only trusted SPICE input, including any files
 /// referenced by `.include`. Subcircuit terminals are in Liberty pin order
@@ -92,6 +94,16 @@ impl<'a> Ngspice<'a> {
 }
 
 impl Simulator for Ngspice<'_> {
+    fn validate_cells(&self, cells: &[Cell]) -> Result<(), Error> {
+        let mut names = BTreeSet::new();
+        for cell in cells {
+            if !names.insert(cell.name.to_ascii_lowercase()) {
+                return Err(Error::AmbiguousSubcircuit(cell.name.clone()));
+            }
+        }
+        Ok(())
+    }
+
     fn simulate(
         &self,
         cell: &Cell,
@@ -111,7 +123,8 @@ impl Simulator for Ngspice<'_> {
         let mut results = Vec::with_capacity(points.len());
         for batch in points.chunks(16) {
             let deck = self.deck(cell, corner, batch);
-            let log = run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
+            let output = run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
+            let log = measurement_log(&output)?;
             for (i, p) in batch.iter().enumerate() {
                 let read = |kind| {
                     let key = format!("{kind}{i}");
@@ -130,7 +143,7 @@ impl Simulator for Ngspice<'_> {
     }
 }
 
-fn run(deck: &str) -> std::io::Result<String> {
+fn run(deck: &str) -> std::io::Result<Output> {
     let mut child = Command::new("ngspice")
         .args(["-n", "-b"])
         .stdin(Stdio::piped())
@@ -139,20 +152,35 @@ fn run(deck: &str) -> std::io::Result<String> {
         .spawn()?;
     let mut stdin = child.stdin.take().unwrap();
     // Drain both pipes even while a large model file is being written.
-    let output = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let writer = scope.spawn(move || stdin.write_all(deck.as_bytes()));
         let output = child.wait_with_output()?;
-        if !output.status.success() {
-            return Err(std::io::Error::other(format!(
-                "{}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            )));
+        // On early exit the simulator diagnostic explains a broken stdin pipe.
+        if output.status.success() {
+            writer.join().unwrap()?;
         }
-        writer.join().unwrap()?;
-        Ok(output.stdout)
-    })?;
-    Ok(String::from_utf8_lossy(&output).into_owned())
+        Ok(output)
+    })
+}
+
+fn measurement_log(output: &Output) -> Result<Cow<'_, str>, Error> {
+    let log = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // An ignored definition can also be a dependency of the cell being measured.
+    if let Some(name) = stderr.lines().chain(log.lines()).find_map(|line| {
+        line.trim()
+            .strip_prefix("Warning: redefinition of .subckt ")?
+            .strip_suffix(", ignored")
+    }) {
+        return Err(Error::AmbiguousSubcircuit(name.to_owned()));
+    }
+    if !output.status.success() {
+        return Err(Error::Simulation(format!(
+            "ngspice: {}: {stderr}",
+            output.status
+        )));
+    }
+    Ok(log)
 }
 
 // ngspice can exit successfully even when a crossing is missing.
@@ -168,4 +196,21 @@ fn measurement(log: &str, name: &str) -> Option<f64> {
         .parse::<f64>()
         .ok()?;
     (value.is_finite() && readings.next().is_none()).then_some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ignored_definition_invalidates_successful_measurements() {
+        let output = Output {
+            status: Default::default(),
+            stdout: b"d0 = 3e-12\ns0 = 4e-12\nq0 = -3e-15\n".to_vec(),
+            stderr: b"Warning: redefinition of .subckt buf, ignored\n".to_vec(),
+        };
+        assert!(
+            matches!(measurement_log(&output), Err(Error::AmbiguousSubcircuit(name)) if name == "buf")
+        );
+    }
 }

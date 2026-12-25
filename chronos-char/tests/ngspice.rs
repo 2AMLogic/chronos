@@ -153,6 +153,37 @@ fn stuck_output_is_a_measurement_error() {
     );
 }
 
+#[test]
+fn ngspice_cell_names_must_be_distinct_ignoring_case() {
+    let skeleton = include_str!("data/demo.lib").replace("NAND2", "inv");
+    let err = characterize(&skeleton, &GRID, &Ngspice::new("")).unwrap_err();
+    assert!(matches!(err, Error::AmbiguousSubcircuit(name) if name.eq_ignore_ascii_case("inv")));
+}
+
+#[test]
+fn ignored_subcircuit_cannot_supply_buffer_measurements() {
+    if !installed() {
+        return;
+    }
+    let slow = ".include tests/data/slow-buffer.sp";
+    let mut delays = Vec::new();
+    for (source, expected_cap) in [(RC, 2.5), (slow, 5.0)] {
+        let text = characterize(BUFFER, &GRID, &Ngspice::new(source)).unwrap();
+        let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
+        let cell = lib.cell("BUF").unwrap();
+        let cap = cell.pin("A").unwrap().capacitance.unwrap();
+        assert!((cap - expected_cap).abs() < 0.001, "Cin = {cap} fF");
+        let arc = &cell.pin("Y").unwrap().timing[0];
+        delays.push(value(&arc.cell_rise, 8.0, 20.0));
+    }
+    assert!(delays[1] > delays[0] + 1.0, "{delays:?}");
+
+    let definitions = format!("{RC}\n{slow}");
+    let err = characterize(BUFFER, &GRID, &Ngspice::new(&definitions))
+        .expect_err("ngspice ignored the second buffer definition");
+    assert!(matches!(err, Error::AmbiguousSubcircuit(name) if name.eq_ignore_ascii_case("buf")));
+}
+
 fn reference(deck: &str) -> String {
     let result = Command::new("ngspice")
         .args(["-n", "-b", deck])
@@ -280,6 +311,10 @@ struct Recorded<'a> {
 }
 
 impl Simulator for Recorded<'_> {
+    fn validate_cells(&self, cells: &[Cell]) -> Result<(), Error> {
+        self.backend.validate_cells(cells)
+    }
+
     fn simulate(
         &self,
         cell: &Cell,

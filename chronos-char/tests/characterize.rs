@@ -131,6 +131,57 @@ fn round_trip_all_points_and_metadata() {
     }
 }
 
+struct Fixed(Option<Measurement>);
+
+impl Simulator for Fixed {
+    fn simulate(
+        &self,
+        _: &Cell,
+        _: Corner,
+        points: &[Stimulus],
+    ) -> Result<Vec<Measurement>, Error> {
+        Ok(match self.0 {
+            Some(value) => vec![value; points.len()],
+            None => Vec::new(),
+        })
+    }
+}
+
+#[test]
+fn tiny_load_and_measurements_round_trip() {
+    let sweep = Sweep {
+        slews_ps: &[4.0, 16.0],
+        loads_ff: &[1e-300, 1.0],
+        ..GRID
+    };
+    let measured = Measurement {
+        delay_ps: -1e-300,
+        slew_ps: 1e-300,
+        charge_fc: 2e-300,
+    };
+    let text = characterize(
+        include_str!("data/demo.lib"),
+        &sweep,
+        &Fixed(Some(measured)),
+    )
+    .unwrap();
+    let library = Library::from_ast(&parse(&text).unwrap()).unwrap();
+    let cell = library.cell("INV").unwrap();
+    assert_eq!(cell.pin("A").unwrap().capacitance, Some(1e-300));
+    let arc = &cell.pin("Y").unwrap().timing[0];
+    for (table, expected) in [
+        (&arc.cell_rise, measured.delay_ps),
+        (&arc.rise_transition, measured.slew_ps),
+    ] {
+        let Some(Table::Two { table, .. }) = table else {
+            panic!("missing 2D table")
+        };
+        assert_eq!(table.axis1(), sweep.slews_ps);
+        assert_eq!(table.axis2(), sweep.loads_ff);
+        assert_eq!(table.values(), [expected; 4]);
+    }
+}
+
 #[test]
 fn unused_input_and_invalid_grids_are_errors() {
     assert!(
@@ -153,29 +204,12 @@ fn unused_input_and_invalid_grids_are_errors() {
 
 #[test]
 fn missing_and_nonfinite_measurements_never_make_tables() {
-    struct Broken(bool);
-    impl Simulator for Broken {
-        fn simulate(
-            &self,
-            _: &Cell,
-            _: Corner,
-            points: &[Stimulus],
-        ) -> Result<Vec<Measurement>, Error> {
-            Ok(if self.0 {
-                Vec::new()
-            } else {
-                vec![
-                    Measurement {
-                        delay_ps: f64::NAN,
-                        slew_ps: 1.0,
-                        charge_fc: 0.0
-                    };
-                    points.len()
-                ]
-            })
-        }
-    }
-    for broken in [Broken(false), Broken(true)] {
+    let invalid = Measurement {
+        delay_ps: f64::NAN,
+        slew_ps: 1.0,
+        charge_fc: 0.0,
+    };
+    for broken in [Fixed(Some(invalid)), Fixed(None)] {
         assert!(matches!(
             characterize(LIB, &GRID, &broken),
             Err(Error::Measurement(_))

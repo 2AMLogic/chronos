@@ -30,7 +30,11 @@ be positive. Loads can start at zero.
   thresholds carry over. The output always uses ps and fF.
 - Provide **trusted** SPICE definitions, including any model files, with
   no analyses, control commands or final `.end`. The simulator reads these
-  as SPICE instructions. Give each `.subckt` the cell name and the signal
+  as SPICE instructions. Ngspice matches names without regard to case.
+  Each Liberty cell must select a distinct subcircuit. If ngspice reports
+  an ignored subcircuit redefinition anywhere in the deck, including an
+  included file, characterization fails with the ambiguous name.
+  Give each `.subckt` the cell name and the signal
   terminals in skeleton order followed by supply and ground, as in
   [cells.sp](tests/data/cells.sp). Leave unused outputs connected only to
   their own internal circuits. The models determine the process corner.

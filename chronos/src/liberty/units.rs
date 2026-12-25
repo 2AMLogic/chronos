@@ -388,19 +388,18 @@ fn digit_at(bytes: &[u8], at: usize) -> Option<u8> {
     }
 }
 
-/// `significand × 10^exponent`. Keep all the digits until the decimal
-/// point has moved. `None` when the result is not finite or the exponent
-/// is out of reach.
+/// Round `significand × 10^exponent` once. Reject overflow and a nonzero
+/// decimal that underflows to zero.
 fn shift(significand: u64, exponent: i32) -> Option<f64> {
     if significand == 0 {
         return Some(0.0);
     }
-    // A 17-digit table entry can lose a bit in the cast, before scaling.
-    // Let the decimal parser round once for these larger significands.
-    if significand > 1 << 53 && exponent.unsigned_abs() <= 308 {
-        return finite(format!("{significand}e{exponent}").parse().ok()?);
+    // Use native arithmetic when both operands are exactly representable.
+    if significand <= 1 << 53 && exponent.unsigned_abs() < POW10.len() as u32 {
+        return times_power_of_ten(significand as f64, exponent);
     }
-    times_power_of_ten(significand as f64, exponent)
+    let value: f64 = format!("{significand}e{exponent}").parse().ok()?;
+    (value.is_finite() && value != 0.0).then_some(value)
 }
 
 /// `value × 10^exponent`: one rounding while `10^exponent` is exact, which is
@@ -720,7 +719,19 @@ mod tests {
         ] {
             assert_eq!(ns.apply(text), None, "{text:?}");
         }
-        assert_eq!(unit("1fs", Time).apply("1e-320"), None);
+    }
+
+    #[test]
+    fn scaled_decimals_at_the_limits_of_f64_round_trip() {
+        for value in [f64::MAX, f64::MIN_POSITIVE, f64::from_bits(1)] {
+            for signed in [value, -value] {
+                let text = format!("{signed:.16e}");
+                assert_eq!(Scale::IDENTITY.apply(&text), Some(signed), "{text}");
+            }
+        }
+        let fs = unit("1fs", Time);
+        assert_eq!(fs.apply("1e-320"), Some(1e-323));
+        assert_eq!(fs.apply("1e310"), Some(1e307));
     }
 
     #[test]
