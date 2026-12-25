@@ -109,11 +109,6 @@ function fmtPs(val, signed = false) {
   return fixed;
 }
 
-function fmtNum(val, digits = 2) {
-  if (val === null || val === undefined || !Number.isFinite(val)) return "--";
-  return val.toFixed(digits);
-}
-
 function updateFreqReadout(periodPs) {
   if (!Number.isFinite(periodPs) || periodPs <= 0) {
     dom.clockFreq.textContent = "-- GHz";
