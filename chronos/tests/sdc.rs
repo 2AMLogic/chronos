@@ -140,8 +140,8 @@ fn path(
     chronos::sdc::Path { from, through, to }
 }
 
-/// A net bit, what `set_load` put on it, and the lumped load that gives.
-type SetLoads = (&'static str, Loads, f64);
+/// A net bit and what `set_load` put on it.
+type SetLoads = (&'static str, Loads);
 
 /// What a test checks of a clock: its name, period, waveform, sources and
 /// whether it is propagated.
@@ -292,7 +292,7 @@ fn fixture_inputs_and_outputs_have_their_delays_and_transitions() -> R<()> {
 }
 
 #[test]
-fn fixture_loads_sum_to_the_derived_totals() -> R<()> {
+fn fixture_nets_have_the_wire_and_pin_loads_their_commands_set() -> R<()> {
     let library = stdcells()?;
     let wire = |value| Loads {
         wire: Some(value),
@@ -306,67 +306,63 @@ fn fixture_loads_sum_to_the_derived_totals() -> R<()> {
         (
             "inv_chain",
             &[
-                ("n1", wire(4.0), 6.0),
-                ("n2", wire(4.0), 6.0),
-                ("n3", wire(4.0), 6.0),
+                ("n1", wire(4.0)),
+                ("n2", wire(4.0)),
+                ("n3", wire(4.0)),
                 (
                     "out1",
                     Loads {
                         wire: Some(4.0),
                         pin: Some(10.0),
                     },
-                    14.0,
                 ),
-                ("in1", Loads::default(), 2.0),
+                ("in1", Loads::default()),
             ],
         ),
         (
             "comb_mux_adder",
             &[
-                ("m", Loads::default(), 2.0),
-                ("n", Loads::default(), 4.0),
-                ("n1", Loads::default(), 8.0),
-                ("p", Loads::default(), 2.0),
-                ("q", Loads::default(), 2.0),
-                ("sum", pin(8.0), 8.0),
-                ("cout", pin(6.0), 6.0),
-                ("a", Loads::default(), 2.0),
-                ("b", Loads::default(), 2.0),
-                ("sel", Loads::default(), 2.5),
-                ("ci", Loads::default(), 4.0),
+                ("m", Loads::default()),
+                ("n", Loads::default()),
+                ("n1", Loads::default()),
+                ("p", Loads::default()),
+                ("q", Loads::default()),
+                ("sum", pin(8.0)),
+                ("cout", pin(6.0)),
+                ("a", Loads::default()),
+                ("b", Loads::default()),
+                ("sel", Loads::default()),
+                ("ci", Loads::default()),
             ],
         ),
         (
             "reg_to_reg",
             &[
-                ("clk1", wire(3.0), 4.5),
-                ("clk2", wire(9.0), 10.5),
-                ("q1", wire(2.0), 4.0),
-                ("n1", wire(2.0), 4.0),
-                ("n2", wire(3.0), 5.0),
+                ("clk1", wire(3.0)),
+                ("clk2", wire(9.0)),
+                ("q1", wire(2.0)),
+                ("n1", wire(2.0)),
+                ("n2", wire(3.0)),
                 (
                     "dout",
                     Loads {
                         wire: Some(2.0),
                         pin: Some(10.0),
                     },
-                    12.0,
                 ),
-                ("clk", Loads::default(), 4.0),
-                ("din", Loads::default(), 2.0),
+                ("clk", Loads::default()),
+                ("din", Loads::default()),
             ],
         ),
     ];
     for (name, expected) in loads {
         let netlist = chain(name, &library)?;
         let sdc = parse_sdc(&fixture(name, "sdc")?, &netlist, &library)?;
-        for (net, set, total) in expected {
+        for (net, set) in expected {
             let id = net_id(&netlist, net);
             assert_eq!(sdc.loads(id), Some(*set), "{name}: {net}");
-            assert_eq!(sdc.lumped_load(id), Some(*total), "{name}: {net}");
         }
         assert_eq!(sdc.loads(NetId(netlist.nets.len())), None);
-        assert_eq!(sdc.lumped_load(NetId(netlist.nets.len())), None);
     }
     Ok(())
 }
@@ -431,9 +427,6 @@ fn the_units_of_the_library_scale_every_number_once() -> R<()> {
                 pin: Some(0.5)
             })
         );
-        // The 2 fF of the inverter input is the library's own scaling.
-        assert_eq!(sdc.lumped_load(n), Some(4.5));
-        assert_eq!(sdc.lumped_load(b), Some(0.5));
     }
     assert_ne!(written[0], written[1]);
     Ok(())
@@ -607,7 +600,6 @@ set_input_delay {2.5} -clock {vclk} [ get_ports in1 ]
         pin: Some(1.5),
     };
     assert_eq!(sdc.loads(net_id(&netlist, "out1")), Some(out1));
-    assert_eq!(sdc.lumped_load(net_id(&netlist, "out1")), Some(5.5));
     let in1 = sdc.port(net_id(&netlist, "in1")).ok_or("in1")?;
     assert_eq!(in1.input_delay, both(at(2.5, Some("vclk"))));
 
@@ -780,8 +772,6 @@ fn constraints_can_be_built_in_rust_without_a_file() -> R<()> {
             pin: Some(1.0)
         })
     );
-    // The inverter input of n1, the wire load and the pin load.
-    assert_eq!(sdc.lumped_load(n1), Some(7.0));
 
     // What the text reader reports with a span is the error itself here.
     for (found, kind) in [

@@ -17,7 +17,7 @@
 //!
 //! Nothing here panics on input.
 
-use crate::liberty::{Direction, Pin};
+use crate::liberty::Direction;
 use crate::netlist::{NetId, Netlist, Terminal};
 
 use super::SdcErrorKind;
@@ -144,13 +144,6 @@ pub struct Loads {
     pub wire: Option<f64>,
     /// The external pin load, in femtofarads. Unset until a command sets it.
     pub pin: Option<f64>,
-}
-
-impl Loads {
-    /// The wire load and the pin load together, in femtofarads.
-    pub fn total(self) -> f64 {
-        self.wire.unwrap_or(0.0) + self.pin.unwrap_or(0.0)
-    }
 }
 
 /// The constraints on one port of the netlist.
@@ -345,8 +338,6 @@ pub enum Exception {
 /// let input = sdc.port(NetId(0)).expect("a is a port");
 /// assert!(input.input_delay.max.is_some() && input.input_delay.min.is_none());
 /// assert_eq!(sdc.loads(NetId(2)), Some(Loads { wire: Some(4.0), pin: None }));
-/// // The wire load and the 2 fF of the inverter input that n drives.
-/// assert_eq!(sdc.lumped_load(NetId(2)), Some(6.0));
 /// assert!(matches!(
 ///     &sdc.exceptions[..],
 ///     [Exception::MulticyclePath(MulticyclePath { multiplier: 2, checks: Checks::Setup, .. })]
@@ -414,26 +405,6 @@ impl<'n> Constraints<'n> {
     /// net bit.
     pub fn loads(&self, net: NetId) -> Option<Loads> {
         self.net_loads.get(net.0).copied()
-    }
-
-    /// The capacitance that loads whatever drives net bit `net`, in
-    /// femtofarads: the capacitance of every pin that receives from the net
-    /// bit, counted once each, with its wire load and its external pin load.
-    /// `None` when the netlist has no such net bit.
-    pub fn lumped_load(&self, net: NetId) -> Option<f64> {
-        let bit = self.netlist.nets.get(net.0)?;
-        let mut total = self.net_loads.get(net.0)?.total();
-        let mut counted: Vec<Terminal> = Vec::new();
-        for &terminal in &bit.loads {
-            if counted.contains(&terminal) {
-                continue;
-            }
-            counted.push(terminal);
-            if let Terminal::Pin { instance, pin } = terminal {
-                total += pin_cap(self.netlist.instances[instance].pins[pin].pin);
-            }
-        }
-        Some(total)
     }
 
     /// Defines `clock`.
@@ -765,16 +736,4 @@ fn finite(value: f64) -> Result<f64, SdcErrorKind> {
         .ok_or_else(|| SdcErrorKind::NotANumber {
             text: value.to_string(),
         })
-}
-
-/// The capacitance, in femtofarads, with which `pin` loads the net it is tied
-/// to: its `capacitance`, or else the larger of its `rise_capacitance` and
-/// `fall_capacitance`, or zero when the library gives none.
-fn pin_cap(pin: &Pin) -> f64 {
-    pin.capacitance.unwrap_or_else(|| {
-        [pin.rise_capacitance, pin.fall_capacitance]
-            .into_iter()
-            .flatten()
-            .fold(0.0, f64::max)
-    })
 }
