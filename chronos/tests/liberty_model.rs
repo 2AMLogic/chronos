@@ -11,6 +11,8 @@
 //! and against truth tables evaluated by hand, as are the bus and bundle
 //! members a function names.
 
+mod common;
+
 use std::error::Error;
 use std::fs;
 use std::ops::Range;
@@ -22,6 +24,7 @@ use chronos::liberty::{
     MAX_NESTING,
 };
 use chronos::nldm::NldmError;
+use common::{offset_of, pos_at, span_of};
 
 type R<T> = Result<T, Box<dyn Error>>;
 
@@ -84,36 +87,6 @@ fn rise_table(table: &str) -> String {
 /// A template body that differs from `TEMPLATE` in its `items`.
 fn template(items: &str) -> String {
     format!("  lu_table_template (t) {{\n{items}  }}\n")
-}
-
-/// The 1-based line and column of a byte offset.
-fn line_col(src: &str, offset: usize) -> (usize, usize) {
-    let before = &src[..offset];
-    let line = before.matches('\n').count() + 1;
-    let last_line = before.rsplit_once('\n').map_or(before, |(_, last)| last);
-    (line, last_line.chars().count() + 1)
-}
-
-fn pos_at(src: &str, offset: usize) -> Pos {
-    let (line, col) = line_col(src, offset);
-    Pos { line, col, offset }
-}
-
-/// The byte offset of the `n`th (0-based) occurrence of `text`.
-fn offset_of(src: &str, text: &str, n: usize) -> R<usize> {
-    src.match_indices(text)
-        .map(|(offset, _)| offset)
-        .nth(n)
-        .ok_or_else(|| format!("no occurrence #{n} of {text:?}").into())
-}
-
-/// The span that covers exactly the `n`th occurrence of `text`.
-fn span_of(src: &str, text: &str, n: usize) -> R<Span> {
-    let start = offset_of(src, text, n)?;
-    Ok(Span::new(
-        pos_at(src, start),
-        pos_at(src, start + text.len()),
-    ))
 }
 
 /// The span of the whole of `src`.
