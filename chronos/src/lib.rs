@@ -37,11 +37,3 @@ pub mod sdc;
 pub mod sdf;
 pub mod spef;
 pub mod sta;
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn skeleton_builds() {
-        assert_eq!(2 + 2, 4);
-    }
-}
