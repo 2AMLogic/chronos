@@ -1302,193 +1302,6 @@ mod tests {
         s
     }
 
-    /// Strict recursive RFC 8259 JSON syntax validator in pure `std` for unit tests.
-    struct JsonValidator<'a> {
-        bytes: &'a [u8],
-        pos: usize,
-    }
-
-    impl<'a> JsonValidator<'a> {
-        fn validate(src: &'a str) -> Result<(), String> {
-            let mut v = Self {
-                bytes: src.as_bytes(),
-                pos: 0,
-            };
-            v.skip_ws();
-            v.parse_value()?;
-            v.skip_ws();
-            if v.pos != v.bytes.len() {
-                return Err(format!("trailing bytes at offset {}", v.pos));
-            }
-            Ok(())
-        }
-
-        fn skip_ws(&mut self) {
-            while self.pos < self.bytes.len()
-                && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
-            {
-                self.pos += 1;
-            }
-        }
-
-        fn peek(&self) -> Option<u8> {
-            self.bytes.get(self.pos).copied()
-        }
-
-        fn parse_value(&mut self) -> Result<(), String> {
-            self.skip_ws();
-            match self.peek() {
-                Some(b'{') => self.parse_object(),
-                Some(b'[') => self.parse_array(),
-                Some(b'"') => self.parse_string(),
-                Some(b't') => self.expect_kw(b"true"),
-                Some(b'f') => self.expect_kw(b"false"),
-                Some(b'n') => self.expect_kw(b"null"),
-                Some(b'-' | b'0'..=b'9') => self.parse_number(),
-                other => Err(format!("unexpected byte {other:?} at {}", self.pos)),
-            }
-        }
-
-        fn expect_kw(&mut self, kw: &[u8]) -> Result<(), String> {
-            if self.bytes.get(self.pos..self.pos + kw.len()) == Some(kw) {
-                self.pos += kw.len();
-                Ok(())
-            } else {
-                Err(format!("invalid keyword at {}", self.pos))
-            }
-        }
-
-        fn parse_string(&mut self) -> Result<(), String> {
-            self.pos += 1; // opening quote
-            while self.pos < self.bytes.len() {
-                let b = self.bytes[self.pos];
-                self.pos += 1;
-                match b {
-                    b'"' => return Ok(()),
-                    b'\\' => {
-                        let Some(&esc) = self.bytes.get(self.pos) else {
-                            return Err("unterminated escape".to_owned());
-                        };
-                        self.pos += 1;
-                        match esc {
-                            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
-                            b'u' => {
-                                for _ in 0..4 {
-                                    let Some(&h) = self.bytes.get(self.pos) else {
-                                        return Err("short \\u escape".to_owned());
-                                    };
-                                    if !h.is_ascii_hexdigit() {
-                                        return Err("non-hex \\u escape".to_owned());
-                                    }
-                                    self.pos += 1;
-                                }
-                            }
-                            _ => return Err(format!("invalid escape \\{}", esc as char)),
-                        }
-                    }
-                    0x00..=0x1f => return Err(format!("unescaped control byte {b:#x}")),
-                    _ => {}
-                }
-            }
-            Err("unterminated string".to_owned())
-        }
-
-        fn parse_number(&mut self) -> Result<(), String> {
-            let start = self.pos;
-            if self.peek() == Some(b'-') {
-                self.pos += 1;
-            }
-            match self.peek() {
-                Some(b'0') => self.pos += 1,
-                Some(b'1'..=b'9') => {
-                    self.pos += 1;
-                    while matches!(self.peek(), Some(b'0'..=b'9')) {
-                        self.pos += 1;
-                    }
-                }
-                _ => return Err(format!("invalid number at {start}")),
-            }
-            if self.peek() == Some(b'.') {
-                self.pos += 1;
-                if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                    return Err(format!("missing fraction digits at {}", self.pos));
-                }
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
-            }
-            if matches!(self.peek(), Some(b'e' | b'E')) {
-                self.pos += 1;
-                if matches!(self.peek(), Some(b'+' | b'-')) {
-                    self.pos += 1;
-                }
-                if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                    return Err(format!("missing exponent digits at {}", self.pos));
-                }
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
-            }
-            Ok(())
-        }
-
-        fn parse_array(&mut self) -> Result<(), String> {
-            self.pos += 1;
-            self.skip_ws();
-            if self.peek() == Some(b']') {
-                self.pos += 1;
-                return Ok(());
-            }
-            loop {
-                self.parse_value()?;
-                self.skip_ws();
-                match self.peek() {
-                    Some(b',') => {
-                        self.pos += 1;
-                    }
-                    Some(b']') => {
-                        self.pos += 1;
-                        return Ok(());
-                    }
-                    other => return Err(format!("expected ',' or ']' in array, got {other:?}")),
-                }
-            }
-        }
-
-        fn parse_object(&mut self) -> Result<(), String> {
-            self.pos += 1;
-            self.skip_ws();
-            if self.peek() == Some(b'}') {
-                self.pos += 1;
-                return Ok(());
-            }
-            loop {
-                self.skip_ws();
-                if self.peek() != Some(b'"') {
-                    return Err(format!("expected string key at {}", self.pos));
-                }
-                self.parse_string()?;
-                self.skip_ws();
-                if self.peek() != Some(b':') {
-                    return Err(format!("expected ':' at {}", self.pos));
-                }
-                self.pos += 1;
-                self.parse_value()?;
-                self.skip_ws();
-                match self.peek() {
-                    Some(b',') => {
-                        self.pos += 1;
-                    }
-                    Some(b'}') => {
-                        self.pos += 1;
-                        return Ok(());
-                    }
-                    other => return Err(format!("expected ',' or '}}' in object, got {other:?}")),
-                }
-            }
-        }
-    }
-
     #[test]
     fn preset_inv_chain_emits_valid_json_and_matches_golden_wns() {
         let req = build_payload(
@@ -1499,7 +1312,7 @@ mod tests {
             "",
         );
         let json = run_sta_json(&req).expect("inv_chain STA succeeds");
-        JsonValidator::validate(&json).expect("valid RFC 8259 JSON");
+        serde_json::from_str::<serde_json::Value>(&json).expect("valid RFC 8259 JSON");
         assert!(json.contains("\"design\":\"inv_chain\""), "{json}");
         assert!(json.contains("\"status\":\"VIOLATED\""), "{json}");
         assert!(json.contains("\"wns_ps\":-117.432"), "{json}");
@@ -1513,7 +1326,7 @@ mod tests {
             "",
         );
         let met_json = run_sta_json(&met_req).expect("inv_chain 230 ps STA succeeds");
-        JsonValidator::validate(&met_json).expect("valid RFC 8259 JSON");
+        serde_json::from_str::<serde_json::Value>(&met_json).expect("valid RFC 8259 JSON");
         assert!(met_json.contains("\"status\":\"MET\""), "{met_json}");
         assert!(met_json.contains("\"wns_ps\":0"), "{met_json}");
     }
@@ -1528,7 +1341,7 @@ mod tests {
             "",
         );
         let json = run_sta_json(&req).expect("comb_mux_adder STA succeeds");
-        JsonValidator::validate(&json).expect("valid RFC 8259 JSON");
+        serde_json::from_str::<serde_json::Value>(&json).expect("valid RFC 8259 JSON");
         assert!(json.contains("\"design\":\"comb_mux_adder\""), "{json}");
         assert!(json.contains("\"wns_ps\":-106.2"), "{json}");
         assert!(json.contains("\"tns_ps\":-196.25"), "{json}");
@@ -1544,7 +1357,7 @@ mod tests {
             "",
         );
         let json = run_sta_json(&req).expect("reg_to_reg STA succeeds");
-        JsonValidator::validate(&json).expect("valid RFC 8259 JSON");
+        serde_json::from_str::<serde_json::Value>(&json).expect("valid RFC 8259 JSON");
         assert!(json.contains("\"design\":\"reg_to_reg\""), "{json}");
         assert!(json.contains("\"status\":\"MET\""), "{json}");
         assert!(json.contains("\"worst_setup_slack_ps\":11.6325"), "{json}");
@@ -1558,7 +1371,7 @@ mod tests {
             "",
         );
         let tight_json = run_sta_json(&tight).expect("reg_to_reg 75 ps STA succeeds");
-        JsonValidator::validate(&tight_json).expect("valid RFC 8259 JSON");
+        serde_json::from_str::<serde_json::Value>(&tight_json).expect("valid RFC 8259 JSON");
         assert!(
             tight_json.contains("\"status\":\"VIOLATED\""),
             "{tight_json}"
@@ -1575,7 +1388,7 @@ mod tests {
             include_str!("../../fixtures/rc_pipeline/rc_pipeline.spef"),
         );
         let json = run_sta_json(&req).expect("rc_pipeline STA succeeds");
-        JsonValidator::validate(&json).expect("valid RFC 8259 JSON");
+        serde_json::from_str::<serde_json::Value>(&json).expect("valid RFC 8259 JSON");
         assert!(json.contains("\"design\":\"rc_pipeline\""), "{json}");
         assert!(json.contains("\"has_spef\":true"), "{json}");
         assert!(json.contains("\"spef_net_count\":3"), "{json}");
@@ -1594,7 +1407,7 @@ mod tests {
             "",
         );
         let json = run_sta_json(&req).expect("async_reset STA succeeds");
-        JsonValidator::validate(&json).expect("valid RFC 8259 JSON");
+        serde_json::from_str::<serde_json::Value>(&json).expect("valid RFC 8259 JSON");
         assert!(json.contains("\"design\":\"async_reset\""), "{json}");
         assert!(json.contains("\"status\":\"VIOLATED\""), "{json}");
         assert!(json.contains("\"wns_ps\":-2.7125"), "{json}");
@@ -1663,7 +1476,8 @@ mod tests {
         let input =
             format!("===LIBERTY===\n{power_lib}\n===VERILOG===\n{verilog}\n===SDC===\n{sdc}\n");
         let json = run_sta_json(&input).expect("power + escaped instance succeeds");
-        JsonValidator::validate(&json).expect("escaped quote produces valid JSON");
+        serde_json::from_str::<serde_json::Value>(&json)
+            .expect("escaped quote produces valid JSON");
         assert!(json.contains("\"leakage_available\":true"), "{json}");
         assert!(json.contains("\"internal_available\":true"), "{json}");
         assert!(json.contains("\"total_leakage_nw\":12.5"), "{json}");

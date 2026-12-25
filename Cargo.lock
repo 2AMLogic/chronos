@@ -20,6 +20,7 @@ name = "chronos-wasm"
 version = "0.0.0"
 dependencies = [
  "chronos",
+ "serde_json",
 ]
 
 [[package]]
