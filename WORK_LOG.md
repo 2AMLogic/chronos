@@ -12,6 +12,10 @@ _None yet._
 
 ### 2026-12-25
 
+- **PR #138**: refactor(sta): build the timing graph inside the analysis
+- **PR #136**: refactor(harness): build a fixture's OpenSTA run in one place
+- **Issue #95** (closed): Remove the graph argument of sta::analyze, which the analysis rebuilds on every call to check it
+- **Issue #118** (closed): Build a fixture's OpenSTA run in one place instead of repeating the StaRun chain at each caller
 - **PR #137**: refactor(netlist): name a report pin in one place with Netlist::report_name
 - **PR #135**: refactor(harness): look a fixture up by name in chronos_harness::fixtures
 - **PR #132**: refactor(wasm): drop the ===TOP=== request section the workbench sends empty
