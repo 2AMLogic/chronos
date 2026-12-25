@@ -190,6 +190,14 @@
 //!   exceptions of their numbers of `-through` stages plus two, and returns
 //!   [`StaError::ExceptionBudget`] above what a 64-bit word tells apart. The
 //!   transition at a pin is still chosen over all of them.
+//! * That product bounds the states a vertex *can* keep, not what a sweep
+//!   can: where paths reconverge, the states a vertex keeps double with every
+//!   `-through` exception the paths branch on. So a vertex keeps at most
+//!   [`max_arrivals_per_vertex`](AnalysisOptions::max_arrivals_per_vertex)
+//!   arrivals under each analysis, one per edge for each state, and a vertex
+//!   that would keep more is a [`StaError::ArrivalBudget`], which names it.
+//!   The limit refuses the netlist and drops no arrival: no path is left
+//!   out without the error.
 //! * A multicycle path moves the capture edge of its check: a `-setup`
 //!   multiplier N puts it N periods after the launch edge, and a `-hold`
 //!   multiplier M puts the hold check M periods back from the launch edge,
@@ -263,8 +271,10 @@ use exceptions::{Capture, Multipliers, Origin, Tag};
 /// [`StaError::ConstraintVariable`] when a path or a check needs a table an
 /// arc does not state, or one indexed by what the analysis cannot supply; a
 /// [`StaError::UnsupportedException`] for a timing exception the analysis
-/// does not apply; and a [`StaError::ExceptionBudget`] when the exceptions
-/// need more state than a sweep keeps apart.
+/// does not apply; a [`StaError::ExceptionBudget`] when the exceptions
+/// need more state than a sweep keeps apart; and a
+/// [`StaError::ArrivalBudget`] when a vertex would keep more arrivals than
+/// [`AnalysisOptions::max_arrivals_per_vertex`].
 ///
 /// # Examples
 ///
@@ -514,12 +524,15 @@ pub fn analyze_with_spef<'a, 'lib>(
 }
 
 /// What an analysis takes beyond its constraints: how the wire of a net bit
-/// with extracted parasitics acts on an edge, and between which thresholds
-/// the library measures a transition.
+/// with extracted parasitics acts on an edge, between which thresholds
+/// the library measures a transition, and how many arrivals a vertex may
+/// keep.
 ///
-/// [`AnalysisOptions::default`] times a wire by its Elmore delay and takes
-/// the thresholds of a library that states none, which is what [`analyze`]
-/// and [`analyze_with_spef`] analyze with. A library that states other
+/// [`AnalysisOptions::default`] times a wire by its Elmore delay, takes
+/// the thresholds of a library that states none, and lets a vertex keep
+/// [`DEFAULT_MAX_ARRIVALS_PER_VERTEX`](Self::DEFAULT_MAX_ARRIVALS_PER_VERTEX)
+/// arrivals under each analysis, which is what [`analyze`] and
+/// [`analyze_with_spef`] analyze with. A library that states other
 /// thresholds matters under [`WireModel::TwoMoment`] alone.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AnalysisOptions {
@@ -531,15 +544,33 @@ pub struct AnalysisOptions {
     /// [`Library::slew_thresholds`](crate::liberty::Library::slew_thresholds)
     /// of the library the netlist was linked against.
     pub slew_thresholds: SlewThresholds,
+    /// The most arrivals a vertex keeps under one analysis, counted over
+    /// every edge and every state of the timing exceptions along the paths
+    /// that reach it, as the [module documentation](self) describes: a
+    /// vertex keeps at most one arrival per edge in each state. Where paths
+    /// reconverge, the states a vertex keeps double with every `-through`
+    /// exception the paths branch on, so the analysis returns a
+    /// [`StaError::ArrivalBudget`] for a vertex that would keep more. The
+    /// error names the vertex; no arrival is dropped without it.
+    pub max_arrivals_per_vertex: usize,
+}
+
+impl AnalysisOptions {
+    /// The most arrivals a vertex keeps under one analysis unless the
+    /// options state another limit: 8192, both edges of 4096 states.
+    pub const DEFAULT_MAX_ARRIVALS_PER_VERTEX: usize = 8192;
 }
 
 impl Default for AnalysisOptions {
-    /// The Elmore wire model and the thresholds of a library that states
-    /// none: 10 and 90 %, and no derate.
+    /// The Elmore wire model, the thresholds of a library that states
+    /// none: 10 and 90 %, and no derate; and a vertex keeps
+    /// [`DEFAULT_MAX_ARRIVALS_PER_VERTEX`](Self::DEFAULT_MAX_ARRIVALS_PER_VERTEX)
+    /// arrivals under each analysis.
     fn default() -> Self {
         Self {
             wire_model: WireModel::Elmore,
             slew_thresholds: SlewThresholds::default(),
+            max_arrivals_per_vertex: Self::DEFAULT_MAX_ARRIVALS_PER_VERTEX,
         }
     }
 }
@@ -549,7 +580,10 @@ impl Default for AnalysisOptions {
 /// after `options`.
 ///
 /// This is [`analyze_with_spef`] with the [`WireModel`] and the
-/// [`SlewThresholds`] of `options`, or [`analyze`] when `spef` is `None`.
+/// [`SlewThresholds`] of `options`, or [`analyze`] when `spef` is `None`,
+/// and a vertex keeps at most
+/// [`max_arrivals_per_vertex`](AnalysisOptions::max_arrivals_per_vertex)
+/// arrivals under each analysis.
 /// The [module documentation](self) states what each wire model does and how
 /// the slews of the library are put on the thresholds of a wire's step
 /// response.
@@ -663,6 +697,7 @@ impl Default for AnalysisOptions {
 /// let options = AnalysisOptions {
 ///     wire_model: WireModel::TwoMoment,
 ///     slew_thresholds: library.slew_thresholds,
+///     ..AnalysisOptions::default()
 /// };
 /// let wired = analyze_with_options(&netlist, &graph, &constraints, Some(&parasitics), &options)?;
 ///
@@ -1316,6 +1351,23 @@ pub enum StaError {
         /// The bits of state the exceptions need; 64 are kept.
         needed: usize,
     },
+    /// A vertex would keep more arrivals under one analysis than
+    /// [`AnalysisOptions::max_arrivals_per_vertex`] allows: the states of
+    /// the timing exceptions along the paths that reach it, each with its
+    /// edges, are too many. The analysis returns the error rather than drop
+    /// an arrival, so no path is lost without it.
+    ArrivalBudget {
+        /// The vertex, as a port or `instance.pin`.
+        pin: String,
+        /// The analysis that keeps the arrivals.
+        analysis: Analysis,
+        /// How many arrivals reach the vertex under `analysis` when the
+        /// limit is reached: the limit, and the one more that is refused.
+        arrivals: usize,
+        /// The most arrivals a vertex may keep, as the analysis options
+        /// state.
+        limit: usize,
+    },
     /// The slew thresholds of the [`AnalysisOptions`] are not, for either
     /// edge, two distinct percentages strictly between 0 and 100, or their
     /// derate is not a positive number.
@@ -1389,6 +1441,15 @@ impl fmt::Display for StaError {
             Self::ExceptionBudget { needed } => {
                 write!(f, "the timing exceptions need {needed} bits of state along a path, and 64 are kept")
             }
+            Self::ArrivalBudget {
+                pin,
+                analysis,
+                arrivals,
+                limit,
+            } => write!(
+                f,
+                "{arrivals} arrivals reach {pin:?} under {analysis}, and a vertex may keep at most {limit}"
+            ),
             Self::SlewThresholds { what } => write!(
                 f,
                 "{what}: the thresholds of a transition must differ and lie strictly between \
@@ -1482,6 +1543,9 @@ struct Start<'a> {
 struct Arrivals {
     /// By the state of the exceptions along the paths.
     states: Vec<(Tag, [Option<Arrival>; 2])>,
+    /// How many arrivals `states` holds: what
+    /// [`AnalysisOptions::max_arrivals_per_vertex`] limits.
+    kept: usize,
 }
 
 impl Arrivals {
@@ -1585,6 +1649,8 @@ struct Analyzer<'a, 'lib> {
     wires: Vec<Option<parasitics::Wire>>,
     /// Puts the slew of each edge on the 10–90 % thresholds and back.
     slews: SlewScale,
+    /// The most arrivals a vertex keeps under one analysis.
+    max_arrivals_per_vertex: usize,
 }
 
 impl<'a, 'lib> Analyzer<'a, 'lib> {
@@ -1614,6 +1680,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             wire_model: options.wire_model,
             wires: Vec::new(),
             slews: SlewScale::new(&options.slew_thresholds)?,
+            max_arrivals_per_vertex: options.max_arrivals_per_vertex,
         })
     }
 
@@ -2274,7 +2341,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let mut arrivals: Vec<Arrivals> = vec![Arrivals::default(); self.graph.vertices.len()];
         for (v, start) in starts.iter().enumerate() {
             let Some(start) = start else { continue };
-            let terminal = self.graph.vertices[v].terminal;
+            let v = VertexId(v);
+            let terminal = self.graph.vertices[v.0].terminal;
             for edge in EDGES_BY_INDEX {
                 let Some(time) = start.time[edge.index()][analysis.index()] else {
                     continue;
@@ -2289,13 +2357,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                         self.netlist,
                         self.exceptions
                             .at_start(self.netlist, &Origin::input(terminal, start.clock, edge)),
-                        v,
+                        v.0,
                         terminal,
                         edge,
                     ),
                 };
-                offer(
-                    &mut arrivals[v],
+                self.offer(
+                    v,
+                    &mut arrivals[v.0],
                     analysis,
                     Candidate {
                         edge,
@@ -2305,7 +2374,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                         via: None,
                         launched: start.launch,
                     },
-                );
+                )?;
             }
         }
         for &v in &self.graph.order {
@@ -2426,10 +2495,75 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 candidate.slew = worst[candidate.edge.index()].expect("a candidate of the edge");
             }
             for candidate in candidates {
-                offer(&mut arrivals[v.0], analysis, candidate);
+                self.offer(v, &mut arrivals[v.0], analysis, candidate)?;
             }
         }
         Ok(arrivals)
+    }
+
+    /// Merges a candidate into the arrivals of the vertex `v` under
+    /// `analysis`, in the state of the exceptions along its path: among the
+    /// paths in one state it replaces the kept arrival of its edge unless
+    /// that is strictly worse, and the kept slew unless that is worse.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StaError::ArrivalBudget`] when the candidate would make
+    /// `v` keep more arrivals than [`Analyzer::max_arrivals_per_vertex`]:
+    /// nothing is merged then. The limit never drops an arrival instead.
+    fn offer(
+        &self,
+        v: VertexId,
+        arrivals: &mut Arrivals,
+        analysis: Analysis,
+        candidate: Candidate,
+    ) -> Result<(), StaError> {
+        let Candidate {
+            edge,
+            tag,
+            time,
+            slew,
+            via,
+            launched,
+        } = candidate;
+        let at = arrivals.states.iter().position(|&(state, _)| state == tag);
+        // The candidate adds an arrival where its state keeps none for its
+        // edge; into a kept arrival it merges.
+        if at.is_none_or(|at| arrivals.states[at].1[edge.index()].is_none())
+            && arrivals.kept >= self.max_arrivals_per_vertex
+        {
+            return Err(StaError::ArrivalBudget {
+                pin: pin_name(self.netlist, self.graph.vertices[v.0].terminal),
+                analysis,
+                arrivals: arrivals.kept + 1,
+                limit: self.max_arrivals_per_vertex,
+            });
+        }
+        let at = at.unwrap_or_else(|| {
+            arrivals.states.push((tag, [None, None]));
+            arrivals.states.len() - 1
+        });
+        match &mut arrivals.states[at].1[edge.index()] {
+            None => {
+                arrivals.kept += 1;
+                arrivals.states[at].1[edge.index()] = Some(Arrival {
+                    time,
+                    slew,
+                    via,
+                    launched,
+                    tag,
+                });
+            }
+            Some(kept) => {
+                if !analysis.is_worse(kept.time, time) {
+                    kept.time = time;
+                    kept.via = via;
+                    kept.launched = launched;
+                }
+                kept.slew = analysis.worst(kept.slew, slew);
+            }
+        }
+        Ok(())
     }
 
     /// Under an ideal clock, the time and the slew its edge takes along `arc`
@@ -2837,48 +2971,6 @@ fn pin_name(netlist: &Netlist<'_>, terminal: Terminal) -> String {
         Terminal::Pin { instance, pin } => {
             let instance = &netlist.instances[instance];
             format!("{}/{}", instance.name, instance.pins[pin].pin.name)
-        }
-    }
-}
-
-/// Merges a candidate into the arrivals of a vertex, in the state of the
-/// exceptions along its path: among the paths in one state it replaces the
-/// kept arrival of its edge unless that is strictly worse, and the kept slew
-/// unless that is worse.
-fn offer(arrivals: &mut Arrivals, analysis: Analysis, candidate: Candidate) {
-    let Candidate {
-        edge,
-        tag,
-        time,
-        slew,
-        via,
-        launched,
-    } = candidate;
-    let at = arrivals
-        .states
-        .iter()
-        .position(|&(state, _)| state == tag)
-        .unwrap_or_else(|| {
-            arrivals.states.push((tag, [None, None]));
-            arrivals.states.len() - 1
-        });
-    match &mut arrivals.states[at].1[edge.index()] {
-        None => {
-            arrivals.states[at].1[edge.index()] = Some(Arrival {
-                time,
-                slew,
-                via,
-                launched,
-                tag,
-            });
-        }
-        Some(kept) => {
-            if !analysis.is_worse(kept.time, time) {
-                kept.time = time;
-                kept.via = via;
-                kept.launched = launched;
-            }
-            kept.slew = analysis.worst(kept.slew, slew);
         }
     }
 }
@@ -5483,6 +5575,261 @@ mod tests {
         let timing = analyze(&netlist, &graph, &constraints)?;
         assert!(timing.unmatched.is_empty());
         assert_eq!(summary(&timing).len(), 4);
+        Ok(())
+    }
+
+    /// A buffer and a two-input gate, positive unate from either input, over
+    /// the template `t` of every library.
+    fn reconverging_cells() -> String {
+        let two_inputs = format!(
+            "{}{}",
+            input_pin("A", "capacitance : 2.0;"),
+            input_pin("B", "capacitance : 2.0;")
+        );
+        format!(
+            "{}{}",
+            cell(
+                "BUF",
+                &input_pin("A", "capacitance : 2.0;"),
+                &[("A", "positive_unate")]
+            ),
+            cell(
+                "AND2",
+                &two_inputs,
+                &[("A", "positive_unate"), ("B", "positive_unate")]
+            )
+        )
+    }
+
+    /// A buffer whose arc carries the rising edge alone, so that a path
+    /// through it keeps one arrival where a path through a `BUF` keeps two.
+    fn rising_buffer() -> String {
+        "  cell (RISE) {\n    pin (A) { direction : input; capacitance : 2.0; }\n    pin (ZN) {\n      direction : output;\n      timing () {\n        related_pin : \"A\"; timing_sense : positive_unate; timing_type : combinational_rise;\n        cell_rise (t) { values ( \"22.0, 40.0\" ); }\n        rise_transition (t) { values ( \"11.0, 20.0\" ); }\n      }\n    }\n  }\n".to_owned()
+    }
+
+    /// A netlist whose paths reconverge at every stage: the net `x_k` drives
+    /// the buffers `ua_k` and `ub_k`, and the gate `g_k` joins them into
+    /// `x_{k + 1}`. `x_1` is the input port `in` and `x_{N + 1}` the output
+    /// port `out`, for a chain of `N` stages.
+    fn reconverging(stages: usize) -> String {
+        let mut nets = (2..=stages).map(|k| format!("x{k}")).collect::<Vec<_>>();
+        for k in 1..=stages {
+            nets.extend([format!("a{k}"), format!("b{k}")]);
+        }
+        let mut src = format!(
+            "module top (in, out);\n  input in;\n  output out;\n  wire {};\n",
+            nets.join(", ")
+        );
+        for k in 1..=stages {
+            let input = if k == 1 {
+                "in".to_owned()
+            } else {
+                format!("x{k}")
+            };
+            let output = if k == stages {
+                "out".to_owned()
+            } else {
+                format!("x{}", k + 1)
+            };
+            src.push_str(&format!(
+                "  BUF ua{k} (.A({input}), .ZN(a{k}));\n  BUF ub{k} (.A({input}), .ZN(b{k}));\n  AND2 g{k} (.A(a{k}), .B(b{k}), .ZN({output}));\n"
+            ));
+        }
+        src.push_str("endmodule\n");
+        src
+    }
+
+    /// The chain of `stages` stages against a false path through `ua_k/ZN`
+    /// for every stage `k`. A path to `x_{k + 1}` has passed any subset of
+    /// the buffers `ua_1` to `ua_k`, so `g_k/ZN` keeps the arrivals of `2^k`
+    /// states of the exceptions apart under each analysis, on both edges.
+    fn reconverging_chain<'a>(
+        stages: usize,
+        library: &'a Library,
+    ) -> R<(Netlist<'a>, TimingGraph<'a>, TimingConstraints)> {
+        let (netlist, graph) = design(&reconverging(stages), library)?;
+        let mut commands = String::new();
+        for k in 1..=stages {
+            commands.push_str(&format!("set_false_path -through [get_pins ua{k}/ZN]\n"));
+        }
+        let mut constraints = constrained(&["in"], &["out"]);
+        exceptions(&mut constraints, &netlist, library, &commands)?;
+        Ok((netlist, graph, constraints))
+    }
+
+    /// The options that let a vertex keep `limit` arrivals, and are
+    /// otherwise the defaults.
+    fn keeping(limit: usize) -> AnalysisOptions {
+        AnalysisOptions {
+            max_arrivals_per_vertex: limit,
+            ..AnalysisOptions::default()
+        }
+    }
+
+    #[test]
+    fn a_vertex_keeps_at_most_the_arrivals_the_options_allow() -> R<()> {
+        let library = library(&reconverging_cells())?;
+        // g3/ZN, and out behind it, keep 2^3 states on both edges: 16
+        // arrivals under each analysis. At the limit the chain is analyzed
+        // as without one.
+        let (netlist, graph, constraints) = reconverging_chain(3, &library)?;
+        let at_limit = analyze_with_options(&netlist, &graph, &constraints, None, &keeping(16))?;
+        assert_eq!(
+            at_limit,
+            analyze_with_options(&netlist, &graph, &constraints, None, &keeping(usize::MAX))?
+        );
+        assert!(at_limit.unmatched.is_empty());
+        assert_eq!(
+            summary(&at_limit),
+            [("out", Analysis::Min), ("out", Analysis::Max)]
+        );
+        // Every path through a ua_k is false: the path through ub_1, ub_2
+        // and ub_3 is the one timed.
+        for analysis in ANALYSES {
+            assert_eq!(
+                pins(path(&at_limit, "out", analysis)),
+                [
+                    "in", "ub1/A", "ub1/ZN", "g1/B", "g1/ZN", "ub2/A", "ub2/ZN", "g2/B", "g2/ZN",
+                    "ub3/A", "ub3/ZN", "g3/B", "g3/ZN", "out"
+                ],
+                "{analysis}"
+            );
+        }
+        // One arrival less allowed: the 16th arrival at g3/ZN is refused,
+        // and the error names the vertex, the analysis, the count and the
+        // limit.
+        let error = analyze_with_options(&netlist, &graph, &constraints, None, &keeping(15))
+            .expect_err("one arrival above the limit");
+        assert_eq!(
+            error,
+            StaError::ArrivalBudget {
+                pin: "g3/ZN".to_owned(),
+                analysis: Analysis::Min,
+                arrivals: 16,
+                limit: 15
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "16 arrivals reach \"g3/ZN\" under min, and a vertex may keep at most 15"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn one_arrival_more_than_the_limit_is_refused() -> R<()> {
+        let library = library(&format!("{}{}", reconverging_cells(), rising_buffer()))?;
+        // in drives the gate through u and through r, and a false path
+        // passes through u/ZN: the paths through u keep a state of their own.
+        let fork = |riser: &str| {
+            format!(
+                "module top (in, out);\n  input in;\n  output out;\n  wire n, p;\n  BUF u (.A(in), .ZN(n));\n  {riser} r (.A(in), .ZN(p));\n  AND2 g (.A(n), .B(p), .ZN(out));\nendmodule\n"
+            )
+        };
+        let constrained_to = |src: &str| -> R<_> {
+            let (netlist, graph) = design(src, &library)?;
+            let mut constraints = constrained(&["in"], &["out"]);
+            exceptions(
+                &mut constraints,
+                &netlist,
+                &library,
+                "set_false_path -through [get_pins u/ZN]",
+            )?;
+            Ok::<_, Box<dyn std::error::Error>>((netlist, graph, constraints))
+        };
+        // Through r a rising edge alone arrives: g/ZN keeps two arrivals of
+        // the false path through u and one of the timed path through r.
+        // Three is exactly the limit, and the fork is analyzed as without
+        // one.
+        let (netlist, graph, constraints) = constrained_to(&fork("RISE"))?;
+        let timing = analyze_with_options(&netlist, &graph, &constraints, None, &keeping(3))?;
+        assert_eq!(
+            timing,
+            analyze_with_options(&netlist, &graph, &constraints, None, &keeping(usize::MAX))?
+        );
+        let timed = path(&timing, "out", Analysis::Max);
+        assert_eq!(pins(timed), ["in", "r/A", "r/ZN", "g/B", "g/ZN", "out"]);
+        assert_eq!(edges(timed), [Transition::Rise; 6]);
+        // A buffer in place of r brings its falling edge too: one arrival
+        // more than the limit, refused.
+        let (netlist, graph, constraints) = constrained_to(&fork("BUF"))?;
+        let error = analyze_with_options(&netlist, &graph, &constraints, None, &keeping(3))
+            .expect_err("one arrival more than the limit");
+        assert_eq!(
+            error,
+            StaError::ArrivalBudget {
+                pin: "g/ZN".to_owned(),
+                analysis: Analysis::Min,
+                arrivals: 4,
+                limit: 3
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_limit_counts_the_arrivals_a_path_starts_with() -> R<()> {
+        let library = library(&reconverging_cells())?;
+        let (netlist, graph) = design(
+            "module top (a, b);\n  input a;\n  output b;\n  BUF u1 (.A(a), .ZN(b));\nendmodule\n",
+            &library,
+        )?;
+        let constraints = constrained(&["a"], &["b"]);
+        // Both edges of the input port start a path, the rising one first:
+        // a limit of none refuses the first arrival, a limit of one the
+        // second.
+        for (limit, arrivals) in [(0, 1), (1, 2)] {
+            let error = analyze_with_options(&netlist, &graph, &constraints, None, &keeping(limit))
+                .expect_err("a path starts whatever the limit is");
+            assert_eq!(
+                error,
+                StaError::ArrivalBudget {
+                    pin: "a".to_owned(),
+                    analysis: Analysis::Min,
+                    arrivals,
+                    limit
+                },
+                "limit {limit}"
+            );
+        }
+        // Every vertex of a buffer keeps both edges in one state: at two the
+        // design is analyzed as without a limit.
+        assert_eq!(
+            analyze_with_options(&netlist, &graph, &constraints, None, &keeping(2))?,
+            analyze_with_options(&netlist, &graph, &constraints, None, &keeping(usize::MAX))?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_vertex_keeps_the_default_limit_of_arrivals_under_analyze() -> R<()> {
+        let library = library(&reconverging_cells())?;
+        const DEFAULT: usize = AnalysisOptions::DEFAULT_MAX_ARRIVALS_PER_VERTEX;
+        assert_eq!(AnalysisOptions::default().max_arrivals_per_vertex, DEFAULT);
+        // 2^12 states on both edges are the default: analyzed, as analyze
+        // does without options.
+        let (netlist, graph, constraints) = reconverging_chain(12, &library)?;
+        let timing = analyze(&netlist, &graph, &constraints)?;
+        assert_eq!(
+            summary(&timing),
+            [("out", Analysis::Min), ("out", Analysis::Max)]
+        );
+        // One stage more doubles the states: refused, and the vertex named.
+        let (netlist, graph, constraints) = reconverging_chain(13, &library)?;
+        let error = analyze(&netlist, &graph, &constraints).expect_err("twice the default limit");
+        assert_eq!(
+            error,
+            StaError::ArrivalBudget {
+                pin: "g13/ZN".to_owned(),
+                analysis: Analysis::Min,
+                arrivals: DEFAULT + 1,
+                limit: DEFAULT
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "8193 arrivals reach \"g13/ZN\" under min, and a vertex may keep at most 8192"
+        );
         Ok(())
     }
 }

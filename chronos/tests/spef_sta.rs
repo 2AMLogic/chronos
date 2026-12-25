@@ -898,6 +898,7 @@ fn two_moment(
     let options = AnalysisOptions {
         wire_model: WireModel::TwoMoment,
         slew_thresholds: library.slew_thresholds,
+        ..AnalysisOptions::default()
     };
     analyze_with_options(netlist, graph, constraints, Some(spef), &options).unwrap()
 }
@@ -1073,6 +1074,7 @@ fn the_two_moment_model_leaves_the_options_default_to_the_elmore_model() {
     let options = AnalysisOptions {
         wire_model: WireModel::TwoMoment,
         slew_thresholds: library.slew_thresholds,
+        ..AnalysisOptions::default()
     };
     let spef = parasitics(
         "*D_NET n 1\n*CONN\n*I u1:ZN O\n*I u2:A I\n*CAP\n1 u2:A 1\n*RES\n1 u1:ZN u2:A 0\n*END\n",
@@ -1212,6 +1214,7 @@ fn thresholds_that_are_not_a_pair_of_percentages_are_refused() {
         let options = AnalysisOptions {
             wire_model: WireModel::TwoMoment,
             slew_thresholds,
+            ..AnalysisOptions::default()
         };
         let result = analyze_with_options(&netlist, &graph, &constraints, Some(&spef), &options);
         if slew_thresholds == SlewThresholds::default() {
@@ -1256,6 +1259,7 @@ fn recovery_and_removal_cross_a_wire_under_either_model() {
         let options = AnalysisOptions {
             wire_model,
             slew_thresholds: library.slew_thresholds,
+            ..AnalysisOptions::default()
         };
         let timing =
             analyze_with_options(&netlist, &graph, &constraints, Some(&wire), &options).unwrap();
