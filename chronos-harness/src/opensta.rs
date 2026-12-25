@@ -15,6 +15,7 @@
 //!
 //! [`TimingReport`]: crate::report::TimingReport
 
+use crate::fixtures::{self, Fixture};
 use crate::report::{
     Adjustment, Analysis, Clock, PathPoint, PathReport, TimingReport, Transition,
     DEFAULT_TIME_DIGITS,
@@ -85,6 +86,20 @@ impl StaRun {
             sdf: None,
             write_sdf: None,
             digits: DEFAULT_TIME_DIGITS,
+        }
+    }
+
+    /// The run of a fixture: the shared cell library, its netlist, its
+    /// constraints and, if it has parasitics, its SPEF file.
+    /// [`StaRun::sdc`] and [`StaRun::spef`] replace a file chosen here.
+    pub fn of(fixture: &Fixture) -> Self {
+        let run = Self::new(fixture.top())
+            .liberty(fixtures::cells())
+            .verilog(fixture.verilog())
+            .sdc(fixture.sdc());
+        match fixture.spef() {
+            Some(spef) => run.spef(spef),
+            None => run,
         }
     }
 

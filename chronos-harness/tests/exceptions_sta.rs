@@ -168,10 +168,7 @@ fn the_exception_cases_match_the_live_oracle() -> R<()> {
     eprintln!("running oracle {}", sta.path().display());
     for fixture in fixtures::lumped() {
         for (case, sdc) in cases(fixture)? {
-            let run = StaRun::new(fixture.top())
-                .liberty(fixtures::cells())
-                .verilog(fixture.verilog())
-                .sdc(&sdc);
+            let run = StaRun::of(fixture).sdc(&sdc);
             let oracle = match sta.report(&run) {
                 Ok(oracle) => {
                     assert!(

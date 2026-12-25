@@ -589,10 +589,7 @@ fn the_fixtures_match_the_live_oracle_report() -> R<()> {
     };
     eprintln!("running oracle {}", sta.path().display());
     for fixture in fixtures::lumped() {
-        let run = StaRun::new(fixture.top())
-            .liberty(fixtures::cells())
-            .verilog(fixture.verilog())
-            .sdc(fixture.sdc());
+        let run = StaRun::of(fixture);
         let oracle = sta
             .report(&run)
             .unwrap_or_else(|e| panic!("{}: {e}", fixture.name));
