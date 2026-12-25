@@ -166,7 +166,8 @@ slack of 3.615 ps, and `tap` rises at 24.5 + 36.025 = 60.525 ps, a slack of
 `chronos-harness/tests/spef_sta.rs` analyzes the fixture with
 `chronos::sta::analyze_with_spef` and compares the loads, wire delays,
 arrivals, required times and slacks above within 1e-4 ps and 1e-4 fF, and
-once more under the two-moment wire model against its derivation below.
+once more under the two-moment wire model and under the ramp model against
+their derivations below.
 [`golden.json`](golden.json) is that analysis, serialized by
 
 ```sh
@@ -311,7 +312,8 @@ delay while loading the driver with the total capacitance of its net, which
 is the default model of this analysis, so no setting reproduces the numbers
 above. The 1e-4 tolerance is not widened for it.
 `chronos-harness/tests/spef_sta.rs` states each difference instead, and
-fails if either side moves, for the Elmore model and for the two-moment one.
+fails if either side moves, for the Elmore model, the two-moment one and
+[the ramp one](#the-ramp-model).
 
 ### `lumped_cap`: the same loads, no wire delay
 
@@ -522,3 +524,141 @@ above within 1e-4 ps, a fresh simulation against the recorded values within
 a fiftieth, and keeps the delay at most 30 % low and the slew at most 10 %
 high, so that a change on either side fails it.
 
+
+## The ramp model
+
+`chronos::sta::WireModel::TwoMomentRamp` meets the two moments of each load
+with the ramp of its driver (#114). It is not the default.
+
+```sh
+cargo run -p chronos-harness --example chronos_report -- rc_pipeline --wire-model two-moment-ramp
+```
+
+- A slew `s` at a driver, between 20 % and 80 %, is a linear edge that takes
+  `T = s / 0.6` over the whole swing.
+- The delay and the 20–80 % transition at a load come from `T`, from `sigma`
+  and from the step model's 50 % delay `D` and Elmore delay `m1`, as
+  [`chronos/src/spef/ramp.rs`](../../chronos/src/spef/ramp.rs) derives. With
+  `x = T / sigma` and `sigma * L(p, x)` the time by which one RC section of
+  time constant `sigma` crosses the level `p` after the ramp does, the delay
+  is `D + w (m1 - D)` with `w = (L(0.5, x) - ln 2) / (1 - ln 2)`, and the
+  transition `0.6 T + sigma (L(0.8, x) - L(0.2, x))`.
+- Loads and ideal clocks are as under the other models.
+
+### Derivation
+
+`m1`, `sigma` and `D` are those of the
+[step model's table](#derivation-1). The drivers are slower than there or
+faster, since the slew behind each wire is another one: `ff1/CK` has
+18.9309 ps, so `ff1/Q` leaves with 18.5362 ps, and `u1/A` has 20.3257 ps, so
+`u1/ZN` leaves with 16.5651 ps.
+
+| To | Driver slew (ps) | `T` (ps) | `x` | `L(0.5, x)` | `w` | Delay (ps) | Slew at the load (ps) |
+|---|---|---|---|---|---|---|---|
+| `ff1/CK` | 17.75 | 29.5833 | 4.4316 | 0.9582 | 0.8637 | 5.9688 | 18.9309 |
+| `ff2/CK` | 17.75 | 29.5833 | 3.4318 | 0.9290 | 0.7686 | 9.1506 | 20.0248 |
+| `u1/A` | 18.5362 | 30.8936 | 3.8300 | 0.9426 | 0.8129 | 7.2848 | 20.3257 |
+| `tap` (port) | 18.5362 | 30.8936 | 3.0140 | 0.9109 | 0.7096 | 10.8584 | 21.8176 |
+| `ff2/D` | 16.5651 | 27.6086 | 4.1740 | 0.9521 | 0.8440 | 7.1901 | 17.8459 |
+
+The cell delays, output transitions and check values follow from the library's
+formulas above at these slews:
+
+| Endpoint | Analysis | Arrival (ps) | Required time (ps) | Slack (ps) |
+|---|---|---|---|---|
+| `dout` | max | 71.8581 | 75.0000 | 3.1419 |
+| `dout` | min | 68.8581 | -2.0000 | 70.8581 |
+| `tap` | max | 77.7064 | 75.0000 | -2.7064 |
+| `tap` | min | 74.7064 | -2.0000 | 76.7064 |
+| `ff1/D` | max | 40.0000 | 97.4688 | 57.4688 |
+| `ff1/D` | min | 40.0000 | 35.4688 | 4.5312 |
+| `ff2/D` | max | 110.4533 | 101.1892 | -9.2641 |
+| `ff2/D` | min | 105.4207 | 37.4352 | 67.9855 |
+
+The worst negative slack is -9.2641 ps and the total -11.9705 ps.
+
+### In ngspice
+
+The simulation of [the wires](#the-wires-in-ngspice) was repeated, with the
+same circuits and each driver ramping at the slew the ramp model reports
+there. ngspice-47, x86-64 Intel Xeon Platinum 8488C:
+
+```sh
+cargo test -p chronos-harness --test spef_sta ngspice -- --nocapture
+```
+
+The delay errors and slew errors are `model / ngspice - 1`. The step model's
+are beside them, from the table above, each behind the ramp of its own
+analysis.
+
+| To | Delay: ramp model, ngspice (ps) | Delay error: ramp, step, Elmore | Slew: ramp model, ngspice (ps) | Slew error: ramp, step |
+|---|---|---|---|---|
+| `ff1/CK` | 5.9688, 5.9044 | +1.1 %, -29.1 %, +5.9 % | 18.9309, 18.8306 | +0.5 %, +6.3 % |
+| `ff2/CK` | 9.1506, 9.1675 | -0.2 %, -21.9 %, +6.4 % | 20.0248, 20.1809 | -0.8 %, +6.0 % |
+| `u1/A` | 7.2848, 7.2146 | +1.0 %, -27.2 %, +7.3 % | 20.3257, 20.0575 | +1.3 %, +7.8 % |
+| `tap` (port) | 10.8584, 10.8755 | -0.2 %, -20.3 %, +7.9 % | 21.8176, 22.0540 | -1.1 %, +5.9 % |
+| `ff2/D` | 7.1901, 7.1900 | +0.0 %, -23.4 %, +4.1 % | 17.8459, 17.8846 | -0.2 %, +5.8 % |
+
+The Elmore column is the Elmore delay against the step model's simulation,
+as in the table above. The test keeps both errors of the ramp model within
+2 %, which the step delay behind the same ramps fails at every load.
+
+A branched tree whose trunk dominates was simulated too: two 800 Ω sections
+with 5 fF at each node, then from the second a 100 Ω stub to 3 fF (`n3`) and
+a branch of two 200 Ω sections with 5 and 8 fF (`n5`). `n1` is the first node
+of the trunk. The ramps take 0.3, 1 and 3 times the Elmore delay of `n5`,
+41.8 ps, over the whole swing:
+
+```sh
+cargo test -p chronos --lib spef::tests::ngspice_ramp -- --nocapture
+```
+
+| Ramp (ps) | Load | Delay: ramp model, ngspice (ps) | Error | Slew 20–80 %: ramp model, ngspice (ps) | Error |
+|---|---|---|---|---|---|
+| 12.54 | `n3` | 26.4660, 26.3268 | +0.53 % | 52.4498, 52.3520 | +0.19 % |
+| 12.54 | `n5` | 30.4799, 30.4291 | +0.17 % | 52.7120, 52.6765 | +0.07 % |
+| 12.54 | `n1` | 11.1254, 6.8139 | +63.27 % | 45.4129, 36.1626 | +25.58 % |
+| 41.8 | `n3` | 28.1976, 28.0721 | +0.45 % | 55.4222, 55.3391 | +0.15 % |
+| 41.8 | `n5` | 32.1771, 32.1518 | +0.08 % | 55.6555, 55.7243 | -0.12 % |
+| 41.8 | `n1` | 13.0827, 12.6219 | +3.65 % | 49.2611, 42.9015 | +14.82 % |
+| 125.4 | `n3` | 35.0382, 35.0259 | +0.04 % | 85.7711, 85.6991 | +0.08 % |
+| 125.4 | `n5` | 38.9418, 38.9092 | +0.08 % | 85.9041, 85.9655 | -0.07 % |
+| 125.4 | `n1` | 18.9514, 18.4714 | +2.60 % | 82.5140, 81.5338 | +1.20 % |
+
+The ramp does not repair a load near the driver: two moments describe its
+response badly whatever drives it.
+
+### Beside the default oracle report
+
+Oracle `dmp_ceff_elmore` less the ramp model, in ps:
+
+| Endpoint | Analysis | Arrival | Required time | Slack |
+|---|---|---|---|---|
+| `dout` | min | -0.9113 | 0 | -0.9113 |
+| `dout` | max | -0.9113 | 0 | 0.9113 |
+| `ff1/D` | min | 0 | -1.2729 | 1.2729 |
+| `ff1/D` | max | 0 | -1.2729 | -1.2729 |
+| `ff2/D` | min | -3.5078 | -1.4803 | -2.0275 |
+| `ff2/D` | max | -3.6672 | -2.1622 | 1.5050 |
+| `tap` | min | -3.4713 | 0 | -3.4713 |
+| `tap` | max | -3.4713 | 0 | 3.4713 |
+
+The oracle's wire delays at the five receivers (5.9406, 8.7550, 7.2178,
+10.2664 and 6.9553 ps) are within 0.6 ps of the ramp model's. Its arrivals
+are not nearer for it: it switches a driver sooner than its table gives at
+the total capacitance of the net, which no model of this analysis does, and
+the shorter wires of the step model offset part of that.
+
+| Model | Widest arrival difference (ps) | Worst slack: oracle less model (ps) |
+|---|---|---|
+| Elmore | 4.2899 | 0.3759 |
+| Step | 1.1927 | -0.7161 |
+| Ramp | 3.6672 | 1.5050 |
+
+### What this says about the default
+
+Elmore stays the default; this issue does not change it. Against ngspice the
+ramp model is the nearest of the three on these wires. Against the default
+calculator of the oracle it is not the nearest in arrival, and it inherits the
+two-moment error near a driver. Weighing it again is of most use once a driver
+is loaded with an effective capacitance.

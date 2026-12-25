@@ -23,7 +23,8 @@ slew from two moments. STA uses the extracted net load and, by default, the
 Elmore wire delay, and reproduces the hand derivation of a sixth fixture
 (`rc_pipeline`). By default a slew passes through a wire unchanged; a second
 wire model propagates the two-moment delay and degrades the slew along a wire,
-between the thresholds of the library and those of the wire.
+between the thresholds of the library and those of the wire; a third meets the
+two moments with the ramp of the driver.
 The analysis returns the delay of every cell arc and wire and the value of
 every check that an arrival reaches, and `chronos::sdf` writes them as an
 SDF 3.0 file for back-annotation.

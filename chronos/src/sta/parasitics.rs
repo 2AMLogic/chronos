@@ -12,7 +12,7 @@ use std::fmt;
 use crate::graph::{EdgeKind, TimingGraph};
 use crate::netlist::{bit_name, NetId, Netlist, Terminal};
 use crate::spef::names::unescaped;
-use crate::spef::{Connection, ConnectionKind, Header, NameDelimiters, Spef, TreeError};
+use crate::spef::{Connection, ConnectionKind, Header, NameDelimiters, Spef, TreeDelay, TreeError};
 
 /// How the wire of a net bit with extracted parasitics acts on an edge that
 /// crosses it.
@@ -37,17 +37,25 @@ pub enum WireModel {
     /// ([`Net::two_moment_delays_ps`](crate::spef::Net::two_moment_delays_ps),
     /// "Where the estimates are poor").
     TwoMoment,
+    /// The two-moment model behind a ramp: the slew at the driver, between the
+    /// thresholds of the library, is taken as that of a linear edge of the
+    /// full swing, and the wire gives the 50 % delay and the transition
+    /// between the same thresholds of the response to that edge
+    /// ([`TreeDelay::ramp_response`](crate::spef::TreeDelay::ramp_response)).
+    /// The delay therefore differs between edges and between analyses.
+    TwoMomentRamp,
 }
 
 /// What the wire of an annotated net bit does to an edge along one net edge
-/// of the graph.
+/// of the graph, under each [`WireModel`].
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct Wire {
-    /// The delay in ps the wire adds to the edge.
-    pub delay_ps: f64,
-    /// The 10–90 % transition in ps of the step response of the wire at its
-    /// load, when the wire slows the edge down; `None` when it does not.
-    pub step_slew_ps: Option<f64>,
+pub(super) enum Wire {
+    /// The Elmore delay in ps to the load.
+    Elmore(f64),
+    /// The step response at the load.
+    Step(TreeDelay),
+    /// The moments at the load, to be met with the ramp of the driver.
+    Ramp(TreeDelay),
 }
 
 /// What the `*D_NET` blocks of a SPEF file give the analysis.
@@ -75,7 +83,9 @@ pub(super) struct Annotation {
 /// Under [`WireModel::Elmore`] the delay to a load is the first moment of
 /// the tree and nothing else; under [`WireModel::TwoMoment`] it is the
 /// two-moment estimate of the 50 % delay of the step response, with the
-/// 10–90 % transition of that response.
+/// 10–90 % transition of that response. [`WireModel::TwoMomentRamp`] keeps
+/// the same estimates, since the delay depends on the slew at the driver,
+/// which the analysis does not know yet.
 pub(super) fn annotate(
     netlist: &Netlist<'_>,
     graph: &TimingGraph<'_>,
@@ -163,28 +173,19 @@ pub(super) fn annotate(
                 .elmore_delays(driver, &pin_caps, names.delimiters)
                 .map_err(not_a_tree)?
                 .into_iter()
-                .map(|(node, delay_ps)| {
-                    (
-                        node,
-                        Wire {
-                            delay_ps,
-                            step_slew_ps: None,
-                        },
-                    )
-                })
+                .map(|(node, delay_ps)| (node, Wire::Elmore(delay_ps)))
                 .collect(),
-            WireModel::TwoMoment => block
+            WireModel::TwoMoment | WireModel::TwoMomentRamp => block
                 .two_moment_delays(driver, &pin_caps, names.delimiters)
                 .map_err(not_a_tree)?
                 .into_iter()
                 .map(|(node, delay)| {
-                    (
-                        node,
-                        Wire {
-                            delay_ps: delay.delay_ps,
-                            step_slew_ps: (delay.slew_ps > 0.0).then_some(delay.slew_ps),
-                        },
-                    )
+                    let wire = if model == WireModel::TwoMoment {
+                        Wire::Step(delay)
+                    } else {
+                        Wire::Ramp(delay)
+                    };
+                    (node, wire)
                 })
                 .collect(),
         };

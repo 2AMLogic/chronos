@@ -88,7 +88,7 @@ impl Net {
     /// fF, typically that of the receiver pin. It is not called for the driver,
     /// whose own capacitance cannot delay another node. The `*L` annotation of
     /// a connection is not read. Every value describes the response to an
-    /// ideal step. [`combine_slews_ps`] combines `slew_ps` with the slew that
+    /// ideal step; [`TreeDelay::ramp_response`] gives that to a ramp. [`combine_slews_ps`] combines `slew_ps` with the slew that
     /// reaches the driver.
     ///
     /// # Model

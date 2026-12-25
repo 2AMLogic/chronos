@@ -20,8 +20,8 @@ use chronos::sdc;
 use chronos::spef::{self, Spef, TreeError};
 use chronos::sta::{
     analyze, analyze_with_options, analyze_with_spef, Analysis, AnalysisOptions, AnnotationError,
-    Clock, ClockPropagation, InputConstraint, OutputConstraint, Path, PathPoint, StaError,
-    TimingConstraints, TimingResult, Transition, WireModel,
+    Clock, ClockPropagation, InputConstraint, MinMax, OutputConstraint, Path, PathPoint, StaError,
+    TimingConstraints, TimingResult, Transition, WireDelay, WireModel,
 };
 
 const TOL: f64 = 1e-9;
@@ -117,6 +117,17 @@ fn refused(netlist: &Netlist<'_>, constraints: &TimingConstraints, spef: &Spef) 
         Err(StaError::Annotation(error)) => error,
         other => panic!("expected an annotation error, got {other:?}"),
     }
+}
+
+/// The delay of a wire that states one for both edges and both analyses.
+fn one_delay(wire: &WireDelay) -> f64 {
+    let delay = wire.rise.max.expect("a stated delay");
+    let all = MinMax {
+        min: Some(delay),
+        max: Some(delay),
+    };
+    assert_eq!((wire.rise, wire.fall), (all, all));
+    delay
 }
 
 #[test]
@@ -321,12 +332,7 @@ fn an_ideal_clock_ignores_the_wire_delay_of_its_network() {
     // is the lumped one. A back-annotation still states the wire.
     assert_eq!(wired.paths, lumped.paths);
     assert_eq!(wired.annotations.cells, lumped.annotations.cells);
-    let delays: Vec<f64> = wired
-        .annotations
-        .wires
-        .iter()
-        .map(|wire| wire.delay)
-        .collect();
+    let delays: Vec<f64> = wired.annotations.wires.iter().map(one_delay).collect();
     assert_eq!(delays, [2.5, 7.0]);
     assert!(lumped.annotations.wires.is_empty());
     let setup = path(&wired, "ff2/D", Analysis::Max);
@@ -1056,7 +1062,7 @@ fn the_two_moment_model_leaves_the_options_default_to_the_elmore_model() {
     assert_eq!(wired.paths, lumped.paths);
     assert_eq!(wired.annotations.cells, lumped.annotations.cells);
     // A back-annotation still states the wire, which delays nothing.
-    let delays: Vec<f64> = wired.annotations.wires.iter().map(|w| w.delay).collect();
+    let delays: Vec<f64> = wired.annotations.wires.iter().map(one_delay).collect();
     assert_eq!(delays, [0.0]);
     // Without parasitics the wire model has nothing to act on.
     assert_eq!(
@@ -1115,8 +1121,8 @@ fn a_propagated_clock_slows_down_along_its_wire() {
     let [first, second] = &wired.annotations.wires[..] else {
         panic!("two wires: {:?}", wired.annotations.wires);
     };
-    within(first.delay, LN_2 * 2.5, 1e-9);
-    within(second.delay, LN_2 * 7.0, 1e-9);
+    within(one_delay(first), LN_2 * 2.5, 1e-9);
+    within(one_delay(second), LN_2 * 7.0, 1e-9);
 }
 
 #[test]
@@ -1239,11 +1245,123 @@ fn recovery_and_removal_cross_a_wire_under_either_model() {
         let [stated] = &timing.annotations.wires[..] else {
             panic!("one wire: {:?}", timing.annotations.wires);
         };
-        near(stated.delay, delay);
+        near(one_delay(stated), delay);
         let file = chronos::sdf::write(&netlist, &timing.annotations).unwrap();
         for value in [delay, 10.0 + 0.2 * slew, 5.0 + 0.1 * slew] {
             let triple = format!("({value:.6}::{value:.6})");
             assert!(file.contains(&triple), "{wire_model:?} {triple}: {file}");
         }
     }
+}
+
+fn ramp_model(
+    library: &Library,
+    netlist: &Netlist<'_>,
+    constraints: &TimingConstraints,
+    spef: &Spef,
+) -> TimingResult {
+    let options = AnalysisOptions {
+        wire_model: WireModel::TwoMomentRamp,
+        slew_thresholds: library.slew_thresholds,
+        ..AnalysisOptions::default()
+    };
+    analyze_with_options(netlist, constraints, Some(spef), &options).unwrap()
+}
+
+/// [`SECTION`] behind a NAND gate, whose output slew differs between the
+/// edges and between the analyses.
+const GATED: &str = "module top (a, c, b);\n  input a, c;\n  output b;\n  wire n;\n  NAND2 u1 (.A(a), .B(c), .ZN(n));\n  INV u2 (.A(n), .ZN(b));\nendmodule\n";
+
+fn gated_constraints() -> TimingConstraints {
+    let mut constraints = combinational(&["a", "c"], &["b"]);
+    for (port, rise, fall) in [("a", 10.0, 20.0), ("c", 40.0, 60.0)] {
+        let input = constraints.inputs.get_mut(port).unwrap();
+        input.transition_rise = rise;
+        input.transition_fall = fall;
+    }
+    constraints
+}
+
+#[test]
+fn the_ramp_model_states_the_wire_delay_of_each_edge_and_analysis_it_used() {
+    let library = stdcells();
+    let netlist = design(GATED, &library);
+    let spef = parasitics(SECTION);
+    let timing = ramp_model(&library, &netlist, &gated_constraints(), &spef);
+    let section = spef.nets[0].two_moment_delays_ps(|_| 2.0).unwrap()["u2:A"];
+
+    // u1/ZN has the transition `10 + 0.2 s + 0.5 * 6` for the slew `s` of
+    // the input edge: the latest or the earliest of the falling ones for its
+    // rising edge, of the rising ones for its falling edge.
+    let wire = |driver: f64| section.ramp_response(driver / 0.6, 0.2, 0.8).unwrap();
+    let delay = |driver: f64| wire(driver).delay_ps;
+    let [stated] = &timing.annotations.wires[..] else {
+        panic!("one wire: {:?}", timing.annotations.wires);
+    };
+    near(stated.rise.min.unwrap(), delay(17.0));
+    near(stated.rise.max.unwrap(), delay(25.0));
+    near(stated.fall.min.unwrap(), delay(15.0));
+    near(stated.fall.max.unwrap(), delay(21.0));
+    assert!(delay(15.0) < delay(17.0) && delay(21.0) < delay(25.0));
+
+    // The arrivals used those delays, and the slew at the load is that of the
+    // response between the thresholds of the library.
+    for path in &timing.paths {
+        let at = path.points.iter().position(|p| p.pin == "u2/A").unwrap();
+        let (driver, load) = (&path.points[at - 1], &path.points[at]);
+        let ends = match load.transition {
+            Transition::Rise => stated.rise,
+            Transition::Fall => stated.fall,
+        };
+        let stated = match path.analysis {
+            Analysis::Min => ends.min,
+            Analysis::Max => ends.max,
+        };
+        near(load.delay, stated.unwrap());
+        near(load.arrival, driver.arrival + load.delay);
+        near(load.slew, wire(driver.slew).transition_ps);
+    }
+
+    // The file states the two edges of a wire whose delays differ.
+    let triple = |ends: MinMax| format!("({:.6}::{:.6})", ends.min.unwrap(), ends.max.unwrap());
+    let file = chronos::sdf::write(&netlist, &timing.annotations).unwrap();
+    let interconnect = format!(
+        "(INTERCONNECT u1/ZN u2/A {} {})",
+        triple(stated.rise),
+        triple(stated.fall)
+    );
+    assert!(file.contains(&interconnect), "{interconnect}: {file}");
+}
+
+#[test]
+fn the_ramp_model_leaves_an_ideal_clock_and_states_its_wires() {
+    let library = stdcells();
+    let netlist = design(PIPELINE, &library);
+    let constraints = sequential(ClockPropagation::Ideal);
+    let spef = parasitics(CLOCK_NET);
+    let timing = ramp_model(&library, &netlist, &constraints, &spef);
+    let setup = path(&timing, "ff2/D", Analysis::Max);
+    near(point(setup, "ff1/CK").delay, 0.0);
+    near(point(setup, "ff1/CK").slew, 20.0);
+
+    // Behind the 20 ps of the clock's source port, on either edge.
+    let loads = spef.nets[0].two_moment_delays_ps(|_| 1.5).unwrap();
+    for (wire, load) in timing.annotations.wires.iter().zip(["ff1:CK", "ff2:CK"]) {
+        let expected = loads[load].ramp_response(20.0 / 0.6, 0.2, 0.8).unwrap();
+        near(one_delay(wire), expected.delay_ps);
+    }
+    assert_eq!(timing.annotations.wires.len(), 2);
+}
+
+#[test]
+fn the_ramp_model_states_nothing_of_a_wire_no_arrival_reaches() {
+    let library = stdcells();
+    let netlist = design(GATED, &library);
+    let timing = ramp_model(
+        &library,
+        &netlist,
+        &combinational(&[], &["b"]),
+        &parasitics(SECTION),
+    );
+    assert_eq!(timing.annotations.wires, []);
 }

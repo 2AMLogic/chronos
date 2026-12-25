@@ -19,13 +19,15 @@
 //! capacitance downstream of that edge (W. C. Elmore, J. Appl. Phys. 19,
 //! 55–63, 1948). [`Net::two_moment_delays_ps`] adds the 50 % delay and the
 //! 10–90 % slew that the first two moments estimate, which are poor at a load
-//! near the driver. [`crate::sta::analyze_with_options`] propagates either
-//! along the paths of a design.
+//! near the driver. [`TreeDelay::ramp_response`] gives both behind a driver
+//! that switches as a ramp. [`crate::sta::analyze_with_options`] propagates
+//! any of the three along the paths of a design.
 
 mod elmore;
 mod moments;
 pub(crate) mod names;
 mod parser;
+mod ramp;
 mod records;
 
 use std::collections::BTreeMap;
@@ -36,6 +38,7 @@ pub use elmore::TreeError;
 pub use moments::{combine_slews_ps, TreeDelay};
 pub use names::NameDelimiters;
 pub use parser::parse;
+pub use ramp::RampResponse;
 
 /// Parsed SPEF data in file order. Name-map keys omit the leading star.
 /// `nets` holds the parsed `*D_NET` nets; `skipped` lists the sections the

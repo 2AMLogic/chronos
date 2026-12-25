@@ -45,6 +45,11 @@
 //!     10–90 % transition of that response
 //!     ([`combine_slews_ps`](crate::spef::combine_slews_ps)): a wire slows
 //!     an edge down.
+//!   * [`WireModel::TwoMomentRamp`] by the delay of the response of the load
+//!     to a ramp of the slew at its driver, which also gives the slew at the
+//!     load ([`TreeDelay::ramp_response`](crate::spef::TreeDelay::ramp_response)).
+//!     The slew at a driver is the worst of its edge and analysis, as a delay
+//!     arc reads it, not necessarily that of the path that gave the arrival.
 //! * An ideal clock ignores the wire of its network, its delay and its
 //!   effect on the slew alike, as it ignores the delay of the cells in it. A
 //!   propagated clock is delayed and slowed down by the wires on the way to
@@ -103,6 +108,15 @@
 //! the one the two-moment slew is exact for. It is a model: the response of
 //! a wire to a ramp, and the output of a cell, have tails it has not, and a
 //! linear ramp would give another ratio, `80 / (upper − lower)`.
+//!
+//! Under [`WireModel::TwoMomentRamp`] nothing goes through 10–90 %. A slew
+//! `s` at a driver is a linear edge that takes `s · derate · 100 /
+//! |upper − lower|` over the whole swing, and the slew at a load is the time
+//! its response takes between the same two thresholds, divided by the derate,
+//! so that a slow edge arrives with the slew it left with. Behind a step it is
+//! `σ · |ln(a / b)| / derate`, which equals the `ln 9 · σ` of
+//! [`WireModel::TwoMoment`] where the derate is the one of an RC step
+//! response or the thresholds are the default 10–90 % without one.
 //!
 //! The delay of an edge is whatever the library and the wire model state,
 //! and the two-moment delay is the time between the 50 % crossings of a step
@@ -240,6 +254,7 @@ mod from_sdc;
 mod parasitics;
 mod slew;
 pub use from_sdc::SdcConversionError;
+use parasitics::Wire;
 pub use parasitics::{AnnotationError, WireModel};
 use slew::SlewScale;
 
@@ -519,7 +534,8 @@ pub fn analyze_with_spef(
 /// [`DEFAULT_MAX_ARRIVALS_PER_VERTEX`](Self::DEFAULT_MAX_ARRIVALS_PER_VERTEX)
 /// arrivals under each analysis, which is what [`analyze`] and
 /// [`analyze_with_spef`] analyze with. A library that states other
-/// thresholds matters under [`WireModel::TwoMoment`] alone.
+/// thresholds matters under [`WireModel::TwoMoment`] and
+/// [`WireModel::TwoMomentRamp`] alone.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AnalysisOptions {
     /// How the wire of an annotated net bit delays an edge and changes its
@@ -914,9 +930,13 @@ impl MinMax {
 /// # Wires
 ///
 /// A net bit with extracted parasitics states the delay from its driver to
-/// each of its loads after the [`WireModel`] of the analysis, the Elmore
-/// delay or the two-moment 50 % delay, the same under both analyses, whether
-/// the net carries data or an ideal clock. A net bit without parasitics
+/// each of its loads after the [`WireModel`] of the analysis, whether the net
+/// carries data or an ideal clock. The Elmore delay and the two-moment 50 %
+/// delay of a step response are the same for both edges and under both
+/// analyses. Under [`WireModel::TwoMomentRamp`] each is the delay behind the
+/// slew of that edge at the driver under that analysis, the one its arrivals
+/// used; where no arrival reaches the driver the end is `None`, and a wire
+/// with no end stated is left out. A net bit without parasitics
 /// delays nothing and states nothing. A wire's effect on the slew is not
 /// stated by itself: it is in the delays and check values that the tables
 /// give at the slew it leaves at a load.
@@ -1003,8 +1023,11 @@ pub struct WireDelay {
     pub driver: Terminal,
     /// The load terminal the wire reaches.
     pub load: Terminal,
-    /// The Elmore delay in ps, the same under both analyses.
-    pub delay: f64,
+    /// The delay in ps of a rising edge, under the [`WireModel`] of the
+    /// analysis.
+    pub rise: MinMax,
+    /// The delay in ps of a falling edge.
+    pub fall: MinMax,
 }
 
 impl TimingResult {
@@ -1631,10 +1654,9 @@ struct Analyzer<'a, 'lib> {
     /// How the wire of an annotated net bit acts on an edge.
     wire_model: WireModel,
     /// The wire along each edge of the graph that is an annotated net bit:
-    /// its delay, and the 10–90 % transition of its step response where the
-    /// wire model states one; `None` along a delay arc and a net bit without
+    /// what the wire model states of it; `None` along a delay arc and a net bit without
     /// parasitics. Empty without parasitics.
-    wires: Vec<Option<parasitics::Wire>>,
+    wires: Vec<Option<Wire>>,
     /// Puts the slew of each edge on the 10–90 % thresholds and back.
     slews: SlewScale,
     /// The most arrivals a vertex keeps under one analysis.
@@ -1861,15 +1883,18 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             .iter()
             .zip(&self.wires)
             .filter_map(|(edge, wire)| {
-                let delay = wire.as_ref()?.delay_ps;
+                let wire = (*wire)?;
                 let EdgeKind::Net(net) = edge.kind else {
                     return None;
                 };
-                Some(WireDelay {
+                let delays = |to| self.wire_delays(wire, edge.from, to);
+                let (rise, fall) = (delays(Transition::Rise), delays(Transition::Fall));
+                (rise.is_stated() || fall.is_stated()).then(|| WireDelay {
                     net,
                     driver: self.terminal(edge.from.0),
                     load: self.terminal(edge.to.0),
-                    delay,
+                    rise,
+                    fall,
                 })
             })
             .collect();
@@ -1879,6 +1904,27 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// The terminal of the vertex `v`.
     fn terminal(&self, v: usize) -> Terminal {
         self.graph.vertices[v].terminal
+    }
+
+    /// The delay of `wire`, whose driver is the vertex `driver`, for the edge
+    /// `to` under each analysis.
+    fn wire_delays(&self, wire: Wire, driver: VertexId, to: Transition) -> MinMax {
+        let under = |analysis: Analysis| {
+            let slew = match wire {
+                // Only a ramp makes the delay depend on the arrivals.
+                Wire::Ramp(_) => {
+                    self.arrivals[analysis.index()][driver.0]
+                        .worst(analysis, to)?
+                        .slew
+                }
+                Wire::Elmore(_) | Wire::Step(_) => 0.0,
+            };
+            Some(self.through(wire, slew, to).0)
+        };
+        MinMax {
+            min: under(Analysis::Min),
+            max: under(Analysis::Max),
+        }
     }
 
     /// The delays the arcs carried by the graph edges `edges` give the output
@@ -2234,14 +2280,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
 
     /// The wire along the net edge `e` for the arrival `source` at its
     /// driver, on the edge `to`: the delay it adds in ps and, under the
-    /// two-moment model, the slew it leaves at the load. `None` where the
+    /// two-moment models, the slew it leaves at the load. `None` where the
     /// wire does nothing: along a net bit without parasitics, and inside the
     /// network of an ideal clock, whose edges reach every pin as the waveform
     /// states them.
-    ///
-    /// The slew at the load puts the slew at the driver on the 10–90 %
-    /// thresholds, combines it there with the step response of the wire, and
-    /// puts the result back on the thresholds of the library.
     fn wire_crossing(
         &self,
         e: EdgeId,
@@ -2256,11 +2298,34 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             return None;
         }
         let wire = self.wires.get(e.0).copied().flatten()?;
-        let slew = wire.step_slew_ps.map(|step| {
-            let driver = self.slews.on_10_90(to, source.slew);
-            self.slews.on_library(to, combine_slews_ps(driver, step))
-        });
-        Some((wire.delay_ps, slew))
+        Some(self.through(wire, source.slew, to))
+    }
+
+    /// What `wire` does to the edge `to` that leaves its driver with the slew
+    /// `slew`: the delay, and the slew at the load where it changes.
+    ///
+    /// The step model puts the slew at the driver on the 10–90 % thresholds,
+    /// combines it there with the step response of the wire, and puts the
+    /// result back on the thresholds of the library. The ramp model drives the
+    /// wire with the linear edge that has that slew between them.
+    fn through(&self, wire: Wire, slew: f64, to: Transition) -> (f64, Option<f64>) {
+        match wire {
+            Wire::Elmore(delay) => (delay, None),
+            // A wire without a time constant leaves the slew as it is.
+            Wire::Step(step) if step.slew_ps <= 0.0 => (step.delay_ps, None),
+            Wire::Ramp(step) if step.slew_ps <= 0.0 => (step.delay_ps, None),
+            Wire::Step(step) => {
+                let driver = self.slews.on_10_90(to, slew);
+                let load = combine_slews_ps(driver, step.slew_ps);
+                (step.delay_ps, Some(self.slews.on_library(to, load)))
+            }
+            Wire::Ramp(step) => {
+                let (lower, upper) = self.slews.levels(to);
+                let ramp = self.slews.ramp_ps(to, slew);
+                let load = step.behind_ramp(ramp, lower, upper);
+                (load.delay_ps, Some(self.slews.stated(load.transition_ps)))
+            }
+        }
     }
 
     /// The capacitance in fF of the net bit `v` drives, if it drives one.
@@ -2328,7 +2393,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                         for from in EDGES {
                             let carried = match &edge.kind {
                                 // A wire delays an edge, and under the two-moment
-                                // model slows it down.
+                                // models slows it down.
                                 EdgeKind::Net(_) if from == to => slots[to.index()].map(|source| {
                                     match self.wire_crossing(e, &source, to) {
                                         Some((delay, Some(slew))) => {
