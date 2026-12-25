@@ -3,8 +3,7 @@
 //! computes when it is also given the extracted parasitics of a [`Spef`], and
 //! what [`analyze_with_options`] computes under any [`WireModel`] and the
 //! thresholds of any library. Each of them builds the
-//! [`TimingGraph`](crate::graph::TimingGraph) it walks from the netlist, with
-//! [`build`](crate::graph::build).
+//! [`TimingGraph`] it walks from the netlist, with [`build`].
 //!
 //! # The model
 //!
@@ -1211,7 +1210,7 @@ const ANALYSES: [Analysis; 2] = [Analysis::Min, Analysis::Max];
 /// Why a netlist could not be analyzed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StaError {
-    /// The netlist has no timing graph: [`build`](crate::graph::build)
+    /// The netlist has no timing graph: [`build`]
     /// refused it.
     Graph(GraphError),
     /// A pin carries a check whose clock pin no clock reaches, so the check
