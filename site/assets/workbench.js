@@ -5,624 +5,25 @@
  */
 "use strict";
 
-const STDCELLS_LIB = `/* chronos_test_stdcells.lib
- * Compact synthetic NLDM Liberty library (1 ps, 1 fF, 1 kohm, 1 nW).
- * MIT licensed, hand-written for chronos.
- */
-library ( "chronos_test_stdcells" ) {
-  delay_model : "table_lookup";
-  time_unit : "1ps";
-  capacitive_load_unit ( 1, ff );
-  voltage_unit : "1V";
-  current_unit : "1mA";
-  pulling_resistance_unit ( 1, kohm );
-  leakage_power_unit : "1nW";
-  nom_process : 1.0;
-  nom_voltage : 1.0;
-  nom_temperature : 25.0;
-  default_max_transition : 100.0;
-  default_inout_pin_cap : 0.0;
-  default_input_pin_cap : 0.0;
-  default_output_pin_cap : 0.0;
-
-  operating_conditions ( typical ) {
-    process : 1.0;
-    voltage : 1.0;
-    temperature : 25.0;
-  }
-  default_operating_conditions : typical;
-
-  input_threshold_pct_rise : 50.0;
-  input_threshold_pct_fall : 50.0;
-  output_threshold_pct_rise : 50.0;
-  output_threshold_pct_fall : 50.0;
-  slew_lower_threshold_pct_rise : 20.0;
-  slew_upper_threshold_pct_rise : 80.0;
-  slew_lower_threshold_pct_fall : 20.0;
-  slew_upper_threshold_pct_fall : 80.0;
-  slew_derate_from_library : 1.0;
-
-  lu_table_template ( delay_2x2 ) {
-    variable_1 : input_net_transition;
-    variable_2 : total_output_net_capacitance;
-    index_1 ( "5.0, 50.0" );
-    index_2 ( "1.0, 20.0" );
-  }
-
-  lu_table_template ( constraint_2x2 ) {
-    variable_1 : related_pin_transition;
-    variable_2 : constrained_pin_transition;
-    index_1 ( "5.0, 50.0" );
-    index_2 ( "5.0, 50.0" );
-  }
-
-  /* Inverter: cell_rise = 20 + 0.40*slew + 0.8*load, cell_fall = 15 + 0.30*slew + 0.6*load */
-  cell ( INV ) {
-    area : 1.0;
-    pin ( A ) {
-      direction : "input";
-      capacitance : 2.0;
-      rise_capacitance : 2.0;
-      fall_capacitance : 2.0;
-      max_transition : 100.0;
-    }
-    pin ( ZN ) {
-      direction : "output";
-      function : "A'";
-      max_capacitance : 50.0;
-      max_transition : 100.0;
-      timing () {
-        related_pin : "A";
-        timing_sense : negative_unate;
-        timing_type : combinational;
-        cell_rise ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "22.8, 38.0", "40.8, 56.0" );
-        }
-        cell_fall ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "17.1, 28.5", "30.6, 42.0" );
-        }
-        rise_transition ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "11.5, 21.0", "20.5, 30.0" );
-        }
-        fall_transition ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "11.5, 21.0", "20.5, 30.0" );
-        }
-      }
-    }
-  }
-
-  /* Buffer: cell_rise = cell_fall = 14 + 0.30*slew + 0.6*load */
-  cell ( BUF ) {
-    area : 2.0;
-    pin ( A ) {
-      direction : "input";
-      capacitance : 2.0;
-      max_transition : 100.0;
-    }
-    pin ( Z ) {
-      direction : "output";
-      function : "A";
-      max_capacitance : 50.0;
-      max_transition : 100.0;
-      timing () {
-        related_pin : "A";
-        timing_sense : positive_unate;
-        timing_type : combinational;
-        cell_rise ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "16.1, 27.5", "29.6, 41.0" );
-        }
-        cell_fall ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "16.1, 27.5", "29.6, 41.0" );
-        }
-        rise_transition ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "11.5, 21.0", "20.5, 30.0" );
-        }
-        fall_transition ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "11.5, 21.0", "20.5, 30.0" );
-        }
-      }
-    }
-  }
-
-  /* 2-input NAND */
-  cell ( NAND2 ) {
-    area : 2.0;
-    pin ( A ) {
-      direction : "input";
-      capacitance : 2.0;
-      max_transition : 100.0;
-    }
-    pin ( B ) {
-      direction : "input";
-      capacitance : 2.0;
-      max_transition : 100.0;
-    }
-    pin ( ZN ) {
-      direction : "output";
-      function : "(A B)'";
-      max_capacitance : 50.0;
-      max_transition : 100.0;
-      timing () {
-        related_pin : "A";
-        timing_sense : negative_unate;
-        timing_type : combinational;
-        cell_rise ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "14.1, 25.5", "27.6, 39.0" );
-        }
-        cell_fall ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "10.75, 20.25", "22.0, 31.5" );
-        }
-        rise_transition ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "11.5, 21.0", "20.5, 30.0" );
-        }
-        fall_transition ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "11.5, 21.0", "20.5, 30.0" );
-        }
-      }
-      timing () {
-        related_pin : "B";
-        timing_sense : negative_unate;
-        timing_type : combinational;
-        cell_rise ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "14.1, 25.5", "27.6, 39.0" );
-        }
-        cell_fall ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "10.75, 20.25", "22.0, 31.5" );
-        }
-        rise_transition ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "11.5, 21.0", "20.5, 30.0" );
-        }
-        fall_transition ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "11.5, 21.0", "20.5, 30.0" );
-        }
-      }
-    }
-  }
-
-  /* 2:1 Multiplexer: data positive_unate, select non_unate */
-  cell ( MUX2 ) {
-    area : 4.0;
-    pin ( A ) {
-      direction : "input";
-      capacitance : 2.0;
-      max_transition : 100.0;
-    }
-    pin ( B ) {
-      direction : "input";
-      capacitance : 2.0;
-      max_transition : 100.0;
-    }
-    pin ( S ) {
-      direction : "input";
-      capacitance : 2.5;
-      max_transition : 100.0;
-    }
-    pin ( Z ) {
-      direction : "output";
-      function : "(A S') + (B S)";
-      max_capacitance : 50.0;
-      max_transition : 100.0;
-      timing () {
-        related_pin : "A";
-        timing_sense : positive_unate;
-        timing_type : combinational;
-        cell_rise ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "20.2, 33.5", "33.7, 47.0" );
-        }
-        cell_fall ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "17.85, 29.25", "29.1, 40.5" );
-        }
-        rise_transition ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "11.5, 21.0", "20.5, 30.0" );
-        }
-        fall_transition ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "11.5, 21.0", "20.5, 30.0" );
-        }
-      }
-      timing () {
-        related_pin : "B";
-        timing_sense : positive_unate;
-        timing_type : combinational;
-        cell_rise ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "20.2, 33.5", "33.7, 47.0" );
-        }
-        cell_fall ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "17.85, 29.25", "29.1, 40.5" );
-        }
-        rise_transition ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "11.5, 21.0", "20.5, 30.0" );
-        }
-        fall_transition ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "11.5, 21.0", "20.5, 30.0" );
-        }
-      }
-      timing () {
-        related_pin : "S";
-        timing_sense : non_unate;
-        timing_type : combinational;
-        cell_rise ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "24.7, 38.0", "42.7, 56.0" );
-        }
-        cell_fall ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "22.35, 33.75", "38.1, 49.5" );
-        }
-        rise_transition ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "11.5, 21.0", "20.5, 30.0" );
-        }
-        fall_transition ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "11.5, 21.0", "20.5, 30.0" );
-        }
-      }
-    }
-  }
-
-  /* Positive-edge-triggered D flip-flop */
-  cell ( DFF ) {
-    area : 6.0;
-    ff ( IQ, IQN ) {
-      clocked_on : "CK";
-      next_state : "D";
-    }
-    pin ( CK ) {
-      direction : "input";
-      clock : true;
-      capacitance : 1.5;
-      max_transition : 100.0;
-    }
-    pin ( D ) {
-      direction : "input";
-      capacitance : 2.0;
-      max_transition : 100.0;
-      timing () {
-        related_pin : "CK";
-        timing_type : setup_rising;
-        rise_constraint ( constraint_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "5.0, 50.0" );
-          values ( "9.25, 20.5", "9.25, 20.5" );
-        }
-        fall_constraint ( constraint_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "5.0, 50.0" );
-          values ( "7.0, 16.0", "7.0, 16.0" );
-        }
-      }
-      timing () {
-        related_pin : "CK";
-        timing_type : hold_rising;
-        rise_constraint ( constraint_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "5.0, 50.0" );
-          values ( "3.5, 8.0", "3.5, 8.0" );
-        }
-        fall_constraint ( constraint_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "5.0, 50.0" );
-          values ( "2.5, 7.0", "2.5, 7.0" );
-        }
-      }
-    }
-    pin ( Q ) {
-      direction : "output";
-      function : "IQ";
-      max_capacitance : 50.0;
-      max_transition : 100.0;
-      timing () {
-        related_pin : "CK";
-        timing_sense : non_unate;
-        timing_type : rising_edge;
-        cell_rise ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "27.1, 38.5", "40.6, 52.0" );
-        }
-        cell_fall ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "24.1, 35.5", "37.6, 49.0" );
-        }
-        rise_transition ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "11.5, 21.0", "20.5, 30.0" );
-        }
-        fall_transition ( delay_2x2 ) {
-          index_1 ( "5.0, 50.0" );
-          index_2 ( "1.0, 20.0" );
-          values ( "11.5, 21.0", "20.5, 30.0" );
-        }
-      }
-    }
-  }
-}
-`;
+const FIXTURES_URL = "./assets/fixtures/";
+const LIBERTY_FIXTURE = "chronos_test_stdcells.lib";
 
 const PRESETS = {
   rc_pipeline: {
     top: "rc_pipeline",
-    defaultClockPs: 80,
-    verilog: `// rc_pipeline: two-flop pipeline whose clock and data nets carry extracted RC trees.
-//
-//   clk -> ckbuf -> ck -+-> ff1/CK         din -> ff1/D
-//                       +-> ff2/CK
-//   ff1/Q -> tap -+-> u1 -> n1 -> ff2/D    ff2/Q -> dout
-//                 +-> tap (output port)
-module rc_pipeline (clk, din, dout, tap);
-  input  clk, din;
-  output dout, tap;
-
-  wire ck, n1;
-
-  BUF ckbuf ( .A(clk), .Z(ck) );
-  DFF ff1   ( .CK(ck), .D(din), .Q(tap) );
-  INV u1    ( .A(tap), .ZN(n1) );
-  DFF ff2   ( .CK(ck), .D(n1),  .Q(dout) );
-endmodule
-`,
-    sdc: `# rc_pipeline.sdc
-# 80 ps propagated clock on clk; SPEF supplies wire R and C on ck, tap, and n1.
-create_clock -name clk -period 80 -waveform {0 40} [get_ports clk]
-set_propagated_clock [get_clocks clk]
-
-set_input_transition 20 [get_ports clk]
-set_input_transition 20 [get_ports din]
-set_input_delay 40 -clock clk [get_ports din]
-
-set_load -pin_load 3 [get_ports tap]
-set_load -pin_load 10 [get_ports dout]
-set_load 2 [get_nets dout]
-
-set_output_delay 5 -clock clk [get_ports dout]
-set_output_delay -min 2 -clock clk [get_ports dout]
-set_output_delay 5 -clock clk [get_ports tap]
-set_output_delay -min 2 -clock clk [get_ports tap]
-`,
-    spef: `*SPEF "IEEE 1481-1999"
-*DESIGN "rc_pipeline"
-*DATE "synthetic"
-*VENDOR "chronos"
-*PROGRAM "written by hand"
-*VERSION "1"
-*DESIGN_FLOW "PIN_CAP NONE"
-*DIVIDER /
-*DELIMITER :
-*BUS_DELIMITER [ ]
-*T_UNIT 1 PS
-*C_UNIT 1 FF
-*R_UNIT 1 KOHM
-*L_UNIT 1 HENRY
-
-*NAME_MAP
-*1 ck
-*2 tap
-*3 n1
-
-// Branched clock tree: ckbuf/Z -> ck:1 -> {ff1/CK, ff2/CK}
-*D_NET *1 4.5
-*CONN
-*I ckbuf:Z O
-*I ff1:CK I
-*I ff2:CK I
-*CAP
-1 *1:1 2
-2 ff1:CK 1
-3 ff2:CK 1.5
-*RES
-1 ckbuf:Z *1:1 0.5
-2 *1:1 ff1:CK 1
-3 *1:1 ff2:CK 2
-*END
-
-// Branched data net with 1 fF coupling capacitor between tap:1 and n1:1
-*D_NET *2 4.5
-*CONN
-*I ff1:Q O
-*I u1:A I
-*P *2 O
-*CAP
-1 *2:1 2
-2 u1:A 1
-3 *2 0.5
-4 *2:1 *3:1 1
-*RES
-1 ff1:Q *2:1 0.5
-2 *2:1 u1:A 1
-3 *2:1 *2 2
-*END
-
-// Inverter output net feeding ff2/D
-*D_NET *3 3
-*CONN
-*I u1:ZN O
-*I ff2:D I
-*CAP
-1 *3:1 1.5
-2 ff2:D 0.5
-3 *2:1 *3:1 1
-*RES
-1 u1:ZN *3:1 1
-2 *3:1 ff2:D 1
-*END
-`
+    defaultClockPs: 80
   },
-
   reg_to_reg: {
     top: "reg_to_reg",
-    defaultClockPs: 100,
-    verilog: `// reg_to_reg: two-flop pipeline with asymmetric buffered clock tree skew.
-//
-//   clk -> ckbuf1 -> clk1 -> ff1/CK        din -> ff1/D
-//   clk -> ckbuf2 -> clk2 -> ff2/CK
-//   ff1/Q -> u1 -> ubuf -> ff2/D           ff2/Q -> dout
-module reg_to_reg (clk, din, dout);
-  input  clk, din;
-  output dout;
-
-  wire clk1, clk2, q1, n1, n2;
-
-  BUF ckbuf1 ( .A(clk),  .Z(clk1) );
-  BUF ckbuf2 ( .A(clk),  .Z(clk2) );
-
-  DFF ff1    ( .CK(clk1), .D(din), .Q(q1) );
-  INV u1     ( .A(q1),    .ZN(n1) );
-  BUF ubuf   ( .A(n1),    .Z(n2)  );
-  DFF ff2    ( .CK(clk2), .D(n2),  .Q(dout) );
-endmodule
-`,
-    sdc: `# reg_to_reg.sdc
-# 100 ps propagated clock; ckbuf2 drives 9 fF vs ckbuf1's 3 fF for helpful capture skew.
-create_clock -name clk -period 100 -waveform {0 50} [get_ports clk]
-set_propagated_clock [get_clocks clk]
-
-set_input_transition 20 [get_ports clk]
-set_input_transition 20 [get_ports din]
-set_input_delay 50 -clock clk [get_ports din]
-
-set_load 3 [get_nets clk1]
-set_load 9 [get_nets clk2]
-set_load 2 [get_nets q1]
-set_load 2 [get_nets n1]
-set_load 3 [get_nets n2]
-
-set_load -pin_load 10 [get_ports dout]
-set_load 2 [get_nets dout]
-
-set_output_delay 10 -clock clk [get_ports dout]
-set_output_delay -min 20 -clock clk [get_ports dout]
-`,
-    spef: ""
+    defaultClockPs: 100
   },
-
   comb_mux_adder: {
     top: "comb_mux_adder",
-    defaultClockPs: 100,
-    verilog: `// comb_mux_adder: 2:1 MUX feeding a half-adder built from NAND2 gates.
-// Exercises positive_unate (MUX data, BUF), negative_unate (NAND2), and non_unate (MUX select).
-module comb_mux_adder (a, b, sel, ci, sum, cout);
-  input  a, b, sel, ci;
-  output sum, cout;
-
-  wire m, n, n1, p, q;
-
-  MUX2  umux ( .A(a),  .B(b),  .S(sel), .Z(m)    );
-  BUF   ubuf ( .A(m),  .Z(n)                     );
-
-  NAND2 un1  ( .A(n),  .B(ci), .ZN(n1)   );
-  NAND2 up   ( .A(n),  .B(n1), .ZN(p)    );
-  NAND2 uq   ( .A(ci), .B(n1), .ZN(q)    );
-  NAND2 usum ( .A(p),  .B(q),  .ZN(sum)  );
-  NAND2 uc   ( .A(n1), .B(n1), .ZN(cout) );
-endmodule
-`,
-    sdc: `# comb_mux_adder.sdc
-# Staggered input arrivals make non_unate sel compete against data inputs a, b, ci.
-create_clock -name vclk -period 100 -waveform {0 50}
-
-set_input_transition 20 [all_inputs]
-set_input_delay 20 -clock vclk [get_ports a]
-set_input_delay 30 -clock vclk [get_ports b]
-set_input_delay 40 -clock vclk [get_ports sel]
-set_input_delay 10 -clock vclk [get_ports ci]
-
-set_load -pin_load 8 [get_ports sum]
-set_load -pin_load 6 [get_ports cout]
-
-set_output_delay 60 -clock vclk [all_outputs]
-set_output_delay -min 20 -clock vclk [all_outputs]
-`,
-    spef: ""
+    defaultClockPs: 100
   },
-
   inv_chain: {
     top: "inv_chain",
-    defaultClockPs: 100,
-    verilog: `// inv_chain: 4-stage inverter chain with explicit lumped wire capacitances.
-//   in1 -> u1 -> n1 -> u2 -> n2 -> u3 -> n3 -> u4 -> out1
-module inv_chain (in1, out1);
-  input  in1;
-  output out1;
-
-  wire n1, n2, n3;
-
-  INV u1 ( .A(in1), .ZN(n1)   );
-  INV u2 ( .A(n1),  .ZN(n2)   );
-  INV u3 ( .A(n2),  .ZN(n3)   );
-  INV u4 ( .A(n3),  .ZN(out1) );
-endmodule
-`,
-    sdc: `# inv_chain.sdc
-# 100 ps virtual clock; fails setup at 100 ps, meets setup above 217.5 ps.
-create_clock -name vclk -period 100 -waveform {0 50}
-
-set_input_delay 50 -clock vclk [get_ports in1]
-set_input_transition 20 [get_ports in1]
-
-set_load 4 [get_nets n1]
-set_load 4 [get_nets n2]
-set_load 4 [get_nets n3]
-set_load 4 [get_nets out1]
-set_load -pin_load 10 [get_ports out1]
-
-set_output_delay 50 -clock vclk [get_ports out1]
-set_output_delay -min 30 -clock vclk [get_ports out1]
-`,
-    spef: ""
+    defaultClockPs: 100
   }
 };
 
@@ -633,7 +34,7 @@ const state = {
     verilog: "",
     sdc: "",
     spef: "",
-    liberty: STDCELLS_LIB
+    liberty: ""
   },
   top: "rc_pipeline",
   clockPs: 80,
@@ -641,6 +42,10 @@ const state = {
   selectedPathIndex: 0,
   selectedBlockKey: null,
   worker: null,
+  workerReady: false,
+  presetApplied: false,
+  presetLoadSeq: 0,
+  libertyFixture: null,
   reqCounter: 0,
   inFlightId: null,
   queuedRun: null,
@@ -799,6 +204,7 @@ function setStatus(kind, text, metaText) {
 }
 
 function requestAnalysis(clockOverridePs) {
+  if (!state.workerReady || !state.presetApplied) return;
   const payload = buildStdinPayload(clockOverridePs);
   if (state.inFlightId !== null) {
     state.queuedRun = { payload };
@@ -826,6 +232,7 @@ function initWorker() {
       dom.wasmSizeReadout.textContent = `chronos_wasm.wasm (${(msg.wasmBytes / 1024).toFixed(1)} KB)`;
     }
     if (msg.type === "ready") {
+      state.workerReady = true;
       setStatus("ready", "WASM · READY", "");
       requestAnalysis(state.clockPs);
       return;
@@ -863,18 +270,50 @@ function initWorker() {
   });
 }
 
-function loadPreset(key) {
+async function fetchFixture(path, { optional = false } = {}) {
+  const resp = await fetch(`${FIXTURES_URL}${path}`);
+  if (resp.ok) return resp.text();
+  if (optional && resp.status === 404) return "";
+  throw new Error(`${path}: HTTP ${resp.status}`);
+}
+
+async function loadLibertyFixture() {
+  if (state.libertyFixture === null) {
+    state.libertyFixture = await fetchFixture(LIBERTY_FIXTURE);
+  }
+  return state.libertyFixture;
+}
+
+async function loadPreset(key) {
   const preset = PRESETS[key];
   if (!preset) return;
+  const seq = ++state.presetLoadSeq;
+  try {
+    const [liberty, verilog, sdc, spef] = await Promise.all([
+      loadLibertyFixture(),
+      fetchFixture(`${key}/${key}.v`),
+      fetchFixture(`${key}/${key}.sdc`),
+      fetchFixture(`${key}/${key}.spef`, { optional: true })
+    ]);
+    if (seq !== state.presetLoadSeq) return;
+    applyPreset(key, preset, { liberty, verilog, sdc, spef });
+  } catch (err) {
+    if (seq !== state.presetLoadSeq) return;
+    showLoadError(key, err);
+  }
+}
+
+function applyPreset(key, preset, files) {
   state.presetKey = key;
   state.top = preset.top;
   state.clockPs = preset.defaultClockPs;
-  state.buffers.verilog = preset.verilog;
-  state.buffers.sdc = preset.sdc;
-  state.buffers.spef = preset.spef;
-  state.buffers.liberty = STDCELLS_LIB;
+  state.buffers.verilog = files.verilog;
+  state.buffers.sdc = files.sdc;
+  state.buffers.spef = files.spef;
+  state.buffers.liberty = files.liberty;
   state.selectedPathIndex = 0;
   state.selectedBlockKey = null;
+  state.presetApplied = true;
 
   for (const btn of dom.presetGrid.querySelectorAll(".preset-btn")) {
     btn.classList.toggle("active", btn.dataset.preset === key);
@@ -884,9 +323,13 @@ function loadPreset(key) {
   updateFreqReadout(preset.defaultClockPs);
   syncEditorFromState();
 
-  if (state.worker) {
-    requestAnalysis(state.clockPs);
-  }
+  requestAnalysis(state.clockPs);
+}
+
+function showLoadError(key, err) {
+  dom.errorBanner.hidden = false;
+  dom.errorBanner.textContent = `Fixture load failure for preset "${key}": ${err.message}. Serve the output of scripts/build-site.sh over HTTP.`;
+  setStatus("error", "FIXTURE · LOAD ERROR", "");
 }
 
 function handleAnalysisResponse(resp) {
