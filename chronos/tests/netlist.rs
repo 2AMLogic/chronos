@@ -6,12 +6,15 @@
 //! written out by hand from the fixture files, so none of these tests take the
 //! reader's word.
 
+mod common;
+
 use std::error::Error;
 use std::fs;
 use std::path::Path;
 
 use chronos::liberty::{parse as parse_library, Direction, Library, Pos, Span};
 use chronos::netlist::{link, parse, LinkError, Module, NetId, Netlist, Terminal};
+use common::{end, pos_at, span_of, text_at, within};
 
 type R<T> = Result<T, Box<dyn Error>>;
 
@@ -135,53 +138,6 @@ fn link_error(src: &str, library: &Library) -> R<LinkError> {
         Err(error) => Ok(error),
         Ok(netlist) => Err(format!("linked without an error: {netlist:?}").into()),
     }
-}
-
-/// The 1-based line and column of a byte offset.
-fn line_col(src: &str, offset: usize) -> (usize, usize) {
-    let before = &src[..offset];
-    let line = before.matches('\n').count() + 1;
-    let last_line = before.rsplit_once('\n').map_or(before, |(_, last)| last);
-    (line, last_line.chars().count() + 1)
-}
-
-fn pos_at(src: &str, offset: usize) -> Pos {
-    let (line, col) = line_col(src, offset);
-    Pos { line, col, offset }
-}
-
-/// The span that covers exactly the `n`th (0-based) occurrence of `text`.
-fn span_of(src: &str, text: &str, n: usize) -> R<Span> {
-    let start = src
-        .match_indices(text)
-        .map(|(offset, _)| offset)
-        .nth(n)
-        .ok_or_else(|| format!("no occurrence #{n} of {text:?}"))?;
-    Ok(Span::new(
-        pos_at(src, start),
-        pos_at(src, start + text.len()),
-    ))
-}
-
-/// The span of `len` bytes that starts `skip` bytes into the `n`th occurrence
-/// of `text`.
-fn within(src: &str, text: &str, n: usize, skip: usize, len: usize) -> R<Span> {
-    let at = span_of(src, text, n)?;
-    Ok(Span::new(
-        pos_at(src, at.start.offset + skip),
-        pos_at(src, at.start.offset + skip + len),
-    ))
-}
-
-/// The empty span just past the last character of `src`.
-fn end(src: &str) -> Span {
-    Span::at(pos_at(src, src.len()))
-}
-
-/// The source a span covers, sliced by its offsets.
-fn text_at(src: &str, span: Span) -> R<&str> {
-    src.get(span.start.offset..span.end.offset)
-        .ok_or_else(|| format!("span {span:?} is outside the source").into())
 }
 
 /// How `terminals` are named, each of which belongs to `netlist`.

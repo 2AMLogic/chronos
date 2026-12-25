@@ -6,11 +6,14 @@
 //! against `structural_counts`, which finds every `;` and `{` outside strings
 //! and comments on its own — so none of these tests take the parser's word.
 
+mod common;
+
 use std::error::Error;
 use std::fs;
 use std::path::Path;
 
 use chronos::liberty::{parse, Attr, ComplexAttr, Group, Item, Pos, Span, Value, ValueKind};
+use common::{line_col, offset_of, pos_at};
 
 type R<T> = Result<T, Box<dyn Error>>;
 
@@ -74,28 +77,6 @@ fn complex_attr<'a>(items: &'a [Item<'a>], name: &str) -> R<&'a ComplexAttr<'a>>
 
 fn texts<'a>(values: &'a [Value<'a>]) -> Vec<&'a str> {
     values.iter().map(|value| value.text).collect()
-}
-
-/// The 1-based line and column of a byte offset.
-fn line_col(src: &str, offset: usize) -> (usize, usize) {
-    let before = &src[..offset];
-    let line = before.matches('\n').count() + 1;
-    let last_line = before.rsplit_once('\n').map_or(before, |(_, last)| last);
-    (line, last_line.chars().count() + 1)
-}
-
-/// The position of a byte offset: line, column and offset together.
-fn pos_at(src: &str, offset: usize) -> Pos {
-    let (line, col) = line_col(src, offset);
-    Pos { line, col, offset }
-}
-
-/// The byte offset of the `n`th (0-based) occurrence of `text`.
-fn offset_of(src: &str, text: &str, n: usize) -> R<usize> {
-    src.match_indices(text)
-        .map(|(offset, _)| offset)
-        .nth(n)
-        .ok_or_else(|| format!("no occurrence #{n} of {text:?}").into())
 }
 
 /// The position of the `n`th (0-based) occurrence of `text`.
