@@ -1,6 +1,7 @@
 //! Slews between the thresholds of a library and the 10–90 % thresholds of
 //! the step response of a wire, which [`analyze_with_options`](super)
-//! combines under the two-moment wire model.
+//! combines under the two-moment wire model, and between those thresholds and
+//! the ramp of the whole swing, which drives a wire under the ramp model.
 
 use super::{StaError, Transition};
 use crate::liberty::SlewThresholds;
@@ -14,6 +15,11 @@ pub(super) struct SlewScale {
     /// The 10–90 % transition of an edge as a multiple of its transition
     /// between the thresholds of the library, by [`Transition::index`].
     ratio: [f64; 2],
+    /// The thresholds of the library as fractions of the swing an edge has
+    /// completed, the earlier first, by [`Transition::index`].
+    levels: [(f64, f64); 2],
+    /// `slew_derate_from_library`.
+    derate: f64,
 }
 
 impl SlewScale {
@@ -65,7 +71,14 @@ impl SlewScale {
                 ),
             });
         }
+        // A falling edge has completed `1 − v` of its swing at the level `v`.
+        let ordered = |a: f64, b: f64| (a.min(b) / 100.0, a.max(b) / 100.0);
         Ok(Self {
+            levels: [
+                ordered(thresholds.lower_rise, thresholds.upper_rise),
+                ordered(100.0 - thresholds.lower_fall, 100.0 - thresholds.upper_fall),
+            ],
+            derate: thresholds.derate,
             ratio: [
                 ratio(
                     thresholds.lower_rise,
@@ -81,6 +94,31 @@ impl SlewScale {
                 ),
             ],
         })
+    }
+
+    /// The thresholds of the library as fractions of the swing `edge` has
+    /// completed.
+    pub(super) fn levels(self, edge: Transition) -> (f64, f64) {
+        self.levels[edge.index()]
+    }
+
+    /// The time in ps the linear edge of the whole swing takes whose slew, as
+    /// the library states it, is `slew_ps`: `slew · derate · 100 /
+    /// |upper − lower|`. A slew that is not positive gives a step.
+    pub(super) fn ramp_ps(self, edge: Transition, slew_ps: f64) -> f64 {
+        let (lower, upper) = self.levels(edge);
+        // Not `clamp`, which keeps a NaN.
+        #[allow(clippy::manual_clamp)]
+        let ramp = (slew_ps * self.derate / (upper - lower))
+            .max(0.0)
+            .min(f64::MAX);
+        ramp
+    }
+
+    /// The slew as the library states it of an edge that takes
+    /// `transition_ps` between its thresholds.
+    pub(super) fn stated(self, transition_ps: f64) -> f64 {
+        transition_ps / self.derate
     }
 
     /// The slew in ps of `edge` on the 10–90 % thresholds, from the one it
@@ -198,6 +236,27 @@ mod tests {
             falling(low, high),
             (t(0.1) - t(0.9)) / (t(low / 100.0) - t(high / 100.0)),
         );
+    }
+
+    #[test]
+    fn a_ramp_of_the_whole_swing_follows_the_thresholds_and_the_derate() {
+        let scale = SlewScale::new(&SlewThresholds {
+            lower_rise: 30.0,
+            upper_rise: 80.0,
+            lower_fall: 80.0,
+            upper_fall: 30.0,
+            derate: 0.5,
+        })
+        .unwrap();
+        near(scale.ramp_ps(Transition::Rise, 10.0), 10.0);
+        near(scale.ramp_ps(Transition::Fall, 10.0), 10.0);
+        near(scale.levels(Transition::Rise).0, 0.3);
+        near(scale.levels(Transition::Rise).1, 0.8);
+        near(scale.levels(Transition::Fall).0, 0.2);
+        near(scale.levels(Transition::Fall).1, 0.7);
+        near(scale.stated(5.0), 10.0);
+        assert_eq!(scale.ramp_ps(Transition::Rise, -1.0), 0.0);
+        assert_eq!(scale.ramp_ps(Transition::Rise, f64::INFINITY), f64::MAX);
     }
 
     #[test]

@@ -19,7 +19,8 @@
 //!   `IOPATH` for the arcs from each of its pins to another, and one `CELL`
 //!   for the module itself with one `INTERCONNECT` for each load terminal an
 //!   extracted net bit delays. An `IOPATH` gives a rising and a falling
-//!   delay at its output pin, an `INTERCONNECT` one delay. Which delay is
+//!   delay at its output pin, an `INTERCONNECT` one delay where the two are
+//!   equal, under both analyses, and the two where they differ. Which delay is
 //!   stated, and at which transition its table is read, is set out with
 //!   [`Annotations`].
 //! * **Checks.** The `CELL` of an instance with a check holds a
@@ -31,7 +32,8 @@
 //! * **Triples.** Every value is a triple `(min::max)`. The min end is what
 //!   the `Min` analysis states and the max end what the `Max` analysis
 //!   states; the typical value is left empty, since the analysis computes
-//!   none. A wire states the same delay at both ends. An output edge or a
+//!   none. A wire states the same delay at both ends unless its wire model
+//!   makes the delay depend on the slew at the driver. An output edge or a
 //!   check end that no arrival reaches is an empty triple, `()`, which
 //!   annotates nothing; an entry that states nothing at all is left out.
 //!   Every number is written with six decimals.
@@ -180,15 +182,16 @@ pub fn write(netlist: &Netlist<'_>, annotations: &Annotations) -> Result<String,
             if netlist.nets.get(wire.net.0).is_none() {
                 return Err(unknown(format!("net bit {}", wire.net.0)));
             }
-            let delay = MinMax {
-                min: Some(wire.delay),
-                max: Some(wire.delay),
+            let delays = if wire.rise == wire.fall {
+                triple(&wire.rise)
+            } else {
+                format!("{} {}", triple(&wire.rise), triple(&wire.fall))
             };
             Ok(format!(
                 "    (INTERCONNECT {} {} {})\n",
                 terminal(netlist, wire.driver)?,
                 terminal(netlist, wire.load)?,
-                triple(&delay)
+                delays
             ))
         })
         .collect::<Result<_, SdfError>>()?;

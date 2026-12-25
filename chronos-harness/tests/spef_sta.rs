@@ -12,9 +12,9 @@
 //! calculator of that program uses the wire model of `chronos::sta`, so the
 //! two do not agree within [`TOLERANCE`], and the tolerance is not widened
 //! to make them: each test below states how far apart they are and why.
-//! The wires under the two-moment model are also simulated by ngspice, each
-//! driven by a ramp of the slew its driver has in that analysis; that test
-//! skips when ngspice is not installed.
+//! The wires under the two-moment model and under the ramp model are also
+//! simulated by ngspice, each driven by a ramp of the slew its driver has in
+//! that analysis; those tests skip when ngspice is not installed.
 
 use std::error::Error;
 use std::fmt::Write as _;
@@ -295,7 +295,15 @@ fn a_spef_of_zero_resistances_equals_the_wire_loads_of_a_lumped_fixture() -> R<(
             assert_eq!(wired.annotations.cells, lumped.annotations.cells);
             // The extracted wires state a delay of zero, as they delay nothing.
             assert!(!wired.annotations.wires.is_empty());
-            assert!(wired.annotations.wires.iter().all(|wire| wire.delay == 0.0));
+            let none = sta::MinMax {
+                min: Some(0.0),
+                max: Some(0.0),
+            };
+            assert!(wired
+                .annotations
+                .wires
+                .iter()
+                .all(|wire| (wire.rise, wire.fall) == (none, none)));
             assert!(lumped.annotations.wires.is_empty());
 
             // Without either statement of its wires the fixture is another
@@ -788,12 +796,15 @@ fn the_two_moment_model_differs_from_both_oracle_reports_by_the_recorded_amounts
     Ok(())
 }
 
+/// A simulated wire: the net, the load, the delay and the transition.
+type Simulated = (&'static str, &'static str, f64, f64);
+
 /// The wire of each annotated net of `rc_pipeline` simulated by ngspice-47,
 /// driven at the driver by a linear ramp whose transition between 20 % and
 /// 80 % is the slew the two-moment analysis reports there: the net, the
 /// load, the delay from the 50 % crossing at the driver to that at the load,
 /// and the transition at the load, in ps.
-const SIMULATED: [(&str, &str, f64, f64); 5] = [
+const SIMULATED: [Simulated; 5] = [
     ("ck", "ff1/CK", 5.9044, 18.8306),
     ("ck", "ff2/CK", 9.1675, 20.1809),
     ("tap", "u1/A", 7.2253, 20.2552),
@@ -1018,42 +1029,54 @@ fn measurement(output: &str, name: &str) -> R<f64> {
     Ok(value.parse::<f64>()? * 1e12)
 }
 
-#[test]
-fn ngspice_drives_the_wires_of_rc_pipeline_with_a_ramp_of_the_driver_slew() -> R<()> {
-    // Reproduce with `cargo test -p chronos-harness --test spef_sta ngspice -- --nocapture`.
+/// One wire of [`simulate`]: the net and the load, the delay and the slew the
+/// analysis states there, and those ngspice measured, in ps.
+struct Wire {
+    net: &'static str,
+    load: &'static str,
+    driver: f64,
+    delay: f64,
+    slew: f64,
+    simulated_delay: f64,
+    simulated_slew: f64,
+}
+
+/// The slew at the driver of the wire to `load`, and the delay and the slew at
+/// the load, as `report` states them.
+fn wire_of(report: &TimingReport, load: &str) -> (f64, f64, f64) {
+    for path in &report.paths {
+        for points in [&path.points, &path.capture_points] {
+            for pair in points.windows(2) {
+                if pair[1].pin == load {
+                    return (
+                        pair[0].slew_ps.unwrap(),
+                        pair[1].delay_ps,
+                        pair[1].slew_ps.unwrap(),
+                    );
+                }
+            }
+        }
+    }
+    panic!("no wire to {load}")
+}
+
+/// Simulates every annotated wire of `rc_pipeline`, each driven by a ramp of
+/// the slew its driver has in `report`, and checks that ngspice reproduces
+/// `recorded` within a fiftieth. `None` when ngspice is not installed.
+fn simulate(report: &TimingReport, recorded: &[Simulated; 5]) -> R<Option<Vec<Wire>>> {
     let Some((ngspice, version)) = ngspice() else {
         eprintln!(
             "skipping: ngspice is not on PATH, so the wires of rc_pipeline were not simulated"
         );
-        return Ok(());
+        return Ok(None);
     };
     eprintln!("simulating with {version}");
-    let (_, native) = rc_pipeline_with(sta::WireModel::TwoMoment)?;
-    let (_, elmore) = rc_pipeline()?;
     let scratch = Scratch::new()?;
-
-    // The analysis at each wire: the slew at its driver, and the delay and
-    // the slew at its load.
-    let wire = |report: &TimingReport, load: &str| -> (f64, f64, f64) {
-        for path in &report.paths {
-            for points in [&path.points, &path.capture_points] {
-                for pair in points.windows(2) {
-                    if pair[1].pin == load {
-                        return (
-                            pair[0].slew_ps.unwrap(),
-                            pair[1].delay_ps,
-                            pair[1].slew_ps.unwrap(),
-                        );
-                    }
-                }
-            }
-        }
-        panic!("no wire to {load}")
-    };
     let spef = spef::parse(&std::fs::read_to_string(
         RC_PIPELINE.spef().ok_or("the fixture has parasitics")?,
     )?)?;
     let library = design::library()?;
+    let mut wires = Vec::new();
     design::with_design(
         &RC_PIPELINE,
         &library,
@@ -1065,12 +1088,9 @@ fn ngspice_drives_the_wires_of_rc_pipeline_with_a_ramp_of_the_driver_slew() -> R
                     .iter()
                     .find(|block| block.name == *net)
                     .ok_or("the SPEF file has no net {net}")?;
-                let loads: Vec<&str> = SIMULATED
-                    .iter()
-                    .filter(|(name, _, _, _)| name == net)
-                    .map(|(_, load, _, _)| *load)
-                    .collect();
-                let (driver_slew, _, _) = wire(&native, loads[0]);
+                let of_net = || recorded.iter().filter(|(name, _, _, _)| name == net);
+                let loads: Vec<&str> = of_net().map(|(_, load, _, _)| *load).collect();
+                let (driver_slew, _, _) = wire_of(report, loads[0]);
                 let deck = ramp_deck(block, netlist, &constraints, driver_slew, &loads);
                 eprint!("{deck}");
                 let file = format!("ramp{index}.cir");
@@ -1086,62 +1106,41 @@ fn ngspice_drives_the_wires_of_rc_pipeline_with_a_ramp_of_the_driver_slew() -> R
                     String::from_utf8_lossy(&output.stderr)
                 );
                 assert!(output.status.success(), "ngspice failed on {deck}:\n{text}");
-                for (_, load, simulated_delay, simulated_slew) in
-                    SIMULATED.iter().filter(|(name, _, _, _)| name == net)
-                {
-                    let (driver, delay, slew) = wire(&native, load);
+                for &(name, load, recorded_delay, recorded_slew) in of_net() {
+                    let (driver, delay, slew) = wire_of(report, load);
                     near(driver, driver_slew, "the slew at the driver");
-                    // The estimates are those the derivation states.
-                    let (_, recorded, _) = TWO_MOMENT_WIRES
-                        .iter()
-                        .find(|&&(pin, _, _)| pin == *load)
-                        .unwrap();
-                    near(delay, *recorded, load);
-                    // This simulation is the recorded one, within a fiftieth.
-                    let (measured_delay, measured_slew) = (
-                        measurement(&text, &format!("d_{}", node(load)))?,
-                        measurement(&text, &format!("s_{}", node(load)))?,
-                    );
+                    let simulated_delay = measurement(&text, &format!("d_{}", node(load)))?;
+                    let simulated_slew = measurement(&text, &format!("s_{}", node(load)))?;
                     let near_recorded = |measured: f64, recorded: f64| {
                         assert!(
                             (measured / recorded - 1.0).abs() < 0.02,
                             "{load}: simulated {measured}, recorded {recorded}"
                         );
                     };
-                    near_recorded(measured_delay, *simulated_delay);
-                    near_recorded(measured_slew, *simulated_slew);
-                    let (delay_error, slew_error) =
-                        (delay / measured_delay - 1.0, slew / measured_slew - 1.0);
+                    near_recorded(simulated_delay, recorded_delay);
+                    near_recorded(simulated_slew, recorded_slew);
                     eprintln!(
-                    "{net} to {load}: driver {driver_slew:.4} ps; delay {delay:.4} against {measured_delay:.4} ps \
-                     ({:+.1} %), Elmore {:.4}; slew {slew:.4} against {measured_slew:.4} ps ({:+.1} %), \
-                     passed on {driver_slew:.4}",
-                    100.0 * delay_error,
-                    wire(&elmore, load).1,
-                    100.0 * slew_error
-                );
-                    // A crossing of the response to a step comes early behind a ramp;
-                    // the combined slew is late.
-                    assert!(
-                        (-SIMULATED_DELAY_ERROR..=0.0).contains(&delay_error),
-                        "{load}: delay error {delay_error:+.4}"
+                        "{name} to {load}: driver {driver:.4} ps; delay {delay:.4} against \
+                         {simulated_delay:.4} ps ({:+.1} %); slew {slew:.4} against \
+                         {simulated_slew:.4} ps ({:+.1} %)",
+                        100.0 * (delay / simulated_delay - 1.0),
+                        100.0 * (slew / simulated_slew - 1.0)
                     );
-                    assert!(
-                        (0.0..=SIMULATED_SLEW_ERROR).contains(&slew_error),
-                        "{load}: slew error {slew_error:+.4}"
-                    );
-                    // Behind this ramp the Elmore delay is the closer estimate of the two.
-                    let elmore = wire(&elmore, load).1;
-                    assert!(
-                        elmore > measured_delay,
-                        "{load}: {elmore} against {measured_delay}"
-                    );
+                    wires.push(Wire {
+                        net: name,
+                        load,
+                        driver,
+                        delay,
+                        slew,
+                        simulated_delay,
+                        simulated_slew,
+                    });
                 }
             }
             Ok(())
         },
     )?;
-    let all = SIMULATED
+    let all = recorded
         .iter()
         .map(|&(net, _, _, _)| net)
         .collect::<std::collections::BTreeSet<_>>();
@@ -1150,5 +1149,196 @@ fn ngspice_drives_the_wires_of_rc_pipeline_with_a_ramp_of_the_driver_slew() -> R
         spef.nets.len(),
         "every annotated net is simulated"
     );
+    Ok(Some(wires))
+}
+
+#[test]
+fn ngspice_drives_the_wires_of_rc_pipeline_with_a_ramp_of_the_driver_slew() -> R<()> {
+    // Reproduce with `cargo test -p chronos-harness --test spef_sta ngspice -- --nocapture`.
+    let (_, native) = rc_pipeline_with(sta::WireModel::TwoMoment)?;
+    let (_, elmore) = rc_pipeline()?;
+    let Some(wires) = simulate(&native, &SIMULATED)? else {
+        return Ok(());
+    };
+    for wire in wires {
+        let load = wire.load;
+        // The estimates are those the derivation states.
+        let (_, recorded, _) = TWO_MOMENT_WIRES
+            .iter()
+            .find(|&&(pin, _, _)| pin == load)
+            .unwrap();
+        near(wire.delay, *recorded, load);
+        let delay_error = wire.delay / wire.simulated_delay - 1.0;
+        let slew_error = wire.slew / wire.simulated_slew - 1.0;
+        let elmore = wire_of(&elmore, load).1;
+        eprintln!(
+            "{} to {load}: Elmore {elmore:.4}, slew passed on {:.4}",
+            wire.net, wire.driver
+        );
+        // A crossing of the response to a step comes early behind a ramp;
+        // the combined slew is late.
+        assert!(
+            (-SIMULATED_DELAY_ERROR..=0.0).contains(&delay_error),
+            "{load}: delay error {delay_error:+.4}"
+        );
+        assert!(
+            (0.0..=SIMULATED_SLEW_ERROR).contains(&slew_error),
+            "{load}: slew error {slew_error:+.4}"
+        );
+        // Behind this ramp the Elmore delay is the closer estimate of the two.
+        assert!(
+            elmore > wire.simulated_delay,
+            "{load}: {elmore} against {}",
+            wire.simulated_delay
+        );
+    }
+    Ok(())
+}
+
+/// [`SIMULATED`] behind the slews the drivers have under the ramp model.
+const SIMULATED_BEHIND_RAMP_MODEL: [Simulated; 5] = [
+    ("ck", "ff1/CK", 5.9044, 18.8306),
+    ("ck", "ff2/CK", 9.1675, 20.1809),
+    ("tap", "u1/A", 7.2146, 20.0575),
+    ("tap", "tap", 10.8755, 22.054),
+    ("n1", "ff2/D", 7.19, 17.8846),
+];
+
+/// The widest error the test allows between the ramp model and the simulated
+/// response to the ramp, over the five loads. With ngspice-47 the delay is
+/// 0.2 % low to 1.1 % high and the slew 1.1 % low to 1.3 % high.
+const RAMP_DELAY_ERROR: f64 = 0.02;
+const RAMP_SLEW_ERROR: f64 = 0.02;
+
+/// The wire delay and the slew at each receiver of an annotated net under the
+/// ramp model, in ps, as `fixtures/rc_pipeline/README.md` derives them.
+const RAMP_WIRES: [(&str, f64, f64); 5] = [
+    ("ff1/CK", 5.9688, 18.9309),
+    ("ff2/CK", 9.1506, 20.0248),
+    ("u1/A", 7.2848, 20.3257),
+    ("tap", 10.8584, 21.8176),
+    ("ff2/D", 7.1901, 17.8459),
+];
+
+#[test]
+fn rc_pipeline_under_the_ramp_model_matches_its_hand_derivation() -> R<()> {
+    let (result, report) = rc_pipeline_with(sta::WireModel::TwoMomentRamp)?;
+    report.validate()?;
+    assert_eq!(result.paths.len(), 8, "one path per endpoint and analysis");
+    let mut met = std::collections::BTreeSet::new();
+    for path in &report.paths {
+        for (pin, delay, slew) in RAMP_WIRES {
+            for point in points(path, pin) {
+                near(point.delay_ps, delay, pin);
+                near(point.slew_ps.unwrap(), slew, pin);
+                met.insert(pin);
+            }
+        }
+    }
+    assert_eq!(met.len(), RAMP_WIRES.len(), "{met:?}");
+
+    for (endpoint, analysis, arrival, required, slack) in [
+        ("dout", Analysis::Max, 71.8581, 75.0, 3.1419),
+        ("dout", Analysis::Min, 68.8581, -2.0, 70.8581),
+        ("tap", Analysis::Max, 77.7064, 75.0, -2.7064),
+        ("tap", Analysis::Min, 74.7064, -2.0, 76.7064),
+        ("ff1/D", Analysis::Max, 40.0, 97.4688, 57.4688),
+        ("ff1/D", Analysis::Min, 40.0, 35.4688, 4.5312),
+        ("ff2/D", Analysis::Max, 110.4533, 101.1892, -9.2641),
+        ("ff2/D", Analysis::Min, 105.4207, 37.4352, 67.9855),
+    ] {
+        let path = path(&report, endpoint, analysis);
+        near(path.arrival_ps, arrival, endpoint);
+        near(path.required_ps, required, endpoint);
+        near(path.slack_ps, slack, endpoint);
+    }
+    near(report.worst_negative_slack_ps, -9.2641, "WNS");
+    near(report.total_negative_slack_ps, -11.9705, "TNS");
+    Ok(())
+}
+
+/// The differences of the ramp model against `dmp_ceff_elmore` (OpenSTA
+/// 3.1.0), as [`TwoMomentRecorded`] holds them.
+///
+/// The wires are near: the oracle's delays at the five receivers are within
+/// 0.6 ps of the model's, 0.03 ps at `ff1/CK`. The arrivals are not: the
+/// oracle switches a driver sooner than its table gives at the total
+/// capacitance of the net, which this model does not do. Under the step model
+/// its shorter wires offset part of that. So every arrival behind a driver
+/// with an annotated net is earlier in the oracle, by 0.91 to 3.67 ps, and
+/// the worst slack is 1.505 ps apart, against 0.7161 ps under the step model
+/// and 0.3759 ps under the Elmore model.
+const RAMP_RECORDED: [TwoMomentRecorded; 8] = [
+    ("dout", Analysis::Min, -0.9113, 0.0, -0.9113),
+    ("dout", Analysis::Max, -0.9113, 0.0, 0.9113),
+    ("ff1/D", Analysis::Min, 0.0, -1.2729, 1.2729),
+    ("ff1/D", Analysis::Max, 0.0, -1.2729, -1.2729),
+    ("ff2/D", Analysis::Min, -3.5078, -1.4803, -2.0275),
+    ("ff2/D", Analysis::Max, -3.6672, -2.1622, 1.505),
+    ("tap", Analysis::Min, -3.4713, 0.0, -3.4713),
+    ("tap", Analysis::Max, -3.4713, 0.0, 3.4713),
+];
+
+#[test]
+fn the_ramp_model_differs_from_the_default_oracle_report_by_the_recorded_amounts() -> R<()> {
+    let (_, native) = rc_pipeline_with(sta::WireModel::TwoMomentRamp)?;
+    let oracle = oracle("dmp_ceff_elmore")?;
+    let actual = differences(&native, &oracle);
+    assert_eq!(actual.len(), RAMP_RECORDED.len());
+    for ((endpoint, analysis, arrival, required, slack), (at, under, a, r, s)) in
+        actual.into_iter().zip(RAMP_RECORDED)
+    {
+        assert_eq!((endpoint, analysis), (at, under));
+        let what = format!("{endpoint} {analysis}");
+        near(arrival, a, &what);
+        near(required, r, &what);
+        near(slack, s, &what);
+    }
+    // The wire delays alone.
+    for (pin, delay, _) in RAMP_WIRES {
+        let theirs = oracle
+            .paths
+            .iter()
+            .flat_map(|path| points(path, pin))
+            .next()
+            .ok_or_else(|| format!("no point {pin}"))?
+            .delay_ps;
+        assert!((theirs - delay).abs() < 0.6, "{pin}: {theirs} and {delay}");
+    }
+    Ok(())
+}
+
+#[test]
+fn ngspice_agrees_with_the_ramp_model_on_the_wires_of_rc_pipeline() -> R<()> {
+    // Reproduce with `cargo test -p chronos-harness --test spef_sta ngspice -- --nocapture`.
+    let (_, native) = rc_pipeline_with(sta::WireModel::TwoMomentRamp)?;
+    let Some(wires) = simulate(&native, &SIMULATED_BEHIND_RAMP_MODEL)? else {
+        return Ok(());
+    };
+    for wire in wires {
+        let load = wire.load;
+        let delay_error = wire.delay / wire.simulated_delay - 1.0;
+        let slew_error = wire.slew / wire.simulated_slew - 1.0;
+        assert!(
+            delay_error.abs() <= RAMP_DELAY_ERROR,
+            "{} to {load}: delay error {delay_error:+.4}",
+            wire.net
+        );
+        assert!(
+            slew_error.abs() <= RAMP_SLEW_ERROR,
+            "{load}: slew error {slew_error:+.4}"
+        );
+        // Negative control: the response to a step, the delay of the step
+        // model, does not pass behind the same ramp.
+        let (_, step_delay, _) = TWO_MOMENT_WIRES
+            .iter()
+            .find(|&&(pin, _, _)| pin == load)
+            .unwrap();
+        let step_error = step_delay / wire.simulated_delay - 1.0;
+        assert!(
+            step_error.abs() > RAMP_DELAY_ERROR,
+            "{load}: the step response passes, {step_error:+.4}"
+        );
+    }
     Ok(())
 }

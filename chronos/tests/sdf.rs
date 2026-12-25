@@ -899,7 +899,7 @@ fn an_ideal_clock_network_states_the_delays_the_analysis_ignores() {
             (
                 netlist.name(wire.driver),
                 netlist.name(wire.load),
-                wire.delay,
+                wire.rise.max.unwrap(),
             )
         })
         .collect();
@@ -1145,7 +1145,14 @@ fn an_entry_that_does_not_fit_the_netlist_is_refused() {
             net,
             driver,
             load,
-            delay: 1.0,
+            rise: MinMax {
+                min: Some(1.0),
+                max: Some(1.0),
+            },
+            fall: MinMax {
+                min: Some(1.0),
+                max: Some(1.0),
+            },
         }],
     };
     let (a, b) = (Terminal::Port(NetId(0)), Terminal::Port(NetId(1)));

@@ -1147,3 +1147,237 @@ fn ngspice_step_responses_stay_within_the_stated_bounds() {
         }
     }
 }
+
+// The voltage of a single RC section of time constant 1 behind a linear ramp
+// from 0 to 1 in the time `ramp`, in closed form.
+fn section_voltage(t: f64, ramp: f64) -> f64 {
+    if ramp == 0. {
+        -(-t).exp_m1()
+    } else if t <= ramp {
+        (t + (-t).exp_m1()) / ramp
+    } else {
+        1. + (-(t - ramp)).exp() * (-ramp).exp_m1() / ramp
+    }
+}
+
+// When that voltage crosses `level`, by bisection.
+fn section_crossing(level: f64, ramp: f64) -> f64 {
+    let (mut low, mut high) = (0., ramp + 50.);
+    for _ in 0..200 {
+        let middle = 0.5 * (low + high);
+        if section_voltage(middle, ramp) < level {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    0.5 * (low + high)
+}
+
+fn single_section() -> TreeDelay {
+    let net = &parse(&net_text(&ladder(1, &[1]))).unwrap().nets[0];
+    net.two_moment_delays_ps(|_| 0.).unwrap()["n1"]
+}
+
+#[test]
+fn a_single_section_behind_a_ramp_is_its_closed_form() {
+    let section = single_section();
+    // 1 kΩ and 10 fF.
+    let tau = 10.;
+    let close = |actual: f64, expected: f64, what: &str| {
+        assert!(
+            (actual / expected - 1.).abs() < 1e-9,
+            "{what}: {actual} against {expected}"
+        );
+    };
+    let mut ramps: Vec<f64> = (0..=80)
+        .map(|step| 0.01 * 10_f64.powf(f64::from(step) / 20.))
+        .collect();
+    ramps.extend([0.5, 1., 1.6, 3.]);
+    for ramp in ramps {
+        for (lower, upper) in [(0.1, 0.9), (0.2, 0.8), (0.3, 0.8), (0.05, 0.45)] {
+            let response = section.ramp_response(ramp * tau, lower, upper).unwrap();
+            let delay = section_crossing(0.5, ramp) - ramp / 2.;
+            let transition = section_crossing(upper, ramp) - section_crossing(lower, ramp);
+            let what = format!("ramp {ramp} tau, {lower} to {upper}");
+            close(response.delay_ps, delay * tau, &what);
+            close(response.transition_ps, transition * tau, &what);
+        }
+    }
+    // The value at one time constant.
+    let response = section.ramp_response(tau, 0.1, 0.9).unwrap();
+    assert!((response.delay_ps / tau - 0.7345).abs() < 5e-5);
+}
+
+#[test]
+fn a_ramp_response_goes_from_the_step_estimates_to_the_elmore_delay() {
+    let net = &parse(&net_text(&branched())).unwrap().nets[0];
+    for load in net.two_moment_delays_ps(|_| 0.).unwrap().values() {
+        // A ramp of no length is the step model: 10–90 % is its slew, and any
+        // other pair of levels is that of one section with that slew.
+        let step = load.ramp_response(0., 0.1, 0.9).unwrap();
+        assert_eq!(step.delay_ps, load.delay_ps);
+        assert!((step.transition_ps / load.slew_ps - 1.).abs() < 1e-12);
+        let narrow = load.ramp_response(0., 0.2, 0.8).unwrap();
+        assert!((narrow.transition_ps / load.slew_ps - 4_f64.ln() / LN_9).abs() < 1e-12);
+        let short = load.ramp_response(1e-9, 0.1, 0.9).unwrap();
+        assert!((short.delay_ps / step.delay_ps - 1.).abs() < 1e-9);
+        assert!((short.transition_ps / step.transition_ps - 1.).abs() < 1e-9);
+
+        let mut before = step.delay_ps;
+        for ramp in [0.1, 1., 10., 100., 1e3, 1e4] {
+            let delay = load.ramp_response(ramp, 0.2, 0.8).unwrap().delay_ps;
+            assert!(
+                delay >= before && delay <= load.elmore_ps,
+                "{ramp}: {delay}"
+            );
+            before = delay;
+        }
+        for ramp in [1e9, 1e300, f64::MAX] {
+            let slow = load.ramp_response(ramp, 0.2, 0.8).unwrap();
+            assert!((slow.delay_ps / load.elmore_ps - 1.).abs() < 1e-6);
+            assert!((slow.transition_ps / (0.6 * ramp) - 1.).abs() < 1e-6);
+        }
+    }
+
+    // Without a time constant the driver's edge arrives as it is.
+    let none = TreeDelay {
+        elmore_ps: 0.,
+        delay_ps: 0.,
+        slew_ps: 0.,
+    };
+    for ramp in [0., 5.] {
+        let response = none.ramp_response(ramp, 0.2, 0.8).unwrap();
+        assert_eq!(response.delay_ps, 0.);
+        assert!((response.transition_ps - 0.6 * ramp).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn a_ramp_response_refuses_what_is_no_ramp_and_no_pair_of_levels() {
+    let section = single_section();
+    for (ramp, lower, upper) in [
+        (-1., 0.2, 0.8),
+        (f64::NAN, 0.2, 0.8),
+        (f64::INFINITY, 0.2, 0.8),
+        (1., 0., 0.8),
+        (1., 0.2, 1.),
+        (1., 0.8, 0.2),
+        (1., 0.5, 0.5),
+        (1., f64::NAN, 0.8),
+    ] {
+        assert_eq!(section.ramp_response(ramp, lower, upper), None);
+    }
+}
+
+// A trunk of two 800 Ω sections, then a stub of 100 Ω and a branch of two
+// 200 Ω sections. `n1` is on the trunk next to the driver, `n3` ends the stub
+// and `n5` the branch.
+fn trunk_dominated() -> Circuit {
+    Circuit {
+        parent: vec![0, 0, 1, 2, 2, 4],
+        resistor: vec![0., 800., 800., 100., 200., 200.],
+        cap: vec![0., 5., 5., 3., 5., 8.],
+        coupling: vec![],
+        pin: vec![0.; 6],
+        loads: vec![1, 3, 5],
+    }
+}
+
+// The deck of `circuit` behind a ramp of `ramp_ps` over the whole swing, with
+// the delay and the 20–80 % transition of each load.
+fn ramp_deck(circuit: &Circuit, ramp_ps: f64, elmore_ps: f64) -> String {
+    let stop = ramp_ps + 10. * elmore_ps;
+    let step = stop / 40_000.;
+    let mut text = format!("* ramp\nVramp src 0 PWL(0 0 {ramp_ps}p 1 {stop}p 1)\n");
+    for k in 1..circuit.parent.len() {
+        let from = if circuit.parent[k] == 0 {
+            "src".to_owned()
+        } else {
+            format!("n{}", circuit.parent[k])
+        };
+        text.push_str(&format!("R{k} {from} n{k} {}\n", circuit.resistor[k]));
+        text.push_str(&format!("C{k} n{k} 0 {}f\n", circuit.cap[k]));
+    }
+    text.push_str(".option reltol=1e-7 abstol=1e-22 vntol=1e-12 chgtol=1e-28\n");
+    text.push_str(&format!(".tran {step}p {stop}p\n"));
+    for k in &circuit.loads {
+        text.push_str(&format!(
+            ".meas tran d{k} TRIG v(src) VAL=0.5 RISE=1 TARG v(n{k}) VAL=0.5 RISE=1\n\
+             .meas tran s{k} TRIG v(n{k}) VAL=0.2 RISE=1 TARG v(n{k}) VAL=0.8 RISE=1\n"
+        ));
+    }
+    text.push_str(".end\n");
+    text
+}
+
+// The widest delay and transition errors of the ramp model at the loads of
+// `trunk_dominated`, at the end of the stub and of the branch and on the trunk.
+const RAMP_END_DELAY_BOUND: f64 = 0.01;
+const RAMP_END_SLEW_BOUND: f64 = 0.01;
+const RAMP_NEAR_DELAY_BOUND: f64 = 0.65;
+const RAMP_NEAR_SLEW_BOUND: f64 = 0.30;
+
+#[test]
+fn ngspice_ramp_responses_of_a_trunk_dominated_tree_stay_within_the_stated_bounds() {
+    let caller = std::env::current_dir().unwrap();
+    let Some((ngspice, version)) =
+        std::env::var_os("PATH").and_then(|path| ngspice_on_path(&caller, &path))
+    else {
+        println!("skipping: ngspice is not on PATH, so the ramp estimates were not compared with a simulation");
+        return;
+    };
+    let dir = ScratchDir::new_in(&std::env::temp_dir());
+    let banner = String::from_utf8_lossy(&version.stdout);
+    println!(
+        "{}",
+        banner
+            .lines()
+            .find(|line| line.contains("ngspice-"))
+            .unwrap_or("ngspice")
+    );
+    let circuit = trunk_dominated();
+    let net = &parse(&net_text(&circuit)).unwrap().nets[0];
+    let delays = net.two_moment_delays_ps(pin_caps(&circuit)).unwrap();
+    let elmore = delays["n5"].elmore_ps;
+    for (index, ratio) in [0.3, 1., 3.].into_iter().enumerate() {
+        let ramp = ratio * elmore;
+        let output = run_ngspice(
+            &ngspice,
+            &dir.0,
+            &format!("ramp{index}.cir"),
+            &ramp_deck(&circuit, ramp, elmore),
+        );
+        for k in &circuit.loads {
+            let load = &delays[&format!("n{k}")];
+            let model = load.ramp_response(ramp, 0.2, 0.8).unwrap();
+            let sim_delay = measurement(&output, &format!("d{k}")) * 1e12;
+            let sim_slew = measurement(&output, &format!("s{k}")) * 1e12;
+            let delay_error = model.delay_ps / sim_delay - 1.;
+            let slew_error = model.transition_ps / sim_slew - 1.;
+            println!(
+                "ramp {ramp:.4} ps, n{k}: delay {:.4} ps against {sim_delay:.4} ps ({:+.2} %), \
+                 step {:.4}, Elmore {:.4}; slew {:.4} ps against {sim_slew:.4} ps ({:+.2} %)",
+                model.delay_ps,
+                100. * delay_error,
+                load.delay_ps,
+                load.elmore_ps,
+                model.transition_ps,
+                100. * slew_error
+            );
+            let (delay_bound, slew_bound) = if *k == 1 {
+                (RAMP_NEAR_DELAY_BOUND, RAMP_NEAR_SLEW_BOUND)
+            } else {
+                (RAMP_END_DELAY_BOUND, RAMP_END_SLEW_BOUND)
+            };
+            assert!(
+                delay_error.abs() <= delay_bound,
+                "n{k}: delay error {delay_error:+.4}"
+            );
+            assert!(
+                slew_error.abs() <= slew_bound,
+                "n{k}: slew error {slew_error:+.4}"
+            );
+        }
+    }
+}

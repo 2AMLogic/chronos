@@ -110,6 +110,14 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    % above them, so the default stays Elmore
    ([`fixtures/rc_pipeline/README.md`](fixtures/rc_pipeline/README.md#the-two-moment-wire-model)).
 
+   `WireModel::TwoMomentRamp` meets the two moments with the ramp of the
+   driver (#114). On the five wires of `rc_pipeline` it is within 1.1 % of
+   ngspice-47 in delay and 1.3 % in slew. It is not the default: at the first
+   node of a tree with a dominating trunk it is up to 63 % high, and its
+   arrivals are up to 3.6672 ps from the default OpenSTA report, which loads a
+   driver with less than the whole net
+   ([`fixtures/rc_pipeline/README.md`](fixtures/rc_pipeline/README.md#the-ramp-model)).
+
    `chronos::sdf` writes the delays and the checks of an analysis as an SDF 3.0
    file (#104). The analysis returns them as `TimingResult::annotations` in
    [`chronos/src/sta.rs`](chronos/src/sta.rs), which state every arc delay,
@@ -130,14 +138,15 @@ Also true on `main`:
 - The licence gate (cargo-deny, copyleft-notice scan, spec-route path check)
   runs in CI (#1, #11). No specification has been written under the spec
   route: [`docs/specs/`](docs/specs/README.md) holds only its README.
-- CI does not install OpenSTA or ngspice. The live-oracle test and the two
-  ngspice tests, the step responses and the ramp-driven wires, skip there. CI compares against the captured reports
+- CI does not install OpenSTA or ngspice. The live-oracle test and the
+  ngspice tests, of step responses and of ramp-driven wires, skip there. CI compares against the captured reports
   ([`chronos-harness/tests/data/opensta/`](chronos-harness/tests/data/opensta/README.md)).
 - No speed claim has been made. The accuracy comparisons above cover
   `rc_pipeline` against OpenSTA (#90), two-moment delay and slew against
   ngspice step responses (#91), and the two-moment wire model on
   `rc_pipeline` against OpenSTA and against ngspice driven by the driver's
-  ramp (#103) ([`CLAUDE.md`](CLAUDE.md), "No unmeasured performance claims").
+  ramp (#103), and the ramp wire model against both and on a trunk-dominated
+  tree (#114) ([`CLAUDE.md`](CLAUDE.md), "No unmeasured performance claims").
 
 ## Now
 
@@ -152,11 +161,10 @@ The remaining work on plan steps already begun is listed in plan order.
 
 The rest of plan step 5, each with a differential comparison:
 
-- Model the effective capacitance a driver sees, and the response of a wire
-  to the ramp of its driver rather than to an ideal step. Both separate the
-  two-moment wire model of #103 from the default OpenSTA calculator on
-  `rc_pipeline`, and the second keeps its wire delay 20 to 29 % below ngspice
-  behind the ramp of the fixture's drivers.
+- Model the effective capacitance a driver sees. It is what separates the
+  arrivals of the ramp wire model (#114) from the default OpenSTA calculator
+  on `rc_pipeline`, and the choice of the default wire model is worth weighing
+  again with it.
 
 ## Later
 

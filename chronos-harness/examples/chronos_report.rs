@@ -11,7 +11,7 @@
 //! so its report cannot be that golden report. `tests/golden.rs` checks the
 //! file against the numbers derived by hand in the fixture's `README.md`.
 //!
-//! `--wire-model` is `elmore`, the default, or `two-moment`
+//! `--wire-model` is `elmore`, the default, `two-moment` or `two-moment-ramp`
 //! (`chronos::sta::WireModel`), and matters to a fixture with parasitics
 //! alone. The slews are those of the fixture library, between its own
 //! thresholds.
@@ -31,8 +31,11 @@ fn main() -> ExitCode {
             let wire_model = match model.as_str() {
                 "elmore" => WireModel::Elmore,
                 "two-moment" => WireModel::TwoMoment,
+                "two-moment-ramp" => WireModel::TwoMomentRamp,
                 _ => {
-                    eprintln!("unknown wire model {model:?}: elmore or two-moment");
+                    eprintln!(
+                        "unknown wire model {model:?}: elmore, two-moment or two-moment-ramp"
+                    );
                     return ExitCode::from(2);
                 }
             };
