@@ -253,12 +253,27 @@ fn conversion_checks_clock_references_after_edits_to_the_model() {
 }
 
 #[test]
-fn a_delay_bound_is_still_refused_with_its_command() {
-    for (command, value) in [("set_min_delay", "0"), ("set_max_delay", "10")] {
-        assert_eq!(
-            convert(&format!("{command} {value} -to [get_ports b]")),
-            Err(Error::TimingException { command })
-        );
+fn a_bound_alone_times_only_its_analysis_and_matching_path() {
+    let library = stdcells();
+    let design = parse_design(DESIGN).unwrap();
+    let netlist = link(&design.modules[0], &library).unwrap();
+    for (command, analysis, value) in [
+        ("set_min_delay", Analysis::Min, 0.0),
+        ("set_max_delay", Analysis::Max, 10.0),
+    ] {
+        let source = format!("{command} {value} -from [get_ports a] -to [get_ports b]");
+        let parsed = sdc::parse(&source, &netlist, &library).unwrap();
+        let timing = TimingConstraints::try_from(&parsed).unwrap();
+        assert_eq!(timing.exceptions, parsed.exceptions);
+        let result = analyze(&netlist, &timing).unwrap();
+        assert!(result.unmatched.is_empty());
+        assert_eq!(result.paths.len(), 1);
+        let path = &result.paths[0];
+        assert_eq!(path.analysis, analysis);
+        assert!(path.clock.is_empty());
+        assert_eq!(path.startpoint, "a");
+        assert_eq!(path.endpoint, "b");
+        assert_eq!(path.required, value);
     }
 }
 

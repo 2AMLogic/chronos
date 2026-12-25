@@ -1,0 +1,30 @@
+CHRONOS_DESIGN	reg_to_reg
+Clock                   Period          Waveform
+----------------------------------------------------
+Startpoint: ff1 (rising edge-triggered flip-flop)
+Endpoint: ff2 (rising edge-triggered flip-flop)
+Path Group: path delay
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                   14.7500    0.0000    0.0000 ^ ff1/CK (DFF)
+     1    2.0000   13.9500   27.6250   27.6250 v ff1/Q (DFF)
+                                                 q1 (net)
+                   13.9500    0.0000   27.6250 v u1/A (INV)
+     1    2.0000   13.7900   27.1800   54.8050 ^ u1/ZN (INV)
+                                                 n1 (net)
+                   13.7900    0.0000   54.8050 ^ ubuf/A (BUF)
+     1    2.0000   13.7580   19.3370   74.1420 ^ ubuf/Z (BUF)
+                                                 n2 (net)
+                   13.7580    0.0000   74.1420 ^ ff2/D (DFF)
+                                       74.1420   data arrival time
+
+                             60.0000   60.0000   max_delay
+                            -11.4395   48.5605   library setup time
+                                       48.5605   data required time
+-------------------------------------------------------------------------------------
+                                       48.5605   data required time
+                                      -74.1420   data arrival time
+-------------------------------------------------------------------------------------
+                                      -25.5815   slack (VIOLATED)

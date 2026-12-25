@@ -12,8 +12,8 @@
 //! of a netlist under parsed SDC or programmatic constraints, with
 //! register-to-register setup and hold checks and with the recovery and
 //! removal checks of asynchronous resets, on ideal or propagated clocks, and
-//! with the `set_false_path` and `set_multicycle_path` timing exceptions.
-//! The `set_max_delay` and `set_min_delay` bounds are not analyzed. The
+//! with `set_false_path`, `set_multicycle_path`, `set_max_delay` and
+//! `set_min_delay` timing exceptions. The
 //! analysis matches the five fixtures without parasitics (`inv_chain`,
 //! `comb_mux_adder`, `reg_to_reg`, `async_reset`, `false_reconverge`).
 //! With a SPEF file it takes the net load and, by default, the Elmore wire
