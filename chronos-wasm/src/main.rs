@@ -696,45 +696,43 @@ fn format_response(
         vertex_by_pin: &vertex_by_pin,
     };
 
-    // Compute critical path stage metrics.
-    let (crit_data_delay, crit_arrival, crit_required, crit_wire_delay, crit_cell_delay) =
-        if let Some(cp) = critical {
-            let split = launch_split_index(cp, graph, netlist, &vertex_by_pin);
+    // Split and stage each path once; the summary and `paths` array both read this.
+    let staged: Vec<(Vec<EnrichedStage>, f64, f64, f64)> = paths
+        .iter()
+        .map(|p| {
+            let split = launch_split_index(p, graph, netlist, &vertex_by_pin);
             let launch_time = match split {
-                Some(idx) => cp.points[idx].arrival,
-                None => cp.points.first().map_or(0.0, |pt| pt.arrival),
+                Some(s) => p.points[s].arrival,
+                None => p.points.first().map_or(0.0, |pt| pt.arrival),
             };
-            let (stages, wire_ps, cell_ps) = enrich_points(
-                &cp.points,
+            let (stages, total_wire, total_cell) = enrich_points(
+                &p.points,
                 TraceSpec {
-                    analysis: cp.analysis,
-                    path_slack: Some(cp.slack),
+                    analysis: p.analysis,
+                    path_slack: Some(p.slack),
                     launch_clock_idx: split,
                     is_capture: false,
                 },
                 &ctx,
             );
-            let data_wire: f64 = stages
+            (stages, total_wire, total_cell, launch_time)
+        })
+        .collect();
+
+    // Critical path summary: its delays count the `data` stages only.
+    let crit_staged = staged.first();
+    let crit_data_delay = critical
+        .zip(crit_staged)
+        .map(|(cp, (.., launch_time))| cp.arrival - launch_time);
+    let data_sum = |delay: fn(&EnrichedStage) -> f64| {
+        crit_staged.map(|(stages, ..)| {
+            stages
                 .iter()
                 .filter(|s| s.segment == "data")
-                .map(|s| s.wire_delay_ps)
-                .sum();
-            let data_cell: f64 = stages
-                .iter()
-                .filter(|s| s.segment == "data")
-                .map(|s| s.cell_delay_ps)
-                .sum();
-            let _ = (wire_ps, cell_ps);
-            (
-                Some(cp.arrival - launch_time),
-                Some(cp.arrival),
-                Some(cp.required),
-                Some(data_wire),
-                Some(data_cell),
-            )
-        } else {
-            (None, None, None, None, None)
-        };
+                .map(delay)
+                .sum::<f64>()
+        })
+    };
 
     let topological_levels = graph
         .vertices
@@ -781,10 +779,10 @@ fn format_response(
     j.field_f64("tns_hold_ps", tns_hold);
     j.field_opt_f64("worst_hold_slack_ps", worst_hold_slack);
     j.field_opt_f64("critical_path_delay_ps", crit_data_delay);
-    j.field_opt_f64("critical_arrival_ps", crit_arrival);
-    j.field_opt_f64("critical_required_ps", crit_required);
-    j.field_opt_f64("critical_wire_delay_ps", crit_wire_delay);
-    j.field_opt_f64("critical_cell_delay_ps", crit_cell_delay);
+    j.field_opt_f64("critical_arrival_ps", critical.map(|cp| cp.arrival));
+    j.field_opt_f64("critical_required_ps", critical.map(|cp| cp.required));
+    j.field_opt_f64("critical_wire_delay_ps", data_sum(|s| s.wire_delay_ps));
+    j.field_opt_f64("critical_cell_delay_ps", data_sum(|s| s.cell_delay_ps));
     j.field_usize("topological_levels", topological_levels);
     j.field_usize("vertex_count", v_len);
     j.field_usize("edge_count", e_len);
@@ -840,22 +838,9 @@ fn format_response(
 
     j.key("paths");
     j.begin_arr();
-    for (idx, p) in paths.iter().enumerate() {
-        let split = launch_split_index(p, graph, netlist, &vertex_by_pin);
-        let launch_time = match split {
-            Some(s) => p.points[s].arrival,
-            None => p.points.first().map_or(0.0, |pt| pt.arrival),
-        };
-        let (stages, total_wire, total_cell) = enrich_points(
-            &p.points,
-            TraceSpec {
-                analysis: p.analysis,
-                path_slack: Some(p.slack),
-                launch_clock_idx: split,
-                is_capture: false,
-            },
-            &ctx,
-        );
+    for (idx, (p, (stages, total_wire, total_cell, launch_time))) in
+        paths.iter().zip(&staged).enumerate()
+    {
         let (capture_stages, _, _) = enrich_points(
             &p.capture_points,
             TraceSpec {
@@ -889,8 +874,8 @@ fn format_response(
         j.field_f64("required_ps", p.required);
         j.field_f64("capture_ps", p.capture);
         j.field_f64("data_delay_ps", p.arrival - launch_time);
-        j.field_f64("total_wire_delay_ps", total_wire);
-        j.field_f64("total_cell_delay_ps", total_cell);
+        j.field_f64("total_wire_delay_ps", *total_wire);
+        j.field_f64("total_cell_delay_ps", *total_cell);
 
         j.key("adjustments");
         j.begin_arr();
@@ -912,7 +897,7 @@ fn format_response(
 
         j.key("stages");
         j.begin_arr();
-        for s in &stages {
+        for s in stages {
             write_stage(&mut j, s);
         }
         j.end_arr();
