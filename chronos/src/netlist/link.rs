@@ -97,6 +97,19 @@ impl<'lib> Netlist<'lib> {
     pub fn name(&self, terminal: Terminal) -> String {
         name_of(&self.nets, &self.instances, terminal)
     }
+
+    /// How a terminal is named in a timing report: the port for a port bit,
+    /// `instance/pin` for an instance pin. A diagnostic writes
+    /// [`Netlist::name`], with a dot.
+    pub fn report_name(&self, terminal: Terminal) -> String {
+        match terminal {
+            Terminal::Port(net) => self.nets[net.0].name.clone(),
+            Terminal::Pin { instance, pin } => {
+                let instance = &self.instances[instance];
+                format!("{}/{}", instance.name, instance.pins[pin].pin.name)
+            }
+        }
+    }
 }
 
 /// An instance of the module resolved to a cell of the library.
