@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-25T05:46:03Z (snapshot; compare against live labels)_
+_Generated: 2026-12-25T08:30:25Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -33,7 +33,7 @@ Human-approved issues (`loom:issue`) ready for implementation — excluding held
 - **#112**: Evaluate set_max_delay and set_min_delay during STA
 - **#114**: Model a wire's response to its driver's ramp in the two-moment wire model
 - **#116**: Characterize combinational cells from SPICE into a Liberty file with NLDM delay and slew tables
-- **#118**: Build a fixture's OpenSTA run in one place instead of repeating the StaRun chain at each caller
+- **#133**: Stage the critical path once in chronos-wasm instead of enriching it again for the summary
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -46,19 +46,19 @@ _None._
 Issues currently being built (`loom:building`).
 
 - **#95**: Remove the graph argument of sta::analyze, which the analysis rebuilds on every call to check it
-- **#124**: Remove the ===TOP=== request section of chronos-wasm, which the workbench only ever sends empty
+- **#118**: Build a fixture's OpenSTA run in one place instead of repeating the StaRun chain at each caller
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-_None._
+- **#136**: refactor(harness): build a fixture's OpenSTA run in one place
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-_None._
+- **#138**: refactor(sta): build the timing graph inside the analysis — closes #95
 
 ## Proposed
 
@@ -72,7 +72,6 @@ Issues carrying `loom:curated`.
 ## Proposed (Architect / Hermit)
 
 - **#119**: Remove the power summary the WASM runner computes but the workbench no longer reads *(hermit)* *(held)*
-- **#130**: Name a report pin in one place instead of copying sta::pin_name into chronos-wasm *(hermit)*
 
 ## Epics
 
@@ -88,9 +87,9 @@ _None._
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 4 |
 | In Progress (`loom:building`) | 2 |
 | Held, no other bucket | 1 |
-| PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 0 |
+| PRs awaiting review | 1 |
+| Approved PRs awaiting merge | 1 |
 | Curated | 4 |
-| Architect / Hermit proposals | 2 |
+| Architect / Hermit proposals | 1 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
