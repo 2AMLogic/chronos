@@ -12,6 +12,12 @@ _None yet._
 
 ### 2026-12-25
 
+- **PR #137**: refactor(netlist): name a report pin in one place with Netlist::report_name
+- **PR #135**: refactor(harness): look a fixture up by name in chronos_harness::fixtures
+- **PR #132**: refactor(wasm): drop the ===TOP=== request section the workbench sends empty
+- **Issue #130** (closed): Name a report pin in one place instead of copying sta::pin_name into chronos-wasm
+- **Issue #134** (closed): Look a fixture up by name in chronos_harness::fixtures instead of repeating the search and error at each example
+- **Issue #124** (closed): Remove the ===TOP=== request section of chronos-wasm, which the workbench only ever sends empty
 - **PR #126**: Build the two-moment load delays in one place in spef
 - **PR #129**: Validate chronos-wasm test JSON with a serde_json dev-dependency
 - **PR #128**: Remove the SDC copy of the net-load calculation
