@@ -61,6 +61,22 @@ impl Moments {
     }
 }
 
+fn load_delays(tree: &Tree<'_>) -> Result<BTreeMap<String, TreeDelay>, TreeError> {
+    let moments = Moments::of(tree)?;
+    tree.loads()
+        .map(|(name, node)| {
+            Ok((
+                name.to_owned(),
+                TreeDelay::from_moments(
+                    name,
+                    moments.first_ps[node],
+                    moments.sqrt_second_ps[node],
+                )?,
+            ))
+        })
+        .collect()
+}
+
 impl Net {
     /// Delay and slew of the step response at each load connection, in ps,
     /// from the first two moments of the impulse response. The driver, the
@@ -145,20 +161,7 @@ impl Net {
         &self,
         extra_cap_ff: impl Fn(&Connection) -> f64,
     ) -> Result<BTreeMap<String, TreeDelay>, TreeError> {
-        let tree = Tree::build(self, &extra_cap_ff)?;
-        let moments = Moments::of(&tree)?;
-        tree.loads()
-            .map(|(name, node)| {
-                Ok((
-                    name.to_owned(),
-                    TreeDelay::from_moments(
-                        name,
-                        moments.first_ps[node],
-                        moments.sqrt_second_ps[node],
-                    )?,
-                ))
-            })
-            .collect()
+        load_delays(&Tree::build(self, &extra_cap_ff)?)
     }
 
     /// The two-moment estimates of [`Net::two_moment_delays_ps`] for the tree
@@ -175,19 +178,7 @@ impl Net {
         if driver.is_none() {
             return Ok(BTreeMap::new());
         }
-        let moments = Moments::of(&tree)?;
-        tree.loads()
-            .map(|(name, node)| {
-                Ok((
-                    name.to_owned(),
-                    TreeDelay::from_moments(
-                        name,
-                        moments.first_ps[node],
-                        moments.sqrt_second_ps[node],
-                    )?,
-                ))
-            })
-            .collect()
+        load_delays(&tree)
     }
 }
 
