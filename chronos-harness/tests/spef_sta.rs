@@ -514,12 +514,7 @@ fn the_live_oracle_reproduces_the_captured_reports_of_rc_pipeline() -> R<()> {
         return Ok(());
     };
     eprintln!("running oracle {}", sta.path().display());
-    let spef = RC_PIPELINE.spef().ok_or("the fixture has parasitics")?;
-    let run = StaRun::new(RC_PIPELINE.top())
-        .liberty(fixtures::cells())
-        .verilog(RC_PIPELINE.verilog())
-        .sdc(RC_PIPELINE.sdc())
-        .spef(spef);
+    let run = StaRun::of(&RC_PIPELINE);
     for calculator in ["lumped_cap", "dmp_ceff_elmore"] {
         let live = sta
             .report(&run.clone().delay_calculator(calculator))

@@ -48,6 +48,9 @@ fn main() -> ExitCode {
             names.push(arg);
         }
     }
+    if names.is_empty() {
+        names = fixtures::ALL.iter().map(|f| f.name.to_owned()).collect();
+    }
     let mut runs: Vec<(String, StaRun)> = Vec::new();
     for name in &names {
         if name.ends_with(".sdc") {
@@ -58,12 +61,7 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::from(2);
             };
-            let fixture = *fixture;
-            let run = StaRun::new(fixture.top())
-                .liberty(fixtures::cells())
-                .verilog(fixture.verilog())
-                .sdc(name);
-            runs.push((name.clone(), run));
+            runs.push((name.clone(), StaRun::of(fixture).sdc(name)));
             continue;
         }
         let Some(fixture) = fixtures::ALL.iter().find(|f| f.name == name.as_str()) else {
@@ -77,32 +75,8 @@ fn main() -> ExitCode {
             );
             return ExitCode::from(2);
         };
-        let mut run = StaRun::new(fixture.top())
-            .liberty(fixtures::cells())
-            .verilog(fixture.verilog())
-            .sdc(fixture.sdc());
-        if let Some(spef) = fixture.spef() {
-            run = run.spef(spef);
-        }
-        runs.push((fixture.name.to_owned(), run));
+        runs.push((fixture.name.to_owned(), StaRun::of(fixture)));
     }
-    let chosen: Vec<(String, StaRun)> = if runs.is_empty() {
-        fixtures::ALL
-            .iter()
-            .map(|fixture| {
-                let mut run = StaRun::new(fixture.top())
-                    .liberty(fixtures::cells())
-                    .verilog(fixture.verilog())
-                    .sdc(fixture.sdc());
-                if let Some(spef) = fixture.spef() {
-                    run = run.spef(spef);
-                }
-                (fixture.name.to_owned(), run)
-            })
-            .collect()
-    } else {
-        runs
-    };
     let sta = match OpenSta::discover() {
         Ok(sta) => sta,
         Err(error) => {
@@ -114,23 +88,15 @@ fn main() -> ExitCode {
         eprintln!("skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH");
         return ExitCode::SUCCESS;
     };
-    for (name, mut run) in chosen {
+    for (name, mut run) in runs {
         if let Some(calculator) = &delay_calculator {
             run = run.delay_calculator(calculator);
         }
         if let Some(path) = &write_sdf {
             // The oracle writes its file; what it prints is not captured.
             run = run.write_sdf(path).digits(6);
-            let status = sta.run_raw(&run).unwrap_or_else(|e| {
-                eprintln!("{name}: {e}");
-                std::process::exit(1);
-            });
-            if !status.success() {
-                return ExitCode::FAILURE;
-            }
-            continue;
         }
-        if raw {
+        if raw || write_sdf.is_some() {
             let status = sta.run_raw(&run).unwrap_or_else(|e| {
                 eprintln!("{name}: {e}");
                 std::process::exit(1);

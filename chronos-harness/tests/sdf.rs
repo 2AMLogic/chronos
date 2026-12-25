@@ -36,17 +36,6 @@ fn golden(fixture: &Fixture) -> TimingReport {
     report
 }
 
-fn fixture_run(fixture: &Fixture) -> StaRun {
-    let run = StaRun::new(fixture.top())
-        .liberty(fixtures::cells())
-        .verilog(fixture.verilog())
-        .sdc(fixture.sdc());
-    match fixture.spef() {
-        Some(spef) => run.spef(spef),
-        None => run,
-    }
-}
-
 fn data_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/opensta")
 }
@@ -350,7 +339,7 @@ fn the_live_oracle_writes_the_captured_sdf() {
     for fixture in fixtures::lumped() {
         let path = scratch.file(&format!("{}.sdf", fixture.name));
         let status = sta
-            .run_raw(&fixture_run(fixture).write_sdf(&path).digits(6))
+            .run_raw(&StaRun::of(fixture).write_sdf(&path).digits(6))
             .unwrap_or_else(|e| panic!("{}: {e}", fixture.name));
         assert!(status.success(), "{}", fixture.name);
         let live = std::fs::read_to_string(&path).unwrap();
@@ -380,7 +369,7 @@ fn the_oracle_reading_our_sdf_reports_the_golden_slacks() {
         let text = written(fixture);
         let path = scratch.file(&format!("{}.sdf", fixture.name));
         std::fs::write(&path, &text).unwrap();
-        let out = sta.report(&fixture_run(fixture).sdf(&path)).unwrap();
+        let out = sta.report(&StaRun::of(fixture).sdf(&path)).unwrap();
         assert!(out.errors.is_empty(), "{}: {:?}", fixture.name, out.errors);
         // The oracle does not round-trip a hold check whose two ends differ:
         // reading an SDF file it takes the max end, the one its own delay
@@ -388,7 +377,7 @@ fn the_oracle_reading_our_sdf_reports_the_golden_slacks() {
         // its reference is what the oracle reports from its own SDF file.
         let reference = if fixture.name == "false_reconverge" {
             let own = data_dir().join(format!("{}.sdf", fixture.name));
-            sta.report(&fixture_run(fixture).sdf(&own)).unwrap().report
+            sta.report(&StaRun::of(fixture).sdf(&own)).unwrap().report
         } else {
             golden(fixture)
         };
@@ -409,7 +398,7 @@ fn the_oracle_reading_our_sdf_reports_the_golden_slacks() {
     assert!(text.contains("(IOPATH A Z (50.000000::50.000000)"));
     let path = scratch.file("changed.sdf");
     std::fs::write(&path, &text).unwrap();
-    let out = sta.report(&fixture_run(fixture).sdf(&path)).unwrap();
+    let out = sta.report(&StaRun::of(fixture).sdf(&path)).unwrap();
     assert!(out.errors.is_empty(), "{:?}", out.errors);
     let diffs = compare(&out.report, &golden(fixture), tolerance);
     assert!(!diffs.is_empty(), "a changed delay must show");

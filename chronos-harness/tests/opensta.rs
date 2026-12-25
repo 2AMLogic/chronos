@@ -871,6 +871,33 @@ fn the_command_file_preserves_the_literal_module_name_and_clock_precision() {
 }
 
 #[test]
+fn the_run_of_a_fixture_takes_every_file_the_fixture_has() {
+    for fixture in fixtures::ALL {
+        let mut by_hand = StaRun::new(fixture.top())
+            .liberty(fixtures::cells())
+            .verilog(fixture.verilog())
+            .sdc(fixture.sdc());
+        if let Some(spef) = fixture.spef() {
+            by_hand = by_hand.spef(spef);
+        }
+        assert_eq!(
+            StaRun::of(fixture).command_file(),
+            by_hand.command_file(),
+            "{}",
+            fixture.name
+        );
+    }
+
+    // Other constraints replace the fixture's own and keep its parasitics.
+    let tcl = StaRun::of(&fixtures::RC_PIPELINE)
+        .sdc("other.sdc")
+        .command_file();
+    assert!(tcl.lines().any(|line| line == r#"read_sdc "other.sdc""#));
+    assert_eq!(tcl.matches("read_sdc").count(), 1);
+    assert!(tcl.contains("read_spef"));
+}
+
+#[test]
 fn the_command_file_reads_parasitics_and_names_the_delay_calculator() {
     let plain = StaRun::new("inv_chain").sdc("constraints.sdc");
     let tcl = plain.command_file();
@@ -1346,10 +1373,7 @@ fn the_live_oracle_report_matches_the_golden_reports() {
     };
     eprintln!("running oracle {}", sta.path().display());
     for fixture in fixtures::lumped() {
-        let run = StaRun::new(fixture.top())
-            .liberty(fixtures::cells())
-            .verilog(fixture.verilog())
-            .sdc(fixture.sdc());
+        let run = StaRun::of(fixture);
         let out = sta
             .report(&run)
             .unwrap_or_else(|e| panic!("{}: {e}", fixture.name));
@@ -1396,13 +1420,6 @@ fn fixture_named(name: &str) -> &fixtures::Fixture {
     fixtures::ALL.iter().find(|f| f.name == name).unwrap()
 }
 
-fn fixture_run(fixture: &fixtures::Fixture, sdc: impl Into<PathBuf>) -> StaRun {
-    StaRun::new(fixture.top())
-        .liberty(fixtures::cells())
-        .verilog(fixture.verilog())
-        .sdc(sdc)
-}
-
 #[test]
 fn the_live_oracle_reads_generated_wide_and_error_named_clocks() {
     let Some(sta) = OpenSta::discover().unwrap() else {
@@ -1416,7 +1433,7 @@ fn the_live_oracle_reads_generated_wide_and_error_named_clocks() {
     // Seven decimals fill every field of a path row, so neighbours touch.
     for case in fixtures::lumped() {
         let out = sta
-            .report(&fixture_run(case, case.sdc()).digits(7))
+            .report(&StaRun::of(case).digits(7))
             .unwrap_or_else(|e| panic!("{} at seven decimals: {e}", case.name));
         assert!(out.errors.is_empty(), "{}: {:?}", case.name, out.errors);
         assert_eq!(out.report.time_digits, 7);
@@ -1438,7 +1455,7 @@ fn the_live_oracle_reads_generated_wide_and_error_named_clocks() {
                 1,
             ),
     );
-    let out = sta.report(&fixture_run(reg_to_reg, sdc)).unwrap();
+    let out = sta.report(&StaRun::of(reg_to_reg).sdc(sdc)).unwrap();
     assert!(out.errors.is_empty(), "{:?}", out.errors);
     let div2 = out
         .report
@@ -1461,7 +1478,7 @@ fn the_live_oracle_reads_generated_wide_and_error_named_clocks() {
             "-period 20000 -waveform {0 10000}",
         ),
     );
-    let out = sta.report(&fixture_run(inv_chain, sdc)).unwrap();
+    let out = sta.report(&StaRun::of(inv_chain).sdc(sdc)).unwrap();
     assert!(out.errors.is_empty(), "{:?}", out.errors);
     assert_eq!(
         (
@@ -1489,7 +1506,7 @@ fn the_live_oracle_reads_generated_wide_and_error_named_clocks() {
             .unwrap()
             .replace("vclk", "ErrorClk"),
     );
-    let out = sta.report(&fixture_run(inv_chain, sdc)).unwrap();
+    let out = sta.report(&StaRun::of(inv_chain).sdc(sdc)).unwrap();
     assert!(out.errors.is_empty(), "{:?}", out.errors);
     assert_eq!(
         out.report,
