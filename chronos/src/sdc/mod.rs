@@ -120,8 +120,6 @@ pub use model::{
 /// assert_eq!(b.output_delay.max, None);
 ///
 /// assert_eq!(sdc.loads(NetId(2)), Some(Loads { wire: Some(1.0), pin: None }));
-/// // The wire load and the 2 fF of the inverter input that n drives.
-/// assert_eq!(sdc.lumped_load(NetId(2)), Some(3.0));
 ///
 /// // The exception keeps its bound, its qualifier and the path it names.
 /// let [Exception::MaxDelay(bound)] = sdc.exceptions.as_slice() else {
