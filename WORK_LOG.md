@@ -10,6 +10,19 @@ _None yet._
 
 ## Entries
 
+### 2026-12-24
+
+- **PR #111**: refactor(harness): share one fixture load-and-analyse helper
+- **PR #108**: Apply set_false_path and set_multicycle_path during STA
+- **PR #109**: feat(sta): propagate two-moment wire delay and slew through STA
+- **PR #107**: feat(sta): time recovery and removal checks
+- **PR #106**: Write SDF 3.0 from a timing analysis
+- **Issue #110** (closed): Share one fixture load-and-analyse helper across the chronos-harness examples and tests
+- **Issue #102** (closed): Apply set_false_path and set_multicycle_path during STA
+- **Issue #103** (closed): Propagate two-moment wire delay and slew through STA
+- **Issue #101** (closed): Time recovery and removal checks in STA
+- **Issue #104** (closed): Write SDF from a timing analysis
+
 ### 2026-12-22
 
 - **PR #99**: refactor(sdc): match command flags where they are handled
