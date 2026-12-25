@@ -10,6 +10,21 @@ _None yet._
 
 ## Entries
 
+### 2026-12-25
+
+- **PR #126**: Build the two-moment load delays in one place in spef
+- **PR #129**: Validate chronos-wasm test JSON with a serde_json dev-dependency
+- **PR #128**: Remove the SDC copy of the net-load calculation
+- **PR #127**: Load the workbench presets and cell library from fixtures/
+- **PR #125**: Share the source-position helpers of the parser tests
+- **PR #121**: Bound the arrivals a vertex keeps under an analysis
+- **Issue #123** (closed): Build the two-moment load delays in one place in chronos::spef
+- **Issue #105** (closed): Replace the hand-written JSON validator in chronos-wasm tests with a serde_json dev-dependency
+- **Issue #89** (closed): Remove sdc::Constraints::lumped_load, a second net-load calculation the analysis does not use
+- **Issue #122** (closed): Load the workbench sample circuits from fixtures/ instead of keeping copies in workbench.js
+- **Issue #120** (closed): Share the source-position helpers of the chronos parser tests in one tests/common module
+- **Issue #113** (closed): Bound the arrivals a vertex keeps when timing exceptions multiply path states
+
 ### 2026-12-24
 
 - **PR #111**: refactor(harness): share one fixture load-and-analyse helper
