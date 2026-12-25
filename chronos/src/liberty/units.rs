@@ -388,13 +388,17 @@ fn digit_at(bytes: &[u8], at: usize) -> Option<u8> {
     }
 }
 
-/// `significand × 10^exponent`. While `significand` is below `2^53`, so that
-/// it is exact in `f64`, this is the correctly rounded value, as
-/// [`times_power_of_ten`] rounds once. `None` when the result is not finite or
-/// the exponent is out of reach.
+/// `significand × 10^exponent`. Keep all the digits until the decimal
+/// point has moved. `None` when the result is not finite or the exponent
+/// is out of reach.
 fn shift(significand: u64, exponent: i32) -> Option<f64> {
     if significand == 0 {
         return Some(0.0);
+    }
+    // A 17-digit table entry can lose a bit in the cast, before scaling.
+    // Let the decimal parser round once for these larger significands.
+    if significand > 1 << 53 && exponent.unsigned_abs() <= 308 {
+        return finite(format!("{significand}e{exponent}").parse().ok()?);
     }
     times_power_of_ten(significand as f64, exponent)
 }
@@ -671,6 +675,8 @@ mod tests {
             "123456.789",
             "0.123456789012345",
             "99999999999999.9",
+            // A measured transition printed with 17 significant digits.
+            "23.159100000000002",
         ] {
             texts.push(text.to_owned());
         }

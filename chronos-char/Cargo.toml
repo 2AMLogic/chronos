@@ -1,0 +1,12 @@
+[package]
+name = "chronos-char"
+description = "Combinational Liberty characterization for chronos using an external SPICE simulator."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+chronos = { path = "../chronos" }

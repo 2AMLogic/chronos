@@ -7,6 +7,13 @@ name = "chronos"
 version = "0.0.0"
 
 [[package]]
+name = "chronos-char"
+version = "0.0.0"
+dependencies = [
+ "chronos",
+]
+
+[[package]]
 name = "chronos-harness"
 version = "0.0.0"
 dependencies = [
