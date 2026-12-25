@@ -26,18 +26,8 @@ fn main() -> ExitCode {
         eprintln!("usage: chronos_sdf <fixture>");
         return ExitCode::from(2);
     };
-    let Some(fixture) = chronos_harness::fixtures::ALL
-        .iter()
-        .find(|f| f.name == name.as_str())
-    else {
-        eprintln!(
-            "unknown fixture; choose from: {}",
-            chronos_harness::fixtures::ALL
-                .iter()
-                .map(|f| f.name)
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+    let Some(fixture) = chronos_harness::fixtures::by_name(name) else {
+        eprintln!("{}", chronos_harness::fixtures::unknown_fixture());
         return ExitCode::from(2);
     };
     match sdf(fixture) {

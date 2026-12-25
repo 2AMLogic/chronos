@@ -64,15 +64,8 @@ fn main() -> ExitCode {
             runs.push((name.clone(), StaRun::of(fixture).sdc(name)));
             continue;
         }
-        let Some(fixture) = fixtures::ALL.iter().find(|f| f.name == name.as_str()) else {
-            eprintln!(
-                "unknown fixture; choose from: {}",
-                fixtures::ALL
-                    .iter()
-                    .map(|f| f.name)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
+        let Some(fixture) = fixtures::by_name(name) else {
+            eprintln!("{}", fixtures::unknown_fixture());
             return ExitCode::from(2);
         };
         runs.push((fixture.name.to_owned(), StaRun::of(fixture)));

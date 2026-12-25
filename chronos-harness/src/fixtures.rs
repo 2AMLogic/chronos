@@ -110,6 +110,18 @@ pub const RC_PIPELINE: Fixture = Fixture {
     parasitics: true,
 };
 
+/// The fixture of [`ALL`] called `name`.
+pub fn by_name(name: &str) -> Option<&'static Fixture> {
+    ALL.iter().find(|fixture| fixture.name == name)
+}
+
+/// The error for a name [`by_name`] does not find: it lists the names of
+/// [`ALL`].
+pub fn unknown_fixture() -> String {
+    let names: Vec<&str> = ALL.iter().map(|fixture| fixture.name).collect();
+    format!("unknown fixture; choose from: {}", names.join(", "))
+}
+
 /// The fixture an SDC file belongs to: the directory `path` is in, or is
 /// under when it is one of a fixture's subdirectories, that holds the Verilog
 /// module of its own name. `None` when no directory up from `path` does.
@@ -117,7 +129,7 @@ pub fn of_sdc(path: impl AsRef<Path>) -> Option<&'static Fixture> {
     let mut dir = path.as_ref().parent();
     while let Some(at) = dir {
         if let Some(name) = at.file_name().and_then(|name| name.to_str()) {
-            if let Some(fixture) = ALL.iter().find(|fixture| fixture.name == name) {
+            if let Some(fixture) = by_name(name) {
                 return Some(fixture);
             }
         }
