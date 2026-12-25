@@ -4,8 +4,8 @@ use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse as parse_design};
 use chronos::sdc;
 use chronos::sta::{
-    analyze, Analysis, ClockPropagation, InputConstraint, SdcConversionError as Error, StaError,
-    TimingConstraints, TimingResult,
+    analyze, Adjustment, Analysis, ClockPropagation, InputConstraint, SdcConversionError as Error,
+    StaError, TimingConstraints, TimingResult, Transition,
 };
 
 const DESIGN: &str = "module top(input a, input clk, output b);
@@ -275,6 +275,222 @@ fn a_bound_alone_times_only_its_analysis_and_matching_path() {
         assert_eq!(path.endpoint, "b");
         assert_eq!(path.required, value);
     }
+}
+
+fn time_design(verilog: &str, sdc: &str) -> TimingResult {
+    let library = stdcells();
+    let design = parse_design(verilog).unwrap();
+    let netlist = link(&design.modules[0], &library).unwrap();
+    let constraints = sdc::parse(sdc, &netlist, &library).unwrap();
+    analyze(
+        &netlist,
+        &TimingConstraints::try_from(&constraints).unwrap(),
+    )
+    .unwrap()
+}
+
+#[track_caller]
+fn slack<'a>(
+    result: &'a TimingResult,
+    endpoint: &str,
+    analysis: Analysis,
+    expected: f64,
+) -> &'a chronos::sta::Path {
+    let path = result
+        .paths
+        .iter()
+        .find(|path| path.endpoint == endpoint && path.analysis == analysis)
+        .unwrap_or_else(|| panic!("missing {analysis} path to {endpoint}"));
+    assert!(
+        (path.slack - expected).abs() < 1e-9,
+        "{analysis} slack at {endpoint}: expected {expected}, got {}",
+        path.slack
+    );
+    path
+}
+
+#[test]
+fn an_ideal_clock_inverter_adds_no_latency_to_either_side_of_a_bound() {
+    let verilog = include_str!("../../fixtures/reg_to_reg/reg_to_reg.v");
+    // OpenSTA 3.1.0 gives the same slack with set_clock_transition 20.
+    let sdc = include_str!("../../fixtures/reg_to_reg/exceptions/delay_register.sdc")
+        .replace("set_propagated_clock [get_clocks clk]", "")
+        .replace("-waveform {0 50}", "-waveform {0 37}");
+    for (buffer, inverter, launch_inverted) in [
+        (
+            "BUF ckbuf1 ( .A(clk),  .Z(clk1) );",
+            "INV ckbuf1 ( .A(clk),  .ZN(clk1) );",
+            true,
+        ),
+        (
+            "BUF ckbuf2 ( .A(clk),  .Z(clk2) );",
+            "INV ckbuf2 ( .A(clk),  .ZN(clk2) );",
+            false,
+        ),
+    ] {
+        assert!(verilog.contains(buffer));
+        let commands = if launch_inverted {
+            sdc.replace("-from [get_pins ff1/CK]", "-fall_from [get_clocks clk]")
+        } else {
+            sdc.replace("-to [get_pins ff2/D]", "-fall_to [get_clocks clk]")
+        };
+        let result = time_design(&verilog.replace(buffer, inverter), &commands);
+        assert!(result.unmatched.is_empty());
+        for (analysis, bound, expected) in [
+            (Analysis::Max, 60.0, -33.445),
+            (Analysis::Min, 30.0, 43.606),
+        ] {
+            let path = slack(&result, "ff2/D", analysis, expected);
+            assert_eq!(path.capture, 0.0);
+            let (points, pin, time) = if launch_inverted {
+                (&path.points, "ff1/CK", 0.0)
+            } else {
+                (&path.capture_points, "ff2/CK", bound)
+            };
+            assert_eq!(points[0].transition, Transition::Fall);
+            assert_eq!(points[0].arrival, time);
+            let clock_pin = points.iter().find(|point| point.pin == pin).unwrap();
+            assert_eq!(clock_pin.transition, Transition::Rise);
+            assert_eq!(clock_pin.arrival, time);
+            assert_eq!(clock_pin.slew, 20.0);
+        }
+    }
+}
+
+#[test]
+fn an_unrelated_clock_does_not_change_a_port_to_port_bound() {
+    let verilog = "module top (input a, input ck, output y);
+        INV u (.A(a), .ZN(y));
+        endmodule";
+    let bound = "set_max_delay 1 -from [get_ports a] -to [get_ports y]";
+    for clock in [
+        "",
+        "create_clock -name unrelated -period 100",
+        "create_clock -name unrelated -period 100 [get_ports ck]\n
+         set_input_transition 10 [get_ports ck]",
+    ] {
+        let result = time_design(verilog, &format!("{clock}\n{bound}"));
+        let path = slack(&result, "y", Analysis::Max, -19.0);
+        assert_eq!(result.paths.len(), 1);
+        assert!(path.clock.is_empty());
+        assert!(result.unmatched.is_empty());
+    }
+}
+
+#[test]
+fn a_default_input_start_requires_a_bound_even_at_a_clocked_output() {
+    let result = time_design(
+        "module top (input a, output y);
+         INV u (.A(a), .ZN(y));
+         endmodule",
+        "create_clock -name v -period 100
+         set_output_delay 5 -clock v [get_ports y]
+         set_max_delay 30 -from [get_ports a] -to [get_ports y]",
+    );
+    slack(&result, "y", Analysis::Max, 5.0);
+    assert_eq!(result.paths.len(), 1);
+    assert!(result.unmatched.is_empty());
+}
+
+const RECONVERGENT_CLOCKS: &str = "module top (input clka, input clkb, input s, input d, output q);
+    wire buffered, ck;
+    BUF clkbuf (.A(clka), .Z(buffered));
+    MUX2 mux (.A(buffered), .B(clkb), .S(s), .Z(ck));
+    DFF f (.CK(ck), .D(d), .Q(q));
+    endmodule";
+
+const CLOCK_A: &str = "create_clock -name A -period 100 [get_ports clka]
+    set_propagated_clock [get_clocks A]
+    set_input_transition 10 [get_ports {clka clkb d}]
+    set_input_delay 50 -clock A [get_ports d]";
+
+#[test]
+fn a_capture_clock_bound_can_make_the_later_clock_more_critical() {
+    let sdc = format!(
+        "{CLOCK_A}
+        create_clock -name B -period 100 [get_ports clkb]
+        set_propagated_clock [get_clocks B]
+        set_max_delay 1 -from [get_ports d] -to [get_clocks A]"
+    );
+    let result = time_design(RECONVERGENT_CLOCKS, &sdc);
+    // OpenSTA 3.1.0 also reports the ordinary setup to B at +61.55 ps.
+    // The worst check to this endpoint is the bound on A.
+    let setup = slack(&result, "f/D", Analysis::Max, -18.35);
+    assert_eq!(setup.clock, "A");
+    assert_eq!(setup.capture_points[0].pin, "clka");
+    assert_eq!(setup.adjustments[0], Adjustment::MaxDelay(1.0));
+    let hold = slack(&result, "f/D", Analysis::Min, 4.85);
+    assert_eq!(hold.clock, "A");
+    assert!(result.unmatched.is_empty());
+
+    let result = time_design(
+        RECONVERGENT_CLOCKS,
+        &format!("{sdc}\nset_min_delay 40 -from [get_ports d] -to [get_clocks B]"),
+    );
+    let hold = slack(&result, "f/D", Analysis::Min, -16.05);
+    assert_eq!(hold.clock, "B");
+    assert_eq!(hold.capture_points[0].pin, "clkb");
+    assert_eq!(hold.adjustments[0], Adjustment::MinDelay(40.0));
+    assert!(result.unmatched.is_empty());
+}
+
+#[test]
+fn a_data_arrival_cannot_hide_a_clock_at_a_capture_pin() {
+    let result = time_design(
+        RECONVERGENT_CLOCKS,
+        &format!(
+            "{CLOCK_A}
+            set_input_delay 0 -clock A [get_ports clkb]
+            set_false_path -from [get_ports clkb] -to [get_ports q]"
+        ),
+    );
+    for (analysis, expected) in [(Analysis::Max, 80.65), (Analysis::Min, 4.85)] {
+        let path = slack(&result, "f/D", analysis, expected);
+        assert_eq!(path.clock, "A");
+        assert_eq!(path.capture_points[0].pin, "clka");
+    }
+}
+
+const NAND: &str = "module top (input a, input b, output y);
+    NAND2 u (.A(a), .B(b), .ZN(y));
+    endmodule";
+
+#[test]
+fn a_later_unqualified_bound_preserves_an_edge_qualified_bound() {
+    let result = time_design(
+        NAND,
+        "set_max_delay 1 -rise_to [get_ports y]
+         set_max_delay 100 -to [get_ports y]",
+    );
+    let path = slack(&result, "y", Analysis::Max, -11.0);
+    assert_eq!(path.points.last().unwrap().transition, Transition::Rise);
+    assert_eq!(path.adjustments[0], Adjustment::MaxDelay(1.0));
+}
+
+#[test]
+fn a_later_bound_replaces_one_with_reordered_collection_members() {
+    let result = time_design(
+        NAND,
+        "set_max_delay 1 -from [get_ports {a b}] -to [get_ports y]
+         set_max_delay 100 -from [get_ports {b a}] -to [get_ports y]",
+    );
+    let path = slack(&result, "y", Analysis::Max, 88.0);
+    assert_eq!(path.adjustments[0], Adjustment::MaxDelay(100.0));
+}
+
+#[test]
+fn delay_bounds_with_reordered_through_stages_are_distinct() {
+    let result = time_design(
+        "module top (input a, output y);
+         wire n;
+         BUF u1 (.A(a), .Z(n));
+         BUF u2 (.A(n), .Z(y));
+         endmodule",
+        "set_max_delay 1 -through [get_cells {u1 u2}] -through [get_pins u2/A]
+         set_max_delay 100 -through [get_pins u2/A] -through [get_cells {u2 u1}]",
+    );
+    assert!(result.unmatched.is_empty());
+    slack(&result, "y", Analysis::Max, -31.5);
 }
 
 #[test]

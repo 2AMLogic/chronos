@@ -39,9 +39,9 @@
 //! for every exception, whether `-from` matched and how many `-through`
 //! stages have matched so far. With delay bounds, the phase of the
 //! launch edge is also part of the state. A later edge can launch a
-//! shorter path. Paths that differ in no state share an arrival. The transition at a pin is chosen over all of them alike, as the
-//! [module documentation](super) describes: a false path can set the
-//! transition the paths behind it are timed with.
+//! shorter path. Paths with the same state share an arrival. As the
+//! [module documentation](super) describes, the transition can come from a
+//! false path that shares the pin.
 //!
 //! An exception with `-from` and `n` stages puts the paths that reach a pin
 //! through `n + 2` states, and one without `-from` through `n + 1`. A vertex
@@ -75,10 +75,12 @@
 //! stage 4, a `-from` clock 2 and a `-to` clock 1, and the scores add up. So
 //! `-from` outranks `-to`, which outranks `-through`; a pin or a cell outranks
 //! a clock. Among equally specific commands on different objects, use the
-//! smallest maximum, largest minimum or smallest multiplier. Those that
-//! name the same objects are one
-//! exception, and the later command takes its place, a `-setup` command over
-//! one that names neither check.
+//! smallest maximum, largest minimum or smallest multiplier. A later delay
+//! bound replaces an earlier one with the same selectors, including their
+//! edge qualifiers. Collection members are compared as sets, with through
+//! stages compared in order. For multicycle paths on the same objects the
+//! later command takes precedence, with explicit `-setup` taking precedence
+//! over a command that names neither check.
 //!
 //! # Multicycle paths
 //!
@@ -101,6 +103,9 @@
 //! in [`TimingResult::unmatched`](super::TimingResult::unmatched), so that a
 //! mistyped name is seen.
 
+use std::collections::HashSet;
+use std::hash::Hash;
+
 use crate::liberty::Direction;
 use crate::netlist::{NetId, Netlist, Terminal};
 use crate::sdc::{Checks, Edge, Exception, Path, PathObjects, Reference, Selector};
@@ -109,22 +114,7 @@ use super::{Analysis, StaError, Transition};
 
 /// The state of the exceptions along a path, as a vertex keeps arrivals
 /// apart by it.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub(super) struct Tag {
-    selectors: u64,
-    /// When bounds are in use, paths launched at different phases can
-    /// trade places once the waveform phase is taken out of the arrival.
-    pub(super) phase: f64,
-}
-
-impl Tag {
-    pub(super) fn clock(phase: f64) -> Self {
-        Self {
-            selectors: 0,
-            phase,
-        }
-    }
-}
+pub(super) type Tag = u64;
 
 /// The score of a `-from` object: a pin, a port or a cell.
 const FROM_OBJECT: u32 = 15;
@@ -170,7 +160,7 @@ impl Entry<'_> {
         // An exception that takes no bits can sit just past the last one.
         let shifted = u32::try_from(self.offset)
             .ok()
-            .and_then(|offset| tag.selectors.checked_shr(offset))
+            .and_then(|offset| tag.checked_shr(offset))
             .unwrap_or(0);
         let raw = shifted & mask(self.bits);
         let from = usize::from(self.path.from.is_some());
@@ -217,14 +207,18 @@ impl<'a> Origin<'a> {
         }
     }
 
-    /// The start of a path a register launches: at its clock pin, by the
-    /// edge of the clock there.
-    pub(super) fn register(pin: Terminal, clock: Option<&'a str>, edge: Transition) -> Self {
+    /// The pin selector sees the register's clock pin edge. The clock
+    /// selector sees the source edge, whose polarity can differ.
+    pub(super) fn register(
+        pin: Terminal,
+        edge: Transition,
+        clock: Option<(&'a str, Transition)>,
+    ) -> Self {
         Self {
             pin,
-            clock,
+            clock: clock.map(|(name, _)| name),
             edge,
-            launch: edge,
+            launch: clock.map_or(edge, |(_, source_edge)| source_edge),
         }
     }
 }
@@ -385,10 +379,15 @@ impl<'a> Exceptions<'a> {
         Ok(Self { entries, stages })
     }
 
-    /// The state of the exceptions where a path starts at `origin`: whether
-    /// each `-from` has matched.
-    pub(super) fn at_start(&self, netlist: &Netlist<'_>, origin: &Origin<'_>, phase: f64) -> Tag {
-        let selectors = self
+    /// Match the start of a data path against its `-from` selectors and first
+    /// `-through` stages.
+    pub(super) fn at_start(
+        &self,
+        netlist: &Netlist<'_>,
+        vertex: usize,
+        origin: &Origin<'_>,
+    ) -> Tag {
+        let tag = self
             .entries
             .iter()
             .filter(|entry| {
@@ -400,7 +399,7 @@ impl<'a> Exceptions<'a> {
             })
             .map(|entry| 1 << entry.offset)
             .fold(0, |tag, bit| tag | bit);
-        Tag { selectors, phase }
+        self.advance(netlist, tag, vertex, origin.pin, origin.edge)
     }
 
     /// The state of the exceptions along a path in the state `tag` that
@@ -421,11 +420,9 @@ impl<'a> Exceptions<'a> {
                     && edge_matches(&entry.path.through[stage], edge)
                     && matches_through(netlist, &entry.path.through[stage].objects, terminal)
             })
-            .fold(tag, |mut tag, &(index, stage)| {
+            .fold(tag, |tag, &(index, stage)| {
                 let entry = &self.entries[index];
-                tag.selectors |=
-                    1 << (entry.offset + usize::from(entry.path.from.is_some()) + stage);
-                tag
+                tag | 1 << (entry.offset + usize::from(entry.path.from.is_some()) + stage)
             })
     }
 
@@ -461,7 +458,7 @@ impl<'a> Exceptions<'a> {
         &self,
         matched: &[usize],
         analysis: Analysis,
-        clocked: bool,
+        needs_bound: bool,
         seen: &mut [bool],
     ) -> Option<Requirement> {
         let mut setup = Vec::new();
@@ -480,8 +477,7 @@ impl<'a> Exceptions<'a> {
                 _ => {}
             }
         }
-        // An unclocked endpoint needs a bound even to form a check.
-        if !clocked && bounds.is_empty() {
+        if needs_bound && bounds.is_empty() {
             return None;
         }
         for &index in matched {
@@ -504,7 +500,7 @@ impl<'a> Exceptions<'a> {
         }))
     }
 
-    /// Keep the most specific candidates, one per set of objects. Among
+    /// Keep the most specific candidates, one per equivalent selector path. Among
     /// those use the smallest multiplier or the tightest delay bound.
     fn select<T>(&self, candidates: Vec<(usize, T)>, combine: impl Fn(T, T) -> T) -> Option<T> {
         let top = candidates
@@ -517,7 +513,12 @@ impl<'a> Exceptions<'a> {
             .filter(|&(index, _)| self.entries[index].rank == top)
         {
             let same = chosen.iter().position(|&(kept, _)| {
-                same_objects(self.entries[index].path, self.entries[kept].path)
+                let candidate = &self.entries[index];
+                let kept = &self.entries[kept];
+                match candidate.effect {
+                    Effect::Delay(..) => same_delay_path(candidate.path, kept.path),
+                    _ => same_objects(candidate.path, kept.path),
+                }
             });
             match same {
                 Some(at) => {
@@ -623,6 +624,42 @@ fn same_objects(a: &Path, b: &Path) -> bool {
             .map(objects)
             .eq(b.through.iter().map(objects))
         && a.to.as_ref().map(objects) == b.to.as_ref().map(objects)
+}
+
+/// A later delay bound replaces an earlier one with the same qualified
+/// selectors. Object order inside a collection is immaterial, and the order
+/// of the through stages is significant.
+fn same_delay_path(a: &Path, b: &Path) -> bool {
+    fn same_set<T: Eq + Hash>(a: &[T], b: &[T]) -> bool {
+        a == b || a.iter().collect::<HashSet<_>>() == b.iter().collect()
+    }
+
+    fn same_selector(a: &Selector, b: &Selector) -> bool {
+        a.edge == b.edge
+            && match (&a.objects, &b.objects) {
+                (PathObjects::Nets(a), PathObjects::Nets(b)) => same_set(a, b),
+                (PathObjects::Clocks(a), PathObjects::Clocks(b)) => same_set(a, b),
+                (PathObjects::Cells(a), PathObjects::Cells(b)) => same_set(a, b),
+                (PathObjects::Pins(a), PathObjects::Pins(b)) => same_set(a, b),
+                _ => false,
+            }
+    }
+
+    fn same_optional(a: Option<&Selector>, b: Option<&Selector>) -> bool {
+        match (a, b) {
+            (Some(a), Some(b)) => same_selector(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    same_optional(a.from.as_ref(), b.from.as_ref())
+        && same_optional(a.to.as_ref(), b.to.as_ref())
+        && a.through.len() == b.through.len()
+        && a.through
+            .iter()
+            .zip(&b.through)
+            .all(|(a, b)| same_selector(a, b))
 }
 
 /// How specific the selectors of a path are.

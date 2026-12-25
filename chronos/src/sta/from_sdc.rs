@@ -81,9 +81,10 @@ impl std::error::Error for SdcConversionError {}
 /// Uses the SDC reader's netlist to resolve bit names and its normalized ps
 /// and fF values directly. In a clocked design a data input needs a delay
 /// and a transition for both edges. A clock source needs the same transitions
-/// and starts at zero when neither input-delay bound is set. With only path
-/// delay bounds and no clocks, an input can specify its transitions alone.
-/// The analysis starts the remaining inputs at zero with zero slew.
+/// and starts at zero when neither input-delay bound is set. With path delay
+/// bounds and no physical or I/O capture clocks, an input can specify its
+/// transitions alone. Bounds can start the remaining inputs at zero with
+/// zero slew.
 ///
 /// # Errors
 ///
@@ -145,7 +146,7 @@ impl TryFrom<&Constraints<'_>> for TimingConstraints {
             .iter()
             .filter(|c| !c.sources.is_empty() || output_clocks.contains(c.name.as_str()))
             .collect();
-        let clockless = timing.clockless();
+        let clockless = timing.has_delay_bounds() && capture_clocks.is_empty();
         for (i, bit) in nets.iter().enumerate() {
             let id = NetId(i);
             let Some(port) = sdc.port(id) else { continue };
