@@ -49,6 +49,18 @@
 //! no more than a 64-bit word can tell apart. The analysis returns a
 //! [`StaError::ExceptionBudget`] for exceptions that need more.
 //!
+//! That product bounds the states a vertex *can* keep, not what a sweep can
+//! afford. Where paths reconverge, a vertex keeps a state for every subset of
+//! the exceptions the paths reaching it have matched, so the states double
+//! with every `-through` exception the paths branch on; the sweep merges the
+//! arrivals of one state by a search that is linear in the states. So a
+//! vertex keeps at most
+//! [`max_arrivals_per_vertex`](super::AnalysisOptions::max_arrivals_per_vertex)
+//! arrivals under one analysis, one per edge in each state, and the analysis
+//! returns a [`StaError::ArrivalBudget`], which names the vertex, for one
+//! that would keep more: it refuses the netlist rather than drop a state. No
+//! state is dropped or merged on any other ground.
+//!
 //! # Which exception applies
 //!
 //! A false path wins over every multicycle path, whatever the selectors. A

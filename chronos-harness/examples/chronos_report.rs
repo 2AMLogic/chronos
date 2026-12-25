@@ -74,6 +74,7 @@ fn report(fixture: &Fixture, wire_model: WireModel) -> Result<TimingReport, Box<
     let options = AnalysisOptions {
         wire_model,
         slew_thresholds: library.slew_thresholds,
+        ..AnalysisOptions::default()
     };
     design::with_design(fixture, &library, fixture.sdc(), |netlist, constraints| {
         let result = design::analyze(netlist, fixture, &constraints, &options)?;

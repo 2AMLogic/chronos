@@ -63,8 +63,15 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    `reg_to_reg`, `false_reconverge` and `async_reset` hold 32 constraint cases, each compared with OpenSTA 3.1.0 within 1e-4 ps
    ([`chronos-harness/tests/exceptions_sta.rs`](chronos-harness/tests/exceptions_sta.rs)).
    `set_max_delay` and `set_min_delay` still return a typed error.
-   The exception budget limits the bits of state along a path, not the number
-   of arrivals a vertex keeps; a limit on those is still to be added.
+   The exception budget limits the bits of state along a path. Where paths
+   reconverge, the states a vertex keeps double with every `-through`
+   exception they branch on, so a vertex also keeps at most 8192 arrivals
+   under an analysis, one per edge in each state
+   ([`AnalysisOptions::max_arrivals_per_vertex`](chronos/src/sta.rs)); above
+   it the analysis returns `StaError::ArrivalBudget`, which names the
+   vertex, and drops no path (#113).
+   `chronos-harness/examples/exception_growth.rs` times the chain that
+   grows.
 5. **SPEF net load and wire delay in the analysis.** `chronos::spef`
    parses `*D_NET` blocks and computes Elmore tree delays (#41, #52).
    `chronos::sta::analyze_with_spef` matches the nets of a SPEF file to the

@@ -59,6 +59,7 @@ fn rc_pipeline_with(wire_model: sta::WireModel) -> R<(TimingResult, TimingReport
     let options = sta::AnalysisOptions {
         wire_model,
         slew_thresholds: library.slew_thresholds,
+        ..sta::AnalysisOptions::default()
     };
     design::with_design(
         &RC_PIPELINE,
