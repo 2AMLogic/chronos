@@ -524,9 +524,10 @@ pub fn run_sta_json(stdin_text: &str) -> Result<String, String> {
     };
 
     let timing: TimingResult = match &parsed_spef {
-        Some(s) => analyze_with_spef(&netlist, &graph, &constraints, s)
-            .map_err(|e| format!("[sta] {e}"))?,
-        None => analyze(&netlist, &graph, &constraints).map_err(|e| format!("[sta] {e}"))?,
+        Some(s) => {
+            analyze_with_spef(&netlist, &constraints, s).map_err(|e| format!("[sta] {e}"))?
+        }
+        None => analyze(&netlist, &constraints).map_err(|e| format!("[sta] {e}"))?,
     };
 
     Ok(format_response(

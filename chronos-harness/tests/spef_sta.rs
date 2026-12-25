@@ -21,7 +21,6 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::Command;
 
-use chronos::graph::build;
 use chronos::liberty::Direction;
 use chronos::netlist::{Netlist, Terminal};
 use chronos::spef;
@@ -284,15 +283,14 @@ fn a_spef_of_zero_resistances_equals_the_wire_loads_of_a_lumped_fixture() -> R<(
                 return Ok(());
             }
             exercised.push(fixture.name);
-            let graph = build(netlist)?;
-            let lumped = sta::analyze(netlist, &graph, &constraints)?;
+            let lumped = sta::analyze(netlist, &constraints)?;
 
             // The same wires, now as extracted parasitics and nowhere else.
             let parasitics = spef::parse(&zero_resistance_spef(netlist, &constraints)?)?;
             assert_eq!(parasitics.nets.len(), constraints.wire_caps.len());
             let mut extracted = constraints.clone();
             extracted.wire_caps.clear();
-            let wired = sta::analyze_with_spef(netlist, &graph, &extracted, &parasitics)?;
+            let wired = sta::analyze_with_spef(netlist, &extracted, &parasitics)?;
             assert_eq!(wired.paths, lumped.paths, "{}", fixture.name);
             assert_eq!(wired.annotations.cells, lumped.annotations.cells);
             // The extracted wires state a delay of zero, as they delay nothing.
@@ -302,7 +300,7 @@ fn a_spef_of_zero_resistances_equals_the_wire_loads_of_a_lumped_fixture() -> R<(
 
             // Without either statement of its wires the fixture is another
             // one, so the file above is what carries them.
-            let bare = sta::analyze(netlist, &graph, &extracted)?;
+            let bare = sta::analyze(netlist, &extracted)?;
             assert_ne!(bare.paths, lumped.paths);
             assert_ne!(bare.annotations.cells, lumped.annotations.cells);
 

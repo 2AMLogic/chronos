@@ -14,7 +14,6 @@
 
 use std::collections::BTreeMap;
 
-use chronos::graph::{build, TimingGraph};
 use chronos::liberty::{parse as parse_library, Library, SlewThresholds};
 use chronos::netlist::{link, parse as parse_design, Netlist};
 use chronos::sdc;
@@ -32,10 +31,8 @@ fn stdcells() -> Library {
     Library::from_ast(&parse_library(lib).unwrap()).unwrap()
 }
 
-fn design<'lib>(source: &str, library: &'lib Library) -> (Netlist<'lib>, TimingGraph<'lib>) {
-    let netlist = link(&parse_design(source).unwrap().modules[0], library).unwrap();
-    let graph = build(&netlist).unwrap();
-    (netlist, graph)
+fn design<'lib>(source: &str, library: &'lib Library) -> Netlist<'lib> {
+    link(&parse_design(source).unwrap().modules[0], library).unwrap()
 }
 
 /// A SPEF header in ps, fF and kilohms, with `/`, `:` and `[ ]`.
@@ -115,13 +112,8 @@ fn point<'t>(path: &'t Path, pin: &str) -> &'t PathPoint {
 }
 
 #[track_caller]
-fn refused(
-    netlist: &Netlist<'_>,
-    graph: &TimingGraph<'_>,
-    constraints: &TimingConstraints,
-    spef: &Spef,
-) -> AnnotationError {
-    match analyze_with_spef(netlist, graph, constraints, spef) {
+fn refused(netlist: &Netlist<'_>, constraints: &TimingConstraints, spef: &Spef) -> AnnotationError {
+    match analyze_with_spef(netlist, constraints, spef) {
         Err(StaError::Annotation(error)) => error,
         other => panic!("expected an annotation error, got {other:?}"),
     }
@@ -130,19 +122,19 @@ fn refused(
 #[test]
 fn a_receiver_pin_capacitance_enters_the_wire_delay() {
     let library = stdcells();
-    let (netlist, graph) = design(CHAIN, &library);
+    let netlist = design(CHAIN, &library);
     // One 4 kilohm resistor from u1/ZN to u2/A, with 3 fF of wire at the far
     // end and 1 fF at the driver. u2/A itself holds 2 fF.
     let spef = parasitics(
         "*D_NET n 4\n*CONN\n*I u1:ZN O\n*I u2:A I\n*CAP\n1 u2:A 3\n2 u1:ZN 1\n*RES\n1 u1:ZN u2:A 4\n*END\n",
     );
     let constraints = combinational(&["a"], &["b"]);
-    let wired = analyze_with_spef(&netlist, &graph, &constraints, &spef).unwrap();
+    let wired = analyze_with_spef(&netlist, &constraints, &spef).unwrap();
 
     // The same 4 fF of wire as one lump, with no resistance.
     let mut lumped = constraints.clone();
     lumped.wire_caps.insert("n".to_owned(), 4.0);
-    let lumped = analyze(&netlist, &graph, &lumped).unwrap();
+    let lumped = analyze(&netlist, &lumped).unwrap();
 
     for analysis in [Analysis::Min, Analysis::Max] {
         let wired = path(&wired, "b", analysis);
@@ -176,7 +168,7 @@ fn a_receiver_pin_capacitance_enters_the_wire_delay() {
 fn a_branched_net_delays_each_receiver_by_its_own_elmore_delay() {
     let library = stdcells();
     // u1 drives the output port b, which also feeds u2.
-    let (netlist, graph) = design(
+    let netlist = design(
         "module top (a, b, c);\n  input a;\n  output b, c;\n  INV u1 (.A(a), .ZN(b));\n  INV u2 (.A(b), .ZN(c));\nendmodule\n",
         &library,
     );
@@ -188,7 +180,7 @@ fn a_branched_net_delays_each_receiver_by_its_own_elmore_delay() {
     let mut constraints = combinational(&["a"], &["b", "c"]);
     // A net without a SPEF block keeps its lump.
     constraints.wire_caps.insert("c".to_owned(), 4.0);
-    let timing = analyze_with_spef(&netlist, &graph, &constraints, &spef).unwrap();
+    let timing = analyze_with_spef(&netlist, &constraints, &spef).unwrap();
 
     for analysis in [Analysis::Min, Analysis::Max] {
         // Below u2/A: 0.5 + 2 fF. Below the port: its 3 fF pin load. Below
@@ -267,15 +259,15 @@ fn sequential(propagation: ClockPropagation) -> TimingConstraints {
 #[test]
 fn a_propagated_clock_net_delays_the_launch_and_the_capture() {
     let library = stdcells();
-    let (netlist, graph) = design(PIPELINE, &library);
+    let netlist = design(PIPELINE, &library);
     let constraints = sequential(ClockPropagation::Propagated);
-    let wired = analyze_with_spef(&netlist, &graph, &constraints, &parasitics(CLOCK_NET)).unwrap();
+    let wired = analyze_with_spef(&netlist, &constraints, &parasitics(CLOCK_NET)).unwrap();
 
     // The same 3 fF of clock wire as one lump: the same load on the buffer,
     // so the same cell delays and slews, and no wire delay.
     let mut lumped = constraints.clone();
     lumped.wire_caps.insert("ck".to_owned(), 3.0);
-    let lumped = analyze(&netlist, &graph, &lumped).unwrap();
+    let lumped = analyze(&netlist, &lumped).unwrap();
 
     // ff1 launches 2.5 ps later, and ff2 captures 7 ps later.
     let setup = path(&wired, "ff2/D", Analysis::Max);
@@ -316,13 +308,13 @@ fn a_propagated_clock_net_delays_the_launch_and_the_capture() {
 #[test]
 fn an_ideal_clock_ignores_the_wire_delay_of_its_network() {
     let library = stdcells();
-    let (netlist, graph) = design(PIPELINE, &library);
+    let netlist = design(PIPELINE, &library);
     let constraints = sequential(ClockPropagation::Ideal);
-    let wired = analyze_with_spef(&netlist, &graph, &constraints, &parasitics(CLOCK_NET)).unwrap();
+    let wired = analyze_with_spef(&netlist, &constraints, &parasitics(CLOCK_NET)).unwrap();
 
     let mut lumped = constraints.clone();
     lumped.wire_caps.insert("ck".to_owned(), 3.0);
-    let lumped = analyze(&netlist, &graph, &lumped).unwrap();
+    let lumped = analyze(&netlist, &lumped).unwrap();
 
     // Every pin of the clock network sees the edge as the waveform states
     // it, so the wire changes no path, and the load it puts on the buffer
@@ -346,13 +338,13 @@ fn an_ideal_clock_ignores_the_wire_delay_of_its_network() {
 #[test]
 fn an_ideal_clock_still_sees_the_wire_delay_of_the_data_it_launches() {
     let library = stdcells();
-    let (netlist, graph) = design(PIPELINE, &library);
+    let netlist = design(PIPELINE, &library);
     let constraints = sequential(ClockPropagation::Ideal);
     // q: 2 kilohms from ff1/Q to ff2/D, whose pin holds 2 fF.
     let spef =
         parasitics("*D_NET q 0\n*CONN\n*I ff1:Q O\n*I ff2:D I\n*RES\n1 ff1:Q ff2:D 2\n*END\n");
-    let wired = analyze_with_spef(&netlist, &graph, &constraints, &spef).unwrap();
-    let lumped = analyze(&netlist, &graph, &constraints).unwrap();
+    let wired = analyze_with_spef(&netlist, &constraints, &spef).unwrap();
+    let lumped = analyze(&netlist, &constraints).unwrap();
     for analysis in [Analysis::Min, Analysis::Max] {
         let wired = path(&wired, "ff2/D", analysis);
         near(point(wired, "ff2/D").delay, 4.0);
@@ -368,13 +360,13 @@ fn names_are_matched_through_the_delimiters_of_the_header() {
     let library = stdcells();
     // A bus bit between an instance with an escaped, hierarchical-looking
     // name and a plain one.
-    let (netlist, graph) = design(
+    let netlist = design(
         "module top (a, b);\n  input a;\n  output b;\n  wire [1:0] d;\n  INV \\blk/u1 (.A(a), .ZN(d[1]));\n  INV u2 (.A(d[1]), .ZN(b));\nendmodule\n",
         &library,
     );
     let constraints = combinational(&["a"], &["b"]);
     let net = "*D_NET d[1] 1\n*CONN\n*I blk/u1:ZN O\n*I u2:A I\n*CAP\n1 u2:A 1\n*RES\n1 blk/u1:ZN u2:A 1\n*END\n";
-    let plain = analyze_with_spef(&netlist, &graph, &constraints, &parasitics(net)).unwrap();
+    let plain = analyze_with_spef(&netlist, &constraints, &parasitics(net)).unwrap();
     // 1 kilohm into 1 fF of wire and the 2 fF of u2/A.
     near(point(path(&plain, "b", Analysis::Max), "u2/A").delay, 3.0);
 
@@ -382,7 +374,7 @@ fn names_are_matched_through_the_delimiters_of_the_header() {
     // names the same instance as the unescaped slash in its connection.
     let mixed = net.replace("1 blk/u1:ZN u2:A", r"1 blk\/u1:ZN u2:A");
     assert_eq!(
-        analyze_with_spef(&netlist, &graph, &constraints, &parasitics(&mixed)).unwrap(),
+        analyze_with_spef(&netlist, &constraints, &parasitics(&mixed)).unwrap(),
         plain
     );
 
@@ -394,7 +386,7 @@ fn names_are_matched_through_the_delimiters_of_the_header() {
     let mapped = spef::parse(&mapped).unwrap();
     assert_eq!(mapped.nets[0].name, "d[1]");
     assert_eq!(
-        analyze_with_spef(&netlist, &graph, &constraints, &mapped).unwrap(),
+        analyze_with_spef(&netlist, &constraints, &mapped).unwrap(),
         plain
     );
 
@@ -408,13 +400,7 @@ fn names_are_matched_through_the_delimiters_of_the_header() {
         net.replace("d[1]", "d<1>").replace(':', ".")
     );
     assert_eq!(
-        analyze_with_spef(
-            &netlist,
-            &graph,
-            &constraints,
-            &spef::parse(&other).unwrap()
-        )
-        .unwrap(),
+        analyze_with_spef(&netlist, &constraints, &spef::parse(&other).unwrap()).unwrap(),
         plain
     );
 
@@ -422,7 +408,7 @@ fn names_are_matched_through_the_delimiters_of_the_header() {
     // has no scalar net spelled `d[1]`.
     let escaped = parasitics(&net.replace("d[1]", "d\\[1\\]"));
     assert_eq!(
-        refused(&netlist, &graph, &constraints, &escaped),
+        refused(&netlist, &constraints, &escaped),
         AnnotationError::UnknownNet {
             net: "d\\[1\\]".to_owned()
         }
@@ -440,7 +426,7 @@ const CHAIN_CONN: &str = "*I u1:ZN O\n*I u2:A I\n";
 #[test]
 fn equivalent_node_spellings_give_the_same_wire_delay() {
     let library = stdcells();
-    let (netlist, graph) = design(CHAIN, &library);
+    let netlist = design(CHAIN, &library);
     let constraints = combinational(&["a"], &["b"]);
     // Half the 2 fF coupling and the 2 fF pin are behind the 1 kilohm resistor.
     for (receiver, coupling, resistor) in [
@@ -451,25 +437,25 @@ fn equivalent_node_spellings_give_the_same_wire_delay() {
         ("u2:A", "u1:ZN u2:A", r"u\1:ZN u\2:A"),
     ] {
         let net = format!("*D_NET n 2\n*CONN\n*I u1:ZN O\n*I {receiver} I\n*CAP\n1 {coupling} 2\n*RES\n1 {resistor} 1\n*END\n");
-        let timing = analyze_with_spef(&netlist, &graph, &constraints, &parasitics(&net)).unwrap();
+        let timing = analyze_with_spef(&netlist, &constraints, &parasitics(&net)).unwrap();
         near(point(path(&timing, "b", Analysis::Max), "u2/A").delay, 3.0);
     }
 
     // Grounded capacitance and internal resistor nodes use the same names.
     let net = parasitics(&format!("*D_NET n 1\n*CONN\n{CHAIN_CONN}*CAP\n1 u\\2:A 1\n*RES\n1 u1:ZN n:1 0\n2 \\n:1 u2:A 1\n*END\n"));
-    let timing = analyze_with_spef(&netlist, &graph, &constraints, &net).unwrap();
+    let timing = analyze_with_spef(&netlist, &constraints, &net).unwrap();
     near(point(path(&timing, "b", Analysis::Max), "u2/A").delay, 3.0);
 }
 
 #[test]
 fn escaped_delimiters_keep_distinct_rc_nodes() {
     let library = stdcells();
-    let (netlist, graph) = design(CHAIN, &library);
+    let netlist = design(CHAIN, &library);
     let constraints = combinational(&["a"], &["b"]);
     // A capacitor to a different node puts its full 2 fF on the receiver.
     for (internal, external) in [(r"n\:1", "n:1"), (r"n\[1\]:2", "n[1]:2")] {
         let net = format!("*D_NET n 2\n*CONN\n{CHAIN_CONN}*CAP\n1 {external} u2:A 2\n*RES\n1 u1:ZN {internal} 0\n2 {internal} u2:A 1\n*END\n");
-        let timing = analyze_with_spef(&netlist, &graph, &constraints, &parasitics(&net)).unwrap();
+        let timing = analyze_with_spef(&netlist, &constraints, &parasitics(&net)).unwrap();
         near(point(path(&timing, "b", Analysis::Max), "u2/A").delay, 4.0);
     }
 }
@@ -477,12 +463,12 @@ fn escaped_delimiters_keep_distinct_rc_nodes() {
 #[test]
 fn a_net_or_a_pin_the_design_lacks_is_refused() {
     let library = stdcells();
-    let (netlist, graph) = design(CHAIN, &library);
+    let netlist = design(CHAIN, &library);
     let constraints = combinational(&["a"], &["b"]);
 
     let unknown = parasitics(&chain_net(CHAIN_CONN).replace("*D_NET n ", "*D_NET nope "));
     assert_eq!(
-        refused(&netlist, &graph, &constraints, &unknown),
+        refused(&netlist, &constraints, &unknown),
         AnnotationError::UnknownNet {
             net: "nope".to_owned()
         }
@@ -500,7 +486,7 @@ fn a_net_or_a_pin_the_design_lacks_is_refused() {
         let spef = parasitics(&chain_net(&format!("{CHAIN_CONN}{pin}\n")));
         let name = pin.split(' ').nth(1).unwrap();
         assert_eq!(
-            refused(&netlist, &graph, &constraints, &spef),
+            refused(&netlist, &constraints, &spef),
             AnnotationError::UnknownPin {
                 net: "n".to_owned(),
                 pin: name.to_owned()
@@ -513,14 +499,14 @@ fn a_net_or_a_pin_the_design_lacks_is_refused() {
 #[test]
 fn connections_that_differ_from_the_netlist_are_refused() {
     let library = stdcells();
-    let (netlist, graph) = design(CHAIN, &library);
+    let netlist = design(CHAIN, &library);
     let constraints = combinational(&["a"], &["b"]);
 
     // A pin and a port of the design that the netlist ties to other nets.
     for (pin, name) in [("*I u1:A I", "u1:A"), ("*P a I", "a")] {
         let spef = parasitics(&chain_net(&format!("{CHAIN_CONN}{pin}\n")));
         assert_eq!(
-            refused(&netlist, &graph, &constraints, &spef),
+            refused(&netlist, &constraints, &spef),
             AnnotationError::ForeignPin {
                 net: "n".to_owned(),
                 pin: name.to_owned()
@@ -531,7 +517,7 @@ fn connections_that_differ_from_the_netlist_are_refused() {
     // One pin under two spellings.
     let twice = parasitics(&chain_net(&format!("{CHAIN_CONN}*I u\\2:A I\n")));
     assert_eq!(
-        refused(&netlist, &graph, &constraints, &twice),
+        refused(&netlist, &constraints, &twice),
         AnnotationError::DuplicatePin {
             net: "n".to_owned(),
             pin: "u\\2:A".to_owned()
@@ -542,7 +528,7 @@ fn connections_that_differ_from_the_netlist_are_refused() {
     for (conn, pin) in [("*I u1:ZN O\n", "u2.A"), ("*I u2:A I\n", "u1.ZN")] {
         let spef = parasitics(&chain_net(conn));
         assert_eq!(
-            refused(&netlist, &graph, &constraints, &spef),
+            refused(&netlist, &constraints, &spef),
             AnnotationError::MissingPin {
                 net: "n".to_owned(),
                 pin: pin.to_owned()
@@ -557,7 +543,7 @@ fn connections_that_differ_from_the_netlist_are_refused() {
         chain_net(CHAIN_CONN).replace("*D_NET n ", "*D_NET \\n ")
     ));
     assert_eq!(
-        refused(&netlist, &graph, &constraints, &both),
+        refused(&netlist, &constraints, &both),
         AnnotationError::DuplicateNet {
             net: "\\n".to_owned()
         }
@@ -567,7 +553,7 @@ fn connections_that_differ_from_the_netlist_are_refused() {
 #[test]
 fn a_net_that_is_not_a_resistive_tree_is_refused() {
     let library = stdcells();
-    let (netlist, graph) = design(CHAIN, &library);
+    let netlist = design(CHAIN, &library);
     let constraints = combinational(&["a"], &["b"]);
     let net =
         |records: &str| parasitics(&format!("*D_NET n 1\n*CONN\n{CHAIN_CONN}{records}*END\n"));
@@ -575,14 +561,14 @@ fn a_net_that_is_not_a_resistive_tree_is_refused() {
     // Two resistors in parallel.
     let looped = net("*RES\n1 u1:ZN u2:A 1\n2 u2:A u1:ZN 1\n");
     assert!(matches!(
-        refused(&netlist, &graph, &constraints, &looped),
+        refused(&netlist, &constraints, &looped),
         AnnotationError::NotATree { net, error: TreeError::Cycle { .. } } if net == "n"
     ));
 
     // Capacitance alone: nothing leads from the driver to the receiver.
     let capacitive = net("*CAP\n1 u2:A 1\n");
     assert_eq!(
-        refused(&netlist, &graph, &constraints, &capacitive),
+        refused(&netlist, &constraints, &capacitive),
         AnnotationError::NotATree {
             net: "n".to_owned(),
             error: TreeError::Disconnected {
@@ -594,7 +580,7 @@ fn a_net_that_is_not_a_resistive_tree_is_refused() {
     // A node that hangs off nothing.
     let floating = net("*CAP\n1 n:9 1\n*RES\n1 u1:ZN u2:A 1\n");
     assert_eq!(
-        refused(&netlist, &graph, &constraints, &floating),
+        refused(&netlist, &constraints, &floating),
         AnnotationError::NotATree {
             net: "n".to_owned(),
             error: TreeError::Disconnected {
@@ -606,7 +592,7 @@ fn a_net_that_is_not_a_resistive_tree_is_refused() {
     // A coupling capacitor between two nodes of other nets.
     let stray = net("*CAP\n1 x:1 y:1 1\n*RES\n1 u1:ZN u2:A 1\n");
     assert!(matches!(
-        refused(&netlist, &graph, &constraints, &stray),
+        refused(&netlist, &constraints, &stray),
         AnnotationError::NotATree {
             error: TreeError::NoLocalCouplingTerminal { .. },
             ..
@@ -614,7 +600,7 @@ fn a_net_that_is_not_a_resistive_tree_is_refused() {
     ));
 
     // The error names itself and what is wrong with the network.
-    let error = StaError::from(refused(&netlist, &graph, &constraints, &capacitive));
+    let error = StaError::from(refused(&netlist, &constraints, &capacitive));
     assert_eq!(
         error.to_string(),
         "SPEF net \"n\" is not a resistive tree: u2:A is disconnected from the driver"
@@ -624,7 +610,7 @@ fn a_net_that_is_not_a_resistive_tree_is_refused() {
 #[test]
 fn an_undriven_net_must_still_be_a_tree() {
     let library = stdcells();
-    let (netlist, graph) = design(&CHAIN.replace("wire n;", "wire n, spare;"), &library);
+    let netlist = design(&CHAIN.replace("wire n;", "wire n, spare;"), &library);
     let constraints = combinational(&["a"], &["b"]);
     let spare = |extra: &str| {
         parasitics(&format!(
@@ -632,15 +618,15 @@ fn an_undriven_net_must_still_be_a_tree() {
         ))
     };
     assert_eq!(
-        analyze_with_spef(&netlist, &graph, &constraints, &spare("")).unwrap(),
-        analyze(&netlist, &graph, &constraints).unwrap()
+        analyze_with_spef(&netlist, &constraints, &spare("")).unwrap(),
+        analyze(&netlist, &constraints).unwrap()
     );
     assert!(matches!(
-        refused(&netlist, &graph, &constraints, &spare("2 spare:1 spare:2 1\n")),
+        refused(&netlist, &constraints, &spare("2 spare:1 spare:2 1\n")),
         AnnotationError::NotATree { net, error: TreeError::Cycle { .. } } if net == "spare"
     ));
     assert!(matches!(
-        refused(&netlist, &graph, &constraints, &spare("2 spare:3 spare:4 1\n")),
+        refused(&netlist, &constraints, &spare("2 spare:3 spare:4 1\n")),
         AnnotationError::NotATree { net, error: TreeError::Disconnected { .. } } if net == "spare"
     ));
 }
@@ -650,7 +636,7 @@ fn a_pin_capacitance_that_is_negative_or_not_finite_is_refused() {
     let library = stdcells();
     // u1 drives the output port b over 3 kilohms, and u2 over 2 kilohms.
     let source = "module top (a, b, c);\n  input a;\n  output b, c;\n  INV u1 (.A(a), .ZN(b));\n  INV u2 (.A(b), .ZN(c));\nendmodule\n";
-    let (netlist, graph) = design(source, &library);
+    let netlist = design(source, &library);
     let spef = parasitics(
         "*D_NET b 1\n*CONN\n*I u1:ZN O\n*I u2:A I\n*P b O\n*CAP\n1 b 1\n*RES\n1 u1:ZN u2:A 2\n2 u1:ZN b 3\n*END\n",
     );
@@ -665,13 +651,13 @@ fn a_pin_capacitance_that_is_negative_or_not_finite_is_refused() {
         );
         TimingConstraints::try_from(&sdc::parse(&commands, &netlist, &library).unwrap()).unwrap()
     };
-    let timing = analyze_with_spef(&netlist, &graph, &constrained("3"), &spef).unwrap();
+    let timing = analyze_with_spef(&netlist, &constrained("3"), &spef).unwrap();
     near(
         point(path(&timing, "b", Analysis::Max), "b").delay,
         3.0 * (1.0 + 3.0),
     );
     // 3 * (1 - 3) ps would have the port switch 6 ps before its driver.
-    let error = refused(&netlist, &graph, &constrained("-3"), &spef);
+    let error = refused(&netlist, &constrained("-3"), &spef);
     assert_eq!(
         error,
         AnnotationError::NotATree {
@@ -693,11 +679,11 @@ fn a_pin_capacitance_that_is_negative_or_not_finite_is_refused() {
         let inv = library.cells.iter_mut().find(|cell| cell.name == "INV");
         let pin = inv.unwrap().pins.iter_mut().find(|pin| pin.name == "A");
         pin.unwrap().capacitance = Some(capacitance);
-        let (netlist, graph) = design(CHAIN, &library);
+        let netlist = design(CHAIN, &library);
         let constraints = combinational(&["a"], &["b"]);
         let spef = parasitics(&chain_net("*I u1:ZN O\n*I u\\2:A I\n"));
         assert_eq!(
-            refused(&netlist, &graph, &constraints, &spef),
+            refused(&netlist, &constraints, &spef),
             AnnotationError::NotATree {
                 net: "n".to_owned(),
                 error: TreeError::InvalidExtraCap {
@@ -712,12 +698,12 @@ fn a_pin_capacitance_that_is_negative_or_not_finite_is_refused() {
 #[test]
 fn a_net_with_parasitics_and_a_wire_load_is_refused() {
     let library = stdcells();
-    let (netlist, graph) = design(CHAIN, &library);
+    let netlist = design(CHAIN, &library);
     let mut constraints = combinational(&["a"], &["b"]);
     constraints.wire_caps.insert("n".to_owned(), 4.0);
     let spef = parasitics(&chain_net(CHAIN_CONN));
     assert_eq!(
-        refused(&netlist, &graph, &constraints, &spef),
+        refused(&netlist, &constraints, &spef),
         AnnotationError::WireLoad {
             net: "n".to_owned()
         }
@@ -726,14 +712,14 @@ fn a_net_with_parasitics_and_a_wire_load_is_refused() {
     // A wire load on another net stands, and so does the pin load of a port.
     constraints.wire_caps.clear();
     constraints.wire_caps.insert("b".to_owned(), 4.0);
-    let timing = analyze_with_spef(&netlist, &graph, &constraints, &spef).unwrap();
+    let timing = analyze_with_spef(&netlist, &constraints, &spef).unwrap();
     let last = point(path(&timing, "b", Analysis::Max), "u2/ZN");
     assert_eq!(last.cap, Some(7.0));
 
     // The 4 fF of wire on lumped net b cannot mask its negative pin load.
     constraints.outputs.get_mut("b").unwrap().pin_load = -1.0;
     assert_eq!(
-        analyze_with_spef(&netlist, &graph, &constraints, &spef),
+        analyze_with_spef(&netlist, &constraints, &spef),
         Err(StaError::NegativeCapacitance {
             what: "pin load at \"b\"".into(),
             value: -1.0
@@ -744,19 +730,19 @@ fn a_net_with_parasitics_and_a_wire_load_is_refused() {
 #[test]
 fn a_file_without_nets_changes_nothing() {
     let library = stdcells();
-    let (netlist, graph) = design(CHAIN, &library);
+    let netlist = design(CHAIN, &library);
     let mut constraints = combinational(&["a"], &["b"]);
     constraints.wire_caps.insert("n".to_owned(), 4.0);
     assert_eq!(
-        analyze_with_spef(&netlist, &graph, &constraints, &parasitics("")).unwrap(),
-        analyze(&netlist, &graph, &constraints).unwrap()
+        analyze_with_spef(&netlist, &constraints, &parasitics("")).unwrap(),
+        analyze(&netlist, &constraints).unwrap()
     );
 }
 
 #[test]
 fn no_name_or_value_of_a_spef_panics() {
     let library = stdcells();
-    let (netlist, graph) = design(CHAIN, &library);
+    let netlist = design(CHAIN, &library);
     let constraints = combinational(&["a"], &["b"]);
     let parsed = parasitics(&chain_net(CHAIN_CONN));
     // The reader refuses most of these, so they are put into its result.
@@ -786,7 +772,7 @@ fn no_name_or_value_of_a_spef_panics() {
         let mut spef = parsed.clone();
         spef.nets[0].name = name.to_owned();
         assert_eq!(
-            refused(&netlist, &graph, &constraints, &spef),
+            refused(&netlist, &constraints, &spef),
             AnnotationError::UnknownNet {
                 net: name.to_owned()
             },
@@ -803,7 +789,7 @@ fn no_name_or_value_of_a_spef_panics() {
             extra.kind = kind;
             spef.nets[0].connections.push(extra);
             assert_eq!(
-                refused(&netlist, &graph, &constraints, &spef),
+                refused(&netlist, &constraints, &spef),
                 AnnotationError::UnknownPin {
                     net: "n".to_owned(),
                     pin: name.to_owned()
@@ -816,14 +802,14 @@ fn no_name_or_value_of_a_spef_panics() {
     let mut same = parsed.clone();
     same.header.divider = ':';
     same.header.bus_delimiter = (':', Some(':'));
-    assert!(analyze_with_spef(&netlist, &graph, &constraints, &same).is_ok());
+    assert!(analyze_with_spef(&netlist, &constraints, &same).is_ok());
 
     // Values no file can state.
     for value in [f64::NAN, f64::INFINITY, -1.0, f64::MAX] {
         let mut spef = parsed.clone();
         spef.nets[0].resistors[0].ohms = value;
         spef.nets[0].capacitors[0].cap_ff = f64::MAX;
-        let result = analyze_with_spef(&netlist, &graph, &constraints, &spef);
+        let result = analyze_with_spef(&netlist, &constraints, &spef);
         if value.is_nan() || value == f64::INFINITY || value == f64::MAX {
             assert!(
                 matches!(
@@ -891,7 +877,6 @@ const DRIVER_SLEW: f64 = 15.0;
 fn two_moment(
     library: &Library,
     netlist: &Netlist<'_>,
-    graph: &TimingGraph<'_>,
     constraints: &TimingConstraints,
     spef: &Spef,
 ) -> TimingResult {
@@ -900,7 +885,7 @@ fn two_moment(
         slew_thresholds: library.slew_thresholds,
         ..AnalysisOptions::default()
     };
-    analyze_with_options(netlist, graph, constraints, Some(spef), &options).unwrap()
+    analyze_with_options(netlist, constraints, Some(spef), &options).unwrap()
 }
 
 /// Checks that `actual` is within `tolerance` of `expected`, relatively.
@@ -928,14 +913,8 @@ fn a_single_section_matches_the_closed_form_at_the_thresholds_of_the_library() {
         (TWENTY_EIGHTY, 4.0_f64.ln() * TAU),
     ] {
         let library = stdcells_with_slew(slew);
-        let (netlist, graph) = design(CHAIN, &library);
-        let timing = two_moment(
-            &library,
-            &netlist,
-            &graph,
-            &combinational(&["a"], &["b"]),
-            &spef,
-        );
+        let netlist = design(CHAIN, &library);
+        let timing = two_moment(&library, &netlist, &combinational(&["a"], &["b"]), &spef);
         for analysis in [Analysis::Min, Analysis::Max] {
             let path = path(&timing, "b", analysis);
             let (driver, receiver, cell) = (
@@ -970,12 +949,11 @@ fn a_single_section_matches_the_closed_form_at_the_thresholds_of_the_library() {
 #[test]
 fn the_slew_of_a_20_80_library_is_put_on_the_thresholds_of_the_wire() {
     let library = stdcells_with_slew(TWENTY_EIGHTY);
-    let (netlist, graph) = design(CHAIN, &library);
+    let netlist = design(CHAIN, &library);
     let constraints = combinational(&["a"], &["b"]);
     let slew = receiver(&two_moment(
         &library,
         &netlist,
-        &graph,
         &constraints,
         &parasitics(SECTION),
     ))
@@ -1019,9 +997,9 @@ fn a_stated_derate_leaves_the_slews_of_the_library_as_they_are() {
         assert_ne!(stated, thresholds);
         let library = stdcells_with_slew(&stated);
         assert_eq!(library.slew_thresholds.derate, 0.5);
-        let (netlist, graph) = design(CHAIN, &library);
+        let netlist = design(CHAIN, &library);
         let constraints = combinational(&["a"], &["b"]);
-        let slew = receiver(&two_moment(&library, &netlist, &graph, &constraints, &spef)).slew;
+        let slew = receiver(&two_moment(&library, &netlist, &constraints, &spef)).slew;
         within(slew, DRIVER_SLEW.hypot(LN_9 * TAU), 1e-6);
         // Not the reading that takes a table value for the transition between
         // the thresholds, which divides it by 0.5 to reach 10-90 % and
@@ -1044,30 +1022,22 @@ fn a_stated_derate_leaves_the_slews_of_the_library_as_they_are() {
 #[test]
 fn the_two_moment_model_leaves_the_options_default_to_the_elmore_model() {
     let library = stdcells();
-    let (netlist, graph) = design(CHAIN, &library);
+    let netlist = design(CHAIN, &library);
     let constraints = combinational(&["a"], &["b"]);
     let spef = parasitics(SECTION);
     assert_eq!(
         analyze_with_options(
             &netlist,
-            &graph,
             &constraints,
             Some(&spef),
             &AnalysisOptions::default()
         )
         .unwrap(),
-        analyze_with_spef(&netlist, &graph, &constraints, &spef).unwrap()
+        analyze_with_spef(&netlist, &constraints, &spef).unwrap()
     );
     assert_eq!(
-        analyze_with_options(
-            &netlist,
-            &graph,
-            &constraints,
-            None,
-            &AnalysisOptions::default()
-        )
-        .unwrap(),
-        analyze(&netlist, &graph, &constraints).unwrap()
+        analyze_with_options(&netlist, &constraints, None, &AnalysisOptions::default()).unwrap(),
+        analyze(&netlist, &constraints).unwrap()
     );
     // A wire without resistance has no step response of its own: its load
     // keeps the slew of its driver exactly.
@@ -1081,9 +1051,8 @@ fn the_two_moment_model_leaves_the_options_default_to_the_elmore_model() {
     );
     let mut lumped = constraints.clone();
     lumped.wire_caps.insert("n".to_owned(), 1.0);
-    let wired =
-        analyze_with_options(&netlist, &graph, &constraints, Some(&spef), &options).unwrap();
-    let lumped = analyze(&netlist, &graph, &lumped).unwrap();
+    let wired = analyze_with_options(&netlist, &constraints, Some(&spef), &options).unwrap();
+    let lumped = analyze(&netlist, &lumped).unwrap();
     assert_eq!(wired.paths, lumped.paths);
     assert_eq!(wired.annotations.cells, lumped.annotations.cells);
     // A back-annotation still states the wire, which delays nothing.
@@ -1091,23 +1060,17 @@ fn the_two_moment_model_leaves_the_options_default_to_the_elmore_model() {
     assert_eq!(delays, [0.0]);
     // Without parasitics the wire model has nothing to act on.
     assert_eq!(
-        analyze_with_options(&netlist, &graph, &constraints, None, &options).unwrap(),
-        analyze(&netlist, &graph, &constraints).unwrap()
+        analyze_with_options(&netlist, &constraints, None, &options).unwrap(),
+        analyze(&netlist, &constraints).unwrap()
     );
 }
 
 #[test]
 fn a_propagated_clock_slows_down_along_its_wire() {
     let library = stdcells();
-    let (netlist, graph) = design(PIPELINE, &library);
+    let netlist = design(PIPELINE, &library);
     let constraints = sequential(ClockPropagation::Propagated);
-    let wired = two_moment(
-        &library,
-        &netlist,
-        &graph,
-        &constraints,
-        &parasitics(CLOCK_NET),
-    );
+    let wired = two_moment(&library, &netlist, &constraints, &parasitics(CLOCK_NET));
     let setup = path(&wired, "ff2/D", Analysis::Max);
     let at = |pin| point(setup, pin);
     let capture = setup.capture_points.last().unwrap();
@@ -1142,10 +1105,10 @@ fn a_propagated_clock_slows_down_along_its_wire() {
 
     // An ideal clock ignores the wire, its effect on the slew included.
     let ideal = sequential(ClockPropagation::Ideal);
-    let wired = two_moment(&library, &netlist, &graph, &ideal, &parasitics(CLOCK_NET));
+    let wired = two_moment(&library, &netlist, &ideal, &parasitics(CLOCK_NET));
     let mut lumped = ideal.clone();
     lumped.wire_caps.insert("ck".to_owned(), 3.0);
-    let lumped = analyze(&netlist, &graph, &lumped).unwrap();
+    let lumped = analyze(&netlist, &lumped).unwrap();
     assert_eq!(wired.paths, lumped.paths);
     assert_eq!(wired.annotations.cells, lumped.annotations.cells);
     // A back-annotation still states the wire, at its two-moment delay.
@@ -1159,20 +1122,20 @@ fn a_propagated_clock_slows_down_along_its_wire() {
 #[test]
 fn a_moment_that_overflows_is_refused_under_the_two_moment_model() {
     let library = stdcells();
-    let (netlist, graph) = design(CHAIN, &library);
+    let netlist = design(CHAIN, &library);
     let constraints = combinational(&["a"], &["b"]);
     // 1e100 ohms into 1e100 fF: the first moment is finite, the second is
     // not. The reader states no such number, so it is put into its result.
     let mut spef = parasitics(SECTION);
     spef.nets[0].resistors[0].ohms = 1e100;
     spef.nets[0].capacitors[0].cap_ff = 1e100;
-    assert!(analyze_with_spef(&netlist, &graph, &constraints, &spef).is_ok());
+    assert!(analyze_with_spef(&netlist, &constraints, &spef).is_ok());
     let options = AnalysisOptions {
         wire_model: WireModel::TwoMoment,
         ..AnalysisOptions::default()
     };
     assert_eq!(
-        analyze_with_options(&netlist, &graph, &constraints, Some(&spef), &options),
+        analyze_with_options(&netlist, &constraints, Some(&spef), &options),
         Err(StaError::Annotation(AnnotationError::NotATree {
             net: "n".to_owned(),
             error: TreeError::MomentOverflow {
@@ -1185,7 +1148,7 @@ fn a_moment_that_overflows_is_refused_under_the_two_moment_model() {
 #[test]
 fn thresholds_that_are_not_a_pair_of_percentages_are_refused() {
     let library = stdcells();
-    let (netlist, graph) = design(CHAIN, &library);
+    let netlist = design(CHAIN, &library);
     let constraints = combinational(&["a"], &["b"]);
     let spef = parasitics(SECTION);
     for slew_thresholds in [
@@ -1216,7 +1179,7 @@ fn thresholds_that_are_not_a_pair_of_percentages_are_refused() {
             slew_thresholds,
             ..AnalysisOptions::default()
         };
-        let result = analyze_with_options(&netlist, &graph, &constraints, Some(&spef), &options);
+        let result = analyze_with_options(&netlist, &constraints, Some(&spef), &options);
         if slew_thresholds == SlewThresholds::default() {
             assert!(result.is_ok(), "{result:?}");
         } else {
@@ -1234,7 +1197,7 @@ fn thresholds_that_are_not_a_pair_of_percentages_are_refused() {
 #[test]
 fn recovery_and_removal_cross_a_wire_under_either_model() {
     let library = stdcells();
-    let (netlist, graph) = design(
+    let netlist = design(
         "module top (clk, rn, din, dout);\n  input clk, rn, din;\n  output dout;\n  wire rn1;\n  BUF rnbuf (.A(rn), .Z(rn1));\n  DFFRN ff1 (.CK(clk), .D(din), .RN(rn1), .Q(dout));\nendmodule\n",
         &library,
     );
@@ -1246,7 +1209,7 @@ fn recovery_and_removal_cross_a_wire_under_either_model() {
     let wire = parasitics("*D_NET rn1 1\n*CONN\n*I rnbuf:Z O\n*I ff1:RN I\n*CAP\n1 ff1:RN 1\n*RES\n1 rnbuf:Z ff1:RN 1\n*END\n");
     let mut lumped = constraints.clone();
     lumped.wire_caps.insert("rn1".to_owned(), 1.0);
-    let lumped = analyze(&netlist, &graph, &lumped).unwrap();
+    let lumped = analyze(&netlist, &lumped).unwrap();
 
     // The buffer's output slew, 10 + 0.2 * 20 + 0.5 * 3, and at the load of
     // one RC section, between 20 % and 80 %, ln 4 * 3 ps in quadrature.
@@ -1261,8 +1224,7 @@ fn recovery_and_removal_cross_a_wire_under_either_model() {
             slew_thresholds: library.slew_thresholds,
             ..AnalysisOptions::default()
         };
-        let timing =
-            analyze_with_options(&netlist, &graph, &constraints, Some(&wire), &options).unwrap();
+        let timing = analyze_with_options(&netlist, &constraints, Some(&wire), &options).unwrap();
 
         // The recovery time is 9 + 0.2 rn + 0.05 ck and is taken from the
         // required time; the removal time, 4 + 0.1 rn + 0.05 ck, is added.

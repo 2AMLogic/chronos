@@ -18,7 +18,6 @@
 
 use std::collections::BTreeMap;
 
-use chronos::graph::{build, TimingGraph};
 use chronos::liberty::{parse as parse_library, Library, TimingType};
 use chronos::netlist::{link, parse as parse_design, NetId, Netlist, Terminal};
 use chronos::sdc;
@@ -49,18 +48,13 @@ fn library(cells: &str) -> Library {
     Library::from_ast(&parse_library(&src).unwrap()).unwrap()
 }
 
-/// The linked netlist and the graph of the one module of `source`.
-fn design<'lib>(source: &str, library: &'lib Library) -> (Netlist<'lib>, TimingGraph<'lib>) {
-    let netlist = link(&parse_design(source).unwrap().modules[0], library).unwrap();
-    let graph = build(&netlist).unwrap();
-    (netlist, graph)
+/// The linked netlist of the one module of `source`.
+fn design<'lib>(source: &str, library: &'lib Library) -> Netlist<'lib> {
+    link(&parse_design(source).unwrap().modules[0], library).unwrap()
 }
 
-/// A fixture of `../fixtures`: its netlist, graph and constraints.
-fn fixture<'lib>(
-    library: &'lib Library,
-    name: &str,
-) -> (Netlist<'lib>, TimingGraph<'lib>, TimingConstraints) {
+/// A fixture of `../fixtures`: its netlist and constraints.
+fn fixture<'lib>(library: &'lib Library, name: &str) -> (Netlist<'lib>, TimingConstraints) {
     let (verilog, sdc) = match name {
         "inv_chain" => (
             include_str!("../../fixtures/inv_chain/inv_chain.v"),
@@ -81,10 +75,9 @@ fn fixture<'lib>(
         _ => panic!("no fixture {name}"),
     };
     let netlist = link(&parse_design(verilog).unwrap().modules[0], library).unwrap();
-    let graph = build(&netlist).unwrap();
     let parsed = sdc::parse(sdc, &netlist, library).unwrap();
     let constraints = TimingConstraints::try_from(&parsed).unwrap();
-    (netlist, graph, constraints)
+    (netlist, constraints)
 }
 
 fn input(arrival: f64, transition: f64) -> InputConstraint {
@@ -136,12 +129,8 @@ fn combinational(inputs: &[&str], outputs: &[&str]) -> TimingConstraints {
 }
 
 /// The SDF the analysis of `constraints` states for the design.
-fn file_of(
-    netlist: &Netlist<'_>,
-    graph: &TimingGraph<'_>,
-    constraints: &TimingConstraints,
-) -> String {
-    let timing = analyze(netlist, graph, constraints).unwrap();
+fn file_of(netlist: &Netlist<'_>, constraints: &TimingConstraints) -> String {
+    let timing = analyze(netlist, constraints).unwrap();
     sdf::write(netlist, &timing.annotations).unwrap()
 }
 
@@ -319,8 +308,8 @@ fn arcs_on_paths_agree(netlist: &Netlist<'_>, timing: &TimingResult) {
 #[test]
 fn the_inverter_chain_states_each_arc_under_both_analyses() {
     let library = stdcells();
-    let (netlist, graph, constraints) = fixture(&library, "inv_chain");
-    let timing = analyze(&netlist, &graph, &constraints).unwrap();
+    let (netlist, constraints) = fixture(&library, "inv_chain");
+    let timing = analyze(&netlist, &constraints).unwrap();
     let file = sdf::write(&netlist, &timing.annotations).unwrap();
 
     // The one path of the chain has the same transitions under both analyses.
@@ -344,8 +333,8 @@ fn the_inverter_chain_states_each_arc_under_both_analyses() {
 #[test]
 fn a_pipeline_states_its_clock_arcs_and_its_checks() {
     let library = stdcells();
-    let (netlist, graph, constraints) = fixture(&library, "reg_to_reg");
-    let timing = analyze(&netlist, &graph, &constraints).unwrap();
+    let (netlist, constraints) = fixture(&library, "reg_to_reg");
+    let timing = analyze(&netlist, &constraints).unwrap();
     let file = sdf::write(&netlist, &timing.annotations).unwrap();
 
     // A buffer switches alike on either edge, so both ends of both of its
@@ -488,8 +477,8 @@ const MUX_CELLS: &str = r#"
 #[test]
 fn a_reset_flop_states_its_recovery_and_removal_checks() {
     let library = stdcells();
-    let (netlist, graph, constraints) = fixture(&library, "async_reset");
-    let timing = analyze(&netlist, &graph, &constraints).unwrap();
+    let (netlist, constraints) = fixture(&library, "async_reset");
+    let timing = analyze(&netlist, &constraints).unwrap();
     let file = sdf::write(&netlist, &timing.annotations).unwrap();
 
     // Each check of the reset pin states the one edge of it whose table the
@@ -546,14 +535,14 @@ fn a_reset_flop_states_its_recovery_and_removal_checks() {
 #[test]
 fn a_non_unate_arc_states_the_delay_of_the_arrival_kept_at_its_pin() {
     let library = library(MUX_CELLS);
-    let (netlist, graph) = design(MUXES, &library);
+    let netlist = design(MUXES, &library);
     let mut constraints = combinational(&["a", "sel"], &["z"]);
     // The select arrives at 20 ps and the data at 10 ps, both in 20 ps.
     constraints
         .inputs
         .insert("sel".to_owned(), input(20.0, 20.0));
     constraints.inputs.insert("a".to_owned(), input(10.0, 20.0));
-    let timing = analyze(&netlist, &graph, &constraints).unwrap();
+    let timing = analyze(&netlist, &constraints).unwrap();
     let file = sdf::write(&netlist, &timing.annotations).unwrap();
 
     // At u1, the select arc gives 22 + 0.4 * 20 = 30 ps to a rising output
@@ -645,13 +634,13 @@ const RISE_FIRST: &str = r#"
 fn of_two_input_edges_that_arrive_together_the_rising_one_decides() {
     let library = library(RISE_FIRST);
     let netlist_src = "module top (a, sel, z);\n  input a, sel;\n  output z;\n  wire m;\n  M1 u1 (.A(a), .S(sel), .Z(m));\n  M2 u2 (.S(m), .Z(z));\nendmodule\n";
-    let (netlist, graph) = design(netlist_src, &library);
+    let netlist = design(netlist_src, &library);
     let mut constraints = combinational(&["a", "sel"], &["z"]);
     constraints
         .inputs
         .insert("sel".to_owned(), input(20.0, 20.0));
     constraints.inputs.insert("a".to_owned(), input(30.0, 20.0));
-    let timing = analyze(&netlist, &graph, &constraints).unwrap();
+    let timing = analyze(&netlist, &constraints).unwrap();
     let file = sdf::write(&netlist, &timing.annotations).unwrap();
 
     // The select arc of u1 brings 20 + 30 = 50 ps to both output edges of m:
@@ -721,11 +710,11 @@ const TWICE: &str = r#"
 #[test]
 fn arcs_between_the_same_two_pins_are_stated_as_one_iopath() {
     let library = library(TWICE);
-    let (netlist, graph) = design(
+    let netlist = design(
         "module top (s, z);\n  input s;\n  output z;\n  SEL u (.S(s), .Z(z));\nendmodule\n",
         &library,
     );
-    let timing = analyze(&netlist, &graph, &combinational(&["s"], &["z"])).unwrap();
+    let timing = analyze(&netlist, &combinational(&["s"], &["z"])).unwrap();
     let file = sdf::write(&netlist, &timing.annotations).unwrap();
 
     // The earliest arrival comes through the fast group and the latest
@@ -752,13 +741,13 @@ fn arcs_between_the_same_two_pins_are_stated_as_one_iopath() {
 #[test]
 fn an_arc_that_no_arrival_reaches_is_left_out() {
     let library = stdcells();
-    let (netlist, graph) = design(
+    let netlist = design(
         "module top (a, b, y, w);\n  input a, b;\n  output y, w;\n  wire n;\n  INV u1 (.A(a), .ZN(n));\n  INV u2 (.A(n), .ZN(y));\n  INV u3 (.A(b), .ZN(w));\nendmodule\n",
         &library,
     );
     // Nothing constrains b, so no arrival reaches u3, and its arc is left
     // out with its instance.
-    let timing = analyze(&netlist, &graph, &combinational(&["a"], &["y", "w"])).unwrap();
+    let timing = analyze(&netlist, &combinational(&["a"], &["y", "w"])).unwrap();
     let file = sdf::write(&netlist, &timing.annotations).unwrap();
     let inverter = |name, rise, fall| {
         cell(
@@ -783,7 +772,7 @@ fn an_arc_that_no_arrival_reaches_is_left_out() {
     assert_eq!(timing.annotations.cells.len(), 2);
 
     // With nothing constrained, the file holds its header alone.
-    let file = file_of(&netlist, &graph, &TimingConstraints::default());
+    let file = file_of(&netlist, &TimingConstraints::default());
     assert_eq!(file, header("top") + ")\n");
 }
 
@@ -841,9 +830,9 @@ fn clock_tree() -> spef::Spef {
 #[test]
 fn an_ideal_clock_network_states_the_delays_the_analysis_ignores() {
     let library = stdcells();
-    let (netlist, graph) = design(IDEAL, &library);
+    let netlist = design(IDEAL, &library);
     let constraints = ideal_clock();
-    let timing = analyze(&netlist, &graph, &constraints).unwrap();
+    let timing = analyze(&netlist, &constraints).unwrap();
     let file = sdf::write(&netlist, &timing.annotations).unwrap();
 
     // Without parasitics the buffer drives the two clock pins, 3 fF: it
@@ -892,7 +881,7 @@ fn an_ideal_clock_network_states_the_delays_the_analysis_ignores() {
     // ps. Each clock pin is delayed by every resistance on its way times
     // the capacitance beyond it.
     let parasitics = clock_tree();
-    let timing = analyze_with_spef(&netlist, &graph, &constraints, &parasitics).unwrap();
+    let timing = analyze_with_spef(&netlist, &constraints, &parasitics).unwrap();
     let file = sdf::write(&netlist, &timing.annotations).unwrap();
     let wires = delay(&[
         &format!("(INTERCONNECT ckbuf/Z ff1/CK {})", both(7.0)),
@@ -929,11 +918,11 @@ fn an_ideal_clock_network_states_the_delays_the_analysis_ignores() {
 #[test]
 fn a_check_no_data_edge_reaches_is_left_out() {
     let library = stdcells();
-    let (netlist, graph, mut constraints) = fixture(&library, "reg_to_reg");
+    let (netlist, mut constraints) = fixture(&library, "reg_to_reg");
     // Nothing constrains din, so no arrival reaches ff1/D. The clock still
     // launches ff1, and what it launches still reaches ff2.
     constraints.inputs.remove("din");
-    let timing = analyze(&netlist, &graph, &constraints).unwrap();
+    let timing = analyze(&netlist, &constraints).unwrap();
     let file = sdf::write(&netlist, &timing.annotations).unwrap();
 
     assert_eq!(
@@ -993,10 +982,10 @@ fn escaped_wires() -> spef::Spef {
 #[test]
 fn names_are_escaped_by_the_sdf_rules() {
     let library = stdcells();
-    let (netlist, graph) = design(ESCAPED, &library);
+    let netlist = design(ESCAPED, &library);
     let constraints = combinational(&["\\in.1 ", "a[0]"], &["y[1]", "\\z[0] "]);
     let parasitics = escaped_wires();
-    let timing = analyze_with_spef(&netlist, &graph, &constraints, &parasitics).unwrap();
+    let timing = analyze_with_spef(&netlist, &constraints, &parasitics).unwrap();
     let file = sdf::write(&netlist, &timing.annotations).unwrap();
 
     // Each wire delays its load by 1 kΩ times the capacitance beyond it:
@@ -1034,7 +1023,7 @@ fn names_are_escaped_by_the_sdf_rules() {
 #[test]
 fn an_entry_that_does_not_fit_the_netlist_is_refused() {
     let library = stdcells();
-    let (netlist, _) = design(
+    let netlist = design(
         "module top (a, b);\n  input a;\n  output b;\n  INV u1 (.A(a), .ZN(b));\nendmodule\n",
         &library,
     );
@@ -1236,9 +1225,9 @@ fn a_stated_end_is_one_analysis() {
 #[test]
 fn equal_analyses_give_equal_bytes() {
     let library = stdcells();
-    let (netlist, graph, constraints) = fixture(&library, "comb_mux_adder");
-    let first = file_of(&netlist, &graph, &constraints);
-    let second = file_of(&netlist, &graph, &constraints);
+    let (netlist, constraints) = fixture(&library, "comb_mux_adder");
+    let first = file_of(&netlist, &constraints);
+    let second = file_of(&netlist, &constraints);
     assert_eq!(first, second);
     assert!(!first.contains("DATE"));
     // The select arc of the multiplexer is `non_unate`: its two input edges

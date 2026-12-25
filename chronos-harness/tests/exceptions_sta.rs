@@ -20,7 +20,6 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chronos::graph::build;
 use chronos::sta::{self, Analysis, TimingConstraints, TimingResult};
 use chronos_harness::compare::{compare, Tolerance};
 use chronos_harness::design;
@@ -60,7 +59,7 @@ fn cases(fixture: &Fixture) -> R<Vec<(String, PathBuf)>> {
 fn analyze(fixture: &Fixture, sdc: &Path) -> R<(TimingConstraints, TimingResult)> {
     let library = design::library()?;
     design::with_design(fixture, &library, sdc, |netlist, constraints| {
-        let result = sta::analyze(netlist, &build(netlist)?, &constraints)?;
+        let result = sta::analyze(netlist, &constraints)?;
         Ok((constraints, result))
     })
 }
