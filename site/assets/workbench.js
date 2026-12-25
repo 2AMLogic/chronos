@@ -10,19 +10,15 @@ const LIBERTY_FIXTURE = "chronos_test_stdcells.lib";
 
 const PRESETS = {
   rc_pipeline: {
-    top: "rc_pipeline",
     defaultClockPs: 80
   },
   reg_to_reg: {
-    top: "reg_to_reg",
     defaultClockPs: 100
   },
   comb_mux_adder: {
-    top: "comb_mux_adder",
     defaultClockPs: 100
   },
   inv_chain: {
-    top: "inv_chain",
     defaultClockPs: 100
   }
 };
@@ -36,7 +32,6 @@ const state = {
     spef: "",
     liberty: ""
   },
-  top: "rc_pipeline",
   clockPs: 80,
   lastResponse: null,
   selectedPathIndex: 0,
@@ -48,8 +43,7 @@ const state = {
   libertyFixture: null,
   reqCounter: 0,
   inFlightId: null,
-  queuedRun: null,
-  wasmBytes: 0
+  queuedRun: null
 };
 
 const dom = {};
@@ -150,8 +144,6 @@ function buildStdinPayload(clockOverridePs) {
       ? String(clockOverridePs)
       : "";
   return [
-    "===TOP===",
-    "",
     "===CLOCK_PS===",
     clockField,
     "===LIBERTY===",
@@ -228,7 +220,6 @@ function initWorker() {
   state.worker.onmessage = (ev) => {
     const msg = ev.data || {};
     if (msg.wasmBytes && msg.wasmBytes > 0) {
-      state.wasmBytes = msg.wasmBytes;
       dom.wasmSizeReadout.textContent = `chronos_wasm.wasm (${(msg.wasmBytes / 1024).toFixed(1)} KB)`;
     }
     if (msg.type === "ready") {
@@ -305,7 +296,6 @@ async function loadPreset(key) {
 
 function applyPreset(key, preset, files) {
   state.presetKey = key;
-  state.top = preset.top;
   state.clockPs = preset.defaultClockPs;
   state.buffers.verilog = files.verilog;
   state.buffers.sdc = files.sdc;
@@ -713,7 +703,6 @@ function renderTimingGraphSvg(resp) {
 
   // 4. Assign pixel geometry with generous inter-stage wiring channels.
   const marginX = 26;
-  const marginY = 44;
   const colGap = maxCol >= 6 ? 218 : 234;
   const rowGap = 42;
 

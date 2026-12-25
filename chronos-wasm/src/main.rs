@@ -1,7 +1,7 @@
 //! Zero-dependency WASI WebAssembly runner for `chronos` static timing analysis.
 //!
-//! Reads a section-delimited request (`===TOP===`, `===CLOCK_PS===`,
-//! `===LIBERTY===`, `===VERILOG===`, `===SDC===`, `===SPEF===`) from standard
+//! Reads a section-delimited request (`===CLOCK_PS===`, `===LIBERTY===`,
+//! `===VERILOG===`, `===SDC===`, `===SPEF===`) from standard
 //! input, executes Liberty/Verilog/SDC/SPEF parsing and min/max static timing
 //! analysis via `chronos`, and emits deterministic RFC 8259 JSON to standard
 //! output using only the Rust standard library.
@@ -44,7 +44,6 @@ fn main() -> ExitCode {
 
 #[derive(Debug, Default)]
 struct Request {
-    top: String,
     clock_ps: Option<f64>,
     liberty: String,
     verilog: String,
@@ -55,7 +54,6 @@ struct Request {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Section {
     None,
-    Top,
     ClockPs,
     Liberty,
     Verilog,
@@ -71,10 +69,6 @@ fn parse_request(input: &str) -> Result<Request, String> {
     for raw_line in input.split('\n') {
         let trimmed = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         match trimmed {
-            "===TOP===" => {
-                section = Section::Top;
-                continue;
-            }
             "===CLOCK_PS===" => {
                 section = Section::ClockPs;
                 continue;
@@ -100,7 +94,6 @@ fn parse_request(input: &str) -> Result<Request, String> {
 
         let target = match section {
             Section::None => continue,
-            Section::Top => &mut req.top,
             Section::ClockPs => &mut clock_raw,
             Section::Liberty => &mut req.liberty,
             Section::Verilog => &mut req.verilog,
@@ -113,7 +106,6 @@ fn parse_request(input: &str) -> Result<Request, String> {
         target.push_str(trimmed);
     }
 
-    req.top = req.top.trim().to_owned();
     let clock_trimmed = clock_raw.trim();
     if !clock_trimmed.is_empty() {
         let period: f64 = clock_trimmed
@@ -137,15 +129,7 @@ fn parse_request(input: &str) -> Result<Request, String> {
     Ok(req)
 }
 
-fn select_top_module<'s, 'a>(
-    design: &'s Design<'a>,
-    requested: &str,
-) -> Result<&'s Module<'a>, String> {
-    if !requested.is_empty() {
-        return design
-            .module(requested)
-            .ok_or_else(|| format!("[verilog] top module {requested:?} not found in netlist"));
-    }
+fn select_top_module<'s, 'a>(design: &'s Design<'a>) -> Result<&'s Module<'a>, String> {
     if design.modules.len() <= 1 {
         return design
             .modules
@@ -522,7 +506,7 @@ pub fn run_sta_json(stdin_text: &str) -> Result<String, String> {
     let library = Library::from_ast(&lib_ast).map_err(|e| format!("[liberty] {e}"))?;
 
     let design = parse_verilog(&req.verilog).map_err(|e| format!("[verilog] {e}"))?;
-    let module = select_top_module(&design, &req.top)?;
+    let module = select_top_module(&design)?;
     let netlist = link(module, &library).map_err(|e| format!("[link] {e}"))?;
 
     let graph = build(&netlist).map_err(|e| format!("[graph] {e}"))?;
@@ -1276,17 +1260,9 @@ mod tests {
 
     const LIBERTY: &str = include_str!("../../fixtures/chronos_test_stdcells.lib");
 
-    fn build_payload(
-        top: &str,
-        clock_ps: Option<f64>,
-        verilog: &str,
-        sdc: &str,
-        spef: &str,
-    ) -> String {
+    fn build_payload(clock_ps: Option<f64>, verilog: &str, sdc: &str, spef: &str) -> String {
         let mut s = String::new();
-        s.push_str("===TOP===\n");
-        s.push_str(top);
-        s.push_str("\n===CLOCK_PS===\n");
+        s.push_str("===CLOCK_PS===\n");
         if let Some(p) = clock_ps {
             let _ = write!(s, "{p}");
         }
@@ -1305,7 +1281,6 @@ mod tests {
     #[test]
     fn preset_inv_chain_emits_valid_json_and_matches_golden_wns() {
         let req = build_payload(
-            "inv_chain",
             None,
             include_str!("../../fixtures/inv_chain/inv_chain.v"),
             include_str!("../../fixtures/inv_chain/inv_chain.sdc"),
@@ -1319,7 +1294,6 @@ mod tests {
 
         // Overriding clock period to 230 ps makes inv_chain meet timing!
         let met_req = build_payload(
-            "inv_chain",
             Some(230.0),
             include_str!("../../fixtures/inv_chain/inv_chain.v"),
             include_str!("../../fixtures/inv_chain/inv_chain.sdc"),
@@ -1334,7 +1308,6 @@ mod tests {
     #[test]
     fn preset_comb_mux_adder_emits_valid_json_and_matches_golden_wns() {
         let req = build_payload(
-            "comb_mux_adder",
             None,
             include_str!("../../fixtures/comb_mux_adder/comb_mux_adder.v"),
             include_str!("../../fixtures/comb_mux_adder/comb_mux_adder.sdc"),
@@ -1350,7 +1323,6 @@ mod tests {
     #[test]
     fn preset_reg_to_reg_emits_valid_json_and_transitions_with_clock_slider() {
         let req = build_payload(
-            "reg_to_reg",
             None,
             include_str!("../../fixtures/reg_to_reg/reg_to_reg.v"),
             include_str!("../../fixtures/reg_to_reg/reg_to_reg.sdc"),
@@ -1364,7 +1336,6 @@ mod tests {
 
         // Tightening clock to 75 ps causes a setup violation.
         let tight = build_payload(
-            "reg_to_reg",
             Some(75.0),
             include_str!("../../fixtures/reg_to_reg/reg_to_reg.v"),
             include_str!("../../fixtures/reg_to_reg/reg_to_reg.sdc"),
@@ -1381,7 +1352,6 @@ mod tests {
     #[test]
     fn preset_rc_pipeline_with_spef_emits_elmore_wire_delays() {
         let req = build_payload(
-            "rc_pipeline",
             None,
             include_str!("../../fixtures/rc_pipeline/rc_pipeline.v"),
             include_str!("../../fixtures/rc_pipeline/rc_pipeline.sdc"),
@@ -1400,7 +1370,6 @@ mod tests {
     #[test]
     fn preset_async_reset_emits_its_recovery_and_removal_checks() {
         let req = build_payload(
-            "async_reset",
             None,
             include_str!("../../fixtures/async_reset/async_reset.v"),
             include_str!("../../fixtures/async_reset/async_reset.sdc"),
