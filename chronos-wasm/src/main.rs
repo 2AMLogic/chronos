@@ -152,16 +152,6 @@ fn select_top_module<'s, 'a>(design: &'s Design<'a>) -> Result<&'s Module<'a>, S
         .unwrap_or(&design.modules[0]))
 }
 
-fn pin_report_name(netlist: &Netlist<'_>, terminal: Terminal) -> String {
-    match terminal {
-        Terminal::Port(net) => netlist.nets[net.0].name.clone(),
-        Terminal::Pin { instance, pin } => {
-            let inst = &netlist.instances[instance];
-            format!("{}/{}", inst.name, inst.pins[pin].pin.name)
-        }
-    }
-}
-
 fn terminal_cell_type<'a>(netlist: &'a Netlist<'_>, terminal: Terminal) -> &'a str {
     match terminal {
         Terminal::Port(net) => match netlist.nets[net.0].port {
@@ -559,7 +549,7 @@ fn format_response(
 ) -> String {
     let mut vertex_by_pin: HashMap<String, usize> = HashMap::with_capacity(graph.vertices.len());
     for (idx, vertex) in graph.vertices.iter().enumerate() {
-        vertex_by_pin.insert(pin_report_name(netlist, vertex.terminal), idx);
+        vertex_by_pin.insert(netlist.report_name(vertex.terminal), idx);
     }
 
     // Deduplicate paths to worst-slack per (endpoint, analysis) and sort worst slack first.
@@ -943,7 +933,7 @@ fn format_response(
     j.key("nodes");
     j.begin_arr();
     for (vid, vertex) in graph.vertices.iter().enumerate() {
-        let label = pin_report_name(netlist, vertex.terminal);
+        let label = netlist.report_name(vertex.terminal);
         let kind = match vertex.terminal {
             Terminal::Port(_) => match vertex.direction {
                 Direction::Input => "input_port",
@@ -1012,8 +1002,8 @@ fn format_response(
             if !seen_check_pairs.insert(pair) {
                 continue;
             }
-            let pin_label = pin_report_name(netlist, vertex.terminal);
-            let clk_label = pin_report_name(netlist, graph.vertices[chk.related.0].terminal);
+            let pin_label = netlist.report_name(vertex.terminal);
+            let clk_label = netlist.report_name(graph.vertices[chk.related.0].terminal);
             j.begin_obj();
             j.field_usize("pin_vertex", vid);
             j.field_usize("clock_vertex", chk.related.0);

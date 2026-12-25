@@ -2197,7 +2197,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         }
         for (v, vertex) in self.graph.vertices.iter().enumerate() {
             if !vertex.checks.is_empty() {
-                let pin = pin_name(self.netlist, vertex.terminal);
+                let pin = self.netlist.report_name(vertex.terminal);
                 endpoints.insert(
                     pin.clone(),
                     Endpoint {
@@ -2266,7 +2266,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 let pin_load = self.terminal_cap(load);
                 if pin_load < 0.0 {
                     return Err(StaError::NegativeCapacitance {
-                        what: format!("pin load at {:?}", pin_name(netlist, load)),
+                        what: format!("pin load at {:?}", netlist.report_name(load)),
                         value: pin_load,
                     });
                 }
@@ -2533,7 +2533,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             && arrivals.kept >= self.max_arrivals_per_vertex
         {
             return Err(StaError::ArrivalBudget {
-                pin: pin_name(self.netlist, self.graph.vertices[v.0].terminal),
+                pin: self.netlist.report_name(self.graph.vertices[v.0].terminal),
                 analysis,
                 arrivals: arrivals.kept + 1,
                 limit: self.max_arrivals_per_vertex,
@@ -2909,7 +2909,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         });
         launch.unwrap_or_else(|| {
             data.first().map_or_else(String::new, |&(v, _, _)| {
-                pin_name(self.netlist, self.graph.vertices[v.0].terminal)
+                self.netlist.report_name(self.graph.vertices[v.0].terminal)
             })
         })
     }
@@ -2952,25 +2952,13 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     fn point(&self, (v, edge, arrival): (VertexId, Transition, Arrival), shift: f64) -> PathPoint {
         let net = self.driven[v.0];
         PathPoint {
-            pin: pin_name(self.netlist, self.graph.vertices[v.0].terminal),
+            pin: self.netlist.report_name(self.graph.vertices[v.0].terminal),
             transition: edge,
             arrival: arrival.time + shift,
             delay: arrival.via.map_or(0.0, |via| via.delay),
             slew: arrival.slew,
             cap: net.map(|net| self.caps[net.0]),
             fanout: net.map(|net| self.fanout[net.0]),
-        }
-    }
-}
-
-/// How a timing report names a terminal: the port, or `instance/pin`. A
-/// diagnostic writes [`Netlist::name`], with a dot.
-fn pin_name(netlist: &Netlist<'_>, terminal: Terminal) -> String {
-    match terminal {
-        Terminal::Port(net) => netlist.nets[net.0].name.clone(),
-        Terminal::Pin { instance, pin } => {
-            let instance = &netlist.instances[instance];
-            format!("{}/{}", instance.name, instance.pins[pin].pin.name)
         }
     }
 }
