@@ -397,10 +397,7 @@ fn the_oracle_reading_our_sdf_reports_the_golden_slacks() {
     }
 
     // Negative control: one delay changed by hand moves the slacks it is on.
-    let fixture = fixtures::ALL
-        .iter()
-        .find(|f| f.name == "reg_to_reg")
-        .unwrap();
+    let fixture = fixtures::by_name("reg_to_reg").unwrap();
     let text = written(fixture).replacen(
         "(IOPATH A Z (21.515000::21.515000) (21.515000::21.515000))",
         "(IOPATH A Z (50.000000::50.000000) (50.000000::50.000000))",

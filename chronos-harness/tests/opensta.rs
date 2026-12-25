@@ -1392,10 +1392,6 @@ impl Drop for Scratch {
     }
 }
 
-fn fixture_named(name: &str) -> &fixtures::Fixture {
-    fixtures::ALL.iter().find(|f| f.name == name).unwrap()
-}
-
 fn fixture_run(fixture: &fixtures::Fixture, sdc: impl Into<PathBuf>) -> StaRun {
     StaRun::new(fixture.top())
         .liberty(fixtures::cells())
@@ -1426,7 +1422,7 @@ fn the_live_oracle_reads_generated_wide_and_error_named_clocks() {
     }
 
     // A generated clock reports a zero period to `get_property`.
-    let reg_to_reg = fixture_named("reg_to_reg");
+    let reg_to_reg = fixtures::by_name("reg_to_reg").unwrap();
     let (_scratch, sdc) = Scratch::sdc(
         "div2",
         std::fs::read_to_string(reg_to_reg.sdc())
@@ -1453,7 +1449,7 @@ fn the_live_oracle_reads_generated_wide_and_error_named_clocks() {
     out.report.validate().unwrap();
 
     // A 20 ns clock: the waveform fields of its table row touch.
-    let inv_chain = fixture_named("inv_chain");
+    let inv_chain = fixtures::by_name("inv_chain").unwrap();
     let (_scratch, sdc) = Scratch::sdc(
         "wide",
         std::fs::read_to_string(inv_chain.sdc()).unwrap().replace(
