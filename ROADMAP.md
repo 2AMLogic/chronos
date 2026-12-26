@@ -181,9 +181,14 @@ The rest of plan step 5, each with a differential comparison:
   ([`README.md` §Why build this](README.md#why-build-this), item 2).
 - **In-process multi-corner STA**: all PVT/RC corners over one compiled timing
   graph (README §Why build this, item 1). The plan has no step for it.
-- **Structured JSON timing diagnostics from the engine**: slack histograms,
-  critical-path breakdowns and pin-load/slew diagnostics (README §Why build
-  this, item 3). Today the JSON report schema lives in the harness crate.
+- **Structured JSON timing diagnostics from the engine**: slack histograms
+  and critical-path breakdowns (README §Why build this, item 3). The
+  per-net guidance a timing-driven flow needs is there (#148):
+  `chronos::pnr_guidance` states the least slack over the paths through
+  every pin, the load and slew headroom of every net, the pins that break a
+  drive limit and the cells that can stand in for one another, with its
+  JSON schema in `chronos-harness` and every net compared with the oracle.
+  Today both JSON schemas live in the harness crate.
 - **Open-PDK regression libraries** fetched by pinned reference, which
   [`CONTRIBUTING.md`](CONTRIBUTING.md) permits; today the tree holds one
   one-cell IHP sg13g2 excerpt.

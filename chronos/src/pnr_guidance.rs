@@ -1,0 +1,920 @@
+//! Timing guidance for placement and routing: how critical each net is, how
+//! much headroom its driver and its loads have to the drive limits of the
+//! library, and which cells can stand in for one another.
+//!
+//! [`guidance`] reads a linked [`Netlist`], its [`TimingConstraints`] and the
+//! [`TimingResult`] of the analysis under them, and states, per net bit:
+//!
+//! * **Criticality.** The least slack over the timed paths through the
+//!   driver and the loads of the net ([`TimingResult::slacks`]), under
+//!   `Max` for setup and under `Min` for hold; `None` where no timed path
+//!   passes the net, so that a net a clock network alone reaches, or one
+//!   that ends before any check, states `None` and never zero.
+//!   `criticality` is `min(1, max(0, 1 − s / T_ref))^α` of the setup slack
+//!   `s`: 1 where the worst path through the net fails, 0 where its slack
+//!   is `T_ref` or more, and in between for a slack between them, within
+//!   `[0, 1]` for a negative slack too. `α` is
+//!   [`criticality_exponent`](GuidanceOptions::criticality_exponent), 1 by
+//!   default. `T_ref` is [`reference_slack_ps`](GuidanceOptions::reference_slack_ps)
+//!   when the options state it, else the smallest period among the clocks
+//!   of the constraints, so that with several clocks a path captured by the
+//!   fastest one is critical at the slack its period leaves. With no clock
+//!   and no stated reference there is no `T_ref`, and `criticality` is
+//!   `None`.
+//! * **Load.** The total capacitance the driver sees
+//!   ([`TimingResult::loads`]) and the number of loads, against the
+//!   `max_capacitance` of the driver pin or, where the pin states none,
+//!   the `default_max_capacitance` of the library
+//!   ([`Library::max_capacitance`]). The slack is the limit less the load.
+//!   A driver that is a port, or whose pin and library state no limit,
+//!   states `None` for the limit and the slack.
+//! * **Slew.** The largest slew at the loads of the net
+//!   ([`TimingResult::slews`]) against the smallest `max_transition` limit
+//!   of the loads, each the pin's own or the library's
+//!   `default_max_transition` ([`Library::max_transition`]). The slew slack
+//!   is the least over the loads of a limit less the slew at that load. A
+//!   load that is a port has no limit of its own and is passed over; where
+//!   no load states one, the limit and the slack are `None`.
+//!
+//! The summary states the worst and the total negative slack over the
+//! endpoints under each analysis, as a report of [`crate::sta`] lists
+//! them, and the violations of the two limits over every pin of an instance
+//! that has a slew or drives a net: a pin whose slew is above its
+//!   `max_transition`, or whose net loads it above its `max_capacitance`
+//!   ([`LimitViolation`]). The limits come from the Liberty reference
+//!   (Liberty Reference Manual R-2020.09, ch. 2, "pin Group" and "library
+//!   Group"). OpenSTA 3.1.0 checks a pin against its own limits alone and
+//!   reports none for a pin that relies on a library default; the harness
+//!   compares what it does report.
+//!
+//! The nets are listed by name. With [`max_nets`](GuidanceOptions::max_nets)
+//! the most critical ones come first, by criticality and then by name, and
+//! the list is cut to that many; the summary says how many there are.
+//!
+//! [`cell_groups`] clusters the cells of a library that a sizing pass can
+//! choose between: the cells whose pins have the same names and directions,
+//! whose output pins have the same boolean `function`, and whose `ff` and
+//! `latch` groups behave alike, each ordered from the weakest to the
+//! strongest drive. Only groups of two cells or more are listed.
+//!
+//! Nothing here panics on input. Options that give no criticality are a
+//! [`GuidanceError`]. The values are those of the analysis, in ps and fF.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use crate::liberty::{
+    Cell, ClearPreset, Direction, Expr, FlipFlop, Latch, Library, Table, Variable,
+};
+use crate::netlist::{Netlist, Terminal};
+use crate::sta::{Analysis, TimingConstraints, TimingResult};
+
+/// The timing guidance of a design for placement and routing.
+///
+/// # Errors
+///
+/// Returns a [`GuidanceError::CriticalityExponent`] when
+/// [`criticality_exponent`](GuidanceOptions::criticality_exponent) is not a
+/// positive finite number, and a [`GuidanceError::ReferenceSlack`] when
+/// [`reference_slack_ps`](GuidanceOptions::reference_slack_ps) is not a
+/// positive finite number.
+///
+/// # Examples
+///
+/// ```
+/// use chronos::liberty::{parse as parse_library, Library};
+/// use chronos::netlist::{link, parse};
+/// use chronos::pnr_guidance::{cell_groups, guidance, GuidanceOptions, Limit};
+/// use chronos::sta::{
+///     analyze, Clock, ClockPropagation, InputConstraint, InputReference, OutputConstraint,
+///     TimingConstraints,
+/// };
+///
+/// let library_src = r#"
+///   library (demo) {
+///     time_unit : "1ps"; capacitive_load_unit (1, ff); voltage_unit : "1V";
+///     current_unit : "1mA"; pulling_resistance_unit (1, kohm); leakage_power_unit : "1nW";
+///     default_max_transition : 30.0;
+///     lu_table_template (t) {
+///       variable_1 : input_net_transition;
+///       index_1 ( "5.0, 50.0" );
+///     }
+///     cell (INV) {
+///       pin (A) { direction : input; capacitance : 2.0; }
+///       pin (ZN) {
+///         direction : output;
+///         function : "A'";
+///         max_capacitance : 8.0;
+///         timing () {
+///           related_pin : "A"; timing_sense : negative_unate;
+///           cell_rise (t) { values ( "22.0, 40.0" ); }
+///           cell_fall (t) { values ( "16.5, 30.0" ); }
+///           rise_transition (t) { values ( "31.0, 40.0" ); }
+///           fall_transition (t) { values ( "31.0, 40.0" ); }
+///         }
+///       }
+///     }
+///   }
+/// "#;
+/// let library = Library::from_ast(&parse_library(library_src)?)?;
+/// let netlist_src = "module top (a, b);\n  input a;\n  output b;\n  INV u1 (.A(a), .ZN(b));\nendmodule\n";
+/// let netlist = link(&parse(netlist_src)?.modules[0], &library)?;
+/// let constraints = TimingConstraints {
+///     clocks: [("vclk".to_owned(), Clock {
+///         period: 100.0, waveform: vec![0.0, 50.0],
+///         propagation: ClockPropagation::Ideal, sources: Vec::new(),
+///     })].into(),
+///     inputs: [("a".to_owned(), InputConstraint {
+///         arrival_min: 10.0, arrival_max: 10.0, transition_rise: 10.0, transition_fall: 10.0,
+///         reference: InputReference::clock("vclk"),
+///     })].into(),
+///     outputs: [("b".to_owned(), OutputConstraint {
+///         clock: "vclk".to_owned(), delay_min: 1.0, delay_max: 5.0, pin_load: 12.0,
+///     })].into(),
+///     wire_caps: Default::default(), exceptions: Vec::new(),
+/// };
+/// let timing = analyze(&netlist, &constraints)?;
+/// let result = guidance(&netlist, &library, &constraints, &timing, &GuidanceOptions::default())?;
+///
+/// // A falling edge on a takes 22 + 18 * 5 / 45 = 24 ps to rise on b, and
+/// // switches in 31 + 9 * 5 / 45 = 32 ps: b loads u1/ZN with its pin load.
+/// let b = &result.nets[1];
+/// assert_eq!((b.net_name.as_str(), b.total_load_ff), ("b", 12.0));
+/// assert_eq!((b.max_cap_limit_ff, b.cap_slack_ff), (Some(8.0), Some(-4.0)));
+/// // b is a port, which has no limit of its own: its slew is stated, and
+/// // no limit or slew slack is.
+/// assert_eq!((b.worst_sink_slew_ps, b.max_slew_limit_ps, b.slew_slack_ps), (Some(32.0), None, None));
+/// // Required at 95 ps against an arrival at 34 ps: 61 ps of setup slack,
+/// // so b is critical at 1 - 61 / 100.
+/// assert_eq!(b.worst_setup_slack_ps, Some(61.0));
+/// assert!((b.criticality.unwrap() - 0.39).abs() < 1e-12);
+/// // The 32 ps at u1/ZN break the library's default of 30 ps.
+/// assert_eq!(
+///     result.violations.iter().map(|v| (v.pin.as_str(), v.kind, v.slack)).collect::<Vec<_>>(),
+///     [
+///         ("u1/ZN", Limit::MaxCapacitance, -4.0),
+///         ("u1/ZN", Limit::MaxTransition, -2.0)
+///     ]
+/// );
+/// assert_eq!(result.summary.electrical_violation_count, 2);
+/// // A library with one cell has no group of cells to choose between.
+/// assert!(cell_groups(&library).is_empty());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn guidance(
+    netlist: &Netlist<'_>,
+    library: &Library,
+    constraints: &TimingConstraints,
+    result: &TimingResult,
+    options: &GuidanceOptions,
+) -> Result<Guidance, GuidanceError> {
+    if !options.criticality_exponent.is_finite() || options.criticality_exponent <= 0.0 {
+        return Err(GuidanceError::CriticalityExponent {
+            value: options.criticality_exponent,
+        });
+    }
+    let reference = match options.reference_slack_ps {
+        Some(value) if value.is_finite() && value > 0.0 => Some(value),
+        Some(value) => return Err(GuidanceError::ReferenceSlack { value }),
+        None => constraints
+            .clocks
+            .values()
+            .map(|clock| clock.period)
+            .filter(|period| period.is_finite() && *period > 0.0)
+            .fold(None, |smallest: Option<f64>, period| {
+                Some(smallest.map_or(period, |kept| kept.min(period)))
+            }),
+    };
+    // Each pin states one slack per analysis.
+    let mut slacks: BTreeMap<&str, [Option<f64>; 2]> = BTreeMap::new();
+    for slack in &result.slacks {
+        let at = slacks.entry(slack.pin.as_str()).or_insert([None; 2]);
+        at[match slack.analysis {
+            Analysis::Min => 0,
+            Analysis::Max => 1,
+        }] = Some(slack.slack);
+    }
+    let slews: BTreeMap<&str, f64> = result
+        .slews
+        .iter()
+        .map(|slew| (slew.pin.as_str(), slew.slew))
+        .collect();
+    let mut nets = Vec::with_capacity(netlist.nets.len());
+    for (net, bit) in netlist.nets.iter().enumerate() {
+        let name = |terminal| netlist.report_name(terminal);
+        let pins = || {
+            bit.driver
+                .iter()
+                .chain(&bit.loads)
+                .map(|terminal| name(*terminal))
+        };
+        let worst = |analysis: usize| {
+            pins()
+                .filter_map(|pin| slacks.get(pin.as_str()).and_then(|at| at[analysis]))
+                .fold(None, |worst: Option<f64>, slack| {
+                    Some(worst.map_or(slack, |kept| kept.min(slack)))
+                })
+        };
+        let (setup, hold) = (worst(1), worst(0));
+        let pin_of = |terminal| match terminal {
+            Terminal::Pin { instance, pin } => Some(netlist.instances[instance].pins[pin].pin),
+            Terminal::Port(_) => None,
+        };
+        let drives = bit
+            .driver
+            .and_then(pin_of)
+            .filter(|pin| matches!(pin.direction, Direction::Output | Direction::Inout));
+        let max_cap_limit_ff = drives.and_then(|pin| library.max_capacitance(pin));
+        let load = &result.loads[net];
+        let cap_slack_ff = max_cap_limit_ff.map(|limit| limit - load.cap);
+        // A load that is a port has a slew and no limit of its own.
+        let sinks = bit.loads.iter().filter_map(|load| {
+            let slew = slews.get(name(*load).as_str()).copied()?;
+            Some((
+                slew,
+                pin_of(*load).and_then(|pin| library.max_transition(pin)),
+            ))
+        });
+        let worst_sink_slew_ps = sinks
+            .clone()
+            .map(|(slew, _)| slew)
+            .fold(None, |worst: Option<f64>, slew| {
+                Some(worst.map_or(slew, |kept| kept.max(slew)))
+            });
+        let max_slew_limit_ps = sinks
+            .clone()
+            .filter_map(|(_, limit)| limit)
+            .fold(None, |least: Option<f64>, limit| {
+                Some(least.map_or(limit, |kept| kept.min(limit)))
+            });
+        let slew_slack_ps = sinks
+            .filter_map(|(slew, limit)| limit.map(|limit| limit - slew))
+            .fold(None, |least: Option<f64>, slack| {
+                Some(least.map_or(slack, |kept| kept.min(slack)))
+            });
+        nets.push(NetGuidance {
+            net_name: bit.name.clone(),
+            driver_pin: bit.driver.map(name),
+            sink_count: load.fanout,
+            total_load_ff: load.cap,
+            max_cap_limit_ff,
+            cap_slack_ff,
+            worst_sink_slew_ps,
+            max_slew_limit_ps,
+            slew_slack_ps,
+            worst_setup_slack_ps: setup,
+            worst_hold_slack_ps: hold,
+            criticality: setup.zip(reference).map(|(slack, reference)| {
+                criticality(slack, reference, options.criticality_exponent)
+            }),
+        });
+    }
+    let net_count = nets.len();
+    let nets_truncated = options.max_nets.is_some_and(|max| nets.len() > max);
+    if nets_truncated {
+        nets.sort_by(|a, b| {
+            b.criticality
+                .partial_cmp(&a.criticality)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.net_name.cmp(&b.net_name))
+        });
+        nets.truncate(options.max_nets.unwrap_or(0));
+    } else {
+        nets.sort_by(|a, b| a.net_name.cmp(&b.net_name));
+    }
+    let summary = Summary {
+        worst_setup_slack_ps: worst_slack(result, Analysis::Max),
+        total_negative_setup_slack_ps: total_negative_slack(result, Analysis::Max),
+        worst_hold_slack_ps: worst_slack(result, Analysis::Min),
+        total_negative_hold_slack_ps: total_negative_slack(result, Analysis::Min),
+        electrical_violation_count: 0,
+        net_count,
+        nets_truncated,
+        reference_slack_ps: reference,
+    };
+    let violations = limit_violations(netlist, library, result, &slews);
+    let cell_groups = if options.cell_groups {
+        cell_groups(library)
+    } else {
+        Vec::new()
+    };
+    Ok(Guidance {
+        summary: Summary {
+            electrical_violation_count: violations.len(),
+            ..summary
+        },
+        nets,
+        violations,
+        cell_groups,
+    })
+}
+
+/// The criticality of a slack `slack_ps` against the reference
+/// `reference_ps`: `min(1, max(0, 1 − slack / reference))^exponent`.
+pub fn criticality(slack_ps: f64, reference_ps: f64, exponent: f64) -> f64 {
+    (1.0 - slack_ps / reference_ps)
+        .clamp(0.0, 1.0)
+        .powf(exponent)
+}
+
+fn worst_slack(result: &TimingResult, analysis: Analysis) -> Option<f64> {
+    result
+        .paths
+        .iter()
+        .filter(|path| path.analysis == analysis)
+        .map(|path| path.slack)
+        .min_by(f64::total_cmp)
+}
+
+fn total_negative_slack(result: &TimingResult, analysis: Analysis) -> Option<f64> {
+    worst_slack(result, analysis).map(|_| {
+        result
+            .paths
+            .iter()
+            .filter(|path| path.analysis == analysis && path.slack < 0.0)
+            .fold(0.0, |total, path| total + path.slack)
+    })
+}
+
+/// The pins of the instances whose slew is above their `max_transition`, or
+/// whose net loads them above their `max_capacitance`, by pin and limit.
+fn limit_violations(
+    netlist: &Netlist<'_>,
+    library: &Library,
+    result: &TimingResult,
+    slews: &BTreeMap<&str, f64>,
+) -> Vec<LimitViolation> {
+    let mut violations = Vec::new();
+    for (instance, cell) in netlist.instances.iter().enumerate() {
+        for (at, connection) in cell.pins.iter().enumerate() {
+            let pin = connection.pin;
+            let name = netlist.report_name(Terminal::Pin { instance, pin: at });
+            let drives = matches!(pin.direction, Direction::Output | Direction::Inout);
+            if let (Some(limit), Some(value)) = (
+                library.max_capacitance(pin).filter(|_| drives),
+                connection
+                    .net
+                    .and_then(|net| result.loads.get(net.0))
+                    .map(|load| load.cap),
+            ) {
+                let slack = limit - value;
+                if slack < 0.0 {
+                    violations.push(LimitViolation {
+                        pin: name.clone(),
+                        kind: Limit::MaxCapacitance,
+                        limit,
+                        value,
+                        slack,
+                    });
+                }
+            }
+            if let (Some(limit), Some(value)) = (
+                library.max_transition(pin),
+                slews.get(name.as_str()).copied(),
+            ) {
+                let slack = limit - value;
+                if slack < 0.0 {
+                    violations.push(LimitViolation {
+                        pin: name,
+                        kind: Limit::MaxTransition,
+                        limit,
+                        value,
+                        slack,
+                    });
+                }
+            }
+        }
+    }
+    violations.sort_by(|a, b| a.pin.cmp(&b.pin).then(a.kind.cmp(&b.kind)));
+    violations
+}
+
+/// The cells of `library` that can stand in for one another, as the
+/// [module documentation](self) describes, in the order of the library.
+pub fn cell_groups(library: &Library) -> Vec<CellGroup> {
+    let mut groups: Vec<(Behaviour, Vec<&Cell>)> = Vec::new();
+    for cell in &library.cells {
+        let key = Behaviour::of(cell);
+        match groups.iter_mut().find(|(kept, _)| *kept == key) {
+            Some((_, cells)) => cells.push(cell),
+            None => groups.push((key, vec![cell])),
+        }
+    }
+    groups
+        .into_iter()
+        .filter(|(_, cells)| cells.len() > 1)
+        .map(|(_, cells)| CellGroup {
+            cells: by_drive(cells),
+        })
+        .collect()
+}
+
+/// How the cells `cells` behave alike, from the weakest to the strongest
+/// drive: by the drive resistance, the largest first, and by name.
+fn by_drive(cells: Vec<&Cell>) -> Vec<CellDrive> {
+    let mut cells: Vec<(Option<f64>, &Cell)> =
+        cells.into_iter().map(|cell| (drive(cell), cell)).collect();
+    cells.sort_by(|(a, cell), (b, other)| {
+        b.partial_cmp(a)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| cell.name.cmp(&other.name))
+    });
+    cells
+        .into_iter()
+        .map(|(drive, cell)| CellDrive {
+            name: cell.name.clone(),
+            drive_ps_per_ff: drive,
+            footprint: cell.cell_footprint.clone(),
+        })
+        .collect()
+}
+
+/// The drive resistance of `cell` in ps/fF: the smallest, over its outputs
+/// and their delay tables, of how much the delay grows per fF of load
+/// between the ends of the load axis, at the smallest input transition.
+fn drive(cell: &Cell) -> Option<f64> {
+    let mut least: Option<f64> = None;
+    for pin in cell
+        .pins
+        .iter()
+        .filter(|pin| matches!(pin.direction, Direction::Output | Direction::Inout))
+    {
+        for arc in &pin.timing {
+            for table in [&arc.cell_rise, &arc.cell_fall].into_iter().flatten() {
+                if let Some(slope) = load_slope(table) {
+                    least = Some(least.map_or(slope, |kept| kept.min(slope)));
+                }
+            }
+        }
+    }
+    least
+}
+
+/// How much a delay table grows per fF of load between the ends of its
+/// load axis, at the smallest input transition; `None` for a table not
+/// indexed by the load.
+fn load_slope(table: &Table) -> Option<f64> {
+    let along = |axis: &[f64], values: &[f64]| {
+        let (&first, rest) = axis.split_first()?;
+        let &last = rest.last()?;
+        let (&low, values) = values.split_first()?;
+        let &high = values.last()?;
+        (last > first).then(|| (high - low) / (last - first))
+    };
+    match table {
+        Table::One { variable_1, table } => match variable_1 {
+            Variable::TotalOutputNetCapacitance => along(table.axis(), table.values()),
+            _ => None,
+        },
+        Table::Two {
+            variable_1,
+            variable_2,
+            table,
+        } => {
+            let width = table.axis2().len();
+            match (*variable_1, *variable_2) {
+                (Variable::TotalOutputNetCapacitance, _) => {
+                    let first_column: Vec<f64> = table.values()[..]
+                        .chunks_exact(width)
+                        .map(|row| row[0])
+                        .collect();
+                    along(table.axis1(), &first_column)
+                }
+                (_, Variable::TotalOutputNetCapacitance) => {
+                    along(table.axis2(), &table.values()[..width])
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
+/// What a cell does that another must do too to stand in for it: its pins,
+/// the functions of its outputs and its sequential behaviour, each as a
+/// truth table over its input pins and two state variables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Behaviour {
+    pins: Vec<(String, Direction)>,
+    outputs: Vec<(String, Option<Vec<bool>>)>,
+    sequential: Vec<Seq>,
+    /// The name of a cell with too many inputs to enumerate, which is like
+    /// no other; `None` otherwise.
+    alone: Option<String>,
+}
+
+/// The `ff` or `latch` groups of a cell as truth tables, with their
+/// asynchronous inputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Seq {
+    flip_flop: bool,
+    clocked_on: Option<Vec<bool>>,
+    next_state: Option<Vec<bool>>,
+    enable: Option<Vec<bool>>,
+    data_in: Option<Vec<bool>>,
+    clear: Option<Vec<bool>>,
+    preset: Option<Vec<bool>>,
+    clear_preset_var1: Option<ClearPreset>,
+    clear_preset_var2: Option<ClearPreset>,
+}
+
+/// The most input pins and state variables a truth table enumerates.
+const MAX_VARIABLES: usize = 20;
+
+impl Behaviour {
+    fn of(cell: &Cell) -> Self {
+        let mut pins: Vec<(String, Direction)> = cell
+            .pins
+            .iter()
+            .map(|pin| (pin.name.clone(), pin.direction))
+            .collect();
+        pins.sort_by(|a, b| a.0.cmp(&b.0));
+        let inputs: Vec<&str> = cell
+            .pins
+            .iter()
+            .filter(|pin| pin.direction == Direction::Input)
+            .map(|pin| pin.name.as_str())
+            .collect();
+        let mut variables: Vec<&str> = inputs.clone();
+        for group in cell
+            .ff
+            .iter()
+            .map(|ff| (&ff.variable1, &ff.variable2))
+            .chain(
+                cell.latches
+                    .iter()
+                    .map(|latch| (&latch.variable1, &latch.variable2)),
+            )
+        {
+            variables.extend([group.0.as_str(), group.1.as_str()]);
+        }
+        variables.sort_unstable();
+        variables.dedup();
+        let enumerate = variables.len() + 2 <= MAX_VARIABLES;
+        let table = |expr: &Expr, state: (&str, &str)| -> Option<Vec<bool>> {
+            enumerate.then(|| {
+                let mut names = inputs.clone();
+                names.extend([state.0, state.1]);
+                (0..1_usize << names.len())
+                    .map(|assignment| {
+                        expr.eval(&|name: &str| {
+                            names
+                                .iter()
+                                .position(|candidate| *candidate == name)
+                                .map(|bit| assignment & (1 << bit) != 0)
+                        })
+                    })
+                    .collect()
+            })
+        };
+        let outputs = cell
+            .pins
+            .iter()
+            .filter(|pin| matches!(pin.direction, Direction::Output | Direction::Inout))
+            .map(|pin| {
+                let function = pin.function.as_ref().and_then(|function| {
+                    let state = cell
+                        .ff
+                        .iter()
+                        .map(|ff| ff.state())
+                        .chain(cell.latches.iter().map(|latch| latch.state()))
+                        .next()
+                        .unwrap_or(("", ""));
+                    table(function, state)
+                });
+                (pin.name.clone(), function)
+            })
+            .collect();
+        let sequential: Vec<Seq> = cell
+            .ff
+            .iter()
+            .map(|ff| Seq {
+                flip_flop: true,
+                clocked_on: table(&ff.clocked_on, ff.state()),
+                next_state: table(&ff.next_state, ff.state()),
+                enable: None,
+                data_in: None,
+                clear: ff.clear.as_ref().and_then(|e| table(e, ff.state())),
+                preset: ff.preset.as_ref().and_then(|e| table(e, ff.state())),
+                clear_preset_var1: ff.clear_preset_var1,
+                clear_preset_var2: ff.clear_preset_var2,
+            })
+            .chain(cell.latches.iter().map(|latch| Seq {
+                flip_flop: false,
+                clocked_on: None,
+                next_state: None,
+                enable: latch.enable.as_ref().and_then(|e| table(e, latch.state())),
+                data_in: latch.data_in.as_ref().and_then(|e| table(e, latch.state())),
+                clear: latch.clear.as_ref().and_then(|e| table(e, latch.state())),
+                preset: latch.preset.as_ref().and_then(|e| table(e, latch.state())),
+                clear_preset_var1: latch.clear_preset_var1,
+                clear_preset_var2: latch.clear_preset_var2,
+            }))
+            .collect();
+        Self {
+            pins,
+            outputs,
+            sequential,
+            alone: (!enumerate).then(|| cell.name.clone()),
+        }
+    }
+}
+
+trait State {
+    fn state(&self) -> (&str, &str);
+}
+
+impl State for FlipFlop {
+    fn state(&self) -> (&str, &str) {
+        (&self.variable1, &self.variable2)
+    }
+}
+
+impl State for Latch {
+    fn state(&self) -> (&str, &str) {
+        (&self.variable1, &self.variable2)
+    }
+}
+
+/// What [`guidance`] states beyond the analysis.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GuidanceOptions {
+    /// `α`, the exponent of the criticality: 1 by default, for a criticality
+    /// linear in the slack between `T_ref` and zero.
+    pub criticality_exponent: f64,
+    /// `T_ref` in ps, the setup slack at which a net is not critical: the
+    /// smallest clock period when `None`, and no criticality at all when the
+    /// constraints state no clock either.
+    pub reference_slack_ps: Option<f64>,
+    /// The most nets to list, the most critical ones first; `None` lists
+    /// them all by name.
+    pub max_nets: Option<usize>,
+    /// Whether to state the [`cell_groups`] of the library.
+    pub cell_groups: bool,
+}
+
+impl Default for GuidanceOptions {
+    fn default() -> Self {
+        Self {
+            criticality_exponent: 1.0,
+            reference_slack_ps: None,
+            max_nets: None,
+            cell_groups: false,
+        }
+    }
+}
+
+/// The timing guidance of a design.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Guidance {
+    /// The design as a whole.
+    pub summary: Summary,
+    /// Each net bit of the design, by name, or the most critical ones.
+    pub nets: Vec<NetGuidance>,
+    /// Each pin that breaks a drive limit, by pin and limit.
+    pub violations: Vec<LimitViolation>,
+    /// The [`cell_groups`] of the library, when asked for.
+    pub cell_groups: Vec<CellGroup>,
+}
+
+/// The timing guidance for a design as a whole.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Summary {
+    /// The least setup slack over the endpoints in ps, or `None` where no
+    /// endpoint has a setup path.
+    pub worst_setup_slack_ps: Option<f64>,
+    /// The sum of the negative setup slacks over the endpoints in ps, zero
+    /// where none is negative, or `None` where no endpoint has a setup path.
+    pub total_negative_setup_slack_ps: Option<f64>,
+    /// The least hold slack over the endpoints in ps, or `None` where no
+    /// endpoint has a hold path.
+    pub worst_hold_slack_ps: Option<f64>,
+    /// The sum of the negative hold slacks over the endpoints in ps, zero
+    /// where none is negative, or `None` where no endpoint has a hold path.
+    pub total_negative_hold_slack_ps: Option<f64>,
+    /// How many pins break a drive limit: the length of
+    /// [`Guidance::violations`].
+    pub electrical_violation_count: usize,
+    /// How many net bits the design has, those left out of
+    /// [`Guidance::nets`] included.
+    pub net_count: usize,
+    /// Whether [`Guidance::nets`] leaves net bits out.
+    pub nets_truncated: bool,
+    /// `T_ref` in ps, the reference of the criticality, or `None` where
+    /// there is none.
+    pub reference_slack_ps: Option<f64>,
+}
+
+/// The timing guidance for one net bit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NetGuidance {
+    /// The Verilog spelling of the net bit.
+    pub net_name: String,
+    /// The port or `instance/pin` that drives it, as a timing report writes
+    /// it; `None` for an undriven net.
+    pub driver_pin: Option<String>,
+    /// How many load terminals it has.
+    pub sink_count: u32,
+    /// The capacitance its driver sees in fF.
+    pub total_load_ff: f64,
+    /// The `max_capacitance` of its driver in fF, the pin's own or the
+    /// library's default; `None` where neither states one.
+    pub max_cap_limit_ff: Option<f64>,
+    /// The limit less the load in fF; negative when the load breaks it.
+    pub cap_slack_ff: Option<f64>,
+    /// The largest slew at its loads in ps, over both edges and analyses;
+    /// `None` where timing reaches no load.
+    pub worst_sink_slew_ps: Option<f64>,
+    /// The smallest `max_transition` among its loads in ps; `None` where
+    /// no load states one.
+    pub max_slew_limit_ps: Option<f64>,
+    /// The least over its loads of the limit less the slew, in ps; negative
+    /// where a load breaks it.
+    pub slew_slack_ps: Option<f64>,
+    /// The least setup (`Max`) slack over the timed paths through the net in
+    /// ps; `None` where none passes it.
+    pub worst_setup_slack_ps: Option<f64>,
+    /// The least hold (`Min`) slack over the timed paths through the net in
+    /// ps; `None` where none passes it.
+    pub worst_hold_slack_ps: Option<f64>,
+    /// The criticality of the net, within `[0, 1]`; `None` where no timed
+    /// path passes it or there is no reference to scale the slack by.
+    pub criticality: Option<f64>,
+}
+
+/// A drive limit of the Liberty format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Limit {
+    /// `max_capacitance`: the capacitance a pin may drive, in fF.
+    MaxCapacitance,
+    /// `max_transition`: the largest slew at a pin, in ps.
+    MaxTransition,
+}
+
+impl fmt::Display for Limit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::MaxCapacitance => "max_capacitance",
+            Self::MaxTransition => "max_transition",
+        })
+    }
+}
+
+/// A pin that breaks a drive limit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LimitViolation {
+    /// The pin, as `instance/pin`.
+    pub pin: String,
+    /// The limit it breaks.
+    pub kind: Limit,
+    /// The limit, in fF or in ps, the pin's own or the library's default.
+    pub limit: f64,
+    /// What the pin has: the load it drives in fF, or its largest slew in
+    /// ps.
+    pub value: f64,
+    /// The limit less the value; negative.
+    pub slack: f64,
+}
+
+/// Cells that can stand in for one another, from the weakest to the
+/// strongest drive.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CellGroup {
+    /// The cells of the group.
+    pub cells: Vec<CellDrive>,
+}
+
+/// A cell of a [`CellGroup`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CellDrive {
+    /// The name of the cell.
+    pub name: String,
+    /// Its drive resistance in ps/fF, the kΩ its output shows: how much its
+    /// delay grows per fF of load, the smallest over its outputs; `None`
+    /// where no delay table of the cell is indexed by the load.
+    pub drive_ps_per_ff: Option<f64>,
+    /// The `cell_footprint` attribute of the cell.
+    pub footprint: Option<String>,
+}
+
+/// Why the guidance options give no criticality.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GuidanceError {
+    /// `criticality_exponent` is not a positive finite number.
+    CriticalityExponent {
+        /// The value.
+        value: f64,
+    },
+    /// `reference_slack_ps` is not a positive finite number.
+    ReferenceSlack {
+        /// The value.
+        value: f64,
+    },
+}
+
+impl fmt::Display for GuidanceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CriticalityExponent { value } => {
+                write!(
+                    f,
+                    "criticality_exponent {value} is not a positive finite number"
+                )
+            }
+            Self::ReferenceSlack { value } => {
+                write!(
+                    f,
+                    "reference_slack_ps {value} is not a positive finite number"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for GuidanceError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn library(source: &str) -> Library {
+        Library::from_ast(&crate::liberty::parse(source).unwrap()).unwrap()
+    }
+
+    const UNITS: &str = "time_unit : \"1ps\"; capacitive_load_unit (1, ff); voltage_unit : \"1V\";
+      current_unit : \"1mA\"; pulling_resistance_unit (1, kohm); leakage_power_unit : \"1nW\";";
+
+    #[test]
+    fn cells_that_behieve_alike_share_a_group_and_the_rest_stand_alone() {
+        // Two inverters written alike, one with its output under another
+        // name, a latch and two flip-flops clocked on different edges.
+        let library = library(&format!(
+            "library (t) {{ {UNITS}
+              cell (inv_a) {{ pin (A) {{ direction : input; }}
+                pin (ZN) {{ direction : output; function : \"A'\"; }} }}
+              cell (inv_b) {{ pin (A) {{ direction : input; }}
+                pin (ZN) {{ direction : output; function : \"!A\"; }} }}
+              cell (inv_odd) {{ pin (A) {{ direction : input; }}
+                pin (ZNQ) {{ direction : output; function : \"A'\"; }} }}
+              cell (buf) {{ pin (A) {{ direction : input; }}
+                pin (ZN) {{ direction : output; function : \"A\"; }} }}
+              cell (lat) {{ latch (IQ, IQN) {{}} pin (D) {{ direction : input; }}
+                pin (G) {{ direction : input; }} pin (Q) {{ direction : output; function : \"IQ\"; }} }}
+              cell (fdr) {{ ff (IQ, IQN) {{ clocked_on : \"C\"; next_state : \"D\"; }}
+                pin (D) {{ direction : input; }} pin (C) {{ direction : input; }}
+                pin (Q) {{ direction : output; function : \"IQ\"; }} }}
+              cell (fds) {{ ff (IQ, IQN) {{ clocked_on : \"C'\"; next_state : \"D\"; }}
+                pin (D) {{ direction : input; }} pin (C) {{ direction : input; }}
+                pin (Q) {{ direction : output; function : \"IQ\"; }} }}
+            }}"
+        ));
+        let groups = cell_groups(&library);
+        let names: Vec<Vec<&str>> = groups
+            .iter()
+            .map(|group| group.cells.iter().map(|cell| cell.name.as_str()).collect())
+            .collect();
+        // No delay table states a drive: the cells keep the order of the
+        // library, by name.
+        assert_eq!(names, [["inv_a", "inv_b"]]);
+        assert!(groups[0]
+            .cells
+            .iter()
+            .all(|cell| cell.drive_ps_per_ff.is_none()));
+    }
+
+    #[test]
+    fn the_drive_is_the_smaller_load_coefficient_of_an_output() {
+        let library = library(&format!(
+            "library (t) {{ {UNITS}
+              lu_table_template (d) {{ variable_1 : input_net_transition;
+                variable_2 : total_output_net_capacitance; index_1 ( \"5, 50\" ); index_2 ( \"1, 20\" ); }}
+              cell (weak) {{ pin (A) {{ direction : input; }} pin (Z) {{ direction : output;
+                timing () {{ related_pin : \"A\"; cell_rise (d) {{ values ( \"10, 48\", \"40, 78\" ); }}
+                  cell_fall (d) {{ values ( \"10, 30\", \"40, 60\" ); }} }} }} }}
+              cell (strong) {{ pin (A) {{ direction : input; }} pin (Z) {{ direction : output;
+                timing () {{ related_pin : \"A\"; cell_rise (d) {{ values ( \"10, 11.9\", \"40, 41.9\" ); }}
+                  cell_fall (d) {{ values ( \"10, 10.95\", \"40, 40.95\" ); }} }} }} }}
+            }}"
+        ));
+        let groups = cell_groups(&library);
+        assert_eq!(groups.len(), 1);
+        let drives: Vec<f64> = groups[0]
+            .cells
+            .iter()
+            .map(|cell| cell.drive_ps_per_ff.unwrap())
+            .collect();
+        // (30 - 10) / 19 and (10.95 - 10) / 19: the weakest comes first.
+        assert_eq!(drives[0], 20.0 / 19.0);
+        assert!((drives[1] - 0.95 / 19.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn criticality_is_bounded_for_any_slack() {
+        for slack in [-1e6, -1.0, -0.0, 0.0, 1e-9, 50.0, 100.0, 1e6] {
+            for exponent in [0.1, 1.0, 3.0] {
+                let value = criticality(slack, 100.0, exponent);
+                assert!((0.0..=1.0).contains(&value), "{slack} {exponent}: {value}");
+            }
+        }
+        assert_eq!(criticality(150.0, 100.0, 1.0), 0.0);
+    }
+}

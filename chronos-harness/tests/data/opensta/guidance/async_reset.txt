@@ -1,0 +1,217 @@
+CHRONOS_DESIGN	async_reset
+CHRONOS_CLOCK	clk	100.000000
+CHRONOS_SOURCE	clk	clk
+Clock                   Period          Waveform
+----------------------------------------------------
+clk                 100.000000    0.000000 50.000000
+CHRONOS_CHECK_TYPES
+CHRONOS_PIN	ckbuf/A	min
+Group                                      Slack
+------------------------------------------------
+No paths found.
+
+CHRONOS_PIN	ckbuf/A	max
+Group                                      Slack
+------------------------------------------------
+No paths found.
+
+CHRONOS_PIN	ckbuf/Z	min
+Group                                      Slack
+------------------------------------------------
+No paths found.
+
+CHRONOS_PIN	ckbuf/Z	max
+Group                                      Slack
+------------------------------------------------
+No paths found.
+
+CHRONOS_PIN	rnbuf/A	min
+Group                                      Slack
+------------------------------------------------
+asynchronous                           -1.712500
+
+CHRONOS_PIN	rnbuf/A	max
+Group                                      Slack
+------------------------------------------------
+asynchronous                           -2.712497
+
+CHRONOS_PIN	rnbuf/Z	min
+Group                                      Slack
+------------------------------------------------
+asynchronous                           -1.712500
+
+CHRONOS_PIN	rnbuf/Z	max
+Group                                      Slack
+------------------------------------------------
+asynchronous                           -2.712497
+
+CHRONOS_PIN	ff1/CK	min
+Group                                      Slack
+------------------------------------------------
+clk                                    76.775002
+
+CHRONOS_PIN	ff1/CK	max
+Group                                      Slack
+------------------------------------------------
+clk                                    30.225002
+
+CHRONOS_PIN	ff1/D	min
+Group                                      Slack
+------------------------------------------------
+clk                                    22.300001
+
+CHRONOS_PIN	ff1/D	max
+Group                                      Slack
+------------------------------------------------
+clk                                    59.700008
+
+CHRONOS_PIN	ff1/RN	min
+Group                                      Slack
+------------------------------------------------
+asynchronous                           -1.712500
+
+CHRONOS_PIN	ff1/RN	max
+Group                                      Slack
+------------------------------------------------
+asynchronous                           -2.712497
+
+CHRONOS_PIN	ff1/Q	min
+Group                                      Slack
+------------------------------------------------
+clk                                    76.775002
+
+CHRONOS_PIN	ff1/Q	max
+Group                                      Slack
+------------------------------------------------
+clk                                    30.225002
+
+CHRONOS_PIN	clk	min
+Group                                      Slack
+------------------------------------------------
+No paths found.
+
+CHRONOS_PIN	clk	max
+Group                                      Slack
+------------------------------------------------
+No paths found.
+
+CHRONOS_PIN	rn	min
+Group                                      Slack
+------------------------------------------------
+asynchronous                           -1.712500
+
+CHRONOS_PIN	rn	max
+Group                                      Slack
+------------------------------------------------
+asynchronous                           -2.712497
+
+CHRONOS_PIN	din	min
+Group                                      Slack
+------------------------------------------------
+clk                                    22.300001
+
+CHRONOS_PIN	din	max
+Group                                      Slack
+------------------------------------------------
+clk                                    59.700008
+
+CHRONOS_PIN	dout	min
+Group                                      Slack
+------------------------------------------------
+clk                                    76.775002
+
+CHRONOS_PIN	dout	max
+Group                                      Slack
+------------------------------------------------
+clk                                    30.225002
+
+CHRONOS_NET	clk
+Net clk
+ Pin capacitance: 2.000000
+ Wire capacitance: 0.000000
+ Total capacitance: 2.000000
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ clk input port
+
+Load pins
+ ckbuf/A input (BUF) 2.000000
+
+CHRONOS_NET	rn
+Net rn
+ Pin capacitance: 2.000000
+ Wire capacitance: 0.000000
+ Total capacitance: 2.000000
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ rn input port
+
+Load pins
+ rnbuf/A input (BUF) 2.000000
+
+CHRONOS_NET	din
+Net din
+ Pin capacitance: 2.000000
+ Wire capacitance: 0.000000
+ Total capacitance: 2.000000
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ din input port
+
+Load pins
+ ff1/D input (DFFRN) 2.000000
+
+CHRONOS_NET	dout
+Net dout
+ Pin capacitance: 10.000000
+ Wire capacitance: 2.000000
+ Total capacitance: 12.000000
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ ff1/Q output (DFFRN)
+
+Load pins
+ dout output port pin 10.000000
+
+CHRONOS_NET	clk1
+Net clk1
+ Pin capacitance: 1.500000
+ Wire capacitance: 3.000000
+ Total capacitance: 4.500000
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ ckbuf/Z output (BUF)
+
+Load pins
+ ff1/CK input (DFFRN) 1.500000
+
+CHRONOS_NET	rn1
+Net rn1
+ Pin capacitance: 2.000000
+ Wire capacitance: 2.000000
+ Total capacitance: 4.000000
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ rnbuf/Z output (BUF)
+
+Load pins
+ ff1/RN input (DFFRN) 2.000000
+

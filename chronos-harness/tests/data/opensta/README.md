@@ -67,6 +67,52 @@ source or repository. `tests/opensta.rs` and `tests/spef_sta.rs` parse these
 files to check the adapter and the analysis without needing the program
 installed.
 
+## Captured guidance reports
+
+`guidance/<fixture>.txt` is what the oracle printed for the guidance queries
+of `chronos_harness::opensta` on each fixture, in ps and fF with six
+decimals: `report_check_types -max_slew -max_capacitance -max_fanout
+-violators`; then for every pin of an instance and every port
+`report_checks -through <pin>` under each analysis in the `slack_only`
+format, the worst path through the pin per clock group; then `report_net`
+for every net, its total capacitance and its number of loads. Each query is
+preceded by a `CHRONOS_PIN` or `CHRONOS_NET` line naming its object.
+
+```sh
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_guidance -- <fixture> --raw
+```
+
+`rc_pipeline.lumped_cap.txt` was captured with `--delay-calculator
+lumped_cap`, which names itself on a `CHRONOS_DELAY_CALCULATOR` line:
+chronos times its wires by their Elmore delay, the oracle there by none, so
+`tests/guidance.rs` compares the slacks within the 11.75 ps the wire delays
+move them and the loads within 0.0001 fF.
+
+`guidance/drive_limits.lib`, `.v` and `.sdc` are a small design of the
+harness's own, written like the fixtures and with the same hand-linear
+tables: drive-strength variants of an inverter, a buffer and a flip-flop for
+the cell groups, and a netlist and constraints that break the drive limits.
+Only its `INV1` states `max_transition` and `max_capacitance` on its pins;
+the other cells rely on the library's `default_max_transition` and
+`default_max_capacitance`, which OpenSTA 3.1.0 does not check: its
+`guidance/drive_limits.txt` lists the violations of `INV1` alone, and
+`tests/guidance.rs` compares those with the oracle and the rest with the
+hand values in the files. It was captured with
+
+```sh
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_guidance -- \
+  --top drive_limits --lib tests/data/opensta/guidance/drive_limits.lib \
+  --verilog tests/data/opensta/guidance/drive_limits.v \
+  --sdc tests/data/opensta/guidance/drive_limits.sdc --raw
+```
+
+`tests/guidance.rs` compares every net's least setup and hold slack and its
+load with these files within 0.0001 ps and 0.0001 fF, on the five fixtures
+without parasitics and on `drive_limits`, and runs the queries again
+whenever the program is installed. Like the other captures, these files hold
+only `CHRONOS_*` lines and data the program derived from the inputs; nothing
+in them comes from the tool's source or repository.
+
 ## Captured SDF files
 
 `<fixture>.sdf` is the file OpenSTA 3.1.0 writes with its `write_sdf` for

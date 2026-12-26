@@ -46,6 +46,19 @@ pub struct Library {
     /// The thresholds between which the library measures a transition, and
     /// its slew derate: as stated, else at the defaults of the format.
     pub slew_thresholds: SlewThresholds,
+    /// The `default_max_capacitance` attribute, in femtofarads: the limit a
+    /// pin takes when it states no [`max_capacitance`](Pin::max_capacitance)
+    /// of its own ([`Library::max_capacitance`](Self::max_capacitance)).
+    pub default_max_capacitance: Option<f64>,
+    /// The `default_max_transition` attribute, in picoseconds: the limit a
+    /// pin takes when it states no [`max_transition`](Pin::max_transition)
+    /// of its own ([`Library::max_transition`](Self::max_transition)).
+    pub default_max_transition: Option<f64>,
+    /// The `default_max_fanout` attribute, a dimensionless number of fanout
+    /// loads: the limit a pin takes when it states no
+    /// [`max_fanout`](Pin::max_fanout) of its own
+    /// ([`Library::max_fanout`](Self::max_fanout)).
+    pub default_max_fanout: Option<f64>,
     /// The `cell` groups, in file order.
     pub cells: Vec<Cell>,
 }
@@ -66,6 +79,11 @@ impl Library {
     /// that is not strictly between 0 and 100 %, a rising or a falling pair
     /// whose thresholds are equal, and a derate that is not a positive number
     /// are a [`LibertyError::InvalidSlew`].
+    ///
+    /// The three `default_max_*` attributes are read as written, scaled to
+    /// femtofarads and picoseconds, and left out where the group does not
+    /// state them ([`Library::default_max_capacitance`]); the model fills in
+    /// no default of its own.
     ///
     /// A pin's `function` and the expressions of a cell's `ff` and `latch`
     /// groups are read as [`Expr`] boolean expressions. Every name in them
@@ -183,8 +201,38 @@ impl Library {
             templates: templates.into_iter().map(|t| t.model).collect(),
             power_templates: power_templates.into_iter().map(|t| t.model).collect(),
             slew_thresholds: SlewThresholds::of(group)?,
+            default_max_capacitance: optional(
+                &group.items,
+                "default_max_capacitance",
+                units.capacitance,
+            )?,
+            default_max_transition: optional(&group.items, "default_max_transition", units.time)?,
+            default_max_fanout: optional(&group.items, "default_max_fanout", Scale::IDENTITY)?,
             cells,
         })
+    }
+
+    /// The limit of `pin` on the capacitance it drives, in femtofarads: the
+    /// `max_capacitance` of the pin, else the `default_max_capacitance` of
+    /// the library (Liberty Reference Manual R-2020.09, ch. 2, "pin Group"
+    /// and "library Group"). `None` when neither states one, which is not a
+    /// limit of zero.
+    pub fn max_capacitance(&self, pin: &Pin) -> Option<f64> {
+        pin.max_capacitance.or(self.default_max_capacitance)
+    }
+
+    /// The limit of the transition at `pin`, in picoseconds: the
+    /// `max_transition` of the pin, else the `default_max_transition` of the
+    /// library. `None` when neither states one.
+    pub fn max_transition(&self, pin: &Pin) -> Option<f64> {
+        pin.max_transition.or(self.default_max_transition)
+    }
+
+    /// The limit of the fanout `pin` drives, as a sum of fanout loads: the
+    /// `max_fanout` of the pin, else the `default_max_fanout` of the
+    /// library. `None` when neither states one.
+    pub fn max_fanout(&self, pin: &Pin) -> Option<f64> {
+        pin.max_fanout.or(self.default_max_fanout)
     }
 
     /// The `lu_table_template` called `name`.
@@ -583,6 +631,8 @@ pub struct Cell {
     pub latches: Vec<Latch>,
     /// The `leakage_power` groups of the cell, in file order.
     pub leakage_power: Vec<LeakagePower>,
+    /// The `cell_footprint` attribute, as written.
+    pub cell_footprint: Option<String>,
     /// The `pin` groups of the cell, in file order.
     pub pins: Vec<Pin>,
 }
@@ -668,6 +718,7 @@ impl Cell {
             ff,
             latches,
             leakage_power,
+            cell_footprint: text(&group.items, "cell_footprint")?,
             pins,
         })
     }
@@ -1079,6 +1130,12 @@ pub struct Pin {
     pub max_transition: Option<f64>,
     /// The `max_capacitance` attribute, in femtofarads.
     pub max_capacitance: Option<f64>,
+    /// The `max_fanout` attribute: the largest sum of fanout loads the pin
+    /// may drive, a dimensionless number.
+    pub max_fanout: Option<f64>,
+    /// The `fanout_load` attribute: what the pin counts for at its driver,
+    /// a dimensionless number.
+    pub fanout_load: Option<f64>,
     /// The `timing` groups of the pin, in file order.
     pub timing: Vec<TimingArc>,
     /// The `internal_power` groups of the pin, in file order.
@@ -1125,6 +1182,8 @@ impl Pin {
             fall_capacitance: optional(&group.items, "fall_capacitance", units.capacitance)?,
             max_transition: optional(&group.items, "max_transition", units.time)?,
             max_capacitance: optional(&group.items, "max_capacitance", units.capacitance)?,
+            max_fanout: optional(&group.items, "max_fanout", Scale::IDENTITY)?,
+            fanout_load: optional(&group.items, "fanout_load", Scale::IDENTITY)?,
             timing,
             internal_power,
         })

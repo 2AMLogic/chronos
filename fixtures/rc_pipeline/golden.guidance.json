@@ -1,0 +1,101 @@
+{
+  "design": "rc_pipeline",
+  "summary": {
+    "worst_setup_slack_ps": -8.135,
+    "total_negative_setup_slack_ps": -11.66,
+    "worst_hold_slack_ps": 4.25,
+    "total_negative_hold_slack_ps": 0.0,
+    "electrical_violation_count": 0,
+    "net_count": 6,
+    "nets_truncated": false,
+    "reference_slack_ps": 80.0
+  },
+  "nets": [
+    {
+      "net_name": "ck",
+      "driver_pin": "ckbuf/Z",
+      "sink_count": 2,
+      "total_load_ff": 7.5,
+      "max_cap_limit_ff": 50.0,
+      "cap_slack_ff": 42.5,
+      "worst_sink_slew_ps": 17.75,
+      "max_slew_limit_ps": 100.0,
+      "slew_slack_ps": 82.25,
+      "worst_setup_slack_ps": -8.135,
+      "worst_hold_slack_ps": 67.649,
+      "criticality": 1.0
+    },
+    {
+      "net_name": "clk",
+      "driver_pin": "clk",
+      "sink_count": 1,
+      "total_load_ff": 2.0,
+      "max_cap_limit_ff": null,
+      "cap_slack_ff": null,
+      "worst_sink_slew_ps": 20.0,
+      "max_slew_limit_ps": 100.0,
+      "slew_slack_ps": 80.0,
+      "worst_setup_slack_ps": null,
+      "worst_hold_slack_ps": null,
+      "criticality": null
+    },
+    {
+      "net_name": "din",
+      "driver_pin": "din",
+      "sink_count": 1,
+      "total_load_ff": 2.0,
+      "max_cap_limit_ff": null,
+      "cap_slack_ff": null,
+      "worst_sink_slew_ps": 20.0,
+      "max_slew_limit_ps": 100.0,
+      "slew_slack_ps": 80.0,
+      "worst_setup_slack_ps": 57.75,
+      "worst_hold_slack_ps": 4.25,
+      "criticality": 0.2781
+    },
+    {
+      "net_name": "dout",
+      "driver_pin": "ff2/Q",
+      "sink_count": 1,
+      "total_load_ff": 12.0,
+      "max_cap_limit_ff": 50.0,
+      "cap_slack_ff": 38.0,
+      "worst_sink_slew_ps": 19.55,
+      "max_slew_limit_ps": null,
+      "slew_slack_ps": null,
+      "worst_setup_slack_ps": 3.225,
+      "worst_hold_slack_ps": 70.775,
+      "criticality": 0.9597
+    },
+    {
+      "net_name": "n1",
+      "driver_pin": "u1/ZN",
+      "sink_count": 1,
+      "total_load_ff": 5.0,
+      "max_cap_limit_ff": 50.0,
+      "cap_slack_ff": 45.0,
+      "worst_sink_slew_ps": 16.16,
+      "max_slew_limit_ps": 100.0,
+      "slew_slack_ps": 83.84,
+      "worst_setup_slack_ps": -8.135,
+      "worst_hold_slack_ps": 67.649,
+      "criticality": 1.0
+    },
+    {
+      "net_name": "tap",
+      "driver_pin": "ff1/Q",
+      "sink_count": 2,
+      "total_load_ff": 9.5,
+      "max_cap_limit_ff": 50.0,
+      "cap_slack_ff": 40.5,
+      "worst_sink_slew_ps": 18.3,
+      "max_slew_limit_ps": 100.0,
+      "slew_slack_ps": 81.7,
+      "worst_setup_slack_ps": -8.135,
+      "worst_hold_slack_ps": 67.649,
+      "criticality": 1.0
+    }
+  ],
+  "violations": [],
+  "cell_groups": []
+}

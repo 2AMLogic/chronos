@@ -1,0 +1,101 @@
+{
+  "design": "async_reset",
+  "summary": {
+    "worst_setup_slack_ps": -2.7125,
+    "total_negative_setup_slack_ps": -2.7125,
+    "worst_hold_slack_ps": -1.7125,
+    "total_negative_hold_slack_ps": -1.7125,
+    "electrical_violation_count": 0,
+    "net_count": 6,
+    "nets_truncated": false,
+    "reference_slack_ps": 100.0
+  },
+  "nets": [
+    {
+      "net_name": "clk",
+      "driver_pin": "clk",
+      "sink_count": 1,
+      "total_load_ff": 2.0,
+      "max_cap_limit_ff": null,
+      "cap_slack_ff": null,
+      "worst_sink_slew_ps": 20.0,
+      "max_slew_limit_ps": 100.0,
+      "slew_slack_ps": 80.0,
+      "worst_setup_slack_ps": null,
+      "worst_hold_slack_ps": null,
+      "criticality": null
+    },
+    {
+      "net_name": "clk1",
+      "driver_pin": "ckbuf/Z",
+      "sink_count": 1,
+      "total_load_ff": 4.5,
+      "max_cap_limit_ff": 50.0,
+      "cap_slack_ff": 45.5,
+      "worst_sink_slew_ps": 16.25,
+      "max_slew_limit_ps": 100.0,
+      "slew_slack_ps": 83.75,
+      "worst_setup_slack_ps": 30.225,
+      "worst_hold_slack_ps": 76.775,
+      "criticality": 0.6978
+    },
+    {
+      "net_name": "din",
+      "driver_pin": "din",
+      "sink_count": 1,
+      "total_load_ff": 2.0,
+      "max_cap_limit_ff": null,
+      "cap_slack_ff": null,
+      "worst_sink_slew_ps": 20.0,
+      "max_slew_limit_ps": 100.0,
+      "slew_slack_ps": 80.0,
+      "worst_setup_slack_ps": 59.7,
+      "worst_hold_slack_ps": 22.3,
+      "criticality": 0.403
+    },
+    {
+      "net_name": "dout",
+      "driver_pin": "ff1/Q",
+      "sink_count": 1,
+      "total_load_ff": 12.0,
+      "max_cap_limit_ff": 50.0,
+      "cap_slack_ff": 38.0,
+      "worst_sink_slew_ps": 19.25,
+      "max_slew_limit_ps": null,
+      "slew_slack_ps": null,
+      "worst_setup_slack_ps": 30.225,
+      "worst_hold_slack_ps": 76.775,
+      "criticality": 0.6978
+    },
+    {
+      "net_name": "rn",
+      "driver_pin": "rn",
+      "sink_count": 1,
+      "total_load_ff": 2.0,
+      "max_cap_limit_ff": null,
+      "cap_slack_ff": null,
+      "worst_sink_slew_ps": 20.0,
+      "max_slew_limit_ps": 100.0,
+      "slew_slack_ps": 80.0,
+      "worst_setup_slack_ps": -2.7125,
+      "worst_hold_slack_ps": -1.7125,
+      "criticality": 1.0
+    },
+    {
+      "net_name": "rn1",
+      "driver_pin": "rnbuf/Z",
+      "sink_count": 1,
+      "total_load_ff": 4.0,
+      "max_cap_limit_ff": 50.0,
+      "cap_slack_ff": 46.0,
+      "worst_sink_slew_ps": 16.0,
+      "max_slew_limit_ps": 100.0,
+      "slew_slack_ps": 84.0,
+      "worst_setup_slack_ps": -2.7125,
+      "worst_hold_slack_ps": -1.7125,
+      "criticality": 1.0
+    }
+  ],
+  "violations": [],
+  "cell_groups": []
+}

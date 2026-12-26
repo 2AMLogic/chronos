@@ -20,6 +20,7 @@ use crate::report::{
     Adjustment, Analysis, Clock, PathPoint, PathReport, TimingReport, Transition,
     DEFAULT_TIME_DIGITS,
 };
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
@@ -177,6 +178,23 @@ impl StaRun {
     }
 
     fn command_file_from(&self, base: &Path) -> String {
+        let mut tcl = self.setup_tcl(base);
+        if self.write_sdf.is_none() {
+            tcl.push_str(&self.clock_report_tcl());
+            tcl.push_str(&format!(
+                "report_checks -path_delay min_max -format full_clock_expanded \
+                 -fields {{capacitance slew input_pin net fanout}} -digits {} -no_line_splits \
+                 -group_path_count {}\n",
+                self.digits, 1_000_000
+            ));
+        }
+        tcl
+    }
+
+    /// The commands a run starts with: read, link, constrain, read the
+    /// parasitics, choose the delay calculator and read an SDF file if the
+    /// run has them, then write its SDF file if it has one.
+    fn setup_tcl(&self, base: &Path) -> String {
         let mut tcl = format!(
             "set top {}\nputs \"CHRONOS_DESIGN\\t$top\"\n",
             tcl_word(&self.top)
@@ -227,7 +245,13 @@ impl StaRun {
             ));
             return tcl;
         }
-        tcl.push_str(&format!("set sta_report_default_digits {}\n", self.digits));
+        tcl
+    }
+
+    /// The clock table of a report run, in the units and with the digits of
+    /// the report.
+    fn clock_report_tcl(&self) -> String {
+        let mut tcl = format!("set sta_report_default_digits {}\n", self.digits);
         tcl.push_str(
             "set_cmd_units -time ps -capacitance fF -voltage V -current mA\n\
              foreach clk [all_clocks] {\n\
@@ -238,12 +262,43 @@ impl StaRun {
              }\n\
              report_clock_properties\n",
         );
-        tcl.push_str(&format!(
-            "report_checks -path_delay min_max -format full_clock_expanded \
-             -fields {{capacitance slew input_pin net fanout}} -digits {} -no_line_splits \
-             -group_path_count {}\n",
-            self.digits, 1_000_000
-        ));
+        tcl
+    }
+
+    /// The Tcl commands of a guidance run, which [`OpenSta::guidance`]
+    /// parses: the commands of [`Self::command_file`] up to the report, in
+    /// the units and the digits of a report run, then
+    /// `report_check_types -violators` for the drive limits broken, for
+    /// each pin the worst path through it under each analysis in the
+    /// `slack_only` format, and `report_net` for each net. A
+    /// `CHRONOS_CHECK_TYPES`, `CHRONOS_PIN` or `CHRONOS_NET` line precedes
+    /// what each command prints, so that the text can be split again.
+    pub fn guidance_command_file(&self, base: &Path, pins: &[&str], nets: &[&str]) -> String {
+        let mut tcl = self.setup_tcl(base);
+        tcl.push_str(&self.clock_report_tcl());
+        tcl.push_str("puts \"CHRONOS_CHECK_TYPES\"\n");
+        tcl.push_str("report_check_types -max_slew -max_capacitance -max_fanout -violators\n");
+        for pin in pins {
+            let word = tcl_word(pin);
+            tcl.push_str(&format!(
+                "set pin {word}\nset obj [get_ports -quiet $pin]\n\
+                 if {{[llength $obj] == 0}} {{ set obj [get_pins -quiet $pin] }}\n"
+            ));
+            for analysis in ["min", "max"] {
+                tcl.push_str(&format!("puts \"CHRONOS_PIN\\t$pin\\t{analysis}\"\n"));
+                tcl.push_str(&format!(
+                    "report_checks -through $obj -path_delay {analysis} -format slack_only -digits {}\n",
+                    self.digits
+                ));
+            }
+        }
+        for net in nets {
+            tcl.push_str(&format!(
+                "set net {}\nputs \"CHRONOS_NET\\t$net\"\nreport_net -digits {} $net\n",
+                tcl_word(net),
+                self.digits
+            ));
+        }
         tcl
     }
 }
@@ -385,6 +440,54 @@ impl OpenSta {
         })
     }
 
+    /// Runs the guidance queries of [`StaRun::guidance_command_file`] on
+    /// `run` and parses what the program prints: the worst path through
+    /// each of `pins` under each analysis, the load of each of `nets`, and
+    /// the drive limits broken. Relative paths resolve as for
+    /// [`Self::report`].
+    pub fn guidance(
+        &self,
+        run: &StaRun,
+        pins: &[&str],
+        nets: &[&str],
+    ) -> Result<GuidanceOutput, OracleError> {
+        let stdout = self.guidance_raw(run, pins, nets)?;
+        let (errors, warnings) = diagnostics(stdout.lines());
+        let guidance = parse_guidance(&stdout)?;
+        Ok(GuidanceOutput {
+            guidance,
+            errors,
+            warnings,
+        })
+    }
+
+    /// [`Self::guidance`] returning what the program printed, unparsed, as
+    /// the captured guidance reports were taken down.
+    pub fn guidance_raw(
+        &self,
+        run: &StaRun,
+        pins: &[&str],
+        nets: &[&str],
+    ) -> Result<String, OracleError> {
+        let caller_dir = std::env::current_dir()?;
+        let tcl = run.guidance_command_file(&caller_dir, pins, nets);
+        let output = self.with_tcl(&tcl, Command::output)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if !output.status.success() {
+            let diagnostic = if stderr.trim().is_empty() {
+                stdout.as_ref()
+            } else {
+                stderr.as_ref()
+            };
+            return Err(OracleError::Failed {
+                status: output.status,
+                stderr: tail(diagnostic, 2000),
+            });
+        }
+        Ok(stdout.into_owned())
+    }
+
     /// Runs the same command file as [`Self::report`] and returns the exit
     /// status of the program, which alone says whether the run succeeded.
     /// What the program prints is not captured: its stdout and stderr are
@@ -406,6 +509,17 @@ impl OpenSta {
         start: impl FnOnce(&mut Command) -> io::Result<T>,
     ) -> Result<T, OracleError> {
         let caller_dir = std::env::current_dir()?;
+        self.with_tcl(&run.command_file_from(&caller_dir), start)
+    }
+
+    /// [`Self::with_command_file`] for a command file already written out,
+    /// whose paths are absolute.
+    fn with_tcl<T>(
+        &self,
+        tcl: &str,
+        start: impl FnOnce(&mut Command) -> io::Result<T>,
+    ) -> Result<T, OracleError> {
+        let caller_dir = std::env::current_dir()?;
         let scratch = caller_dir.join(std::env::temp_dir()).join(format!(
             "chronos-harness-{}-{}",
             std::process::id(),
@@ -415,7 +529,7 @@ impl OpenSta {
         ));
         fs::create_dir_all(&scratch)?;
         let command_file = scratch.join("report.tcl");
-        let done = fs::write(&command_file, run.command_file_from(&caller_dir)).and_then(|()| {
+        let done = fs::write(&command_file, tcl).and_then(|()| {
             start(
                 Command::new(caller_dir.join(&self.bin))
                     .args(["-no_init", "-no_splash", "-exit"])
@@ -426,6 +540,201 @@ impl OpenSta {
         let _ = fs::remove_dir_all(&scratch);
         Ok(done?)
     }
+}
+
+/// What one guidance run produced.
+#[derive(Debug)]
+pub struct GuidanceOutput {
+    /// The parsed guidance.
+    pub guidance: OracleGuidance,
+    /// Diagnostic records the tool printed that begin with the word `Error`.
+    pub errors: Vec<String>,
+    /// Diagnostic records the tool printed that begin with the word `Warning`.
+    pub warnings: Vec<String>,
+}
+
+/// What the oracle states about the pins and the nets it was asked about.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct OracleGuidance {
+    /// For each pin asked about, the worst slack of the paths through it
+    /// under `Min` and under `Max` in ps; `None` where no path passes it.
+    pub pins: BTreeMap<String, [Option<f64>; 2]>,
+    /// For each net asked about, what `report_net` states of it.
+    pub nets: BTreeMap<String, NetReport>,
+    /// Each pin that breaks a drive limit.
+    pub violations: Vec<Violator>,
+}
+
+/// What `report_net` states of one net.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NetReport {
+    /// The `Total capacitance` of the net in fF, pin and wire.
+    pub total_capacitance_ff: f64,
+    /// Its `Number of loads`.
+    pub loads: u32,
+}
+
+/// A drive limit the oracle checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LimitKind {
+    /// `max_transition`.
+    MaxSlew,
+    /// `max_capacitance`.
+    MaxCapacitance,
+    /// `max_fanout`.
+    MaxFanout,
+}
+
+/// A pin the oracle reports as breaking a drive limit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Violator {
+    /// The pin, as the oracle names it.
+    pub pin: String,
+    /// The limit.
+    pub kind: LimitKind,
+    /// The limit, in fF, ps or fanout loads.
+    pub limit: f64,
+    /// The slew, the capacitance or the fanout of the pin.
+    pub value: f64,
+    /// The limit less the value; negative.
+    pub slack: f64,
+}
+
+const CHECK_TYPES_LINE: &str = "CHRONOS_CHECK_TYPES";
+const PIN_LINE: &str = "CHRONOS_PIN\t";
+const NET_LINE: &str = "CHRONOS_NET\t";
+
+/// Parses the text of a guidance run, as [`StaRun::guidance_command_file`]
+/// asks for it: a `report_check_types -violators` table, then for each
+/// `CHRONOS_PIN` line the `slack_only` tables that follow until the next
+/// such line, and for each `CHRONOS_NET` line what `report_net` states.
+pub fn parse_guidance(text: &str) -> Result<OracleGuidance, ParseError> {
+    let mut guidance = OracleGuidance::default();
+    let mut section = Section::Other;
+    let mut limit = None;
+    let mut pin: Option<(String, usize)> = None;
+    for (index, raw) in text.lines().enumerate() {
+        let line_number = index + 1;
+        let line = raw.trim();
+        if line == CHECK_TYPES_LINE {
+            section = Section::CheckTypes;
+            limit = None;
+            pin = None;
+        } else if let Some(rest) = line.strip_prefix(PIN_LINE) {
+            let mut fields = rest.split('\t');
+            let (Some(name), Some(analysis)) = (fields.next(), fields.next()) else {
+                return Err(malformed(line_number, line));
+            };
+            pin = Some((
+                name.trim().to_owned(),
+                match analysis.trim() {
+                    "min" => 0,
+                    "max" => 1,
+                    _ => return Err(malformed(line_number, line)),
+                },
+            ));
+            section = Section::Pin;
+            limit = None;
+        } else if let Some(name) = line.strip_prefix(NET_LINE) {
+            guidance.nets.insert(
+                name.trim().to_owned(),
+                NetReport {
+                    total_capacitance_ff: 0.0,
+                    loads: 0,
+                },
+            );
+            pin = None;
+            section = Section::Net(name.trim().to_owned());
+            limit = None;
+        } else if line.starts_with("CHRONOS_") {
+            section = Section::Other;
+        } else {
+            match &section {
+                Section::Other => {}
+                Section::CheckTypes => match line {
+                    "max slew" => limit = Some(LimitKind::MaxSlew),
+                    "max capacitance" => limit = Some(LimitKind::MaxCapacitance),
+                    "max fanout" => limit = Some(LimitKind::MaxFanout),
+                    _ => {
+                        if let Some(violator) = limit.and_then(|limit| violator(line, limit)) {
+                            guidance.violations.push(violator);
+                        }
+                    }
+                },
+                Section::Pin => {
+                    let Some((name, analysis)) = &pin else {
+                        continue;
+                    };
+                    // The table header, its rule and `No paths found.`
+                    // hold no number to keep.
+                    if let Some((_, slack)) = line.split_once(char::is_whitespace) {
+                        if let Ok(slack) = slack.trim().parse::<f64>() {
+                            if slack.is_finite() {
+                                let at = guidance.pins.entry(name.clone()).or_insert([None; 2]);
+                                at[*analysis] =
+                                    Some(at[*analysis].map_or(slack, |kept| kept.min(slack)));
+                            }
+                        }
+                    }
+                }
+                Section::Net(name) => {
+                    let Some(report) = guidance.nets.get_mut(name) else {
+                        continue;
+                    };
+                    let value = |what: &str| {
+                        line.strip_prefix(what)
+                            .and_then(|rest| rest.trim().parse::<f64>().ok())
+                            .filter(|value: &f64| value.is_finite())
+                    };
+                    if let Some(cap) = value("Total capacitance:") {
+                        report.total_capacitance_ff = cap;
+                    } else if let Some(loads) = line
+                        .strip_prefix("Number of loads:")
+                        .and_then(|rest| rest.trim().parse::<u32>().ok())
+                    {
+                        report.loads = loads;
+                    }
+                }
+            }
+        }
+    }
+    Ok(guidance)
+}
+
+/// What a line of a guidance run belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Section {
+    Other,
+    CheckTypes,
+    Pin,
+    Net(String),
+}
+
+/// A row of a `report_check_types -violators` table: the pin, the limit,
+/// the value and the slack, in that order, for the limit `kind`.
+fn violator(line: &str, kind: LimitKind) -> Option<Violator> {
+    let mut fields = line.split_whitespace();
+    let pin = fields.next()?.to_owned();
+    if pin == "Pin" {
+        return None;
+    }
+    let mut numbers = Vec::new();
+    for field in fields.by_ref() {
+        match field.parse::<f64>() {
+            Ok(number) => numbers.push(number),
+            Err(_) => break,
+        }
+    }
+    let [limit, value, slack] = numbers.as_slice() else {
+        return None;
+    };
+    (line.contains("(VIOLATED)") && *slack < 0.0).then_some(Violator {
+        pin,
+        kind,
+        limit: *limit,
+        value: *value,
+        slack: *slack,
+    })
 }
 
 /// The last `limit` characters of a text.

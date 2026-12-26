@@ -1,0 +1,446 @@
+CHRONOS_DESIGN	comb_mux_adder
+CHRONOS_CLOCK	vclk	100.000000
+Clock                   Period          Waveform
+----------------------------------------------------
+vclk                100.000000    0.000000 50.000000
+CHRONOS_CHECK_TYPES
+CHRONOS_PIN	umux/A	min
+Group                                      Slack
+------------------------------------------------
+vclk                                  117.300003
+
+CHRONOS_PIN	umux/A	max
+Group                                      Slack
+------------------------------------------------
+vclk                                  -80.199997
+
+CHRONOS_PIN	umux/B	min
+Group                                      Slack
+------------------------------------------------
+vclk                                  127.300003
+
+CHRONOS_PIN	umux/B	max
+Group                                      Slack
+------------------------------------------------
+vclk                                  -90.199997
+
+CHRONOS_PIN	umux/S	min
+Group                                      Slack
+------------------------------------------------
+vclk                                  143.300018
+
+CHRONOS_PIN	umux/S	max
+Group                                      Slack
+------------------------------------------------
+vclk                                 -106.200005
+
+CHRONOS_PIN	umux/Z	min
+Group                                      Slack
+------------------------------------------------
+vclk                                  117.300003
+
+CHRONOS_PIN	umux/Z	max
+Group                                      Slack
+------------------------------------------------
+vclk                                 -106.200005
+
+CHRONOS_PIN	ubuf/A	min
+Group                                      Slack
+------------------------------------------------
+vclk                                  117.300003
+
+CHRONOS_PIN	ubuf/A	max
+Group                                      Slack
+------------------------------------------------
+vclk                                 -106.200005
+
+CHRONOS_PIN	ubuf/Z	min
+Group                                      Slack
+------------------------------------------------
+vclk                                  117.300003
+
+CHRONOS_PIN	ubuf/Z	max
+Group                                      Slack
+------------------------------------------------
+vclk                                 -106.200005
+
+CHRONOS_PIN	un1/A	min
+Group                                      Slack
+------------------------------------------------
+vclk                                  120.650002
+
+CHRONOS_PIN	un1/A	max
+Group                                      Slack
+------------------------------------------------
+vclk                                 -106.200005
+
+CHRONOS_PIN	un1/B	min
+Group                                      Slack
+------------------------------------------------
+vclk                                   68.699997
+
+CHRONOS_PIN	un1/B	max
+Group                                      Slack
+------------------------------------------------
+vclk                                  -28.599997
+
+CHRONOS_PIN	un1/ZN	min
+Group                                      Slack
+------------------------------------------------
+vclk                                   68.699997
+
+CHRONOS_PIN	un1/ZN	max
+Group                                      Slack
+------------------------------------------------
+vclk                                 -106.200005
+
+CHRONOS_PIN	up/A	min
+Group                                      Slack
+------------------------------------------------
+vclk                                  117.300003
+
+CHRONOS_PIN	up/A	max
+Group                                      Slack
+------------------------------------------------
+vclk                                  -87.230003
+
+CHRONOS_PIN	up/B	min
+Group                                      Slack
+------------------------------------------------
+vclk                                   82.800003
+
+CHRONOS_PIN	up/B	max
+Group                                      Slack
+------------------------------------------------
+vclk                                 -106.080009
+
+CHRONOS_PIN	up/ZN	min
+Group                                      Slack
+------------------------------------------------
+vclk                                   82.800003
+
+CHRONOS_PIN	up/ZN	max
+Group                                      Slack
+------------------------------------------------
+vclk                                 -106.080009
+
+CHRONOS_PIN	uq/A	min
+Group                                      Slack
+------------------------------------------------
+vclk                                   65.799995
+
+CHRONOS_PIN	uq/A	max
+Group                                      Slack
+------------------------------------------------
+vclk                                   -6.299995
+
+CHRONOS_PIN	uq/B	min
+Group                                      Slack
+------------------------------------------------
+vclk                                   82.900002
+
+CHRONOS_PIN	uq/B	max
+Group                                      Slack
+------------------------------------------------
+vclk                                 -106.200005
+
+CHRONOS_PIN	uq/ZN	min
+Group                                      Slack
+------------------------------------------------
+vclk                                   65.799995
+
+CHRONOS_PIN	uq/ZN	max
+Group                                      Slack
+------------------------------------------------
+vclk                                 -106.200005
+
+CHRONOS_PIN	usum/A	min
+Group                                      Slack
+------------------------------------------------
+vclk                                   82.800003
+
+CHRONOS_PIN	usum/A	max
+Group                                      Slack
+------------------------------------------------
+vclk                                 -106.080009
+
+CHRONOS_PIN	usum/B	min
+Group                                      Slack
+------------------------------------------------
+vclk                                   65.799995
+
+CHRONOS_PIN	usum/B	max
+Group                                      Slack
+------------------------------------------------
+vclk                                 -106.200005
+
+CHRONOS_PIN	usum/ZN	min
+Group                                      Slack
+------------------------------------------------
+vclk                                   65.799995
+
+CHRONOS_PIN	usum/ZN	max
+Group                                      Slack
+------------------------------------------------
+vclk                                 -106.200005
+
+CHRONOS_PIN	uc/A	min
+Group                                      Slack
+------------------------------------------------
+vclk                                   68.699997
+
+CHRONOS_PIN	uc/A	max
+Group                                      Slack
+------------------------------------------------
+vclk                                  -90.049995
+
+CHRONOS_PIN	uc/B	min
+Group                                      Slack
+------------------------------------------------
+vclk                                   68.699997
+
+CHRONOS_PIN	uc/B	max
+Group                                      Slack
+------------------------------------------------
+vclk                                  -90.049995
+
+CHRONOS_PIN	uc/ZN	min
+Group                                      Slack
+------------------------------------------------
+vclk                                   68.699997
+
+CHRONOS_PIN	uc/ZN	max
+Group                                      Slack
+------------------------------------------------
+vclk                                  -90.049995
+
+CHRONOS_PIN	a	min
+Group                                      Slack
+------------------------------------------------
+vclk                                  117.300003
+
+CHRONOS_PIN	a	max
+Group                                      Slack
+------------------------------------------------
+vclk                                  -80.199997
+
+CHRONOS_PIN	b	min
+Group                                      Slack
+------------------------------------------------
+vclk                                  127.300003
+
+CHRONOS_PIN	b	max
+Group                                      Slack
+------------------------------------------------
+vclk                                  -90.199997
+
+CHRONOS_PIN	sel	min
+Group                                      Slack
+------------------------------------------------
+vclk                                  143.300018
+
+CHRONOS_PIN	sel	max
+Group                                      Slack
+------------------------------------------------
+vclk                                 -106.200005
+
+CHRONOS_PIN	ci	min
+Group                                      Slack
+------------------------------------------------
+vclk                                   65.799995
+
+CHRONOS_PIN	ci	max
+Group                                      Slack
+------------------------------------------------
+vclk                                  -28.599997
+
+CHRONOS_PIN	sum	min
+Group                                      Slack
+------------------------------------------------
+vclk                                   65.799995
+
+CHRONOS_PIN	sum	max
+Group                                      Slack
+------------------------------------------------
+vclk                                 -106.200005
+
+CHRONOS_PIN	cout	min
+Group                                      Slack
+------------------------------------------------
+vclk                                   68.699997
+
+CHRONOS_PIN	cout	max
+Group                                      Slack
+------------------------------------------------
+vclk                                  -90.049995
+
+CHRONOS_NET	a
+Net a
+ Pin capacitance: 2.000000
+ Wire capacitance: 0.000000
+ Total capacitance: 2.000000
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ a input port
+
+Load pins
+ umux/A input (MUX2) 2.000000
+
+CHRONOS_NET	b
+Net b
+ Pin capacitance: 2.000000
+ Wire capacitance: 0.000000
+ Total capacitance: 2.000000
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ b input port
+
+Load pins
+ umux/B input (MUX2) 2.000000
+
+CHRONOS_NET	sel
+Net sel
+ Pin capacitance: 2.500000
+ Wire capacitance: 0.000000
+ Total capacitance: 2.500000
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ sel input port
+
+Load pins
+ umux/S input (MUX2) 2.500000
+
+CHRONOS_NET	ci
+Net ci
+ Pin capacitance: 4.000000
+ Wire capacitance: 0.000000
+ Total capacitance: 4.000000
+ Number of drivers: 1
+ Number of loads: 2
+ Number of pins: 3
+
+Driver pins
+ ci input port
+
+Load pins
+ un1/B input (NAND2) 2.000000
+ uq/A input (NAND2) 2.000000
+
+CHRONOS_NET	sum
+Net sum
+ Pin capacitance: 8.000000
+ Wire capacitance: 0.000000
+ Total capacitance: 8.000000
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ usum/ZN output (NAND2)
+
+Load pins
+ sum output port pin 8.000000
+
+CHRONOS_NET	cout
+Net cout
+ Pin capacitance: 6.000000
+ Wire capacitance: 0.000000
+ Total capacitance: 6.000000
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ uc/ZN output (NAND2)
+
+Load pins
+ cout output port pin 6.000000
+
+CHRONOS_NET	m
+Net m
+ Pin capacitance: 2.000000
+ Wire capacitance: 0.000000
+ Total capacitance: 2.000000
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ umux/Z output (MUX2)
+
+Load pins
+ ubuf/A input (BUF) 2.000000
+
+CHRONOS_NET	n
+Net n
+ Pin capacitance: 4.000000
+ Wire capacitance: 0.000000
+ Total capacitance: 4.000000
+ Number of drivers: 1
+ Number of loads: 2
+ Number of pins: 3
+
+Driver pins
+ ubuf/Z output (BUF)
+
+Load pins
+ un1/A input (NAND2) 2.000000
+ up/A input (NAND2) 2.000000
+
+CHRONOS_NET	n1
+Net n1
+ Pin capacitance: 8.000000
+ Wire capacitance: 0.000000
+ Total capacitance: 8.000000
+ Number of drivers: 1
+ Number of loads: 4
+ Number of pins: 5
+
+Driver pins
+ un1/ZN output (NAND2)
+
+Load pins
+ uc/A input (NAND2) 2.000000
+ uc/B input (NAND2) 2.000000
+ up/B input (NAND2) 2.000000
+ uq/B input (NAND2) 2.000000
+
+CHRONOS_NET	p
+Net p
+ Pin capacitance: 2.000000
+ Wire capacitance: 0.000000
+ Total capacitance: 2.000000
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ up/ZN output (NAND2)
+
+Load pins
+ usum/A input (NAND2) 2.000000
+
+CHRONOS_NET	q
+Net q
+ Pin capacitance: 2.000000
+ Wire capacitance: 0.000000
+ Total capacitance: 2.000000
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ uq/ZN output (NAND2)
+
+Load pins
+ usum/B input (NAND2) 2.000000
+
