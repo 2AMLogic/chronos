@@ -91,17 +91,24 @@ impl Net {
         driver: &str,
         pin_caps_ff: &[(&str, f64)],
     ) -> Result<BTreeMap<String, f64>, TreeError> {
-        self.elmore_delays(Some(driver), pin_caps_ff, self.delimiters)
+        self.elmore_delays(
+            Some(driver),
+            pin_caps_ff,
+            self.delimiters,
+            std::convert::identity,
+        )
     }
 
     /// Match all RC endpoints with the supplied delimiters and keep connection
-    /// spellings in the result. With no driver, validate the network only.
-    pub(crate) fn elmore_delays<'a>(
+    /// spellings in the result. `wrap` turns the delay at a load, in ps, into
+    /// the caller's value. With no driver, validate the network only.
+    pub(crate) fn elmore_delays<'a, T>(
         &'a self,
         driver: Option<&str>,
         pin_caps_ff: &[(&'a str, f64)],
         delimiters: NameDelimiters,
-    ) -> Result<BTreeMap<String, f64>, TreeError> {
+        mut wrap: impl FnMut(f64) -> T,
+    ) -> Result<BTreeMap<String, T>, TreeError> {
         let tree = Tree::rooted(self, driver, pin_caps_ff, delimiters)?;
         if driver.is_none() {
             return Ok(BTreeMap::new());
@@ -109,7 +116,7 @@ impl Net {
         let first = tree.first_moments_ps()?;
         Ok(tree
             .loads()
-            .map(|(name, node)| (name.to_owned(), first[node]))
+            .map(|(name, node)| (name.to_owned(), wrap(first[node])))
             .collect())
     }
 
