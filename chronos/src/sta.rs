@@ -290,7 +290,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
-use crate::graph::{build, Edge, EdgeId, EdgeKind, GraphError, TimingCheck, TimingGraph, VertexId};
+use crate::graph::{
+    build, Edge, EdgeId, EdgeKind, GraphError, TimingCheck, TimingGraph, Vertex, VertexId,
+};
 use crate::liberty::{
     Direction, Pin, SlewThresholds, Table, TimingArc, TimingSense, TimingType, Variable,
 };
@@ -2844,18 +2846,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     ) -> Result<(Vec<Arrivals>, Vec<PhysicalSlew>), StaError> {
         let mut arrivals: Vec<Arrivals> = vec![Arrivals::default(); self.graph.vertices.len()];
         let mut physical = vec![PhysicalSlew::default(); arrivals.len()];
-        // Whether anything but a clock source drives each pin edge.
-        let mut driven_by_data = vec![[false; 2]; arrivals.len()];
-        // Delay calculation starts at every root, constrained or not: a
-        // port without a transition constraint, or a floating pin, has none.
+        // Delay calculation starts at every root. Ports without a transition
+        // constraint and floating pins start with zero slew.
         for (v, vertex) in self.graph.vertices.iter().enumerate() {
-            let start = starts[v].as_ref();
-            let port = matches!(vertex.terminal, Terminal::Port(_))
-                && vertex.direction != Direction::Output;
-            if port || vertex.fanin.is_empty() {
-                physical[v] = start.map_or([0.0; 2], |s| s.slew).map(Some);
-                let clock = start.is_some_and(|s| matches!(s.source, StartSource::Clock(_)));
-                driven_by_data[v] = [!clock; 2];
+            if delay_root(vertex) {
+                physical[v] = starts[v].map_or([0.0; 2], |s| s.slew).map(Some);
             }
         }
         let bounds = self.has_delay_bounds;
@@ -2990,9 +2985,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 }
             }
             for to in EDGES_BY_INDEX {
-                if let Some(slew) =
-                    self.physical_slew(v, to, analysis, &arrivals, &physical, &mut driven_by_data)
-                {
+                if let Some(slew) = self.physical_slew(v, to, analysis, &arrivals, &physical) {
                     physical[v.0][to.index()] = Some(slew);
                 }
             }
@@ -3009,10 +3002,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// The transition on the edge `to` of the pin `v`, from the transitions
     /// of the pins before it: the worst under `analysis` over every arc and
     /// net that reaches it. It does not depend on which paths are timed, so
-    /// no exception or delay bound elsewhere changes it. An ideal clock
-    /// keeps its source transition up to where data joins it, or where it is
-    /// itself timed as data. `None` for a pin that nothing drives through an
-    /// edge of the graph.
+    /// no exception or delay bound elsewhere changes it. A branch of an ideal
+    /// clock uses physical slews if it contributes to data delay calculation.
+    /// The clock waveform still supplies clock-to-output arcs. `None` for a
+    /// pin that nothing drives through an edge of the graph.
     fn physical_slew(
         &self,
         v: VertexId,
@@ -3020,25 +3013,18 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         analysis: Analysis,
         arrivals: &[Arrivals],
         physical: &[PhysicalSlew],
-        driven_by_data: &mut [[bool; 2]],
     ) -> Option<f64> {
-        let fanin = || {
-            self.graph.vertices[v.0].fanin.iter().flat_map(|&e| {
-                let edge = &self.graph.edges[e.0];
-                EDGES_BY_INDEX
-                    .into_iter()
-                    .filter(move |&from| carries(edge, from, to))
-                    .map(move |from| (e, edge, from))
-            })
-        };
-        driven_by_data[v.0][to.index()] |= fanin().any(|(_, edge, from)| {
-            clock_to_output(edge) || driven_by_data[edge.from.0][from.index()]
+        let fanin = self.graph.vertices[v.0].fanin.iter().flat_map(|&e| {
+            let edge = &self.graph.edges[e.0];
+            EDGES_BY_INDEX
+                .into_iter()
+                .filter(move |&from| carries(edge, from, to))
+                .map(move |from| (e, edge, from))
         });
-        let computed = driven_by_data[v.0][to.index()]
-            || self
-                .clock_uses
-                .get(v.0)
-                .is_some_and(|uses| uses[to.index()].data);
+        let needs_physical_slew = self
+            .clock_uses
+            .get(v.0)
+            .is_some_and(|uses| uses[to.index()].physical);
         let mut worst: Option<f64> = None;
         let mut keep = |slew: f64| {
             worst = Some(worst.map_or(slew, |kept| analysis.worst(kept, slew)));
@@ -3046,11 +3032,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         // An arc with no table for this transition gives none; a path
         // timed through it reports the missing table.
         let through = |e, slew| self.physical_timing(e, slew, to).ok().map(|(_, slew)| slew);
-        for (e, edge, from) in fanin() {
-            // A register output and a pin only clocks reach follow the
-            // clock's waveform.
+        for (e, edge, from) in fanin {
+            // Use the clock waveform for clock-to-output arcs and branches
+            // serving only the clock network.
             let mut waveform = false;
-            if clock_to_output(edge) || !computed {
+            if clock_to_output(edge) || !needs_physical_slew {
                 for &(tag, slots) in &arrivals[edge.from.0].states {
                     let Some(source) = slots[from.index()].filter(|_| tag.is_clock_network())
                     else {
@@ -3940,6 +3926,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             fanout: net.map(|net| self.fanout[net.0]),
         }
     }
+}
+
+/// Whether delay calculation starts here even without a timing constraint.
+fn delay_root(vertex: &Vertex<'_>) -> bool {
+    vertex.fanin.is_empty() || (vertex.is_port() && vertex.direction != Direction::Output)
 }
 
 /// Whether a timing graph edge carries this pair of transitions.

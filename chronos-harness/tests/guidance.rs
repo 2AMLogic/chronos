@@ -18,7 +18,9 @@
 
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse, Netlist, Terminal};
@@ -214,19 +216,33 @@ fn live_clock_guidance(
     pins: &[&str],
     nets: &[&str],
 ) -> R<Option<OracleGuidance>> {
+    static NEXT_SDC: AtomicUsize = AtomicUsize::new(0);
     let Some(sta) = OpenSta::discover()? else {
         return Ok(None);
     };
-    let path = std::env::temp_dir().join(format!("chronos-{top}-{}.sdc", std::process::id()));
-    std::fs::write(&path, sdc)?;
+    let (path, mut file) = loop {
+        let id = NEXT_SDC.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("chronos-{top}-{}-{id}.sdc", std::process::id()));
+        match std::fs::File::create_new(&path) {
+            Ok(file) => break (path, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    };
     let run = StaRun::new(top)
         .liberty(liberty)
         .verilog(data_dir().join(format!("{top}.v")))
         .sdc(&path)
         .digits(6);
-    let out = sta.guidance(&run, pins, nets);
-    std::fs::remove_file(path)?;
+    let out = (|| -> R<_> {
+        file.write_all(sdc.as_bytes())?;
+        drop(file);
+        Ok(sta.guidance(&run, pins, nets)?)
+    })();
+    let removed = std::fs::remove_file(path);
     let out = out?;
+    removed?;
     assert!(out.errors.is_empty(), "{:?}", out.errors);
     Ok(Some(out.guidance))
 }
@@ -314,6 +330,75 @@ fn a_clock_used_as_data_shares_the_slew_at_reconvergence() -> R<()> {
                 if let Some(oracle) = &oracle {
                     assert!((slack.slack - oracle.pins[pin][1].unwrap()).abs() <= TOLERANCE);
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_buffered_clock_contributes_slew_to_a_delay_bound_data_path() -> R<()> {
+    let library = design::library()?;
+    let top = "buffered_clock_reconverge";
+    let verilog = std::fs::read_to_string(data_dir().join(format!("{top}.v")))?;
+    let design = parse(&verilog)?;
+    let netlist = link(design.module(top).unwrap(), &library)?;
+    let base = "create_clock -name ck -period 100 [get_ports clk]\n\
+        set_input_transition 5 [get_ports clk]\n\
+        set_input_transition 5 [get_ports din]\n\
+        set_max_delay 33 -from [get_ports din] -to [get_ports dout]\n\
+        set_load 18 [get_nets ck1]\n";
+    let pins = ["din", "u/ZN", "b/A", "dout"];
+    let nets = ["din", "n", "dout"];
+    for extra in [
+        "",
+        "set_input_delay 0 -clock ck [get_ports din]",
+        "set_propagated_clock [get_clocks ck]",
+    ] {
+        let text = format!("{base}{extra}\n");
+        let constraints = TimingConstraints::try_from(&sdc::parse(&text, &netlist, &library)?)?;
+        let timing = chronos::sta::analyze(&netlist, &constraints)?;
+        let setup = timing
+            .paths
+            .iter()
+            .find(|p| p.analysis == Analysis::Max && p.endpoint == "dout")
+            .unwrap();
+        assert_eq!(setup.startpoint, "din");
+        let input = setup.points.iter().find(|p| p.pin == "b/A").unwrap();
+        assert!((input.slew - 15.2).abs() <= TOLERANCE, "{extra}: {input:?}");
+        assert!((setup.required - 33.0).abs() <= TOLERANCE);
+        let report = guidance(
+            &netlist,
+            &library,
+            &constraints,
+            &timing,
+            &GuidanceOptions::default(),
+        )?;
+        for name in nets {
+            let net = report.nets.iter().find(|net| net.net_name == name).unwrap();
+            assert!(
+                (net.worst_setup_slack_ps.unwrap() + 0.26).abs() <= TOLERANCE,
+                "{extra}: {net:?}"
+            );
+        }
+        let clock_net = report
+            .nets
+            .iter()
+            .find(|net| net.net_name == "ck1")
+            .unwrap();
+        assert_eq!(clock_net.worst_setup_slack_ps, None);
+        assert!((clock_net.worst_sink_slew_ps.unwrap() - 21.0).abs() <= TOLERANCE);
+        if let Some(oracle) = live_clock_guidance(top, &fixtures::cells(), &text, &pins, &nets)? {
+            for pin in pins {
+                let engine = timing
+                    .slacks
+                    .iter()
+                    .find(|s| s.pin == pin && s.analysis == Analysis::Max)
+                    .unwrap();
+                assert!(
+                    (engine.slack - oracle.pins[pin][1].unwrap()).abs() <= TOLERANCE,
+                    "{extra}: {engine:?}"
+                );
             }
         }
     }

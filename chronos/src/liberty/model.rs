@@ -2313,7 +2313,7 @@ impl Direction {
 
 /// How the output edge of an arc follows its input edge: the `timing_sense`
 /// attribute.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TimingSense {
     /// `positive_unate`.
     PositiveUnate,
@@ -2336,7 +2336,7 @@ impl TimingSense {
 }
 
 /// What an arc is: the `timing_type` attribute.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TimingType {
     /// `combinational`.
     Combinational,

@@ -57,12 +57,14 @@
 //! with the same supply pins (`pg_pin` and the related supplies of each
 //! pin), whose output pins have the same boolean `function`, and whose `ff`
 //! and `latch` groups behave alike, each ordered from the weakest to the
-//! strongest drive. A cell needs a function for every output. The comparison
-//! enumerates up to 20 input and state variables and omits cells whose
-//! behaviour cannot be established within those variables, including those
-//! with unmodeled pins such as three-state outputs. Only groups of two
-//! cells or more are listed. [`buffer_cells`] lists single-input,
-//! non-inverting buffers for repeater insertion, including singletons.
+//! strongest drive. Sizing variants must have matching modeled timing arcs
+//! and table availability on each pin. A cell needs a function for every
+//! output. The comparison enumerates up to 20 input and state variables
+//! and omits cells whose behaviour cannot be established within those
+//! variables, including those with unmodeled pins such as three-state
+//! outputs. Only groups of two cells or more are listed. [`buffer_cells`]
+//! lists single-input, non-inverting buffers for repeater insertion,
+//! including singletons.
 //! Both lists exclude cells marked `dont_use`. In a library with delay
 //! tables they also exclude a cell with an output that has no delay arc,
 //! and a list with any measured drive resistance leaves out the cells
@@ -70,10 +72,12 @@
 //!
 //! The values are those of the analysis, in ps and fF.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
-use crate::liberty::{Cell, ClearPreset, Direction, Expr, Library, Table, Variable};
+use crate::liberty::{
+    Cell, ClearPreset, Direction, Expr, Library, Pin, Table, TimingSense, TimingType, Variable,
+};
 use crate::netlist::{Netlist, Terminal};
 use crate::sta::{Analysis, TimingConstraints, TimingResult};
 
@@ -401,12 +405,8 @@ fn limit_violations(
 /// The cells of `library` that can stand in for one another, as the
 /// [module documentation](self) describes, in the order of the library.
 pub fn cell_groups(library: &Library) -> Vec<CellGroup> {
-    let mut groups: Vec<(Behaviour, Vec<&Cell>)> = Vec::new();
-    for cell in library
-        .cells
-        .iter()
-        .filter(|cell| is_characterized(cell, library))
-    {
+    let mut groups: Vec<(Behaviour<'_>, Vec<&Cell>)> = Vec::new();
+    for cell in characterized_cells(library) {
         let Some(key) = Behaviour::of_candidate(cell) else {
             continue;
         };
@@ -429,9 +429,8 @@ pub fn cell_groups(library: &Library) -> Vec<CellGroup> {
 /// ground supply, such as a level shifter, is left out: inserting it would
 /// ask for a connection the design may not have.
 pub fn buffer_cells(library: &Library) -> Vec<CellDrive> {
-    by_drive(library.cells.iter().filter(|cell| {
-        is_characterized(cell, library)
-            && cell.pins.len() == 2
+    by_drive(characterized_cells(library).filter(|cell| {
+        cell.pins.len() == 2
             && single_supply(cell)
             && cell.ff.is_none()
             && cell.latches.is_empty()
@@ -452,22 +451,59 @@ pub fn buffer_cells(library: &Library) -> Vec<CellDrive> {
     }))
 }
 
-/// Whether every output of `cell` has a delay arc, so that a substitution
-/// keeps the paths through it timed. A library without any delay table
-/// characterizes no cell, and none is then held against another.
-fn is_characterized(cell: &Cell, library: &Library) -> bool {
-    let delays = |pin: &crate::liberty::Pin| {
+/// In a library with delay tables, candidates need a delay arc on every output.
+/// A library without delay tables still supplies unranked functional matches.
+fn characterized_cells(library: &Library) -> impl Iterator<Item = &Cell> {
+    let delays = |pin: &Pin| {
         pin.timing
             .iter()
             .any(|arc| arc.cell_rise.is_some() || arc.cell_fall.is_some())
     };
     let timed_library = library.cells.iter().flat_map(|cell| &cell.pins).any(delays);
-    !timed_library
-        || cell
-            .pins
-            .iter()
-            .filter(|pin| pin.direction == Direction::Output)
-            .all(delays)
+    library.cells.iter().filter(move |cell| {
+        !timed_library
+            || cell
+                .pins
+                .iter()
+                .filter(|pin| pin.direction == Direction::Output)
+                .all(delays)
+    })
+}
+
+/// Which paths and checks a candidate can time. Compare presence of delay,
+/// transition and constraint tables; values can differ with drive strength.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct ArcCoverage<'a> {
+    pin: &'a str,
+    related_pin: Option<&'a str>,
+    kind: TimingType,
+    sense: TimingSense,
+    rise: [bool; 3],
+    fall: [bool; 3],
+}
+
+fn timing_coverage(cell: &Cell) -> HashSet<ArcCoverage<'_>> {
+    cell.pins
+        .iter()
+        .flat_map(|pin| {
+            pin.timing.iter().map(|arc| ArcCoverage {
+                pin: &pin.name,
+                related_pin: arc.related_pin.as_deref(),
+                kind: arc.timing_type.unwrap_or(TimingType::Combinational),
+                sense: arc.timing_sense.unwrap_or(TimingSense::NonUnate),
+                rise: [
+                    arc.cell_rise.is_some(),
+                    arc.rise_transition.is_some(),
+                    arc.rise_constraint.is_some(),
+                ],
+                fall: [
+                    arc.cell_fall.is_some(),
+                    arc.fall_transition.is_some(),
+                    arc.fall_constraint.is_some(),
+                ],
+            })
+        })
+        .collect()
 }
 
 /// Whether a cell states at most one primary power and one primary ground,
@@ -574,10 +610,10 @@ fn load_slope(table: &Table) -> Option<f64> {
 }
 
 /// What a cell does that another must do too to stand in for it: its pins,
-/// the functions of its outputs and its sequential behaviour, each as a
-/// truth table over the input pins and all sequential state variables.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Behaviour {
+/// its timing coverage, and the functions of its outputs and its sequential
+/// behaviour as truth tables over the input pins and sequential state variables.
+#[derive(Debug, PartialEq, Eq)]
+struct Behaviour<'a> {
     pins: Vec<(String, Direction)>,
     /// The supply pins by name, and the supplies of each signal pin in the
     /// order of `pins`: a swap must not ask for another connection.
@@ -586,6 +622,7 @@ struct Behaviour {
     /// One truth table per output pin, in pin name order.
     outputs: Vec<Vec<bool>>,
     sequential: Vec<Seq>,
+    timing: HashSet<ArcCoverage<'a>>,
 }
 
 /// The `ff` or `latch` groups of a cell as truth tables, with their
@@ -607,8 +644,8 @@ struct Seq {
 /// The most input pins and state variables a truth table enumerates.
 const MAX_VARIABLES: usize = 20;
 
-impl Behaviour {
-    fn of_candidate(cell: &Cell) -> Option<Self> {
+impl<'a> Behaviour<'a> {
+    fn of_candidate(cell: &'a Cell) -> Option<Self> {
         if cell.dont_use || cell.has_unmodeled_pins {
             return None;
         }
@@ -724,6 +761,7 @@ impl Behaviour {
                 .collect(),
             outputs,
             sequential,
+            timing: timing_coverage(cell),
         })
     }
 }
@@ -1013,6 +1051,44 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert_eq!(names(&groups[0].cells), ["strong", "weak"]);
         assert_eq!(names(&buffer_cells(&library)), ["strong", "weak"]);
+    }
+
+    #[test]
+    fn sizing_variants_preserve_timing_arcs_from_each_input() {
+        let nand = |name: &str, arcs: &str| {
+            format!(
+                "cell ({name}) {{ pin (A) {{ direction : input; }}
+                   pin (B) {{ direction : input; }}
+                   pin (ZN) {{ direction : output; function : \"!(A * B)\"; {arcs} }} }}"
+            )
+        };
+        let arc = |pin: &str, fall: &str| {
+            format!(
+                "timing () {{ related_pin : \"{pin}\"; timing_sense : negative_unate;
+                   cell_rise (d) {{ values ( \"10, 48\" ); }} {fall} }}"
+            )
+        };
+        let fall = "cell_fall (d) { values ( \"8, 27\" ); }";
+        let a = arc("A", fall);
+        let b = arc("B", fall);
+        let rise_only = arc("B", "");
+        let library = library(&format!(
+            "library (t) {{ {UNITS}
+              lu_table_template (d) {{ variable_1 : total_output_net_capacitance;
+                index_1 ( \"1, 20\" ); }}
+              {} {} {} {} }}",
+            nand("complete", &format!("{a} {b}")),
+            nand(
+                "other_drive",
+                &format!("{b} {a}").replace("8, 27", "8, 17.5")
+            ),
+            nand("missing_input", &a),
+            nand("missing_fall", &format!("{a} {rise_only}")),
+        ));
+        let groups = cell_groups(&library);
+        assert_eq!(groups.len(), 1);
+        let names: Vec<_> = groups[0].cells.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["complete", "other_drive"]);
     }
 
     #[test]

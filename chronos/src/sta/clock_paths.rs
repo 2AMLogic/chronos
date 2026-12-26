@@ -4,8 +4,8 @@
 //! only the other input to the gate matches the timing exception.
 
 use super::{
-    carries, clock_to_output, exceptions, Analyzer, Edge, End, Endpoint, Exception, InputReference,
-    Start, StartSource, Transition, VertexId, EDGES_BY_INDEX,
+    carries, clock_to_output, delay_root, exceptions, Analyzer, Edge, End, Endpoint, Exception,
+    InputReference, Start, StartSource, Transition, VertexId, EDGES_BY_INDEX,
 };
 use crate::sdc::Path;
 
@@ -13,6 +13,8 @@ use crate::sdc::Path;
 pub(super) struct ClockUses {
     pub(super) network: bool,
     pub(super) data: bool,
+    /// Whether delay calculation needs the physical slew along this branch.
+    pub(super) physical: bool,
 }
 
 impl Analyzer<'_, '_> {
@@ -42,10 +44,16 @@ impl Analyzer<'_, '_> {
         // clock-to-Q edge takes a waveform as input and produces data.
         let mut uses = vec![[ClockUses::default(); 2]; starts.len()];
         for &v in &self.graph.order {
+            let start = starts[v.0];
+            let clock_port = start.is_some_and(|s| matches!(s.source, StartSource::Clock(_)));
+            let physical_root = delay_root(&self.graph.vertices[v.0]) && !clock_port;
             for to in EDGES_BY_INDEX {
-                let mut at = ClockUses::default();
+                let mut at = ClockUses {
+                    physical: physical_root,
+                    ..ClockUses::default()
+                };
                 if let Some(start) =
-                    starts[v.0].filter(|s| s.time[to.index()].iter().any(Option::is_some))
+                    start.filter(|s| s.time[to.index()].iter().any(Option::is_some))
                 {
                     match start.source {
                         StartSource::Clock(_) => at.network = true,
@@ -58,17 +66,18 @@ impl Analyzer<'_, '_> {
                     let source = uses[edge.from.0][from.index()];
                     if clock_to_output(edge) {
                         at.data |= source.network;
+                        at.physical = true;
                     } else {
                         at.network |= source.network;
                         at.data |= source.data;
+                        at.physical |= source.physical;
                     }
                 }
                 uses[v.0][to.index()] = at;
             }
         }
-        // Only a clock-only output with no output delay needs a bound
-        // to establish a data use. At a shared pin both inputs already
-        // contribute physical slew, independently of timing exceptions.
+        // A clock-only output with no output delay needs a matching bound
+        // before a clock can launch a timed data path to it.
         let mut clock_only_outputs = Vec::new();
         for endpoint in endpoints {
             let v = endpoint.vertex;
@@ -81,9 +90,12 @@ impl Analyzer<'_, '_> {
                 }
             }
         }
-        // Convert source reachability to demand for a data or network arrival.
+        // Reconvergence with any data input creates a demand for the
+        // clock branch's physical slew, even if only a delay bound times
+        // that data path. Timing tags still follow the endpoint rules.
         for at in uses.iter_mut().flatten() {
             at.data &= at.network;
+            at.physical &= at.network;
             at.network = false;
         }
         if !clock_only_outputs.is_empty() {
@@ -100,12 +112,14 @@ impl Analyzer<'_, '_> {
             for to in EDGES_BY_INDEX {
                 let at = &mut uses[v.0][to.index()];
                 at.network |= self.graph.vertices[v.0].clock || !at.data;
+                at.physical |= at.data;
                 let needed = *at;
                 for (edge, from) in self.fanin_transitions(v, to) {
                     if !clock_to_output(edge) {
                         let source = &mut uses[edge.from.0][from.index()];
                         source.data |= needed.data;
                         source.network |= needed.network;
+                        source.physical |= needed.physical;
                     }
                 }
             }
