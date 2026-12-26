@@ -14,9 +14,8 @@
 //!   not part of the path either.
 //! * `-from` matches the pin the path starts at, `-to` the pin it ends at.
 //! * A port selector matches the port terminal alone, not the pins of the
-//!   instances on its net. When there are delay bounds, a clock's source
-//!   port also starts a data path, which pays the delay of every arc; a
-//!   bound that matches it is timed on that path.
+//!   instances on its net. A clock source that reaches a data endpoint starts
+//!   a path at the port and pays the physical delays along that path.
 //! * Every `-through` stage matches one pin of the path, in the order the
 //!   command writes them: the path passes through the first of them, then a
 //!   later pin for the second, and so on. The start pin and the endpoint
@@ -412,9 +411,13 @@ impl Exceptions {
             .iter()
             .filter(|entry| {
                 entry.path.from.as_ref().is_some_and(|from| {
-                    matches_end(netlist, &from.objects, origin.pin)
-                        && edge_matches(from, origin.edge)
-                        || clock_matches(from, origin.clock, origin.launch)
+                    matches_endpoint(
+                        netlist,
+                        from,
+                        origin.pin,
+                        origin.edge,
+                        origin.clock.map(|name| (name, origin.launch)),
+                    )
                 })
             })
             .map(|entry| 1 << entry.offset)
@@ -437,8 +440,7 @@ impl Exceptions {
             .filter(|&&(index, stage)| {
                 let entry = &self.entries[index];
                 entry.progress(tag) == Some(stage)
-                    && edge_matches(&entry.path.through[stage], edge)
-                    && matches_through(netlist, &entry.path.through[stage].objects, terminal)
+                    && matches_stage(netlist, &entry.path.through[stage], terminal, edge)
             })
             .fold(tag, |tag, &(index, stage)| {
                 let entry = &self.entries[index];
@@ -464,21 +466,17 @@ impl Exceptions {
                 !matches!(entry.effect, Effect::Delay(kind, _) if kind != analysis)
                     && entry.complete(tag)
                     && entry.path.to.as_ref().is_none_or(|to| {
-                        matches_end(netlist, &to.objects, terminal) && edge_matches(to, edge)
-                            || capture.is_some_and(|capture| {
-                                clock_matches(to, Some(capture.clock), capture.edge)
-                            })
+                        matches_endpoint(
+                            netlist,
+                            to,
+                            terminal,
+                            edge,
+                            capture.map(|c| (c.clock, c.edge)),
+                        )
                     })
             })
             .map(|(index, _)| index)
             .collect()
-    }
-
-    /// Whether one of the exceptions `matched` is a delay bound.
-    pub(super) fn bounds(&self, matched: &[usize]) -> bool {
-        matched
-            .iter()
-            .any(|&index| matches!(self.entries[index].effect, Effect::Delay(..)))
     }
 
     /// A false path disables the check. Otherwise a bound for this analysis
@@ -585,15 +583,30 @@ fn transition(edge: Edge) -> Transition {
     }
 }
 
-/// Whether a selector that names clocks matches the clock `clock` on the edge
-/// `edge`.
-fn clock_matches(selector: &Selector, clock: Option<&str>, edge: Transition) -> bool {
-    match (&selector.objects, clock) {
-        (PathObjects::Clocks(clocks), Some(clock)) => {
-            clocks.iter().any(|named| named == clock) && edge_matches(selector, edge)
-        }
-        _ => false,
+/// Match a start or endpoint by its pin edge or by its launching/capturing
+/// clock edge. A bound at an unconstrained output has no capture clock.
+pub(super) fn matches_endpoint(
+    netlist: &Netlist<'_>,
+    selector: &Selector,
+    pin: Terminal,
+    edge: Transition,
+    clock: Option<(&str, Transition)>,
+) -> bool {
+    match &selector.objects {
+        PathObjects::Clocks(names) => clock.is_some_and(|(name, active)| {
+            names.iter().any(|candidate| candidate == name) && edge_matches(selector, active)
+        }),
+        objects => matches_end(netlist, objects, pin) && edge_matches(selector, edge),
     }
+}
+
+pub(super) fn matches_stage(
+    netlist: &Netlist<'_>,
+    selector: &Selector,
+    pin: Terminal,
+    edge: Transition,
+) -> bool {
+    edge_matches(selector, edge) && matches_through(netlist, &selector.objects, pin)
 }
 
 /// Whether the objects of a selector are those of the pin `terminal`, whatever

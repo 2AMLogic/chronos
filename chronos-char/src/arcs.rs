@@ -8,17 +8,6 @@ pub(crate) struct Plan<'a> {
     pub arcs: Vec<(&'a str, Arc)>,
 }
 
-fn only_inputs(expr: &Expr, inputs: &[&str]) -> bool {
-    match expr {
-        Expr::Const(_) => true,
-        Expr::Var(name) => inputs.contains(&name.as_str()),
-        Expr::Not(arg) => only_inputs(arg, inputs),
-        Expr::And(args) | Expr::Or(args) | Expr::Xor(args) => {
-            args.iter().all(|arg| only_inputs(arg, inputs))
-        }
-    }
-}
-
 pub(crate) fn plan<'a>(cell: &'a Cell, group: &Group) -> Result<Plan<'a>, Error> {
     // Some groups (e.g. statetable and bus) are absent from the typed
     // model. Do not turn those into unconditional scalar timing arcs.
@@ -69,7 +58,7 @@ pub(crate) fn plan<'a>(cell: &'a Cell, group: &Group) -> Result<Plan<'a>, Error>
         let function = pin
             .function
             .as_ref()
-            .filter(|f| only_inputs(f, &inputs))
+            .filter(|f| f.all_variables(&|name| inputs.contains(&name)))
             .ok_or_else(|| {
                 Error::Invalid(format!(
                     "expected a function of the inputs for {}/{}",

@@ -16,9 +16,12 @@
 //!   netlist, its constraints and its analysis, as the examples and the
 //!   tests share them. That module calls `chronos::sta` and computes
 //!   nothing itself.
+//! - [`guidance`]: the JSON timing-guidance schema, with the conversion of
+//!   a `chronos::pnr_guidance` result into it.
 
 pub mod compare;
 pub mod design;
 pub mod fixtures;
+pub mod guidance;
 pub mod opensta;
 pub mod report;

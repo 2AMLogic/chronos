@@ -1,0 +1,87 @@
+{
+  "design": "inv_chain",
+  "summary": {
+    "worst_setup_slack_ps": -117.432,
+    "total_negative_setup_slack_ps": -117.432,
+    "worst_hold_slack_ps": 196.144,
+    "total_negative_hold_slack_ps": 0.0,
+    "electrical_violation_count": 0,
+    "net_count": 5,
+    "nets_truncated": false,
+    "reference_slack_ps": 100.0
+  },
+  "nets": [
+    {
+      "net_name": "in1",
+      "driver_pin": "in1",
+      "sink_count": 1,
+      "total_load_ff": 2.0,
+      "max_cap_limit_ff": null,
+      "cap_slack_ff": null,
+      "worst_sink_slew_ps": 20.0,
+      "max_slew_limit_ps": 100.0,
+      "slew_slack_ps": 80.0,
+      "worst_setup_slack_ps": -117.432,
+      "worst_hold_slack_ps": 196.144,
+      "criticality": 1.0
+    },
+    {
+      "net_name": "n1",
+      "driver_pin": "u1/ZN",
+      "sink_count": 1,
+      "total_load_ff": 6.0,
+      "max_cap_limit_ff": 50.0,
+      "cap_slack_ff": 44.0,
+      "worst_sink_slew_ps": 17.0,
+      "max_slew_limit_ps": 100.0,
+      "slew_slack_ps": 83.0,
+      "worst_setup_slack_ps": -117.432,
+      "worst_hold_slack_ps": 196.144,
+      "criticality": 1.0
+    },
+    {
+      "net_name": "n2",
+      "driver_pin": "u2/ZN",
+      "sink_count": 1,
+      "total_load_ff": 6.0,
+      "max_cap_limit_ff": 50.0,
+      "cap_slack_ff": 44.0,
+      "worst_sink_slew_ps": 16.4,
+      "max_slew_limit_ps": 100.0,
+      "slew_slack_ps": 83.6,
+      "worst_setup_slack_ps": -117.432,
+      "worst_hold_slack_ps": 196.144,
+      "criticality": 1.0
+    },
+    {
+      "net_name": "n3",
+      "driver_pin": "u3/ZN",
+      "sink_count": 1,
+      "total_load_ff": 6.0,
+      "max_cap_limit_ff": 50.0,
+      "cap_slack_ff": 44.0,
+      "worst_sink_slew_ps": 16.28,
+      "max_slew_limit_ps": 100.0,
+      "slew_slack_ps": 83.72,
+      "worst_setup_slack_ps": -117.432,
+      "worst_hold_slack_ps": 196.144,
+      "criticality": 1.0
+    },
+    {
+      "net_name": "out1",
+      "driver_pin": "u4/ZN",
+      "sink_count": 1,
+      "total_load_ff": 14.0,
+      "max_cap_limit_ff": 50.0,
+      "cap_slack_ff": 36.0,
+      "worst_sink_slew_ps": 20.256,
+      "max_slew_limit_ps": null,
+      "slew_slack_ps": null,
+      "worst_setup_slack_ps": -117.432,
+      "worst_hold_slack_ps": 196.144,
+      "criticality": 1.0
+    }
+  ],
+  "violations": [],
+  "cell_groups": []
+}

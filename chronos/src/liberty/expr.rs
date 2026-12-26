@@ -153,6 +153,18 @@ impl Expr {
         })
     }
 
+    /// Whether every variable in this expression satisfies `predicate`.
+    pub fn all_variables(&self, predicate: &impl Fn(&str) -> bool) -> bool {
+        match self {
+            Self::Const(_) => true,
+            Self::Var(name) => predicate(name),
+            Self::Not(arg) => arg.all_variables(predicate),
+            Self::And(args) | Self::Or(args) | Self::Xor(args) => {
+                args.iter().all(|arg| arg.all_variables(predicate))
+            }
+        }
+    }
+
     /// The value of the expression under `assignment`, which gives the value
     /// of each name it is asked about.
     ///

@@ -103,8 +103,9 @@ OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fi
 
 Every fixture directory holds `<name>.v` (gate-level Verilog), `<name>.sdc`
 (constraints), `golden.json` (the expected timing report), `golden.sdf` (the
-SDF file of the same analysis) and a `README.md` deriving the expected
-numbers by hand. A fixture with extracted parasitics also holds `<name>.spef`
+SDF file of the same analysis), `golden.guidance.json` (the timing guidance
+of the same analysis) and a `README.md` deriving the expected numbers by
+hand. A fixture with extracted parasitics also holds `<name>.spef`
 (IEEE 1481), written by hand like the rest.
 
 ## Units
@@ -208,6 +209,33 @@ The same test compares the files of the five fixtures without parasitics
 with OpenSTA's own SDF of them, value for value; the captured oracle files
 are in
 [`../chronos-harness/tests/data/opensta/`](../chronos-harness/tests/data/opensta/README.md).
+
+## `golden.guidance.json`
+
+The JSON timing guidance that `chronos::pnr_guidance` makes of the analysis
+of the fixture, in the schema of
+[`../chronos-harness/src/guidance.rs`](../chronos-harness/src/guidance.rs):
+for every net bit its load against the drive limit of its driver, the slew
+at its loads against their limits, the least setup and hold slack over the
+timed paths through it and its criticality, and for the design the worst and
+total negative slack and the pins that break a drive limit. It was
+serialized through the harness, rounded to four decimals, and is compared
+with a fresh run byte for byte by `chronos-harness/tests/guidance.rs`, which
+also compares the slack and the load of every net with what the oracle
+states for it
+([`../chronos-harness/tests/data/opensta/README.md`](../chronos-harness/tests/data/opensta/README.md#captured-guidance-reports)):
+
+```sh
+cargo run -q -p chronos-harness --example chronos_guidance -- rc_pipeline
+```
+
+A pin no limit is stated for has `null`, never zero, and so has a net no
+timed path passes, such as a net of a clock network or one that ends before
+any check.
+
+Pass `--cell-groups` to export sizing groups and `buffer_cells`, the
+single-input, non-inverting buffers in the library ordered by drive. A
+library's sole buffer is included as a repeater candidate.
 
 ## Black-box models
 

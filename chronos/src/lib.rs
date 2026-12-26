@@ -25,7 +25,11 @@
 //! reads with [`liberty::SlewThresholds`], on the thresholds of the wire's
 //! step response and back.
 //! [`sdf`] writes the delays and the checks an analysis states as an SDF 3.0
-//! file, for back-annotation.
+//! file, for back-annotation. The analysis also states the least slack over
+//! the timed paths through every pin, and [`pnr_guidance`] reads that into
+//! the criticality of each net, the headroom of its load and its slews to
+//! the drive limits of the library, and the cells that can stand in for one
+//! another, for timing-driven placement and routing.
 //! [`timing_model`] writes a block as a black-box Liberty cell: two NLDM
 //! views, one per analysis, and a JSON summary of the checks the model
 //! hides, extracted by timing the block itself.
@@ -36,6 +40,7 @@ pub mod graph;
 pub mod liberty;
 pub mod netlist;
 pub mod nldm;
+pub mod pnr_guidance;
 pub mod sdc;
 pub mod sdf;
 pub mod spef;

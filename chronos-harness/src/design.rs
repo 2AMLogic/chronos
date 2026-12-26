@@ -5,7 +5,8 @@
 //! parsed against that netlist, and the timing analysis of the two. The
 //! functions here hold that sequence once, for all of them; what a caller
 //! makes of the analysis is its own. Nothing here computes timing:
-//! [`analyze`] calls `chronos::sta`, as its callers did before.
+//! [`analyze`] calls `chronos::sta`, as its callers did before, and
+//! [`guidance`] calls `chronos::pnr_guidance` on its result.
 
 use std::error::Error;
 use std::path::Path;
@@ -17,6 +18,7 @@ use chronos::spef;
 use chronos::sta::{self, AnalysisOptions, TimingConstraints, TimingResult};
 
 use crate::fixtures::{self, Fixture};
+use crate::guidance::GuidanceReport;
 
 /// The shared cell library of the fixtures, parsed.
 pub fn library() -> Result<Library, Box<dyn Error>> {
@@ -67,4 +69,22 @@ pub fn analyze(
         parasitics.as_ref(),
         options,
     )?)
+}
+
+/// The timing guidance of the netlist of `fixture` under `constraints`:
+/// the analysis [`analyze`] makes of it, read by `chronos::pnr_guidance`
+/// under `guidance`, as the JSON report states it. The netlist must be
+/// linked against `library`.
+pub fn guidance(
+    netlist: &Netlist<'_>,
+    library: &Library,
+    fixture: &Fixture,
+    constraints: &TimingConstraints,
+    options: &AnalysisOptions,
+    guidance: &chronos::pnr_guidance::GuidanceOptions,
+) -> Result<GuidanceReport, Box<dyn Error>> {
+    let result = analyze(netlist, fixture, constraints, options)?;
+    let guidance =
+        chronos::pnr_guidance::guidance(netlist, library, constraints, &result, guidance)?;
+    Ok(GuidanceReport::from_guidance(&netlist.module, &guidance))
 }

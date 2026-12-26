@@ -1,0 +1,240 @@
+CHRONOS_DESIGN	rc_pipeline
+CHRONOS_DELAY_CALCULATOR	lumped_cap
+CHRONOS_CLOCK	clk	80.000000
+CHRONOS_SOURCE	clk	clk
+Clock                   Period          Waveform
+----------------------------------------------------
+clk                  80.000000    0.000000 40.000000
+CHRONOS_CHECK_TYPES
+CHRONOS_PIN	ckbuf/A	min
+Group                                      Slack
+------------------------------------------------
+No paths found.
+
+CHRONOS_PIN	ckbuf/A	max
+Group                                      Slack
+------------------------------------------------
+No paths found.
+
+CHRONOS_PIN	ckbuf/Z	min
+Group                                      Slack
+------------------------------------------------
+No paths found.
+
+CHRONOS_PIN	ckbuf/Z	max
+Group                                      Slack
+------------------------------------------------
+No paths found.
+
+CHRONOS_PIN	ff1/CK	min
+Group                                      Slack
+------------------------------------------------
+clk                                    55.899006
+
+CHRONOS_PIN	ff1/CK	max
+Group                                      Slack
+------------------------------------------------
+clk                                     3.614997
+
+CHRONOS_PIN	ff1/D	min
+Group                                      Slack
+------------------------------------------------
+clk                                    10.500000
+
+CHRONOS_PIN	ff1/D	max
+Group                                      Slack
+------------------------------------------------
+clk                                    51.500004
+
+CHRONOS_PIN	ff1/Q	min
+Group                                      Slack
+------------------------------------------------
+clk                                    55.899006
+
+CHRONOS_PIN	ff1/Q	max
+Group                                      Slack
+------------------------------------------------
+clk                                     3.614997
+
+CHRONOS_PIN	u1/A	min
+Group                                      Slack
+------------------------------------------------
+clk                                    55.899006
+
+CHRONOS_PIN	u1/A	max
+Group                                      Slack
+------------------------------------------------
+clk                                     3.614997
+
+CHRONOS_PIN	u1/ZN	min
+Group                                      Slack
+------------------------------------------------
+clk                                    55.899006
+
+CHRONOS_PIN	u1/ZN	max
+Group                                      Slack
+------------------------------------------------
+clk                                     3.614997
+
+CHRONOS_PIN	ff2/CK	min
+Group                                      Slack
+------------------------------------------------
+clk                                    61.024990
+
+CHRONOS_PIN	ff2/CK	max
+Group                                      Slack
+------------------------------------------------
+clk                                    12.975003
+
+CHRONOS_PIN	ff2/D	min
+Group                                      Slack
+------------------------------------------------
+clk                                    55.899006
+
+CHRONOS_PIN	ff2/D	max
+Group                                      Slack
+------------------------------------------------
+clk                                     3.614997
+
+CHRONOS_PIN	ff2/Q	min
+Group                                      Slack
+------------------------------------------------
+clk                                    61.024990
+
+CHRONOS_PIN	ff2/Q	max
+Group                                      Slack
+------------------------------------------------
+clk                                    12.975003
+
+CHRONOS_PIN	clk	min
+Group                                      Slack
+------------------------------------------------
+No paths found.
+
+CHRONOS_PIN	clk	max
+Group                                      Slack
+------------------------------------------------
+No paths found.
+
+CHRONOS_PIN	din	min
+Group                                      Slack
+------------------------------------------------
+clk                                    10.500000
+
+CHRONOS_PIN	din	max
+Group                                      Slack
+------------------------------------------------
+clk                                    51.500004
+
+CHRONOS_PIN	dout	min
+Group                                      Slack
+------------------------------------------------
+clk                                    61.024990
+
+CHRONOS_PIN	dout	max
+Group                                      Slack
+------------------------------------------------
+clk                                    12.975003
+
+CHRONOS_PIN	tap	min
+Group                                      Slack
+------------------------------------------------
+clk                                    59.524998
+
+CHRONOS_PIN	tap	max
+Group                                      Slack
+------------------------------------------------
+clk                                    14.474998
+
+CHRONOS_NET	clk
+Net clk
+ Pin capacitance: 2.000000
+ Wire capacitance: 0.000000
+ Total capacitance: 2.000000
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ clk input port
+
+Load pins
+ ckbuf/A input (BUF) 2.000000
+
+CHRONOS_NET	din
+Net din
+ Pin capacitance: 2.000000
+ Wire capacitance: 0.000000
+ Total capacitance: 2.000000
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ din input port
+
+Load pins
+ ff1/D input (DFF) 2.000000
+
+CHRONOS_NET	dout
+Net dout
+ Pin capacitance: 10.000000
+ Wire capacitance: 2.000000
+ Total capacitance: 12.000000
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ ff2/Q output (DFF)
+
+Load pins
+ dout output port pin 10.000000
+
+CHRONOS_NET	tap
+Net tap
+ Pin capacitance: 5.000000
+ Wire capacitance: 4.500000
+ Total capacitance: 9.500000
+ Number of drivers: 1
+ Number of loads: 2
+ Number of pins: 3
+
+Driver pins
+ ff1/Q output (DFF)
+
+Load pins
+ tap output port pin 3.000000
+ u1/A input (INV) 2.000000
+
+CHRONOS_NET	ck
+Net ck
+ Pin capacitance: 3.000000
+ Wire capacitance: 4.500000
+ Total capacitance: 7.500000
+ Number of drivers: 1
+ Number of loads: 2
+ Number of pins: 3
+
+Driver pins
+ ckbuf/Z output (BUF)
+
+Load pins
+ ff1/CK input (DFF) 1.500000
+ ff2/CK input (DFF) 1.500000
+
+CHRONOS_NET	n1
+Net n1
+ Pin capacitance: 2.000000
+ Wire capacitance: 3.000000
+ Total capacitance: 5.000000
+ Number of drivers: 1
+ Number of loads: 1
+ Number of pins: 2
+
+Driver pins
+ u1/ZN output (INV)
+
+Load pins
+ ff2/D input (DFF) 2.000000
+

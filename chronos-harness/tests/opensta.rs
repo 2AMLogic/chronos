@@ -1122,6 +1122,52 @@ exec cat '{}'
 
 #[cfg(unix)]
 #[test]
+fn guidance_checks_for_missing_measurements_and_retains_stand_in_diagnostics() {
+    let dir = Path::new("target").join(format!("guidance-stand-in-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stand_in = dir.join("sta");
+    install_stand_in(
+        &stand_in,
+        r#"#!/bin/sh
+printf '%s\n' 'Warning: stdout diagnostic'
+printf '%s\n' 'Error: stderr diagnostic' >&2
+printf 'CHRONOS_PIN\tin1\tmin\nNo paths found.\n'
+printf 'CHRONOS_NET\tn1\nTotal capacitance: 4.0\nNumber of loads: 2\n'
+if grep -Fq 'set net "n2"' "$4"; then
+    printf 'CHRONOS_NET\tn2\n'
+fi
+"#,
+    );
+    let sta = OpenSta::from_path(stand_in);
+    let run = StaRun::new("inv_chain");
+    let incomplete_net = run_stand_in(|| sta.guidance(&run, &[], &["n1", "n2"]));
+    let raw = run_stand_in(|| sta.guidance_raw(&run, &["in1"], &["n1", "n2"]));
+
+    let missing_pin_query = run_stand_in(|| sta.guidance(&run, &["in1"], &["n1"]));
+    let complete = run_stand_in(|| sta.guidance(&run, &[], &["n1"]));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let message = incomplete_net.unwrap_err().to_string();
+    assert!(
+        message.contains("net \"n2\" did not report total capacitance"),
+        "{message}"
+    );
+    assert!(message.contains("Error: stderr diagnostic"), "{message}");
+    assert!(message.contains("Warning: stdout diagnostic"), "{message}");
+    assert!(raw.unwrap().contains("Error: stderr diagnostic"));
+    let message = missing_pin_query.unwrap_err().to_string();
+    assert!(
+        message.contains("pin \"in1\" (max) did not report"),
+        "{message}"
+    );
+    let complete = complete.unwrap();
+    assert_eq!(complete.guidance.nets["n1"].total_capacitance_ff, 4.0);
+    assert_eq!(complete.errors, ["Error: stderr diagnostic"]);
+    assert_eq!(complete.warnings, ["Warning: stdout diagnostic"]);
+}
+
+#[cfg(unix)]
+#[test]
 fn a_stand_in_runs_in_the_caller_directory_and_failures_carry_stdout() {
     let dir = Path::new("target").join(format!("chronos-harness-cwd-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

@@ -14,8 +14,9 @@
 //! cell, a member of one of its `bus` or `bundle` groups, or a state variable
 //! of one of those groups, wherever in the cell it is declared. The `bus`,
 //! `bundle` and `type` groups are read for those names only: their timing,
-//! power and capacitance are passed over, like a `pg_pin` or a `statetable`
-//! group, which are not read at all.
+//! power and capacitance are passed over, like a `statetable` group, which
+//! is not read at all. A `pg_pin` group is read for its name, `pg_type` and
+//! `voltage_name`.
 //!
 //! Nothing here panics on input. A file that lacks something the model needs,
 //! or that says something the model cannot read, gives a [`LibertyError`]
@@ -49,6 +50,19 @@ pub struct Library {
     /// The thresholds between which the library measures a delay: as stated,
     /// else at the defaults of the format.
     pub delay_thresholds: DelayThresholds,
+    /// The `default_max_capacitance` attribute, in femtofarads: the limit an
+    /// output pin takes when it states no [`max_capacitance`](Pin::max_capacitance)
+    /// of its own ([`Library::max_capacitance`](Self::max_capacitance)).
+    pub default_max_capacitance: Option<f64>,
+    /// The `default_max_transition` attribute, in picoseconds: the limit an
+    /// output pin takes when it states no [`max_transition`](Pin::max_transition)
+    /// of its own ([`Library::max_transition`](Self::max_transition)).
+    pub default_max_transition: Option<f64>,
+    /// The `default_max_fanout` attribute, a dimensionless number of fanout
+    /// loads: the limit an output pin takes when it states no
+    /// [`max_fanout`](Pin::max_fanout) of its own
+    /// ([`Library::max_fanout`](Self::max_fanout)).
+    pub default_max_fanout: Option<f64>,
     /// The `cell` groups, in file order.
     pub cells: Vec<Cell>,
 }
@@ -69,6 +83,11 @@ impl Library {
     /// that is not strictly between 0 and 100 %, a rising or a falling pair
     /// whose thresholds are equal, and a derate that is not a positive number
     /// are a [`LibertyError::InvalidSlew`].
+    ///
+    /// The three `default_max_*` attributes are read as written, scaled to
+    /// femtofarads and picoseconds, and left out where the group does not
+    /// state them ([`Library::default_max_capacitance`]); the model fills in
+    /// no default of its own.
     ///
     /// A pin's `function` and the expressions of a cell's `ff` and `latch`
     /// groups are read as [`Expr`] boolean expressions. Every name in them
@@ -187,8 +206,44 @@ impl Library {
             power_templates: power_templates.into_iter().map(|t| t.model).collect(),
             slew_thresholds: SlewThresholds::of(group)?,
             delay_thresholds: DelayThresholds::of(group),
+            default_max_capacitance: optional(
+                &group.items,
+                "default_max_capacitance",
+                units.capacitance,
+            )?,
+            default_max_transition: optional(&group.items, "default_max_transition", units.time)?,
+            default_max_fanout: optional(&group.items, "default_max_fanout", Scale::IDENTITY)?,
             cells,
         })
+    }
+
+    /// The limit of `pin` on the capacitance it drives, in femtofarads: the
+    /// `max_capacitance` of the pin, else the `default_max_capacitance` of
+    /// the library for an output pin (Liberty Reference Manual R-2020.09,
+    /// table 1). `None` when neither states one, which is not a
+    /// limit of zero.
+    ///
+    /// OpenSTA 3.1.0 does not check `default_max_capacitance`; applying it
+    /// is a deliberate divergence.
+    pub fn max_capacitance(&self, pin: &Pin) -> Option<f64> {
+        pin.max_capacitance
+            .or(pin.output_default(self.default_max_capacitance))
+    }
+
+    /// The limit of the transition at `pin`, in picoseconds: the
+    /// `max_transition` of the pin, else the `default_max_transition` of the
+    /// library for an output pin (Liberty Reference Manual R-2020.09, table 1).
+    pub fn max_transition(&self, pin: &Pin) -> Option<f64> {
+        pin.max_transition
+            .or(pin.output_default(self.default_max_transition))
+    }
+
+    /// The limit of the fanout `pin` drives, as a sum of fanout loads: the
+    /// `max_fanout` of the pin, else the `default_max_fanout` of the
+    /// library for an output pin. `None` when neither applies.
+    pub fn max_fanout(&self, pin: &Pin) -> Option<f64> {
+        pin.max_fanout
+            .or(pin.output_default(self.default_max_fanout))
     }
 
     /// The `lu_table_template` called `name`.
@@ -645,8 +700,17 @@ pub struct Cell {
     pub latches: Vec<Latch>,
     /// The `leakage_power` groups of the cell, in file order.
     pub leakage_power: Vec<LeakagePower>,
+    /// Whether the library excludes this cell from use during optimization.
+    pub dont_use: bool,
+    /// The `cell_footprint` attribute, as written.
+    pub cell_footprint: Option<String>,
     /// The `pin` groups of the cell, in file order.
     pub pins: Vec<Pin>,
+    /// The `pg_pin` groups of the cell, in file order: its supply pins.
+    pub pg_pins: Vec<PgPin>,
+    /// Whether the cell has a `three_state` pin attribute, a `bus`, or a
+    /// `bundle` whose behavior the scalar pin model does not capture.
+    pub has_unmodeled_pins: bool,
 }
 
 impl Cell {
@@ -690,6 +754,8 @@ impl Cell {
     ) -> Result<Self, LibertyError> {
         let names = Names::of(group, buses);
         let mut pins: Vec<Pin> = Vec::new();
+        let mut pg_pins: Vec<PgPin> = Vec::new();
+        let mut has_unmodeled_pins = false;
         let mut leakage_power: Vec<LeakagePower> = Vec::new();
         let mut latches: Vec<Latch> = Vec::new();
         let mut ff: Option<FlipFlop> = None;
@@ -699,6 +765,11 @@ impl Cell {
             };
             match inner.name {
                 "pin" => {
+                    has_unmodeled_pins |= inner.items.iter().any(|item| match item {
+                        Item::Attr(attr) => attr.name == "three_state",
+                        Item::ComplexAttr(attr) => attr.name == "three_state",
+                        Item::Group(_) => false,
+                    });
                     let name_span = inner.name_span;
                     let pin = Pin::from_group(inner, units, templates, &names)?;
                     if pins.iter().any(|other| other.name == pin.name) {
@@ -710,6 +781,12 @@ impl Cell {
                     }
                     pins.push(pin);
                 }
+                "pg_pin" => pg_pins.push(PgPin {
+                    name: group_name(inner, "pg_pin")?.to_owned(),
+                    pg_type: text(&inner.items, "pg_type")?,
+                    voltage_name: text(&inner.items, "voltage_name")?,
+                }),
+                "bus" | "bundle" => has_unmodeled_pins = true,
                 "leakage_power" => leakage_power.push(LeakagePower::from_group(inner, units)?),
                 "ff" => {
                     if ff.is_some() {
@@ -730,7 +807,12 @@ impl Cell {
             ff,
             latches,
             leakage_power,
+            dont_use: keyword(&group.items, "dont_use", |value| value.parse().ok())?
+                .unwrap_or(false),
+            cell_footprint: text(&group.items, "cell_footprint")?,
             pins,
+            pg_pins,
+            has_unmodeled_pins,
         })
     }
 
@@ -1141,6 +1223,17 @@ pub struct Pin {
     pub max_transition: Option<f64>,
     /// The `max_capacitance` attribute, in femtofarads.
     pub max_capacitance: Option<f64>,
+    /// The `max_fanout` attribute: the largest sum of fanout loads the pin
+    /// may drive, a dimensionless number.
+    pub max_fanout: Option<f64>,
+    /// The `fanout_load` attribute: what the pin counts for at its driver,
+    /// a dimensionless number.
+    pub fanout_load: Option<f64>,
+    /// The `related_power_pin` attribute: the supply pin that powers this
+    /// signal pin.
+    pub related_power_pin: Option<String>,
+    /// The `related_ground_pin` attribute.
+    pub related_ground_pin: Option<String>,
     /// The `timing` groups of the pin, in file order.
     pub timing: Vec<TimingArc>,
     /// The `internal_power` groups of the pin, in file order.
@@ -1148,6 +1241,12 @@ pub struct Pin {
 }
 
 impl Pin {
+    /// Table 1 of the Liberty Reference Manual R-2020.09 assigns the three
+    /// library-wide maximum drive limits to output pins.
+    fn output_default(&self, limit: Option<f64>) -> Option<f64> {
+        limit.filter(|_| self.direction == Direction::Output)
+    }
+
     fn from_group(
         group: &Group<'_>,
         units: Units,
@@ -1187,10 +1286,26 @@ impl Pin {
             fall_capacitance: optional(&group.items, "fall_capacitance", units.capacitance)?,
             max_transition: optional(&group.items, "max_transition", units.time)?,
             max_capacitance: optional(&group.items, "max_capacitance", units.capacitance)?,
+            max_fanout: optional(&group.items, "max_fanout", Scale::IDENTITY)?,
+            fanout_load: optional(&group.items, "fanout_load", Scale::IDENTITY)?,
+            related_power_pin: text(&group.items, "related_power_pin")?,
+            related_ground_pin: text(&group.items, "related_ground_pin")?,
             timing,
             internal_power,
         })
     }
+}
+
+/// A `pg_pin` group of a cell: one supply pin (Liberty Reference Manual
+/// R-2020.09, ch. 2, "pg_pin Group").
+#[derive(Debug, Clone, PartialEq)]
+pub struct PgPin {
+    /// The name in `pg_pin ( name )`.
+    pub name: String,
+    /// The `pg_type` attribute, such as `primary_power`.
+    pub pg_type: Option<String>,
+    /// The `voltage_name` attribute.
+    pub voltage_name: Option<String>,
 }
 
 /// An `ff` group of a cell: one flip-flop, single-stage or master-slave, and
@@ -1199,8 +1314,8 @@ impl Pin {
 ///
 /// The format requires `clocked_on` and `next_state`; every other attribute
 /// is optional (Liberty User Guide R-2020.09, vol. 1, ch. 5, "Defining
-/// Sequential Cells", "Using the ff Group"). The `clocked_on_also` and
-/// `power_down_function` attributes are not read.
+/// Sequential Cells", "Using the ff Group"). The `power_down_function`
+/// attribute is not read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FlipFlop {
     /// The first name in `ff ( variable1, variable2 )`: the state of the
@@ -1212,6 +1327,9 @@ pub struct FlipFlop {
     /// The `clocked_on` attribute: the expression whose active transition
     /// clocks the flip-flop.
     pub clocked_on: Expr,
+    /// The `clocked_on_also` attribute: the second-stage clock of a
+    /// master-slave flip-flop.
+    pub clocked_on_also: Option<Expr>,
     /// The `next_state` attribute: what `variable1` takes at that transition.
     pub next_state: Expr,
     /// The `clear` attribute: the active value of the asynchronous clear.
@@ -1245,6 +1363,7 @@ impl FlipFlop {
             variable1,
             variable2,
             clocked_on,
+            clocked_on_also: expression(&group.items, "clocked_on_also", names)?,
             next_state,
             clear: reset.clear,
             preset: reset.preset,
@@ -1259,8 +1378,7 @@ impl FlipFlop {
 /// "cell and model Group Description and Syntax", "latch Group").
 ///
 /// `enable` and `data_in` are optional: the format gives them together or
-/// not at all, and an SR latch has neither. The `enable_also` attribute is
-/// not read.
+/// not at all, and an SR latch has neither.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Latch {
     /// The first name in `latch ( variable1, variable2 )`: the state of the
@@ -1271,6 +1389,8 @@ pub struct Latch {
     pub variable2: String,
     /// The `enable` attribute: the state of the enable input.
     pub enable: Option<Expr>,
+    /// The `enable_also` attribute: the second-stage enable of a latch.
+    pub enable_also: Option<Expr>,
     /// The `data_in` attribute: the state of the data input.
     pub data_in: Option<Expr>,
     /// The `clear` attribute: the active value of the asynchronous clear.
@@ -1297,6 +1417,7 @@ impl Latch {
             variable1,
             variable2,
             enable,
+            enable_also: expression(&group.items, "enable_also", names)?,
             data_in,
             clear: reset.clear,
             preset: reset.preset,
@@ -2192,7 +2313,7 @@ impl Direction {
 
 /// How the output edge of an arc follows its input edge: the `timing_sense`
 /// attribute.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TimingSense {
     /// `positive_unate`.
     PositiveUnate,
@@ -2215,7 +2336,7 @@ impl TimingSense {
 }
 
 /// What an arc is: the `timing_type` attribute.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TimingType {
     /// `combinational`.
     Combinational,
