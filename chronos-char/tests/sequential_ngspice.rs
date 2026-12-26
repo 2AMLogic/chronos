@@ -218,7 +218,9 @@ fn run(deck: &str) -> Reading {
 fn passes(reading: &Reading, q_high: bool, settled_ps: f64) -> bool {
     let rail = if q_high { 1.2 } else { 0.0 };
     (reading.final_v - rail).abs() <= 0.05 * 1.2
-        && reading.delay_ps.is_some_and(|d| d <= 1.05 * settled_ps)
+        && reading
+            .delay_ps
+            .is_some_and(|d| d - settled_ps <= 0.05 * settled_ps.abs())
 }
 
 #[test]

@@ -6,8 +6,8 @@
 //! slews, judged by the criterion [`SetupHold`](super::SetupHold) states:
 //! the output ends at the rail opposite to its start within
 //! [`CAPTURE_TOLERANCE`] of the supply, and its clock-to-output delay is
-//! within the stated fraction of the delay of the same stimulus with the
-//! data settled. The two searches see the same stimulus except for the
+//! at most the settled delay plus the stated fraction of its magnitude.
+//! The two searches see the same stimulus except for the
 //! margin of the constrained transition, so neither depends on the other.
 
 use super::search::{self, Missing, SearchError};
@@ -135,10 +135,14 @@ pub(crate) fn plan<'a>(cell: &'a Cell, group: &Group, ff: &'a FlipFlop) -> Resul
                 .filter(|f| {
                     f.all_variables(&|name: &str| name == ff.variable1 || name == ff.variable2)
                 })
-                .map(|f| !f.eval(&|name: &str| Some(name == ff.variable1)))
+                .and_then(|f| {
+                    let when_low = f.eval(&|name| Some(name == ff.variable2));
+                    let when_high = f.eval(&|name| Some(name == ff.variable1));
+                    (when_low != when_high).then_some(when_low)
+                })
                 .ok_or_else(|| {
                     Error::Invalid(format!(
-                        "expected a function of the ff state for {}/{}",
+                        "expected the ff state or its inverse for {}/{}",
                         cell.name, pin.name
                     ))
                 })?;
@@ -151,19 +155,6 @@ pub(crate) fn plan<'a>(cell: &'a Cell, group: &Group, ff: &'a FlipFlop) -> Resul
         data,
         outputs,
     })
-}
-
-/// The crossings of the initializing active clock edge, of the inactive edge
-/// that follows it half a settled time later, and of the measured active
-/// edge. The initializing edge precedes the earliest data transition by at
-/// least `settled_ps`, so the inactive edge does too, by half as much.
-fn timeline(settled_ps: f64, clock_ramp_ps: f64) -> [f64; 3] {
-    let init = 10.0 + clock_ramp_ps;
-    [
-        init,
-        init + settled_ps / 2.0,
-        init + settled_ps + settled_ps + clock_ramp_ps,
-    ]
 }
 
 /// The output edge of a capture whose data starts at `data_high`, seen on an
@@ -183,7 +174,6 @@ struct Bench<'a> {
     data: &'a str,
     output: &'a str,
     clock_edge: Transition,
-    clock_at_ps: [f64; 3],
     clock_ramp_ps: f64,
     data_ramp_ps: f64,
     load_ff: f64,
@@ -195,20 +185,43 @@ impl Bench<'_> {
         job: &Job<'_>,
         output_edge: Transition,
         data_high: bool,
-        data_at_ps: [f64; 2],
-    ) -> Capture<'_> {
+        trial: Option<(Check, f64)>,
+    ) -> Result<Capture<'_>, Error> {
         let t = job.thresholds;
         let volts = |percent: f64| percent * job.sweep.corner.voltage / 100.0;
         let (slew_from, slew_to) = t.slew_window(output_edge);
-        Capture {
+
+        // A threshold can lie anywhere on a ramp. Leave room for the entire
+        // trailing ramp and the next leading ramp between crossings. Only
+        // the constrained crossing moves between the reference and a trial.
+        let settings = &job.sweep.setup_hold;
+        let clearance = 2.0 * self.clock_ramp_ps.max(self.data_ramp_ps);
+        let settled = settings
+            .settled_ps
+            .max(settings.limits.limit_ps + clearance);
+        let spacing = (settings.settled_ps / 2.0).max(clearance);
+        let init = 10.0 + self.clock_ramp_ps;
+        let returned = init + spacing;
+        let measured = returned + spacing + settled;
+        let (before, after) = match trial {
+            Some((Check::Setup, margin)) => (margin, settled),
+            Some((Check::Hold, margin)) => (settled, margin),
+            None => (settled, settled),
+        };
+        if !(measured + settled + clearance).is_finite() {
+            return Err(Error::Invalid(
+                "capture timeline exceeds finite time".into(),
+            ));
+        }
+        Ok(Capture {
             clock: self.clock,
             data: self.data,
             output: self.output,
             clock_edge: self.clock_edge,
             output_edge,
-            clock_at_ps: self.clock_at_ps,
+            clock_at_ps: [init, returned, measured],
             data_high,
-            data_at_ps,
+            data_at_ps: [measured - before, measured + after],
             clock_ramp_ps: self.clock_ramp_ps,
             data_ramp_ps: self.data_ramp_ps,
             load_ff: self.load_ff,
@@ -221,7 +234,7 @@ impl Bench<'_> {
             }),
             slew_from_v: volts(slew_from),
             slew_to_v: volts(slew_to),
-        }
+        })
     }
 }
 
@@ -251,14 +264,14 @@ fn captured_ok(outcome: &Outcome, output_edge: Transition, voltage: f64) -> bool
 fn passes(
     outcome: &Outcome,
     output_edge: Transition,
-    settled_ps: f64,
+    settled_delay_ps: f64,
     degradation: f64,
     voltage: f64,
 ) -> bool {
     captured_ok(outcome, output_edge, voltage)
         && outcome
             .delay_ps
-            .is_some_and(|delay| delay <= (1.0 + degradation) * settled_ps)
+            .is_some_and(|delay| delay <= settled_delay_ps + degradation * settled_delay_ps.abs())
 }
 
 /// Write the tables of one flip-flop and record what its searches took.
@@ -289,8 +302,6 @@ pub(crate) fn characterize(
         };
         for &clock_slew in sweep.slews_ps {
             let clock_ramp_ps = job.thresholds.ramp_ps(clock_slew, flop.edge)?;
-            let clock_at_ps = timeline(settings.settled_ps, clock_ramp_ps);
-            let measured = clock_at_ps[2];
             for &load_ff in sweep.loads_ff {
                 for output_edge in [Rise, Fall] {
                     let data_high = (output_edge == Fall) != inverting;
@@ -302,20 +313,11 @@ pub(crate) fn characterize(
                         data: flop.data,
                         output,
                         clock_edge: flop.edge,
-                        clock_at_ps,
                         clock_ramp_ps,
                         data_ramp_ps,
                         load_ff,
                     };
-                    let capture = bench.capture(
-                        job,
-                        output_edge,
-                        data_high,
-                        [
-                            measured - settings.settled_ps,
-                            measured + settings.settled_ps,
-                        ],
-                    );
+                    let capture = bench.capture(job, output_edge, data_high, None)?;
                     let outcome = run(job, &capture)?;
                     if !captured_ok(&outcome, output_edge, voltage) {
                         return Err(Error::Measurement(format!(
@@ -380,33 +382,18 @@ pub(crate) fn characterize(
             let output_edge = captured(data_high, inverting);
             for &clock_slew in sweep.slews_ps {
                 let clock_ramp_ps = job.thresholds.ramp_ps(clock_slew, flop.edge)?;
-                let clock_at_ps = timeline(settings.settled_ps, clock_ramp_ps);
                 for &data_slew in sweep.slews_ps {
                     let bench = Bench {
                         clock: flop.clock,
                         data: flop.data,
                         output: observed,
                         clock_edge: flop.edge,
-                        clock_at_ps,
                         clock_ramp_ps,
                         data_ramp_ps: job.thresholds.ramp_ps(data_slew, edge)?,
                         load_ff: sweep.loads_ff[0],
                     };
-                    let data_at = |margin| match check {
-                        Check::Setup => [
-                            clock_at_ps[2] - margin,
-                            clock_at_ps[2] + settings.settled_ps,
-                        ],
-                        Check::Hold => [
-                            clock_at_ps[2] - settings.settled_ps,
-                            clock_at_ps[2] + margin,
-                        ],
-                    };
-                    let reference = run(
-                        job,
-                        &bench.capture(job, output_edge, data_high, data_at(settings.settled_ps)),
-                    )?;
-                    let settled_ps = match reference.delay_ps {
+                    let reference = run(job, &bench.capture(job, output_edge, data_high, None)?)?;
+                    let settled_delay_ps = match reference.delay_ps {
                         Some(delay) if captured_ok(&reference, output_edge, voltage) => delay,
                         _ => {
                             return Err(Error::Measurement(format!(
@@ -419,12 +406,13 @@ pub(crate) fn characterize(
                         }
                     };
                     let trial = |margin| {
-                        let capture = bench.capture(job, output_edge, data_high, data_at(margin));
+                        let capture =
+                            bench.capture(job, output_edge, data_high, Some((check, margin)))?;
                         let outcome = run(job, &capture)?;
                         Ok(passes(
                             &outcome,
                             output_edge,
-                            settled_ps,
+                            settled_delay_ps,
                             settings.degradation,
                             voltage,
                         ))
@@ -482,4 +470,24 @@ pub(crate) fn characterize(
         },
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delay_degradation_allows_an_increase_from_a_negative_reference() {
+        let capture = |delay_ps| Outcome {
+            delay_ps: Some(delay_ps),
+            slew_ps: None,
+            final_v: 1.2,
+            clock_charge_fc: 0.0,
+            data_charge_fc: 0.0,
+        };
+        for delay in [-20.1, -20.0, -19.0] {
+            assert!(passes(&capture(delay), Rise, -20.0, 0.05, 1.2), "{delay}");
+        }
+        assert!(!passes(&capture(-18.99), Rise, -20.0, 0.05, 1.2));
+    }
 }

@@ -61,24 +61,25 @@ pub struct Sweep<'a> {
 /// a margin from it: before the edge for setup, after it for hold. The data
 /// holds its first level through an earlier initializing edge, so the output
 /// starts at that level. In a setup trial the constrained transition comes
-/// first and the data returns to its first level `settled_ps` after the edge.
-/// In a hold trial the data first changes `settled_ps` before the edge and
-/// the constrained transition is its return. The data has settled at the
+/// first and the data returns to its first level after a settled margin.
+/// In a hold trial the data first changes a settled margin before the edge
+/// and the constrained transition is its return. The data has settled at the
 /// initializing edge either way, and in a hold trial at the measured edge as
 /// well, so neither search depends on the other's result.
 ///
 /// A capture passes when the output ends within 5 % of the supply at the rail
-/// opposite to its start and its clock-to-output delay is at most
-/// `degradation` above the delay of the same stimulus with the data settled.
+/// opposite to its start. Its clock-to-output delay may exceed the settled
+/// delay by at most `degradation` times the magnitude of that delay.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SetupHold {
     /// The bracket the search starts from, how far it widens and when it
     /// stops. The limit must be below `settled_ps`.
     pub limits: Limits,
-    /// A capture passes while its clock-to-output delay stays within this
-    /// fraction above the settled delay.
+    /// Allowable delay increase as a fraction of the absolute settled delay.
     pub degradation: f64,
-    /// The time, in ps, the settled data precedes the measured clock edge.
+    /// Minimum separation in ps between a settled data crossing and the
+    /// measured clock crossing. Slow ramps can extend this margin so the
+    /// two data transitions stay distinct even at the search limit.
     pub settled_ps: f64,
 }
 
@@ -443,7 +444,7 @@ fn identifier(name: &str) -> Result<(), Error> {
 /// All output functions must depend only on scalar inputs.
 ///
 /// A cell with an `ff` group is a flip-flop with one clock and one data
-/// input, each output a function of its state alone. It gets clock-to-output
+/// input, each output equal to the state or its inverse. It gets clock-to-output
 /// tables over clock slew and load, with the data switching at the clock's
 /// slew, and setup and hold tables over clock slew and data slew, searched
 /// as [`Sweep::setup_hold`] says over the first output, which carries the

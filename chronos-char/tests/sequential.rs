@@ -17,7 +17,7 @@ library (flops) {
     time_unit : "1ns"; capacitive_load_unit (1, pf);
     voltage_unit : "1V"; current_unit : "1mA";
     pulling_resistance_unit (1, kohm); leakage_power_unit : "1nW";
-    input_threshold_pct_rise : 40;
+    input_threshold_pct_rise : 90;
     input_threshold_pct_fall : 60;
     output_threshold_pct_rise : 50;
     output_threshold_pct_fall : 50;
@@ -117,19 +117,12 @@ impl Fake {
     /// return; otherwise a setup trial, constrained by its first transition.
     fn trial(c: &Capture) -> (Check, Transition, f64) {
         let measured = c.clock_at_ps[2];
-        let settled = SETTINGS.settled_ps;
-        if (c.data_at_ps[0] - (measured - settled)).abs() < 1e-9 {
-            (
-                Check::Hold,
-                if c.data_high { Rise } else { Fall },
-                c.data_at_ps[1] - measured,
-            )
+        let before = measured - c.data_at_ps[0];
+        let after = c.data_at_ps[1] - measured;
+        if before >= after {
+            (Check::Hold, if c.data_high { Rise } else { Fall }, after)
         } else {
-            (
-                Check::Setup,
-                if c.data_high { Fall } else { Rise },
-                measured - c.data_at_ps[0],
-            )
+            (Check::Setup, if c.data_high { Fall } else { Rise }, before)
         }
     }
 }
@@ -154,16 +147,34 @@ impl Simulator for Fake {
                 assert_eq!((c.clock, c.data), ("CK", "D"));
                 assert!(["Q", "QN"].contains(&c.output));
                 assert_eq!(c.clock_edge == Rise, cell.name == "DFF");
-                // The initializing edge precedes the earliest data
-                // transition by at least the settled time, and the clock
-                // returns to its inactive level in between.
-                let [init, returned, _] = c.clock_at_ps;
-                assert!((returned - init - SETTINGS.settled_ps / 2.0).abs() < 1e-9);
-                assert!(init + SETTINGS.settled_ps < c.data_at_ps[0]);
-                assert!(returned + SETTINGS.settled_ps / 2.0 < c.data_at_ps[0]);
-                assert!(c.data_at_ps[1] > c.data_at_ps[0]);
-                assert!(c.clock_ramp_ps > 0.0 && c.data_ramp_ps > 0.0);
-                assert_eq!((c.rise_v, c.fall_v), (0.4, 0.6));
+                assert_eq!((c.rise_v, c.fall_v), (0.9, 0.6));
+                // Reconstruct the PWL endpoints independently from the input
+                // threshold voltages, including the return ramps.
+                let endpoints = |at: f64, rising: bool, width: f64| {
+                    assert!(width > 0.0);
+                    let lead = if rising {
+                        c.rise_v / corner.voltage
+                    } else {
+                        1.0 - c.fall_v / corner.voltage
+                    };
+                    let start = at - lead * width;
+                    (start, start + width)
+                };
+                let [init, returned, measured] = c.clock_at_ps;
+                let active = c.clock_edge == Rise;
+                let init = endpoints(init, active, c.clock_ramp_ps);
+                let returned = endpoints(returned, !active, c.clock_ramp_ps);
+                let measured = endpoints(measured, active, c.clock_ramp_ps);
+                let first = endpoints(c.data_at_ps[0], !c.data_high, c.data_ramp_ps);
+                let second = endpoints(c.data_at_ps[1], c.data_high, c.data_ramp_ps);
+                assert!(
+                    0.0 < init.0 && init.1 < returned.0 && returned.1 < measured.0,
+                    "overlapping clock ramps: {c:?}"
+                );
+                assert!(
+                    returned.1 < first.0 && first.1 < second.0,
+                    "overlapping initialization or data ramps: {c:?}"
+                );
                 let (check, edge, margin) = Self::trial(c);
                 let limit = self.threshold.unwrap_or_else(|| threshold(check, edge));
                 let pass = margin >= limit;
@@ -419,6 +430,44 @@ fn search_on_the_stand_in_thresholds() {
         assert!(passes(check_kind, edge, found.passing_ps));
         assert!(!passes(check_kind, edge, found.failing_ps));
         assert!(found.passing_ps - threshold(check_kind, edge) <= SETTINGS.limits.resolution_ps);
+    }
+}
+
+#[test]
+fn slow_clock_and_data_ramps_are_ordered_at_both_search_limits() {
+    let sweep = Sweep {
+        slews_ps: &[208.0, 216.0],
+        setup_hold: SetupHold {
+            limits: Limits {
+                bracket_ps: [-95.0, 95.0],
+                limit_ps: 95.0,
+                ..SETTINGS.limits
+            },
+            ..SETTINGS
+        },
+        ..SWEEP
+    };
+    let (_, report) = characterize_with_report(LIB, &sweep, &Fake::new()).unwrap();
+    for point in report.searches {
+        assert!(verified(point.margin_ps, point.check, point.edge));
+    }
+}
+
+#[test]
+fn constant_outputs_are_rejected_before_capture() {
+    for function in ["IQ | IQN", "IQ & IQN", "1", "0"] {
+        let skeleton = LIB.replacen(
+            r#"function : "IQ""#,
+            &format!(r#"function : "{function}""#),
+            1,
+        );
+        let fake = Fake::new();
+        let result = characterize(&skeleton, &SWEEP, &fake);
+        assert!(
+            matches!(result, Err(Error::Invalid(ref s)) if s.contains("DFF/Q")),
+            "{function}"
+        );
+        assert_eq!(fake.calls.get(), 0, "{function}");
     }
 }
 

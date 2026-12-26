@@ -97,10 +97,17 @@ impl<'a> Ngspice<'a> {
         deck
     }
 
-    fn capture_body(&self, cell: &Cell, corner: Corner, c: &Capture, prefix: &str) -> String {
+    fn capture_body(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        c: &Capture,
+        prefix: &str,
+    ) -> Result<String, Error> {
         let volts = corner.voltage;
         let [init, returned, measured] = c.clock_at_ps;
-        let end = c.data_at_ps[1].max(measured) + c.data_ramp_ps + self.settle_ps;
+        let end =
+            (c.data_at_ps[1] + c.data_ramp_ps).max(measured + c.clock_ramp_ps) + self.settle_ps;
         let step = self
             .step_ps
             .min(c.clock_ramp_ps / 100.0)
@@ -158,8 +165,8 @@ impl<'a> Ngspice<'a> {
             from,
             c.data_ramp_ps,
         );
-        writeln!(deck, "V{clock} {clock} 0 PWL({})", pwl(&edges)).unwrap();
-        writeln!(deck, "V{data} {data} 0 PWL({})", pwl(&transitions)).unwrap();
+        writeln!(deck, "V{clock} {clock} 0 PWL({})", pwl(c.clock, &edges)?).unwrap();
+        writeln!(deck, "V{data} {data} 0 PWL({})", pwl(c.data, &transitions)?).unwrap();
         if c.load_ff > 0.0 {
             writeln!(deck, "C{prefix}load {output} 0 {}f", c.load_ff).unwrap();
         }
@@ -218,7 +225,7 @@ impl<'a> Ngspice<'a> {
         // The last solver point can fall just short of the stop time.
         writeln!(deck, ".meas tran final FIND v({output}) AT={}p", end - step).unwrap();
         writeln!(deck, ".tran {step}p {end}p 0 {step}p").unwrap();
-        deck
+        Ok(deck)
     }
 
     fn check(&self) -> Result<(), Error> {
@@ -238,8 +245,7 @@ impl<'a> Ngspice<'a> {
     // Its deck listing joins continuation lines and includes nested model files.
     // Looking for an unused prefix also keeps generated instance and device
     // names clear of the model, without a second implementation of SPICE syntax.
-    fn testbench_prefix(&self, body: impl FnOnce(&str) -> String) -> Result<String, Error> {
-        let mut probe = body("probe_");
+    fn testbench_prefix(&self, mut probe: String) -> Result<String, Error> {
         probe.push_str(".control\nlisting deck\nquit\n.endc\n.end\n");
         let output = run(&probe).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
         let log = simulator_log(&output)?;
@@ -261,12 +267,22 @@ fn ramp(points: &mut Vec<(f64, f64)>, at: f64, lead: f64, from: f64, to: f64, ra
     points.push((at + (1.0 - lead) * ramp_ps, to));
 }
 
-fn pwl(points: &[(f64, f64)]) -> String {
-    points
+fn pwl(pin: &str, points: &[(f64, f64)]) -> Result<String, Error> {
+    // At a large absolute time even a positive ramp duration can round
+    // away. ngspice accepts repeated or reversed times with a warning.
+    if !points
+        .windows(2)
+        .all(|p| p[0].0 < p[1].0 && p[1].0.is_finite())
+    {
+        return Err(Error::Invalid(format!(
+            "PWL breakpoints for {pin} must have finite, increasing times"
+        )));
+    }
+    Ok(points
         .iter()
         .map(|(at, volts)| format!("{at}p {volts}"))
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" "))
 }
 
 fn unused_prefix(listing: &str) -> Result<String, Error> {
@@ -305,7 +321,7 @@ impl Simulator for Ngspice<'_> {
         let Some(first) = points.first() else {
             return Ok(Vec::new());
         };
-        let prefix = self.testbench_prefix(|prefix| self.deck_body(cell, corner, first, prefix))?;
+        let prefix = self.testbench_prefix(self.deck_body(cell, corner, first, "probe_"))?;
         points
             .iter()
             .map(|p| {
@@ -338,12 +354,11 @@ impl Simulator for Ngspice<'_> {
         let Some(first) = captures.first() else {
             return Ok(Vec::new());
         };
-        let prefix =
-            self.testbench_prefix(|prefix| self.capture_body(cell, corner, first, prefix))?;
+        let prefix = self.testbench_prefix(self.capture_body(cell, corner, first, "probe_")?)?;
         captures
             .iter()
             .map(|c| {
-                let mut deck = self.capture_body(cell, corner, c, &prefix);
+                let mut deck = self.capture_body(cell, corner, c, &prefix)?;
                 deck.push_str(".end\n");
                 let output = run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
                 let log = simulator_log(&output)?;
@@ -424,6 +439,13 @@ fn measurement(log: &str, name: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ramp_must_have_distinct_breakpoints_at_its_scheduled_time() {
+        let mut points = vec![(0.0, 0.0)];
+        ramp(&mut points, 500.0, 0.5, 0.0, 1.0, 1e-16);
+        assert!(matches!(pwl("D", &points), Err(Error::Invalid(s)) if s.contains("D")));
+    }
 
     #[test]
     fn testbench_names_require_a_complete_listing_and_an_unused_prefix() {

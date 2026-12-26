@@ -107,23 +107,25 @@ or its inverse (`IQ`, `IQN`, `!IQ`); each gets its own clock-to-output arc.
 Clear, preset, `clocked_on_also`, `latch` groups, further inputs and timing
 groups in the skeleton are refused.
 
-Every capture deck gives the clock two active edges: an initializing one
-and the measured one at least a settled time later. The clock returns to
-its inactive level half a settled time after the initializing edge and
-stays active after the measured one. The data holds a level through the
-initializing edge, so the output starts there, and makes two transitions.
-Every crossing sits at the library's input threshold.
+Every capture deck gives the clock an initializing edge, a return to its
+inactive level, and a measured edge. The data holds one level until the
+clock has returned, then makes two transitions. Every crossing sits at
+the library's input threshold. At each table point the settled margin is
+at least `settled_ps`. The deck allows room for two full ramps beyond the
+search limit so that even at the closest approach one data ramp finishes
+before the next starts. Both the settled reference and every trial use
+the same clock crossings and settled margin.
 
 - **Clock-to-output delay and slew** over clock slew and output load: the
-  data changes to the other level `settled_ps` before the measured edge
-  and returns `settled_ps` after it, both with the clock's slew. An
+  data changes to the other level one settled margin before the measured edge
+  and returns one settled margin after it, both with the clock's slew. An
   inverting output is measured with the opposite data edge. The arc is
   `rising_edge` or `falling_edge` by `clocked_on`, `non_unate`, with the
   clock as its related pin.
 - **Setup** of each data edge over clock slew and data slew: the
   constrained transition comes at a margin before the measured edge, and
-  the data returns `settled_ps` after it.
-- **Hold**: the data changes `settled_ps` before the measured edge and the
+  the data returns one settled margin after it.
+- **Hold**: the data changes one settled margin before the measured edge and the
   constrained transition returns it at a margin after the edge.
 
 The two constraint groups sit on the data pin with the clock as their
@@ -136,12 +138,12 @@ capacitances are the largest charges through their sources around the
 measured edge and the first data transition over the clock-to-output grid.
 
 **The criterion.** A capture passes when the output ends within 5 % of the
-supply at the rail opposite to its start, and its clock-to-output delay is
-at most `degradation` above the delay of the same stimulus with the data
-at `settled_ps`. Setup and hold are kept independent: a setup trial leaves
-the data in place long after the edge, so no hold violation can occur, and
-a hold trial has the data settled well before the edge, so no setup
-violation can. Neither search reads the other's result.
+supply at the rail opposite to its start. For a settled clock-to-output
+delay `d`, the largest passing delay is `d + degradation × abs(d)`. This
+also covers a negative delay when the output crosses its threshold before
+the clock crosses its own. A setup trial leaves the data in place long
+after the edge to satisfy hold. A hold trial has the data settled well
+before the edge to satisfy setup. Neither search reads the other's result.
 
 **The search.** [`search::find`](src/search.rs) takes a closure from a
 margin to the verdict of its trial and knows nothing about circuits. It
