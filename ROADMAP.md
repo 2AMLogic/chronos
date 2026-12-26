@@ -12,7 +12,7 @@ repository ([`README.md` §Correctness](README.md#correctness),
 [`CONTRIBUTING.md`](CONTRIBUTING.md)).
 
 Initial status as of 2026-12-21, `main` @ `b807561`, with SDC progress
-updated for #84 and #102, SPEF progress for #90, #91 and #103, and SDF
+updated for #84, #102 and #112, SPEF progress for #90, #91 and #103, and SDF
 emission for #104. This file orders the work.
 The evidence is in the code and tests under [`chronos/`](chronos/) and
 [`chronos-harness/`](chronos-harness/), the fixtures under
@@ -52,17 +52,18 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    Propagation through `clear` and `preset` arcs is not analyzed.
 4. **SDC drives fixture timing, with timing exceptions.** The fixtures use
    `TimingConstraints::try_from` to analyze the clocks, I/O delays, transitions
-   and loads in their committed `.sdc` files (#39, #56, #84). The analysis
-   applies `set_false_path` and `set_multicycle_path` (#102): a vertex keeps
-   the arrivals of the paths that matched different selectors apart, so a false
-   path leaves the worst timed path behind it; a multicycle path moves the
-   capture edge by the SDC convention, a false path wins over it and the more
-   specific selectors win among multicycle paths; an exception that matches no
-   path is listed. A further fixture, `false_reconverge`, has the false path as
-   the worst arrival at a shared pin. The `exceptions/` directories of
-   `reg_to_reg`, `false_reconverge` and `async_reset` hold 32 constraint cases, each compared with OpenSTA 3.1.0 within 1e-4 ps
+   and loads in their committed `.sdc` files (#39, #56, #84). A vertex keeps
+   arrivals with different selector matches apart. In `false_reconverge`
+   this lets `set_false_path` remove the latest arrival at a shared pin
+   while the analysis still times the path behind it. A `set_multicycle_path`
+   moves the capture edge (#102). A `set_max_delay` or `set_min_delay` sets
+   the requirement for one analysis, even without a clock (#112).
+   A false path wins over a delay bound, which wins over a multicycle path.
+   The analysis lists exceptions that match no path. The `exceptions/`
+   directories of `reg_to_reg`, `false_reconverge` and `async_reset` hold
+   [43 constraint cases](fixtures/README.md#timing-exceptions),
+   each compared with OpenSTA 3.1.0 within 1e-4 ps
    ([`chronos-harness/tests/exceptions_sta.rs`](chronos-harness/tests/exceptions_sta.rs)).
-   `set_max_delay` and `set_min_delay` still return a typed error.
    The exception budget limits the bits of state along a path. Where paths
    reconverge, the states a vertex keeps double with every `-through`
    exception they branch on, so a vertex also keeps at most 8192 arrivals
@@ -160,12 +161,8 @@ Also true on `main`:
 
 ## Now
 
-The remaining work on plan steps already begun is listed in plan order.
-
-- **Evaluate `set_max_delay` and `set_min_delay`** (plan step 4): apply the
-  two delay bounds during propagation, where `set_false_path` and
-  `set_multicycle_path` are applied now (#102,
-  [`chronos/src/sta.rs`](chronos/src/sta.rs)).
+The four timing exceptions of plan step 4 are implemented. The next
+item in plan order is effective capacitance in step 5.
 
 ## Next
 

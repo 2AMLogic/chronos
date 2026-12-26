@@ -201,7 +201,8 @@ impl<'a, 'n> Reader<'a, 'n> {
             }
         };
         let objects = match name.text {
-            "get_ports" | "get_nets" => PathObjects::Nets(self.nets(name.text, &args, close)?),
+            "get_ports" => PathObjects::Ports(self.nets(name.text, &args, close)?),
+            "get_nets" => PathObjects::Nets(self.nets(name.text, &args, close)?),
             "get_clocks" => PathObjects::Clocks(self.clocks(&args, close, sdc)?),
             "get_cells" => PathObjects::Cells(self.cells(&args, close)?),
             "get_pins" => PathObjects::Pins(self.pins(&args, close)?),
@@ -220,7 +221,7 @@ impl<'a, 'n> Reader<'a, 'n> {
                 } else {
                     model::is_output
                 };
-                PathObjects::Nets(
+                PathObjects::Ports(
                     self.netlist
                         .nets
                         .iter()
@@ -483,7 +484,7 @@ impl<'a, 'n> Reader<'a, 'n> {
                     ));
                 }
                 Arg::Query { objects, span } => {
-                    let PathObjects::Nets(nets) = objects else {
+                    let (PathObjects::Nets(nets) | PathObjects::Ports(nets)) = objects else {
                         return Err(SdcError::new(
                             *span,
                             SdcErrorKind::Unexpected {
@@ -707,7 +708,7 @@ impl<'a, 'n> Reader<'a, 'n> {
         let number = number.ok_or_else(|| unexpected("a number", end))?;
         let (objects, objects_span) =
             objects.ok_or_else(|| unexpected("an object query, such as [get_ports ...]", end))?;
-        let PathObjects::Nets(nets) = objects else {
+        let (PathObjects::Nets(nets) | PathObjects::Ports(nets)) = objects else {
             return Err(SdcError::new(
                 objects_span,
                 SdcErrorKind::Unexpected {
@@ -1061,7 +1062,7 @@ fn one_of<'a, T>(
 /// How the objects a query resolved to are named in an error message.
 fn resolved(objects: &PathObjects) -> &'static str {
     match objects {
-        PathObjects::Nets(_) => "a query for ports or nets",
+        PathObjects::Nets(_) | PathObjects::Ports(_) => "a query for ports or nets",
         PathObjects::Clocks(_) => "a query for clocks",
         PathObjects::Cells(_) => "a query for cells",
         PathObjects::Pins(_) => "a query for pins",

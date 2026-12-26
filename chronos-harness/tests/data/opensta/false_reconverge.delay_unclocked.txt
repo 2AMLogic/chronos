@@ -1,0 +1,65 @@
+CHRONOS_DESIGN	false_reconverge
+Clock                   Period          Waveform
+----------------------------------------------------
+Startpoint: in2 (input port)
+Endpoint: out1 (output port)
+Path Group: path delay
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000 ^ input external delay
+     1    2.0000    0.0000    0.0000    0.0000 ^ in2 (in)
+                                                 in2 (net)
+                    0.0000    0.0000    0.0000 ^ un1/A (INV)
+     1    2.0000   11.0000   16.2000   16.2000 v un1/ZN (INV)
+                                                 n2 (net)
+                   11.0000    0.0000   16.2000 v un2/B (NAND2)
+     2    4.0000   14.2000   17.7000   33.9000 ^ un2/ZN (NAND2)
+                                                 n3 (net)
+                   14.2000    0.0000   33.9000 ^ ubuf/A (BUF)
+     1    0.0000   12.8400   18.2600   52.1600 ^ ubuf/Z (BUF)
+                                                 out1 (net)
+                   12.8400    0.0000   52.1600 ^ out1 (out)
+                                       52.1600   data arrival time
+
+                             35.0000   35.0000   min_delay
+                              0.0000   35.0000   output external delay
+                                       35.0000   data required time
+-------------------------------------------------------------------------------------
+                                       35.0000   data required time
+                                      -52.1600   data arrival time
+-------------------------------------------------------------------------------------
+                                       17.1600   slack (MET)
+
+
+Startpoint: in2 (input port)
+Endpoint: out1 (output port)
+Path Group: path delay
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000 v input external delay
+     1    2.0000    0.0000    0.0000    0.0000 v in2 (in)
+                                                 in2 (net)
+                    0.0000    0.0000    0.0000 v un1/A (INV)
+     1    2.0000   11.0000   21.6000   21.6000 ^ un1/ZN (INV)
+                                                 n2 (net)
+                   11.0000    0.0000   21.6000 ^ un2/B (NAND2)
+     2    4.0000   14.6600   13.7500   35.3500 v un2/ZN (NAND2)
+                                                 n3 (net)
+                   14.6600    0.0000   35.3500 v ubuf/A (BUF)
+     1    0.0000   12.9320   18.3980   53.7480 v ubuf/Z (BUF)
+                                                 out1 (net)
+                   12.9320    0.0000   53.7480 v out1 (out)
+                                       53.7480   data arrival time
+
+                             60.0000   60.0000   max_delay
+                              0.0000   60.0000   output external delay
+                                       60.0000   data required time
+-------------------------------------------------------------------------------------
+                                       60.0000   data required time
+                                      -53.7480   data arrival time
+-------------------------------------------------------------------------------------
+                                        6.2520   slack (MET)

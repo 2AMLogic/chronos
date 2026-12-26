@@ -24,11 +24,14 @@ program that produced them. It runs as an external program in a container;
 nothing of it is linked, embedded or vendored here.
 
 `<fixture>.<case>.txt` is the same run for each constraint case under
-`fixtures/<fixture>/exceptions/`, the constraints of the fixture with one or
-two timing exception commands in place of its own:
+`fixtures/<fixture>/exceptions/`. The [delay cases](../../../../fixtures/README.md#delay-bounds)
+omit only the trailing blank lines from the raw output. Two cases have
+no clocks. The oracle reports those paths in the
+`path delay` group and names the bound with a `max_delay` or `min_delay` row.
 
 ```sh
 OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fixtures/reg_to_reg/exceptions/multicycle_setup_2.sdc --raw
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fixtures/reg_to_reg/exceptions/delay_register.sdc --raw
 ```
 
 `tests/exceptions_sta.rs` compares the analysis of each case with its file.

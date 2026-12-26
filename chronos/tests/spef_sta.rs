@@ -20,8 +20,8 @@ use chronos::sdc;
 use chronos::spef::{self, Spef, TreeError};
 use chronos::sta::{
     analyze, analyze_with_options, analyze_with_spef, Analysis, AnalysisOptions, AnnotationError,
-    Clock, ClockPropagation, InputConstraint, MinMax, OutputConstraint, Path, PathPoint, StaError,
-    TimingConstraints, TimingResult, Transition, WireDelay, WireModel,
+    Clock, ClockPropagation, InputConstraint, InputReference, MinMax, OutputConstraint, Path,
+    PathPoint, StaError, TimingConstraints, TimingResult, Transition, WireDelay, WireModel,
 };
 
 const TOL: f64 = 1e-9;
@@ -54,7 +54,7 @@ fn combinational(inputs: &[&str], outputs: &[&str]) -> TimingConstraints {
         arrival_max: 10.0,
         transition_rise: 10.0,
         transition_fall: 10.0,
-        clock: None,
+        reference: InputReference::Unclocked,
     };
     let output = OutputConstraint {
         clock: "vclk".to_owned(),
@@ -234,7 +234,7 @@ fn sequential(propagation: ClockPropagation) -> TimingConstraints {
         arrival_max: arrival,
         transition_rise: 20.0,
         transition_fall: 20.0,
-        clock: None,
+        reference: InputReference::Unclocked,
     };
     TimingConstraints {
         clocks: [(

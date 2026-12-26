@@ -60,7 +60,7 @@
 //! use chronos::liberty::{parse as parse_library, Library};
 //! use chronos::netlist::{link, parse};
 //! use chronos::sta::{
-//!     analyze, Clock, ClockPropagation, InputConstraint, OutputConstraint, TimingConstraints,
+//!     analyze, Clock, ClockPropagation, InputConstraint, InputReference, OutputConstraint, TimingConstraints,
 //! };
 //!
 //! let library_src = r#"
@@ -109,7 +109,7 @@
 //!             arrival_max: 10.0,
 //!             transition_rise: 10.0,
 //!             transition_fall: 10.0,
-//!             clock: Some("vclk".to_owned()),
+//!             reference: InputReference::clock("vclk"),
 //!         },
 //!     )].into(),
 //!     outputs: [(

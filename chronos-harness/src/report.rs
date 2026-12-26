@@ -120,7 +120,7 @@ pub struct PathPoint {
     pub fanout: Option<u32>,
 }
 
-/// A term added to the clock edge time to turn it into a required time.
+/// A term in the required time, starting with the path delay if bounded.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Adjustment {
     /// What the term is, in the wording of the report: `library setup time`,
@@ -377,6 +377,8 @@ fn sta_path(path: &sta::Path) -> PathReport {
             .iter()
             .map(|adjustment| Adjustment {
                 label: match adjustment {
+                    sta::Adjustment::MaxDelay(_) => "max_delay",
+                    sta::Adjustment::MinDelay(_) => "min_delay",
                     sta::Adjustment::OutputDelay(_) => "output external delay",
                     sta::Adjustment::Setup(_) => "library setup time",
                     sta::Adjustment::Hold(_) => "library hold time",

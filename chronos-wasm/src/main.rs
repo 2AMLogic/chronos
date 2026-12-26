@@ -881,6 +881,8 @@ fn format_response(
         j.begin_arr();
         for adj in &p.adjustments {
             let (kind, label) = match adj {
+                Adjustment::MaxDelay(_) => ("max_delay", "max_delay"),
+                Adjustment::MinDelay(_) => ("min_delay", "min_delay"),
                 Adjustment::OutputDelay(_) => ("output_delay", "output external delay"),
                 Adjustment::Setup(_) => ("setup", "library setup time"),
                 Adjustment::Hold(_) => ("hold", "library hold time"),
@@ -1013,7 +1015,7 @@ fn format_response(
 /// The check a path ends with, as its adjustment names it. A path to an
 /// output port, which has no check, keeps the one of its analysis.
 fn check_type(path: &Path) -> &'static str {
-    match path.adjustments.first() {
+    match path.adjustments.last() {
         Some(Adjustment::Setup(_)) => "setup",
         Some(Adjustment::Hold(_)) => "hold",
         Some(Adjustment::Recovery(_)) => "recovery",
@@ -1375,6 +1377,31 @@ mod tests {
             json.contains("\"check_type\":\"setup\"") && json.contains("\"check_type\":\"hold\""),
             "{json}"
         );
+    }
+
+    #[test]
+    fn delay_bounds_keep_the_endpoint_check_type() {
+        let req = build_payload(
+            None,
+            include_str!("../../fixtures/async_reset/async_reset.v"),
+            include_str!("../../fixtures/async_reset/exceptions/delay_reset.sdc"),
+            "",
+        );
+        let report: serde_json::Value = serde_json::from_str(&run_sta_json(&req).unwrap()).unwrap();
+        for (check, kind, delay) in [
+            ("recovery", "max_delay", 80.0),
+            ("removal", "min_delay", 10.0),
+        ] {
+            let path = report["paths"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["check_type"] == check)
+                .unwrap();
+            let bound = &path["adjustments"][0];
+            assert_eq!(bound["kind"], kind);
+            assert_eq!(bound["delay_ps"], delay);
+        }
     }
 
     #[test]

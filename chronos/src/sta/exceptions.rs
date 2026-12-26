@@ -1,6 +1,5 @@
-//! Timing exceptions in the analysis: how a `set_false_path` and a
-//! `set_multicycle_path` are matched against the paths of a sweep, and which
-//! of them applies where several match.
+//! Matching false paths, multicycle paths and delay bounds to paths of a
+//! sweep. See the [analysis](super) for the required-time equations.
 //!
 //! # The path an exception matches
 //!
@@ -14,6 +13,10 @@
 //!   launches starts at the port. The clock network that captures a check is
 //!   not part of the path either.
 //! * `-from` matches the pin the path starts at, `-to` the pin it ends at.
+//! * A port selector matches the port terminal alone, not the pins of the
+//!   instances on its net. When there are delay bounds, a clock's source
+//!   port also starts a data path, which pays the delay of every arc; a
+//!   bound that matches it is timed on that path.
 //! * Every `-through` stage matches one pin of the path, in the order the
 //!   command writes them: the path passes through the first of them, then a
 //!   later pin for the second, and so on. The start pin and the endpoint
@@ -38,15 +41,16 @@
 //! worst timed path behind it. So a vertex keeps one arrival per edge and
 //! analysis for each state of the exceptions along the path, the state being,
 //! for every exception, whether `-from` matched and how many `-through`
-//! stages have matched so far. Paths that differ in no state share an
-//! arrival. The transition at a pin is chosen over all of them alike, as the
-//! [module documentation](super) describes: a false path can set the
-//! transition the paths behind it are timed with.
+//! stages have matched so far. The launch phase is also part of the state.
+//! Paths launched on different edges can have different required times.
+//! Paths with the same state share an arrival. As the [module documentation](super)
+//! describes, the transition can come from a
+//! false path that shares the pin.
 //!
 //! An exception with `-from` and `n` stages puts the paths that reach a pin
 //! through `n + 2` states, and one without `-from` through `n + 1`. A vertex
-//! keeps at most the product of these numbers over all the exceptions, and
-//! no more than a 64-bit word can tell apart. The analysis returns a
+//! keeps at most the product of these numbers over all the exceptions
+//! for each phase. A 64-bit word holds the selector state. The analysis returns a
 //! [`StaError::ExceptionBudget`] for exceptions that need more.
 //!
 //! That product bounds the states a vertex *can* keep, not what a sweep can
@@ -63,29 +67,33 @@
 //!
 //! # Which exception applies
 //!
-//! A false path wins over every multicycle path, whatever the selectors. A
-//! path is false for the checks its exceptions name: `-setup`, `-hold`, or
-//! both when the command names neither. Among the multicycle paths that match
-//! a path and a check, the most specific applies: each `-from` object (a
+//! A false path wins over a delay bound, and a delay bound wins over a
+//! multicycle path, whatever the selectors. A false path removes the checks
+//! its exceptions name (`-setup`, `-hold` or both). A `set_max_delay` takes
+//! the place of the setup or recovery edge, a `set_min_delay` the hold or
+//! removal edge. Each leaves the other analysis alone.
+//!
+//! Among bounds or among multicycle paths that match a path and a check,
+//! the most specific applies. Each `-from` object (a
 //! pin, a port or a cell) scores 15, each `-to` object 8, any `-through`
 //! stage 4, a `-from` clock 2 and a `-to` clock 1, and the scores add up. So
 //! `-from` outranks `-to`, which outranks `-through`; a pin or a cell outranks
-//! a clock; and a selector adds to the score of the others. Multicycle paths
-//! of one score that name different objects apply side by side, and the
-//! smallest multiplier is used. Those that name the same objects are one
-//! exception, and the later command takes its place, a `-setup` command over
-//! one that names neither check.
+//! a clock. Among equally specific commands on different objects, use the
+//! smallest maximum, largest minimum or smallest multiplier. A later delay
+//! bound replaces an earlier one on the members they share, when both write
+//! the same selectors with the same edge qualifiers and through stages in
+//! the same order. The earlier bound keeps its value on the other members.
+//! Each part it is split into takes its own bits of the selector state. For multicycle paths on the same objects the
+//! later command takes precedence, with explicit `-setup` taking precedence
+//! over a command that names neither check.
 //!
 //! # Multicycle paths
 //!
-//! A setup multiplier of N moves the capture edge of the setup check to N
-//! periods after the launch edge; 1 is the default. A hold multiplier of M
-//! moves the capture edge of the hold check M periods back; 0 is the default.
-//! This is the convention of the SDC documentation for `set_multicycle_path`
-//! (Synopsys, *Timing Constraints and Optimization User Guide*): without a
-//! hold multiplier, the hold check of a setup multicycle of N is made one
-//! period before the setup capture edge, N − 1 periods after the launch edge,
-//! so that the data of the path does not disturb the capture before its own.
+//! A setup multiplier of N shifts the ordinary setup and hold capture edges
+//! forward by N − 1 periods. A hold multiplier of M shifts the hold capture
+//! edge back by M periods. The defaults are N = 1 and M = 0. This follows
+//! the SDC convention for `set_multicycle_path` (Synopsys, *Timing
+//! Constraints and Optimization User Guide*).
 //! A command that names neither `-setup` nor `-hold` is a setup multiplier
 //! and moves the hold check like one; `-hold` alone leaves the setup check
 //! alone. `-start` and `-end` count the cycles of either clock, which is the
@@ -95,7 +103,11 @@
 //!
 //! An exception that matches no path is not an error: the analysis lists it
 //! in [`TimingResult::unmatched`](super::TimingResult::unmatched), so that a
-//! mistyped name is seen.
+//! mistyped name is seen. A delay bound matches only checked endpoint edges
+//! in its own analysis, including when another exception takes precedence.
+
+use std::collections::HashSet;
+use std::hash::Hash;
 
 use crate::liberty::Direction;
 use crate::netlist::{NetId, Netlist, Terminal};
@@ -126,14 +138,23 @@ const THROUGH: u32 = 4;
 enum Effect {
     /// The checks that are not made.
     False(Checks),
+    /// A replacement for the clock requirement in one analysis, in ps.
+    Delay(Analysis, f64),
     /// The checks a multiplier moves.
     Multicycle { checks: Checks, multiplier: u32 },
 }
 
 /// One exception, with the place its state takes in a [`Tag`].
-struct Entry<'a> {
-    path: &'a Path,
+struct Entry {
+    /// The selectors of the command, or for a delay bound the members of
+    /// them that this entry stands for.
+    path: Path,
     effect: Effect,
+    /// The exception of the constraints it comes from.
+    source: usize,
+    /// A later delay bound replaced this one on these members: they match,
+    /// and the value does not apply.
+    replaced: bool,
     /// Where its state starts in a tag.
     offset: usize,
     /// The bits its state takes: one for `-from`, one per `-through` stage.
@@ -142,7 +163,7 @@ struct Entry<'a> {
     rank: u32,
 }
 
-impl Entry<'_> {
+impl Entry {
     /// How many `-through` stages have matched, or `None` while `-from` can
     /// no longer match.
     fn progress(&self, tag: Tag) -> Option<usize> {
@@ -167,8 +188,8 @@ impl Entry<'_> {
 }
 
 /// The exceptions of the constraints, laid out for matching.
-pub(super) struct Exceptions<'a> {
-    entries: Vec<Entry<'a>>,
+pub(super) struct Exceptions {
+    entries: Vec<Entry>,
     /// For each vertex, the exception and the number of the `-through` stage
     /// its pin matches, whatever the edge.
     stages: Vec<Vec<(usize, usize)>>,
@@ -196,14 +217,18 @@ impl<'a> Origin<'a> {
         }
     }
 
-    /// The start of a path a register launches: at its clock pin, by the
-    /// edge of the clock there.
-    pub(super) fn register(pin: Terminal, clock: Option<&'a str>, edge: Transition) -> Self {
+    /// The pin selector sees the register's clock pin edge. The clock
+    /// selector sees the source edge, whose polarity can differ.
+    pub(super) fn register(
+        pin: Terminal,
+        edge: Transition,
+        clock: Option<(&'a str, Transition)>,
+    ) -> Self {
         Self {
             pin,
-            clock,
+            clock: clock.map(|(name, _)| name),
             edge,
-            launch: edge,
+            launch: clock.map_or(edge, |(_, source_edge)| source_edge),
         }
     }
 }
@@ -221,23 +246,14 @@ impl<'a> Capture<'a> {
     }
 }
 
-/// The multipliers in effect on a path: the setup multiplier, 1 when no
-/// multicycle path applies, and the hold multiplier, 0 then.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Multipliers {
-    setup: u32,
-    hold: u32,
-}
-
-impl Multipliers {
-    /// How many periods a multicycle path moves the capture edge of a check
-    /// under `analysis` from the edge it would capture on without one.
-    pub(super) fn shift(self, analysis: Analysis) -> i64 {
-        match analysis {
-            Analysis::Max => i64::from(self.setup) - 1,
-            Analysis::Min => i64::from(self.setup) - 1 - i64::from(self.hold),
-        }
-    }
+/// The reference for the endpoint check, before clock latency and the
+/// library check or external delay.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Requirement {
+    /// Move the ordinary capture edge by this many clock periods.
+    CycleOffset(i64),
+    /// Use a path delay in ps, independent of the clock waveform.
+    Delay(f64),
 }
 
 /// The checks an exception names, whether `-setup`, `-hold` or both, timed
@@ -253,7 +269,7 @@ fn applies(checks: Checks, analysis: Analysis) -> bool {
 /// of the lower on the same objects: `-setup` and `-hold` over neither.
 fn form(effect: &Effect) -> u32 {
     match effect {
-        Effect::False(_) => 0,
+        Effect::False(_) | Effect::Delay(..) => 0,
         Effect::Multicycle { checks, .. } => match checks {
             Checks::Setup | Checks::Hold => 2,
             Checks::Both => 1,
@@ -261,46 +277,64 @@ fn form(effect: &Effect) -> u32 {
     }
 }
 
-impl<'a> Exceptions<'a> {
+impl Exceptions {
     /// Lays out the exceptions `exceptions` over the pins `terminals`, the
     /// terminal of each vertex of the graph.
     ///
     /// # Errors
     ///
-    /// Returns a [`StaError::UnsupportedException`] for a delay bound, for
-    /// the `-rise` or `-fall` flag, for `-through` naming a clock, and for
+    /// Returns a [`StaError::UnsupportedException`] for the
+    /// `-rise` or `-fall` flag, for `-through` naming a clock, and for
     /// `-from` or `-to` naming a net that is not a port; and a
     /// [`StaError::ExceptionBudget`] when the states need more bits than a
     /// [`Tag`] holds.
     pub(super) fn new(
-        exceptions: &'a [Exception],
+        exceptions: &[Exception],
         netlist: &Netlist<'_>,
         terminals: &[Terminal],
     ) -> Result<Self, StaError> {
         let mut entries = Vec::new();
-        let mut bits = 0;
-        for exception in exceptions {
-            let (command, path, edge) = match exception {
-                Exception::FalsePath(found) => ("set_false_path", &found.path, found.edge),
-                Exception::MulticyclePath(found) => {
-                    ("set_multicycle_path", &found.path, found.edge)
-                }
-                Exception::MaxDelay(_) | Exception::MinDelay(_) => {
-                    return Err(StaError::UnsupportedException {
-                        command: match exception {
-                            Exception::MaxDelay(_) => "set_max_delay",
-                            _ => "set_min_delay",
-                        },
-                        what: "a delay bound".to_owned(),
-                    });
-                }
+        for (source, exception) in exceptions.iter().enumerate() {
+            let (command, path, edge, effect) = match exception {
+                Exception::FalsePath(found) => (
+                    "set_false_path",
+                    &found.path,
+                    found.edge,
+                    Effect::False(found.checks),
+                ),
+                Exception::MulticyclePath(found) => (
+                    "set_multicycle_path",
+                    &found.path,
+                    found.edge,
+                    Effect::Multicycle {
+                        checks: found.checks,
+                        multiplier: found.multiplier,
+                    },
+                ),
+                Exception::MaxDelay(found) => (
+                    "set_max_delay",
+                    &found.path,
+                    found.edge,
+                    Effect::Delay(Analysis::Max, found.value),
+                ),
+                Exception::MinDelay(found) => (
+                    "set_min_delay",
+                    &found.path,
+                    found.edge,
+                    Effect::Delay(Analysis::Min, found.value),
+                ),
             };
+            if let Effect::Delay(_, value) = effect {
+                super::finite(value, command)?;
+            }
             let unsupported = |what: String| StaError::UnsupportedException { command, what };
             if let Some(edge) = edge {
                 return Err(unsupported(format!("the {} flag", flag(edge))));
             }
             for (flag, selector) in [("from", path.from.as_ref()), ("to", path.to.as_ref())] {
-                if let Some(PathObjects::Nets(nets)) = selector.map(|selector| &selector.objects) {
+                if let Some(PathObjects::Nets(nets) | PathObjects::Ports(nets)) =
+                    selector.map(|selector| &selector.objects)
+                {
                     for &net in nets {
                         let bit = netlist.nets.get(net.0);
                         if !bit.is_some_and(|bit| bit.port.is_some()) {
@@ -320,23 +354,24 @@ impl<'a> Exceptions<'a> {
             {
                 return Err(unsupported("-through naming a clock".to_owned()));
             }
-            let width = usize::from(path.from.is_some()) + path.through.len();
-            bits += width;
-            let effect = match exception {
-                Exception::FalsePath(found) => Effect::False(found.checks),
-                Exception::MulticyclePath(found) => Effect::Multicycle {
-                    checks: found.checks,
-                    multiplier: found.multiplier,
-                },
-                _ => unreachable!("a delay bound is refused above"),
-            };
+            if let Effect::Delay(analysis, _) = effect {
+                replace_members(&mut entries, path, analysis);
+            }
             entries.push(Entry {
-                path,
+                path: path.clone(),
                 effect,
-                offset: bits - width,
-                bits: width,
+                source,
+                replaced: false,
+                offset: 0,
+                bits: 0,
                 rank: rank(path),
             });
+        }
+        let mut bits = 0;
+        for entry in &mut entries {
+            entry.offset = bits;
+            entry.bits = usize::from(entry.path.from.is_some()) + entry.path.through.len();
+            bits += entry.bits;
         }
         if bits > usize::try_from(u64::BITS).expect("a 64-bit word") {
             return Err(StaError::ExceptionBudget { needed: bits });
@@ -364,20 +399,27 @@ impl<'a> Exceptions<'a> {
         Ok(Self { entries, stages })
     }
 
-    /// The state of the exceptions where a path starts at `origin`: whether
-    /// each `-from` has matched.
-    pub(super) fn at_start(&self, netlist: &Netlist<'_>, origin: &Origin<'_>) -> Tag {
-        self.entries
+    /// Match the start of a data path against its `-from` selectors and first
+    /// `-through` stages.
+    pub(super) fn at_start(
+        &self,
+        netlist: &Netlist<'_>,
+        vertex: usize,
+        origin: &Origin<'_>,
+    ) -> Tag {
+        let tag = self
+            .entries
             .iter()
             .filter(|entry| {
                 entry.path.from.as_ref().is_some_and(|from| {
-                    matches_pin(netlist, &from.objects, origin.pin)
+                    matches_end(netlist, &from.objects, origin.pin)
                         && edge_matches(from, origin.edge)
                         || clock_matches(from, origin.clock, origin.launch)
                 })
             })
             .map(|entry| 1 << entry.offset)
-            .fold(0, |tag, bit| tag | bit)
+            .fold(0, |tag, bit| tag | bit);
+        self.advance(netlist, tag, vertex, origin.pin, origin.edge)
     }
 
     /// The state of the exceptions along a path in the state `tag` that
@@ -413,14 +455,16 @@ impl<'a> Exceptions<'a> {
         terminal: Terminal,
         edge: Transition,
         capture: Option<&Capture<'_>>,
+        analysis: Analysis,
     ) -> Vec<usize> {
         self.entries
             .iter()
             .enumerate()
             .filter(|(_, entry)| {
-                entry.complete(tag)
+                !matches!(entry.effect, Effect::Delay(kind, _) if kind != analysis)
+                    && entry.complete(tag)
                     && entry.path.to.as_ref().is_none_or(|to| {
-                        matches_pin(netlist, &to.objects, terminal) && edge_matches(to, edge)
+                        matches_end(netlist, &to.objects, terminal) && edge_matches(to, edge)
                             || capture.is_some_and(|capture| {
                                 clock_matches(to, Some(capture.clock), capture.edge)
                             })
@@ -430,64 +474,101 @@ impl<'a> Exceptions<'a> {
             .collect()
     }
 
-    /// What the matched exceptions do to a path under `analysis`: `None` when
-    /// a false path applies, else the multipliers in effect.
-    pub(super) fn applied(&self, matched: &[usize], analysis: Analysis) -> Option<Multipliers> {
+    /// Whether one of the exceptions `matched` is a delay bound.
+    pub(super) fn bounds(&self, matched: &[usize]) -> bool {
+        matched
+            .iter()
+            .any(|&index| matches!(self.entries[index].effect, Effect::Delay(..)))
+    }
+
+    /// A false path disables the check. Otherwise a bound for this analysis
+    /// replaces the cycle count, including any multicycle shift.
+    pub(super) fn applied(
+        &self,
+        matched: &[usize],
+        analysis: Analysis,
+        needs_bound: bool,
+        seen: &mut [bool],
+    ) -> Option<Requirement> {
         let mut setup = Vec::new();
         let mut hold = Vec::new();
+        let mut bounds = Vec::new();
         let mut false_path = false;
         for &index in matched {
             match self.entries[index].effect {
+                Effect::Delay(..) if self.entries[index].replaced => {}
                 Effect::False(checks) => false_path |= applies(checks, analysis),
-                Effect::Multicycle { checks, multiplier } => {
-                    if checks == Checks::Hold {
-                        hold.push((index, multiplier));
-                    } else {
-                        setup.push((index, multiplier));
-                    }
-                }
+                Effect::Delay(_, value) => bounds.push((index, value)),
+                Effect::Multicycle {
+                    checks: Checks::Hold,
+                    multiplier,
+                } => hold.push((index, multiplier)),
+                Effect::Multicycle { multiplier, .. } => setup.push((index, multiplier)),
             }
         }
-        (!false_path).then(|| Multipliers {
-            setup: self.select(setup).unwrap_or(1),
-            hold: self.select(hold).unwrap_or(0),
-        })
+        let bounded = matched
+            .iter()
+            .any(|&index| matches!(self.entries[index].effect, Effect::Delay(..)));
+        if needs_bound && !bounded {
+            return None;
+        }
+        for &index in matched {
+            seen[self.entries[index].source] = true;
+        }
+        if false_path {
+            return None;
+        }
+        let tighter = match analysis {
+            Analysis::Max => f64::min,
+            Analysis::Min => f64::max,
+        };
+        if let Some(value) = self.select(bounds, tighter) {
+            return Some(Requirement::Delay(value));
+        }
+        let offset = i64::from(self.select(setup, u32::min).unwrap_or(1)) - 1;
+        Some(Requirement::CycleOffset(match analysis {
+            Analysis::Max => offset,
+            Analysis::Min => offset - i64::from(self.select(hold, u32::min).unwrap_or(0)),
+        }))
     }
 
-    /// The multiplier of the multicycle paths `candidates` that apply: those
-    /// of the highest score, one per set of objects, the smallest multiplier.
-    fn select(&self, candidates: Vec<(usize, u32)>) -> Option<u32> {
+    /// Keep the most specific candidates, one per multicycle path on the same
+    /// objects. Among
+    /// those use the smallest multiplier or the tightest delay bound.
+    fn select<T>(&self, candidates: Vec<(usize, T)>, combine: impl Fn(T, T) -> T) -> Option<T> {
         let top = candidates
             .iter()
             .map(|&(index, _)| self.entries[index].rank)
             .max()?;
-        let mut chosen: Vec<(usize, u32)> = Vec::new();
-        for (index, multiplier) in candidates
+        let mut chosen: Vec<(usize, T)> = Vec::new();
+        for (index, value) in candidates
             .into_iter()
             .filter(|&(index, _)| self.entries[index].rank == top)
         {
             let same = chosen.iter().position(|&(kept, _)| {
-                same_objects(self.entries[index].path, self.entries[kept].path)
+                let candidate = &self.entries[index];
+                !matches!(candidate.effect, Effect::Delay(..))
+                    && same_objects(&candidate.path, &self.entries[kept].path)
             });
             match same {
                 Some(at) => {
                     if form(&self.entries[index].effect) >= form(&self.entries[chosen[at].0].effect)
                     {
-                        chosen[at] = (index, multiplier);
+                        chosen[at] = (index, value);
                     }
                 }
-                None => chosen.push((index, multiplier)),
+                None => chosen.push((index, value)),
             }
         }
-        chosen.into_iter().map(|(_, multiplier)| multiplier).min()
+        chosen.into_iter().map(|(_, value)| value).reduce(combine)
     }
 }
 
 /// The low `bits` bits, set; all of them when `bits` is the width of a tag.
-fn mask(bits: usize) -> Tag {
+fn mask(bits: usize) -> u64 {
     u32::try_from(bits)
         .ok()
-        .and_then(|bits| Tag::MAX.checked_shr(Tag::BITS.saturating_sub(bits)))
+        .and_then(|bits| u64::MAX.checked_shr(u64::BITS.saturating_sub(bits)))
         .unwrap_or(0)
 }
 
@@ -525,11 +606,25 @@ pub(super) fn matches_pin(
     match objects {
         PathObjects::Pins(pins) => pins.contains(&terminal),
         PathObjects::Nets(nets) => net_of(netlist, terminal).is_some_and(|net| nets.contains(&net)),
+        PathObjects::Ports(ports) => {
+            matches!(terminal, Terminal::Port(net) if ports.contains(&net))
+        }
         PathObjects::Cells(cells) => match terminal {
             Terminal::Pin { instance, .. } => cells.contains(&instance),
             Terminal::Port(_) => false,
         },
         PathObjects::Clocks(_) => false,
+    }
+}
+
+/// Whether a path that starts or ends at `terminal` matches the objects of
+/// its `-from` or `-to`. A net there is a port, so it matches the port alone.
+fn matches_end(netlist: &Netlist<'_>, objects: &PathObjects, terminal: Terminal) -> bool {
+    match objects {
+        PathObjects::Nets(nets) => {
+            matches!(terminal, Terminal::Port(net) if nets.contains(&net))
+        }
+        _ => matches_pin(netlist, objects, terminal),
     }
 }
 
@@ -573,6 +668,107 @@ fn same_objects(a: &Path, b: &Path) -> bool {
             .map(objects)
             .eq(b.through.iter().map(objects))
         && a.to.as_ref().map(objects) == b.to.as_ref().map(objects)
+}
+
+/// Lets the delay bound on `later` replace the earlier bounds of `analysis`
+/// on the members they share. Two bounds share paths this way when they write
+/// the same selectors with the same edges, through stages in the same order,
+/// and every pair of collections has a member in common. The earlier entry is
+/// split into the part the later command replaces, which still counts as
+/// matched, and the parts that keep its value.
+fn replace_members(entries: &mut Vec<Entry>, later: &Path, analysis: Analysis) {
+    let mut split = Vec::with_capacity(entries.len());
+    for mut entry in entries.drain(..) {
+        let earlier =
+            !entry.replaced && matches!(entry.effect, Effect::Delay(kind, _) if kind == analysis);
+        let Some((shared, kept)) = earlier.then(|| divide(&entry.path, later)).flatten() else {
+            split.push(entry);
+            continue;
+        };
+        for path in kept {
+            let Effect::Delay(kind, value) = entry.effect else {
+                unreachable!("only a delay bound is divided");
+            };
+            split.push(Entry {
+                rank: entry.rank,
+                path,
+                effect: Effect::Delay(kind, value),
+                source: entry.source,
+                replaced: false,
+                offset: 0,
+                bits: 0,
+            });
+        }
+        entry.path = shared;
+        entry.replaced = true;
+        split.push(entry);
+    }
+    *entries = split;
+}
+
+/// The selectors of a path in order, when `a` and `b` write the same ones.
+fn selectors(a: &Path, b: &Path) -> bool {
+    a.from.is_some() == b.from.is_some()
+        && a.to.is_some() == b.to.is_some()
+        && a.through.len() == b.through.len()
+}
+
+fn selector_at(path: &mut Path, at: usize) -> &mut Selector {
+    path.from
+        .iter_mut()
+        .chain(&mut path.through)
+        .chain(&mut path.to)
+        .nth(at)
+        .expect("a selector of the path")
+}
+
+/// The paths `earlier` names, as those `later` names too and the disjoint
+/// rest; `None` when they share none.
+fn divide(earlier: &Path, later: &Path) -> Option<(Path, Vec<Path>)> {
+    if !selectors(earlier, later) {
+        return None;
+    }
+    let mut shared = earlier.clone();
+    let mut kept = Vec::new();
+    let others = later.from.iter().chain(&later.through).chain(&later.to);
+    for (at, other) in others.enumerate() {
+        let selector = selector_at(&mut shared, at);
+        if selector.edge != other.edge {
+            return None;
+        }
+        let (both, rest) = divide_objects(&selector.objects, &other.objects)?;
+        if let Some(rest) = rest {
+            let mut path = shared.clone();
+            selector_at(&mut path, at).objects = rest;
+            kept.push(path);
+        }
+        selector_at(&mut shared, at).objects = both;
+    }
+    Some((shared, kept))
+}
+
+/// The members of `a` that are in `b`, and those that are not, if any; `None`
+/// when they have none in common.
+fn divide_objects(a: &PathObjects, b: &PathObjects) -> Option<(PathObjects, Option<PathObjects>)> {
+    fn split<T: Clone + Eq + Hash>(
+        a: &[T],
+        b: &[T],
+        wrap: fn(Vec<T>) -> PathObjects,
+    ) -> Option<(PathObjects, Option<PathObjects>)> {
+        let b: HashSet<&T> = b.iter().collect();
+        let (both, rest): (Vec<T>, Vec<T>) =
+            a.iter().cloned().partition(|member| b.contains(member));
+        (!both.is_empty()).then(|| (wrap(both), (!rest.is_empty()).then(|| wrap(rest))))
+    }
+
+    match (a, b) {
+        (PathObjects::Nets(a), PathObjects::Nets(b)) => split(a, b, PathObjects::Nets),
+        (PathObjects::Ports(a), PathObjects::Ports(b)) => split(a, b, PathObjects::Ports),
+        (PathObjects::Clocks(a), PathObjects::Clocks(b)) => split(a, b, PathObjects::Clocks),
+        (PathObjects::Cells(a), PathObjects::Cells(b)) => split(a, b, PathObjects::Cells),
+        (PathObjects::Pins(a), PathObjects::Pins(b)) => split(a, b, PathObjects::Pins),
+        _ => None,
+    }
 }
 
 /// How specific the selectors of a path are.
@@ -664,6 +860,9 @@ pub(super) fn describe(netlist: &Netlist<'_>, exception: &Exception) -> String {
     if let Some(multiplier) = multiplier {
         text.push_str(&format!(" {multiplier}"));
     }
+    if let Exception::MaxDelay(bound) | Exception::MinDelay(bound) = exception {
+        text.push_str(&format!(" {}", bound.value));
+    }
     text
 }
 
@@ -676,6 +875,10 @@ fn objects(netlist: &Netlist<'_>, objects: &PathObjects) -> String {
             .map_or_else(|| format!("net bit #{}", net.0), |bit| bit.name.clone())
     };
     match objects {
+        PathObjects::Ports(ports) => format!(
+            " [get_ports {}]",
+            ports.iter().map(&name_of_net).collect::<Vec<_>>().join(" ")
+        ),
         PathObjects::Nets(nets) => {
             let is_port = |net: &NetId| {
                 netlist

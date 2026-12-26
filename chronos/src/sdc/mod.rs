@@ -31,9 +31,9 @@
 //! bound of a constraint are set apart, and a bound that no command has set
 //! is not the same as one set to zero. The exceptions are kept in the order
 //! of their commands, each with the paths it names and its qualifiers; which
-//! of them applies where they overlap is left to the analysis, which applies
-//! a `set_false_path` and a `set_multicycle_path`
-//! ([`chronos::sta`](crate::sta)) and refuses a delay bound. The same
+//! of them applies where they overlap is left to [`chronos::sta`](crate::sta).
+//! The analysis resolves false paths, explicit delay bounds and multicycle
+//! paths in that order for each check. The same
 //! constraints can be built in Rust without a file, through the methods the
 //! reader uses.
 //!

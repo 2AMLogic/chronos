@@ -5,17 +5,16 @@ use std::fmt;
 
 use crate::liberty::Direction;
 use crate::netlist::{NetId, Netlist};
-use crate::sdc::{self, Constraints, Delay, Exception, MinMax, PortConstraints};
+use crate::sdc::{self, Constraints, Delay, MinMax, PortConstraints};
 
 use super::{
-    Analysis, Clock, ClockPropagation, InputConstraint, OutputConstraint, TimingConstraints,
+    Analysis, Clock, ClockPropagation, InputConstraint, InputReference, OutputConstraint,
+    TimingConstraints,
 };
 
 /// Why an SDC constraint cannot be expressed in the analysis model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SdcConversionError {
-    /// The analysis would ignore this exception.
-    TimingException { command: &'static str },
     /// A timed port needs a value for both analyses.
     MissingBound {
         port: String,
@@ -39,7 +38,7 @@ pub enum SdcConversionError {
         min: String,
         max: String,
     },
-    /// An input arrival cannot carry launch-clock information into a check.
+    /// An input delay and a potential capture use incompatible waveforms.
     IncompatibleClocks {
         port: String,
         launch: String,
@@ -58,7 +57,6 @@ pub enum SdcConversionError {
 impl fmt::Display for SdcConversionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::TimingException { command } => write!(f, "the analysis cannot apply {command}"),
             Self::MissingBound { port, quantity, bound } =>
                 write!(f, "{port:?} needs a -{bound} value for {quantity}"),
             Self::DifferentTransitions { port, quantity } =>
@@ -82,44 +80,29 @@ impl fmt::Display for SdcConversionError {
 impl std::error::Error for SdcConversionError {}
 
 /// Uses the SDC reader's netlist to resolve bit names and its normalized ps
-/// and fF values directly. A data input starts timing only with a delay and
-/// a transition for both edges. A clock source needs the same transitions
-/// and starts at zero when neither input-delay bound is set. A wire load
-/// alone never creates a timing endpoint.
+/// and fF values directly. A clock source needs a transition for both
+/// edges and starts at zero when neither input delay is set. A data input
+/// with only transitions can start at zero for a matching path delay bound.
+/// With neither transitions nor delays, a bounded input starts with zero slew.
 ///
 /// # Errors
 ///
 /// Returns a [`SdcConversionError`] for partial bounds, unequal min/max
-/// slew on one edge, pin loads outside a timed output, and a `set_max_delay`
-/// or `set_min_delay`; the other two timing exceptions are carried over as
-/// they were read, for the analysis to apply.
+/// slew on one edge and pin loads outside a timed output. Timing exceptions
+/// are carried over in command order for the analysis to apply.
 /// I/O delays must reference a clock that rises at zero. Outputs need one
-/// clock for both bounds. Since an input arrival carries no launch clock,
-/// its period and waveform must match every potential capture clock (physical
+/// clock for both bounds. Each input delay keeps its own reference clock.
+/// Its period and waveform must match every potential capture clock (physical
 /// clocks and clocks referenced by output delays). This check is conservative
 /// across independent logic cones.
 impl TryFrom<&Constraints<'_>> for TimingConstraints {
     type Error = SdcConversionError;
 
     fn try_from(sdc: &Constraints<'_>) -> Result<Self, Self::Error> {
-        let mut timing = Self::default();
-        for exception in &sdc.exceptions {
-            match exception {
-                Exception::FalsePath(_) | Exception::MulticyclePath(_) => {
-                    timing.exceptions.push(exception.clone());
-                }
-                Exception::MaxDelay(_) => {
-                    return Err(SdcConversionError::TimingException {
-                        command: "set_max_delay",
-                    });
-                }
-                Exception::MinDelay(_) => {
-                    return Err(SdcConversionError::TimingException {
-                        command: "set_min_delay",
-                    });
-                }
-            }
-        }
+        let mut timing = Self {
+            exceptions: sdc.exceptions.clone(),
+            ..Self::default()
+        };
 
         let nets = &sdc.netlist().nets;
         let mut sources = HashSet::new();
@@ -162,12 +145,18 @@ impl TryFrom<&Constraints<'_>> for TimingConstraints {
             .iter()
             .filter(|c| !c.sources.is_empty() || output_clocks.contains(c.name.as_str()))
             .collect();
+        let has_bounds = timing.has_delay_bounds();
         for (i, bit) in nets.iter().enumerate() {
             let id = NetId(i);
             let Some(port) = sdc.port(id) else { continue };
-            if let Some(input) =
-                input(sdc, &bit.name, port, sources.contains(&id), &capture_clocks)?
-            {
+            if let Some(input) = input(
+                sdc,
+                &bit.name,
+                port,
+                sources.contains(&id),
+                has_bounds,
+                &capture_clocks,
+            )? {
                 timing.inputs.insert(bit.name.clone(), input);
             }
         }
@@ -282,19 +271,22 @@ fn input(
     sdc: &Constraints<'_>,
     name: &str,
     port: &PortConstraints,
-    source: bool,
+    clock_source: bool,
+    has_bounds: bool,
     captures: &[&sdc::Clock],
 ) -> Result<Option<InputConstraint>, SdcConversionError> {
     let delays = &port.input_delay;
     let no_delay = delays.min.is_none() && delays.max.is_none();
-    if !source && no_delay && port.input_transition == Default::default() {
+    if !clock_source && no_delay && port.input_transition == Default::default() {
         return Ok(None);
     }
-    let (arrival_min, arrival_max, clock) = if source && no_delay {
-        (0.0, 0.0, None)
+    let (arrival_min, arrival_max, reference) = if no_delay && clock_source {
+        (0.0, 0.0, InputReference::Unclocked)
+    } else if no_delay && has_bounds {
+        (0.0, 0.0, InputReference::PathDelayOnly)
     } else {
         let (min, max) = bounds(delays, name, "set_input_delay")?;
-        for delay in [min, max] {
+        let launch_clock = |delay| {
             let launch = delay_clock(sdc, delay, name, "set_input_delay")?;
             if let Some(capture) = captures
                 .iter()
@@ -306,10 +298,16 @@ fn input(
                     capture: capture.name.clone(),
                 });
             }
-        }
-        // The two bounds count from clocks of one period and waveform; the
-        // early one names the clock the port is launched by.
-        (min.value, max.value, min.clock.clone())
+            Ok(launch.name.clone())
+        };
+        (
+            min.value,
+            max.value,
+            InputReference::Clocks {
+                min: launch_clock(min)?,
+                max: launch_clock(max)?,
+            },
+        )
     };
     let slew = |values: &MinMax<f64>, quantity| {
         let (min, max) = bounds(values, name, quantity)?;
@@ -326,6 +324,6 @@ fn input(
         arrival_max,
         transition_rise: slew(&port.input_transition.rise, "set_input_transition -rise")?,
         transition_fall: slew(&port.input_transition.fall, "set_input_transition -fall")?,
-        clock,
+        reference,
     }))
 }

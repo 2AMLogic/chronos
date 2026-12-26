@@ -1,8 +1,8 @@
 //! The timing exceptions through `chronos::sta`, and against the oracle.
 //!
 //! Every `.sdc` file under `fixtures/<fixture>/exceptions/` holds the
-//! constraints of its fixture and one or two exception commands, a false path
-//! or a multicycle path. Each case is analyzed and compared with the report
+//! constraints for one case of false paths, multicycle paths or delay bounds.
+//! Each case is analyzed and compared with the report
 //! OpenSTA 3.1.0 printed for it, captured under
 //! `tests/data/opensta/<fixture>.<case>.txt`: every clock, endpoint and path
 //! within 1e-4 ps, as the fixtures themselves are in `combinational_sta.rs`.
@@ -20,6 +20,7 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use chronos::sdc::Exception;
 use chronos::sta::{self, Analysis, TimingConstraints, TimingResult};
 use chronos_harness::compare::{compare, Tolerance};
 use chronos_harness::design;
@@ -129,6 +130,7 @@ fn differential(
 /// a `-through` in the clock network, which is part of no path.
 fn expected_unmatched(case: &str) -> &'static [&'static str] {
     match case {
+        "delay_unmatched" => &["set_min_delay -from [get_ports din] -to [get_ports dout] 30"],
         "unmatched_exception" => &["set_false_path -from [get_ports din] -to [get_ports dout]"],
         "false_through_reversed" => {
             &["set_false_path -through [get_pins ubuf/A] -through [get_pins u1/ZN]"]
@@ -152,7 +154,7 @@ fn the_exception_cases_match_the_captured_oracle_reports() -> R<()> {
             count += 1;
         }
     }
-    assert_eq!(count, 32, "one captured report per case");
+    assert_eq!(count, 43, "one captured report per case");
     Ok(())
 }
 
@@ -209,6 +211,102 @@ fn near(actual: f64, expected: f64) {
         (actual - expected).abs() < 1e-9,
         "{actual} is not {expected}"
     );
+}
+
+#[test]
+fn delay_bounds_replace_only_the_selected_requirement() -> R<()> {
+    use Analysis::{Max, Min};
+    // Arrivals and table lookups are derived in the fixture READMEs.
+    let run = |design: &str, case: &str| -> R<TimingResult> {
+        let fixture = fixtures::by_name(design).ok_or("missing fixture")?;
+        let file = fixture.dir().join(format!("exceptions/delay_{case}.sdc"));
+        Ok(analyze(fixture, &file)?.1)
+    };
+    let check = |p: &sta::Path, required, slack| {
+        near(p.required, required);
+        near(p.slack, slack);
+    };
+    for case in ["register", "specific", "multicycle"] {
+        let result = run("reg_to_reg", case)?;
+        check(
+            timed(&result, "ff2/D", Max),
+            60.0 + 26.3 - 11.8775,
+            -28.3675,
+        );
+        let hold = timed(&result, "ff2/D", Min);
+        match case {
+            "register" => check(hold, 30.0 + 26.3 + 3.551, 38.614),
+            "multicycle" => check(hold, 100.0 + 26.3 + 3.551, -31.386),
+            _ => check(hold, 26.3 + 3.551, 68.614),
+        }
+    }
+    let registers = run("reg_to_reg", "no_clock")?;
+    assert_eq!(registers.paths.len(), 1);
+    let bounded = timed(&registers, "ff2/D", Max);
+    assert_eq!(bounded.points[0].pin, "ff1/CK");
+    near(bounded.points[0].slew, 14.75);
+    check(bounded, 60.0 - 11.4395, -25.5815);
+    let input = run("reg_to_reg", "input")?;
+    check(timed(&input, "ff1/D", Max), 35.0 + 22.7 - 13.0, -5.3);
+    check(timed(&input, "ff1/D", Min), 22.7 + 5.0, 22.3);
+    let output = run("reg_to_reg", "output")?;
+    check(timed(&output, "dout", Max), 60.0 - 10.0, -14.275);
+    check(timed(&output, "dout", Min), 40.0 - 20.0, 41.275);
+    let cut = run("reg_to_reg", "false")?;
+    assert!(path(&cut, "ff2/D", Max).is_none());
+    check(timed(&cut, "ff2/D", Min), 26.3 + 3.551, 68.614);
+    let unmatched = run("reg_to_reg", "unmatched")?;
+    check(timed(&unmatched, "dout", Min), -20.0, 81.275);
+
+    let reset = run("async_reset", "reset")?;
+    check(
+        timed(&reset, "ff1/RN", Max),
+        80.0 + 22.7 - 13.0125,
+        -22.7125,
+    );
+    check(timed(&reset, "ff1/RN", Min), 10.0 + 22.7 + 6.4125, -11.7125);
+    let branch = run("false_reconverge", "branch")?;
+    let earlier = timed(&branch, "out1", Max);
+    assert_eq!(earlier.startpoint, "ff1");
+    check(earlier, 70.0 - 10.0, -33.02);
+    let unclocked = run("false_reconverge", "unclocked")?;
+    assert_eq!(unclocked.paths.len(), 2);
+    for p in &unclocked.paths {
+        assert!(p.clock.is_empty() && p.capture_points.is_empty());
+    }
+    check(timed(&unclocked, "out1", Max), 60.0, 6.252);
+    check(timed(&unclocked, "out1", Min), 35.0, 17.16);
+    Ok(())
+}
+
+#[test]
+fn the_oracle_detects_an_ignored_or_reversed_bound() -> R<()> {
+    let fixture = fixtures::by_name("reg_to_reg").unwrap();
+    let file = fixture.dir().join("exceptions/delay_input.sdc");
+    let oracle = parse_report(&captured(fixture, "delay_input")?)?;
+    design::with_design(
+        fixture,
+        &design::library()?,
+        file,
+        |netlist, mut constraints| {
+            let Some(Exception::MaxDelay(bound)) = constraints.exceptions.pop() else {
+                panic!("expected a max delay");
+            };
+            for (exceptions, hold) in [
+                (vec![], 27.7),
+                (vec![Exception::MinDelay(bound)], 35.0 + 27.7),
+            ] {
+                constraints.exceptions = exceptions;
+                let result = sta::analyze(netlist, &constraints)?;
+                let report = TimingReport::from_sta(fixture.top(), &constraints, &result);
+                report.validate()?;
+                assert!(!compare(&report, &oracle, TOLERANCE).is_empty());
+                near(timed(&result, "ff1/D", Analysis::Max).required, 109.7);
+                near(timed(&result, "ff1/D", Analysis::Min).required, hold);
+            }
+            Ok(())
+        },
+    )
 }
 
 #[test]

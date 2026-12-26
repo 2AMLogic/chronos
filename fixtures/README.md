@@ -23,8 +23,8 @@ them, so a change to these files changes the live page as well.
 ## Timing exceptions
 
 Three fixtures carry one more directory, `exceptions/`, with one constraint
-file per case of the timing exceptions: the constraints of the fixture and
-one or two `set_false_path` or `set_multicycle_path` commands, or none.
+file per case. The 43 cases exercise false paths, multicycle paths and
+maximum and minimum delays, including combinations of those commands.
 `reg_to_reg/exceptions/` covers the multicycle conventions, the selectors
 (`-from` a clock, a cell, a port or a clock pin, `-through` in order and
 reversed, `-to` a pin, `-rise_from`, `-rise_to`), and each precedence rule;
@@ -37,6 +37,69 @@ OpenSTA 3.1.0; its raw report is committed under
 `chronos-harness/tests/data/opensta/` and
 `chronos-harness/tests/exceptions_sta.rs` compares the analysis with it within
 0.0001 ps.
+
+### Delay bounds
+
+The eleven `delay_*.sdc` files below use the fixture's ordinary constraints
+without its exceptions, except for the two cases without clocks. The
+arrival and check calculations are in the
+[`reg_to_reg`](reg_to_reg/README.md#derivation),
+[`async_reset`](async_reset/README.md) and
+[`false_reconverge`](false_reconverge/README.md) derivations. All times
+are ps. Max slack is required time less arrival, min slack the reverse.
+
+| Case | Endpoint | Analysis | Arrival | Required time | Slack |
+|---|---|---|---:|---:|---:|
+| `reg_to_reg/delay_register` | `ff2/D` | max | 102.79 | 60 + 26.3 − 11.8775 = 74.4225 | −28.3675 |
+| | `ff2/D` | min | 98.465 | 30 + 26.3 + 3.551 = 59.851 | 38.614 |
+| `reg_to_reg/delay_input` | `ff1/D` | max | 50 | 35 + 22.7 − 13 = 44.7 | −5.3 |
+| `reg_to_reg/delay_output` | `dout` | max | 64.275 | 60 − 10 = 50 | −14.275 |
+| | `dout` | min | 61.275 | 40 − 20 = 20 | 41.275 |
+| `reg_to_reg/delay_false` | `ff2/D` | min only | 98.465 | 26.3 + 3.551 = 29.851 | 68.614 |
+| `reg_to_reg/delay_multicycle` | `ff2/D` | max | 102.79 | 60 + 26.3 − 11.8775 = 74.4225 | −28.3675 |
+| | `ff2/D` | min | 98.465 | 100 + 26.3 + 3.551 = 129.851 | −31.386 |
+| `reg_to_reg/delay_specific` | `ff2/D` | max | 102.79 | 60 + 26.3 − 11.8775 = 74.4225 | −28.3675 |
+| `reg_to_reg/delay_unmatched` | `dout` | min | 61.275 | 0 − 20 = −20 | 81.275 |
+| `reg_to_reg/delay_no_clock` | `ff2/D` | max | 74.142 | 60 − 11.4395 = 48.5605 | −25.5815 |
+| `async_reset/delay_reset` | `ff1/RN` | max | 112.4 | 80 + 22.7 − 13.0125 = 89.6875 | −22.7125 |
+| | `ff1/RN` | min | 27.4 | 10 + 22.7 + 6.4125 = 39.1125 | −11.7125 |
+| `false_reconverge/delay_branch` | `out1` | max | 93.02 | 70 − 10 = 60 | −33.02 |
+| `false_reconverge/delay_unclocked` | `out1` | max | 53.748 | 60 | 6.252 |
+| | `out1` | min | 52.16 | 35 | 17.16 |
+
+`delay_false` cuts setup even though the bound names both ends.
+`delay_multicycle` keeps the extra period on hold alone.
+`delay_specific` gives the path named at both ends 60 ps even though
+the later command gives all paths to that pin just 40 ps.
+In `delay_unmatched` the registers break the path from `din` to `dout`.
+In `delay_branch` the path through `un2/A` has less slack than the
+later arrival through `un2/B` (90 − 103.09 = −13.09).
+
+With no clocks or external loads, the [cell equations](#cells) give
+the following arrivals.
+
+* In `delay_no_clock` the clock buffer drives 1.5 fF with 20 ps input
+  slew, giving 14.75 ps at `ff1/CK`. The path starts there at zero.
+  Each data stage drives 2 fF, so the slews are 13.95, 13.79 and
+  13.758 ps. The delays sum to 27.625 + 27.18 + 19.337 = 74.142 ps.
+  Setup is 8 + 0.25 × 13.758 = 11.4395 ps.
+* In `delay_unclocked`, `in2` starts with zero slew. The inverter drives
+  2 fF, giving 11 ps slew. The NAND drives 4 fF, giving 14.2 ps via the
+  inverter and 14.66 ps via the register (the clock buffer drives
+  two 1.5 fF pins, giving 11.5 ps at CK and 13.3 ps at Q).
+  The final buffer sees the larger slew for max and the smaller for min.
+  The max delay is 21.6 + 13.75 + 18.398 = 53.748 ps and the min delay
+  is 16.2 + 17.7 + 18.26 = 52.16 ps.
+
+The delay cases were captured on an x86-64 Intel Xeon Platinum 8488C
+at the library's `typical` corner (1 V, 25 °C) with the pinned
+[OpenSTA 3.1.0 executable](../chronos-harness/tests/data/opensta/README.md).
+Run the comparison or print one raw report from the workspace root.
+
+```sh
+OPENSTA_BIN=/path/to/sta cargo test -p chronos-harness --test exceptions_sta
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fixtures/false_reconverge/exceptions/delay_unclocked.sdc --raw
+```
 
 Every fixture directory holds `<name>.v` (gate-level Verilog), `<name>.sdc`
 (constraints), `golden.json` (the expected timing report), `golden.sdf` (the
