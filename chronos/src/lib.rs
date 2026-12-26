@@ -30,6 +30,9 @@
 //! the criticality of each net, the headroom of its load and its slews to
 //! the drive limits of the library, and the cells that can stand in for one
 //! another, for timing-driven placement and routing.
+//! [`timing_model`] writes a block as a black-box Liberty cell: two NLDM
+//! views, one per analysis, and a JSON summary of the checks the model
+//! hides, extracted by timing the block itself.
 
 mod cursor;
 
@@ -42,3 +45,4 @@ pub mod sdc;
 pub mod sdf;
 pub mod spef;
 pub mod sta;
+pub mod timing_model;

@@ -72,7 +72,7 @@ use crate::sta::{Analysis, TimingConstraints, TimingResult};
 /// The timing guidance of a design for placement and routing.
 ///
 /// Supply the library used to link `netlist` and the result of analyzing
-/// that netlist under `constraints`. Net IDs are local to a netlist.
+/// that netlist under `constraints`.
 ///
 /// # Errors
 ///
@@ -81,7 +81,7 @@ use crate::sta::{Analysis, TimingConstraints, TimingResult};
 /// positive finite number, and a [`GuidanceError::ReferenceSlack`] when
 /// [`reference_slack_ps`](GuidanceOptions::reference_slack_ps) is not a
 /// positive finite number. Returns [`GuidanceError::NetLoadMismatch`] if
-/// the result does not contain one load per net bit in net ID order.
+/// the names of the result's net loads do not match the netlist in order.
 ///
 /// # Examples
 ///
@@ -192,8 +192,8 @@ pub fn guidance(
     if result
         .loads
         .iter()
-        .map(|load| load.net.0)
-        .ne(0..netlist.nets.len())
+        .map(|load| &load.name)
+        .ne(netlist.nets.iter().map(|bit| &bit.name))
     {
         return Err(GuidanceError::NetLoadMismatch);
     }
@@ -237,7 +237,7 @@ pub fn guidance(
             .and_then(pin_of)
             .filter(|pin| matches!(pin.direction, Direction::Output | Direction::Inout));
         let max_cap_limit_ff = drives.and_then(|pin| library.max_capacitance(pin));
-        let cap_slack_ff = max_cap_limit_ff.map(|limit| limit - load.cap);
+        let cap_slack_ff = max_cap_limit_ff.map(|limit| limit - load.cap_ff);
         // A load that is a port has a slew and no limit of its own.
         let sinks = bit.loads.iter().filter_map(|load| {
             let slew = slews.get(name(*load).as_str()).copied()?;
@@ -267,7 +267,7 @@ pub fn guidance(
             net_name: bit.name.clone(),
             driver_pin: bit.driver.map(name),
             sink_count: load.fanout,
-            total_load_ff: load.cap,
+            total_load_ff: load.cap_ff,
             max_cap_limit_ff,
             cap_slack_ff,
             worst_sink_slew_ps,
@@ -366,7 +366,7 @@ fn limit_violations(
                 connection
                     .net
                     .and_then(|net| result.loads.get(net.0))
-                    .map(|load| load.cap),
+                    .map(|load| load.cap_ff),
             ) {
                 let slack = limit - value;
                 if slack < 0.0 {
@@ -793,7 +793,7 @@ pub struct CellDrive {
 /// Why timing guidance could not be produced.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GuidanceError {
-    /// The timing result's net loads differ in count or order from the netlist.
+    /// The timing result's net loads do not name the netlist's bits in order.
     NetLoadMismatch,
     /// `criticality_exponent` is not a positive finite number.
     CriticalityExponent {
@@ -811,7 +811,7 @@ impl fmt::Display for GuidanceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NetLoadMismatch => {
-                f.write_str("expected one timing load per net bit in net ID order")
+                f.write_str("expected one timing load per net bit in netlist order")
             }
             Self::CriticalityExponent { value } => {
                 write!(

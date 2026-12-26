@@ -79,23 +79,26 @@ fn fresh(fixture: &Fixture, options: &GuidanceOptions) -> R<GuidanceReport> {
 }
 
 #[test]
-fn guidance_rejects_incomplete_or_reordered_net_loads() -> R<()> {
+fn guidance_requires_net_loads_for_the_same_bits_in_order() -> R<()> {
     let library = design::library()?;
     let fixture = fixtures::by_name("inv_chain").unwrap();
     design::with_design(fixture, &library, fixture.sdc(), |netlist, constraints| {
         let mut timing = chronos::sta::analyze(netlist, &constraints)?;
         let options = GuidanceOptions::default();
+        let check = |timing: &chronos::sta::TimingResult| {
+            assert_eq!(
+                guidance(netlist, &library, &constraints, timing, &options),
+                Err(GuidanceError::NetLoadMismatch)
+            );
+        };
         timing.loads.swap(0, 1);
-        assert_eq!(
-            guidance(netlist, &library, &constraints, &timing, &options),
-            Err(GuidanceError::NetLoadMismatch)
-        );
+        check(&timing);
         timing.loads.swap(0, 1);
+        let last = timing.loads.last_mut().unwrap();
+        last.name.push_str("_other");
+        check(&timing);
         timing.loads.pop();
-        assert_eq!(
-            guidance(netlist, &library, &constraints, &timing, &options),
-            Err(GuidanceError::NetLoadMismatch)
-        );
+        check(&timing);
         Ok(())
     })
 }

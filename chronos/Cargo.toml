@@ -10,3 +10,7 @@ authors.workspace = true
 readme = "README.md"
 keywords = ["sta", "timing", "liberty", "eda", "asic"]
 categories = ["science", "command-line-utilities"]
+
+[[bin]]
+name = "chronos"
+path = "src/main.rs"
