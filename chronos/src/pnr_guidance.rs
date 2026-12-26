@@ -30,8 +30,8 @@
 //!   states `None` for the limit and the slack.
 //! * **Slew.** The largest slew at the loads of the net
 //!   ([`TimingResult::slews`]) against the smallest `max_transition` limit
-//!   of the loads, each the pin's own or the library's
-//!   `default_max_transition` ([`Library::max_transition`]). The slew slack
+//!   among the loads ([`Library::max_transition`]). An input pin
+//!   contributes a limit only when it states one. The slew slack
 //!   is the least over the loads of a limit less the slew at that load. A
 //!   load that is a port has no limit of its own. The limit is available
 //!   even if timing reaches no load. Slew slack requires both a limit and
@@ -42,12 +42,9 @@
 //! them, and the violations of the two limits over every pin of an instance
 //! that has a slew or drives a net: a pin whose slew is above its
 //!   `max_transition`, or whose net loads it above its `max_capacitance`
-//!   ([`LimitViolation`]). The limits come from the Liberty reference
-//!   (Liberty Reference Manual R-2020.09, ch. 2, "pin Group" and "library
-//!   Group"). OpenSTA 3.1.0 applies `default_max_transition` to output pins
-//!   only, and does not check `default_max_capacitance`. Holding input pins
-//!   to the transition default, and drivers to the capacitance default, are
-//!   deliberate divergences; the rows both state agree.
+//!   ([`LimitViolation`]). Liberty Reference Manual R-2020.09, table 1,
+//!   assigns the library defaults to output pins. OpenSTA 3.1.0 omits the
+//!   default capacitance check.
 //!
 //! The nets are listed by name. With [`max_nets`](GuidanceOptions::max_nets)
 //! the most critical ones come first, by criticality and then by name, and
@@ -64,6 +61,7 @@
 //! with unmodeled pins such as three-state outputs. Only groups of two
 //! cells or more are listed. [`buffer_cells`] lists single-input,
 //! non-inverting buffers for repeater insertion, including singletons.
+//! Both lists exclude cells marked `dont_use`.
 //!
 //! The values are those of the analysis, in ps and fF.
 
@@ -400,7 +398,7 @@ fn limit_violations(
 pub fn cell_groups(library: &Library) -> Vec<CellGroup> {
     let mut groups: Vec<(Behaviour, Vec<&Cell>)> = Vec::new();
     for cell in &library.cells {
-        let Some(key) = Behaviour::of(cell) else {
+        let Some(key) = Behaviour::of_candidate(cell) else {
             continue;
         };
         match groups.iter_mut().find(|(kept, _)| *kept == key) {
@@ -427,7 +425,7 @@ pub fn buffer_cells(library: &Library) -> Vec<CellDrive> {
             && single_supply(cell)
             && cell.ff.is_none()
             && cell.latches.is_empty()
-            && Behaviour::of(cell).is_some_and(|behaviour| {
+            && Behaviour::of_candidate(cell).is_some_and(|behaviour| {
                 behaviour
                     .pins
                     .iter()
@@ -577,8 +575,8 @@ struct Seq {
 const MAX_VARIABLES: usize = 20;
 
 impl Behaviour {
-    fn of(cell: &Cell) -> Option<Self> {
-        if cell.has_unmodeled_pins {
+    fn of_candidate(cell: &Cell) -> Option<Self> {
+        if cell.dont_use || cell.has_unmodeled_pins {
             return None;
         }
         let mut pins: Vec<_> = cell.pins.iter().collect();

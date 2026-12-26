@@ -136,6 +136,43 @@ fn pin_of<'a>(cell: &'a chronos::liberty::Cell, name: &str) -> R<&'a Pin> {
 }
 
 #[test]
+fn library_drive_limits_default_only_on_outputs() -> R<()> {
+    let lib = load(&library(
+        r#"
+        default_max_transition : 0.020;
+        default_max_capacitance : 0.030;
+        default_max_fanout : 4;
+        cell (c) {
+            pin (A) { direction : input; }
+            pin (B) { direction : inout; }
+            pin (C) { direction : internal; }
+            pin (Y) { direction : output; }
+            pin (Z) { direction : output; max_transition : 0.011; max_capacitance : 0.012; max_fanout : 2; }
+        }"#,
+    ))?;
+    let cell = cell_of(&lib, "c")?;
+    let limits = |pin: &Pin| {
+        (
+            lib.max_transition(pin),
+            lib.max_capacitance(pin),
+            lib.max_fanout(pin),
+        )
+    };
+    for name in ["A", "B", "C"] {
+        assert_eq!(limits(pin_of(cell, name)?), (None, None, None));
+    }
+    assert_eq!(
+        limits(pin_of(cell, "Y")?),
+        (Some(20.0), Some(30.0), Some(4.0))
+    );
+    assert_eq!(
+        limits(pin_of(cell, "Z")?),
+        (Some(11.0), Some(12.0), Some(2.0))
+    );
+    Ok(())
+}
+
+#[test]
 fn synthetic_fixture_loads_with_units_templates_cells_pins_and_arcs() -> R<()> {
     let library = load(&fixture(SYNTHETIC)?)?;
     assert_eq!(library.name, "chronos_synthetic_nldm");

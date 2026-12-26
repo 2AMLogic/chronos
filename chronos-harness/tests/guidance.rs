@@ -149,15 +149,26 @@ fn a_clockless_register_launch_keeps_slew_without_timing_its_clock_network() -> 
 
 #[test]
 fn a_propagated_clock_timed_at_an_output_reports_slack_on_every_net() -> R<()> {
+    check_clock_output("set_propagated_clock [get_clocks ck]")
+}
+
+#[test]
+fn an_ideal_clock_timed_at_an_output_reports_slack_on_every_net() -> R<()> {
+    check_clock_output("")
+}
+
+fn check_clock_output(propagation_command: &str) -> R<()> {
     let library = design::library()?;
     let fixture = fixtures::by_name("inv_chain").unwrap();
     design::with_design(fixture, &library, fixture.sdc(), |netlist, _| {
-        let sdc = "\
+        let sdc = format!(
+            "\
             create_clock -name ck -period 100 [get_ports in1]\n\
             set_input_transition 20 [get_ports in1]\n\
-            set_propagated_clock [get_clocks ck]\n\
-            set_output_delay 5 -clock ck [get_ports out1]\n";
-        let constraints = TimingConstraints::try_from(&sdc::parse(sdc, netlist, &library)?)?;
+            {propagation_command}\n\
+            set_output_delay 5 -clock ck [get_ports out1]\n"
+        );
+        let constraints = TimingConstraints::try_from(&sdc::parse(&sdc, netlist, &library)?)?;
         let timing = chronos::sta::analyze(netlist, &constraints)?;
         assert_eq!(timing.paths.len(), 2);
         for path in &timing.paths {
@@ -494,48 +505,22 @@ fn the_drive_limits_match_the_oracle_where_it_checks() -> R<()> {
         }
     }
 
-    check_violations(&engine, &oracle.violations);
-    // chronos also holds input pins to the library's 60 ps and drivers to
-    // its 40 fF, which the oracle does not.
-    let violations: Vec<(String, ViolationKind, f64, f64, f64)> = engine
-        .violations
-        .iter()
-        .map(|v| (v.pin.clone(), v.kind.into(), v.limit, v.value, v.slack))
-        .collect();
-    let default_limits = vec![
-        (
-            "u2/A".to_owned(),
-            ViolationKind::MaxTransition,
-            60.0,
-            80.0,
-            -20.0,
-        ),
-        (
-            "u3/A".to_owned(),
-            ViolationKind::MaxTransition,
-            60.0,
-            80.0,
-            -20.0,
-        ),
-        (
-            "ff1/Q".to_owned(),
-            ViolationKind::MaxCapacitance,
-            40.0,
-            50.0,
-            -10.0,
-        ),
-    ];
+    // OpenSTA 3.1.0 omits the default capacitance limit on the flop output.
+    let extra = check_violations(&engine, &oracle.violations);
+    let [extra] = extra.as_slice() else {
+        panic!("unexpected additional violations: {extra:?}");
+    };
     assert_eq!(
-        engine.violations.len(),
-        expected.len() + default_limits.len()
+        (
+            extra.pin.as_str(),
+            ViolationKind::from(extra.kind),
+            extra.limit,
+            extra.value,
+            extra.slack
+        ),
+        ("ff1/Q", ViolationKind::MaxCapacitance, 40.0, 50.0, -10.0)
     );
-    for (pin, kind, limit, value, slack) in default_limits {
-        assert!(
-            violations.contains(&(pin.clone(), kind, limit, value, slack)),
-            "{pin} {kind:?} not flagged: {violations:?}"
-        );
-    }
-    assert_eq!(report.summary.electrical_violation_count, 6);
+    assert_eq!(report.summary.electrical_violation_count, 4);
 
     // The net driven through the broken limit: 108 fF against 20.
     let n1 = &report.nets.iter().find(|net| net.net_name == "n1").unwrap();
@@ -543,10 +528,14 @@ fn the_drive_limits_match_the_oracle_where_it_checks() -> R<()> {
         (n1.total_load_ff, n1.max_cap_limit_ff, n1.cap_slack_ff),
         (108.0, Some(20.0), Some(-88.0))
     );
-    // INV2/A has no limit of its own: the library's default holds for it.
+    // Both sinks are INV2/A inputs with no explicit transition limit.
     assert_eq!(
-        (n1.max_slew_limit_ps, n1.slew_slack_ps),
-        (Some(60.0), Some(-20.0))
+        (
+            n1.worst_sink_slew_ps,
+            n1.max_slew_limit_ps,
+            n1.slew_slack_ps
+        ),
+        (Some(80.0), None, None)
     );
     // The dead-end net n3 has a load and no timed path: no slack.
     let n3 = &report.nets.iter().find(|net| net.net_name == "n3").unwrap();
@@ -694,6 +683,26 @@ fn the_cells_group_by_equivalence_and_order_by_drive() -> R<()> {
         .map(|cell| cell.name.as_str())
         .collect();
     assert_eq!(buffers, ["BUF1", "BUFODD", "BUF2"]);
+    Ok(())
+}
+
+#[test]
+fn dont_use_excludes_a_buffer_from_sizing_and_insertion() -> R<()> {
+    let source = std::fs::read_to_string(data_dir().join("drive_limits.lib"))?
+        .replace("cell ( BUF2 ) {", "cell ( BUF2 ) { dont_use : true;")
+        .replace("cell ( BUF1 ) {", "cell ( BUF1 ) { dont_use : false;");
+    let library = Library::from_ast(&parse_library(&source)?)?;
+    assert!(library.cell("BUF2").is_some());
+    let groups = cell_groups(&library);
+    assert!(groups
+        .iter()
+        .flat_map(|group| &group.cells)
+        .all(|cell| cell.name != "BUF1" && cell.name != "BUF2"));
+    let buffers: Vec<_> = chronos::pnr_guidance::buffer_cells(&library)
+        .into_iter()
+        .map(|cell| cell.name)
+        .collect();
+    assert_eq!(buffers, ["BUF1", "BUFODD"]);
     Ok(())
 }
 
@@ -949,7 +958,7 @@ fn check_violations<'a>(engine: &'a Guidance, oracle: &[Violator]) -> Vec<&'a Li
 }
 
 #[test]
-fn a_default_transition_limit_holds_input_pins_beyond_the_oracle() -> R<()> {
+fn the_default_transition_limit_applies_only_to_outputs() -> R<()> {
     // drive_limits without pin limits and with a 10 ps default.
     let source: String = std::fs::read_to_string(data_dir().join("drive_limits.lib"))?
         .lines()
@@ -999,7 +1008,7 @@ fn a_default_transition_limit_holds_input_pins_beyond_the_oracle() -> R<()> {
         .filter(|v| ViolationKind::from(v.kind) == ViolationKind::MaxTransition)
         .map(|v| v.pin.as_str())
         .collect();
-    assert_eq!(alone, ["ff1/CK", "ff1/D", "u1/A", "u2/A", "u3/A"]);
+    assert!(alone.is_empty(), "{alone:?}");
 
     if let Some(sta) = OpenSta::discover()? {
         let path =
@@ -1016,6 +1025,19 @@ fn a_default_transition_limit_holds_input_pins_beyond_the_oracle() -> R<()> {
         assert_eq!(live.len(), outputs.len(), "{live:?}");
         check_violations(&engine, &live);
     }
+    Ok(())
+}
+
+#[test]
+fn an_instance_name_with_the_marker_prefix_keeps_all_violations() -> R<()> {
+    let text = std::fs::read_to_string(data_dir().join("drive_limits.txt"))?;
+    let mut expected = parse_guidance(&text)?.violations;
+    assert_eq!(expected.len(), 3);
+    for row in &mut expected {
+        row.pin = row.pin.replace("u1/", "CHRONOS_U1/");
+    }
+    let renamed = parse_guidance(&text.replace("u1/", "CHRONOS_U1/"))?;
+    assert_eq!(renamed.violations, expected);
     Ok(())
 }
 
@@ -1072,7 +1094,8 @@ fn the_parser_requires_complete_pin_and_net_measurements() {
 /// Exceptions on a path the clock network carries to an output, with the
 /// setup slack OpenSTA 3.1.0 states at net `n2` under each: `None` where it
 /// finds no path.
-const CLOCK_EXCEPTIONS: [(&str, Option<f64>); 6] = [
+const CLOCK_EXCEPTIONS: [(&str, Option<f64>); 7] = [
+    ("", Some(-51.64)),
     ("set_false_path -through [get_pins u2/ZN]", None),
     ("set_false_path -from [get_ports in1]", None),
     ("set_false_path -from [get_clocks ck]", None),
@@ -1095,11 +1118,14 @@ fn a_clock_timed_at_an_output_honors_the_timing_exceptions() -> R<()> {
     let sta = OpenSta::discover()?;
     let path = std::env::temp_dir().join(format!("chronos-clock-exc-{}.sdc", std::process::id()));
     design::with_design(fixture, &library, fixture.sdc(), |netlist, _| {
-        for (command, setup) in CLOCK_EXCEPTIONS {
+        for (mode, (command, setup)) in ["", "set_propagated_clock [get_clocks ck]"]
+            .into_iter()
+            .flat_map(|mode| CLOCK_EXCEPTIONS.map(|case| (mode, case)))
+        {
             let text = format!(
                 "create_clock -name ck -period 100 [get_ports in1]\n\
                  set_input_transition 20 [get_ports in1]\n\
-                 set_propagated_clock [get_clocks ck]\n\
+                 {mode}\n\
                  set_output_delay 5 -clock ck [get_ports out1]\n\
                  {command}\n"
             );

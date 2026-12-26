@@ -676,9 +676,14 @@ fn parse_guidance_queries(
         .map(|(index, line)| (index + 1, line.trim_start()))
         .peekable();
     while let Some((line_number, marker)) = lines.next() {
-        let section =
-            std::iter::from_fn(|| lines.next_if(|(_, line)| !line.starts_with("CHRONOS_")))
-                .map(|(number, line)| (number, line.trim_end()));
+        let section = std::iter::from_fn(|| {
+            lines.next_if(|(_, line)| {
+                line.trim_end() != CHECK_TYPES_LINE
+                    && !line.starts_with(PIN_LINE)
+                    && !line.starts_with(NET_LINE)
+            })
+        })
+        .map(|(number, line)| (number, line.trim_end()));
         if marker.trim_end() == CHECK_TYPES_LINE {
             let mut limit = None;
             for (_, line) in section {

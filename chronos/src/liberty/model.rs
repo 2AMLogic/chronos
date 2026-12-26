@@ -50,16 +50,16 @@ pub struct Library {
     /// The thresholds between which the library measures a delay: as stated,
     /// else at the defaults of the format.
     pub delay_thresholds: DelayThresholds,
-    /// The `default_max_capacitance` attribute, in femtofarads: the limit a
-    /// pin takes when it states no [`max_capacitance`](Pin::max_capacitance)
+    /// The `default_max_capacitance` attribute, in femtofarads: the limit an
+    /// output pin takes when it states no [`max_capacitance`](Pin::max_capacitance)
     /// of its own ([`Library::max_capacitance`](Self::max_capacitance)).
     pub default_max_capacitance: Option<f64>,
-    /// The `default_max_transition` attribute, in picoseconds: the limit a
-    /// pin takes when it states no [`max_transition`](Pin::max_transition)
+    /// The `default_max_transition` attribute, in picoseconds: the limit an
+    /// output pin takes when it states no [`max_transition`](Pin::max_transition)
     /// of its own ([`Library::max_transition`](Self::max_transition)).
     pub default_max_transition: Option<f64>,
     /// The `default_max_fanout` attribute, a dimensionless number of fanout
-    /// loads: the limit a pin takes when it states no
+    /// loads: the limit an output pin takes when it states no
     /// [`max_fanout`](Pin::max_fanout) of its own
     /// ([`Library::max_fanout`](Self::max_fanout)).
     pub default_max_fanout: Option<f64>,
@@ -219,32 +219,31 @@ impl Library {
 
     /// The limit of `pin` on the capacitance it drives, in femtofarads: the
     /// `max_capacitance` of the pin, else the `default_max_capacitance` of
-    /// the library (Liberty Reference Manual R-2020.09, ch. 2, "pin Group"
-    /// and "library Group"). `None` when neither states one, which is not a
+    /// the library for an output pin (Liberty Reference Manual R-2020.09,
+    /// table 1). `None` when neither states one, which is not a
     /// limit of zero.
     ///
     /// OpenSTA 3.1.0 does not check `default_max_capacitance`; applying it
     /// is a deliberate divergence.
     pub fn max_capacitance(&self, pin: &Pin) -> Option<f64> {
-        pin.max_capacitance.or(self.default_max_capacitance)
+        pin.max_capacitance
+            .or(pin.output_default(self.default_max_capacitance))
     }
 
     /// The limit of the transition at `pin`, in picoseconds: the
     /// `max_transition` of the pin, else the `default_max_transition` of the
-    /// library, whatever the pin's direction. `None` when neither states one.
-    ///
-    /// OpenSTA 3.1.0 applies the default to output pins only. Holding input
-    /// pins to it too is a deliberate divergence: a sink needs a limit for a
-    /// sizing or repeater pass to keep.
+    /// library for an output pin (Liberty Reference Manual R-2020.09, table 1).
     pub fn max_transition(&self, pin: &Pin) -> Option<f64> {
-        pin.max_transition.or(self.default_max_transition)
+        pin.max_transition
+            .or(pin.output_default(self.default_max_transition))
     }
 
     /// The limit of the fanout `pin` drives, as a sum of fanout loads: the
     /// `max_fanout` of the pin, else the `default_max_fanout` of the
-    /// library. `None` when neither states one.
+    /// library for an output pin. `None` when neither applies.
     pub fn max_fanout(&self, pin: &Pin) -> Option<f64> {
-        pin.max_fanout.or(self.default_max_fanout)
+        pin.max_fanout
+            .or(pin.output_default(self.default_max_fanout))
     }
 
     /// The `lu_table_template` called `name`.
@@ -701,6 +700,8 @@ pub struct Cell {
     pub latches: Vec<Latch>,
     /// The `leakage_power` groups of the cell, in file order.
     pub leakage_power: Vec<LeakagePower>,
+    /// Whether the library excludes this cell from use during optimization.
+    pub dont_use: bool,
     /// The `cell_footprint` attribute, as written.
     pub cell_footprint: Option<String>,
     /// The `pin` groups of the cell, in file order.
@@ -806,6 +807,8 @@ impl Cell {
             ff,
             latches,
             leakage_power,
+            dont_use: keyword(&group.items, "dont_use", |value| value.parse().ok())?
+                .unwrap_or(false),
             cell_footprint: text(&group.items, "cell_footprint")?,
             pins,
             pg_pins,
@@ -1238,6 +1241,12 @@ pub struct Pin {
 }
 
 impl Pin {
+    /// Table 1 of the Liberty Reference Manual R-2020.09 assigns the three
+    /// library-wide maximum drive limits to output pins.
+    fn output_default(&self, limit: Option<f64>) -> Option<f64> {
+        limit.filter(|_| self.direction == Direction::Output)
+    }
+
     fn from_group(
         group: &Group<'_>,
         units: Units,

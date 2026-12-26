@@ -19,11 +19,10 @@
  * larger the drive strength, the smaller it is, and the larger the input
  * capacitance. drive_limits.v violates the limits stated here.
  *
- * Only INV1 states max_transition and max_capacitance on its pins. The pins
- * of every other pin rely on the library's default_max_transition (60 ps)
- * and default_max_capacitance (40 fF). OpenSTA 3.1.0 applies the former to
- * output pins only and does not check the latter; chronos holds input pins
- * to the former and drivers to the latter as well.
+ * INV1 sets a slew limit on A and a capacitance limit on ZN. Output pins
+ * without an explicit limit use default_max_transition (60 ps) and
+ * default_max_capacitance (40 fF). OpenSTA 3.1.0 omits the capacitance
+ * default from its checks.
  */
 library ( "drive_limits" ) {
   delay_model : "table_lookup";

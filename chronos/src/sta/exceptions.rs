@@ -14,9 +14,8 @@
 //!   not part of the path either.
 //! * `-from` matches the pin the path starts at, `-to` the pin it ends at.
 //! * A port selector matches the port terminal alone, not the pins of the
-//!   instances on its net. When there are delay bounds, a clock's source
-//!   port also starts a data path, which pays the delay of every arc; a
-//!   bound that matches it is timed on that path.
+//!   instances on its net. A clock source that reaches a data endpoint starts
+//!   a path at the port and pays the physical delays along that path.
 //! * Every `-through` stage matches one pin of the path, in the order the
 //!   command writes them: the path passes through the first of them, then a
 //!   later pin for the second, and so on. The start pin and the endpoint
@@ -472,13 +471,6 @@ impl Exceptions {
             })
             .map(|(index, _)| index)
             .collect()
-    }
-
-    /// Whether one of the exceptions `matched` is a delay bound.
-    pub(super) fn bounds(&self, matched: &[usize]) -> bool {
-        matched
-            .iter()
-            .any(|&index| matches!(self.entries[index].effect, Effect::Delay(..)))
     }
 
     /// A false path disables the check. Otherwise a bound for this analysis
