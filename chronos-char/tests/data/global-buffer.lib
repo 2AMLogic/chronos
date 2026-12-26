@@ -1,0 +1,13 @@
+library (global_buffer) {
+  time_unit : "1ps";
+  capacitive_load_unit (1, ff);
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  pulling_resistance_unit : "1kohm";
+  leakage_power_unit : "1nW";
+  cell (BUF) {
+    pin (A) { direction : input; }
+    pin (Y) { direction : output; function : "A"; }
+    pin (Z) { direction : output; function : "A"; }
+  }
+}

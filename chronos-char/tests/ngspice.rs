@@ -198,18 +198,22 @@ fn reference(deck: &str) -> String {
     String::from_utf8(result.stdout).unwrap()
 }
 
-fn ps(log: &str, name: &str) -> f64 {
+fn reading(log: &str, name: &str) -> f64 {
     for line in log.lines() {
         let mut words = line.split_whitespace();
         if words.next() == Some(name) && words.next() == Some("=") {
-            return words.next().unwrap().parse::<f64>().unwrap() * 1e12;
+            return words.next().unwrap().parse::<f64>().unwrap();
         }
     }
     panic!("no {name} in {log}");
 }
 
+fn ps(log: &str, name: &str) -> f64 {
+    reading(log, name) * 1e12
+}
+
 #[test]
-fn global_model_node_does_not_couple_sweep_points() {
+fn global_model_nodes_are_isolated_from_the_bench_and_other_stimuli() {
     if !installed() {
         return;
     }
@@ -218,29 +222,47 @@ fn global_model_node_does_not_couple_sweep_points() {
         slews_ps: &[4.0, 16.0],
         loads_ff: &[4.0, 8.0],
     };
-    // Default thresholds, as in the hand-written deck.
-    let skeleton: String = BUFFER
-        .lines()
-        .filter(|line| !line.contains("_threshold_") && !line.contains("slew_derate"))
-        .map(|line| format!("{line}\n"))
-        .collect();
-    let sim = Ngspice::new(".include tests/data/global-buffer.sp");
-    let text = characterize(&skeleton, &grid, &sim).unwrap();
-    let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
-    let arc = &lib.cell("BUF").unwrap().pin("Y").unwrap().timing[0];
+    let skeleton = include_str!("data/global-buffer.lib");
     let log = reference("global-buffer.cir");
-    for (table, name) in [
-        (&arc.cell_rise, "d_r"),
-        (&arc.cell_fall, "d_f"),
-        (&arc.rise_transition, "s_r"),
-        (&arc.fall_transition, "s_f"),
+    let expected_cap = reading(&log, "q_r").abs() * 1e15 / grid.corner.voltage;
+    for global in [
+        "substrate",
+        "in",
+        "supply",
+        "out",
+        "unused2",
+        "ChRoNoS_In",
+        "ChRoNoS__UnUsEd2",
     ] {
-        let actual = value(table, 4.0, 4.0);
-        let expected = ps(&log, name);
+        // This spelling collides with the initial prefix and is visible only
+        // after ngspice expands the include.
+        let source = if global == "ChRoNoS_In" {
+            ".include tests/data/global-buffer.sp".to_owned()
+        } else {
+            include_str!("data/global-buffer.sp").replace("ChRoNoS_In", global)
+        };
+        let text = characterize(skeleton, &grid, &Ngspice::new(&source)).unwrap();
+        let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
+        let cell = lib.cell("BUF").unwrap();
+        let cap = cell.pin("A").unwrap().capacitance.unwrap();
         assert!(
-            (actual - expected).abs() <= 0.1,
-            "{name}: {actual} vs single instance {expected} ps"
+            (cap - expected_cap).abs() < 0.001,
+            "{global}: {cap} vs {expected_cap} fF"
         );
+        let arc = &cell.pin("Y").unwrap().timing[0];
+        for (table, name) in [
+            (&arc.cell_rise, "d_r"),
+            (&arc.cell_fall, "d_f"),
+            (&arc.rise_transition, "s_r"),
+            (&arc.fall_transition, "s_f"),
+        ] {
+            let actual = value(table, 4.0, 4.0);
+            let expected = ps(&log, name);
+            assert!(
+                (actual - expected).abs() <= 0.1,
+                "{global} {name}: {actual} vs single instance {expected} ps"
+            );
+        }
     }
 }
 

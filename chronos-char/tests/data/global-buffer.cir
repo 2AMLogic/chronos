@@ -2,14 +2,15 @@ single instance of the global-substrate buffer: 4 ps slew, 4 fF load
 .include global-buffer.sp
 .temp 25
 .options reltol=1e-5
-Vdd vdd 0 1.2
+Vdd probe_vdd 0 1.2
 * A 5 ps full-swing ramp has a 4 ps 10-90 % transition.
-Vin in 0 PWL(0 0 10p 0 15p 1.2 600p 1.2 605p 0)
-Xcell in out vdd 0 BUF
-Cload out 0 4f
-.meas tran d_r TRIG v(in) VAL=0.6 RISE=1 TARG v(out) VAL=0.6 RISE=1
-.meas tran s_r TRIG v(out) VAL=0.12 RISE=1 TARG v(out) VAL=1.08 RISE=1
-.meas tran d_f TRIG v(in) VAL=0.6 FALL=1 TARG v(out) VAL=0.6 FALL=1
-.meas tran s_f TRIG v(out) VAL=1.08 FALL=1 TARG v(out) VAL=0.12 FALL=1
+Vin probe_input 0 PWL(0 0 10p 0 15p 1.2 600p 1.2 605p 0)
+Xcell probe_input probe_output probe_spare probe_vdd 0 BUF
+Cload probe_output 0 4f
+.meas tran d_r TRIG v(probe_input) VAL=0.6 RISE=1 TARG v(probe_output) VAL=0.6 RISE=1
+.meas tran s_r TRIG v(probe_output) VAL=0.12 RISE=1 TARG v(probe_output) VAL=1.08 RISE=1
+.meas tran d_f TRIG v(probe_input) VAL=0.6 FALL=1 TARG v(probe_output) VAL=0.6 FALL=1
+.meas tran s_f TRIG v(probe_output) VAL=1.08 FALL=1 TARG v(probe_output) VAL=0.12 FALL=1
+.meas tran q_r INTEG i(Vin) FROM=0 TO=515p
 .tran 0.05p 1200p 0 0.05p
 .end

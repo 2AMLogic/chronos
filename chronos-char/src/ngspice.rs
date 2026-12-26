@@ -13,7 +13,8 @@ use std::process::{Command, Output, Stdio};
 
 /// The ngspice backend. Use only trusted SPICE input, including any files
 /// referenced by `.include`. Subcircuit terminals are in Liberty pin order
-/// followed by supply and ground. Runs one process per stimulus, one at a time.
+/// followed by supply and ground. Each transient runs separately after a
+/// listing-only invocation for the group of stimuli.
 pub struct Ngspice<'a> {
     /// Model and subcircuit definitions, without a title, analyses or `.end`.
     pub source: &'a str,
@@ -32,7 +33,7 @@ impl<'a> Ngspice<'a> {
         }
     }
 
-    fn deck(&self, cell: &Cell, corner: Corner, p: &Stimulus) -> String {
+    fn deck_body(&self, cell: &Cell, corner: Corner, p: &Stimulus, prefix: &str) -> String {
         // Start at the DC operating point, with a short flat lead-in.
         let start = 10.0;
         let end = start + p.ramp_ps;
@@ -43,50 +44,88 @@ impl<'a> Ngspice<'a> {
         } else {
             (corner.voltage, 0.0)
         };
+        let supply = format!("{prefix}supply");
+        let input = format!("{prefix}in");
+        let output = format!("{prefix}out");
         let mut deck = format!(
-            "chronos combinational characterization\n{}\n.temp {}\n.options reltol=1e-5\nVdd supply 0 {}\n",
+            "chronos combinational characterization\n{}\n.temp {}\n.options reltol=1e-5\nV{prefix}dd {supply} 0 {}\n",
             self.source, corner.temperature, corner.voltage
         );
         writeln!(
             deck,
-            "Vin in 0 PWL(0 {before} {start}p {before} {end}p {after})"
+            "V{input} {input} 0 PWL(0 {before} {start}p {before} {end}p {after})"
         )
         .unwrap();
         if p.load_ff > 0.0 {
-            writeln!(deck, "Cload out 0 {}f", p.load_ff).unwrap();
+            writeln!(deck, "C{prefix}load {output} 0 {}f", p.load_ff).unwrap();
         }
-        deck.push_str("Xcell");
+        write!(deck, "X{prefix}cell").unwrap();
         for (j, pin) in cell.pins.iter().enumerate() {
             if pin.name == p.input {
-                deck.push_str(" in");
+                write!(deck, " {input}").unwrap();
             } else if pin.name == p.output {
-                deck.push_str(" out");
+                write!(deck, " {output}").unwrap();
             } else if pin.direction == Direction::Output {
-                write!(deck, " unused{j}").unwrap();
+                write!(deck, " {prefix}unused{j}").unwrap();
             } else if p.high.contains(&pin.name.as_str()) {
-                deck.push_str(" supply");
+                write!(deck, " {supply}").unwrap();
             } else {
                 deck.push_str(" 0");
             }
         }
-        writeln!(deck, " supply 0 {}", cell.name).unwrap();
+        writeln!(deck, " {supply} 0 {}", cell.name).unwrap();
         let edge = p.output_edge;
         writeln!(
             deck,
-            ".meas tran delay TRIG v(in) VAL={} {}=1 TARG v(out) VAL={} {edge}=1",
+            ".meas tran delay TRIG v({input}) VAL={} {}=1 TARG v({output}) VAL={} {edge}=1",
             p.input_v, p.input_edge, p.output_v
         )
         .unwrap();
         writeln!(
             deck,
-            ".meas tran slew TRIG v(out) VAL={} {edge}=1 TARG v(out) VAL={} {edge}=1",
+            ".meas tran slew TRIG v({output}) VAL={} {edge}=1 TARG v({output}) VAL={} {edge}=1",
             p.slew_from_v, p.slew_to_v
         )
         .unwrap();
-        writeln!(deck, ".meas tran charge INTEG i(Vin) FROM=0 TO={until}p").unwrap();
-        writeln!(deck, ".tran {step}p {until}p 0 {step}p\n.end").unwrap();
+        writeln!(
+            deck,
+            ".meas tran charge INTEG i(V{input}) FROM=0 TO={until}p"
+        )
+        .unwrap();
+        writeln!(deck, ".tran {step}p {until}p 0 {step}p").unwrap();
         deck
     }
+
+    // Ask ngspice to read the same cell and includes as the transient decks.
+    // Its deck listing joins continuation lines and includes nested model files.
+    // Looking for an unused prefix also keeps generated instance and device
+    // names clear of the model, without a second implementation of SPICE syntax.
+    fn testbench_prefix(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        point: &Stimulus,
+    ) -> Result<String, Error> {
+        let mut probe = self.deck_body(cell, corner, point, "probe_");
+        probe.push_str(".control\nlisting deck\nquit\n.endc\n.end\n");
+        let output = run(&probe).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
+        let log = simulator_log(&output)?;
+        unused_prefix(&log)
+    }
+}
+
+fn unused_prefix(listing: &str) -> Result<String, Error> {
+    if !listing.lines().any(|line| line == ".end") {
+        return Err(Error::Simulation(
+            "ngspice did not return a complete model listing".into(),
+        ));
+    }
+    let listing = listing.to_ascii_lowercase();
+    let mut prefix = String::from("chronos_");
+    while listing.contains(&prefix) {
+        prefix.push('_');
+    }
+    Ok(prefix)
 }
 
 impl Simulator for Ngspice<'_> {
@@ -116,12 +155,17 @@ impl Simulator for Ngspice<'_> {
                 "ngspice transient step or settling time".into(),
             ));
         }
+        let Some(first) = points.first() else {
+            return Ok(Vec::new());
+        };
+        let prefix = self.testbench_prefix(cell, corner, first)?;
         points
             .iter()
             .map(|p| {
-                let deck = self.deck(cell, corner, p);
+                let mut deck = self.deck_body(cell, corner, p, &prefix);
+                deck.push_str(".end\n");
                 let output = run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
-                let log = measurement_log(&output)?;
+                let log = simulator_log(&output)?;
                 let read = |key| {
                     measurement(&log, key).ok_or_else(|| {
                         Error::Measurement(format!("{} {p:?}: missing or invalid {key}", cell.name))
@@ -157,7 +201,7 @@ fn run(deck: &str) -> std::io::Result<Output> {
     })
 }
 
-fn measurement_log(output: &Output) -> Result<Cow<'_, str>, Error> {
+fn simulator_log(output: &Output) -> Result<Cow<'_, str>, Error> {
     let log = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     // An ignored definition can also be a dependency of the cell being measured.
@@ -197,6 +241,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn testbench_names_require_a_complete_listing_and_an_unused_prefix() {
+        let definitions = ".global ChRoNoS_In\n+ CHRONOS__unused2\n";
+        assert!(matches!(
+            unused_prefix(definitions),
+            Err(Error::Simulation(_))
+        ));
+        let prefix = unused_prefix(&format!("{definitions}.end\n")).unwrap();
+        assert!(!definitions
+            .to_ascii_lowercase()
+            .contains(&prefix.to_ascii_lowercase()));
+    }
+
+    #[test]
     fn ignored_definition_invalidates_successful_measurements() {
         let output = Output {
             status: Default::default(),
@@ -204,7 +261,7 @@ mod tests {
             stderr: b"Warning: redefinition of .subckt buf, ignored\n".to_vec(),
         };
         assert!(
-            matches!(measurement_log(&output), Err(Error::AmbiguousSubcircuit(name)) if name == "buf")
+            matches!(simulator_log(&output), Err(Error::AmbiguousSubcircuit(name)) if name == "buf")
         );
     }
 }

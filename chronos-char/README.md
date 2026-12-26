@@ -40,11 +40,13 @@ be positive. Loads can start at zero.
   their own internal circuits. The models determine the process corner.
 - The Rust API takes a `Sweep` and a `Simulator`. `Ngspice::new` takes
   definitions as text, which can include `.include` directives. Relative
-  paths start in the caller's working directory. It runs `ngspice -n -b`
-  once per stimulus, one process at a time, with a single instance of
-  the cell. Nodes that a model shares between instances, such as
-  `.global` ones, therefore cannot couple two measurements. The cost is
-  that each process reads the model files again.
+  paths start in the caller's working directory. For each sensitizing state,
+  the backend first asks ngspice to list the deck with its includes expanded.
+  It chooses a prefix absent from that listing for the testbench nodes and
+  devices, so model globals stay separate from the input, supply, observed
+  output and spare outputs. Each stimulus then runs in its own `ngspice -n -b`
+  process with one instance of the cell. The processes run sequentially and
+  each reads the model files again.
 
 ## What the measurements mean
 
