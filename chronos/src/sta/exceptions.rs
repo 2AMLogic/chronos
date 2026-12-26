@@ -422,25 +422,19 @@ impl Exceptions {
             })
             .map(|entry| 1 << entry.offset)
             .fold(0, |tag, bit| tag | bit);
-        self.advance(netlist, tag, vertex, origin.pin, origin.edge)
+        self.advance(tag, vertex, origin.edge)
     }
 
     /// The state of the exceptions along a path in the state `tag` that
-    /// reaches the vertex `vertex` with the edge `edge`.
-    pub(super) fn advance(
-        &self,
-        netlist: &Netlist<'_>,
-        tag: Tag,
-        vertex: usize,
-        terminal: Terminal,
-        edge: Transition,
-    ) -> Tag {
+    /// reaches the vertex `vertex` with the edge `edge`. Only the edge is
+    /// matched here: the `-through` stages its pin matches are
+    /// [`stages`](Self::stages).
+    pub(super) fn advance(&self, tag: Tag, vertex: usize, edge: Transition) -> Tag {
         self.stages[vertex]
             .iter()
             .filter(|&&(index, stage)| {
                 let entry = &self.entries[index];
-                entry.progress(tag) == Some(stage)
-                    && matches_stage(netlist, &entry.path.through[stage], terminal, edge)
+                entry.progress(tag) == Some(stage) && edge_matches(&entry.path.through[stage], edge)
             })
             .fold(tag, |tag, &(index, stage)| {
                 let entry = &self.entries[index];

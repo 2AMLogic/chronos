@@ -3286,13 +3286,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         };
         if let ArrivalTag::Data { selectors, .. } = &mut tag {
             let v = edge.to.0;
-            *selectors = self.exceptions.advance(
-                self.netlist,
-                *selectors,
-                v,
-                self.graph.vertices[v].terminal,
-                to,
-            );
+            *selectors = self.exceptions.advance(*selectors, v, to);
         }
         Some(tag)
     }
