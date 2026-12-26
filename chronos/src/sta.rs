@@ -777,22 +777,142 @@ pub fn analyze_with_options(
     options: &AnalysisOptions,
 ) -> Result<TimingResult, StaError> {
     let graph = build(netlist)?;
-    Analyzer::new(netlist, &graph, constraints, spef, options)?.run()
+    analyze_with_graph(netlist, &graph, constraints, spef, options)
+}
+
+/// [`analyze_with_options`] on `graph`, the timing graph [`build`] has already
+/// made of `netlist`, so that a caller that holds the graph need not make it
+/// again.
+///
+/// # Errors
+///
+/// Returns the errors of [`analyze_with_options`] and none of [`build`]: the
+/// graph is the caller's.
+pub(crate) fn analyze_with_graph<'a, 'lib>(
+    netlist: &'a Netlist<'lib>,
+    graph: &'a TimingGraph<'lib>,
+    constraints: &'a TimingConstraints,
+    spef: Option<&'a Spef>,
+    options: &AnalysisOptions,
+) -> Result<TimingResult, StaError> {
+    Analyzer::new(netlist, graph, constraints, spef, options)?.run()
 }
 
 /// Analyzes the timing of `netlist` as [`analyze_with_options`] does, and also
 /// states the arrival and the slew of every edge at every vertex under each
 /// analysis, as [`TimingDetail`] holds them.
 ///
-/// A timing report states the worst path to an endpoint alone. A model of a
-/// block built from its analysis, such as
-/// [`timing_model::extract`](crate::timing_model::extract), also needs the
-/// arrival of the other edge at a pin, and the load of a net bit no reported
-/// path drives: those are here.
+/// A timing report states the worst path to an endpoint alone, and only for
+/// the endpoints a path reaches. The detail also states what reaches every
+/// port bit and instance pin, on each edge and under each analysis, whether
+/// or not a reported path passes through it: [`VertexTiming::data`] for the
+/// data arrivals and [`VertexTiming::clock`] for those of a clock network,
+/// with [`None`] where nothing reaches an edge. The load of every net bit,
+/// those no reported path drives included, is in [`TimingDetail::nets`], as
+/// it is in [`TimingResult::loads`].
 ///
 /// # Errors
 ///
 /// Returns the errors of [`analyze_with_options`].
+///
+/// # Examples
+///
+/// ```
+/// use chronos::liberty::{parse as parse_library, Library};
+/// use chronos::netlist::{link, parse};
+/// use chronos::sta::{
+///     analyze, analyze_detailed, AnalysisOptions, Clock, ClockPropagation, EdgeArrival,
+///     InputConstraint, InputReference, OutputConstraint, TimingConstraints,
+/// };
+///
+/// let library_src = r#"
+///   library (demo) {
+///     time_unit : "1ps"; capacitive_load_unit (1, ff); voltage_unit : "1V";
+///     current_unit : "1mA"; pulling_resistance_unit (1, kohm); leakage_power_unit : "1nW";
+///     lu_table_template (t) {
+///       variable_1 : input_net_transition;
+///       index_1 ( "5.0, 50.0" );
+///     }
+///     cell (INV) {
+///       pin (A) { direction : input; capacitance : 2.0; }
+///       pin (ZN) {
+///         direction : output;
+///         timing () {
+///           related_pin : "A"; timing_sense : negative_unate;
+///           cell_rise (t) { values ( "22.0, 40.0" ); }
+///           cell_fall (t) { values ( "16.5, 30.0" ); }
+///           rise_transition (t) { values ( "11.0, 20.0" ); }
+///           fall_transition (t) { values ( "11.0, 20.0" ); }
+///         }
+///       }
+///     }
+///   }
+/// "#;
+/// let library = Library::from_ast(&parse_library(library_src)?)?;
+/// let netlist_src =
+///     "module top (a, b);\n  input a;\n  output b;\n  INV u1 (.A(a), .ZN(b));\nendmodule\n";
+/// let netlist = link(&parse(netlist_src)?.modules[0], &library)?;
+///
+/// let constraints = TimingConstraints {
+///     clocks: [(
+///         "vclk".to_owned(),
+///         Clock {
+///             period: 100.0,
+///             waveform: vec![0.0, 50.0],
+///             propagation: ClockPropagation::Ideal,
+///             sources: Vec::new(),
+///         },
+///     )].into(),
+///     inputs: [(
+///         "a".to_owned(),
+///         InputConstraint {
+///             arrival_min: 10.0,
+///             arrival_max: 10.0,
+///             transition_rise: 10.0,
+///             transition_fall: 10.0,
+///             reference: InputReference::Unclocked,
+///         },
+///     )].into(),
+///     outputs: [(
+///         "b".to_owned(),
+///         OutputConstraint {
+///             clock: "vclk".to_owned(),
+///             delay_min: 1.0,
+///             delay_max: 5.0,
+///             pin_load: 3.0,
+///         },
+///     )].into(),
+///     wire_caps: Default::default(),
+///     exceptions: Vec::new(),
+/// };
+/// let detail = analyze_detailed(&netlist, &constraints, None, &AnalysisOptions::default())?;
+///
+/// // The analysis is the one `analyze` returns, and the loads are its own.
+/// assert_eq!(detail.result, analyze(&netlist, &constraints)?);
+/// assert_eq!(detail.nets, detail.result.loads);
+/// // The input loads its driver with u1/A, and the output with its pin load.
+/// assert_eq!(detail.nets.iter().map(|net| net.cap_ff).collect::<Vec<_>>(), [2.0, 3.0]);
+///
+/// // What reaches every vertex, in the order of the graph's vertices: the
+/// // arrival and the slew of each edge under each analysis.
+/// let at = |pin: &str| {
+///     detail
+///         .vertices
+///         .iter()
+///         .find(|vertex| netlist.report_name(vertex.terminal) == pin)
+///         .expect("a pin of the netlist")
+/// };
+/// let arrival = |time: f64, slew: f64| Some(EdgeArrival { time, slew });
+/// assert_eq!(at("a").data.max.rise, arrival(10.0, 10.0));
+/// assert_eq!(at("a").data.min.fall, arrival(10.0, 10.0));
+/// // The latest path to b rises at 34 ps behind a transition of 12 ps. The
+/// // falling edge reaches b too, at 28 ps: it is no reported path.
+/// assert_eq!(at("u1/ZN").data.max.rise, arrival(34.0, 12.0));
+/// assert_eq!(at("b").data.max.fall, arrival(28.0, 12.0));
+/// // The clock is virtual: no clock network reaches a pin.
+/// assert_eq!(at("b").clock.max.rise, None);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn analyze_detailed(
     netlist: &Netlist<'_>,
     constraints: &TimingConstraints,

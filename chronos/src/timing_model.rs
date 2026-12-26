@@ -226,7 +226,7 @@ use crate::netlist::{NetId, Netlist, Terminal};
 use crate::spef::Spef;
 use crate::sta::{
     self, Analysis, AnalysisOptions, Analyzer, ClockPropagation, DataSource, EdgeArrival, StaError,
-    TimingConstraints, TimingDetail, Transition,
+    TimingConstraints, TimingResult, Transition,
 };
 
 /// The axes of the tables of a model: the input slews and the output loads
@@ -1141,13 +1141,14 @@ impl<'a, 'lib> Block<'a, 'lib> {
         constraints
     }
 
-    /// Times the block under its reference constraints for the summary.
-    fn run(&self, constraints: &TimingConstraints) -> Result<TimingDetail, ModelError> {
+    /// Times the block under its reference constraints, for its hidden
+    /// checks and the loads of its summary, on the graph of the block.
+    fn run(&self, constraints: &TimingConstraints) -> Result<TimingResult, ModelError> {
         let options = AnalysisOptions {
             slew_thresholds: self.library.slew_thresholds,
             ..AnalysisOptions::default()
         };
-        sta::analyze_detailed(self.netlist, constraints, self.spef, &options)
+        sta::analyze_with_graph(self.netlist, &self.graph, constraints, self.spef, &options)
             .map_err(ModelError::Analysis)
     }
 
@@ -1222,10 +1223,10 @@ impl<'a, 'lib> Block<'a, 'lib> {
     /// The hidden checks of the reference analysis: the worst path of each
     /// analysis to every register data pin a path reaches. A clock that
     /// reaches an output port is refused.
-    fn hidden_checks(&self, timing: &TimingDetail) -> Result<Vec<HiddenCheck>, ModelError> {
+    fn hidden_checks(&self, timing: &TimingResult) -> Result<Vec<HiddenCheck>, ModelError> {
         let mut hidden = Vec::new();
         let clock_port = self.clock_input.map(|i| self.inputs[i].name.as_str());
-        for path in &timing.result.paths {
+        for path in &timing.paths {
             let Some((_, check)) = self.register_pin(&path.endpoint, path.analysis) else {
                 if clock_port == Some(path.startpoint.as_str()) {
                     return Err(ModelError::ClockPathToOutput {
@@ -1441,7 +1442,7 @@ impl<'a, 'lib> Block<'a, 'lib> {
         &self,
         analysis: Analysis,
         tables: &Tables,
-        timing: &TimingDetail,
+        timing: &TimingResult,
         grid: &Grid,
     ) -> String {
         let cell = &self.netlist.module;
@@ -1508,7 +1509,7 @@ impl<'a, 'lib> Block<'a, 'lib> {
             out.push_str(&format!(
                 "    pin ({}) {{\n      direction : input;\n      capacitance : {};\n",
                 input.name,
-                number(timing.nets[input.net.0].cap_ff)
+                number(timing.loads[input.net.0].cap_ff)
             ));
             if input.name == clock_pin && !self.registers.is_empty() {
                 out.push_str("      clock : true;\n");
@@ -1593,7 +1594,7 @@ impl<'a, 'lib> Block<'a, 'lib> {
     /// The summary of the model.
     fn summary(
         &self,
-        timing: &TimingDetail,
+        timing: &TimingResult,
         hidden: Vec<HiddenCheck>,
         views: &[MacroView; 2],
         grid: &Grid,
@@ -1649,7 +1650,7 @@ impl<'a, 'lib> Block<'a, 'lib> {
                 .enumerate()
                 .map(|(ai, input)| InputModel {
                     name: input.name.clone(),
-                    capacitance_ff: timing.nets[input.net.0].cap_ff,
+                    capacitance_ff: timing.loads[input.net.0].cap_ff,
                     clock: is_clock(&input.name),
                     checks: checks(&input.name),
                     combinational_outputs: self
