@@ -26,6 +26,9 @@
 //! step response and back.
 //! [`sdf`] writes the delays and the checks an analysis states as an SDF 3.0
 //! file, for back-annotation.
+//! [`timing_model`] writes a block as a black-box Liberty cell: two NLDM
+//! views, one per analysis, and a JSON summary of the checks the model
+//! hides, extracted by timing the block itself.
 
 mod cursor;
 
@@ -37,3 +40,4 @@ pub mod sdc;
 pub mod sdf;
 pub mod spef;
 pub mod sta;
+pub mod timing_model;

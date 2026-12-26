@@ -749,8 +749,104 @@ pub fn analyze_with_options(
     spef: Option<&Spef>,
     options: &AnalysisOptions,
 ) -> Result<TimingResult, StaError> {
+    analyze_detailed(netlist, constraints, spef, options).map(|detailed| detailed.result)
+}
+
+/// Analyzes the timing of `netlist` as [`analyze_with_options`] does, and also
+/// states what that function keeps to itself: the load of every net bit, and
+/// the arrival and the slew of every edge at every vertex under each
+/// analysis, as [`TimingDetail`] holds them.
+///
+/// A timing report states the worst path to an endpoint alone. A model of a
+/// block built from its analysis, such as
+/// [`timing_model::extract`](crate::timing_model::extract), also needs the
+/// arrival of the other edge at a pin, and the load of a net bit no reported
+/// path drives: those are here.
+///
+/// # Errors
+///
+/// Returns the errors of [`analyze_with_options`].
+pub fn analyze_detailed(
+    netlist: &Netlist<'_>,
+    constraints: &TimingConstraints,
+    spef: Option<&Spef>,
+    options: &AnalysisOptions,
+) -> Result<TimingDetail, StaError> {
     let graph = build(netlist)?;
     Analyzer::new(netlist, &graph, constraints, spef, options)?.run()
+}
+
+/// What [`analyze_detailed`] states: the result of the analysis, the load of
+/// every net bit, and what reaches every vertex.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimingDetail {
+    /// The analysis, as [`analyze_with_options`] returns it.
+    pub result: TimingResult,
+    /// The load of each net bit, by [`NetId`].
+    pub nets: Vec<NetLoad>,
+    /// What reaches each vertex, in the order of [`TimingGraph::vertices`].
+    pub vertices: Vec<VertexTiming>,
+}
+
+/// The load on the driver of a net bit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NetLoad {
+    /// The Verilog spelling of the net bit.
+    pub name: String,
+    /// The total capacitance in fF of the net bit: its wire capacitance, the
+    /// capacitance of the pins that load it and the pin load of an output
+    /// port it reaches, as the [module documentation](self) describes.
+    pub cap_ff: f64,
+    /// The number of load terminals of the net bit, an output port included.
+    pub fanout: u32,
+}
+
+/// The arrival and the slew of one edge at one vertex.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EdgeArrival {
+    /// The arrival time in ps.
+    pub time: f64,
+    /// The slew in ps.
+    pub slew: f64,
+}
+
+/// The arrival of each edge at one vertex under one analysis: `None` where
+/// nothing reaches the edge.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct EdgeArrivals {
+    /// The rising edge.
+    pub rise: Option<EdgeArrival>,
+    /// The falling edge.
+    pub fall: Option<EdgeArrival>,
+}
+
+/// The arrivals of each analysis at one vertex.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct AnalysisArrivals {
+    /// Under `Min`.
+    pub min: EdgeArrivals,
+    /// Under `Max`.
+    pub max: EdgeArrivals,
+}
+
+/// What reaches one vertex: a port bit or an instance pin.
+///
+/// A vertex keeps the arrivals of the paths that have matched different sets
+/// of timing-exception selectors apart, and the arrivals of a clock apart
+/// from those of data. Here the paths that a clock launches are gathered
+/// under [`clock`](Self::clock), as the worst arrival of each edge under
+/// each analysis, and every other path under [`data`](Self::data): the
+/// earliest or latest time, and the smallest or largest slew, each taken on
+/// its own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VertexTiming {
+    /// The port bit or the pin.
+    pub terminal: Terminal,
+    /// The arrival of each data edge, under each analysis.
+    pub data: AnalysisArrivals,
+    /// The arrival of each edge of a clock that reaches the vertex, under
+    /// each analysis.
+    pub clock: AnalysisArrivals,
 }
 
 /// The timing constraints of a design. Construct them directly or use
@@ -1768,7 +1864,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         })
     }
 
-    fn run(mut self) -> Result<TimingResult, StaError> {
+    fn run(mut self) -> Result<TimingDetail, StaError> {
         self.check_numbers()?;
         let starts = self.starts()?;
         let endpoints = self.endpoints()?;
@@ -1812,11 +1908,81 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             })
             .collect();
         let annotations = self.annotations()?;
-        Ok(TimingResult {
-            paths,
-            unmatched,
-            annotations,
+        let (nets, vertices) = self.detail();
+        Ok(TimingDetail {
+            result: TimingResult {
+                paths,
+                unmatched,
+                annotations,
+            },
+            nets,
+            vertices,
         })
+    }
+
+    /// The load of every net bit and what reaches every vertex, once the
+    /// arrivals of both analyses are known: [`TimingDetail`] without its
+    /// result.
+    fn detail(&self) -> (Vec<NetLoad>, Vec<VertexTiming>) {
+        let nets = self
+            .netlist
+            .nets
+            .iter()
+            .zip(&self.caps)
+            .zip(&self.fanout)
+            .map(|((bit, &cap_ff), &fanout)| NetLoad {
+                name: bit.name.clone(),
+                cap_ff,
+                fanout,
+            })
+            .collect();
+        // The worse of two arrivals of one edge under one analysis: the
+        // worse time and the worse slew, each on its own.
+        let worse = |analysis: Analysis, kept: EdgeArrival, next: EdgeArrival| EdgeArrival {
+            time: analysis.worst(kept.time, next.time),
+            slew: analysis.worst(kept.slew, next.slew),
+        };
+        let gather = |analysis: Analysis, arrivals: &Arrivals, clock: bool| {
+            let mut edges: [Option<EdgeArrival>; 2] = [None; 2];
+            for (tag, slots) in &arrivals.states {
+                if tag.is_clock() != clock {
+                    continue;
+                }
+                for (kept, arrival) in edges.iter_mut().zip(slots) {
+                    let Some(arrival) = arrival else { continue };
+                    let next = EdgeArrival {
+                        time: arrival.time,
+                        slew: arrival.slew,
+                    };
+                    *kept = Some(match *kept {
+                        None => next,
+                        Some(kept) => worse(analysis, kept, next),
+                    });
+                }
+            }
+            EdgeArrivals {
+                rise: edges[0],
+                fall: edges[1],
+            }
+        };
+        let vertices = (0..self.graph.vertices.len())
+            .map(|v| {
+                let min = &self.arrivals[Analysis::Min.index()][v];
+                let max = &self.arrivals[Analysis::Max.index()][v];
+                VertexTiming {
+                    terminal: self.graph.vertices[v].terminal,
+                    data: AnalysisArrivals {
+                        min: gather(Analysis::Min, min, false),
+                        max: gather(Analysis::Max, max, false),
+                    },
+                    clock: AnalysisArrivals {
+                        min: gather(Analysis::Min, min, true),
+                        max: gather(Analysis::Max, max, true),
+                    },
+                }
+            })
+            .collect();
+        (nets, vertices)
     }
 
     /// What a back-annotation of the delays and the checks states, once the

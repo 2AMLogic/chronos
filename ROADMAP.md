@@ -142,6 +142,18 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
 
 Also true on `main`:
 
+- A black-box Liberty timing model of a block (#149).
+  [`chronos::timing_model`](chronos/src/timing_model.rs) times a linked
+  netlist under its SDC constraints and SPEF at a grid of input slews and
+  output loads and writes one NLDM library per analysis, with the block's
+  ports, their capacitances, combinational and clock-to-output arcs and
+  setup and hold constraints that carry the internal clock latency, plus a
+  JSON summary of the checks the model hides. The `chronos macro-model`
+  command writes the two views and the summary. A parent of two parallel
+  instances agrees with the flat netlist within 0.01 ps on every grid point
+  of the three fixtures it is tested on; the bounds off the grid and under
+  unequal slews are in [`fixtures/README.md`](fixtures/README.md#black-box-models).
+  The binary and the JSON are narrow to this feature: open question 3 stands.
 - The licence gate (cargo-deny, copyleft-notice scan, spec-route path check)
   runs in CI (#1, #11). No specification has been written under the spec
   route: [`docs/specs/`](docs/specs/README.md) holds only its README.

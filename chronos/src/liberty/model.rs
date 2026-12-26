@@ -46,6 +46,9 @@ pub struct Library {
     /// The thresholds between which the library measures a transition, and
     /// its slew derate: as stated, else at the defaults of the format.
     pub slew_thresholds: SlewThresholds,
+    /// The thresholds between which the library measures a delay: as stated,
+    /// else at the defaults of the format.
+    pub delay_thresholds: DelayThresholds,
     /// The `cell` groups, in file order.
     pub cells: Vec<Cell>,
 }
@@ -183,6 +186,7 @@ impl Library {
             templates: templates.into_iter().map(|t| t.model).collect(),
             power_templates: power_templates.into_iter().map(|t| t.model).collect(),
             slew_thresholds: SlewThresholds::of(group)?,
+            delay_thresholds: DelayThresholds::of(group),
             cells,
         })
     }
@@ -314,6 +318,64 @@ impl SlewThresholds {
             upper_fall: fall.1,
             derate,
         })
+    }
+}
+
+/// The thresholds between which a library measures a delay: the four
+/// `*_threshold_pct_*` attributes of a `library` group, each at its default
+/// of 50 % where the group does not state it (Liberty Reference Manual
+/// R-2020.09, ch. 2, "library Group").
+///
+/// | Attribute | Default | Field |
+/// |---|---|---|
+/// | `input_threshold_pct_rise` | 50.0 | [`input_rise`](Self::input_rise) |
+/// | `input_threshold_pct_fall` | 50.0 | [`input_fall`](Self::input_fall) |
+/// | `output_threshold_pct_rise` | 50.0 | [`output_rise`](Self::output_rise) |
+/// | `output_threshold_pct_fall` | 50.0 | [`output_fall`](Self::output_fall) |
+///
+/// The analysis reads its delays as if every threshold were 50 %, whatever
+/// the library states. The model keeps them so that a library derived from
+/// this one can state them in turn, as a black-box model of a block does
+/// ([`crate::timing_model`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DelayThresholds {
+    /// `input_threshold_pct_rise`, in percent.
+    pub input_rise: f64,
+    /// `input_threshold_pct_fall`, in percent.
+    pub input_fall: f64,
+    /// `output_threshold_pct_rise`, in percent.
+    pub output_rise: f64,
+    /// `output_threshold_pct_fall`, in percent.
+    pub output_fall: f64,
+}
+
+impl Default for DelayThresholds {
+    /// The thresholds of a library that states none of them.
+    fn default() -> Self {
+        Self {
+            input_rise: 50.0,
+            input_fall: 50.0,
+            output_rise: 50.0,
+            output_fall: 50.0,
+        }
+    }
+}
+
+impl DelayThresholds {
+    /// The four delay attributes of a `library` group, each at its default
+    /// where the group does not state a number. An attribute the model cannot
+    /// read is left at its default too: the analysis takes no delay from it,
+    /// so a library that states it oddly still loads, as it did before the
+    /// model kept these thresholds.
+    fn of(library: &Group<'_>) -> Self {
+        let items = &library.items[..];
+        let threshold = |name| stated(items, name, 50.0).map_or(50.0, |(value, _)| value);
+        Self {
+            input_rise: threshold("input_threshold_pct_rise"),
+            input_fall: threshold("input_threshold_pct_fall"),
+            output_rise: threshold("output_threshold_pct_rise"),
+            output_fall: threshold("output_threshold_pct_fall"),
+        }
     }
 }
 
