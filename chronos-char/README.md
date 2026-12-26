@@ -104,8 +104,8 @@ one data input ([flops.lib](tests/data/flops.lib)). `clocked_on` names the
 clock, negated for a falling-edge flop (`CK'` or `!CK`), and `next_state`
 names the data. Every other pin is an output whose `function` is the state
 or its inverse (`IQ`, `IQN`, `!IQ`); each gets its own clock-to-output arc.
-Clear, preset, `clocked_on_also`, `latch` groups, further inputs and timing
-groups in the skeleton are refused.
+Clear, preset, `clocked_on_also`, `power_down_function`, `latch` groups,
+further inputs and timing groups in the skeleton are refused.
 
 Every capture deck gives the clock an initializing edge, a return to its
 inactive level, and a measured edge. The data holds one level until the
@@ -114,7 +114,10 @@ the library's input threshold. At each table point the settled margin is
 at least `settled_ps`. The deck allows room for two full ramps beyond the
 search limit so that even at the closest approach one data ramp finishes
 before the next starts. Both the settled reference and every trial use
-the same clock crossings and settled margin.
+the same clock crossings and settled margin. They also share one horizon,
+past the latest data ramp any of them can have, and each runs for
+`settle_ps` beyond it before the output level is read. A margin therefore
+does not change how long the output has to reach its rail.
 
 - **Clock-to-output delay and slew** over clock slew and output load: the
   data changes to the other level one settled margin before the measured edge
@@ -141,18 +144,21 @@ measured edge and the first data transition over the clock-to-output grid.
 supply at the rail opposite to its start. For a settled clock-to-output
 delay `d`, the largest passing delay is `d + degradation × abs(d)`. This
 also covers a negative delay when the output crosses its threshold before
-the clock crosses its own. A setup trial leaves the data in place long
+the clock crosses its own. A delay or final voltage that is not finite is a
+measurement error, while a missing crossing is a failed capture. A setup trial leaves the data in place long
 after the edge to satisfy hold. A hold trial has the data settled well
 before the edge to satisfy setup. Neither search reads the other's result.
 
 **The search.** [`search::find`](src/search.rs) takes a closure from a
 margin to the verdict of its trial and knows nothing about circuits. It
-starts from a bracket of 0 to 32 ps, checks both ends, moves an end with
+starts from a bracket of 0 to 32 ps, tries both ends, moves an end with
 the wrong verdict outward in steps that double (32, 64, 128 …) up to
 `limit_ps`, and bisects what remains until the passing and failing margins
 lie within `resolution_ps`. The margin it returns passed the criterion, and
 a failing margin lies within the resolution below it, so the true threshold
-is at most one resolution below the result. The limit must stay below
+is at most one resolution below the result. A lower end that passes while
+the upper end fails, or a resolution finer than floating-point margins can
+be split, is an error. The limit must stay below
 `settled_ps` so that, in a hold trial, the first data transition precedes
 the second. A bracket with no passing or no failing margin up to the limit
 is `Error::NoBracket`, which names the cell, data pin, check, data edge and
@@ -224,7 +230,9 @@ pipeline, and every setup and hold value `chronos::sta` reports equals the
 library's table at the slews of its data and clock. A master slowed by a
 40 fF capacitor gives no passing setup margin up to the limit, and a clock
 delayed by eight inverters gives no failing one; both are `NoBracket`
-errors naming the point. The record for ngspice-47 on an Intel Xeon
+errors naming the point. With 112 and 116 fF loads, a further test checks
+both sides of a `DFF` hold margin against decks that all end at the same
+time. The record for ngspice-47 on an Intel Xeon
 Platinum 8488C (x86-64 Linux):
 
 | Cell | Constraint | Data edge | 8 ps slews | 32 ps slews |

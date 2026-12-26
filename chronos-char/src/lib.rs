@@ -132,8 +132,8 @@ pub struct Measurement {
 /// inactive level at `clock_at_ps[1]` in between. The data holds
 /// `data_high` until its first transition, changes at
 /// `data_at_ps[0]` and returns at `data_at_ps[1]`. Every clock ramp takes
-/// `clock_ramp_ps` and every data ramp `data_ramp_ps`. The run continues
-/// past the last data transition.
+/// `clock_ramp_ps` and every data ramp `data_ramp_ps`. The output is left to
+/// settle past `horizon_ps` before its final level is read.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Capture<'a> {
     pub clock: &'a str,
@@ -150,6 +150,10 @@ pub struct Capture<'a> {
     pub data_high: bool,
     /// The threshold crossings of the two data transitions, in time order.
     pub data_at_ps: [f64; 2],
+    /// A time by which every ramp has ended. The settled reference and all
+    /// trials of a table point share it, whatever margin they try, so that
+    /// each gives the output the same time after the measured edge.
+    pub horizon_ps: f64,
     /// Full rail-to-rail durations, in ps.
     pub clock_ramp_ps: f64,
     pub data_ramp_ps: f64,
@@ -172,7 +176,8 @@ pub struct Outcome {
     /// Time between the output slew thresholds, or `None` when either was
     /// never crossed.
     pub slew_ps: Option<f64>,
-    /// The output voltage at the end of the run, in volts.
+    /// The output voltage at the end of the run, in volts. It and any delay
+    /// must be finite, or characterization fails.
     pub final_v: f64,
     /// Signed integral of the clock source current around the measured edge,
     /// in femtocoulombs.

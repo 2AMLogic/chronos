@@ -10,7 +10,8 @@ use chronos_char::{
     characterize, characterize_with_report, Capture, Check, Corner, Error, Limits, Measurement,
     Outcome, SetupHold, Simulator, Stimulus, Sweep,
 };
-use std::cell::Cell as Count;
+use std::cell::{Cell as Count, RefCell};
+use std::collections::BTreeMap;
 
 const LIB: &str = r#"
 library (flops) {
@@ -95,6 +96,8 @@ struct Fake {
     /// Overrides every threshold when set.
     threshold: Option<f64>,
     calls: Count<usize>,
+    /// The time from the measured edge to the horizon, by table point.
+    horizons: RefCell<BTreeMap<String, f64>>,
 }
 
 impl Fake {
@@ -102,13 +105,14 @@ impl Fake {
         Self {
             threshold: None,
             calls: Count::new(0),
+            horizons: RefCell::default(),
         }
     }
 
     fn with(threshold: f64) -> Self {
         Self {
             threshold: Some(threshold),
-            calls: Count::new(0),
+            ..Self::new()
         }
     }
 
@@ -175,6 +179,16 @@ impl Simulator for Fake {
                     returned.1 < first.0 && first.1 < second.0,
                     "overlapping initialization or data ramps: {c:?}"
                 );
+                // Every capture of a table point is judged the same time
+                // after the measured edge, past its last data ramp.
+                let horizon = c.horizon_ps - c.clock_at_ps[2];
+                assert!(c.horizon_ps >= second.1, "horizon inside a ramp: {c:?}");
+                let point = format!(
+                    "{} {} {} {} {}",
+                    cell.name, c.output, c.clock_ramp_ps, c.data_ramp_ps, c.load_ff
+                );
+                let first_horizon = *self.horizons.borrow_mut().entry(point).or_insert(horizon);
+                assert!((horizon - first_horizon).abs() < 1e-9, "{c:?}");
                 let (check, edge, margin) = Self::trial(c);
                 let limit = self.threshold.unwrap_or_else(|| threshold(check, edge));
                 let pass = margin >= limit;
@@ -552,6 +566,13 @@ fn invalid_settings_and_skeletons_are_refused() {
     }
     let edits = [
         |lib: &str| {
+            lib.replacen(
+                "next_state : \"D\";",
+                "next_state : \"D\";\n            power_down_function : \"!VDD + VSS\";",
+                1,
+            )
+        },
+        |lib: &str| {
             lib.replace(
                 "clocked_on : \"CK'\";",
                 "clocked_on : \"CK'\";\n            clocked_on_also : \"CK\";",
@@ -590,5 +611,73 @@ fn invalid_settings_and_skeletons_are_refused() {
         assert_ne!(edited, LIB, "edit {i} changed nothing");
         let err = characterize(&edited, &SWEEP, &Fake::new());
         assert!(matches!(err, Err(Error::Invalid(_))), "edit {i}: {err:?}");
+    }
+}
+
+/// Captures correctly everywhere and settles in 20 ps from 16 ps of margin
+/// on. Below it, or in every capture, reports the given bad reading.
+struct Broken {
+    delay_ps: f64,
+    final_v: Option<f64>,
+    reference_too: bool,
+}
+
+impl Simulator for Broken {
+    fn simulate(&self, _: &Cell, _: Corner, _: &[Stimulus]) -> Result<Vec<Measurement>, Error> {
+        panic!("a flip-flop has no combinational stimuli")
+    }
+
+    fn capture(
+        &self,
+        _: &Cell,
+        corner: Corner,
+        captures: &[Capture],
+    ) -> Result<Vec<Outcome>, Error> {
+        Ok(captures
+            .iter()
+            .map(|c| {
+                let (_, _, margin) = Fake::trial(c);
+                let measured = c.clock_at_ps[2];
+                // A settled capture has both data edges far from the clock.
+                let settled = (measured - c.data_at_ps[0]) == (c.data_at_ps[1] - measured);
+                let bad = if settled {
+                    self.reference_too
+                } else {
+                    margin < 16.0
+                };
+                let rail = if c.output_edge == Rise {
+                    corner.voltage
+                } else {
+                    0.0
+                };
+                Outcome {
+                    delay_ps: Some(if bad { self.delay_ps } else { 20.0 }),
+                    slew_ps: Some(20.0),
+                    final_v: self.final_v.filter(|_| bad).unwrap_or(rail),
+                    clock_charge_fc: 1.0,
+                    data_charge_fc: 1.0,
+                }
+            })
+            .collect())
+    }
+}
+
+#[test]
+fn non_finite_readings_are_measurement_errors() {
+    for reference_too in [false, true] {
+        for (delay_ps, final_v) in [
+            (f64::NAN, None),
+            (f64::INFINITY, None),
+            (f64::NEG_INFINITY, None),
+            (20.0, Some(f64::NAN)),
+        ] {
+            let broken = Broken {
+                delay_ps,
+                final_v,
+                reference_too,
+            };
+            let err = characterize(LIB, &SWEEP, &broken).unwrap_err();
+            assert!(matches!(err, Error::Measurement(_)), "{err}");
+        }
     }
 }

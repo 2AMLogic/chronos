@@ -5,7 +5,7 @@
 mod common;
 
 use chronos::liberty::{parse, Library, Table, TimingArc, TimingType};
-use chronos::sta::Transition::Rise;
+use chronos::sta::Transition::{Fall, Rise};
 use chronos_char::{
     characterize_with_report, Check, Corner, Error, Limits, Ngspice, SetupHold, Sweep,
 };
@@ -114,8 +114,9 @@ fn deck(
     setup: bool,
     data_rises: bool,
     margin: f64,
-    clock_ramp: f64,
-    data_ramp: f64,
+    (clock_ramp, data_ramp): (f64, f64),
+    // The output load in fF and the run time past the last data ramp.
+    (load_ff, tail_ps): (f64, f64),
 ) -> String {
     let settled = 200.0;
     let (first, second) = if setup {
@@ -126,7 +127,7 @@ fn deck(
     // The constrained transition leaves the first level of the data.
     let first_rises = if setup { data_rises } else { !data_rises };
     let (d0, d1) = if first_rises { (0.0, 1.2) } else { (1.2, 0.0) };
-    let end = 1000.0 + data_ramp + 300.0;
+    let end = 1000.0 + data_ramp + tail_ps;
     let edge = |at: f64, from: f64, to: f64, ramp: f64| {
         format!("{}p {} {}p {}", at - ramp / 2.0, from, at + ramp / 2.0, to)
     };
@@ -163,7 +164,7 @@ Vdd v 0 1.2
 Vck ck 0 PWL(0 {inactive} {clock})
 Vd d 0 PWL(0 {d0} {data})
 {instance}
-Cload q 0 2f
+Cload q 0 {load_ff}f
 .tran 0.2p {end}p 0 0.2p
 .meas tran t_ck when v(ck)=0.6 {clock_edge}=2
 .meas tran t_q when v(q)=0.6 {output_edge}=1 from=450p
@@ -291,7 +292,13 @@ fn mos_flip_flops_capture_at_the_reported_margins() {
                     let (clock_ramp, data_ramp) = (ramp(slew), ramp(slew));
                     let stimulus = |margin: f64| {
                         deck(
-                            cell, rising, is_setup, data_rises, margin, clock_ramp, data_ramp,
+                            cell,
+                            rising,
+                            is_setup,
+                            data_rises,
+                            margin,
+                            (clock_ramp, data_ramp),
+                            (2.0, 300.0),
                         )
                     };
                     let q_high = if is_setup { data_rises } else { !data_rises };
@@ -350,6 +357,71 @@ fn mos_flip_flops_capture_at_the_reported_margins() {
     // The engine reads the library and checks a two-flop pipeline with it.
     common::pipeline(&lib, "DFF", true);
     common::pipeline(&lib, "DFFN", false);
+}
+
+// A heavy load leaves the output still climbing when a run ends. A hold trial
+// must be judged as late as its reference, however small its margin.
+#[test]
+fn loaded_output_hold_does_not_depend_on_the_margin() {
+    if !installed() {
+        return;
+    }
+    let sweep = Sweep {
+        loads_ff: &[112.0, 116.0],
+        ..SWEEP
+    };
+    // Long enough for the reference, and too short for a run that ended a
+    // small margin after the edge instead of a settled margin after it.
+    let simulator = Ngspice {
+        settle_ps: 400.0,
+        ..simulator()
+    };
+    // The DFF cell of the skeleton alone.
+    let skeleton = format!("{}}}", SKELETON.split("  cell (DFFN)").next().unwrap());
+    let (_, report) = characterize_with_report(&skeleton, &sweep, &simulator).unwrap();
+    eprintln!(
+        "{:?}",
+        report
+            .searches
+            .iter()
+            .map(|s| s.margin_ps)
+            .collect::<Vec<_>>()
+    );
+    let point = report
+        .searches
+        .iter()
+        .find(|s| {
+            s.cell == "DFF"
+                && s.check == Check::Hold
+                && s.edge == Fall
+                && s.clock_slew_ps == 8.0
+                && s.data_slew_ps == 8.0
+        })
+        .expect("the falling-data hold point");
+    // The hand-written decks end at the same time whatever the margin.
+    let stimulus = |margin: f64| {
+        run(&deck(
+            "DFF",
+            true,
+            false,
+            false,
+            margin,
+            (ramp(8.0), ramp(8.0)),
+            (112.0, 600.0),
+        ))
+    };
+    let settled = stimulus(200.0)
+        .delay_ps
+        .expect("the settled capture switches the output");
+    let resolution = SETTINGS.limits.resolution_ps;
+    let above = stimulus(point.margin_ps + resolution);
+    let below = stimulus(point.margin_ps - resolution);
+    eprintln!(
+        "{} ps: {above:?} {below:?}, settled {settled}",
+        point.margin_ps
+    );
+    assert!(passes(&above, true, settled), "{point:?}: {above:?}");
+    assert!(!passes(&below, true, settled), "{point:?}: {below:?}");
 }
 
 #[test]

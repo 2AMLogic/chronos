@@ -106,8 +106,7 @@ impl<'a> Ngspice<'a> {
     ) -> Result<String, Error> {
         let volts = corner.voltage;
         let [init, returned, measured] = c.clock_at_ps;
-        let end =
-            (c.data_at_ps[1] + c.data_ramp_ps).max(measured + c.clock_ramp_ps) + self.settle_ps;
+        let end = c.horizon_ps + self.settle_ps;
         let step = self
             .step_ps
             .min(c.clock_ramp_ps / 100.0)

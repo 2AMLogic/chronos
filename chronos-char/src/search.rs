@@ -3,7 +3,7 @@
 //! The caller supplies a trial: a function of one margin that measures
 //! something and returns whether the criterion passes there. The search
 //! assumes that every margin at or above an unknown threshold passes and
-//! every margin below it fails. It checks both ends of a starting bracket.
+//! every margin below it fails. It first tries both ends of a starting bracket.
 //! An end with the wrong verdict moves outward in steps that double until
 //! the verdict turns, and never beyond a limit. It then bisects the bracket
 //! until its ends lie within a resolution. The margin it returns passed the
@@ -103,6 +103,22 @@ pub enum SearchError<E> {
         /// The limit that was reached.
         limit_ps: f64,
     },
+    /// The lower end of the bracket passed and the upper end failed, so the
+    /// criterion is not monotone and has no least passing margin to find.
+    NotMonotone {
+        /// The lower margin, which passed.
+        passing_ps: f64,
+        /// The higher margin, which failed.
+        failing_ps: f64,
+    },
+    /// The bracket narrowed to adjacent floating-point margins that are still
+    /// farther apart than the requested resolution.
+    Unresolvable {
+        /// The passing end.
+        passing_ps: f64,
+        /// The failing end.
+        failing_ps: f64,
+    },
     /// The trial itself failed.
     Trial(E),
 }
@@ -113,6 +129,20 @@ impl<E: fmt::Display> fmt::Display for SearchError<E> {
             Self::InvalidLimits => f.write_str("invalid search limits"),
             Self::NoFail { limit_ps } => write!(f, "every margin down to -{limit_ps} ps passed"),
             Self::NoPass { limit_ps } => write!(f, "no margin up to {limit_ps} ps passed"),
+            Self::NotMonotone {
+                passing_ps,
+                failing_ps,
+            } => write!(
+                f,
+                "margin {passing_ps} ps passed but the larger margin {failing_ps} ps failed"
+            ),
+            Self::Unresolvable {
+                passing_ps,
+                failing_ps,
+            } => write!(
+                f,
+                "no margin lies between {failing_ps} and {passing_ps} ps to reach the resolution"
+            ),
             Self::Trial(e) => write!(f, "trial failed: {e}"),
         }
     }
@@ -136,7 +166,11 @@ impl<E> From<E> for SearchError<E> {
 /// Returns [`SearchError::InvalidLimits`] before any trial if the settings
 /// violate [`Limits`]. Returns [`SearchError::NoFail`] when every margin down
 /// to the limit passes, [`SearchError::NoPass`] when none up to the limit
-/// passes, and the trial's own error when one fails.
+/// passes, and the trial's own error when one fails. Both ends of the bracket
+/// are tried before either moves. Returns [`SearchError::NotMonotone`] when
+/// the lower end passes and the upper end fails, and
+/// [`SearchError::Unresolvable`] when the resolution is finer than the spacing
+/// of floating-point margins at the threshold.
 pub fn find<E>(
     limits: &Limits,
     mut trial: impl FnMut(f64) -> Result<bool, E>,
@@ -150,46 +184,61 @@ pub fn find<E>(
         trials += 1;
         trial(margin).map_err(SearchError::Trial)
     };
-    let mut passing = high;
-    let mut failing;
-    // The lower end passes: the threshold lies below the bracket, so walk
-    // down in doubling steps until the criterion fails.
-    let mut probe = low;
-    let mut step = high - low;
-    let mut known = false;
-    while run(probe)? {
-        if probe <= -limits.limit_ps {
-            return Err(SearchError::NoFail {
-                limit_ps: limits.limit_ps,
-            });
-        }
-        passing = probe;
-        known = true;
-        probe = (probe - step).max(-limits.limit_ps);
-        step *= 2.0;
+    let low_passes = run(low)?;
+    let high_passes = run(high)?;
+    if low_passes && !high_passes {
+        return Err(SearchError::NotMonotone {
+            passing_ps: low,
+            failing_ps: high,
+        });
     }
-    failing = probe;
-    // Otherwise the upper end has to pass. When it fails, walk up the same
-    // way until the criterion passes.
-    if !known {
-        let mut probe = high;
-        while !run(probe)? {
-            if probe >= limits.limit_ps {
+    let (mut passing, mut failing) = (high, low);
+    let mut step = high - low;
+    if low_passes {
+        // The threshold lies below the bracket: walk down in doubling steps
+        // until the criterion fails.
+        passing = low;
+        loop {
+            if passing <= -limits.limit_ps {
+                return Err(SearchError::NoFail {
+                    limit_ps: limits.limit_ps,
+                });
+            }
+            let probe = (passing - step).max(-limits.limit_ps);
+            step *= 2.0;
+            if !run(probe)? {
+                failing = probe;
+                break;
+            }
+            passing = probe;
+        }
+    } else if !high_passes {
+        // The threshold lies above the bracket: walk up the same way.
+        failing = high;
+        loop {
+            if failing >= limits.limit_ps {
                 return Err(SearchError::NoPass {
                     limit_ps: limits.limit_ps,
                 });
             }
-            failing = probe;
-            probe = (probe + step).min(limits.limit_ps);
+            let probe = (failing + step).min(limits.limit_ps);
             step *= 2.0;
+            if run(probe)? {
+                passing = probe;
+                break;
+            }
+            failing = probe;
         }
-        passing = probe;
     }
     while passing - failing > limits.resolution_ps {
-        let mid = (passing + failing) / 2.0;
+        // Halve before adding so that large margins cannot overflow.
+        let mid = passing / 2.0 + failing / 2.0;
         // Adjacent floating-point margins cannot be split further.
         if !(failing < mid && mid < passing) {
-            break;
+            return Err(SearchError::Unresolvable {
+                passing_ps: passing,
+                failing_ps: failing,
+            });
         }
         if run(mid)? {
             passing = mid;
@@ -325,7 +374,7 @@ mod tests {
             tried.push(m);
             Ok::<_, ()>(true)
         });
-        assert_eq!(tried, [0.0, -32.0, -96.0, -224.0, -250.0]);
+        assert_eq!(tried, [0.0, 32.0, -32.0, -96.0, -224.0, -250.0]);
     }
 
     #[test]
@@ -335,8 +384,58 @@ mod tests {
     }
 
     #[test]
+    fn both_bracket_ends_are_tried_before_widening() {
+        // The threshold lies below the bracket, so the lower end passes.
+        // An error at the upper end still has to surface.
+        let result = find(&LIMITS, |m| {
+            if m == 32.0 {
+                Err("boom")
+            } else {
+                Ok(m >= -5.0)
+            }
+        });
+        assert_eq!(result, Err(SearchError::Trial("boom")));
+        assert_eq!(
+            find(&LIMITS, |m| Ok::<_, ()>(m < 16.0)),
+            Err(SearchError::NotMonotone {
+                passing_ps: 0.0,
+                failing_ps: 32.0
+            })
+        );
+    }
+
+    #[test]
+    fn a_resolution_finer_than_the_float_spacing_is_an_error() {
+        let limits = Limits {
+            resolution_ps: 1e-16,
+            ..LIMITS
+        };
+        match find(&limits, threshold(20.0)) {
+            Err(SearchError::Unresolvable {
+                passing_ps,
+                failing_ps,
+            }) => {
+                assert_eq!(passing_ps, 20.0);
+                assert!(failing_ps < 20.0 && passing_ps - failing_ps > 1e-16);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn huge_limits_do_not_overflow_the_midpoint() {
+        let limits = Limits {
+            bracket_ps: [-f64::MAX, f64::MAX],
+            limit_ps: f64::MAX,
+            resolution_ps: f64::MAX / 8.0,
+        };
+        let found = find(&limits, threshold(f64::MAX / 2.0)).unwrap();
+        check(&limits, f64::MAX / 2.0, found);
+    }
+
+    #[test]
     fn widening_doubles_until_the_verdict_turns() {
-        // The threshold sits below the bracket: the lower end passes and
+        // The threshold sits below the bracket: both ends pass and
         // the search walks down through -32 to -96 to find a failure.
         let mut tried = Vec::new();
         let found = find(&LIMITS, |m| {
@@ -345,7 +444,7 @@ mod tests {
         })
         .unwrap();
         check(&LIMITS, -40.0, found);
-        assert_eq!(&tried[..3], &[0.0, -32.0, -96.0]);
+        assert_eq!(&tried[..4], &[0.0, 32.0, -32.0, -96.0]);
         // Above the bracket: the upper end fails at 32 and 64 and passes
         // at 128.
         tried.clear();

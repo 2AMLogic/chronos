@@ -77,6 +77,18 @@ pub(crate) fn plan<'a>(cell: &'a Cell, group: &Group, ff: &'a FlipFlop) -> Resul
         )));
     }
     identifier(&cell.name)?;
+    // The writer emits no `pg_pin` groups, so a function of the supply pins
+    // would name pins the library does not declare.
+    if groups(&group.items, "ff").any(|g| {
+        g.items
+            .iter()
+            .any(|item| matches!(item, Item::Attr(a) if a.name == "power_down_function"))
+    }) {
+        return Err(Error::Invalid(format!(
+            "unsupported power_down_function in {}",
+            cell.name
+        )));
+    }
     if ff.clocked_on_also.is_some() || ff.clear.is_some() || ff.preset.is_some() {
         return Err(Error::Invalid(format!(
             "expected a single-stage flip-flop without clear or preset in {}",
@@ -222,6 +234,9 @@ impl Bench<'_> {
             clock_at_ps: [init, returned, measured],
             data_high,
             data_at_ps: [measured - before, measured + after],
+            // No trial or reference moves a data edge past the settled
+            // margin, so all of them are judged at the same time.
+            horizon_ps: measured + settled + self.data_ramp_ps,
             clock_ramp_ps: self.clock_ramp_ps,
             data_ramp_ps: self.data_ramp_ps,
             load_ff: self.load_ff,
@@ -244,6 +259,16 @@ fn run(job: &Job<'_>, capture: &Capture<'_>) -> Result<Outcome, Error> {
         job.simulator
             .capture(job.cell, job.sweep.corner, std::slice::from_ref(capture))?;
     match outcomes.as_slice() {
+        // A missing crossing is a failed capture. A number that is not
+        // finite is a broken measurement and says nothing about the circuit.
+        [outcome]
+            if !outcome.final_v.is_finite() || outcome.delay_ps.is_some_and(|d| !d.is_finite()) =>
+        {
+            Err(Error::Measurement(format!(
+                "{} {:?}: invalid {:?}",
+                job.cell.name, capture, outcome
+            )))
+        }
         [outcome] => Ok(*outcome),
         _ => Err(Error::Measurement(format!(
             "{} {:?}: expected one outcome, got {}",
@@ -427,14 +452,22 @@ pub(crate) fn characterize(
                         missing,
                         limit_ps: settings.limits.limit_ps,
                     };
-                    let found = search::find(&settings.limits, trial).map_err(|e| match e {
-                        SearchError::InvalidLimits => {
-                            Error::Invalid("setup and hold search".into())
-                        }
-                        SearchError::Trial(e) => e,
-                        SearchError::NoPass { .. } => no_bracket(Missing::Pass),
-                        SearchError::NoFail { .. } => no_bracket(Missing::Fail),
-                    })?;
+                    let found =
+                        search::find(&settings.limits, trial).map_err(|e| match e {
+                            SearchError::InvalidLimits => {
+                                Error::Invalid("setup and hold search".into())
+                            }
+                            SearchError::Trial(e) => e,
+                            SearchError::NoPass { .. } => no_bracket(Missing::Pass),
+                            SearchError::NoFail { .. } => no_bracket(Missing::Fail),
+                            e @ (SearchError::NotMonotone { .. }
+                            | SearchError::Unresolvable { .. }) => Error::Measurement(format!(
+                                "{}/{observed} {check} {}: {}",
+                                cell.name,
+                                constraint_name(edge),
+                                e
+                            )),
+                        })?;
                     values.push(found.passing_ps);
                     report.searches.push(SearchReport {
                         cell: cell.name.clone(),
