@@ -1,0 +1,29 @@
+INV pulse references for (4 ps, 1 fF), (16 ps, 8 fF) and (48 ps, 16 fF)
+.include models.sp
+.include cells.sp
+.temp 25
+.options reltol=1e-5
+Vdd v 0 1.2
+Va a 0 pulse(0 1.2 50p 5p 5p 600p 2n)
+Vb b 0 pulse(0 1.2 50p 20p 20p 600p 2n)
+Vc c 0 pulse(0 1.2 50p 60p 60p 600p 2n)
+Xfast a x v 0 INV
+Xmedium b y v 0 INV
+Xslow c z v 0 INV
+Cx x 0 1f
+Cy y 0 8f
+Cz z 0 16f
+.tran 0.04p 1.4n
+.meas tran xd_f trig v(a) val=0.6 rise=1 targ v(x) val=0.6 fall=1
+.meas tran xd_r trig v(a) val=0.6 fall=1 targ v(x) val=0.6 rise=1
+.meas tran xs_f trig v(x) val=1.08 fall=1 targ v(x) val=0.12 fall=1
+.meas tran xs_r trig v(x) val=0.12 rise=1 targ v(x) val=1.08 rise=1
+.meas tran yd_f trig v(b) val=0.6 rise=1 targ v(y) val=0.6 fall=1
+.meas tran yd_r trig v(b) val=0.6 fall=1 targ v(y) val=0.6 rise=1
+.meas tran ys_f trig v(y) val=1.08 fall=1 targ v(y) val=0.12 fall=1
+.meas tran ys_r trig v(y) val=0.12 rise=1 targ v(y) val=1.08 rise=1
+.meas tran zd_f trig v(c) val=0.6 rise=1 targ v(z) val=0.6 fall=1
+.meas tran zd_r trig v(c) val=0.6 fall=1 targ v(z) val=0.6 rise=1
+.meas tran zs_f trig v(z) val=1.08 fall=1 targ v(z) val=0.12 fall=1
+.meas tran zs_r trig v(z) val=0.12 rise=1 targ v(z) val=1.08 rise=1
+.end

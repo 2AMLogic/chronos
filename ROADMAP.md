@@ -130,8 +130,14 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    `write_sdf` within 0.0001 ps, and OpenSTA reads the files back with
    `read_sdf` and reports the golden slacks within 0.001 ps
    ([`chronos-harness/tests/data/opensta/`](chronos-harness/tests/data/opensta/README.md)).
-6. **Batched `.lib` cell characterizer: not started.** The SPEF tests invoke
-   ngspice to measure RC step responses.
+6. **Batched `.lib` cell characterizer: combinational cells at one corner**
+   (#116). [`chronos-char`](chronos-char/README.md) discovers the states that
+   sensitize an arc from the output function, runs ngspice transients
+   through a simulator trait and writes input capacitances and NLDM delay and
+   slew tables. Its tests compare a controlled source with an RC ramp response,
+   an inverter and a NAND2 with separate transistor decks, and STA on the
+   resulting library with ngspice on a three-cell chain. The crate README
+   records the grid, measurements and reproducing command.
 
 Also true on `main`:
 
@@ -139,14 +145,18 @@ Also true on `main`:
   runs in CI (#1, #11). No specification has been written under the spec
   route: [`docs/specs/`](docs/specs/README.md) holds only its README.
 - CI does not install OpenSTA or ngspice. The live-oracle test and the
-  ngspice tests, of step responses and of ramp-driven wires, skip there. CI compares against the captured reports
+  ngspice tests of step responses, ramp-driven wires and cell characterization
+  skip there. CI runs the characterizer's arc discovery and stand-in simulator
+  tests and compares timing against the captured reports
   ([`chronos-harness/tests/data/opensta/`](chronos-harness/tests/data/opensta/README.md)).
 - No speed claim has been made. The accuracy comparisons above cover
   `rc_pipeline` against OpenSTA (#90), two-moment delay and slew against
   ngspice step responses (#91), and the two-moment wire model on
   `rc_pipeline` against OpenSTA and against ngspice driven by the driver's
   ramp (#103), and the ramp wire model against both and on a trunk-dominated
-  tree (#114) ([`CLAUDE.md`](CLAUDE.md), "No unmeasured performance claims").
+  tree (#114). The [characterizer comparisons](chronos-char/README.md#reproduce-the-comparisons)
+  cover the circuits and corner recorded there (#116)
+  ([`CLAUDE.md`](CLAUDE.md), "No unmeasured performance claims").
 
 ## Now
 
@@ -168,9 +178,9 @@ The rest of plan step 5, each with a differential comparison:
 
 ## Later
 
-- **Batched `.lib` cell characterizer** (plan step 6): stimulus arc discovery,
-  adaptive bisection for setup and hold thresholds, and batched SPICE
-  evaluation, with ngspice as the oracle
+- **Extend the cell characterizer** (plan step 6) to sequential cells,
+  including adaptive bisection for setup and hold thresholds (#117),
+  and to leakage and internal power characterization
   ([`README.md` §Why build this](README.md#why-build-this), item 2).
 - **In-process multi-corner STA**: all PVT/RC corners over one compiled timing
   graph (README §Why build this, item 1). The plan has no step for it.
@@ -206,7 +216,7 @@ Only what the repository already rules out
 
 ## Open direction questions
 
-1. Should the cell characterizer (plan step 6) wait until plan steps 3 to 5 are complete, or start in parallel now, and is there an agreed interface to capsaicin for batched SPICE runs that this repository should link to?
+1. The cell characterizer has started in parallel with steps 4 and 5. Is there an agreed interface to capsaicin for batched SPICE runs that this repository should link to?
 2. In-process multi-corner STA is the first reason the README gives for building chronos, but the plan has no step for it. Where does it sit in the order, and what is its acceptance test?
 3. Should the engine crate own the JSON report schema and a command-line binary (the crate is categorised `command-line-utilities` but has no binary), or does the schema stay in `chronos-harness`?
 4. Should CI install OpenSTA so the live-oracle comparison runs on every pull request, and should the fixture corpus grow to a design built on an open-PDK library, and if so which PDK?

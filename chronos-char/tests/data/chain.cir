@@ -1,0 +1,15 @@
+INV to NAND2 (B held high) to INV with 16 ps input transition and 8 fF load
+.include models.sp
+.include cells.sp
+.temp 25
+.options reltol=1e-5
+Vdd v 0 1.2
+Vinput a 0 pulse(0 1.2 50p 20p 20p 600p 2n)
+Xfirst a n1 v 0 INV
+Xmiddle n1 v n2 v 0 NAND2
+Xlast n2 y v 0 INV
+Cload y 0 8f
+.tran 0.04p 1.4n
+.meas tran out_f trig v(a) val=0.6 rise=1 targ v(y) val=0.6 fall=1
+.meas tran out_r trig v(a) val=0.6 fall=1 targ v(y) val=0.6 rise=1
+.end

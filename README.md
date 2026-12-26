@@ -31,6 +31,14 @@ SDF 3.0 file for back-annotation.
 The Liberty model reads the slew thresholds and the slew derate of a library,
 and its leakage and internal power data.
 
+[`chronos-char`](chronos-char/README.md) characterizes scalar combinational
+cells at one supply voltage and temperature. Given a Liberty skeleton and
+SPICE subcircuits, it discovers sensitizing input states, runs transient
+simulations in external ngspice and writes a Liberty library with input
+capacitances and NLDM delay and slew tables. The example includes an
+inverter, a NAND2 and a comparison of STA with a whole-chain simulation.
+Sequential characterization and power tables remain future work.
+
 ## Why build this
 
 Digital and mixed-signal flows need two tightly coupled timing capabilities:
