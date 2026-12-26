@@ -34,8 +34,10 @@
 //!   contributes a limit only when it states one. The slew slack
 //!   is the least over the loads of a limit less the slew at that load. A
 //!   load that is a port has no limit of its own. The limit is available
-//!   even if timing reaches no load. Slew slack requires both a limit and
-//!   a measured slew at the same load.
+//!   even if no transition reaches the load. Slew slack requires both a
+//!   limit and a slew at the same load. Slews come from delay calculation
+//!   over the whole design, constrained or not: an input without
+//!   `set_input_transition` has 0 ps.
 //!
 //! The summary states the worst and the total negative slack over the
 //! endpoints under each analysis, as a report of [`crate::sta`] lists
@@ -61,7 +63,10 @@
 //! with unmodeled pins such as three-state outputs. Only groups of two
 //! cells or more are listed. [`buffer_cells`] lists single-input,
 //! non-inverting buffers for repeater insertion, including singletons.
-//! Both lists exclude cells marked `dont_use`.
+//! Both lists exclude cells marked `dont_use`. In a library with delay
+//! tables they also exclude a cell with an output that has no delay arc,
+//! and a list with any measured drive resistance leaves out the cells
+//! without one: an unknown drive has no rank.
 //!
 //! The values are those of the analysis, in ps and fF.
 
@@ -397,7 +402,11 @@ fn limit_violations(
 /// [module documentation](self) describes, in the order of the library.
 pub fn cell_groups(library: &Library) -> Vec<CellGroup> {
     let mut groups: Vec<(Behaviour, Vec<&Cell>)> = Vec::new();
-    for cell in &library.cells {
+    for cell in library
+        .cells
+        .iter()
+        .filter(|cell| is_characterized(cell, library))
+    {
         let Some(key) = Behaviour::of_candidate(cell) else {
             continue;
         };
@@ -408,10 +417,10 @@ pub fn cell_groups(library: &Library) -> Vec<CellGroup> {
     }
     groups
         .into_iter()
-        .filter(|(_, cells)| cells.len() > 1)
         .map(|(_, cells)| CellGroup {
             cells: by_drive(cells),
         })
+        .filter(|group| group.cells.len() > 1)
         .collect()
 }
 
@@ -421,7 +430,8 @@ pub fn cell_groups(library: &Library) -> Vec<CellGroup> {
 /// ask for a connection the design may not have.
 pub fn buffer_cells(library: &Library) -> Vec<CellDrive> {
     by_drive(library.cells.iter().filter(|cell| {
-        cell.pins.len() == 2
+        is_characterized(cell, library)
+            && cell.pins.len() == 2
             && single_supply(cell)
             && cell.ff.is_none()
             && cell.latches.is_empty()
@@ -440,6 +450,24 @@ pub fn buffer_cells(library: &Library) -> Vec<CellDrive> {
                     )
             })
     }))
+}
+
+/// Whether every output of `cell` has a delay arc, so that a substitution
+/// keeps the paths through it timed. A library without any delay table
+/// characterizes no cell, and none is then held against another.
+fn is_characterized(cell: &Cell, library: &Library) -> bool {
+    let delays = |pin: &crate::liberty::Pin| {
+        pin.timing
+            .iter()
+            .any(|arc| arc.cell_rise.is_some() || arc.cell_fall.is_some())
+    };
+    let timed_library = library.cells.iter().flat_map(|cell| &cell.pins).any(delays);
+    !timed_library
+        || cell
+            .pins
+            .iter()
+            .filter(|pin| pin.direction == Direction::Output)
+            .all(delays)
 }
 
 /// Whether a cell states at most one primary power and one primary ground,
@@ -461,6 +489,11 @@ fn single_supply(cell: &Cell) -> bool {
 fn by_drive<'a>(cells: impl IntoIterator<Item = &'a Cell>) -> Vec<CellDrive> {
     let mut cells: Vec<(Option<f64>, &Cell)> =
         cells.into_iter().map(|cell| (drive(cell), cell)).collect();
+    // An unknown drive has no rank: it is listed only where no candidate
+    // has a measured one, and the order is then by name alone.
+    if cells.iter().any(|(drive, _)| drive.is_some()) {
+        cells.retain(|(drive, _)| drive.is_some());
+    }
     cells.sort_by(|(a, cell), (b, other)| {
         b.partial_cmp(a)
             .unwrap_or(std::cmp::Ordering::Equal)
@@ -949,6 +982,37 @@ mod tests {
         let buffers = buffer_cells(&library);
         assert_eq!(buffers.len(), 1);
         assert_eq!(buffers[0].name, "buf");
+    }
+
+    #[test]
+    fn an_unknown_drive_is_not_ranked_with_measured_ones() {
+        let buffer = |name: &str, timing: &str| {
+            format!(
+                "cell ({name}) {{ pin (A) {{ direction : input; }} pin (Z) {{ direction : output;
+                   function : \"A\"; {timing} }} }}"
+            )
+        };
+        let measured =
+            "timing () { related_pin : \"A\"; cell_rise (d) { values ( \"10, 48\" ); } }";
+        let scalar = "timing () { related_pin : \"A\"; cell_rise (s) { values ( \"10, 20\" ); } }";
+        let library = library(&format!(
+            "library (t) {{ {UNITS}
+              lu_table_template (d) {{ variable_1 : total_output_net_capacitance;
+                index_1 ( \"1, 20\" ); }}
+              lu_table_template (s) {{ variable_1 : input_net_transition; index_1 ( \"5, 50\" ); }}
+              {} {} {} {} }}",
+            buffer("weak", measured),
+            buffer("strong", measured),
+            buffer("no_arc", ""),
+            buffer("no_slope", scalar),
+        ));
+        let names = |cells: &[CellDrive]| -> Vec<String> {
+            cells.iter().map(|cell| cell.name.clone()).collect()
+        };
+        let groups = cell_groups(&library);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(names(&groups[0].cells), ["strong", "weak"]);
+        assert_eq!(names(&buffer_cells(&library)), ["strong", "weak"]);
     }
 
     #[test]

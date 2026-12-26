@@ -1751,15 +1751,6 @@ impl ArrivalTag {
         matches!(self, Self::Clock { .. })
     }
 
-    /// Data arrivals share slew by eligibility for ordinary cycle checks.
-    /// A clock waveform at a register keeps its own slew.
-    fn data_slew_group(self) -> Option<usize> {
-        match self {
-            Self::Data { origin, .. } => Some(usize::from(origin == DataOrigin::BoundOnly)),
-            Self::Clock { .. } => None,
-        }
-    }
-
     /// The waveform a register can launch or capture on at this pin.
     fn clock(self) -> Option<(usize, Transition)> {
         match self {
@@ -1783,6 +1774,9 @@ struct Arrival {
     via: Option<Via>,
     tag: ArrivalTag,
 }
+
+/// The transition of each edge of a pin under one analysis.
+type PhysicalSlew = [Option<f64>; 2];
 
 /// How an arrival reached a vertex.
 #[derive(Debug, Clone, Copy)]
@@ -1965,6 +1959,8 @@ pub(crate) struct Analyzer<'a, 'lib> {
     fanout: Vec<u32>,
     /// For each analysis, the arrivals at every vertex.
     arrivals: Vec<Vec<Arrivals>>,
+    /// By analysis and vertex: see [`Analyzer::physical_slew`].
+    physical_slews: Vec<Vec<PhysicalSlew>>,
     /// The timing exceptions, laid out for matching.
     exceptions: exceptions::Exceptions,
     has_delay_bounds: bool,
@@ -2007,6 +2003,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             caps: Vec::new(),
             fanout: Vec::new(),
             arrivals: Vec::new(),
+            physical_slews: Vec::new(),
             spef,
             wire_model: options.wire_model,
             wires: Vec::new(),
@@ -2129,8 +2126,13 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             self.wires = annotation.wires;
         }
         self.find_loads(&wire)?;
-        let sweeps = ANALYSES.map(|analysis| self.sweep(analysis, starts, source));
-        self.arrivals = sweeps.into_iter().collect::<Result<Vec<_>, StaError>>()?;
+        self.arrivals = Vec::new();
+        self.physical_slews = Vec::new();
+        for analysis in ANALYSES {
+            let (arrivals, slews) = self.sweep(analysis, starts, source)?;
+            self.arrivals.push(arrivals);
+            self.physical_slews.push(slews);
+        }
         Ok(())
     }
 
@@ -2189,15 +2191,20 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         })
     }
 
-    /// The largest slew at each vertex over every arrival that reaches it,
-    /// under both analyses, in the order of the graph's vertices.
+    /// The largest slew at each vertex over its physical transitions and
+    /// every arrival that reaches it, under both analyses, in the order of the graph's vertices.
     fn pin_slews(&self) -> Vec<PinSlew> {
         let mut slews = vec![None; self.graph.vertices.len()];
-        for arrivals in &self.arrivals {
-            for (slew, at) in slews.iter_mut().zip(arrivals) {
-                for arrival in at.states.iter().flat_map(|(_, slots)| slots) {
-                    let Some(arrival) = arrival else { continue };
-                    *slew = Some(slew.map_or(arrival.slew, |kept: f64| kept.max(arrival.slew)));
+        let keep = |slew: &mut Option<f64>, value: f64| {
+            *slew = Some(slew.map_or(value, |kept: f64| kept.max(value)));
+        };
+        for (arrivals, physical) in self.arrivals.iter().zip(&self.physical_slews) {
+            for ((slew, at), edges) in slews.iter_mut().zip(arrivals).zip(physical) {
+                for arrival in at.states.iter().flat_map(|(_, slots)| slots).flatten() {
+                    keep(slew, arrival.slew);
+                }
+                for &value in edges.iter().flatten() {
+                    keep(slew, value);
                 }
             }
         }
@@ -2825,16 +2832,32 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// Propagates the arrivals of one analysis along the order of the graph,
     /// keeping apart the paths that have matched different sets of selectors.
     /// Where several paths reach a pin in one state, the worst of them is
-    /// kept. Data states with the same eligibility for cycle checks share
-    /// their worst slew, including clock-origin data. Register clock waveforms
-    /// keep their own slew.
+    /// kept. All data states at a pin share its physical slew
+    /// ([`Analyzer::physical_slew`]), whatever constraints time them,
+    /// including clock-origin data. Register clock waveforms keep their own
+    /// slew. Returns the arrivals and the physical slews.
     fn sweep(
         &self,
         analysis: Analysis,
         starts: &[Option<Start<'a>>],
         selected_source: Option<DataSource>,
-    ) -> Result<Vec<Arrivals>, StaError> {
+    ) -> Result<(Vec<Arrivals>, Vec<PhysicalSlew>), StaError> {
         let mut arrivals: Vec<Arrivals> = vec![Arrivals::default(); self.graph.vertices.len()];
+        let mut physical = vec![PhysicalSlew::default(); arrivals.len()];
+        // Whether anything but a clock source drives each pin edge.
+        let mut driven_by_data = vec![[false; 2]; arrivals.len()];
+        // Delay calculation starts at every root, constrained or not: a
+        // port without a transition constraint, or a floating pin, has none.
+        for (v, vertex) in self.graph.vertices.iter().enumerate() {
+            let start = starts[v].as_ref();
+            let port = matches!(vertex.terminal, Terminal::Port(_))
+                && vertex.direction != Direction::Output;
+            if port || vertex.fanin.is_empty() {
+                physical[v] = start.map_or([0.0; 2], |s| s.slew).map(Some);
+                let clock = start.is_some_and(|s| matches!(s.source, StartSource::Clock(_)));
+                driven_by_data[v] = [!clock; 2];
+            }
+        }
         let bounds = self.has_delay_bounds;
         for (v, start) in starts.iter().enumerate() {
             let Some(start) = start else { continue };
@@ -2966,23 +2989,93 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     candidate.tag = tag;
                 }
             }
-            let mut data_slews = [[None::<f64>; 2]; 2];
-            for (edge, candidate) in &candidates {
-                if let Some(group) = candidate.tag.data_slew_group() {
-                    let slew = &mut data_slews[group][edge.index()];
-                    *slew = Some(
-                        slew.map_or(candidate.slew, |kept| analysis.worst(kept, candidate.slew)),
-                    );
+            for to in EDGES_BY_INDEX {
+                if let Some(slew) =
+                    self.physical_slew(v, to, analysis, &arrivals, &physical, &mut driven_by_data)
+                {
+                    physical[v.0][to.index()] = Some(slew);
                 }
             }
             for (edge, mut candidate) in candidates {
-                if let Some(group) = candidate.tag.data_slew_group() {
-                    candidate.slew = data_slews[group][edge.index()].unwrap_or(candidate.slew);
+                if !candidate.tag.is_clock_network() {
+                    candidate.slew = physical[v.0][edge.index()].unwrap_or(candidate.slew);
                 }
                 self.offer(v, &mut arrivals[v.0], analysis, edge, candidate)?;
             }
         }
-        Ok(arrivals)
+        Ok((arrivals, physical))
+    }
+
+    /// The transition on the edge `to` of the pin `v`, from the transitions
+    /// of the pins before it: the worst under `analysis` over every arc and
+    /// net that reaches it. It does not depend on which paths are timed, so
+    /// no exception or delay bound elsewhere changes it. An ideal clock
+    /// keeps its source transition up to where data joins it, or where it is
+    /// itself timed as data. `None` for a pin that nothing drives through an
+    /// edge of the graph.
+    fn physical_slew(
+        &self,
+        v: VertexId,
+        to: Transition,
+        analysis: Analysis,
+        arrivals: &[Arrivals],
+        physical: &[PhysicalSlew],
+        driven_by_data: &mut [[bool; 2]],
+    ) -> Option<f64> {
+        let fanin = || {
+            self.graph.vertices[v.0].fanin.iter().flat_map(|&e| {
+                let edge = &self.graph.edges[e.0];
+                EDGES_BY_INDEX
+                    .into_iter()
+                    .filter(move |&from| carries(edge, from, to))
+                    .map(move |from| (e, edge, from))
+            })
+        };
+        driven_by_data[v.0][to.index()] |= fanin().any(|(_, edge, from)| {
+            clock_to_output(edge) || driven_by_data[edge.from.0][from.index()]
+        });
+        let computed = driven_by_data[v.0][to.index()]
+            || self
+                .clock_uses
+                .get(v.0)
+                .is_some_and(|uses| uses[to.index()].data);
+        let mut worst: Option<f64> = None;
+        let mut keep = |slew: f64| {
+            worst = Some(worst.map_or(slew, |kept| analysis.worst(kept, slew)));
+        };
+        // An arc with no table for this transition gives none; a path
+        // timed through it reports the missing table.
+        let through = |e, slew| self.physical_timing(e, slew, to).ok().map(|(_, slew)| slew);
+        for (e, edge, from) in fanin() {
+            // A register output and a pin only clocks reach follow the
+            // clock's waveform.
+            let mut waveform = false;
+            if clock_to_output(edge) || !computed {
+                for &(tag, slots) in &arrivals[edge.from.0].states {
+                    let Some(source) = slots[from.index()].filter(|_| tag.is_clock_network())
+                    else {
+                        continue;
+                    };
+                    waveform = true;
+                    let slew = if self.ideal_edge(tag, edge) {
+                        Some(source.slew)
+                    } else {
+                        through(e, source.slew)
+                    };
+                    if let Some(slew) = slew {
+                        keep(slew);
+                    }
+                }
+            }
+            if !waveform {
+                if let Some(slew) =
+                    physical[edge.from.0][from.index()].and_then(|slew| through(e, slew))
+                {
+                    keep(slew);
+                }
+            }
+        }
+        worst
     }
 
     /// Merges a candidate into the arrivals of the vertex `v` under
@@ -3112,23 +3205,33 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         source: &Arrival,
         to: Transition,
     ) -> Result<(f64, f64), StaError> {
-        let edge = &self.graph.edges[e.0];
-        if self.ideal_edge(source.tag, edge) {
+        if self.ideal_edge(source.tag, &self.graph.edges[e.0]) {
             return Ok((0.0, source.slew));
         }
+        self.physical_timing(e, source.slew, to)
+    }
+
+    /// The delay and outgoing slew of the edge `e` for the input slew `slew`.
+    fn physical_timing(
+        &self,
+        e: EdgeId,
+        slew: f64,
+        to: Transition,
+    ) -> Result<(f64, f64), StaError> {
+        let edge = &self.graph.edges[e.0];
         match &edge.kind {
             EdgeKind::Net(_) => {
                 let Some(wire) = self.wires.get(e.0).copied().flatten() else {
-                    return Ok((0.0, source.slew));
+                    return Ok((0.0, slew));
                 };
-                let (delay, slew) = self.through(wire, source.slew, to);
-                Ok((delay, slew.unwrap_or(source.slew)))
+                let (delay, out) = self.through(wire, slew, to);
+                Ok((delay, out.unwrap_or(slew)))
             }
             EdgeKind::Arc { arc, .. } => {
                 let load = self.load(edge.to);
                 let lookup = |transition| {
                     self.table(edge.to, arc, to, transition)
-                        .map(|table| eval(table, source.slew, load))
+                        .map(|table| eval(table, slew, load))
                 };
                 Ok((lookup(false)?, lookup(true)?))
             }

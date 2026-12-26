@@ -249,12 +249,19 @@ fn a_clock_used_as_data_shares_the_slew_at_reconvergence() -> R<()> {
         set_input_transition 5 [get_ports din]\n\
         set_input_transition 50 [get_ports clk]\n\
         set_max_delay 100 -from [get_ports din] -to [get_ports dout]\n";
+    // din has no input delay: only the bound times it, and the clock still
+    // sets the slew after the gate. OpenSTA 3.1.0 gives -2.000001 ps.
+    let bound_only = "create_clock -name ck -period 100 [get_ports clk]\n\
+        set_input_transition 50 [get_ports clk]\n\
+        set_input_transition 5 [get_ports din]\n\
+        set_max_delay 33 -from [get_ports din] -to [get_ports dout]\n";
     // In the first case din sets the slew used by the later clock arrival.
     // In the second the clock sets the slew on the bounded path from din.
     // OpenSTA 3.1.0 gives -0.999999 ps and +30 ps, respectively.
     for (sdc, start, arrival, required) in [
         (RECONVERGE_SDC, "clk", 85.0, 84.0),
         (bound_from_din, "din", 70.0, 100.0),
+        (bound_only, "din", 35.0, 33.0),
     ] {
         for mode in ["", "set_propagated_clock [get_clocks ck]"] {
             let text = format!("{sdc}{mode}\n");
@@ -417,6 +424,55 @@ fn an_independent_delay_bound_preserves_electrical_guidance() -> R<()> {
 }
 
 #[test]
+fn a_delay_bound_keeps_the_violations_of_an_unconstrained_branch() -> R<()> {
+    let top = "independent_bound";
+    let liberty = data_dir().join("drive_limits.lib");
+    let library = Library::from_ast(&parse_library(&std::fs::read_to_string(&liberty)?)?)?;
+    let verilog = std::fs::read_to_string(data_dir().join(format!("{top}.v")))?;
+    let design = parse(&verilog)?;
+    let netlist = link(design.module(top).unwrap(), &library)?;
+    let base = "create_clock -name ck -period 100\n\
+        set_load 110 [get_nets trunk]\n\
+        set_input_delay 2 -clock ck [get_ports din]\n\
+        set_input_transition 10 [get_ports din]\n\
+        set_output_delay 5 -clock ck [get_ports dout]\n";
+    let mut baseline = None;
+    for command in [
+        "",
+        "set_max_delay 90 -from [get_ports din] -to [get_ports dout]",
+    ] {
+        let text = format!("{base}{command}\n");
+        let constraints = TimingConstraints::try_from(&sdc::parse(&text, &netlist, &library)?)?;
+        let timing = chronos::sta::analyze(&netlist, &constraints)?;
+        let report = guidance(
+            &netlist,
+            &library,
+            &constraints,
+            &timing,
+            &GuidanceOptions::default(),
+        )?;
+        let trunk = report
+            .nets
+            .iter()
+            .find(|net| net.net_name == "trunk")
+            .unwrap();
+        assert!((trunk.worst_sink_slew_ps.unwrap() - 67.0).abs() <= TOLERANCE);
+        assert_eq!(trunk.worst_setup_slack_ps, None);
+        assert_eq!(report.summary.electrical_violation_count, 2);
+        let electrical = (timing.slews, report.violations);
+        assert_eq!(
+            &electrical,
+            baseline.get_or_insert_with(|| electrical.clone()),
+            "{command}"
+        );
+        if let Some(oracle) = live_clock_guidance(top, &liberty, &text, &["u1/ZN"], &["trunk"])? {
+            assert_eq!(oracle.violations.len(), 2, "{:?}", oracle.violations);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_faster_virtual_clock_changes_criticality_at_fixed_slack() -> R<()> {
     let library = design::library()?;
     let design = parse("module top(input din, output dout); BUF b (.A(din), .Z(dout)); endmodule")?;
@@ -476,8 +532,9 @@ fn an_untimed_sink_still_reports_its_slew_limit() -> R<()> {
             .find(|net| net.net_name == "in1")
             .unwrap();
         assert_eq!(input.max_slew_limit_ps, Some(100.0));
-        assert_eq!(input.worst_sink_slew_ps, None);
-        assert_eq!(input.slew_slack_ps, None);
+        // Delay calculation reaches a port that no constraint times.
+        assert_eq!(input.worst_sink_slew_ps, Some(0.0));
+        assert_eq!(input.slew_slack_ps, Some(100.0));
         Ok(())
     })
 }
