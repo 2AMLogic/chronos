@@ -2,7 +2,8 @@
 
 `chronos_char::characterize` turns a Liberty skeleton and a SPICE model of
 each cell into one Liberty library for a supply voltage and temperature.
-It measures input capacitance, combinational delay and output transition.
+It measures input capacitance, combinational delay and output transition,
+and for flip-flops clock-to-output delay and slew and setup and hold times.
 Only this crate starts the simulator. The timing engine consumes the
 result through its existing Liberty reader.
 
@@ -19,7 +20,11 @@ cargo run -q -p chronos-char --example characterize -- \
 The arguments are the skeleton, supply in V, temperature in °C, input
 slews in ps, loads in fF, and one or more SPICE files in inclusion order.
 Both axes need at least two finite, strictly increasing points. Slews must
-be positive. Loads can start at zero.
+be positive. Loads can start at zero. For a flip-flop the slews are the
+clock slews of both tables and the data slews of the setup and hold tables.
+The library goes to stdout and, for every setup and hold table point, the
+margin found and the number of simulator runs behind it go to stderr, so
+two runs write the same bytes to stdout.
 
 - Start with [demo.lib](tests/data/demo.lib). Supply the six unit
   declarations required by `Library::from_ast`, a `cell` per subcircuit,
@@ -31,6 +36,8 @@ be positive. Loads can start at zero.
 - Provide **trusted** SPICE definitions, including any model files, with
   no analyses, control commands or final `.end`. The simulator reads these
   as SPICE instructions. Ngspice matches names without regard to case.
+  The same rules serve flip-flops, whose subcircuits are in
+  [flops.sp](tests/data/flops.sp).
   Each Liberty cell must select a distinct subcircuit. If ngspice reports
   an ignored subcircuit redefinition anywhere in the deck, including an
   included file, characterization fails with the ambiguous name.
@@ -90,8 +97,75 @@ derate. It preserves cell and pin order, orders arcs by input and prints
 index columns. A failed simulation, missing crossing, invalid measurement
 or input with no sensitized arc returns an error and no library.
 
-Sequential checks, conditional timing groups, power tables, current-source
-models and a capsaicin backend are outside this implementation.
+## Flip-flops
+
+A cell with an `ff` group is an edge-triggered flip-flop with one clock and
+one data input ([flops.lib](tests/data/flops.lib)). `clocked_on` names the
+clock, negated for a falling-edge flop (`CK'` or `!CK`), and `next_state`
+names the data. Every other pin is an output whose `function` is the state
+or its inverse (`IQ`, `IQN`, `!IQ`); each gets its own clock-to-output arc.
+Clear, preset, `clocked_on_also`, `latch` groups, further inputs and timing
+groups in the skeleton are refused.
+
+Every capture deck gives the clock two active edges: an initializing one
+and the measured one at least a settled time later. The clock returns to
+its inactive level half a settled time after the initializing edge and
+stays active after the measured one. The data holds a level through the
+initializing edge, so the output starts there, and makes two transitions.
+Every crossing sits at the library's input threshold.
+
+- **Clock-to-output delay and slew** over clock slew and output load: the
+  data changes to the other level `settled_ps` before the measured edge
+  and returns `settled_ps` after it, both with the clock's slew. An
+  inverting output is measured with the opposite data edge. The arc is
+  `rising_edge` or `falling_edge` by `clocked_on`, `non_unate`, with the
+  clock as its related pin.
+- **Setup** of each data edge over clock slew and data slew: the
+  constrained transition comes at a margin before the measured edge, and
+  the data returns `settled_ps` after it.
+- **Hold**: the data changes `settled_ps` before the measured edge and the
+  constrained transition returns it at a margin after the edge.
+
+The two constraint groups sit on the data pin with the clock as their
+related pin: `setup_rising` or `setup_falling`, and `hold_rising` or
+`hold_falling`, each with a `rise_constraint` for a rising data edge and a
+`fall_constraint` for a falling one. Clock slews index their rows and data
+slews their columns. They are searched on the first output of the cell,
+which carries the smallest load of the sweep. The clock and data
+capacitances are the largest charges through their sources around the
+measured edge and the first data transition over the clock-to-output grid.
+
+**The criterion.** A capture passes when the output ends within 5 % of the
+supply at the rail opposite to its start, and its clock-to-output delay is
+at most `degradation` above the delay of the same stimulus with the data
+at `settled_ps`. Setup and hold are kept independent: a setup trial leaves
+the data in place long after the edge, so no hold violation can occur, and
+a hold trial has the data settled well before the edge, so no setup
+violation can. Neither search reads the other's result.
+
+**The search.** [`search::find`](src/search.rs) takes a closure from a
+margin to the verdict of its trial and knows nothing about circuits. It
+starts from a bracket of 0 to 32 ps, checks both ends, moves an end with
+the wrong verdict outward in steps that double (32, 64, 128 …) up to
+`limit_ps`, and bisects what remains until the passing and failing margins
+lie within `resolution_ps`. The margin it returns passed the criterion, and
+a failing margin lies within the resolution below it, so the true threshold
+is at most one resolution below the result. The limit must stay below
+`settled_ps` so that, in a hold trial, the first data transition precedes
+the second. A bracket with no passing or no failing margin up to the limit
+is `Error::NoBracket`, which names the cell, data pin, check, data edge and
+both slews, and no library is written. `SetupHold::DEFAULT` is a bracket of
+0 to 32 ps, a limit of 250 ps, a resolution of 0.1 ps, a degradation of 5 %
+and a settled time of 500 ps.
+
+**The report.** `characterize_with_report` returns the library and a
+`Report` with one entry per setup and hold table point: the margin written
+and the number of simulator runs behind it, the settled reference plus the
+trials of the search.
+
+Latches, recovery and removal, minimum pulse width, clear and preset arcs,
+scan cells, power tables, conditional timing groups, current-source models
+and a capsaicin backend are outside this implementation.
 
 ## Reproduce the comparisons
 
@@ -102,7 +176,8 @@ cargo test -p chronos-char -- --nocapture
 ```
 
 The arc and stand-in simulator tests run without ngspice. The [live
-tests](tests/ngspice.rs) print a skip message if ngspice is absent.
+tests](tests/ngspice.rs) and the live flip-flop tests print a skip message
+if ngspice is absent.
 The following record is for ngspice-47 on an Intel Xeon Platinum 8488C
 (x86-64 Linux), at 1.2 V and 25 °C.
 
@@ -125,6 +200,39 @@ three grid points per cell, including both NAND inputs. The test checks
 all four tables at those points to 0.1 ps, checks that exchanging rise
 and fall fails that tolerance, reads back every table entry and pin
 capacitance, and compares two characterizations byte for byte.
+
+**Flip-flops.** [Original level-1 parameters](tests/data/models.sp) and
+the [flip-flops](tests/data/flops.sp), transmission-gate master-slave D
+flip-flops with the inverting clock made in the cell, at 1.2 V and 25 °C.
+`DFF` captures on the rising edge of CK, `DFFN` on the falling edge and
+with an inverting output. The grid is 8 and 32 ps by 2 and 8 fF, with 50 %
+thresholds and 10–90 % slews, a settled time of 250 ps, a limit of 100 ps,
+a resolution of 1 ps, a 5 % degradation, a 0.2 ps step and 150 ps of
+settling. The stand-in tests ([sequential.rs](tests/sequential.rs)) run
+without ngspice: thresholds known to the test, one of them a negative hold
+time, the search alone, the typed error naming its point, and the STA
+pipeline. The [live tests](tests/sequential_ngspice.rs) characterize both
+cells. For every one of the 16 constraint points, three hand-written decks
+with their own timeline and `when` measurements show the settled delay, a
+capture at the reported margin plus the resolution that passes the
+criterion, and one at the margin minus the resolution that fails it.
+Substituting the failing side, or the other check's threshold, fails the
+same check on the stand-in. The written library is linked as a two-stage
+pipeline, and every setup and hold value `chronos::sta` reports equals the
+library's table at the slews of its data and clock. A master slowed by a
+40 fF capacitor gives no passing setup margin up to the limit, and a clock
+delayed by eight inverters gives no failing one; both are `NoBracket`
+errors naming the point. The record for ngspice-47 on an Intel Xeon
+Platinum 8488C (x86-64 Linux):
+
+| Cell | Constraint | Data edge | 8 ps slews | 32 ps slews |
+|---|---|---|---:|---:|
+| DFF | setup | rise / fall | 51 / 34 ps | 59 / 31 ps |
+| DFF | hold | rise / fall | 11 / 3 ps | 25 / 2 ps |
+| DFFN | setup | rise / fall | 36 / 44 ps | 31 / 50 ps |
+| DFFN | hold | rise / fall | 0 / 11 ps | 0 / 24 ps |
+
+Each point took 8 or 9 simulator runs.
 
 **Whole chain.** The [chain deck](tests/data/chain.cir) drives an inverter,
 a NAND2 with B held high, then another inverter with 8 fF on its output.

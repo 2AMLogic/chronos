@@ -1,5 +1,7 @@
 use chronos::liberty::{parse, Cell, Library, Table};
-use chronos_char::{characterize, Corner, Error, Measurement, Ngspice, Simulator, Stimulus, Sweep};
+use chronos_char::{
+    characterize, Corner, Error, Measurement, Ngspice, SetupHold, Simulator, Stimulus, Sweep,
+};
 use std::cell::RefCell;
 use std::process::Command;
 
@@ -59,6 +61,7 @@ const GRID: Sweep = Sweep {
     },
     slews_ps: &[8.0, 28.0],
     loads_ff: &[5.0, 20.0, 40.0],
+    setup_hold: SetupHold::DEFAULT,
 };
 
 // Fraction of the swing completed after a unit ramp. Solve tau*y' + y = x
@@ -221,6 +224,7 @@ fn global_model_nodes_are_isolated_from_the_bench_and_other_stimuli() {
         corner: GRID.corner,
         slews_ps: &[4.0, 16.0],
         loads_ff: &[4.0, 8.0],
+        setup_hold: SetupHold::DEFAULT,
     };
     let skeleton = include_str!("data/global-buffer.lib");
     let log = reference("global-buffer.cir");
@@ -437,6 +441,7 @@ fn mos_tables_and_chain() {
         corner: GRID.corner,
         slews_ps: &[4.0, 16.0, 48.0, 96.0],
         loads_ff: &[1.0, 4.0, 8.0, 16.0],
+        setup_hold: SetupHold::DEFAULT,
     };
     let skeleton = include_str!("data/demo.lib");
     let text = characterize(skeleton, &grid, &sim).unwrap();

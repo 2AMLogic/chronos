@@ -1,17 +1,28 @@
-//! Characterize scalar combinational cells from a Liberty skeleton and SPICE.
+//! Characterize scalar cells from a Liberty skeleton and SPICE.
 //!
-//! [`characterize`] discovers arcs by evaluating the pin functions. For each
-//! output edge and grid point it keeps the largest delay over all sensitizing
-//! side inputs, with that same measurement's slew. A tie keeps the first
-//! state in ascending binary order, the first input being the low bit.
+//! [`characterize`] discovers the arcs of a combinational cell by
+//! evaluating the pin functions. For each output edge and grid point it keeps
+//! the largest delay over all sensitizing side inputs, with that same
+//! measurement's slew. A tie keeps the first state in ascending binary order,
+//! the first input being the low bit.
+//!
+//! A cell with an `ff` group is an edge-triggered flip-flop with one clock
+//! and one data input. It receives clock-to-output delay and slew tables over
+//! clock slew and output load, and setup and hold tables over clock slew and
+//! data slew that [`search`] finds by bisection. [`SetupHold`] states when a
+//! capture passes.
+//!
 //! The runner is separate from the timing engine. See the crate README for
 //! the SPICE interface, measurement conventions and reproducible comparisons.
 
 mod arcs;
+mod flop;
 mod ngspice;
+pub mod search;
 mod write;
 
 pub use ngspice::Ngspice;
+pub use search::Limits;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -33,10 +44,56 @@ pub struct Corner {
 /// Both axes must be strictly increasing, with at least two points.
 pub struct Sweep<'a> {
     pub corner: Corner,
-    /// Input transitions in the library's slew convention, in ps.
+    /// Input transitions in the library's slew convention, in ps. For a
+    /// flip-flop they are the clock slews of both tables and the data slews
+    /// of the constraint tables.
     pub slews_ps: &'a [f64],
     /// External capacitive loads in fF.
     pub loads_ff: &'a [f64],
+    /// How the setup and hold margins of a flip-flop are searched.
+    pub setup_hold: SetupHold,
+}
+
+/// How the setup and hold margins of a flip-flop are searched, and when a
+/// capture passes.
+///
+/// A trial gives the measured clock edge one constrained data transition at
+/// a margin from it: before the edge for setup, after it for hold. The data
+/// holds its first level through an earlier initializing edge, so the output
+/// starts at that level. In a setup trial the constrained transition comes
+/// first and the data returns to its first level `settled_ps` after the edge.
+/// In a hold trial the data first changes `settled_ps` before the edge and
+/// the constrained transition is its return. The data has settled at the
+/// initializing edge either way, and in a hold trial at the measured edge as
+/// well, so neither search depends on the other's result.
+///
+/// A capture passes when the output ends within 5 % of the supply at the rail
+/// opposite to its start and its clock-to-output delay is at most
+/// `degradation` above the delay of the same stimulus with the data settled.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SetupHold {
+    /// The bracket the search starts from, how far it widens and when it
+    /// stops. The limit must be below `settled_ps`.
+    pub limits: Limits,
+    /// A capture passes while its clock-to-output delay stays within this
+    /// fraction above the settled delay.
+    pub degradation: f64,
+    /// The time, in ps, the settled data precedes the measured clock edge.
+    pub settled_ps: f64,
+}
+
+impl SetupHold {
+    /// A bracket from 0 to 32 ps that widens to 250 ps and stops within
+    /// 0.1 ps, a 5 % delay increase and a 500 ps settled time.
+    pub const DEFAULT: Self = Self {
+        limits: Limits {
+            bracket_ps: [0.0, 32.0],
+            limit_ps: 250.0,
+            resolution_ps: 0.1,
+        },
+        degradation: 0.05,
+        settled_ps: 500.0,
+    };
 }
 
 /// One full-swing linear ramp and the voltages at which to measure it.
@@ -67,6 +124,63 @@ pub struct Measurement {
     pub charge_fc: f64,
 }
 
+/// One clocked capture attempt of a sequential cell.
+///
+/// The clock rests at its inactive level, takes its active edge at
+/// `clock_at_ps[0]` and again at `clock_at_ps[2]`, and returns to the
+/// inactive level at `clock_at_ps[1]` in between. The data holds
+/// `data_high` until its first transition, changes at
+/// `data_at_ps[0]` and returns at `data_at_ps[1]`. Every clock ramp takes
+/// `clock_ramp_ps` and every data ramp `data_ramp_ps`. The run continues
+/// past the last data transition.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Capture<'a> {
+    pub clock: &'a str,
+    pub data: &'a str,
+    pub output: &'a str,
+    /// The clock edge that captures.
+    pub clock_edge: Transition,
+    /// The edge the output takes when the capture succeeds.
+    pub output_edge: Transition,
+    /// The crossings of the initializing active clock edge, of the inactive
+    /// edge that follows it, and of the measured active edge.
+    pub clock_at_ps: [f64; 3],
+    /// The level of the data until its first transition.
+    pub data_high: bool,
+    /// The threshold crossings of the two data transitions, in time order.
+    pub data_at_ps: [f64; 2],
+    /// Full rail-to-rail durations, in ps.
+    pub clock_ramp_ps: f64,
+    pub data_ramp_ps: f64,
+    pub load_ff: f64,
+    /// The input threshold voltages of a rising and a falling crossing.
+    pub rise_v: f64,
+    pub fall_v: f64,
+    pub output_v: f64,
+    /// The first and last slew crossings in time order.
+    pub slew_from_v: f64,
+    pub slew_to_v: f64,
+}
+
+/// What one capture attempt produced.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Outcome {
+    /// Clock-to-output delay at the output threshold, or `None` when the
+    /// output never crossed it.
+    pub delay_ps: Option<f64>,
+    /// Time between the output slew thresholds, or `None` when either was
+    /// never crossed.
+    pub slew_ps: Option<f64>,
+    /// The output voltage at the end of the run, in volts.
+    pub final_v: f64,
+    /// Signed integral of the clock source current around the measured edge,
+    /// in femtocoulombs.
+    pub clock_charge_fc: f64,
+    /// Signed integral of the data source current around its first
+    /// transition, in femtocoulombs.
+    pub data_charge_fc: f64,
+}
+
 /// Simulate independent transitions. Return one measurement per stimulus,
 /// in request order, or an error if any measurement cannot be made.
 pub trait Simulator {
@@ -81,6 +195,20 @@ pub trait Simulator {
         corner: Corner,
         points: &[Stimulus],
     ) -> Result<Vec<Measurement>, Error>;
+
+    /// Simulate clocked captures of a sequential cell. Return one outcome
+    /// per capture, in request order. A capture whose output never crosses
+    /// is an outcome without a delay, not an error.
+    fn capture(
+        &self,
+        _cell: &Cell,
+        _corner: Corner,
+        _captures: &[Capture],
+    ) -> Result<Vec<Outcome>, Error> {
+        Err(Error::Simulation(
+            "sequential cells need a simulator that captures them".into(),
+        ))
+    }
 }
 
 /// Characterization is all-or-nothing. No missing measurement is interpolated.
@@ -88,10 +216,28 @@ pub trait Simulator {
 pub enum Error {
     Liberty(Box<LibertyError>),
     Invalid(String),
-    UnusedInput { cell: String, pin: String },
+    UnusedInput {
+        cell: String,
+        pin: String,
+    },
     AmbiguousSubcircuit(String),
     Simulation(String),
     Measurement(String),
+    /// A setup or hold search found no margin with one verdict up to its
+    /// limit, so the table point has no value.
+    NoBracket {
+        cell: String,
+        /// The data pin whose table holds the point.
+        pin: String,
+        check: Check,
+        /// The data edge whose table holds the point.
+        edge: Transition,
+        clock_slew_ps: f64,
+        data_slew_ps: f64,
+        /// The verdict no margin had.
+        missing: search::Missing,
+        limit_ps: f64,
+    },
 }
 
 impl fmt::Display for Error {
@@ -110,6 +256,21 @@ impl fmt::Display for Error {
             }
             Self::Simulation(s) => write!(f, "simulation failed: {s}"),
             Self::Measurement(s) => write!(f, "measurement failed: {s}"),
+            Self::NoBracket {
+                cell,
+                pin,
+                check,
+                edge,
+                clock_slew_ps,
+                data_slew_ps,
+                missing,
+                limit_ps,
+            } => write!(
+                f,
+                "no {missing} margin for the {check} {} of {cell}/{pin} at clock slew \
+                 {clock_slew_ps} ps and data slew {data_slew_ps} ps within {limit_ps} ps",
+                constraint_name(*edge)
+            ),
         }
     }
 }
@@ -120,6 +281,54 @@ impl From<LibertyError> for Error {
     fn from(e: LibertyError) -> Self {
         Self::Liberty(Box::new(e))
     }
+}
+
+/// A constraint table of a flip-flop's data pin: setup or hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    Setup,
+    Hold,
+}
+
+impl fmt::Display for Check {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Setup => "setup",
+            Self::Hold => "hold",
+        })
+    }
+}
+
+fn constraint_name(edge: Transition) -> &'static str {
+    match edge {
+        Rise => "rise_constraint",
+        Fall => "fall_constraint",
+    }
+}
+
+/// One setup or hold table point that was searched.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchReport {
+    pub cell: String,
+    /// The data pin whose table holds the point.
+    pub pin: String,
+    pub check: Check,
+    /// The data edge whose table holds the point.
+    pub edge: Transition,
+    pub clock_slew_ps: f64,
+    pub data_slew_ps: f64,
+    /// The margin written to the table, in ps.
+    pub margin_ps: f64,
+    /// Simulator runs: one settled reference and the trials of the search.
+    pub runs: usize,
+}
+
+/// What characterizing the sequential cells took.
+#[derive(Debug, Default, PartialEq)]
+pub struct Report {
+    /// One entry per setup or hold table point, in the order the file writes
+    /// them.
+    pub searches: Vec<SearchReport>,
 }
 
 // Liberty Reference Manual R-2020.09, ch. 2, library group. The engine
@@ -180,14 +389,40 @@ impl Thresholds {
             ),
         }
     }
+
+    /// The full rail-to-rail duration, in ps, of a ramp whose transition
+    /// between the slew thresholds of `edge` is `slew` ps.
+    fn ramp_ps(&self, slew: f64, edge: Transition) -> Result<f64, Error> {
+        let (start, end) = self.slew_window(edge);
+        let ramp = slew * self.slew.derate * 100.0 / (end - start).abs();
+        if ramp.is_finite() && ramp > 0.0 {
+            Ok(ramp)
+        } else {
+            Err(Error::Invalid("input ramp duration".into()))
+        }
+    }
 }
 
 struct Timing<'a> {
-    input: &'a str,
-    output: &'a str,
+    /// The pin the group sits on and its related pin.
+    pin: &'a str,
+    related: &'a str,
     sense: TimingSense,
+    /// The `timing_type` the group states.
+    timing_type: &'static str,
     // Pairs of output rise and fall in row-major order.
     values: Vec<Measurement>,
+}
+
+/// One `timing` group of a constraint: a setup or hold check with a table
+/// per data edge, row-major over the clock slews then the data slews.
+struct Constraint<'a> {
+    /// The data pin the group sits on and the clock it relates to.
+    pin: &'a str,
+    related: &'a str,
+    timing_type: &'static str,
+    rise: Vec<f64>,
+    fall: Vec<f64>,
 }
 
 fn identifier(name: &str) -> Result<(), Error> {
@@ -207,6 +442,13 @@ fn identifier(name: &str) -> Result<(), Error> {
 /// by [`Library::from_ast`], simple identifiers and up to 12 inputs per cell.
 /// All output functions must depend only on scalar inputs.
 ///
+/// A cell with an `ff` group is a flip-flop with one clock and one data
+/// input, each output a function of its state alone. It gets clock-to-output
+/// tables over clock slew and load, with the data switching at the clock's
+/// slew, and setup and hold tables over clock slew and data slew, searched
+/// as [`Sweep::setup_hold`] says over the first output, which carries the
+/// smallest load of the sweep.
+///
 /// Returns an error on unsupported cells, bad axes, unused inputs or any
 /// failed simulation or measurement.
 pub fn characterize(
@@ -214,6 +456,16 @@ pub fn characterize(
     sweep: &Sweep,
     simulator: &impl Simulator,
 ) -> Result<String, Error> {
+    characterize_with_report(skeleton, sweep, simulator).map(|(text, _)| text)
+}
+
+/// [`characterize`], with the number of simulator runs behind every setup and
+/// hold table point.
+pub fn characterize_with_report(
+    skeleton: &str,
+    sweep: &Sweep,
+    simulator: &impl Simulator,
+) -> Result<(String, Report), Error> {
     let corner = sweep.corner;
     if !corner.voltage.is_finite() || corner.voltage <= 0.0 || !corner.temperature.is_finite() {
         return Err(Error::Invalid("corner".into()));
@@ -232,6 +484,19 @@ pub fn characterize(
     if sweep.slews_ps[0] == 0.0 {
         return Err(Error::Invalid("zero input slew".into()));
     }
+    let setup_hold = &sweep.setup_hold;
+    let [low, high] = setup_hold.limits.bracket_ps;
+    if !(low.is_finite() && high.is_finite() && low < high)
+        || !setup_hold.limits.limit_ps.is_finite()
+        || setup_hold.limits.limit_ps <= 0.0
+        || setup_hold.limits.limit_ps >= setup_hold.settled_ps
+        || !(setup_hold.limits.resolution_ps.is_finite() && setup_hold.limits.resolution_ps > 0.0)
+        || !setup_hold.settled_ps.is_finite()
+        || setup_hold.settled_ps <= 0.0
+        || !(setup_hold.degradation.is_finite() && setup_hold.degradation >= 0.0)
+    {
+        return Err(Error::Invalid("setup and hold search".into()));
+    }
     let ast = parse(skeleton).map_err(LibertyError::from)?;
     let library = Library::from_ast(&ast)?;
     let root = groups(&ast.items, "library")
@@ -244,6 +509,7 @@ pub fn characterize(
     simulator.validate_cells(&library.cells)?;
     let thresholds = Thresholds::read(root, library.slew_thresholds)?;
     let mut text = write::header(&library.name, sweep, &thresholds);
+    let mut report = Report::default();
     for (cell, group) in library.cells.iter().zip(groups(&root.items, "cell")) {
         let job = Job {
             cell,
@@ -251,10 +517,10 @@ pub fn characterize(
             thresholds: &thresholds,
             simulator,
         };
-        job.characterize_cell(&mut text, group)?;
+        job.characterize(group, &mut text, &mut report)?;
     }
     text.push_str("}\n");
-    Ok(text)
+    Ok((text, report))
 }
 
 fn groups<'a>(items: &'a [Item<'a>], name: &'static str) -> impl Iterator<Item = &'a Group<'a>> {
@@ -272,7 +538,20 @@ struct Job<'a> {
 }
 
 impl Job<'_> {
-    fn characterize_cell(&self, text: &mut String, group: &Group) -> Result<(), Error> {
+    fn characterize(
+        &self,
+        group: &Group,
+        text: &mut String,
+        report: &mut Report,
+    ) -> Result<(), Error> {
+        if let Some(ff) = &self.cell.ff {
+            flop::characterize(self, group, ff, text, report)
+        } else {
+            self.characterize_combinational(text, group)
+        }
+    }
+
+    fn characterize_combinational(&self, text: &mut String, group: &Group) -> Result<(), Error> {
         let cell = self.cell;
         let arcs::Plan { inputs, arcs } = arcs::plan(cell, group)?;
         let mut caps = BTreeMap::new();
@@ -280,9 +559,10 @@ impl Job<'_> {
         for (output, arc) in arcs {
             let input = inputs[arc.input];
             let mut timing = Timing {
-                input,
-                output,
+                pin: output,
+                related: input,
                 sense: arc.sense,
+                timing_type: "combinational",
                 values: Vec::new(),
             };
             for state in arc.states {
@@ -331,9 +611,13 @@ impl Job<'_> {
             text,
             cell,
             group,
-            &caps,
-            &timings,
-            self.sweep.loads_ff.len(),
+            None,
+            write::Tables {
+                caps,
+                timings,
+                constraints: Vec::new(),
+                columns: self.sweep.loads_ff.len(),
+            },
         );
         Ok(())
     }
@@ -356,11 +640,7 @@ impl Job<'_> {
                     } else {
                         Fall
                     };
-                    let (start, end) = t.slew_window(input_edge);
-                    let ramp_ps = slew * t.slew.derate * 100.0 / (end - start).abs();
-                    if !ramp_ps.is_finite() || ramp_ps <= 0.0 {
-                        return Err(Error::Invalid("input ramp duration".into()));
-                    }
+                    let ramp_ps = t.ramp_ps(slew, input_edge)?;
                     let (from, to) = t.slew_window(output_edge);
                     points.push(Stimulus {
                         input,

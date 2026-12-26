@@ -1,0 +1,531 @@
+//! Flip-flop characterization against a stand-in simulator whose setup and
+//! hold thresholds are known, including a negative hold time.
+
+mod common;
+
+use chronos::liberty::{parse, Cell, Library, Table, TimingArc, TimingSense, TimingType, Variable};
+use chronos::sta::Transition::{self, Fall, Rise};
+use chronos_char::search;
+use chronos_char::{
+    characterize, characterize_with_report, Capture, Check, Corner, Error, Limits, Measurement,
+    Outcome, SetupHold, Simulator, Stimulus, Sweep,
+};
+use std::cell::Cell as Count;
+
+const LIB: &str = r#"
+library (flops) {
+    time_unit : "1ns"; capacitive_load_unit (1, pf);
+    voltage_unit : "1V"; current_unit : "1mA";
+    pulling_resistance_unit (1, kohm); leakage_power_unit : "1nW";
+    input_threshold_pct_rise : 40;
+    input_threshold_pct_fall : 60;
+    output_threshold_pct_rise : 50;
+    output_threshold_pct_fall : 50;
+    slew_lower_threshold_pct_rise : 20;
+    slew_upper_threshold_pct_rise : 80;
+    slew_lower_threshold_pct_fall : 15;
+    slew_upper_threshold_pct_fall : 85;
+    slew_derate_from_library : 0.8;
+    cell (DFF) {
+        ff (IQ, IQN) {
+            clocked_on : "CK";
+            next_state : "D";
+        }
+        pin (CK) { direction : input; }
+        pin (D) { direction : input; }
+        pin (Q) { direction : output; function : "IQ"; }
+    }
+    cell (DFFN) {
+        ff (IQ, IQN) {
+            clocked_on : "CK'";
+            next_state : "D";
+        }
+        pin (D) { direction : input; }
+        pin (CK) { direction : input; }
+        pin (Q) { direction : output; function : "IQ"; }
+        pin (QN) { direction : output; function : "!IQ"; }
+    }
+}"#;
+
+const SETTINGS: SetupHold = SetupHold {
+    limits: Limits {
+        bracket_ps: [0.0, 16.0],
+        limit_ps: 40.0,
+        resolution_ps: 0.5,
+    },
+    degradation: 0.05,
+    settled_ps: 100.0,
+};
+
+const SWEEP: Sweep = Sweep {
+    corner: Corner {
+        voltage: 1.0,
+        temperature: 25.0,
+    },
+    slews_ps: &[10.0, 40.0],
+    loads_ff: &[1.0, 4.0],
+    setup_hold: SETTINGS,
+};
+
+// The margin each check passes from, by data edge: the hold time of a
+// rising data edge is negative.
+const THRESHOLDS: [[f64; 2]; 2] = [[20.0, 15.0], [-5.0, 3.0]];
+
+fn threshold(check: Check, edge: Transition) -> f64 {
+    THRESHOLDS[usize::from(check == Check::Hold)][usize::from(edge == Fall)]
+}
+
+fn passes(check: Check, edge: Transition, margin: f64) -> bool {
+    margin >= threshold(check, edge)
+}
+
+// The full-swing ramp of a transition of `slew` ps in the skeleton's
+// convention: a derate of 0.8 over a 60 % rise window and a 70 % fall window.
+fn ramp(slew: f64, edge: Transition) -> f64 {
+    slew * 0.8 * 100.0 / if edge == Rise { 60.0 } else { 70.0 }
+}
+
+// The settled delay the stand-in reports for a capture.
+fn settled_delay(clock_ramp_ps: f64, data_ramp_ps: f64, load_ff: f64) -> f64 {
+    50.0 + clock_ramp_ps + data_ramp_ps + load_ff
+}
+
+struct Fake {
+    /// Overrides every threshold when set.
+    threshold: Option<f64>,
+    calls: Count<usize>,
+}
+
+impl Fake {
+    fn new() -> Self {
+        Self {
+            threshold: None,
+            calls: Count::new(0),
+        }
+    }
+
+    fn with(threshold: f64) -> Self {
+        Self {
+            threshold: Some(threshold),
+            calls: Count::new(0),
+        }
+    }
+
+    /// The trial a capture describes, read back from its waveform: data
+    /// that settled before the edge makes a hold trial, constrained by its
+    /// return; otherwise a setup trial, constrained by its first transition.
+    fn trial(c: &Capture) -> (Check, Transition, f64) {
+        let measured = c.clock_at_ps[2];
+        let settled = SETTINGS.settled_ps;
+        if (c.data_at_ps[0] - (measured - settled)).abs() < 1e-9 {
+            (
+                Check::Hold,
+                if c.data_high { Rise } else { Fall },
+                c.data_at_ps[1] - measured,
+            )
+        } else {
+            (
+                Check::Setup,
+                if c.data_high { Fall } else { Rise },
+                measured - c.data_at_ps[0],
+            )
+        }
+    }
+}
+
+impl Simulator for Fake {
+    fn simulate(&self, _: &Cell, _: Corner, _: &[Stimulus]) -> Result<Vec<Measurement>, Error> {
+        panic!("a flip-flop has no combinational stimuli")
+    }
+
+    fn capture(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        captures: &[Capture],
+    ) -> Result<Vec<Outcome>, Error> {
+        assert_eq!(corner, SWEEP.corner);
+        assert!(["DFF", "DFFN"].contains(&cell.name.as_str()));
+        captures
+            .iter()
+            .map(|c| {
+                self.calls.set(self.calls.get() + 1);
+                assert_eq!((c.clock, c.data), ("CK", "D"));
+                assert!(["Q", "QN"].contains(&c.output));
+                assert_eq!(c.clock_edge == Rise, cell.name == "DFF");
+                // The initializing edge precedes the earliest data
+                // transition by at least the settled time, and the clock
+                // returns to its inactive level in between.
+                let [init, returned, _] = c.clock_at_ps;
+                assert!((returned - init - SETTINGS.settled_ps / 2.0).abs() < 1e-9);
+                assert!(init + SETTINGS.settled_ps < c.data_at_ps[0]);
+                assert!(returned + SETTINGS.settled_ps / 2.0 < c.data_at_ps[0]);
+                assert!(c.data_at_ps[1] > c.data_at_ps[0]);
+                assert!(c.clock_ramp_ps > 0.0 && c.data_ramp_ps > 0.0);
+                assert_eq!((c.rise_v, c.fall_v), (0.4, 0.6));
+                let (check, edge, margin) = Self::trial(c);
+                let limit = self.threshold.unwrap_or_else(|| threshold(check, edge));
+                let pass = margin >= limit;
+                let settled = settled_delay(c.clock_ramp_ps, c.data_ramp_ps, c.load_ff);
+                Ok(Outcome {
+                    delay_ps: pass.then_some(settled),
+                    slew_ps: pass.then_some(settled),
+                    final_v: if (c.output_edge == Rise) == pass {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    clock_charge_fc: 2.0 * c.clock_ramp_ps,
+                    data_charge_fc: -c.data_ramp_ps,
+                })
+            })
+            .collect()
+    }
+}
+
+fn axes(table: &Option<Table>) -> (Vec<f64>, Vec<f64>) {
+    let Some(Table::Two { table, .. }) = table else {
+        panic!("missing 2D table")
+    };
+    (table.axis1().to_vec(), table.axis2().to_vec())
+}
+
+fn variables(table: &Option<Table>) -> (Variable, Variable) {
+    let Some(Table::Two {
+        variable_1,
+        variable_2,
+        ..
+    }) = table
+    else {
+        panic!("missing 2D table")
+    };
+    (*variable_1, *variable_2)
+}
+
+fn value(table: &Option<Table>, x: f64, y: f64) -> f64 {
+    let Some(Table::Two { table, .. }) = table else {
+        panic!("missing 2D table")
+    };
+    table.eval(x, y)
+}
+
+fn check<'a>(lib: &'a Library, cell: &str, kind: TimingType) -> &'a TimingArc {
+    lib.cell(cell)
+        .unwrap()
+        .pin("D")
+        .unwrap()
+        .timing
+        .iter()
+        .find(|arc| arc.timing_type == Some(kind))
+        .unwrap()
+}
+
+fn arc<'a>(lib: &'a Library, cell: &str, pin: &str) -> &'a TimingArc {
+    &lib.cell(cell).unwrap().pin(pin).unwrap().timing[0]
+}
+
+/// Whether a written constraint value is the stand-in's threshold found by
+/// the search: the value passes, lies within the resolution above the
+/// threshold, and one resolution below it fails.
+fn verified(value: f64, check: Check, edge: Transition) -> bool {
+    let resolution = SETTINGS.limits.resolution_ps;
+    passes(check, edge, value)
+        && 0.0 <= value - threshold(check, edge)
+        && value - threshold(check, edge) <= resolution
+        && !passes(check, edge, value - resolution)
+}
+
+#[test]
+fn tables_timing_types_and_run_report() {
+    let fake = Fake::new();
+    let (text, report) = characterize_with_report(LIB, &SWEEP, &fake).unwrap();
+    assert_eq!(text, characterize(LIB, &SWEEP, &Fake::new()).unwrap());
+    let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
+    for (cell, edge, kind, setup, hold, outputs) in [
+        (
+            "DFF",
+            Rise,
+            TimingType::RisingEdge,
+            TimingType::SetupRising,
+            TimingType::HoldRising,
+            &[("Q", false)][..],
+        ),
+        (
+            "DFFN",
+            Fall,
+            TimingType::FallingEdge,
+            TimingType::SetupFalling,
+            TimingType::HoldFalling,
+            &[("Q", false), ("QN", true)][..],
+        ),
+    ] {
+        assert_eq!(lib.cell(cell).unwrap().ff.as_ref().unwrap().variable1, "IQ");
+        // Each clock-to-output arc states the active clock edge and holds
+        // the stand-in's settled delay over clock slew and load.
+        for (pin, inverting) in outputs {
+            let output = arc(&lib, cell, pin);
+            assert_eq!(output.related_pin.as_deref(), Some("CK"));
+            assert_eq!(output.timing_type, Some(kind));
+            assert_eq!(output.timing_sense, Some(TimingSense::NonUnate));
+            for (table, output_edge, is_slew) in [
+                (&output.cell_rise, Rise, false),
+                (&output.cell_fall, Fall, false),
+                (&output.rise_transition, Rise, true),
+                (&output.fall_transition, Fall, true),
+            ] {
+                assert_eq!(
+                    axes(table),
+                    (SWEEP.slews_ps.to_vec(), SWEEP.loads_ff.to_vec())
+                );
+                for &slew in SWEEP.slews_ps {
+                    for &load in SWEEP.loads_ff {
+                        let data_edge = if (output_edge == Fall) != *inverting {
+                            Fall
+                        } else {
+                            Rise
+                        };
+                        let settled = settled_delay(ramp(slew, edge), ramp(slew, data_edge), load);
+                        let expected = if is_slew { settled / 0.8 } else { settled };
+                        assert_eq!(value(table, slew, load), expected, "{cell}/{pin}");
+                    }
+                }
+            }
+        }
+        // Every constraint value is on the passing side of its threshold,
+        // over the clock slews in rows and the data slews in columns.
+        for (kind, check_kind) in [(setup, Check::Setup), (hold, Check::Hold)] {
+            let group = check(&lib, cell, kind);
+            assert_eq!(group.related_pin.as_deref(), Some("CK"));
+            for (table, data_edge) in [
+                (&group.rise_constraint, Rise),
+                (&group.fall_constraint, Fall),
+            ] {
+                assert_eq!(
+                    variables(table),
+                    (
+                        Variable::RelatedPinTransition,
+                        Variable::ConstrainedPinTransition
+                    )
+                );
+                assert_eq!(
+                    axes(table),
+                    (SWEEP.slews_ps.to_vec(), SWEEP.slews_ps.to_vec())
+                );
+                for &clock_slew in SWEEP.slews_ps {
+                    for &data_slew in SWEEP.slews_ps {
+                        let written = value(table, clock_slew, data_slew);
+                        assert!(
+                            verified(written, check_kind, data_edge),
+                            "{cell} {kind:?}: {written}"
+                        );
+                        // Negative controls: the failing side of the final
+                        // bracket, and the other check's threshold, fail.
+                        assert!(!verified(
+                            written - SETTINGS.limits.resolution_ps,
+                            check_kind,
+                            data_edge
+                        ));
+                        let swapped = if check_kind == Check::Setup {
+                            Check::Hold
+                        } else {
+                            Check::Setup
+                        };
+                        assert!(!verified(written, swapped, data_edge));
+                    }
+                }
+            }
+        }
+    }
+    // Pin capacitances are the largest charges over the grid.
+    let dff = lib.cell("DFF").unwrap();
+    assert_eq!(
+        dff.pin("CK").unwrap().capacitance,
+        Some(2.0 * ramp(40.0, Rise))
+    );
+    assert_eq!(dff.pin("D").unwrap().capacitance, Some(ramp(40.0, Rise)));
+    // The runs reported per table point add up to the captures the stand-in
+    // saw, besides the settled captures of the clock-to-output grid.
+    let outputs = 1 + 2;
+    let settled = outputs * SWEEP.slews_ps.len() * SWEEP.loads_ff.len() * 2;
+    assert_eq!(
+        report.searches.iter().map(|s| s.runs).sum::<usize>() + settled,
+        fake.calls.get()
+    );
+    let points = 2 * 2 * SWEEP.slews_ps.len() * SWEEP.slews_ps.len();
+    assert_eq!(report.searches.len(), 2 * points);
+    for s in &report.searches {
+        let rising = s.cell == "DFF";
+        let kind = match (s.check, rising) {
+            (Check::Setup, true) => TimingType::SetupRising,
+            (Check::Setup, false) => TimingType::SetupFalling,
+            (Check::Hold, true) => TimingType::HoldRising,
+            (Check::Hold, false) => TimingType::HoldFalling,
+        };
+        let group = check(&lib, &s.cell, kind);
+        let table = if s.edge == Rise {
+            &group.rise_constraint
+        } else {
+            &group.fall_constraint
+        };
+        assert_eq!(s.pin, "D");
+        assert_eq!(s.margin_ps, value(table, s.clock_slew_ps, s.data_slew_ps));
+        assert!(s.runs >= 3);
+    }
+    common::pipeline(&lib, "DFF", true);
+    common::pipeline(&lib, "DFFN", false);
+}
+
+#[test]
+fn no_bracket_is_a_typed_error_naming_the_point() {
+    // A setup time beyond the limit: no margin passes up to it.
+    let err = characterize(LIB, &SWEEP, &Fake::with(100.0)).unwrap_err();
+    assert!(matches!(
+        &err,
+        Error::NoBracket { cell, pin, check, edge, clock_slew_ps, data_slew_ps, missing: search::Missing::Pass, limit_ps }
+            if cell == "DFF" && pin == "D" && *check == Check::Setup && *edge == Rise
+                && *clock_slew_ps == 10.0 && *data_slew_ps == 10.0 && *limit_ps == 40.0
+    ));
+    assert!(
+        err.to_string().contains(
+            "no passing margin for the setup rise_constraint of DFF/D at clock slew 10 ps and data slew 10 ps within 40 ps"
+        ),
+        "{err}"
+    );
+    // A hold time below the negative limit: every margin down to it passes.
+    let err = characterize(LIB, &SWEEP, &Fake::with(-1000.0)).unwrap_err();
+    assert!(matches!(
+        &err,
+        Error::NoBracket {
+            missing: search::Missing::Fail,
+            check: Check::Setup,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn search_on_the_stand_in_thresholds() {
+    for (check_kind, edge) in [
+        (Check::Setup, Rise),
+        (Check::Setup, Fall),
+        (Check::Hold, Rise),
+        (Check::Hold, Fall),
+    ] {
+        let found = search::find(&SETTINGS.limits, |m| {
+            Ok::<_, ()>(passes(check_kind, edge, m))
+        })
+        .unwrap();
+        assert!(passes(check_kind, edge, found.passing_ps));
+        assert!(!passes(check_kind, edge, found.failing_ps));
+        assert!(found.passing_ps - threshold(check_kind, edge) <= SETTINGS.limits.resolution_ps);
+    }
+}
+
+#[test]
+fn invalid_settings_and_skeletons_are_refused() {
+    for settings in [
+        SetupHold {
+            limits: Limits {
+                bracket_ps: [16.0, 0.0],
+                ..SETTINGS.limits
+            },
+            ..SETTINGS
+        },
+        SetupHold {
+            limits: Limits {
+                limit_ps: 0.0,
+                ..SETTINGS.limits
+            },
+            ..SETTINGS
+        },
+        SetupHold {
+            limits: Limits {
+                limit_ps: 100.0,
+                ..SETTINGS.limits
+            },
+            ..SETTINGS
+        },
+        SetupHold {
+            limits: Limits {
+                resolution_ps: 0.0,
+                ..SETTINGS.limits
+            },
+            ..SETTINGS
+        },
+        SetupHold {
+            degradation: -0.1,
+            ..SETTINGS
+        },
+        SetupHold {
+            settled_ps: f64::NAN,
+            ..SETTINGS
+        },
+    ] {
+        let sweep = Sweep {
+            setup_hold: settings,
+            ..SWEEP
+        };
+        assert!(
+            matches!(
+                characterize(LIB, &sweep, &Fake::new()),
+                Err(Error::Invalid(_))
+            ),
+            "{settings:?}"
+        );
+    }
+    for invalid in [
+        LIB.replace("clocked_on : \"CK\";", "clocked_on : \"CK & D\";"),
+        format!(
+            "{}\n{}",
+            LIB.replace("cell (DFF) {", "cell (LATCH) {")
+                .replace("ff (IQ, IQN) {", "latch (IQ, IQN) {")
+                .replace("clocked_on :", "enable :")
+                .replace("next_state :", "data_in :"),
+            ""
+        ),
+    ] {
+        let err = characterize(&invalid, &SWEEP, &Fake::new());
+        assert!(matches!(err, Err(Error::Invalid(_))), "{err:?}");
+    }
+    let edits = [
+        |lib: &str| {
+            lib.replace(
+                "clocked_on : \"CK'\";",
+                "clocked_on : \"CK'\";\n            clocked_on_also : \"CK\";",
+            )
+        },
+        |lib: &str| lib.replacen("next_state : \"D\";", "next_state : \"D | CK\";", 1),
+        |lib: &str| {
+            lib.replacen(
+                "next_state : \"D\";",
+                "next_state : \"D\";\n            clear : \"CK'\";",
+                1,
+            )
+        },
+        |lib: &str| {
+            lib.replacen(
+                "pin (CK) { direction : input; }",
+                "pin (E) { direction : input; }\n        pin (CK) { direction : input; }",
+                1,
+            )
+        },
+        |lib: &str| lib.replacen("clocked_on : \"CK\";", "clocked_on : \"D\";", 1),
+        |lib: &str| lib.replace("function : \"!IQ\";", "function : \"CK\";"),
+        |lib: &str| {
+            lib.replacen("function : \"IQ\"; }", "function : \"IQ\"; timing () { related_pin : \"CK\"; timing_type : rising_edge; } }", 1)
+        },
+        |lib: &str| {
+            lib.replacen(
+                "pin (Q) { direction : output; function : \"IQ\"; }",
+                "pin (Q) { direction : output; }",
+                1,
+            )
+        },
+    ];
+    for (i, edit) in edits.into_iter().enumerate() {
+        let edited = edit(LIB);
+        assert_ne!(edited, LIB, "edit {i} changed nothing");
+        let err = characterize(&edited, &SWEEP, &Fake::new());
+        assert!(matches!(err, Err(Error::Invalid(_))), "edit {i}: {err:?}");
+    }
+}

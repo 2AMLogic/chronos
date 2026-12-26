@@ -1,6 +1,7 @@
-//! Write a one-corner library on stdout. The SPICE files are trusted inputs.
+//! Write a one-corner library on stdout and the runs behind every setup and
+//! hold table point on stderr. The SPICE files are trusted inputs.
 
-use chronos_char::{characterize, Corner, Ngspice, Sweep};
+use chronos_char::{characterize_with_report, Corner, Ngspice, SetupHold, Sweep};
 use std::{env, fs};
 
 fn axis(list: &str) -> Result<Vec<f64>, std::num::ParseFloatError> {
@@ -22,6 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         slews_ps: &axis(slews)?,
         loads_ff: &axis(loads)?,
+        setup_hold: SetupHold::DEFAULT,
     };
     let mut source = String::new();
     for path in sources {
@@ -30,11 +32,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         source.push_str(&format!(".include \"{path}\"\n"));
     }
-    let text = characterize(
+    let (text, report) = characterize_with_report(
         &fs::read_to_string(skeleton)?,
         &sweep,
         &Ngspice::new(&source),
     )?;
     print!("{text}");
+    for search in &report.searches {
+        eprintln!(
+            "{}/{}/{} {}: {:.4} ps in {} runs",
+            search.cell, search.pin, search.check, search.edge, search.margin_ps, search.runs
+        );
+    }
     Ok(())
 }

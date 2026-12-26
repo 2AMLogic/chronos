@@ -1,7 +1,8 @@
 //! Liberty Reference Manual R-2020.09, library, lu_table_template, cell,
-//! pin and timing groups. Only the scalar combinational subset we measure.
+//! ff, pin and timing groups. Only the scalar combinational and flip-flop
+//! subsets we measure.
 
-use super::{groups, Sweep, Thresholds, Timing};
+use super::{groups, Constraint, Sweep, Thresholds, Timing};
 use chronos::liberty::{Cell, Direction, Group, Item, TimingSense};
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -13,6 +14,27 @@ fn numbers(values: impl Iterator<Item = f64>) -> String {
         .map(|x| format!("{x:.16e}"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// A `values` row: each row of the grid on its own line.
+fn rows(values: &[f64], columns: usize) -> String {
+    values
+        .chunks_exact(columns)
+        .map(|row| format!("\"{}\"", numbers(row.iter().copied())))
+        .collect::<Vec<_>>()
+        .join(", \\\n                  ")
+}
+
+/// Everything measured for one cell, by pin.
+pub(super) struct Tables<'a> {
+    /// The input capacitance of each input pin, in fF.
+    pub caps: BTreeMap<&'a str, f64>,
+    /// The delay and slew arcs, each on the output it sits on.
+    pub timings: Vec<Timing<'a>>,
+    /// The setup and hold checks, each on the data pin it sits on.
+    pub constraints: Vec<Constraint<'a>>,
+    /// The loads of the delay and the data slews of the constraint grid.
+    pub columns: usize,
 }
 
 pub(super) fn header(name: &str, sweep: &Sweep, t: &Thresholds) -> String {
@@ -43,30 +65,45 @@ pub(super) fn header(name: &str, sweep: &Sweep, t: &Thresholds) -> String {
     ] {
         writeln!(out, "  {attr} : {value:.16e};").unwrap();
     }
+    let slews = numbers(sweep.slews_ps.iter().copied());
     writeln!(
         out,
         r#"  lu_table_template (delay_slew) {{
     variable_1 : input_net_transition;
     variable_2 : total_output_net_capacitance;
-    index_1 ("{}");
+    index_1 ("{slews}");
     index_2 ("{}");
+  }}
+  lu_table_template (constraint) {{
+    variable_1 : related_pin_transition;
+    variable_2 : constrained_pin_transition;
+    index_1 ("{slews}");
+    index_2 ("{slews}");
   }}"#,
-        numbers(sweep.slews_ps.iter().copied()),
         numbers(sweep.loads_ff.iter().copied())
     )
     .unwrap();
     out
 }
 
+/// Write a cell: its `ff` group when it has one, then each pin with its
+/// capacitance, function and timing groups.
 pub(super) fn cell(
     out: &mut String,
     cell: &Cell,
     group: &Group,
-    caps: &BTreeMap<&str, f64>,
-    timings: &[Timing],
-    columns: usize,
+    ff: Option<&Group>,
+    Tables {
+        caps,
+        timings,
+        constraints,
+        columns,
+    }: Tables,
 ) {
     writeln!(out, "  cell ({}) {{", cell.name).unwrap();
+    if let Some(ff) = ff {
+        ff_group(out, ff);
+    }
     for (pin, source) in cell.pins.iter().zip(groups(&group.items, "pin")) {
         writeln!(out, "    pin ({}) {{", pin.name).unwrap();
         if pin.direction == Direction::Input {
@@ -76,6 +113,9 @@ pub(super) fn cell(
                 "      direction : input;\n      capacitance : {cap:.16e};"
             )
             .unwrap();
+            for check in constraints.iter().filter(|c| c.pin == pin.name) {
+                constraint(out, check, columns);
+            }
         } else {
             out.push_str("      direction : output;\n");
             // Keep the original expression, including its quoting and precedence.
@@ -86,13 +126,25 @@ pub(super) fn cell(
                     }
                 }
             }
-            for arc in timings.iter().filter(|a| a.output == pin.name) {
+            for arc in timings.iter().filter(|a| a.pin == pin.name) {
                 timing(out, arc, columns);
             }
         }
         out.push_str("    }\n");
     }
     out.push_str("  }\n");
+}
+
+// The ff group as the skeleton wrote it: its state names and attributes.
+fn ff_group(out: &mut String, ff: &Group) {
+    let names: Vec<_> = ff.args.iter().map(|arg| arg.text).collect();
+    writeln!(out, "    ff ({}) {{", names.join(", ")).unwrap();
+    for item in &ff.items {
+        if let Item::Attr(a) = item {
+            writeln!(out, "      {} : {};", a.name, a.value.text).unwrap();
+        }
+    }
+    out.push_str("    }\n");
 }
 
 fn timing(out: &mut String, arc: &Timing, columns: usize) {
@@ -104,10 +156,10 @@ fn timing(out: &mut String, arc: &Timing, columns: usize) {
     writeln!(
         out,
         r#"      timing () {{
-        related_pin : "{}";
-        timing_type : combinational;
-        timing_sense : {sense};"#,
-        arc.input
+         related_pin : "{}";
+         timing_type : {};
+         timing_sense : {sense};"#,
+        arc.related, arc.timing_type
     )
     .unwrap();
     for (name, edge, slew) in [
@@ -116,26 +168,42 @@ fn timing(out: &mut String, arc: &Timing, columns: usize) {
         ("rise_transition", 0, true),
         ("fall_transition", 1, true),
     ] {
-        writeln!(out, "        {name} (delay_slew) {{").unwrap();
-        let rows = arc
+        let values: Vec<_> = arc
             .values
-            .chunks_exact(2 * columns)
-            .map(|row| {
-                let values =
-                    row.iter()
-                        .skip(edge)
-                        .step_by(2)
-                        .map(|m| if slew { m.slew_ps } else { m.delay_ps });
-                format!(r#""{}""#, numbers(values))
-            })
-            .collect::<Vec<_>>();
+            .iter()
+            .skip(edge)
+            .step_by(2)
+            .map(|m| if slew { m.slew_ps } else { m.delay_ps })
+            .collect();
         writeln!(
             out,
-            "          values ({});",
-            rows.join(", \\\n                  ")
+            "        {name} (delay_slew) {{\n          values ({});\n        }}",
+            rows(&values, columns)
         )
         .unwrap();
-        out.push_str("        }\n");
+    }
+    out.push_str("      }\n");
+}
+
+fn constraint(out: &mut String, check: &Constraint, columns: usize) {
+    writeln!(
+        out,
+        r#"      timing () {{
+        related_pin : "{}";
+        timing_type : {};"#,
+        check.related, check.timing_type
+    )
+    .unwrap();
+    for (name, values) in [
+        ("rise_constraint", &check.rise),
+        ("fall_constraint", &check.fall),
+    ] {
+        writeln!(
+            out,
+            "        {name} (constraint) {{\n          values ({});\n        }}",
+            rows(values, columns)
+        )
+        .unwrap();
     }
     out.push_str("      }\n");
 }

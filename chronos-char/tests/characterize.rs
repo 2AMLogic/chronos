@@ -1,6 +1,8 @@
 use chronos::liberty::{parse, Cell, Item, Library, Table, TimingSense};
 use chronos::sta::Transition::{Fall, Rise};
-use chronos_char::{characterize, Corner, Error, Measurement, Simulator, Stimulus, Sweep};
+use chronos_char::{
+    characterize, Corner, Error, Measurement, SetupHold, Simulator, Stimulus, Sweep,
+};
 
 const LIB: &str = r#"
 library (demo) {
@@ -30,6 +32,7 @@ const GRID: Sweep = Sweep {
     },
     slews_ps: &[8.0, 16.0],
     loads_ff: &[2.0, 5.0, 9.0],
+    setup_hold: SetupHold::DEFAULT,
 };
 
 struct Fake;
