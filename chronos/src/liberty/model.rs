@@ -14,8 +14,9 @@
 //! cell, a member of one of its `bus` or `bundle` groups, or a state variable
 //! of one of those groups, wherever in the cell it is declared. The `bus`,
 //! `bundle` and `type` groups are read for those names only: their timing,
-//! power and capacitance are passed over, like a `pg_pin` or a `statetable`
-//! group, which are not read at all.
+//! power and capacitance are passed over, like a `statetable` group, which
+//! is not read at all. A `pg_pin` group is read for its name, `pg_type` and
+//! `voltage_name`.
 //!
 //! Nothing here panics on input. A file that lacks something the model needs,
 //! or that says something the model cannot read, gives a [`LibertyError`]
@@ -221,13 +222,20 @@ impl Library {
     /// the library (Liberty Reference Manual R-2020.09, ch. 2, "pin Group"
     /// and "library Group"). `None` when neither states one, which is not a
     /// limit of zero.
+    ///
+    /// OpenSTA 3.1.0 does not check `default_max_capacitance`; applying it
+    /// is a deliberate divergence.
     pub fn max_capacitance(&self, pin: &Pin) -> Option<f64> {
         pin.max_capacitance.or(self.default_max_capacitance)
     }
 
     /// The limit of the transition at `pin`, in picoseconds: the
     /// `max_transition` of the pin, else the `default_max_transition` of the
-    /// library. `None` when neither states one.
+    /// library, whatever the pin's direction. `None` when neither states one.
+    ///
+    /// OpenSTA 3.1.0 applies the default to output pins only. Holding input
+    /// pins to it too is a deliberate divergence: a sink needs a limit for a
+    /// sizing or repeater pass to keep.
     pub fn max_transition(&self, pin: &Pin) -> Option<f64> {
         pin.max_transition.or(self.default_max_transition)
     }
@@ -697,6 +705,8 @@ pub struct Cell {
     pub cell_footprint: Option<String>,
     /// The `pin` groups of the cell, in file order.
     pub pins: Vec<Pin>,
+    /// The `pg_pin` groups of the cell, in file order: its supply pins.
+    pub pg_pins: Vec<PgPin>,
     /// Whether the cell has a `three_state` pin attribute, a `bus`, or a
     /// `bundle` whose behavior the scalar pin model does not capture.
     pub has_unmodeled_pins: bool,
@@ -743,6 +753,7 @@ impl Cell {
     ) -> Result<Self, LibertyError> {
         let names = Names::of(group, buses);
         let mut pins: Vec<Pin> = Vec::new();
+        let mut pg_pins: Vec<PgPin> = Vec::new();
         let mut has_unmodeled_pins = false;
         let mut leakage_power: Vec<LeakagePower> = Vec::new();
         let mut latches: Vec<Latch> = Vec::new();
@@ -769,6 +780,11 @@ impl Cell {
                     }
                     pins.push(pin);
                 }
+                "pg_pin" => pg_pins.push(PgPin {
+                    name: group_name(inner, "pg_pin")?.to_owned(),
+                    pg_type: text(&inner.items, "pg_type")?,
+                    voltage_name: text(&inner.items, "voltage_name")?,
+                }),
                 "bus" | "bundle" => has_unmodeled_pins = true,
                 "leakage_power" => leakage_power.push(LeakagePower::from_group(inner, units)?),
                 "ff" => {
@@ -792,6 +808,7 @@ impl Cell {
             leakage_power,
             cell_footprint: text(&group.items, "cell_footprint")?,
             pins,
+            pg_pins,
             has_unmodeled_pins,
         })
     }
@@ -1209,6 +1226,11 @@ pub struct Pin {
     /// The `fanout_load` attribute: what the pin counts for at its driver,
     /// a dimensionless number.
     pub fanout_load: Option<f64>,
+    /// The `related_power_pin` attribute: the supply pin that powers this
+    /// signal pin.
+    pub related_power_pin: Option<String>,
+    /// The `related_ground_pin` attribute.
+    pub related_ground_pin: Option<String>,
     /// The `timing` groups of the pin, in file order.
     pub timing: Vec<TimingArc>,
     /// The `internal_power` groups of the pin, in file order.
@@ -1257,10 +1279,24 @@ impl Pin {
             max_capacitance: optional(&group.items, "max_capacitance", units.capacitance)?,
             max_fanout: optional(&group.items, "max_fanout", Scale::IDENTITY)?,
             fanout_load: optional(&group.items, "fanout_load", Scale::IDENTITY)?,
+            related_power_pin: text(&group.items, "related_power_pin")?,
+            related_ground_pin: text(&group.items, "related_ground_pin")?,
             timing,
             internal_power,
         })
     }
+}
+
+/// A `pg_pin` group of a cell: one supply pin (Liberty Reference Manual
+/// R-2020.09, ch. 2, "pg_pin Group").
+#[derive(Debug, Clone, PartialEq)]
+pub struct PgPin {
+    /// The name in `pg_pin ( name )`.
+    pub name: String,
+    /// The `pg_type` attribute, such as `primary_power`.
+    pub pg_type: Option<String>,
+    /// The `voltage_name` attribute.
+    pub voltage_name: Option<String>,
 }
 
 /// An `ff` group of a cell: one flip-flop, single-stage or master-slave, and

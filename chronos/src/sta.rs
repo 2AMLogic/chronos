@@ -1717,7 +1717,9 @@ impl From<AnnotationError> for StaError {
 }
 
 /// The arrivals a vertex must keep separate. A clock retains its source
-/// port and waveform edge through reconvergence and inversion. Data paths
+/// port and waveform edge through reconvergence and inversion, and the
+/// selector state of the path from its source, which an endpoint it reaches
+/// matches its exceptions against. Data paths
 /// keep their selector state and launch phase for the endpoint requirement,
 /// and the source selected for macro characterization, if any.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1725,6 +1727,7 @@ enum ArrivalTag {
     Clock {
         launch: usize,
         source_edge: Transition,
+        selectors: Tag,
     },
     Data {
         selectors: Tag,
@@ -1745,6 +1748,7 @@ impl ArrivalTag {
             Self::Clock {
                 launch,
                 source_edge,
+                ..
             } => Some((launch, source_edge)),
             Self::Data { .. } => None,
         }
@@ -2793,14 +2797,19 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     continue;
                 };
                 let slew = start.slew[edge.index()];
-                // A clock source launches the clock network, where no
-                // exception applies; an input port launches a path, which
-                // starts at the port.
+                // A clock source and an input port each launch a path that
+                // starts at the port. What the clock network matched stops
+                // at a register, where the data path starts anew.
                 let tag = match start.source {
-                    StartSource::Clock(launch) => ArrivalTag::Clock {
-                        launch,
-                        source_edge: edge,
-                    },
+                    StartSource::Clock(launch) => {
+                        let name = self.launches[launch].name;
+                        let origin = Origin::register(terminal, edge, Some((name, edge)));
+                        ArrivalTag::Clock {
+                            launch,
+                            source_edge: edge,
+                            selectors: self.exceptions.at_start(self.netlist, v.0, &origin),
+                        }
+                    }
                     StartSource::Input(reference) => {
                         let clock = reference.launch_clock(analysis);
                         let origin = Origin::input(terminal, clock, edge);
@@ -3079,7 +3088,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         } else {
             source_tag
         };
-        if let ArrivalTag::Data { selectors, .. } = &mut tag {
+        {
+            let (ArrivalTag::Clock { selectors, .. } | ArrivalTag::Data { selectors, .. }) =
+                &mut tag;
             let v = edge.to.0;
             *selectors = self.exceptions.advance(
                 self.netlist,
@@ -3104,6 +3115,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             ArrivalTag::Clock {
                 launch,
                 source_edge,
+                ..
             } => self.launches[launch].clock.edge(source_edge),
             ArrivalTag::Data { phase, .. } => phase,
         }
@@ -3321,7 +3333,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 bound_only,
                 ..
             } => (selectors, bound_only),
-            ArrivalTag::Clock { .. } => (0, false),
+            ArrivalTag::Clock { selectors, .. } => (selectors, false),
         };
         let matched =
             self.exceptions

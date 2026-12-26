@@ -44,9 +44,10 @@
 //!   `max_transition`, or whose net loads it above its `max_capacitance`
 //!   ([`LimitViolation`]). The limits come from the Liberty reference
 //!   (Liberty Reference Manual R-2020.09, ch. 2, "pin Group" and "library
-//!   Group"). OpenSTA 3.1.0 checks a pin against its own limits alone and
-//!   reports none for a pin that relies on a library default; the harness
-//!   compares what it does report.
+//!   Group"). OpenSTA 3.1.0 applies `default_max_transition` to output pins
+//!   only, and does not check `default_max_capacitance`. Holding input pins
+//!   to the transition default, and drivers to the capacitance default, are
+//!   deliberate divergences; the rows both state agree.
 //!
 //! The nets are listed by name. With [`max_nets`](GuidanceOptions::max_nets)
 //! the most critical ones come first, by criticality and then by name, and
@@ -54,8 +55,9 @@
 //!
 //! [`cell_groups`] clusters the cells of a library that a sizing pass can
 //! choose between: the cells whose pins have the same names and directions,
-//! whose output pins have the same boolean `function`, and whose `ff` and
-//! `latch` groups behave alike, each ordered from the weakest to the
+//! with the same supply pins (`pg_pin` and the related supplies of each
+//! pin), whose output pins have the same boolean `function`, and whose `ff`
+//! and `latch` groups behave alike, each ordered from the weakest to the
 //! strongest drive. A cell needs a function for every output. The comparison
 //! enumerates up to 20 input and state variables and omits cells whose
 //! behaviour cannot be established within those variables, including those
@@ -416,10 +418,13 @@ pub fn cell_groups(library: &Library) -> Vec<CellGroup> {
 }
 
 /// Single-input, single-output non-inverting buffers for repeater insertion,
-/// from weakest to strongest drive.
+/// from weakest to strongest drive. A buffer with more than one power or
+/// ground supply, such as a level shifter, is left out: inserting it would
+/// ask for a connection the design may not have.
 pub fn buffer_cells(library: &Library) -> Vec<CellDrive> {
     by_drive(library.cells.iter().filter(|cell| {
         cell.pins.len() == 2
+            && single_supply(cell)
             && cell.ff.is_none()
             && cell.latches.is_empty()
             && Behaviour::of(cell).is_some_and(|behaviour| {
@@ -437,6 +442,21 @@ pub fn buffer_cells(library: &Library) -> Vec<CellDrive> {
                     )
             })
     }))
+}
+
+/// Whether a cell states at most one primary power and one primary ground,
+/// and no other supply than the bias of its wells.
+fn single_supply(cell: &Cell) -> bool {
+    let (mut power, mut ground) = (0, 0);
+    for pg in &cell.pg_pins {
+        match pg.pg_type.as_deref() {
+            Some("primary_power") => power += 1,
+            Some("primary_ground") => ground += 1,
+            Some("nwell" | "pwell" | "deepnwell" | "deeppwell") => {}
+            _ => return false,
+        }
+    }
+    power <= 1 && ground <= 1
 }
 
 /// Sorts cells by drive resistance, largest first, and then by name.
@@ -528,6 +548,10 @@ fn load_slope(table: &Table) -> Option<f64> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Behaviour {
     pins: Vec<(String, Direction)>,
+    /// The supply pins by name, and the supplies of each signal pin in the
+    /// order of `pins`: a swap must not ask for another connection.
+    supplies: Vec<[Option<String>; 3]>,
+    related_supplies: Vec<[Option<String>; 2]>,
     /// One truth table per output pin, in pin name order.
     outputs: Vec<Vec<bool>>,
     sequential: Vec<Seq>,
@@ -640,10 +664,32 @@ impl Behaviour {
                 clear_preset_var2: latch.clear_preset_var2,
             });
         }
+        let mut supplies: Vec<_> = cell
+            .pg_pins
+            .iter()
+            .map(|pg| {
+                [
+                    Some(pg.name.clone()),
+                    pg.pg_type.clone(),
+                    pg.voltage_name.clone(),
+                ]
+            })
+            .collect();
+        supplies.sort_unstable();
         Some(Self {
             pins: pins
                 .iter()
                 .map(|pin| (pin.name.clone(), pin.direction))
+                .collect(),
+            supplies,
+            related_supplies: pins
+                .iter()
+                .map(|pin| {
+                    [
+                        pin.related_power_pin.clone(),
+                        pin.related_ground_pin.clone(),
+                    ]
+                })
                 .collect(),
             outputs,
             sequential,

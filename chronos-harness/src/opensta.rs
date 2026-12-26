@@ -830,7 +830,8 @@ fn violator(line: &str, kind: LimitKind) -> Option<Violator> {
     let [limit, value, slack] = numbers.as_slice() else {
         return None;
     };
-    (line.contains("(VIOLATED)") && *slack < 0.0).then_some(Violator {
+    // The status decides membership: a small violation prints as `-0.0000`.
+    line.contains("(VIOLATED)").then_some(Violator {
         pin,
         kind,
         limit: *limit,

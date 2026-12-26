@@ -22,7 +22,9 @@ use std::path::Path;
 
 use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse, Netlist, Terminal};
-use chronos::pnr_guidance::{cell_groups, guidance, Guidance, GuidanceError, GuidanceOptions};
+use chronos::pnr_guidance::{
+    cell_groups, guidance, Guidance, GuidanceError, GuidanceOptions, LimitViolation,
+};
 use chronos::sdc;
 use chronos::sta::{AnalysisOptions, TimingConstraints};
 use chronos_harness::design;
@@ -453,8 +455,9 @@ fn the_drive_limits_match_the_oracle_where_it_checks() -> R<()> {
     });
     assert!(stated >= 5);
 
-    // The oracle checks a pin against its own limits: INV1 alone states
-    // them, and its two pins are all it reports.
+    // The oracle reports INV1's pins: u1/A against its own transition limit,
+    // u1/ZN against the library's transition default and its own capacitance
+    // limit.
     let mut expected = vec![
         Violator {
             pin: "u1/A".to_owned(),
@@ -491,8 +494,9 @@ fn the_drive_limits_match_the_oracle_where_it_checks() -> R<()> {
         }
     }
 
-    // chronos also holds the pins that rely on the library's defaults to
-    // them: 60 ps and 40 fF.
+    check_violations(&engine, &oracle.violations);
+    // chronos also holds input pins to the library's 60 ps and drivers to
+    // its 40 fF, which the oracle does not.
     let violations: Vec<(String, ViolationKind, f64, f64, f64)> = engine
         .violations
         .iter()
@@ -555,8 +559,7 @@ fn the_drive_limits_match_the_oracle_where_it_checks() -> R<()> {
         ),
         (None, None, None)
     );
-    // The limits of the pins it drives: none, as u3/ZN states none beyond
-    // the library default, which chronos applies.
+    // u3/ZN states no capacitance limit: the library's default holds for it.
     assert_eq!(
         (n3.max_cap_limit_ff, n3.cap_slack_ff),
         (Some(40.0), Some(40.0))
@@ -586,6 +589,46 @@ fn violation_kinds_round_trip_under_their_liberty_names() -> R<()> {
             kind
         );
     }
+    Ok(())
+}
+
+#[test]
+fn cells_with_other_supplies_are_not_interchangeable() -> R<()> {
+    let buffer = |name: &str, supplies: &[(&str, &str)], input: &str, output: &str| {
+        let pg: String = supplies
+            .iter()
+            .map(|(pin, kind)| format!("pg_pin ({pin}) {{ pg_type : {kind}; }}\n"))
+            .collect();
+        format!(
+            "cell ({name}) {{ {pg} \
+             pin (A) {{ direction : input; related_power_pin : {input}; }} \
+             pin (Z) {{ direction : output; function : \"A\"; related_power_pin : {output}; }} }}\n"
+        )
+    };
+    let power = "primary_power";
+    let ground = "primary_ground";
+    let one = [("VDD", power), ("VSS", ground)];
+    let two = [("VDDA", power), ("VDDB", power), ("VSS", ground)];
+    let source = format!(
+        "library (l) {{ time_unit : \"1ps\"; capacitive_load_unit (1, ff); \
+         voltage_unit : \"1V\"; current_unit : \"1mA\"; pulling_resistance_unit (1, kohm); \
+         leakage_power_unit : \"1nW\";\n{}{}{}{} }}",
+        buffer("B1", &one, "VDD", "VDD"),
+        buffer("B2", &one, "VDD", "VDD"),
+        buffer("SHIFT", &two, "VDDA", "VDDB"),
+        buffer("OTHER", &two, "VDDB", "VDDA"),
+    );
+    let library = Library::from_ast(&parse_library(&source)?)?;
+    let groups: Vec<Vec<String>> = cell_groups(&library)
+        .into_iter()
+        .map(|group| group.cells.into_iter().map(|cell| cell.name).collect())
+        .collect();
+    assert_eq!(groups, [["B1", "B2"]]);
+    let buffers: Vec<String> = chronos::pnr_guidance::buffer_cells(&library)
+        .into_iter()
+        .map(|cell| cell.name)
+        .collect();
+    assert_eq!(buffers, ["B1", "B2"]);
     Ok(())
 }
 
@@ -880,7 +923,113 @@ fn the_live_oracle_checks_the_drive_limits() -> R<()> {
         "drive_limits".to_owned()
     });
     assert_eq!(out.guidance.violations.len(), 3);
+    let (_, engine, _) = drive_limits(&GuidanceOptions::default())?;
+    check_violations(&engine, &out.guidance.violations);
     Ok(())
+}
+
+/// Every row the oracle states is a row of the guidance, with its limit and
+/// value; returns the rows the guidance alone states.
+fn check_violations<'a>(engine: &'a Guidance, oracle: &[Violator]) -> Vec<&'a LimitViolation> {
+    let mut ours: Vec<&LimitViolation> = engine.violations.iter().collect();
+    for theirs in oracle {
+        let at = ours.iter().position(|v| {
+            let kind = match ViolationKind::from(v.kind) {
+                ViolationKind::MaxTransition => LimitKind::MaxSlew,
+                ViolationKind::MaxCapacitance => LimitKind::MaxCapacitance,
+            };
+            v.pin == theirs.pin
+                && kind == theirs.kind
+                && (v.limit - theirs.limit).abs() <= TOLERANCE
+                && (v.value - theirs.value).abs() <= TOLERANCE
+        });
+        ours.remove(at.unwrap_or_else(|| panic!("no row for {theirs:?}: {ours:?}")));
+    }
+    ours
+}
+
+#[test]
+fn a_default_transition_limit_holds_input_pins_beyond_the_oracle() -> R<()> {
+    // drive_limits without pin limits and with a 10 ps default.
+    let source: String = std::fs::read_to_string(data_dir().join("drive_limits.lib"))?
+        .lines()
+        .filter(|line| {
+            let line = line.trim_start();
+            !line.starts_with("max_transition :") && !line.starts_with("max_capacitance :")
+        })
+        .map(|line| {
+            line.replace(
+                "default_max_transition : 60.0",
+                "default_max_transition : 10.0",
+            ) + "\n"
+        })
+        .collect();
+    let library = Library::from_ast(&parse_library(&source)?)?;
+    let verilog = std::fs::read_to_string(data_dir().join("drive_limits.v"))?;
+    let sdc = std::fs::read_to_string(data_dir().join("drive_limits.sdc"))?;
+    let design = parse(&verilog)?;
+    let module = design.module("drive_limits").ok_or("no module")?;
+    let netlist = link(module, &library)?;
+    let constraints = TimingConstraints::try_from(&sdc::parse(&sdc, &netlist, &library)?)?;
+    let timing = chronos::sta::analyze(&netlist, &constraints)?;
+    let engine = guidance(
+        &netlist,
+        &library,
+        &constraints,
+        &timing,
+        &GuidanceOptions::default(),
+    )?;
+
+    // What OpenSTA 3.1.0 reports: the output pins alone.
+    let outputs = [
+        ("u1/ZN", 79.999992),
+        ("ff1/Q", 39.0),
+        ("u2/ZN", 26.999998),
+        ("u3/ZN", 25.999998),
+    ]
+    .map(|(pin, value)| Violator {
+        pin: pin.to_owned(),
+        kind: LimitKind::MaxSlew,
+        limit: 10.0,
+        value,
+        slack: 10.0 - value,
+    });
+    let alone: Vec<&str> = check_violations(&engine, &outputs)
+        .into_iter()
+        .filter(|v| ViolationKind::from(v.kind) == ViolationKind::MaxTransition)
+        .map(|v| v.pin.as_str())
+        .collect();
+    assert_eq!(alone, ["ff1/CK", "ff1/D", "u1/A", "u2/A", "u3/A"]);
+
+    if let Some(sta) = OpenSta::discover()? {
+        let path =
+            std::env::temp_dir().join(format!("chronos-defaults-{}.lib", std::process::id()));
+        std::fs::write(&path, &source)?;
+        let run = StaRun::new("drive_limits")
+            .liberty(&path)
+            .verilog(data_dir().join("drive_limits.v"))
+            .sdc(data_dir().join("drive_limits.sdc"))
+            .digits(6);
+        let out = sta.guidance(&run, &[], &[]);
+        let _ = std::fs::remove_file(&path);
+        let live = out?.guidance.violations;
+        assert_eq!(live.len(), outputs.len(), "{live:?}");
+        check_violations(&engine, &live);
+    }
+    Ok(())
+}
+
+#[test]
+fn the_parser_keeps_a_violation_whose_slack_rounds_to_zero() {
+    let text = "CHRONOS_CHECK_TYPES\nmax slew\n\n\
+                Pin                                        Limit        Slew       Slack\n\
+                u1/A                                     80.0000     80.0000     -0.0000 (VIOLATED)\n\
+                u2/A                                     90.0000     80.0000     10.0000 (MET)\n";
+    let parsed = parse_guidance(text).unwrap();
+    let [violation] = parsed.violations.as_slice() else {
+        panic!("{:?}", parsed.violations);
+    };
+    assert_eq!((violation.pin.as_str(), violation.slack), ("u1/A", 0.0));
 }
 
 #[test]
@@ -918,4 +1067,81 @@ fn the_parser_requires_complete_pin_and_net_measurements() {
         parse_guidance("CHRONOS_NET\tn1\nTotal capacitance: 0.0\nNumber of loads: 0\n").unwrap();
     assert_eq!(parsed.nets["n1"].total_capacitance_ff, 0.0);
     assert_eq!(parsed.nets["n1"].loads, 0);
+}
+
+/// Exceptions on a path the clock network carries to an output, with the
+/// setup slack OpenSTA 3.1.0 states at net `n2` under each: `None` where it
+/// finds no path.
+const CLOCK_EXCEPTIONS: [(&str, Option<f64>); 6] = [
+    ("set_false_path -through [get_pins u2/ZN]", None),
+    ("set_false_path -from [get_ports in1]", None),
+    ("set_false_path -from [get_clocks ck]", None),
+    (
+        "set_multicycle_path 2 -through [get_pins u2/ZN]",
+        Some(48.36),
+    ),
+    ("set_max_delay 300 -through [get_pins u2/ZN]", Some(198.36)),
+    // Stages in an order the path does not take leave it as it was.
+    (
+        "set_false_path -through [get_pins u2/ZN] -through [get_pins u1/ZN]",
+        Some(-51.64),
+    ),
+];
+
+#[test]
+fn a_clock_timed_at_an_output_honors_the_timing_exceptions() -> R<()> {
+    let library = design::library()?;
+    let fixture = fixtures::by_name("inv_chain").unwrap();
+    let sta = OpenSta::discover()?;
+    let path = std::env::temp_dir().join(format!("chronos-clock-exc-{}.sdc", std::process::id()));
+    design::with_design(fixture, &library, fixture.sdc(), |netlist, _| {
+        for (command, setup) in CLOCK_EXCEPTIONS {
+            let text = format!(
+                "create_clock -name ck -period 100 [get_ports in1]\n\
+                 set_input_transition 20 [get_ports in1]\n\
+                 set_propagated_clock [get_clocks ck]\n\
+                 set_output_delay 5 -clock ck [get_ports out1]\n\
+                 {command}\n"
+            );
+            let constraints = TimingConstraints::try_from(&sdc::parse(&text, netlist, &library)?)?;
+            let timing = chronos::sta::analyze(netlist, &constraints)?;
+            let report = GuidanceReport::from_guidance(
+                fixture.top(),
+                &guidance(
+                    netlist,
+                    &library,
+                    &constraints,
+                    &timing,
+                    &GuidanceOptions::default(),
+                )?,
+            );
+            let net = report.nets.iter().find(|net| net.net_name == "n2").unwrap();
+            match (net.worst_setup_slack_ps, setup) {
+                (Some(ours), Some(theirs)) => {
+                    assert!((ours - theirs).abs() <= TOLERANCE, "{command}: {ours}")
+                }
+                (ours, theirs) => assert_eq!(ours, theirs, "{command}"),
+            }
+            if let Some(sta) = &sta {
+                std::fs::write(&path, &text)?;
+                let pins = pins_of(netlist);
+                let oracle_pins: Vec<&str> = pins.values().flatten().map(String::as_str).collect();
+                let oracle_pins: Vec<&str> = oracle_pins
+                    .into_iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let nets: Vec<&str> = pins.keys().map(String::as_str).collect();
+                let run = StaRun::of(fixture).sdc(&path).digits(6);
+                let out = sta.guidance(&run, &oracle_pins, &nets)?;
+                assert!(out.errors.is_empty(), "{command}: {:?}", out.errors);
+                check_nets(&report, &out.guidance, &pins, TOLERANCE, &|| {
+                    command.to_owned()
+                });
+            }
+        }
+        Ok(())
+    })?;
+    let _ = std::fs::remove_file(path);
+    Ok(())
 }

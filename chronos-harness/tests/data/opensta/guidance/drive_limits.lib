@@ -20,9 +20,10 @@
  * capacitance. drive_limits.v violates the limits stated here.
  *
  * Only INV1 states max_transition and max_capacitance on its pins. The pins
- * of every other cell rely on the library's default_max_transition (60 ps)
- * and default_max_capacitance (40 fF), which OpenSTA 3.1.0 does not check:
- * its report lists the violations of INV1 alone.
+ * of every other pin rely on the library's default_max_transition (60 ps)
+ * and default_max_capacitance (40 fF). OpenSTA 3.1.0 applies the former to
+ * output pins only and does not check the latter; chronos holds input pins
+ * to the former and drivers to the latter as well.
  */
 library ( "drive_limits" ) {
   delay_model : "table_lookup";

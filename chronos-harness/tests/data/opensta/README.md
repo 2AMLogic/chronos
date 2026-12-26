@@ -92,12 +92,16 @@ move them and the loads within 0.0001 fF.
 harness's own, written like the fixtures and with the same hand-linear
 tables: drive-strength variants of an inverter, a buffer and a flip-flop for
 the cell groups, and a netlist and constraints that break the drive limits.
-Only its `INV1` states `max_transition` and `max_capacitance` on its pins;
-the other cells rely on the library's `default_max_transition` and
-`default_max_capacitance`, which OpenSTA 3.1.0 does not check: its
-`guidance/drive_limits.txt` lists the violations of `INV1` alone, and
-`tests/guidance.rs` compares those with the oracle and the rest with the
-hand values in the files. It was captured with
+Only `INV1` states limits on pins (`max_transition` on `A`,
+`max_capacitance` on `ZN`); the other pins rely on the library's
+`default_max_transition` and `default_max_capacitance`. OpenSTA 3.1.0
+applies the transition default to output pins only (`u1/ZN` is checked
+against it) and does not check the capacitance default. chronos deliberately
+applies both: the transition default to input pins too, and the capacitance
+default to drivers. `tests/guidance.rs` compares the rows both state by pin,
+kind, limit and value, and the rows chronos alone states with the hand values
+in the files. A live test lowers the defaults to show the difference by
+direction. It was captured with
 
 ```sh
 OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_guidance -- \
