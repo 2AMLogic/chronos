@@ -18,7 +18,7 @@
 //!
 //! `tests/guidance.rs` compares the committed file with a fresh run byte
 //! for byte. `--max-nets` keeps the `n` most critical nets, `--cell-groups`
-//! adds the cells that can stand in for one another,
+//! adds sizing groups and buffer candidates for repeater insertion,
 //! `--reference-slack` sets `T_ref` of the criticality in ps, and
 //! `--exponent` its `α`.
 

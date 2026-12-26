@@ -9,7 +9,7 @@
 //! state is `null`, never zero: an unconstrained net has no slack, and a pin
 //! without a limit has none.
 
-use chronos::pnr_guidance::{Guidance, Limit, LimitViolation, NetGuidance};
+use chronos::pnr_guidance::{CellDrive, Guidance, Limit, LimitViolation, NetGuidance};
 use serde::{Deserialize, Serialize};
 
 /// The timing guidance of one design.
@@ -25,6 +25,10 @@ pub struct GuidanceReport {
     pub violations: Vec<ViolationReport>,
     /// The cells that can stand in for one another; empty unless asked for.
     pub cell_groups: Vec<CellGroupReport>,
+    /// Non-inverting buffer candidates for repeater insertion. Omitted
+    /// when the list is empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buffer_cells: Vec<CellDriveReport>,
 }
 
 /// The timing guidance for a design as a whole.
@@ -108,7 +112,7 @@ pub struct CellGroupReport {
     pub cells: Vec<CellDriveReport>,
 }
 
-/// A cell of a cell group.
+/// A sizing or buffer cell and its drive resistance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CellDriveReport {
     /// The name of the cell.
@@ -141,17 +145,10 @@ impl GuidanceReport {
                 .cell_groups
                 .iter()
                 .map(|group| CellGroupReport {
-                    cells: group
-                        .cells
-                        .iter()
-                        .map(|cell| CellDriveReport {
-                            name: cell.name.clone(),
-                            drive_ps_per_ff: cell.drive_ps_per_ff,
-                            footprint: cell.footprint.clone(),
-                        })
-                        .collect(),
+                    cells: group.cells.iter().map(cell_drive).collect(),
                 })
                 .collect(),
+            buffer_cells: guidance.buffer_cells.iter().map(cell_drive).collect(),
         }
     }
 
@@ -198,6 +195,7 @@ impl GuidanceReport {
             .cell_groups
             .iter_mut()
             .flat_map(|group| &mut group.cells)
+            .chain(&mut self.buffer_cells)
             .filter_map(|cell| cell.drive_ps_per_ff.as_mut())
         {
             *drive = rounded(*drive);
@@ -212,6 +210,14 @@ impl GuidanceReport {
     /// Reads a report from JSON.
     pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(text)
+    }
+}
+
+fn cell_drive(cell: &CellDrive) -> CellDriveReport {
+    CellDriveReport {
+        name: cell.name.clone(),
+        drive_ps_per_ff: cell.drive_ps_per_ff,
+        footprint: cell.footprint.clone(),
     }
 }
 

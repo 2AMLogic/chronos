@@ -233,6 +233,10 @@ A pin no limit is stated for has `null`, never zero, and so has a net no
 timed path passes, such as a net of a clock network or one that ends before
 any check.
 
+Pass `--cell-groups` to export sizing groups and `buffer_cells`, the
+single-input, non-inverting buffers in the library ordered by drive. A
+library's sole buffer is included as a repeater candidate.
+
 ## Black-box models
 
 `comb_mux_adder`, `reg_to_reg` and `rc_pipeline` are also modeled as black

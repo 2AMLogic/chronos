@@ -103,6 +103,74 @@ fn guidance_requires_net_loads_for_the_same_bits_in_order() -> R<()> {
     })
 }
 
+#[test]
+fn a_clockless_register_launch_keeps_slew_without_timing_its_clock_network() -> R<()> {
+    let library = design::library()?;
+    let fixture = fixtures::by_name("reg_to_reg").unwrap();
+    let sdc = fixture.dir().join("exceptions/delay_no_clock.sdc");
+    design::with_design(fixture, &library, sdc, |netlist, constraints| {
+        let timing = chronos::sta::analyze(netlist, &constraints)?;
+        let [path] = timing.paths.as_slice() else {
+            panic!("expected one bounded data path");
+        };
+        let launch = &path.points[0];
+        assert_eq!(launch.pin, "ff1/CK");
+        assert_eq!(path.endpoint, "ff2/D");
+        assert_eq!(launch.arrival, 0.0);
+        assert!((launch.slew - 14.75).abs() <= TOLERANCE);
+        assert!((path.slack + 25.5815).abs() <= TOLERANCE);
+        for point in &path.points {
+            let slack = timing
+                .slacks
+                .iter()
+                .find(|slack| slack.pin == point.pin && slack.analysis == path.analysis)
+                .unwrap_or_else(|| panic!("missing slack at {}", point.pin));
+            assert!((slack.slack - path.slack).abs() <= TOLERANCE, "{slack:?}");
+        }
+        for pin in ["clk", "ckbuf1/A", "ckbuf1/Z", "ckbuf2/A", "ckbuf2/Z"] {
+            assert!(timing.slacks.iter().all(|slack| slack.pin != pin), "{pin}");
+        }
+        let engine = guidance(
+            netlist,
+            &library,
+            &constraints,
+            &timing,
+            &GuidanceOptions::default(),
+        )?;
+        let report = GuidanceReport::from_guidance(fixture.top(), &engine);
+        let net = |name| report.nets.iter().find(|net| net.net_name == name).unwrap();
+        assert_eq!(net("clk").worst_setup_slack_ps, None);
+        assert!((net("clk1").worst_setup_slack_ps.unwrap() - path.slack).abs() <= TOLERANCE);
+        Ok(())
+    })
+}
+
+#[test]
+fn an_untimed_sink_still_reports_its_slew_limit() -> R<()> {
+    let library = design::library()?;
+    let fixture = fixtures::by_name("inv_chain").unwrap();
+    design::with_design(fixture, &library, fixture.sdc(), |netlist, _| {
+        let constraints = TimingConstraints::try_from(&sdc::parse("", netlist, &library)?)?;
+        let report = design::guidance(
+            netlist,
+            &library,
+            fixture,
+            &constraints,
+            &AnalysisOptions::default(),
+            &GuidanceOptions::default(),
+        )?;
+        let input = report
+            .nets
+            .iter()
+            .find(|net| net.net_name == "in1")
+            .unwrap();
+        assert_eq!(input.max_slew_limit_ps, Some(100.0));
+        assert_eq!(input.worst_sink_slew_ps, None);
+        assert_eq!(input.slew_slack_ps, None);
+        Ok(())
+    })
+}
+
 /// For each net bit, the names of its driver and its loads, by net name.
 fn pins_of(netlist: &Netlist<'_>) -> BTreeMap<String, Vec<String>> {
     netlist
@@ -528,6 +596,38 @@ fn the_cells_group_by_equivalence_and_order_by_drive() -> R<()> {
         ..GuidanceOptions::default()
     })?;
     assert_eq!(with.0.cell_groups.len(), 3);
+    let buffers: Vec<_> = with
+        .0
+        .buffer_cells
+        .iter()
+        .map(|cell| cell.name.as_str())
+        .collect();
+    assert_eq!(buffers, ["BUF1", "BUFODD", "BUF2"]);
+    Ok(())
+}
+
+#[test]
+fn opt_in_json_includes_a_singleton_repeater_buffer() -> R<()> {
+    let fixture = fixtures::by_name("inv_chain").unwrap();
+    let default = fresh(fixture, &GuidanceOptions::default())?;
+    assert!(default.buffer_cells.is_empty());
+    assert!(serde_json::to_value(&default)?
+        .get("buffer_cells")
+        .is_none());
+
+    let report = fresh(
+        fixture,
+        &GuidanceOptions {
+            cell_groups: true,
+            ..GuidanceOptions::default()
+        },
+    )?;
+    assert!(report.cell_groups.is_empty());
+    let json = report.to_json()?;
+    let value: serde_json::Value = serde_json::from_str(&json)?;
+    assert_eq!(value["buffer_cells"].as_array().unwrap().len(), 1);
+    assert_eq!(value["buffer_cells"][0]["name"], "BUF");
+    assert_eq!(GuidanceReport::from_json(&json)?, report);
     Ok(())
 }
 

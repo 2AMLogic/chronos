@@ -33,8 +33,9 @@
 //!   of the loads, each the pin's own or the library's
 //!   `default_max_transition` ([`Library::max_transition`]). The slew slack
 //!   is the least over the loads of a limit less the slew at that load. A
-//!   load that is a port has no limit of its own and is passed over; where
-//!   no load states one, the limit and the slack are `None`.
+//!   load that is a port has no limit of its own. The limit is available
+//!   even if timing reaches no load. Slew slack requires both a limit and
+//!   a measured slew at the same load.
 //!
 //! The summary states the worst and the total negative slack over the
 //! endpoints under each analysis, as a report of [`crate::sta`] lists
@@ -57,8 +58,10 @@
 //! `latch` groups behave alike, each ordered from the weakest to the
 //! strongest drive. A cell needs a function for every output. The comparison
 //! enumerates up to 20 input and state variables and omits cells whose
-//! behaviour cannot be established within those variables. Only groups of
-//! two cells or more are listed.
+//! behaviour cannot be established within those variables, including those
+//! with unmodeled pins such as three-state outputs. Only groups of two
+//! cells or more are listed. [`buffer_cells`] lists single-input,
+//! non-inverting buffers for repeater insertion, including singletons.
 //!
 //! The values are those of the analysis, in ps and fF.
 
@@ -238,31 +241,20 @@ pub fn guidance(
             .filter(|pin| matches!(pin.direction, Direction::Output | Direction::Inout));
         let max_cap_limit_ff = drives.and_then(|pin| library.max_capacitance(pin));
         let cap_slack_ff = max_cap_limit_ff.map(|limit| limit - load.cap_ff);
-        // A load that is a port has a slew and no limit of its own.
-        let sinks = bit.loads.iter().filter_map(|load| {
-            let slew = slews.get(name(*load).as_str()).copied()?;
-            Some((
-                slew,
+        let sinks = bit.loads.iter().map(|load| {
+            (
+                slews.get(name(*load).as_str()).copied(),
                 pin_of(*load).and_then(|pin| library.max_transition(pin)),
-            ))
+            )
         });
-        let worst_sink_slew_ps = sinks
-            .clone()
-            .map(|(slew, _)| slew)
-            .fold(None, |worst: Option<f64>, slew| {
-                Some(worst.map_or(slew, |kept| kept.max(slew)))
-            });
+        let worst_sink_slew_ps = sinks.clone().filter_map(|(slew, _)| slew).reduce(f64::max);
         let max_slew_limit_ps = sinks
             .clone()
             .filter_map(|(_, limit)| limit)
-            .fold(None, |least: Option<f64>, limit| {
-                Some(least.map_or(limit, |kept| kept.min(limit)))
-            });
+            .reduce(f64::min);
         let slew_slack_ps = sinks
-            .filter_map(|(slew, limit)| limit.map(|limit| limit - slew))
-            .fold(None, |least: Option<f64>, slack| {
-                Some(least.map_or(slack, |kept| kept.min(slack)))
-            });
+            .filter_map(|(slew, limit)| Some(limit? - slew?))
+            .reduce(f64::min);
         nets.push(NetGuidance {
             net_name: bit.name.clone(),
             driver_pin: bit.driver.map(name),
@@ -304,10 +296,10 @@ pub fn guidance(
         reference_slack_ps: reference,
     };
     let violations = limit_violations(netlist, library, result, &slews);
-    let cell_groups = if options.cell_groups {
-        cell_groups(library)
+    let (cell_groups, buffer_cells) = if options.cell_groups {
+        (cell_groups(library), buffer_cells(library))
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     Ok(Guidance {
         summary: Summary {
@@ -317,6 +309,7 @@ pub fn guidance(
         nets,
         violations,
         cell_groups,
+        buffer_cells,
     })
 }
 
@@ -422,9 +415,32 @@ pub fn cell_groups(library: &Library) -> Vec<CellGroup> {
         .collect()
 }
 
-/// How the cells `cells` behave alike, from the weakest to the strongest
-/// drive: by the drive resistance, the largest first, and by name.
-fn by_drive(cells: Vec<&Cell>) -> Vec<CellDrive> {
+/// Single-input, single-output non-inverting buffers for repeater insertion,
+/// from weakest to strongest drive.
+pub fn buffer_cells(library: &Library) -> Vec<CellDrive> {
+    by_drive(library.cells.iter().filter(|cell| {
+        cell.pins.len() == 2
+            && cell.ff.is_none()
+            && cell.latches.is_empty()
+            && Behaviour::of(cell).is_some_and(|behaviour| {
+                behaviour
+                    .pins
+                    .iter()
+                    .any(|(_, direction)| *direction == Direction::Input)
+                    && behaviour
+                        .pins
+                        .iter()
+                        .any(|(_, direction)| *direction == Direction::Output)
+                    && matches!(
+                        behaviour.outputs.as_slice(),
+                        [output] if output.as_slice() == [false, true]
+                    )
+            })
+    }))
+}
+
+/// Sorts cells by drive resistance, largest first, and then by name.
+fn by_drive<'a>(cells: impl IntoIterator<Item = &'a Cell>) -> Vec<CellDrive> {
     let mut cells: Vec<(Option<f64>, &Cell)> =
         cells.into_iter().map(|cell| (drive(cell), cell)).collect();
     cells.sort_by(|(a, cell), (b, other)| {
@@ -537,6 +553,9 @@ const MAX_VARIABLES: usize = 20;
 
 impl Behaviour {
     fn of(cell: &Cell) -> Option<Self> {
+        if cell.has_unmodeled_pins {
+            return None;
+        }
         let mut pins: Vec<_> = cell.pins.iter().collect();
         pins.sort_unstable_by_key(|pin| &pin.name);
 
@@ -642,7 +661,7 @@ pub struct GuidanceOptions {
     /// The most nets to list, the most critical ones first; `None` lists
     /// them all by name.
     pub max_nets: Option<usize>,
-    /// Whether to state the [`cell_groups`] of the library.
+    /// Whether to state the [`cell_groups`] and [`buffer_cells`] of the library.
     pub cell_groups: bool,
 }
 
@@ -668,6 +687,8 @@ pub struct Guidance {
     pub violations: Vec<LimitViolation>,
     /// The [`cell_groups`] of the library, when asked for.
     pub cell_groups: Vec<CellGroup>,
+    /// The [`buffer_cells`] of the library, when asked for.
+    pub buffer_cells: Vec<CellDrive>,
 }
 
 /// The timing guidance for a design as a whole.
@@ -777,7 +798,7 @@ pub struct CellGroup {
     pub cells: Vec<CellDrive>,
 }
 
-/// A cell of a [`CellGroup`].
+/// The name, drive and footprint of a sizing or buffer cell.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CellDrive {
     /// The name of the cell.
@@ -855,7 +876,7 @@ mod tests {
               cell (inv_odd) {{ pin (A) {{ direction : input; }}
                 pin (ZNQ) {{ direction : output; function : \"A'\"; }} }}
               cell (buf) {{ pin (A) {{ direction : input; }}
-                pin (ZN) {{ direction : output; function : \"A\"; }} }}
+                pin (ZN) {{ direction : output; function : \"(A + 0)\"; }} }}
               cell (lat) {{ latch (IQ, IQN) {{}} pin (D) {{ direction : input; }}
                 pin (G) {{ direction : input; }} pin (Q) {{ direction : output; function : \"IQ\"; }} }}
               cell (fdr) {{ ff (IQ, IQN) {{ clocked_on : \"C\"; next_state : \"D\"; }}
@@ -878,6 +899,9 @@ mod tests {
             .cells
             .iter()
             .all(|cell| cell.drive_ps_per_ff.is_none()));
+        let buffers = buffer_cells(&library);
+        assert_eq!(buffers.len(), 1);
+        assert_eq!(buffers[0].name, "buf");
     }
 
     #[test]
@@ -917,6 +941,52 @@ mod tests {
             "library (t) {{ {UNITS} cell (one) {{ {pins} }} cell (two) {{ {pins} }} }}"
         ));
         assert!(cell_groups(&library).is_empty());
+    }
+
+    #[test]
+    fn cells_with_unmodeled_three_state_enables_do_not_join_sizing_groups() {
+        let cell = |name: &str, enable: &str| {
+            format!(
+                r#"cell ({name}) {{
+                pin (A) {{ direction : input; }}
+                pin (EN) {{ direction : input; }}
+                pin (Y) {{ direction : output; function : "A"; {enable} }}
+            }}"#
+            )
+        };
+        let cells = [
+            cell("high_z_low", r#"three_state : "!EN";"#),
+            cell("high_z_high", r#"three_state : "EN";"#),
+            cell("always_driven_a", ""),
+            cell("always_driven_b", ""),
+        ]
+        .join("\n");
+        let library = library(&format!("library (t) {{ {UNITS} {cells} }}"));
+        let groups = cell_groups(&library);
+        assert_eq!(groups.len(), 1);
+        let names: Vec<_> = groups[0]
+            .cells
+            .iter()
+            .map(|cell| cell.name.as_str())
+            .collect();
+        assert_eq!(names, ["always_driven_a", "always_driven_b"]);
+    }
+
+    #[test]
+    fn a_buffer_candidate_has_only_two_pins_and_always_drives_its_output() {
+        let pins = r#"pin (A) { direction : input; }
+            pin (Z) { direction : output; function : "A"; }"#;
+        let library = library(&format!(
+            r#"library (t) {{ {UNITS}
+                cell (hidden_bus) {{ {pins} bus (B) {{ direction : input; }} }}
+                cell (sequential) {{ {pins} latch (S, SN) {{}} }}
+                cell (high_z) {{
+                    pin (A) {{ direction : input; }}
+                    pin (Z) {{ direction : output; function : "A"; three_state : "!A"; }}
+                }}
+            }}"#
+        ));
+        assert!(buffer_cells(&library).is_empty());
     }
 
     #[test]

@@ -1811,6 +1811,9 @@ struct Arrivals {
     /// How many arrivals `states` holds: what
     /// [`AnalysisOptions::max_arrivals_per_vertex`] limits.
     kept: usize,
+    /// The sweep restarts timing here for a bounded path launched without
+    /// a clock waveform. Incoming edges contribute only slew.
+    starts_unclocked_register: bool,
 }
 
 impl Arrivals {
@@ -2920,38 +2923,33 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             let unclocked_pin = bounds
                 && self.graph.vertices[v.0].clock
                 && !candidates.iter().any(|(_, arrival)| arrival.tag.is_clock());
-            if unclocked_pin && candidates.is_empty() {
-                // Nothing drives the clock pin: the path starts with no slew.
-                candidates.extend(EDGES.map(|edge| {
-                    let tag = ArrivalTag::Data {
-                        selectors: 0,
-                        phase: None,
-                        bound_only: true,
-                        selected: false,
-                    };
+            if unclocked_pin {
+                arrivals[v.0].starts_unclocked_register = true;
+                let tag = ArrivalTag::Data {
+                    selectors: 0,
+                    phase: None,
+                    bound_only: true,
+                    selected: false,
+                };
+                if candidates.is_empty() {
+                    // Nothing drives the clock pin: the path starts with no slew.
                     let start = Arrival {
                         tag,
                         time: 0.0,
                         slew: 0.0,
                         via: None,
                     };
-                    (edge, start)
-                }));
-            }
-            let mut data_slews = [[None::<f64>; 2]; 2];
-            for (edge, candidate) in &mut candidates {
-                if unclocked_pin {
-                    // With no clock waveform at this pin, the register's
-                    // bounded path starts here with the incoming slew.
+                    candidates.extend(EDGES.map(|edge| (edge, start)));
+                }
+                // The bounded path starts at this pin with the incoming slew.
+                for (_, candidate) in &mut candidates {
                     candidate.time = 0.0;
                     candidate.via = None;
-                    candidate.tag = ArrivalTag::Data {
-                        selectors: 0,
-                        phase: None,
-                        bound_only: true,
-                        selected: false,
-                    };
+                    candidate.tag = tag;
                 }
+            }
+            let mut data_slews = [[None::<f64>; 2]; 2];
+            for (edge, candidate) in &candidates {
                 if let ArrivalTag::Data { bound_only, .. } = candidate.tag {
                     let slew = &mut data_slews[usize::from(bound_only)][edge.index()];
                     *slew = Some(
@@ -3574,7 +3572,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     ///
     /// The clock network before a register is no part of a data path: a
     /// clock arrival has a required time at the clock pin a register
-    /// launches from alone, and nothing propagates one further back.
+    /// launches from alone. A bounded path that starts at a register pin
+    /// without a clock waveform also stops there in the backward pass.
     ///
     /// # Errors
     ///
@@ -3629,11 +3628,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     };
                     for &g in &self.graph.vertices[v.0].fanout {
                         let arc_edge = &self.graph.edges[g.0];
+                        let w = arc_edge.to.0;
+                        if arrivals[w].starts_unclocked_register {
+                            continue;
+                        }
                         let launches_data = matches!(&arc_edge.kind, EdgeKind::Arc { arc, .. } if clock_to_output(arc));
                         if tag.is_clock() && !launches_data {
                             continue;
                         }
-                        let w = arc_edge.to.0;
                         let has_clock = launches_data
                             && arrivals[v.0].states.iter().any(|(at, _)| at.is_clock());
                         for to in EDGES_BY_INDEX {

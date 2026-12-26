@@ -697,6 +697,9 @@ pub struct Cell {
     pub cell_footprint: Option<String>,
     /// The `pin` groups of the cell, in file order.
     pub pins: Vec<Pin>,
+    /// Whether the cell has a `three_state` pin attribute, a `bus`, or a
+    /// `bundle` whose behavior the scalar pin model does not capture.
+    pub has_unmodeled_pins: bool,
 }
 
 impl Cell {
@@ -740,6 +743,7 @@ impl Cell {
     ) -> Result<Self, LibertyError> {
         let names = Names::of(group, buses);
         let mut pins: Vec<Pin> = Vec::new();
+        let mut has_unmodeled_pins = false;
         let mut leakage_power: Vec<LeakagePower> = Vec::new();
         let mut latches: Vec<Latch> = Vec::new();
         let mut ff: Option<FlipFlop> = None;
@@ -749,6 +753,11 @@ impl Cell {
             };
             match inner.name {
                 "pin" => {
+                    has_unmodeled_pins |= inner.items.iter().any(|item| match item {
+                        Item::Attr(attr) => attr.name == "three_state",
+                        Item::ComplexAttr(attr) => attr.name == "three_state",
+                        Item::Group(_) => false,
+                    });
                     let name_span = inner.name_span;
                     let pin = Pin::from_group(inner, units, templates, &names)?;
                     if pins.iter().any(|other| other.name == pin.name) {
@@ -760,6 +769,7 @@ impl Cell {
                     }
                     pins.push(pin);
                 }
+                "bus" | "bundle" => has_unmodeled_pins = true,
                 "leakage_power" => leakage_power.push(LeakagePower::from_group(inner, units)?),
                 "ff" => {
                     if ff.is_some() {
@@ -782,6 +792,7 @@ impl Cell {
             leakage_power,
             cell_footprint: text(&group.items, "cell_footprint")?,
             pins,
+            has_unmodeled_pins,
         })
     }
 
