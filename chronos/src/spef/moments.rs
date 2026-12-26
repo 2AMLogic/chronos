@@ -61,17 +61,20 @@ impl Moments {
     }
 }
 
-fn load_delays(tree: &Tree<'_>) -> Result<BTreeMap<String, TreeDelay>, TreeError> {
+fn load_delays<T>(
+    tree: &Tree<'_>,
+    mut wrap: impl FnMut(TreeDelay) -> T,
+) -> Result<BTreeMap<String, T>, TreeError> {
     let moments = Moments::of(tree)?;
     tree.loads()
         .map(|(name, node)| {
             Ok((
                 name.to_owned(),
-                TreeDelay::from_moments(
+                wrap(TreeDelay::from_moments(
                     name,
                     moments.first_ps[node],
                     moments.sqrt_second_ps[node],
-                )?,
+                )?),
             ))
         })
         .collect()
@@ -161,24 +164,26 @@ impl Net {
         &self,
         extra_cap_ff: impl Fn(&Connection) -> f64,
     ) -> Result<BTreeMap<String, TreeDelay>, TreeError> {
-        load_delays(&Tree::build(self, &extra_cap_ff)?)
+        load_delays(&Tree::build(self, &extra_cap_ff)?, std::convert::identity)
     }
 
     /// The two-moment estimates of [`Net::two_moment_delays_ps`] for the tree
     /// rooted at the connection `driver`, whatever direction the file states
     /// for it, with the node naming rules [`Net::elmore_delays`] describes.
-    /// With no driver, the network is validated only.
-    pub(crate) fn two_moment_delays<'a>(
+    /// `wrap` turns the estimate at a load into the caller's value. With no
+    /// driver, the network is validated only.
+    pub(crate) fn two_moment_delays<'a, T>(
         &'a self,
         driver: Option<&str>,
         pin_caps_ff: &[(&'a str, f64)],
         delimiters: NameDelimiters,
-    ) -> Result<BTreeMap<String, TreeDelay>, TreeError> {
+        wrap: impl FnMut(TreeDelay) -> T,
+    ) -> Result<BTreeMap<String, T>, TreeError> {
         let tree = Tree::rooted(self, driver, pin_caps_ff, delimiters)?;
         if driver.is_none() {
             return Ok(BTreeMap::new());
         }
-        load_delays(&tree)
+        load_delays(&tree, wrap)
     }
 }
 

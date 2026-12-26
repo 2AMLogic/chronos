@@ -170,24 +170,14 @@ pub(super) fn annotate(
         let not_a_tree = |error| AnnotationError::NotATree { net: net(), error };
         let wires: BTreeMap<_, Wire> = match model {
             WireModel::Elmore => block
-                .elmore_delays(driver, &pin_caps, names.delimiters)
-                .map_err(not_a_tree)?
-                .into_iter()
-                .map(|(node, delay_ps)| (node, Wire::Elmore(delay_ps)))
-                .collect(),
-            WireModel::TwoMoment | WireModel::TwoMomentRamp => block
-                .two_moment_delays(driver, &pin_caps, names.delimiters)
-                .map_err(not_a_tree)?
-                .into_iter()
-                .map(|(node, delay)| {
-                    let wire = if model == WireModel::TwoMoment {
-                        Wire::Step(delay)
-                    } else {
-                        Wire::Ramp(delay)
-                    };
-                    (node, wire)
-                })
-                .collect(),
+                .elmore_delays(driver, &pin_caps, names.delimiters, Wire::Elmore)
+                .map_err(not_a_tree)?,
+            WireModel::TwoMoment => block
+                .two_moment_delays(driver, &pin_caps, names.delimiters, Wire::Step)
+                .map_err(not_a_tree)?,
+            WireModel::TwoMomentRamp => block
+                .two_moment_delays(driver, &pin_caps, names.delimiters, Wire::Ramp)
+                .map_err(not_a_tree)?,
         };
         for &load in &bit.loads {
             let (Some(&wire), Some(&vertex)) = (wires.get(node(load)?), vertices.get(&load)) else {
