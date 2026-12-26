@@ -43,6 +43,11 @@ the clock-to-output delay. The example includes an inverter, a NAND2, two D
 flip-flops and a comparison of STA with a whole-chain simulation. Latches,
 recovery and removal arcs and power tables remain future work.
 
+The `chronos macro-model` command writes a black-box Liberty timing model of a
+block from its linked netlist, SDC constraints and SPEF, with a JSON summary of
+the checks the model hides. See
+[`fixtures/README.md`](fixtures/README.md#black-box-models) for its bounds.
+
 ## Why build this
 
 Digital and mixed-signal flows need two tightly coupled timing capabilities:

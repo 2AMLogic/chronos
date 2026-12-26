@@ -10,8 +10,35 @@ _None yet._
 
 ## Entries
 
+### 2026-12-26
+
+- **PR #158**: refactor(wasm): drop the power summary the workbench no longer reads
+- **PR #153**: feat(char): characterize flip-flops with bisection setup and hold
+- **PR #157**: refactor(sta): match -through stages from the precomputed table alone
+- **PR #155**: refactor(timing_model): reuse the block's timing graph in the reference analysis
+- **PR #156**: refactor(spef): build the SPEF load-delay map once per annotated net
+- **PR #150**: feat(sta): per-pin slack and deterministic per-net timing guidance JSON
+- **PR #151**: feat(timing_model): emit black-box Liberty timing models of a block
+- **PR #146**: feat(sta): apply SDC maximum and minimum path delays
+- **PR #145**: feat: characterize combinational cells into Liberty with ngspice
+- **Issue #119** (closed): Remove the power summary the WASM runner computes but the workbench no longer reads
+- **Issue #117** (closed): Characterize flip-flops: clock-to-output tables and setup and hold times found by bisection
+- **Issue #147** (closed): Use precomputed through-stage matches during timing propagation
+- **Issue #154** (closed): Reuse the timing graph in macro-model reference analysis
+- **Issue #152** (closed): Remove the second delay map from SPEF annotation
+- **Issue #148** (closed): Export deterministic per-net timing criticality and pin slew/capacitance margin JSON for timing-driven P&R
+- **Issue #149** (closed): Emit hierarchical black-box Liberty (.lib) timing models from a timed gate-level sub-block and SPEF
+- **Issue #112** (closed): Evaluate set_max_delay and set_min_delay during STA
+- **Issue #116** (closed): Characterize combinational cells from SPICE into a Liberty file with NLDM delay and slew tables
+
 ### 2026-12-25
 
+- **PR #144**: chore: remove unused fmtNum helper and placeholder skeleton_builds test
+- **PR #142**: feat: model a wire's response to its driver's ramp
+- **PR #140**: refactor(wasm): stage each report path once
+- **Issue #143** (closed): Remove the unused fmtNum helper in the workbench and the placeholder skeleton_builds test
+- **Issue #114** (closed): Model a wire's response to its driver's ramp in the two-moment wire model
+- **Issue #133** (closed): Stage the critical path once in chronos-wasm instead of enriching it again for the summary
 - **PR #138**: refactor(sta): build the timing graph inside the analysis
 - **PR #136**: refactor(harness): build a fixture's OpenSTA run in one place
 - **Issue #95** (closed): Remove the graph argument of sta::analyze, which the analysis rebuilds on every call to check it
@@ -86,6 +113,7 @@ _None yet._
 - **PR #63**: perf: deduplicate STA net loads in one pass
 - **Issue #59** (closed): liberty: read pin function and ff / latch groups into a typed boolean-expression model
 - **Issue #50** (closed): sta: lump high-fanout net loads without the quadratic dedup scan
+
 ### 2026-12-20
 
 - **PR #48**: feat: add combinational STA with constraints, slews and slack
