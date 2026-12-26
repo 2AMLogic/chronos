@@ -117,6 +117,11 @@ fn nets(netlist: &Netlist<'_>, names: &[&str]) -> PathObjects {
     PathObjects::Nets(names.iter().map(|name| net_id(netlist, name)).collect())
 }
 
+/// The port bits called `names`, as `get_ports` names them.
+fn ports(netlist: &Netlist<'_>, names: &[&str]) -> PathObjects {
+    PathObjects::Ports(names.iter().map(|name| net_id(netlist, name)).collect())
+}
+
 /// The instances at `cells`, by their index in `Netlist::instances`.
 fn cells(cells: &[usize]) -> PathObjects {
     PathObjects::Cells(cells.to_vec())
@@ -1929,9 +1934,9 @@ set_false_path -from [get_ports clk] -through [get_nets {n1 n2}] -to [all_output
             )),
             // Ports, nets and the port collections are net bits.
             false_path(path(
-                Some(selector(nets(&netlist, &["clk"]))),
+                Some(selector(ports(&netlist, &["clk"]))),
                 vec![selector(nets(&netlist, &["n1", "n2"]))],
-                Some(selector(nets(&netlist, &["dout"]))),
+                Some(selector(ports(&netlist, &["dout"]))),
             )),
         ]
     );
@@ -2196,7 +2201,7 @@ set_false_path -from [get_pins ff1/Q] -through [get_nets {n1 n2}]
         Exception::FalsePath(FalsePath {
             path: path(
                 Some(Selector {
-                    objects: nets(&netlist, &["din"]),
+                    objects: ports(&netlist, &["din"]),
                     edge: Some(Edge::Rise),
                 }),
                 vec![
@@ -2215,7 +2220,7 @@ set_false_path -from [get_pins ff1/Q] -through [get_nets {n1 n2}]
             path: path(
                 Some(selector(clocks(&["vclk"]))),
                 vec![],
-                Some(selector(nets(&netlist, &["dout"]))),
+                Some(selector(ports(&netlist, &["dout"]))),
             ),
             edge: Some(Edge::Rise),
             value: 1.5,
@@ -2298,7 +2303,7 @@ set_false_path -hold -setup -rise -fall \\
                     Some(selector(clocks(&["clk"]))),
                     vec![],
                     Some(Selector {
-                        objects: nets(&netlist, &["dout"]),
+                        objects: ports(&netlist, &["dout"]),
                         edge: Some(Edge::Rise),
                     }),
                 ),

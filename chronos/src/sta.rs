@@ -227,9 +227,9 @@
 //!   win, in order of `-from`, `-to`, `-through`, launch clock, capture clock.
 //!   Scores add. Among equally specific commands on different objects use
 //!   the tightest bound or smallest multiplier. For delay bounds, a later
-//!   command replaces an earlier one with the same qualified selectors.
-//!   The order of objects within a selector is immaterial, and the sequence
-//!   of separate through stages is significant.
+//!   command replaces an earlier one with the same qualified selectors on
+//!   the collection members they share. The sequence of separate through
+//!   stages is significant.
 //!
 //! ## Path delay bounds
 //!
@@ -1720,7 +1720,7 @@ struct Analyzer<'a, 'lib> {
     /// For each analysis, the arrivals at every vertex.
     arrivals: Vec<Vec<Arrivals>>,
     /// The timing exceptions, laid out for matching.
-    exceptions: exceptions::Exceptions<'a>,
+    exceptions: exceptions::Exceptions,
     has_delay_bounds: bool,
     /// The extracted parasitics, if the analysis was given any.
     spef: Option<&'a Spef>,
@@ -2432,6 +2432,29 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                         via: None,
                     },
                 )?;
+                // A clock port is also where a bounded data path can start:
+                // it keeps its selectors and pays the delay of every arc.
+                let (true, StartSource::Clock(launch)) = (bounds, start.source) else {
+                    continue;
+                };
+                let launch = self.launches[launch];
+                let origin = Origin::register(terminal, edge, Some((launch.name, edge)));
+                self.offer(
+                    v,
+                    &mut arrivals[v.0],
+                    analysis,
+                    edge,
+                    Arrival {
+                        tag: ArrivalTag::Data {
+                            selectors: self.exceptions.at_start(self.netlist, v.0, &origin),
+                            phase: launch.clock.edge(edge),
+                            bound_only: true,
+                        },
+                        time,
+                        slew,
+                        via: None,
+                    },
+                )?;
             }
         }
         for &v in &self.graph.order {
@@ -2543,6 +2566,23 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             let unclocked_pin = bounds
                 && self.graph.vertices[v.0].clock
                 && !candidates.iter().any(|(_, arrival)| arrival.tag.is_clock());
+            if unclocked_pin && candidates.is_empty() {
+                // Nothing drives the clock pin: the path starts with no slew.
+                candidates.extend(EDGES.map(|edge| {
+                    let tag = ArrivalTag::Data {
+                        selectors: 0,
+                        phase: None,
+                        bound_only: true,
+                    };
+                    let start = Arrival {
+                        tag,
+                        time: 0.0,
+                        slew: 0.0,
+                        via: None,
+                    };
+                    (edge, start)
+                }));
+            }
             let mut data_slews = [[None::<f64>; 2]; 2];
             for (edge, candidate) in &mut candidates {
                 if unclocked_pin {
@@ -2837,6 +2877,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let matched =
             self.exceptions
                 .matched(self.netlist, selectors, terminal, edge, capture, analysis);
+        // A bounded path from a clock port is timed as the data arrival the
+        // port launches, not as the arrival of its ideal network.
+        if tag.is_clock() && self.exceptions.bounds(&matched) {
+            return None;
+        }
         self.exceptions
             .applied(&matched, analysis, bound_only || capture.is_none(), seen)
     }

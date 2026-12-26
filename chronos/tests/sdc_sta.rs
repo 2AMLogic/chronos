@@ -721,3 +721,121 @@ fn equivalent_units_give_identical_paths() -> Result<(), Box<dyn std::error::Err
     assert_eq!(run("1ns", "pf", 1000.0)?, ps);
     Ok(())
 }
+
+const FLOP_TO_PORT: &str = "module top (input ck, input d, output q);
+    DFF ff (.CK(ck), .D(d), .Q(q));
+    endmodule";
+
+#[test]
+fn a_port_selector_does_not_match_the_pins_on_its_net() {
+    let base = "create_clock -name clk -period 20 [get_ports ck]
+        set_input_transition 0 [get_ports ck]
+        set_output_delay 0 -clock clk [get_ports q]";
+    for (selector, expected) in [
+        ("-from [get_ports ck] -to [get_ports q]", -5.0),
+        ("-from [get_pins ff/CK] -to [get_ports q]", 75.0),
+    ] {
+        let result = time_design(
+            FLOP_TO_PORT,
+            &format!("{base}\nset_max_delay 100 {selector}"),
+        );
+        slack(&result, "q", Analysis::Max, expected);
+    }
+
+    let two = "module top (input ck, input d, output q, output r);
+        DFF ff (.CK(ck), .D(d), .Q(q));
+        DFF next (.CK(ck), .D(q), .Q(r));
+        endmodule";
+    for selector in ["-to [get_ports q]", "-through [get_ports q]"] {
+        let result = time_design(two, &format!("{base}\nset_max_delay 100 {selector}"));
+        slack(&result, "next/D", Analysis::Max, -16.95);
+    }
+}
+
+#[test]
+fn a_clock_port_launches_bounded_data_with_the_arc_delays() {
+    let verilog = "module top (input a, output y); INV u (.A(a), .ZN(y)); endmodule";
+    for propagated in ["", "set_propagated_clock [get_clocks clk]"] {
+        for selector in [
+            "-to [get_ports y]",
+            "-from [get_ports a] -to [get_ports y]",
+            "-from [get_clocks clk] -to [get_ports y]",
+            "-through [get_pins u/A] -to [get_ports y]",
+        ] {
+            let result = time_design(
+                verilog,
+                &format!(
+                    "create_clock -name clk -period 100 [get_ports a]
+                     set_input_transition 10 [get_ports a]
+                     {propagated}
+                     set_max_delay 1 {selector}"
+                ),
+            );
+            let path = slack(&result, "y", Analysis::Max, -23.0);
+            assert_eq!(path.adjustments[0], Adjustment::MaxDelay(1.0));
+            assert!(result.unmatched.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_later_bound_replaces_only_the_members_it_shares() {
+    let verilog = "module top (input a, input b, output y, output z);
+        INV u (.A(a), .ZN(y));
+        INV v (.A(b), .ZN(z));
+        endmodule";
+    for selector in ["-from", "-to"] {
+        let (both, one) = if selector == "-from" {
+            ("[get_ports {a b}]", "[get_ports a]")
+        } else {
+            ("[get_ports {y z}]", "[get_ports y]")
+        };
+        let result = time_design(
+            verilog,
+            &format!(
+                "set_input_transition 10 [get_ports {{a b}}]
+                 set_max_delay 1 {selector} {both}
+                 set_max_delay 100 {selector} {one}"
+            ),
+        );
+        slack(&result, "y", Analysis::Max, 76.0);
+        slack(&result, "z", Analysis::Max, -23.0);
+        assert!(result.unmatched.is_empty(), "{:?}", result.unmatched);
+    }
+}
+
+#[test]
+fn a_clockless_register_starts_at_an_undriven_clock_pin() {
+    let result = time_design(
+        "module top (input d, output q); wire c;
+         DFF ff (.CK(c), .D(d), .Q(q));
+         endmodule",
+        "set_max_delay 1 -from [get_pins ff/CK] -to [get_ports q]",
+    );
+    let path = slack(&result, "q", Analysis::Max, -24.0);
+    assert_eq!(path.points[0].pin, "ff/CK");
+    assert!(result.unmatched.is_empty());
+}
+
+#[test]
+fn replacing_one_pair_leaves_the_other_pairs_of_two_collections() {
+    let verilog = "module top (input a, input b, output y, output z);
+        NAND2 u (.A(a), .B(b), .ZN(y));
+        NAND2 v (.A(a), .B(b), .ZN(z));
+        endmodule";
+    let result = time_design(
+        verilog,
+        "set_input_transition 10 [get_ports {a b}]
+         set_max_delay 100 -from [get_ports {a b}] -to [get_ports {y z}]
+         set_max_delay 1 -from [get_ports a] -to [get_ports y]",
+    );
+    for (endpoint, bound) in [("y", 1.0), ("z", 100.0)] {
+        let path = result
+            .paths
+            .iter()
+            .find(|path| path.endpoint == endpoint && path.analysis == Analysis::Max)
+            .unwrap();
+        assert_eq!(path.adjustments[0], Adjustment::MaxDelay(bound));
+    }
+    assert!(result.unmatched.is_empty());
+}

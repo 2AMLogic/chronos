@@ -13,6 +13,10 @@
 //!   launches starts at the port. The clock network that captures a check is
 //!   not part of the path either.
 //! * `-from` matches the pin the path starts at, `-to` the pin it ends at.
+//! * A port selector matches the port terminal alone, not the pins of the
+//!   instances on its net. When there are delay bounds, a clock's source
+//!   port also starts a data path, which pays the delay of every arc; a
+//!   bound that matches it is timed on that path.
 //! * Every `-through` stage matches one pin of the path, in the order the
 //!   command writes them: the path passes through the first of them, then a
 //!   later pin for the second, and so on. The start pin and the endpoint
@@ -76,9 +80,10 @@
 //! `-from` outranks `-to`, which outranks `-through`; a pin or a cell outranks
 //! a clock. Among equally specific commands on different objects, use the
 //! smallest maximum, largest minimum or smallest multiplier. A later delay
-//! bound replaces an earlier one with the same selectors, including their
-//! edge qualifiers. Collection members are compared as sets, with through
-//! stages compared in order. For multicycle paths on the same objects the
+//! bound replaces an earlier one on the members they share, when both write
+//! the same selectors with the same edge qualifiers and through stages in
+//! the same order. The earlier bound keeps its value on the other members.
+//! Each part it is split into takes its own bits of the selector state. For multicycle paths on the same objects the
 //! later command takes precedence, with explicit `-setup` taking precedence
 //! over a command that names neither check.
 //!
@@ -140,9 +145,16 @@ enum Effect {
 }
 
 /// One exception, with the place its state takes in a [`Tag`].
-struct Entry<'a> {
-    path: &'a Path,
+struct Entry {
+    /// The selectors of the command, or for a delay bound the members of
+    /// them that this entry stands for.
+    path: Path,
     effect: Effect,
+    /// The exception of the constraints it comes from.
+    source: usize,
+    /// A later delay bound replaced this one on these members: they match,
+    /// and the value does not apply.
+    replaced: bool,
     /// Where its state starts in a tag.
     offset: usize,
     /// The bits its state takes: one for `-from`, one per `-through` stage.
@@ -151,7 +163,7 @@ struct Entry<'a> {
     rank: u32,
 }
 
-impl Entry<'_> {
+impl Entry {
     /// How many `-through` stages have matched, or `None` while `-from` can
     /// no longer match.
     fn progress(&self, tag: Tag) -> Option<usize> {
@@ -176,8 +188,8 @@ impl Entry<'_> {
 }
 
 /// The exceptions of the constraints, laid out for matching.
-pub(super) struct Exceptions<'a> {
-    entries: Vec<Entry<'a>>,
+pub(super) struct Exceptions {
+    entries: Vec<Entry>,
     /// For each vertex, the exception and the number of the `-through` stage
     /// its pin matches, whatever the edge.
     stages: Vec<Vec<(usize, usize)>>,
@@ -265,7 +277,7 @@ fn form(effect: &Effect) -> u32 {
     }
 }
 
-impl<'a> Exceptions<'a> {
+impl Exceptions {
     /// Lays out the exceptions `exceptions` over the pins `terminals`, the
     /// terminal of each vertex of the graph.
     ///
@@ -277,13 +289,12 @@ impl<'a> Exceptions<'a> {
     /// [`StaError::ExceptionBudget`] when the states need more bits than a
     /// [`Tag`] holds.
     pub(super) fn new(
-        exceptions: &'a [Exception],
+        exceptions: &[Exception],
         netlist: &Netlist<'_>,
         terminals: &[Terminal],
     ) -> Result<Self, StaError> {
         let mut entries = Vec::new();
-        let mut bits = 0;
-        for exception in exceptions {
+        for (source, exception) in exceptions.iter().enumerate() {
             let (command, path, edge, effect) = match exception {
                 Exception::FalsePath(found) => (
                     "set_false_path",
@@ -321,7 +332,9 @@ impl<'a> Exceptions<'a> {
                 return Err(unsupported(format!("the {} flag", flag(edge))));
             }
             for (flag, selector) in [("from", path.from.as_ref()), ("to", path.to.as_ref())] {
-                if let Some(PathObjects::Nets(nets)) = selector.map(|selector| &selector.objects) {
+                if let Some(PathObjects::Nets(nets) | PathObjects::Ports(nets)) =
+                    selector.map(|selector| &selector.objects)
+                {
                     for &net in nets {
                         let bit = netlist.nets.get(net.0);
                         if !bit.is_some_and(|bit| bit.port.is_some()) {
@@ -341,15 +354,24 @@ impl<'a> Exceptions<'a> {
             {
                 return Err(unsupported("-through naming a clock".to_owned()));
             }
-            let width = usize::from(path.from.is_some()) + path.through.len();
-            bits += width;
+            if let Effect::Delay(analysis, _) = effect {
+                replace_members(&mut entries, path, analysis);
+            }
             entries.push(Entry {
-                path,
+                path: path.clone(),
                 effect,
-                offset: bits - width,
-                bits: width,
+                source,
+                replaced: false,
+                offset: 0,
+                bits: 0,
                 rank: rank(path),
             });
+        }
+        let mut bits = 0;
+        for entry in &mut entries {
+            entry.offset = bits;
+            entry.bits = usize::from(entry.path.from.is_some()) + entry.path.through.len();
+            bits += entry.bits;
         }
         if bits > usize::try_from(u64::BITS).expect("a 64-bit word") {
             return Err(StaError::ExceptionBudget { needed: bits });
@@ -390,7 +412,7 @@ impl<'a> Exceptions<'a> {
             .iter()
             .filter(|entry| {
                 entry.path.from.as_ref().is_some_and(|from| {
-                    matches_pin(netlist, &from.objects, origin.pin)
+                    matches_end(netlist, &from.objects, origin.pin)
                         && edge_matches(from, origin.edge)
                         || clock_matches(from, origin.clock, origin.launch)
                 })
@@ -442,7 +464,7 @@ impl<'a> Exceptions<'a> {
                 !matches!(entry.effect, Effect::Delay(kind, _) if kind != analysis)
                     && entry.complete(tag)
                     && entry.path.to.as_ref().is_none_or(|to| {
-                        matches_pin(netlist, &to.objects, terminal) && edge_matches(to, edge)
+                        matches_end(netlist, &to.objects, terminal) && edge_matches(to, edge)
                             || capture.is_some_and(|capture| {
                                 clock_matches(to, Some(capture.clock), capture.edge)
                             })
@@ -450,6 +472,13 @@ impl<'a> Exceptions<'a> {
             })
             .map(|(index, _)| index)
             .collect()
+    }
+
+    /// Whether one of the exceptions `matched` is a delay bound.
+    pub(super) fn bounds(&self, matched: &[usize]) -> bool {
+        matched
+            .iter()
+            .any(|&index| matches!(self.entries[index].effect, Effect::Delay(..)))
     }
 
     /// A false path disables the check. Otherwise a bound for this analysis
@@ -467,6 +496,7 @@ impl<'a> Exceptions<'a> {
         let mut false_path = false;
         for &index in matched {
             match self.entries[index].effect {
+                Effect::Delay(..) if self.entries[index].replaced => {}
                 Effect::False(checks) => false_path |= applies(checks, analysis),
                 Effect::Delay(_, value) => bounds.push((index, value)),
                 Effect::Multicycle {
@@ -476,11 +506,14 @@ impl<'a> Exceptions<'a> {
                 Effect::Multicycle { multiplier, .. } => setup.push((index, multiplier)),
             }
         }
-        if needs_bound && bounds.is_empty() {
+        let bounded = matched
+            .iter()
+            .any(|&index| matches!(self.entries[index].effect, Effect::Delay(..)));
+        if needs_bound && !bounded {
             return None;
         }
         for &index in matched {
-            seen[index] = true;
+            seen[self.entries[index].source] = true;
         }
         if false_path {
             return None;
@@ -499,7 +532,8 @@ impl<'a> Exceptions<'a> {
         }))
     }
 
-    /// Keep the most specific candidates, one per equivalent selector path. Among
+    /// Keep the most specific candidates, one per multicycle path on the same
+    /// objects. Among
     /// those use the smallest multiplier or the tightest delay bound.
     fn select<T>(&self, candidates: Vec<(usize, T)>, combine: impl Fn(T, T) -> T) -> Option<T> {
         let top = candidates
@@ -513,11 +547,8 @@ impl<'a> Exceptions<'a> {
         {
             let same = chosen.iter().position(|&(kept, _)| {
                 let candidate = &self.entries[index];
-                let kept = &self.entries[kept];
-                match candidate.effect {
-                    Effect::Delay(..) => same_delay_path(candidate.path, kept.path),
-                    _ => same_objects(candidate.path, kept.path),
-                }
+                !matches!(candidate.effect, Effect::Delay(..))
+                    && same_objects(&candidate.path, &self.entries[kept].path)
             });
             match same {
                 Some(at) => {
@@ -575,11 +606,25 @@ pub(super) fn matches_pin(
     match objects {
         PathObjects::Pins(pins) => pins.contains(&terminal),
         PathObjects::Nets(nets) => net_of(netlist, terminal).is_some_and(|net| nets.contains(&net)),
+        PathObjects::Ports(ports) => {
+            matches!(terminal, Terminal::Port(net) if ports.contains(&net))
+        }
         PathObjects::Cells(cells) => match terminal {
             Terminal::Pin { instance, .. } => cells.contains(&instance),
             Terminal::Port(_) => false,
         },
         PathObjects::Clocks(_) => false,
+    }
+}
+
+/// Whether a path that starts or ends at `terminal` matches the objects of
+/// its `-from` or `-to`. A net there is a port, so it matches the port alone.
+fn matches_end(netlist: &Netlist<'_>, objects: &PathObjects, terminal: Terminal) -> bool {
+    match objects {
+        PathObjects::Nets(nets) => {
+            matches!(terminal, Terminal::Port(net) if nets.contains(&net))
+        }
+        _ => matches_pin(netlist, objects, terminal),
     }
 }
 
@@ -625,40 +670,105 @@ fn same_objects(a: &Path, b: &Path) -> bool {
         && a.to.as_ref().map(objects) == b.to.as_ref().map(objects)
 }
 
-/// A later delay bound replaces an earlier one with the same qualified
-/// selectors. Object order inside a collection is immaterial, and the order
-/// of the through stages is significant.
-fn same_delay_path(a: &Path, b: &Path) -> bool {
-    fn same_set<T: Eq + Hash>(a: &[T], b: &[T]) -> bool {
-        a == b || a.iter().collect::<HashSet<_>>() == b.iter().collect()
-    }
-
-    fn same_selector(a: &Selector, b: &Selector) -> bool {
-        a.edge == b.edge
-            && match (&a.objects, &b.objects) {
-                (PathObjects::Nets(a), PathObjects::Nets(b)) => same_set(a, b),
-                (PathObjects::Clocks(a), PathObjects::Clocks(b)) => same_set(a, b),
-                (PathObjects::Cells(a), PathObjects::Cells(b)) => same_set(a, b),
-                (PathObjects::Pins(a), PathObjects::Pins(b)) => same_set(a, b),
-                _ => false,
-            }
-    }
-
-    fn same_optional(a: Option<&Selector>, b: Option<&Selector>) -> bool {
-        match (a, b) {
-            (Some(a), Some(b)) => same_selector(a, b),
-            (None, None) => true,
-            _ => false,
+/// Lets the delay bound on `later` replace the earlier bounds of `analysis`
+/// on the members they share. Two bounds share paths this way when they write
+/// the same selectors with the same edges, through stages in the same order,
+/// and every pair of collections has a member in common. The earlier entry is
+/// split into the part the later command replaces, which still counts as
+/// matched, and the parts that keep its value.
+fn replace_members(entries: &mut Vec<Entry>, later: &Path, analysis: Analysis) {
+    let mut split = Vec::with_capacity(entries.len());
+    for mut entry in entries.drain(..) {
+        let earlier =
+            !entry.replaced && matches!(entry.effect, Effect::Delay(kind, _) if kind == analysis);
+        let Some((shared, kept)) = earlier.then(|| divide(&entry.path, later)).flatten() else {
+            split.push(entry);
+            continue;
+        };
+        for path in kept {
+            let Effect::Delay(kind, value) = entry.effect else {
+                unreachable!("only a delay bound is divided");
+            };
+            split.push(Entry {
+                rank: entry.rank,
+                path,
+                effect: Effect::Delay(kind, value),
+                source: entry.source,
+                replaced: false,
+                offset: 0,
+                bits: 0,
+            });
         }
+        entry.path = shared;
+        entry.replaced = true;
+        split.push(entry);
+    }
+    *entries = split;
+}
+
+/// The selectors of a path in order, when `a` and `b` write the same ones.
+fn selectors(a: &Path, b: &Path) -> bool {
+    a.from.is_some() == b.from.is_some()
+        && a.to.is_some() == b.to.is_some()
+        && a.through.len() == b.through.len()
+}
+
+fn selector_at(path: &mut Path, at: usize) -> &mut Selector {
+    path.from
+        .iter_mut()
+        .chain(&mut path.through)
+        .chain(&mut path.to)
+        .nth(at)
+        .expect("a selector of the path")
+}
+
+/// The paths `earlier` names, as those `later` names too and the disjoint
+/// rest; `None` when they share none.
+fn divide(earlier: &Path, later: &Path) -> Option<(Path, Vec<Path>)> {
+    if !selectors(earlier, later) {
+        return None;
+    }
+    let mut shared = earlier.clone();
+    let mut kept = Vec::new();
+    let others = later.from.iter().chain(&later.through).chain(&later.to);
+    for (at, other) in others.enumerate() {
+        let selector = selector_at(&mut shared, at);
+        if selector.edge != other.edge {
+            return None;
+        }
+        let (both, rest) = divide_objects(&selector.objects, &other.objects)?;
+        if let Some(rest) = rest {
+            let mut path = shared.clone();
+            selector_at(&mut path, at).objects = rest;
+            kept.push(path);
+        }
+        selector_at(&mut shared, at).objects = both;
+    }
+    Some((shared, kept))
+}
+
+/// The members of `a` that are in `b`, and those that are not, if any; `None`
+/// when they have none in common.
+fn divide_objects(a: &PathObjects, b: &PathObjects) -> Option<(PathObjects, Option<PathObjects>)> {
+    fn split<T: Clone + Eq + Hash>(
+        a: &[T],
+        b: &[T],
+        wrap: fn(Vec<T>) -> PathObjects,
+    ) -> Option<(PathObjects, Option<PathObjects>)> {
+        let b: HashSet<&T> = b.iter().collect();
+        let (both, rest): (Vec<T>, Vec<T>) =
+            a.iter().cloned().partition(|member| b.contains(member));
+        (!both.is_empty()).then(|| (wrap(both), (!rest.is_empty()).then(|| wrap(rest))))
     }
 
-    same_optional(a.from.as_ref(), b.from.as_ref())
-        && same_optional(a.to.as_ref(), b.to.as_ref())
-        && a.through.len() == b.through.len()
-        && a.through
-            .iter()
-            .zip(&b.through)
-            .all(|(a, b)| same_selector(a, b))
+    match (a, b) {
+        (PathObjects::Nets(a), PathObjects::Nets(b)) => split(a, b, PathObjects::Nets),
+        (PathObjects::Ports(a), PathObjects::Ports(b)) => split(a, b, PathObjects::Ports),
+        (PathObjects::Clocks(a), PathObjects::Clocks(b)) => split(a, b, PathObjects::Clocks),
+        (PathObjects::Cells(a), PathObjects::Cells(b)) => split(a, b, PathObjects::Cells),
+        (PathObjects::Pins(a), PathObjects::Pins(b)) => split(a, b, PathObjects::Pins),
+        _ => None,
+    }
 }
 
 /// How specific the selectors of a path are.
@@ -765,6 +875,10 @@ fn objects(netlist: &Netlist<'_>, objects: &PathObjects) -> String {
             .map_or_else(|| format!("net bit #{}", net.0), |bit| bit.name.clone())
     };
     match objects {
+        PathObjects::Ports(ports) => format!(
+            " [get_ports {}]",
+            ports.iter().map(&name_of_net).collect::<Vec<_>>().join(" ")
+        ),
         PathObjects::Nets(nets) => {
             let is_port = |net: &NetId| {
                 netlist

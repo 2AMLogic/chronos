@@ -163,8 +163,13 @@ pub struct PortConstraints {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathObjects {
     /// Net bits, each once, in the order the query names them: what
-    /// `get_ports` and `get_nets` name.
+    /// `get_nets` names. A `-through` naming them matches every terminal on
+    /// the net; `-from` and `-to` match the port of the net.
     Nets(Vec<NetId>),
+    /// Port bits, each once, by their net bit, in the order the query names
+    /// them: what `get_ports`, `all_inputs` and `all_outputs` name. They match
+    /// the port terminal alone, not the pins on its net.
+    Ports(Vec<NetId>),
     /// Clocks by name, each once, in the order the query names them: what
     /// `get_clocks` names.
     Clocks(Vec<String>),
@@ -641,7 +646,7 @@ impl<'n> Constraints<'n> {
 
     fn check_objects(&self, objects: &PathObjects) -> Result<(), SdcErrorKind> {
         match objects {
-            PathObjects::Nets(nets) => {
+            PathObjects::Nets(nets) | PathObjects::Ports(nets) => {
                 nets.iter().try_for_each(|net| {
                     self.netlist.nets.get(net.0).map(|_| ()).ok_or_else(|| {
                         SdcErrorKind::UnknownNet {
