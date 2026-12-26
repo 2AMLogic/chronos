@@ -209,6 +209,55 @@ with OpenSTA's own SDF of them, value for value; the captured oracle files
 are in
 [`../chronos-harness/tests/data/opensta/`](../chronos-harness/tests/data/opensta/README.md).
 
+## Black-box models
+
+`comb_mux_adder`, `reg_to_reg` and `rc_pipeline` are also modeled as black
+boxes by [`chronos::timing_model`](../chronos/src/timing_model.rs): one
+Liberty cell per analysis, extracted by timing the block itself.
+`chronos-harness/tests/macro_model.rs` compares a parent of two parallel
+instances of a model, driven from parent ports, with the flat equivalent,
+where the child's loads and SPEF are mapped to the same terminals. These are
+fixture-specific comparisons; their bounds hold for these tables, which are
+linear in slew and load, and are not claims about other blocks.
+
+| Fixture | Slews (ps) | Loads (fF) | On the grid | Off the grid | Unequal slews |
+|---|---|---|---|---|---|
+| `comb_mux_adder` | 10, 15, 20, 25, 30, 40 | 2, 4, 6, 8, 10, 12 | 576 comparisons, at most 0.01 ps | 22 ps and 7 fF: at most 0.2 ps, measured 0.0000 ps | `ci` at 25 ps, the rest at 20 ps, `sum` at 8 fF and `cout` at 6 fF: at most 1 ps, measured 0.012 ps under `Min` and 0.550 ps under `Max` |
+| `reg_to_reg` | 10, 20, 30, 40 | 5, 10, 15, 20 | 512 comparisons, at most 0.01 ps | 25 ps and 12 fF: at most 0.2 ps, measured 0.0000 ps | |
+| `rc_pipeline` | 10, 20, 30, 40 | 1, 2, 3, 4, 5, 10 | 2304 comparisons, at most 0.01 ps | 25 ps and `tap` at 2.5 fF: at most 0.2 ps, measured 0.0000 ps | |
+
+- **On the grid.** Every data input of an instance has one slew, on both
+  edges, a point of the slew axis; the clock and the data axes are swept
+  independently for setup and hold; each output is swept over the load axis
+  while the others hold their reference loads, the pin loads of the fixture's
+  SDC file. The comparison covers output arrivals, slews and slacks under
+  both analyses, and the worst setup and hold slack at the parent's data pins
+  against the flat checks at the register pins the paths start from.
+- **Off the grid** is an in-range point between two grid points of each axis.
+  The error is zero on these fixtures because their tables are bilinear, so
+  the extracted tables are linear within each grid cell.
+- **Unequal slews** leave the exact domain: the slew at `n1` of
+  `comb_mux_adder` comes from `n` and from `ci`, so the arc from `ci` cannot
+  carry the change the other inputs see.
+- **Views.** Timing the parent's `Min` paths with the `_max` view fails 72 of
+  72 cases of `comb_mux_adder` by more than 0.01 ps.
+- **`rc_pipeline`'s `tap`.** The summary is taken at a swept `tap` load from
+  1 to 5 fF and its `ff2/D` setup and hold slacks agree with flat STA within
+  0.01 ps at each. At 1 fF the internal `ff2/D` setup check fails by
+  5.485 ps under `Max` while both boundary checks pass, and the summary names
+  that violation and its analysis.
+
+```sh
+cargo test -p chronos-harness --test macro_model -- --nocapture
+cargo run -q -p chronos --bin chronos -- macro-model --liberty fixtures/chronos_test_stdcells.lib \
+  --verilog fixtures/rc_pipeline/rc_pipeline.v --sdc fixtures/rc_pipeline/rc_pipeline.sdc \
+  --spef fixtures/rc_pipeline/rc_pipeline.spef --slews 10,20,30,40 --loads 1,2,3,4,5,10 --out build
+```
+
+The same test has OpenSTA read the `_max` view of `comb_mux_adder` and time
+the parent with it, against `chronos::sta` on the same view within 0.001 ps,
+and skips with a message when the oracle is absent.
+
 ## The oracle
 
 OpenSTA is run as an external program on these fixtures, never linked or

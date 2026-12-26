@@ -34,9 +34,9 @@ use lexer::{Token, TokenKind};
 pub use ast::{Attr, ComplexAttr, File, Group, Item, Pos, Span, Value, ValueKind};
 pub use expr::{Expr, MAX_NESTING};
 pub use model::{
-    Cell, ClearPreset, Direction, FlipFlop, InternalPower, Latch, LeakagePower, LibertyError,
-    Library, Pin, PowerTable, SlewThresholds, Table, TableTemplate, TimingArc, TimingSense,
-    TimingType, Variable,
+    Cell, ClearPreset, DelayThresholds, Direction, FlipFlop, InternalPower, Latch, LeakagePower,
+    LibertyError, Library, Pin, PowerTable, SlewThresholds, Table, TableTemplate, TimingArc,
+    TimingSense, TimingType, Variable,
 };
 pub use units::{Quantity, Scale, Units};
 
