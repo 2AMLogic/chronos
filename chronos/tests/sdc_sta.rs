@@ -4,8 +4,8 @@ use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse as parse_design};
 use chronos::sdc;
 use chronos::sta::{
-    analyze, Adjustment, Analysis, ClockPropagation, InputConstraint, SdcConversionError as Error,
-    StaError, TimingConstraints, TimingResult, Transition,
+    analyze, Adjustment, Analysis, ClockPropagation, InputConstraint, InputReference,
+    SdcConversionError as Error, StaError, TimingConstraints, TimingResult, Transition,
 };
 
 const DESIGN: &str = "module top(input a, input clk, output b);
@@ -43,7 +43,7 @@ fn clock_sources_start_at_zero_and_unconstrained_ports_stay_absent() {
             arrival_max: 0.0,
             transition_rise: 2.0,
             transition_fall: 3.0,
-            clock: None
+            reference: InputReference::Unclocked
         }
     );
     assert_eq!(c.clocks["real"].sources, ["clk"]);
@@ -358,6 +358,133 @@ fn an_ideal_clock_inverter_adds_no_latency_to_either_side_of_a_bound() {
 }
 
 #[test]
+fn opposite_clock_edges_select_the_capture_cycle_before_multicycle_shifts() {
+    let verilog = include_str!("../../fixtures/reg_to_reg/reg_to_reg.v").replace(
+        "BUF ckbuf2 ( .A(clk),  .Z(clk2) );",
+        "INV ckbuf2 ( .A(clk),  .ZN(clk2) );",
+    );
+    let sdc = include_str!("../../fixtures/reg_to_reg/exceptions/delay_register.sdc")
+        .split_once("set_max_delay")
+        .unwrap()
+        .0
+        .replace("set_propagated_clock [get_clocks clk]", "")
+        .replace(
+            "-period 100 -waveform {0 50}",
+            "-period 80 -waveform {0 40}",
+        );
+    let selector = "-from [get_pins ff1/CK] -to [get_pins ff2/D]";
+    // OpenSTA 3.1.0 with a 20 ps ideal clock transition gives these edge
+    // times. The setup data delay plus the library check is 93.445 ps.
+    for (extra, setup_edge, hold_launch, hold_edge, hold_slack) in [
+        (String::new(), 40.0, 80.0, 40.0, 113.606),
+        (
+            format!("set_min_delay 30 {selector}"),
+            40.0,
+            0.0,
+            30.0,
+            43.606,
+        ),
+        (
+            format!("set_multicycle_path -setup 2 {selector}"),
+            120.0,
+            80.0,
+            120.0,
+            33.606,
+        ),
+    ] {
+        let result = time_design(&verilog, &format!("{sdc}\n{extra}"));
+        let setup = slack(&result, "ff2/D", Analysis::Max, setup_edge - 93.445);
+        assert_eq!(setup.capture, setup_edge);
+        assert_eq!(setup.capture_points[0].arrival, setup_edge);
+        let hold = slack(&result, "ff2/D", Analysis::Min, hold_slack);
+        assert_eq!(hold.points[0].arrival, hold_launch);
+        assert_eq!(hold.capture_points[0].arrival, hold_edge);
+    }
+
+    // Inverting launch as well puts both active edges at 40 ps. Setup
+    // must now wait for the next falling source edge, even without bounds.
+    let both = verilog.replace(
+        "BUF ckbuf1 ( .A(clk),  .Z(clk1) );",
+        "INV ckbuf1 ( .A(clk),  .ZN(clk1) );",
+    );
+    let result = time_design(&both, &sdc);
+    let setup = slack(&result, "ff2/D", Analysis::Max, -13.445);
+    assert_eq!(setup.points[0].arrival, 40.0);
+    assert_eq!(setup.capture_points[0].arrival, 120.0);
+}
+
+const INVERTER: &str = "module top (input a, output y); INV u (.A(a), .ZN(y)); endmodule";
+
+#[test]
+fn input_delays_select_the_launch_clock_of_each_analysis() {
+    let result = time_design(
+        INVERTER,
+        "create_clock -name A -period 100
+         create_clock -name B -period 100
+         set_input_transition 0 [get_ports a]
+         set_input_delay -min 0 -clock A [get_ports a]
+         set_input_delay -max 0 -clock B [get_ports a]
+         set_output_delay 0 -clock A [get_ports y]
+         set_max_delay 1 -from [get_clocks B] -to [get_ports y]
+         set_min_delay 30 -from [get_clocks A] -to [get_ports y]",
+    );
+    let max = slack(&result, "y", Analysis::Max, -19.0);
+    assert_eq!(max.adjustments[0], Adjustment::MaxDelay(1.0));
+    let min = slack(&result, "y", Analysis::Min, -15.0);
+    assert_eq!(min.adjustments[0], Adjustment::MinDelay(30.0));
+    assert!(result.unmatched.is_empty());
+}
+
+#[test]
+fn a_transition_only_start_uses_its_slew_only_on_bounded_paths() {
+    let result = time_design(
+        INVERTER,
+        "create_clock -name v -period 100
+         set_output_delay 5 -clock v [get_ports y]
+         set_input_transition 10 [get_ports a]
+         set_max_delay 1 -from [get_ports a] -to [get_ports y]",
+    );
+    let max = slack(&result, "y", Analysis::Max, -28.0);
+    assert_eq!(max.points[0].slew, 10.0);
+    assert_eq!(result.paths.len(), 1);
+    assert!(result.unmatched.is_empty());
+}
+
+#[test]
+fn delay_bounds_match_only_checked_edges_in_their_analysis() {
+    let result = time_design(
+        include_str!("../../fixtures/async_reset/async_reset.v"),
+        &format!(
+            "{}
+             set_max_delay 1 -fall_to [get_pins ff1/RN]
+             set_min_delay 1 -rise_to [get_pins ff1/RN]
+             set_max_delay 2 -rise_to [get_pins ff1/RN]
+             set_max_delay 3 -rise_to [get_pins ff1/RN]",
+            include_str!("../../fixtures/async_reset/async_reset.sdc"),
+        ),
+    );
+    // RN has rising recovery and falling removal. The superseded 2 ps
+    // recovery bound still matches the checked rising edge.
+    assert_eq!(
+        result
+            .unmatched
+            .iter()
+            .map(|e| e.command.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "set_max_delay -fall_to [get_pins ff1/RN] 1",
+            "set_min_delay -rise_to [get_pins ff1/RN] 1"
+        ],
+    );
+    let recovery = result
+        .paths
+        .iter()
+        .find(|p| p.endpoint == "ff1/RN" && p.analysis == Analysis::Max)
+        .unwrap();
+    assert_eq!(recovery.adjustments[0], Adjustment::MaxDelay(3.0));
+}
+
+#[test]
 fn an_unrelated_clock_does_not_change_a_port_to_port_bound() {
     let verilog = "module top (input a, input ck, output y);
         INV u (.A(a), .ZN(y));
@@ -538,13 +665,13 @@ fn an_input_port_keeps_the_clock_its_arrival_counts_from() {
     let c =
         convert("set_input_delay 0 -clock v [get_ports a]\nset_input_transition 1 [get_ports a]")
             .unwrap();
-    assert_eq!(c.inputs["a"].clock.as_deref(), Some("v"));
+    assert_eq!(c.inputs["a"].reference, InputReference::clock("v"));
     // The source port of a clock is launched by no clock of a delay.
     let c = convert(
         "create_clock -name real -period 100 [get_ports clk]\nset_input_transition 1 [get_ports clk]",
     )
     .unwrap();
-    assert_eq!(c.inputs["clk"].clock, None);
+    assert_eq!(c.inputs["clk"].reference, InputReference::Unclocked);
 }
 
 #[test]

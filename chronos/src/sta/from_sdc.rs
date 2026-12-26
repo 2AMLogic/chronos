@@ -8,7 +8,8 @@ use crate::netlist::{NetId, Netlist};
 use crate::sdc::{self, Constraints, Delay, MinMax, PortConstraints};
 
 use super::{
-    Analysis, Clock, ClockPropagation, InputConstraint, OutputConstraint, TimingConstraints,
+    Analysis, Clock, ClockPropagation, InputConstraint, InputReference, OutputConstraint,
+    TimingConstraints,
 };
 
 /// Why an SDC constraint cannot be expressed in the analysis model.
@@ -37,7 +38,7 @@ pub enum SdcConversionError {
         min: String,
         max: String,
     },
-    /// An input arrival cannot carry launch-clock information into a check.
+    /// An input delay and a potential capture use incompatible waveforms.
     IncompatibleClocks {
         port: String,
         launch: String,
@@ -79,12 +80,10 @@ impl fmt::Display for SdcConversionError {
 impl std::error::Error for SdcConversionError {}
 
 /// Uses the SDC reader's netlist to resolve bit names and its normalized ps
-/// and fF values directly. In a clocked design a data input needs a delay
-/// and a transition for both edges. A clock source needs the same transitions
-/// and starts at zero when neither input-delay bound is set. With path delay
-/// bounds and no physical or I/O capture clocks, an input can specify its
-/// transitions alone. Bounds can start the remaining inputs at zero with
-/// zero slew.
+/// and fF values directly. A clock source needs a transition for both
+/// edges and starts at zero when neither input delay is set. A data input
+/// with only transitions can start at zero for a matching path delay bound.
+/// With neither transitions nor delays, a bounded input starts with zero slew.
 ///
 /// # Errors
 ///
@@ -92,8 +91,8 @@ impl std::error::Error for SdcConversionError {}
 /// slew on one edge and pin loads outside a timed output. Timing exceptions
 /// are carried over in command order for the analysis to apply.
 /// I/O delays must reference a clock that rises at zero. Outputs need one
-/// clock for both bounds. Since an input arrival carries no launch clock,
-/// its period and waveform must match every potential capture clock (physical
+/// clock for both bounds. Each input delay keeps its own reference clock.
+/// Its period and waveform must match every potential capture clock (physical
 /// clocks and clocks referenced by output delays). This check is conservative
 /// across independent logic cones.
 impl TryFrom<&Constraints<'_>> for TimingConstraints {
@@ -146,13 +145,18 @@ impl TryFrom<&Constraints<'_>> for TimingConstraints {
             .iter()
             .filter(|c| !c.sources.is_empty() || output_clocks.contains(c.name.as_str()))
             .collect();
-        let clockless = timing.has_delay_bounds() && capture_clocks.is_empty();
+        let has_bounds = timing.has_delay_bounds();
         for (i, bit) in nets.iter().enumerate() {
             let id = NetId(i);
             let Some(port) = sdc.port(id) else { continue };
-            let zero_start =
-                sources.contains(&id) || (clockless && port.input_transition != Default::default());
-            if let Some(input) = input(sdc, &bit.name, port, zero_start, &capture_clocks)? {
+            if let Some(input) = input(
+                sdc,
+                &bit.name,
+                port,
+                sources.contains(&id),
+                has_bounds,
+                &capture_clocks,
+            )? {
                 timing.inputs.insert(bit.name.clone(), input);
             }
         }
@@ -267,19 +271,22 @@ fn input(
     sdc: &Constraints<'_>,
     name: &str,
     port: &PortConstraints,
-    zero_start: bool,
+    clock_source: bool,
+    has_bounds: bool,
     captures: &[&sdc::Clock],
 ) -> Result<Option<InputConstraint>, SdcConversionError> {
     let delays = &port.input_delay;
     let no_delay = delays.min.is_none() && delays.max.is_none();
-    if !zero_start && no_delay && port.input_transition == Default::default() {
+    if !clock_source && no_delay && port.input_transition == Default::default() {
         return Ok(None);
     }
-    let (arrival_min, arrival_max, clock) = if zero_start && no_delay {
-        (0.0, 0.0, None)
+    let (arrival_min, arrival_max, reference) = if no_delay && clock_source {
+        (0.0, 0.0, InputReference::Unclocked)
+    } else if no_delay && has_bounds {
+        (0.0, 0.0, InputReference::PathDelayOnly)
     } else {
         let (min, max) = bounds(delays, name, "set_input_delay")?;
-        for delay in [min, max] {
+        let launch_clock = |delay| {
             let launch = delay_clock(sdc, delay, name, "set_input_delay")?;
             if let Some(capture) = captures
                 .iter()
@@ -291,10 +298,16 @@ fn input(
                     capture: capture.name.clone(),
                 });
             }
-        }
-        // The two bounds count from clocks of one period and waveform; the
-        // early one names the clock the port is launched by.
-        (min.value, max.value, min.clock.clone())
+            Ok(launch.name.clone())
+        };
+        (
+            min.value,
+            max.value,
+            InputReference::Clocks {
+                min: launch_clock(min)?,
+                max: launch_clock(max)?,
+            },
+        )
     };
     let slew = |values: &MinMax<f64>, quantity| {
         let (min, max) = bounds(values, name, quantity)?;
@@ -311,6 +324,6 @@ fn input(
         arrival_max,
         transition_rise: slew(&port.input_transition.rise, "set_input_transition -rise")?,
         transition_fall: slew(&port.input_transition.fall, "set_input_transition -fall")?,
-        clock,
+        reference,
     }))
 }

@@ -25,8 +25,8 @@ use chronos::sdf::{self, SdfError};
 use chronos::spef;
 use chronos::sta::{
     analyze, analyze_with_spef, Adjustment, Analysis, Annotations, ArcDelays, CellAnnotations,
-    CheckValues, Clock, ClockPropagation, InputConstraint, MinMax, OutputConstraint, Path,
-    TimingConstraints, TimingResult, Transition, WireDelay,
+    CheckValues, Clock, ClockPropagation, InputConstraint, InputReference, MinMax,
+    OutputConstraint, Path, TimingConstraints, TimingResult, Transition, WireDelay,
 };
 
 const TOL: f64 = 1e-9;
@@ -86,7 +86,7 @@ fn input(arrival: f64, transition: f64) -> InputConstraint {
         arrival_max: arrival,
         transition_rise: transition,
         transition_fall: transition,
-        clock: None,
+        reference: InputReference::Unclocked,
     }
 }
 

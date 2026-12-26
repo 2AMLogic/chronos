@@ -37,10 +37,10 @@
 //! worst timed path behind it. So a vertex keeps one arrival per edge and
 //! analysis for each state of the exceptions along the path, the state being,
 //! for every exception, whether `-from` matched and how many `-through`
-//! stages have matched so far. With delay bounds, the phase of the
-//! launch edge is also part of the state. A later edge can launch a
-//! shorter path. Paths with the same state share an arrival. As the
-//! [module documentation](super) describes, the transition can come from a
+//! stages have matched so far. The launch phase is also part of the state.
+//! Paths launched on different edges can have different required times.
+//! Paths with the same state share an arrival. As the [module documentation](super)
+//! describes, the transition can come from a
 //! false path that shares the pin.
 //!
 //! An exception with `-from` and `n` stages puts the paths that reach a pin
@@ -84,14 +84,11 @@
 //!
 //! # Multicycle paths
 //!
-//! A setup multiplier of N moves the capture edge of the setup check to N
-//! periods after the launch edge; 1 is the default. A hold multiplier of M
-//! moves the capture edge of the hold check M periods back; 0 is the default.
-//! This is the convention of the SDC documentation for `set_multicycle_path`
-//! (Synopsys, *Timing Constraints and Optimization User Guide*): without a
-//! hold multiplier, the hold check of a setup multicycle of N is made one
-//! period before the setup capture edge, N − 1 periods after the launch edge,
-//! so that the data of the path does not disturb the capture before its own.
+//! A setup multiplier of N shifts the ordinary setup and hold capture edges
+//! forward by N − 1 periods. A hold multiplier of M shifts the hold capture
+//! edge back by M periods. The defaults are N = 1 and M = 0. This follows
+//! the SDC convention for `set_multicycle_path` (Synopsys, *Timing
+//! Constraints and Optimization User Guide*).
 //! A command that names neither `-setup` nor `-hold` is a setup multiplier
 //! and moves the hold check like one; `-hold` alone leaves the setup check
 //! alone. `-start` and `-end` count the cycles of either clock, which is the
@@ -101,7 +98,8 @@
 //!
 //! An exception that matches no path is not an error: the analysis lists it
 //! in [`TimingResult::unmatched`](super::TimingResult::unmatched), so that a
-//! mistyped name is seen.
+//! mistyped name is seen. A delay bound matches only checked endpoint edges
+//! in its own analysis, including when another exception takes precedence.
 
 use std::collections::HashSet;
 use std::hash::Hash;
@@ -240,8 +238,8 @@ impl<'a> Capture<'a> {
 /// library check or external delay.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Requirement {
-    /// Capture this many periods after the reference edge.
-    Cycles(i64),
+    /// Move the ordinary capture edge by this many clock periods.
+    CycleOffset(i64),
     /// Use a path delay in ps, independent of the clock waveform.
     Delay(f64),
 }
@@ -435,12 +433,14 @@ impl<'a> Exceptions<'a> {
         terminal: Terminal,
         edge: Transition,
         capture: Option<&Capture<'_>>,
+        analysis: Analysis,
     ) -> Vec<usize> {
         self.entries
             .iter()
             .enumerate()
             .filter(|(_, entry)| {
-                entry.complete(tag)
+                !matches!(entry.effect, Effect::Delay(kind, _) if kind != analysis)
+                    && entry.complete(tag)
                     && entry.path.to.as_ref().is_none_or(|to| {
                         matches_pin(netlist, &to.objects, terminal) && edge_matches(to, edge)
                             || capture.is_some_and(|capture| {
@@ -468,13 +468,12 @@ impl<'a> Exceptions<'a> {
         for &index in matched {
             match self.entries[index].effect {
                 Effect::False(checks) => false_path |= applies(checks, analysis),
-                Effect::Delay(kind, value) if kind == analysis => bounds.push((index, value)),
+                Effect::Delay(_, value) => bounds.push((index, value)),
                 Effect::Multicycle {
                     checks: Checks::Hold,
                     multiplier,
                 } => hold.push((index, multiplier)),
                 Effect::Multicycle { multiplier, .. } => setup.push((index, multiplier)),
-                _ => {}
             }
         }
         if needs_bound && bounds.is_empty() {
@@ -493,10 +492,10 @@ impl<'a> Exceptions<'a> {
         if let Some(value) = self.select(bounds, tighter) {
             return Some(Requirement::Delay(value));
         }
-        let setup = i64::from(self.select(setup, u32::min).unwrap_or(1));
-        Some(Requirement::Cycles(match analysis {
-            Analysis::Max => setup,
-            Analysis::Min => setup - 1 - i64::from(self.select(hold, u32::min).unwrap_or(0)),
+        let offset = i64::from(self.select(setup, u32::min).unwrap_or(1)) - 1;
+        Some(Requirement::CycleOffset(match analysis {
+            Analysis::Max => offset,
+            Analysis::Min => offset - i64::from(self.select(hold, u32::min).unwrap_or(0)),
         }))
     }
 
