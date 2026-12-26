@@ -33,8 +33,6 @@ pub(super) struct Tables<'a> {
     pub timings: Vec<Timing<'a>>,
     /// The setup and hold checks, each on the data pin it sits on.
     pub constraints: Vec<Constraint<'a>>,
-    /// The loads of the delay and the data slews of the constraint grid.
-    pub columns: usize,
 }
 
 pub(super) fn header(name: &str, sweep: &Sweep, t: &Thresholds) -> String {
@@ -93,11 +91,11 @@ pub(super) fn cell(
     cell: &Cell,
     group: &Group,
     ff: Option<&Group>,
+    sweep: &Sweep,
     Tables {
         caps,
         timings,
         constraints,
-        columns,
     }: Tables,
 ) {
     writeln!(out, "  cell ({}) {{", cell.name).unwrap();
@@ -114,7 +112,7 @@ pub(super) fn cell(
             )
             .unwrap();
             for check in constraints.iter().filter(|c| c.pin == pin.name) {
-                constraint(out, check, columns);
+                constraint(out, check, sweep.slews_ps.len());
             }
         } else {
             out.push_str("      direction : output;\n");
@@ -127,7 +125,7 @@ pub(super) fn cell(
                 }
             }
             for arc in timings.iter().filter(|a| a.pin == pin.name) {
-                timing(out, arc, columns);
+                timing(out, arc, sweep.loads_ff.len());
             }
         }
         out.push_str("    }\n");
@@ -156,9 +154,9 @@ fn timing(out: &mut String, arc: &Timing, columns: usize) {
     writeln!(
         out,
         r#"      timing () {{
-         related_pin : "{}";
-         timing_type : {};
-         timing_sense : {sense};"#,
+        related_pin : "{}";
+        timing_type : {};
+        timing_sense : {sense};"#,
         arc.related, arc.timing_type
     )
     .unwrap();

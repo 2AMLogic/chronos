@@ -485,14 +485,9 @@ pub fn characterize_with_report(
         return Err(Error::Invalid("zero input slew".into()));
     }
     let setup_hold = &sweep.setup_hold;
-    let [low, high] = setup_hold.limits.bracket_ps;
-    if !(low.is_finite() && high.is_finite() && low < high)
-        || !setup_hold.limits.limit_ps.is_finite()
-        || setup_hold.limits.limit_ps <= 0.0
-        || setup_hold.limits.limit_ps >= setup_hold.settled_ps
-        || !(setup_hold.limits.resolution_ps.is_finite() && setup_hold.limits.resolution_ps > 0.0)
+    if !setup_hold.limits.is_valid()
         || !setup_hold.settled_ps.is_finite()
-        || setup_hold.settled_ps <= 0.0
+        || setup_hold.settled_ps <= setup_hold.limits.limit_ps
         || !(setup_hold.degradation.is_finite() && setup_hold.degradation >= 0.0)
     {
         return Err(Error::Invalid("setup and hold search".into()));
@@ -612,11 +607,11 @@ impl Job<'_> {
             cell,
             group,
             None,
+            self.sweep,
             write::Tables {
                 caps,
                 timings,
                 constraints: Vec::new(),
-                columns: self.sweep.loads_ff.len(),
             },
         );
         Ok(())

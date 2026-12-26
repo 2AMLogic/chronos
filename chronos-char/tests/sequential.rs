@@ -62,7 +62,8 @@ const SWEEP: Sweep = Sweep {
         voltage: 1.0,
         temperature: 25.0,
     },
-    slews_ps: &[10.0, 40.0],
+    // Exercise different second-axis widths for timing and constraint tables.
+    slews_ps: &[10.0, 25.0, 40.0],
     loads_ff: &[1.0, 4.0],
     setup_hold: SETTINGS,
 };
@@ -433,6 +434,20 @@ fn invalid_settings_and_skeletons_are_refused() {
         },
         SetupHold {
             limits: Limits {
+                bracket_ps: [-41.0, 16.0],
+                ..SETTINGS.limits
+            },
+            ..SETTINGS
+        },
+        SetupHold {
+            limits: Limits {
+                bracket_ps: [0.0, 41.0],
+                ..SETTINGS.limits
+            },
+            ..SETTINGS
+        },
+        SetupHold {
+            limits: Limits {
                 limit_ps: 0.0,
                 ..SETTINGS.limits
             },
@@ -465,13 +480,12 @@ fn invalid_settings_and_skeletons_are_refused() {
             setup_hold: settings,
             ..SWEEP
         };
+        let fake = Fake::new();
         assert!(
-            matches!(
-                characterize(LIB, &sweep, &Fake::new()),
-                Err(Error::Invalid(_))
-            ),
+            matches!(characterize(LIB, &sweep, &fake), Err(Error::Invalid(_))),
             "{settings:?}"
         );
+        assert_eq!(fake.calls.get(), 0, "{settings:?}");
     }
     for invalid in [
         LIB.replace("clocked_on : \"CK\";", "clocked_on : \"CK & D\";"),

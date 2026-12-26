@@ -157,12 +157,12 @@ pub(crate) fn plan<'a>(cell: &'a Cell, group: &Group, ff: &'a FlipFlop) -> Resul
 /// that follows it half a settled time later, and of the measured active
 /// edge. The initializing edge precedes the earliest data transition by at
 /// least `settled_ps`, so the inactive edge does too, by half as much.
-fn timeline(settled_ps: f64, limit_ps: f64, clock_ramp_ps: f64) -> [f64; 3] {
+fn timeline(settled_ps: f64, clock_ramp_ps: f64) -> [f64; 3] {
     let init = 10.0 + clock_ramp_ps;
     [
         init,
         init + settled_ps / 2.0,
-        init + settled_ps + settled_ps.max(limit_ps) + clock_ramp_ps,
+        init + settled_ps + settled_ps + clock_ramp_ps,
     ]
 }
 
@@ -289,8 +289,7 @@ pub(crate) fn characterize(
         };
         for &clock_slew in sweep.slews_ps {
             let clock_ramp_ps = job.thresholds.ramp_ps(clock_slew, flop.edge)?;
-            let clock_at_ps =
-                timeline(settings.settled_ps, settings.limits.limit_ps, clock_ramp_ps);
+            let clock_at_ps = timeline(settings.settled_ps, clock_ramp_ps);
             let measured = clock_at_ps[2];
             for &load_ff in sweep.loads_ff {
                 for output_edge in [Rise, Fall] {
@@ -381,8 +380,7 @@ pub(crate) fn characterize(
             let output_edge = captured(data_high, inverting);
             for &clock_slew in sweep.slews_ps {
                 let clock_ramp_ps = job.thresholds.ramp_ps(clock_slew, flop.edge)?;
-                let clock_at_ps =
-                    timeline(settings.settled_ps, settings.limits.limit_ps, clock_ramp_ps);
+                let clock_at_ps = timeline(settings.settled_ps, clock_ramp_ps);
                 for &data_slew in sweep.slews_ps {
                     let bench = Bench {
                         clock: flop.clock,
@@ -442,6 +440,9 @@ pub(crate) fn characterize(
                         limit_ps: settings.limits.limit_ps,
                     };
                     let found = search::find(&settings.limits, trial).map_err(|e| match e {
+                        SearchError::InvalidLimits => {
+                            Error::Invalid("setup and hold search".into())
+                        }
                         SearchError::Trial(e) => e,
                         SearchError::NoPass { .. } => no_bracket(Missing::Pass),
                         SearchError::NoFail { .. } => no_bracket(Missing::Fail),
@@ -473,11 +474,11 @@ pub(crate) fn characterize(
         cell,
         group,
         groups(&group.items, "ff").next(),
+        sweep,
         write::Tables {
             caps,
             timings,
             constraints,
-            columns: sweep.loads_ff.len(),
         },
     );
     Ok(())

@@ -33,13 +33,28 @@ use std::fmt;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Limits {
     /// The margins to try first, in ps: the lower end is expected to fail
-    /// and the upper end to pass.
+    /// and the upper end to pass. Both must lie within the limit, and the
+    /// lower end must be strictly below the upper end.
     pub bracket_ps: [f64; 2],
-    /// No margin below `-limit_ps` or above `limit_ps` is tried.
+    /// The positive, finite limit in ps. No margin below `-limit_ps` or above
+    /// `limit_ps` is tried.
     pub limit_ps: f64,
-    /// The search stops once the passing margin is within this distance, in
-    /// ps, of a failing one.
+    /// The search stops once the passing margin is within this positive,
+    /// finite distance, in ps, of a failing one.
     pub resolution_ps: f64,
+}
+
+impl Limits {
+    pub(super) fn is_valid(&self) -> bool {
+        let [low, high] = self.bracket_ps;
+        self.limit_ps.is_finite()
+            && self.limit_ps > 0.0
+            && -self.limit_ps <= low
+            && low < high
+            && high <= self.limit_ps
+            && self.resolution_ps.is_finite()
+            && self.resolution_ps > 0.0
+    }
 }
 
 /// What a search found.
@@ -75,6 +90,8 @@ impl fmt::Display for Missing {
 /// Why a search found no threshold.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SearchError<E> {
+    /// The search settings are invalid. No trial ran.
+    InvalidLimits,
     /// Every margin down to the limit passed, so there is no failing end to
     /// bisect from.
     NoFail {
@@ -93,6 +110,7 @@ pub enum SearchError<E> {
 impl<E: fmt::Display> fmt::Display for SearchError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidLimits => f.write_str("invalid search limits"),
             Self::NoFail { limit_ps } => write!(f, "every margin down to -{limit_ps} ps passed"),
             Self::NoPass { limit_ps } => write!(f, "no margin up to {limit_ps} ps passed"),
             Self::Trial(e) => write!(f, "trial failed: {e}"),
@@ -115,13 +133,17 @@ impl<E> From<E> for SearchError<E> {
 ///
 /// # Errors
 ///
-/// Returns [`SearchError::NoFail`] when every margin down to the limit
-/// passes, [`SearchError::NoPass`] when none up to the limit passes, and
-/// the trial's own error when one fails.
+/// Returns [`SearchError::InvalidLimits`] before any trial if the settings
+/// violate [`Limits`]. Returns [`SearchError::NoFail`] when every margin down
+/// to the limit passes, [`SearchError::NoPass`] when none up to the limit
+/// passes, and the trial's own error when one fails.
 pub fn find<E>(
     limits: &Limits,
     mut trial: impl FnMut(f64) -> Result<bool, E>,
 ) -> Result<Found, SearchError<E>> {
+    if !limits.is_valid() {
+        return Err(SearchError::InvalidLimits);
+    }
     let [low, high] = limits.bracket_ps;
     let mut trials = 0;
     let mut run = |margin: f64| -> Result<bool, SearchError<E>> {
@@ -220,6 +242,28 @@ mod tests {
             check(&LIMITS, t, found);
             assert_eq!(found.trials, calls);
         }
+    }
+
+    #[test]
+    fn bracket_endpoints_must_be_within_the_limits() {
+        for bracket_ps in [[-251.0, 32.0], [0.0, 251.0]] {
+            let limits = Limits {
+                bracket_ps,
+                ..LIMITS
+            };
+            assert_eq!(
+                find::<()>(&limits, |_| panic!("invalid limits reached a trial")),
+                Err(SearchError::InvalidLimits)
+            );
+        }
+
+        let limits = Limits {
+            bracket_ps: [-LIMITS.limit_ps, LIMITS.limit_ps],
+            ..LIMITS
+        };
+        let t = 12.0;
+        let found = find(&limits, threshold(t)).unwrap();
+        check(&limits, t, found);
     }
 
     #[test]
