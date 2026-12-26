@@ -539,6 +539,7 @@ struct Behaviour {
 struct Seq {
     flip_flop: bool,
     clocked_on: Option<Vec<bool>>,
+    secondary_control: Option<Vec<bool>>,
     next_state: Option<Vec<bool>>,
     enable: Option<Vec<bool>>,
     data_in: Option<Vec<bool>>,
@@ -615,6 +616,7 @@ impl Behaviour {
             sequential.push(Seq {
                 flip_flop: true,
                 clocked_on: Some(table(&ff.clocked_on)?),
+                secondary_control: optional_table(ff.clocked_on_also.as_ref())?,
                 next_state: Some(table(&ff.next_state)?),
                 enable: None,
                 data_in: None,
@@ -628,6 +630,7 @@ impl Behaviour {
             sequential.push(Seq {
                 flip_flop: false,
                 clocked_on: None,
+                secondary_control: optional_table(latch.enable_also.as_ref())?,
                 next_state: None,
                 enable: optional_table(latch.enable.as_ref())?,
                 data_in: optional_table(latch.data_in.as_ref())?,
@@ -1036,6 +1039,46 @@ mod tests {
             .map(|cell| cell.name.as_str())
             .collect();
         assert_eq!(names, ["a", "b"]);
+    }
+
+    #[test]
+    fn cell_groups_compare_secondary_sequential_controls() {
+        for (group, primary, secondary) in [
+            (
+                "ff",
+                "clocked_on : \"A\"; next_state : \"D\";",
+                "clocked_on_also",
+            ),
+            ("latch", "enable : \"A\"; data_in : \"D\";", "enable_also"),
+        ] {
+            let cell = |name: &str, control: &str| {
+                format!(
+                    r#"cell ({name}) {{
+                        pin (A) {{ direction : input; }}
+                        pin (B) {{ direction : input; }}
+                        pin (D) {{ direction : input; }}
+                        pin (Q) {{ direction : output; function : "I"; }}
+                        {group} (I, IN) {{ {primary} {control} }}
+                    }}"#
+                )
+            };
+            let cells = [
+                cell("a", &format!(r#"{secondary} : "!B";"#)),
+                cell("b", &format!(r#"{secondary} : "B'";"#)),
+                cell("opposite", &format!(r#"{secondary} : "B";"#)),
+                cell("single_stage", ""),
+            ]
+            .join("\n");
+            let library = library(&format!("library (t) {{ {UNITS} {cells} }}"));
+            let groups = cell_groups(&library);
+            assert_eq!(groups.len(), 1, "{group}");
+            let names: Vec<_> = groups[0]
+                .cells
+                .iter()
+                .map(|cell| cell.name.as_str())
+                .collect();
+            assert_eq!(names, ["a", "b"], "{group}");
+        }
     }
 
     #[test]

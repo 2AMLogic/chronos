@@ -20,10 +20,14 @@
 use chronos::netlist::{Netlist, Terminal};
 use chronos_harness::fixtures;
 use chronos_harness::opensta::{OpenSta, StaRun};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    run(std::env::args().skip(1))
+}
+
+fn run(mut args: impl Iterator<Item = String>) -> ExitCode {
     let mut raw = false;
     let mut delay_calculator = None;
     let mut top = None;
@@ -31,7 +35,6 @@ fn main() -> ExitCode {
     let mut verilog = Vec::new();
     let mut sdc = None;
     let mut names = Vec::new();
-    let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--raw" => raw = true,
@@ -43,6 +46,14 @@ fn main() -> ExitCode {
             name => names.push(name.to_owned()),
         }
     }
+    let custom = match (top.as_deref(), lib.first(), verilog.first(), sdc.as_ref()) {
+        (Some(top), Some(lib), Some(verilog), Some(sdc)) => Some((top, lib, verilog, sdc)),
+        (Some(_), _, _, _) => {
+            eprintln!("--top needs --lib, --verilog and --sdc");
+            return ExitCode::from(2);
+        }
+        (None, _, _, _) => None,
+    };
     let sta = match OpenSta::discover() {
         Ok(sta) => sta,
         Err(error) => {
@@ -54,19 +65,15 @@ fn main() -> ExitCode {
         eprintln!("skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH");
         return ExitCode::SUCCESS;
     };
-    if let Some(top) = top {
-        let Some(sdc) = &sdc else {
-            eprintln!("--top needs --lib, --verilog and --sdc");
-            return ExitCode::from(2);
-        };
-        let library = match load(&lib, &verilog, &top) {
-            Ok(library) => library,
+    if let Some((top, first_lib, first_verilog, sdc)) = custom {
+        let objects = match load(first_lib, first_verilog, top) {
+            Ok(objects) => objects,
             Err(error) => {
                 eprintln!("{error}");
                 return ExitCode::FAILURE;
             }
         };
-        let mut run = StaRun::new(&top).digits(6);
+        let mut run = StaRun::new(top).digits(6);
         for lib in &lib {
             run = run.liberty(lib);
         }
@@ -77,7 +84,7 @@ fn main() -> ExitCode {
         if let Some(calculator) = delay_calculator {
             run = run.delay_calculator(calculator);
         }
-        return run_design(&sta, &run, &top, &library.1, raw);
+        return run_design(&sta, &run, top, &objects, raw);
     }
     let [name] = names.as_slice() else {
         eprintln!("usage: sta_guidance <fixture> [--raw] [--delay-calculator <name>]");
@@ -117,24 +124,13 @@ fn main() -> ExitCode {
 type Objects = (Vec<String>, Vec<String>);
 
 /// Parses `lib` and `verilog`, links `top`, and lists its pins and nets.
-fn load(
-    lib: &[PathBuf],
-    verilog: &[PathBuf],
-    top: &str,
-) -> Result<(chronos::liberty::Library, Objects), Box<dyn std::error::Error>> {
-    let library = {
-        let source = std::fs::read_to_string(&lib[0])?;
-        chronos::liberty::Library::from_ast(&chronos::liberty::parse(&source)?)?
-    };
-    let names = {
-        let source = std::fs::read_to_string(&verilog[0])?;
-        let design = chronos::netlist::parse(&source)?;
-        let module = design.module(top).ok_or("no such module")?;
-        // The netlist borrows the library and lives for the call alone; the
-        // names are all that is kept.
-        pins_and_nets(&chronos::netlist::link(module, &library)?)
-    };
-    Ok((library, names))
+fn load(lib: &Path, verilog: &Path, top: &str) -> Result<Objects, Box<dyn std::error::Error>> {
+    let liberty = std::fs::read_to_string(lib)?;
+    let library = chronos::liberty::Library::from_ast(&chronos::liberty::parse(&liberty)?)?;
+    let source = std::fs::read_to_string(verilog)?;
+    let design = chronos::netlist::parse(&source)?;
+    let module = design.module(top).ok_or("no such module")?;
+    Ok(pins_and_nets(&chronos::netlist::link(module, &library)?))
 }
 
 /// The pins and the nets of a linked netlist, by name and in its order.
@@ -191,12 +187,32 @@ fn run_design(sta: &OpenSta, run: &StaRun, name: &str, objects: &Objects, raw: b
     for warning in &out.warnings {
         eprintln!("{name}: {warning}");
     }
-    println!("{:#?}", out.guidance);
     if !out.errors.is_empty() {
         for error in &out.errors {
             eprintln!("{name}: {error}");
         }
         return ExitCode::FAILURE;
     }
+    println!("{:#?}", out.guidance);
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_custom_design_requires_liberty_verilog_and_sdc() {
+        for provided in [
+            ["--lib", "test.lib", "--sdc", "test.sdc"],
+            ["--verilog", "test.v", "--sdc", "test.sdc"],
+            ["--lib", "test.lib", "--verilog", "test.v"],
+        ] {
+            let args = ["--top", "top"]
+                .into_iter()
+                .chain(provided)
+                .map(str::to_owned);
+            assert_eq!(run(args), ExitCode::from(2));
+        }
+    }
 }

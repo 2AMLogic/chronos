@@ -146,6 +146,54 @@ fn a_clockless_register_launch_keeps_slew_without_timing_its_clock_network() -> 
 }
 
 #[test]
+fn a_propagated_clock_timed_at_an_output_reports_slack_on_every_net() -> R<()> {
+    let library = design::library()?;
+    let fixture = fixtures::by_name("inv_chain").unwrap();
+    design::with_design(fixture, &library, fixture.sdc(), |netlist, _| {
+        let sdc = "\
+            create_clock -name ck -period 100 [get_ports in1]\n\
+            set_input_transition 20 [get_ports in1]\n\
+            set_propagated_clock [get_clocks ck]\n\
+            set_output_delay 5 -clock ck [get_ports out1]\n";
+        let constraints = TimingConstraints::try_from(&sdc::parse(sdc, netlist, &library)?)?;
+        let timing = chronos::sta::analyze(netlist, &constraints)?;
+        assert_eq!(timing.paths.len(), 2);
+        for path in &timing.paths {
+            assert_eq!(path.endpoint, "out1");
+            assert_eq!(path.points.len(), 10);
+            for point in &path.points {
+                let slack = timing
+                    .slacks
+                    .iter()
+                    .find(|slack| slack.pin == point.pin && slack.analysis == path.analysis)
+                    .unwrap_or_else(|| panic!("missing slack at {}", point.pin));
+                assert!((slack.slack - path.slack).abs() <= TOLERANCE, "{slack:?}");
+            }
+        }
+        let report = guidance(
+            netlist,
+            &library,
+            &constraints,
+            &timing,
+            &GuidanceOptions::default(),
+        )?;
+        assert_eq!(report.nets.len(), 5);
+        for net in &report.nets {
+            assert!(
+                (net.worst_setup_slack_ps.unwrap() + 51.64).abs() <= TOLERANCE,
+                "{net:?}"
+            );
+            assert!(
+                (net.worst_hold_slack_ps.unwrap() - 100.72).abs() <= TOLERANCE,
+                "{net:?}"
+            );
+            assert_eq!(net.criticality, Some(1.0), "{net:?}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn an_untimed_sink_still_reports_its_slew_limit() -> R<()> {
     let library = design::library()?;
     let fixture = fixtures::by_name("inv_chain").unwrap();
@@ -838,7 +886,7 @@ fn the_live_oracle_checks_the_drive_limits() -> R<()> {
 #[test]
 fn the_parser_reads_a_pin_no_path_passes() {
     let text = "CHRONOS_PIN\tu3/A\tmin\nGroup                                      Slack\n------------------------------------------------\nNo paths found.\n\
-                CHRONOS_PIN\tff1/D\tmax\nGroup                                      Slack\n------------------------------------------------\nclk                                   -100.9605\nclk2                                    5.0\n\
+                CHRONOS_PIN\tff1/D\tmax\nGroup                                      Slack\n------------------------------------------------\npath delay                            -100.9605\nclk2                                    5.0\n\
                 CHRONOS_NET\tn1\nNet n1\n Total capacitance: 108.000000\n Number of loads: 2\n";
     let parsed = parse_guidance(text).unwrap();
     assert_eq!(parsed.pins.get("u3/A"), None);
@@ -846,4 +894,28 @@ fn the_parser_reads_a_pin_no_path_passes() {
     assert_eq!(parsed.nets["n1"].total_capacitance_ff, 108.0);
     assert_eq!(parsed.nets["n1"].loads, 2);
     assert!(parsed.violations.is_empty());
+}
+
+#[test]
+fn the_parser_requires_complete_pin_and_net_measurements() {
+    for (text, expected) in [
+        (
+            "CHRONOS_PIN\tff1/D\tmin\nGroup Slack\n----------------\nCHRONOS_NET\tn1\n",
+            "pin \"ff1/D\" (min) did not report a slack or an explicit no-path result",
+        ),
+        (
+            "CHRONOS_NET\tn1\nNumber of loads: 0\n",
+            "net \"n1\" did not report total capacitance",
+        ),
+        (
+            "CHRONOS_NET\tn1\nTotal capacitance: 0.0\n",
+            "net \"n1\" did not report number of loads",
+        ),
+    ] {
+        assert_eq!(parse_guidance(text).unwrap_err().to_string(), expected);
+    }
+    let parsed =
+        parse_guidance("CHRONOS_NET\tn1\nTotal capacitance: 0.0\nNumber of loads: 0\n").unwrap();
+    assert_eq!(parsed.nets["n1"].total_capacitance_ff, 0.0);
+    assert_eq!(parsed.nets["n1"].loads, 0);
 }

@@ -1269,8 +1269,8 @@ impl Pin {
 ///
 /// The format requires `clocked_on` and `next_state`; every other attribute
 /// is optional (Liberty User Guide R-2020.09, vol. 1, ch. 5, "Defining
-/// Sequential Cells", "Using the ff Group"). The `clocked_on_also` and
-/// `power_down_function` attributes are not read.
+/// Sequential Cells", "Using the ff Group"). The `power_down_function`
+/// attribute is not read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FlipFlop {
     /// The first name in `ff ( variable1, variable2 )`: the state of the
@@ -1282,6 +1282,9 @@ pub struct FlipFlop {
     /// The `clocked_on` attribute: the expression whose active transition
     /// clocks the flip-flop.
     pub clocked_on: Expr,
+    /// The `clocked_on_also` attribute: the second-stage clock of a
+    /// master-slave flip-flop.
+    pub clocked_on_also: Option<Expr>,
     /// The `next_state` attribute: what `variable1` takes at that transition.
     pub next_state: Expr,
     /// The `clear` attribute: the active value of the asynchronous clear.
@@ -1315,6 +1318,7 @@ impl FlipFlop {
             variable1,
             variable2,
             clocked_on,
+            clocked_on_also: expression(&group.items, "clocked_on_also", names)?,
             next_state,
             clear: reset.clear,
             preset: reset.preset,
@@ -1329,8 +1333,7 @@ impl FlipFlop {
 /// "cell and model Group Description and Syntax", "latch Group").
 ///
 /// `enable` and `data_in` are optional: the format gives them together or
-/// not at all, and an SR latch has neither. The `enable_also` attribute is
-/// not read.
+/// not at all, and an SR latch has neither.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Latch {
     /// The first name in `latch ( variable1, variable2 )`: the state of the
@@ -1341,6 +1344,8 @@ pub struct Latch {
     pub variable2: String,
     /// The `enable` attribute: the state of the enable input.
     pub enable: Option<Expr>,
+    /// The `enable_also` attribute: the second-stage enable of a latch.
+    pub enable_also: Option<Expr>,
     /// The `data_in` attribute: the state of the data input.
     pub data_in: Option<Expr>,
     /// The `clear` attribute: the active value of the asynchronous clear.
@@ -1367,6 +1372,7 @@ impl Latch {
             variable1,
             variable2,
             enable,
+            enable_also: expression(&group.items, "enable_also", names)?,
             data_in,
             clear: reset.clear,
             preset: reset.preset,

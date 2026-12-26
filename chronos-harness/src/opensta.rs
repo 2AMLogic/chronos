@@ -20,13 +20,13 @@ use crate::report::{
     Adjustment, Analysis, Clock, PathPoint, PathReport, TimingReport, Transition,
     DEFAULT_TIME_DIGITS,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::{Command, ExitStatus, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Something wrong in the text of a timing report.
@@ -38,6 +38,13 @@ pub enum ParseError {
     Incomplete {
         /// What is missing.
         what: &'static str,
+    },
+    /// A guidance query did not report a required measurement.
+    IncompleteGuidance {
+        /// The requested pin and analysis, or net.
+        query: String,
+        /// What the query did not report.
+        missing: &'static str,
     },
     /// A line of the report could not be read.
     Malformed {
@@ -53,6 +60,9 @@ impl fmt::Display for ParseError {
         match self {
             Self::NoPaths => f.write_str("no timing path in the report"),
             Self::Incomplete { what } => write!(f, "a path without its {what}"),
+            Self::IncompleteGuidance { query, missing } => {
+                write!(f, "{query} did not report {missing}")
+            }
             Self::Malformed { line, text } => write!(f, "line {line}: cannot read {text:?}"),
         }
     }
@@ -282,7 +292,8 @@ impl StaRun {
             let word = tcl_word(pin);
             tcl.push_str(&format!(
                 "set pin {word}\nset obj [get_ports -quiet $pin]\n\
-                 if {{[llength $obj] == 0}} {{ set obj [get_pins -quiet $pin] }}\n"
+                 if {{[llength $obj] == 0}} {{ set obj [get_pins -quiet $pin] }}\n\
+                 if {{[llength $obj] == 0}} {{ error \"no port or pin named $pin\" }}\n"
             ));
             for analysis in ["min", "max"] {
                 tcl.push_str(&format!("puts \"CHRONOS_PIN\\t$pin\\t{analysis}\"\n"));
@@ -339,6 +350,11 @@ pub enum OracleError {
     Failed { status: ExitStatus, stderr: String },
     /// The report text could not be parsed.
     Parse(ParseError),
+    /// A guidance report was incomplete or malformed and had diagnostics.
+    GuidanceParse {
+        error: ParseError,
+        diagnostics: Vec<String>,
+    },
 }
 
 impl fmt::Display for OracleError {
@@ -350,6 +366,13 @@ impl fmt::Display for OracleError {
                 write!(f, "OpenSTA failed ({status}): {}", stderr.trim())
             }
             Self::Parse(error) => write!(f, "cannot read the OpenSTA report: {error}"),
+            Self::GuidanceParse { error, diagnostics } => {
+                write!(f, "cannot read the OpenSTA guidance: {error}")?;
+                for diagnostic in diagnostics {
+                    write!(f, "\n{diagnostic}")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -451,9 +474,20 @@ impl OpenSta {
         pins: &[&str],
         nets: &[&str],
     ) -> Result<GuidanceOutput, OracleError> {
-        let stdout = self.guidance_raw(run, pins, nets)?;
-        let (errors, warnings) = diagnostics(stdout.lines());
-        let guidance = parse_guidance(&stdout)?;
+        let output = self.guidance_output(run, pins, nets)?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let (errors, warnings) = diagnostics(stdout.lines().chain(stderr.lines()));
+        let guidance = match parse_guidance_queries(&stdout, pins, nets) {
+            Ok(guidance) => guidance,
+            Err(error) if errors.is_empty() && warnings.is_empty() => return Err(error.into()),
+            Err(error) => {
+                return Err(OracleError::GuidanceParse {
+                    error,
+                    diagnostics: errors.into_iter().chain(warnings).collect(),
+                });
+            }
+        };
         Ok(GuidanceOutput {
             guidance,
             errors,
@@ -461,20 +495,37 @@ impl OpenSta {
         })
     }
 
-    /// [`Self::guidance`] returning what the program printed, unparsed, as
-    /// the captured guidance reports were taken down.
+    /// [`Self::guidance`] returning the program's unparsed stdout, followed
+    /// by any stderr diagnostics.
     pub fn guidance_raw(
         &self,
         run: &StaRun,
         pins: &[&str],
         nets: &[&str],
     ) -> Result<String, OracleError> {
+        let output = self.guidance_output(run, pins, nets)?;
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        if !output.stderr.is_empty() {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&String::from_utf8_lossy(&output.stderr));
+        }
+        Ok(text)
+    }
+
+    fn guidance_output(
+        &self,
+        run: &StaRun,
+        pins: &[&str],
+        nets: &[&str],
+    ) -> Result<Output, OracleError> {
         let caller_dir = std::env::current_dir()?;
         let tcl = run.guidance_command_file(&caller_dir, pins, nets);
         let output = self.with_tcl(&tcl, Command::output)?;
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
         if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
             let diagnostic = if stderr.trim().is_empty() {
                 stdout.as_ref()
             } else {
@@ -485,7 +536,7 @@ impl OpenSta {
                 stderr: tail(diagnostic, 2000),
             });
         }
-        Ok(stdout.into_owned())
+        Ok(output)
     }
 
     /// Runs the same command file as [`Self::report`] and returns the exit
@@ -609,49 +660,29 @@ const NET_LINE: &str = "CHRONOS_NET\t";
 /// `CHRONOS_PIN` line the `slack_only` tables that follow until the next
 /// such line, and for each `CHRONOS_NET` line what `report_net` states.
 pub fn parse_guidance(text: &str) -> Result<OracleGuidance, ParseError> {
+    parse_guidance_queries(text, &[], &[])
+}
+
+fn parse_guidance_queries(
+    text: &str,
+    pins: &[&str],
+    nets: &[&str],
+) -> Result<OracleGuidance, ParseError> {
     let mut guidance = OracleGuidance::default();
-    let mut section = Section::Other;
-    let mut limit = None;
-    let mut pin: Option<(String, usize)> = None;
-    for (index, raw) in text.lines().enumerate() {
-        let line_number = index + 1;
-        let line = raw.trim();
-        if line == CHECK_TYPES_LINE {
-            section = Section::CheckTypes;
-            limit = None;
-            pin = None;
-        } else if let Some(rest) = line.strip_prefix(PIN_LINE) {
-            let mut fields = rest.split('\t');
-            let (Some(name), Some(analysis)) = (fields.next(), fields.next()) else {
-                return Err(malformed(line_number, line));
-            };
-            pin = Some((
-                name.trim().to_owned(),
-                match analysis.trim() {
-                    "min" => 0,
-                    "max" => 1,
-                    _ => return Err(malformed(line_number, line)),
-                },
-            ));
-            section = Section::Pin;
-            limit = None;
-        } else if let Some(name) = line.strip_prefix(NET_LINE) {
-            guidance.nets.insert(
-                name.trim().to_owned(),
-                NetReport {
-                    total_capacitance_ff: 0.0,
-                    loads: 0,
-                },
-            );
-            pin = None;
-            section = Section::Net(name.trim().to_owned());
-            limit = None;
-        } else if line.starts_with("CHRONOS_") {
-            section = Section::Other;
-        } else {
-            match &section {
-                Section::Other => {}
-                Section::CheckTypes => match line {
+    let mut pin_queries = BTreeSet::new();
+    let mut lines = text
+        .lines()
+        .enumerate()
+        .map(|(index, line)| (index + 1, line.trim_start()))
+        .peekable();
+    while let Some((line_number, marker)) = lines.next() {
+        let section =
+            std::iter::from_fn(|| lines.next_if(|(_, line)| !line.starts_with("CHRONOS_")))
+                .map(|(number, line)| (number, line.trim_end()));
+        if marker.trim_end() == CHECK_TYPES_LINE {
+            let mut limit = None;
+            for (_, line) in section {
+                match line {
                     "max slew" => limit = Some(LimitKind::MaxSlew),
                     "max capacitance" => limit = Some(LimitKind::MaxCapacitance),
                     "max fanout" => limit = Some(LimitKind::MaxFanout),
@@ -660,54 +691,125 @@ pub fn parse_guidance(text: &str) -> Result<OracleGuidance, ParseError> {
                             guidance.violations.push(violator);
                         }
                     }
-                },
-                Section::Pin => {
-                    let Some((name, analysis)) = &pin else {
-                        continue;
-                    };
-                    // The table header, its rule and `No paths found.`
-                    // hold no number to keep.
-                    if let Some((_, slack)) = line.split_once(char::is_whitespace) {
-                        if let Ok(slack) = slack.trim().parse::<f64>() {
-                            if slack.is_finite() {
-                                let at = guidance.pins.entry(name.clone()).or_insert([None; 2]);
-                                at[*analysis] =
-                                    Some(at[*analysis].map_or(slack, |kept| kept.min(slack)));
-                            }
-                        }
-                    }
-                }
-                Section::Net(name) => {
-                    let Some(report) = guidance.nets.get_mut(name) else {
-                        continue;
-                    };
-                    let value = |what: &str| {
-                        line.strip_prefix(what)
-                            .and_then(|rest| rest.trim().parse::<f64>().ok())
-                            .filter(|value: &f64| value.is_finite())
-                    };
-                    if let Some(cap) = value("Total capacitance:") {
-                        report.total_capacitance_ff = cap;
-                    } else if let Some(loads) = line
-                        .strip_prefix("Number of loads:")
-                        .and_then(|rest| rest.trim().parse::<u32>().ok())
-                    {
-                        report.loads = loads;
-                    }
                 }
             }
+        } else if let Some(rest) = marker.strip_prefix(PIN_LINE) {
+            let Some((name, analysis)) = rest.split_once('\t').filter(|(name, _)| !name.is_empty())
+            else {
+                return Err(malformed(line_number, marker));
+            };
+            let analysis = match analysis.trim() {
+                "min" => 0,
+                "max" => 1,
+                _ => return Err(malformed(line_number, marker)),
+            };
+            if let Some(slack) = pin_query(name, analysis, section)? {
+                let at = guidance.pins.entry(name.to_owned()).or_insert([None; 2]);
+                at[analysis] = Some(at[analysis].map_or(slack, |kept| kept.min(slack)));
+            }
+            pin_queries.insert((name, analysis));
+        } else if let Some(name) = marker.strip_prefix(NET_LINE) {
+            let name = name.trim();
+            if name.is_empty() {
+                return Err(malformed(line_number, marker));
+            }
+            guidance
+                .nets
+                .insert(name.to_owned(), net_query(name, section)?);
+        }
+    }
+    for &pin in pins {
+        for analysis in 0..2 {
+            if !pin_queries.contains(&(pin, analysis)) {
+                return Err(incomplete_pin(pin, analysis));
+            }
+        }
+    }
+    for &net in nets {
+        if !guidance.nets.contains_key(net) {
+            return Err(incomplete_net(net, "total capacitance and number of loads"));
         }
     }
     Ok(guidance)
 }
 
-/// What a line of a guidance run belongs to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Section {
-    Other,
-    CheckTypes,
-    Pin,
-    Net(String),
+fn pin_query<'a>(
+    pin: &str,
+    analysis: usize,
+    lines: impl Iterator<Item = (usize, &'a str)>,
+) -> Result<Option<f64>, ParseError> {
+    let mut worst: Option<f64> = None;
+    let mut no_path = false;
+    let mut in_table = false;
+    for (number, line) in lines {
+        if line == "No paths found." {
+            no_path = true;
+        } else if line.split_whitespace().eq(["Group", "Slack"]) {
+            in_table = true;
+        } else if in_table
+            && !line.is_empty()
+            && !is_separator(line)
+            && !is_diagnostic(line, "Error")
+            && !is_diagnostic(line, "Warning")
+        {
+            let slack = line
+                .rsplit_once(char::is_whitespace)
+                .and_then(|(_, value)| value.parse::<f64>().ok())
+                .filter(|slack| slack.is_finite())
+                .ok_or_else(|| malformed(number, line))?;
+            worst = Some(worst.map_or(slack, |kept| kept.min(slack)));
+        }
+    }
+    if worst.is_none() && !no_path {
+        return Err(incomplete_pin(pin, analysis));
+    }
+    Ok(worst)
+}
+
+fn incomplete_pin(pin: &str, analysis: usize) -> ParseError {
+    ParseError::IncompleteGuidance {
+        query: format!("pin {pin:?} ({})", ["min", "max"][analysis]),
+        missing: "a slack or an explicit no-path result",
+    }
+}
+
+fn net_query<'a>(
+    name: &str,
+    lines: impl Iterator<Item = (usize, &'a str)>,
+) -> Result<NetReport, ParseError> {
+    let mut capacitance = None;
+    let mut loads = None;
+    for (number, line) in lines {
+        if let Some(value) = line.strip_prefix("Total capacitance:") {
+            capacitance = Some(
+                value
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|value| value.is_finite())
+                    .ok_or_else(|| malformed(number, line))?,
+            );
+        } else if let Some(value) = line.strip_prefix("Number of loads:") {
+            loads = Some(
+                value
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| malformed(number, line))?,
+            );
+        }
+    }
+    Ok(NetReport {
+        total_capacitance_ff: capacitance
+            .ok_or_else(|| incomplete_net(name, "total capacitance"))?,
+        loads: loads.ok_or_else(|| incomplete_net(name, "number of loads"))?,
+    })
+}
+
+fn incomplete_net(name: &str, missing: &'static str) -> ParseError {
+    ParseError::IncompleteGuidance {
+        query: format!("net {name:?}"),
+        missing,
+    }
 }
 
 /// A row of a `report_check_types -violators` table: the pin, the limit,

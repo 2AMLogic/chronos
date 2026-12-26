@@ -189,9 +189,9 @@
 //! less the delay the edge adds, read as the sweep read it. The slack of
 //! an arrival against that time is the least over the paths through the pin
 //! in its state, since the sweep kept the worst of the arrivals that share
-//! it; a pin keeps the least over its arrivals. The clock network before a
-//! register is no part of a data path: its pins state no slack, and the
-//! clock pin a register launches from states that of the paths it launches.
+//! it; a pin keeps the least over its arrivals. Slack from a register's
+//! data path stops at its launching clock pin. A clock signal that itself
+//! reaches a timed endpoint carries that endpoint's slack back to its source.
 //! A pin with a check states the lesser of its check and the paths that go
 //! on through its cell. The result states the largest slew at each pin
 //! ([`TimingResult::slews`]) and the load of each net bit
@@ -1051,8 +1051,7 @@ pub struct TimingResult {
     pub unmatched: Vec<UnmatchedException>,
     /// The least slack over the timed paths through each pin, under each
     /// analysis: by pin name, the earliest paths before the latest ones. A
-    /// pin no timed path passes, such as one that only a clock network
-    /// reaches or one beyond every check, is left out.
+    /// pin no timed path passes is left out.
     pub slacks: Vec<PinSlack>,
     /// The largest slew at each pin that an arrival reaches, over both
     /// edges and both analyses, by pin name. A pin nothing reaches is left
@@ -1902,7 +1901,19 @@ struct Times {
 /// The required time of every arrival under one analysis: for each vertex,
 /// in the order of the states it keeps there, the required time of each of
 /// its edges.
-type Required = Vec<Vec<(ArrivalTag, [Option<f64>; 2])>>;
+type Required = Vec<Vec<[RequiredTime; 2]>>;
+
+#[derive(Clone, Copy, Default)]
+struct RequiredTime {
+    /// A requirement that can pass back through this pin.
+    through: Option<f64>,
+    /// A requirement from a data path launched at this clock pin.
+    launch: Option<f64>,
+}
+
+fn tighten(analysis: Analysis, kept: Option<f64>, value: f64) -> f64 {
+    kept.map_or(value, |kept| analysis.opposite().worst(kept, value))
+}
 
 /// The data path origins sampled together during macro characterization.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3570,10 +3581,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// are walked against the order of the graph, so the required time at
     /// the next pin is known when the edge is looked at.
     ///
-    /// The clock network before a register is no part of a data path: a
-    /// clock arrival has a required time at the clock pin a register
-    /// launches from alone. A bounded path that starts at a register pin
-    /// without a clock waveform also stops there in the backward pass.
+    /// A clock arrival can carry an endpoint's requirement through the
+    /// clock network. A requirement from a clock-to-output arc contributes
+    /// slack at the launching clock pin and stops there. A bounded path that
+    /// starts at a register pin without a clock waveform also stops there.
     ///
     /// # Errors
     ///
@@ -3586,7 +3597,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let arrivals = &self.arrivals[analysis.index()];
         let mut required: Required = arrivals
             .iter()
-            .map(|at| at.states.iter().map(|&(tag, _)| (tag, [None; 2])).collect())
+            .map(|at| vec![[RequiredTime::default(); 2]; at.states.len()])
             .collect();
         let mut seen = vec![false; self.constraints.exceptions.len()];
         for endpoint in endpoints {
@@ -3598,11 +3609,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 let Some(index) = arrivals[v].index(tag) else {
                     return;
                 };
-                let slot = &mut required[v][index].1[edge.index()];
+                let slot = &mut required[v][index][edge.index()].through;
                 // The sweep stores the original data arrival. Express each
                 // capture's requirement in that frame before comparing it.
                 let value = times.required - times.data_shift;
-                *slot = Some(slot.map_or(value, |kept| analysis.opposite().worst(kept, value)));
+                *slot = Some(tighten(analysis, *slot, value));
             };
             match endpoint.kind {
                 End::Output(output) => self.output_times(
@@ -3620,24 +3631,31 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             }
         }
         for &v in self.graph.order.iter().rev() {
-            let mut candidates: Vec<(usize, Transition, f64)> = Vec::new();
-            for (index, &(tag, slots)) in arrivals[v.0].states.iter().enumerate() {
-                for from in EDGES_BY_INDEX {
-                    let Some(source) = slots[from.index()] else {
+            let mut at_source = std::mem::take(&mut required[v.0]);
+            for &g in &self.graph.vertices[v.0].fanout {
+                let arc_edge = &self.graph.edges[g.0];
+                let w = arc_edge.to.0;
+                if arrivals[w].starts_unclocked_register {
+                    continue;
+                }
+                let launches_data =
+                    matches!(&arc_edge.kind, EdgeKind::Arc { arc, .. } if clock_to_output(arc));
+                let has_clock =
+                    launches_data && arrivals[v.0].states.iter().any(|(tag, _)| tag.is_clock());
+                for (&(tag, slots), at_source) in arrivals[v.0].states.iter().zip(&mut at_source) {
+                    if has_clock && !tag.is_clock() {
                         continue;
-                    };
-                    for &g in &self.graph.vertices[v.0].fanout {
-                        let arc_edge = &self.graph.edges[g.0];
-                        let w = arc_edge.to.0;
-                        if arrivals[w].starts_unclocked_register {
+                    }
+                    for from in EDGES_BY_INDEX {
+                        let Some(source) = slots[from.index()] else {
                             continue;
-                        }
-                        let launches_data = matches!(&arc_edge.kind, EdgeKind::Arc { arc, .. } if clock_to_output(arc));
-                        if tag.is_clock() && !launches_data {
-                            continue;
-                        }
-                        let has_clock = launches_data
-                            && arrivals[v.0].states.iter().any(|(at, _)| at.is_clock());
+                        };
+                        let at_source = &mut at_source[from.index()];
+                        let slot = if launches_data && tag.is_clock() {
+                            &mut at_source.launch
+                        } else {
+                            &mut at_source.through
+                        };
                         for to in EDGES_BY_INDEX {
                             let Some(tag) = self.crossed(g, has_clock, tag, from, to, None) else {
                                 continue;
@@ -3645,7 +3663,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                             let Some(at) = arrivals[w].index(tag) else {
                                 continue;
                             };
-                            let Some(required_w) = required[w][at].1[to.index()] else {
+                            let Some(required_w) = required[w][at][to.index()].through else {
                                 continue;
                             };
                             let delay = match &arc_edge.kind {
@@ -3664,16 +3682,12 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                                     }
                                 }
                             };
-                            candidates.push((index, from, required_w - delay));
+                            *slot = Some(tighten(analysis, *slot, required_w - delay));
                         }
                     }
                 }
             }
-            for (index, edge, value) in candidates {
-                let slot = &mut required[v.0][index].1[edge.index()];
-                let tightest = |a: f64, b: f64| analysis.opposite().worst(a, b);
-                *slot = Some(slot.map_or(value, |kept| tightest(kept, value)));
-            }
+            required[v.0] = at_source;
         }
         Ok(required)
     }
@@ -3686,11 +3700,13 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let mut slacks = Vec::new();
         for (v, arrivals) in self.arrivals[analysis.index()].iter().enumerate() {
             let mut worst: Option<PinSlack> = None;
-            for (index, &(_, slots)) in arrivals.states.iter().enumerate() {
-                for edge in EDGES_BY_INDEX {
-                    let (Some(source), Some(required)) =
-                        (slots[edge.index()], required[v][index].1[edge.index()])
-                    else {
+            for (&(_, slots), at_pin) in arrivals.states.iter().zip(&required[v]) {
+                for (source, required) in slots.into_iter().zip(at_pin) {
+                    let required = required
+                        .launch
+                        .map(|value| tighten(analysis, required.through, value))
+                        .or(required.through);
+                    let (Some(source), Some(required)) = (source, required) else {
                         continue;
                     };
                     let slack = analysis.slack(source.time, required);
@@ -5566,6 +5582,57 @@ mod tests {
         }
         near(timing.worst_negative_slack(), -42.7);
         near(timing.total_negative_slack(), -47.48);
+        Ok(())
+    }
+
+    #[test]
+    fn a_clock_pin_can_launch_data_and_pass_on_a_timed_clock() -> R<()> {
+        let cells = flipflop("DFF", "rising_edge", "setup_rising", "hold_rising", "c").replacen(
+            "    pin (Q) {",
+            r#"    pin (CKOUT) {
+              direction : output;
+              timing () {
+                related_pin : "CK"; timing_sense : positive_unate;
+                cell_rise (t) { values ("20, 20"); }
+                cell_fall (t) { values ("20, 20"); }
+                rise_transition (t) { values ("10, 10"); }
+                fall_transition (t) { values ("10, 10"); }
+              }
+            }
+            pin (Q) {"#,
+            1,
+        );
+        let library = library_with(CONSTRAINT_TEMPLATES, &cells)?;
+        let netlist = design(
+            "module top (clk, din, dout, clock_out);
+                input clk, din;
+                output dout, clock_out;
+                DFF ff1 (.CK(clk), .D(din), .Q(dout), .CKOUT(clock_out));
+            endmodule",
+            &library,
+        )?;
+        let mut constraints = sequential(ClockPropagation::Propagated);
+        let output = constraints.outputs.get_mut("dout").unwrap();
+        let clock_out = output.clone();
+        output.delay_max = 90.0;
+        constraints
+            .outputs
+            .insert("clock_out".to_owned(), clock_out);
+        let timing = analyze(&netlist, &constraints)?;
+        let clock_path = path(&timing, "clock_out", Analysis::Max);
+        let data_path = path(&timing, "dout", Analysis::Max);
+        assert!(clock_path.slack > data_path.slack);
+        let slack = |pin| {
+            timing
+                .slacks
+                .iter()
+                .find(|slack| slack.pin == pin && slack.analysis == Analysis::Max)
+                .unwrap()
+                .slack
+        };
+        near(slack("clk"), clock_path.slack);
+        near(slack("ff1/CK"), data_path.slack);
+        near(slack("ff1/CKOUT"), clock_path.slack);
         Ok(())
     }
 
