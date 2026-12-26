@@ -14,9 +14,7 @@ use std::io::{self, Read};
 use std::process::ExitCode;
 
 use chronos::graph::{build, EdgeKind, TimingGraph, VertexId};
-use chronos::liberty::{
-    parse as parse_library, Direction, Library, PowerTable, Table, TimingSense, Variable,
-};
+use chronos::liberty::{parse as parse_library, Direction, Library, TimingSense};
 use chronos::netlist::{link, parse as parse_verilog, Design, Module, Netlist, Terminal};
 use chronos::sta::{
     analyze, analyze_with_spef, Adjustment, Analysis, Path, PathPoint, TimingConstraints,
@@ -195,132 +193,10 @@ fn sense_name(sense: TimingSense) -> &'static str {
     }
 }
 
-fn eval_power_table(table: &PowerTable, slew_in: f64, cap_out: f64) -> f64 {
-    let axis = |v: Variable| match v {
-        Variable::InputNetTransition
-        | Variable::InputTransitionTime
-        | Variable::RelatedPinTransition
-        | Variable::ConstrainedPinTransition => slew_in,
-        Variable::TotalOutputNetCapacitance | Variable::EqualOrOppositeOutputNetCapacitance => {
-            cap_out
-        }
-    };
-    match table {
-        PowerTable::Scalar(val) => *val,
-        PowerTable::Table(Table::One { variable_1, table }) => table.eval(axis(*variable_1)),
-        PowerTable::Table(Table::Two {
-            variable_1,
-            variable_2,
-            table,
-        }) => table.eval(axis(*variable_1), axis(*variable_2)),
-    }
-}
-
-struct PowerSummary {
-    leakage_available: bool,
-    internal_available: bool,
-    instances_with_leakage: usize,
-    internal_power_groups: usize,
-    total_leakage_nw: Option<f64>,
-    critical_switching_energy_fj: Option<f64>,
-}
-
 struct GraphCtx<'a, 'lib> {
     netlist: &'a Netlist<'lib>,
     graph: &'a TimingGraph<'lib>,
     vertex_by_pin: &'a HashMap<String, usize>,
-}
-
-fn compute_power_summary(ctx: &GraphCtx<'_, '_>, critical_path: Option<&Path>) -> PowerSummary {
-    let netlist = ctx.netlist;
-    let graph = ctx.graph;
-    let vertex_by_pin = ctx.vertex_by_pin;
-    let mut instances_with_leakage = 0usize;
-    let mut total_leakage_w = 0.0_f64;
-    let mut internal_power_groups = 0usize;
-
-    for inst in &netlist.instances {
-        let cell = inst.cell;
-        for pin in &cell.pins {
-            internal_power_groups += pin.internal_power.len();
-        }
-        if let Some(w) = cell.cell_leakage_power {
-            if w.is_finite() {
-                instances_with_leakage += 1;
-                total_leakage_w += w;
-            }
-        } else if !cell.leakage_power.is_empty() {
-            let sum: f64 = cell.leakage_power.iter().map(|lp| lp.value).sum();
-            let avg = sum / (cell.leakage_power.len() as f64);
-            if avg.is_finite() {
-                instances_with_leakage += 1;
-                total_leakage_w += avg;
-            }
-        }
-    }
-
-    let leakage_available = instances_with_leakage > 0;
-    let internal_available = internal_power_groups > 0;
-    let total_leakage_nw = leakage_available.then_some(total_leakage_w * 1e9);
-
-    let mut switching_fj = 0.0_f64;
-    let mut evaluated_arcs = 0usize;
-    if internal_available {
-        if let Some(path) = critical_path {
-            for pair in path.points.windows(2) {
-                let prev = &pair[0];
-                let curr = &pair[1];
-                let (Some(&u), Some(&v)) =
-                    (vertex_by_pin.get(&prev.pin), vertex_by_pin.get(&curr.pin))
-                else {
-                    continue;
-                };
-                let is_arc = graph.vertices[u].fanout.iter().any(|&eid| {
-                    graph.edges[eid.0].to == VertexId(v)
-                        && matches!(graph.edges[eid.0].kind, EdgeKind::Arc { .. })
-                });
-                if !is_arc {
-                    continue;
-                }
-                if let Terminal::Pin { instance, pin } = graph.vertices[v].terminal {
-                    let lib_pin = netlist.instances[instance].pins[pin].pin;
-                    let rel_name = terminal_short_pin(netlist, graph.vertices[u].terminal);
-                    let matching = lib_pin
-                        .internal_power
-                        .iter()
-                        .find(|ip| ip.related_pin.as_deref() == Some(rel_name))
-                        .or_else(|| {
-                            lib_pin
-                                .internal_power
-                                .iter()
-                                .find(|ip| ip.related_pin.is_none())
-                        });
-                    if let Some(ip) = matching {
-                        let chosen = match curr.transition {
-                            Transition::Rise => ip.rise_power.as_ref().or(ip.power.as_ref()),
-                            Transition::Fall => ip.fall_power.as_ref().or(ip.power.as_ref()),
-                        };
-                        if let Some(pt) = chosen {
-                            let val = eval_power_table(pt, prev.slew, curr.cap.unwrap_or(0.0));
-                            if val.is_finite() {
-                                switching_fj += val;
-                                evaluated_arcs += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    PowerSummary {
-        leakage_available,
-        internal_available,
-        instances_with_leakage,
-        internal_power_groups,
-        total_leakage_nw,
-        critical_switching_energy_fj: (evaluated_arcs > 0).then_some(switching_fj),
-    }
 }
 
 fn find_edge_between(graph: &TimingGraph<'_>, u: usize, v: usize) -> Option<usize> {
@@ -745,7 +621,6 @@ fn format_response(
     let has_spef = spef_net_count > 0;
 
     let first_clock = constraints.clocks.iter().next();
-    let power = compute_power_summary(&ctx, critical);
 
     let spef_net_names: HashSet<&str> = spef
         .map(|s| s.nets.iter().map(|n| n.name.as_str()).collect())
@@ -793,19 +668,6 @@ fn format_response(
     j.field_usize("setup_endpoint_count", setup_count);
     j.field_usize("hold_endpoint_count", hold_count);
     j.field_usize("violating_endpoint_count", violating_count);
-    j.end_obj();
-
-    j.key("power");
-    j.begin_obj();
-    j.field_bool("leakage_available", power.leakage_available);
-    j.field_bool("internal_available", power.internal_available);
-    j.field_usize("instances_with_leakage", power.instances_with_leakage);
-    j.field_usize("internal_power_groups", power.internal_power_groups);
-    j.field_opt_f64("total_leakage_nw", power.total_leakage_nw);
-    j.field_opt_f64(
-        "critical_switching_energy_fj",
-        power.critical_switching_energy_fj,
-    );
     j.end_obj();
 
     j.key("clocks");
@@ -1405,7 +1267,7 @@ mod tests {
     }
 
     #[test]
-    fn power_tables_and_escaped_identifiers_serialize_valid_json() {
+    fn escaped_identifiers_serialize_valid_json() {
         let power_lib = r#"
           library ( "power_demo" ) {
             time_unit : "1ps";
@@ -1447,11 +1309,8 @@ mod tests {
         let sdc = "create_clock -name vclk -period 100 -waveform {0 50}\nset_input_delay 10 -clock vclk [get_ports in1]\nset_input_transition 10 [get_ports in1]\nset_output_delay 10 -clock vclk [get_ports out1]\nset_load -pin_load 5 [get_ports out1]\n";
         let input =
             format!("===LIBERTY===\n{power_lib}\n===VERILOG===\n{verilog}\n===SDC===\n{sdc}\n");
-        let json = run_sta_json(&input).expect("power + escaped instance succeeds");
+        let json = run_sta_json(&input).expect("escaped instance succeeds");
         serde_json::from_str::<serde_json::Value>(&json)
             .expect("escaped quote produces valid JSON");
-        assert!(json.contains("\"leakage_available\":true"), "{json}");
-        assert!(json.contains("\"internal_available\":true"), "{json}");
-        assert!(json.contains("\"total_leakage_nw\":12.5"), "{json}");
     }
 }
