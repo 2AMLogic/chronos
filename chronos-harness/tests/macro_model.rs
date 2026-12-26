@@ -571,6 +571,137 @@ fn views_parse_and_state_the_block() -> R<()> {
 }
 
 #[test]
+fn boundary_checks_include_pins_also_reached_by_an_internal_launch() -> R<()> {
+    let library = library()?;
+    let flat = parse_verilog(
+        "module conv (clk, din, dout);
+           input clk, din; output dout;
+           wire ck, q, d;
+           BUF ckbuf (.A(clk), .Z(ck));
+           DFF ff1 (.CK(ck), .D(din), .Q(q));
+           NAND2 u1 (.A(q), .B(din), .ZN(d));
+           DFF ff2 (.CK(ck), .D(d), .Q(dout));
+         endmodule",
+    )?;
+    let netlist = link(&flat.modules[0], &library)?;
+    let sdc = "create_clock -name clk -period 200 -waveform {0 100} [get_ports clk]
+               set_propagated_clock [get_clocks clk]
+               set_input_transition 20 [get_ports {clk din}]
+               set_input_delay 0 -clock clk [get_ports din]
+               set_load 3 [get_nets din]
+               set_load -pin_load 10 [get_ports dout]
+               set_output_delay 0 -clock clk [get_ports dout]";
+    let block = Block {
+        library: &library,
+        constraints: TimingConstraints::try_from(&sdc::parse(sdc, &netlist, &library)?)?,
+        netlist,
+        spef: None,
+    };
+    let reference = time(&block.netlist, &block.constraints, None)?;
+    assert_eq!(
+        path(&reference, "ff2/D", Analysis::Max).unwrap().startpoint,
+        "ff1"
+    );
+
+    let model = extract_block(&block, axes(&SEQ_SLEWS, &REG_LOADS), Default::default())?;
+    let parent = parse_verilog(
+        "module top (clk, din, dout);
+           input clk, din; output dout;
+           conv u (.clk(clk), .din(din), .dout(dout));
+         endmodule",
+    )?;
+    for view in &model.views {
+        // 3 fF of wire plus 2 fF each from DFF/D and NAND2/B.
+        assert_eq!(
+            view.library
+                .cell("conv")
+                .unwrap()
+                .pin("din")
+                .unwrap()
+                .capacitance,
+            Some(7.0)
+        );
+        let macro_netlist = link(&parent.modules[0], &view.library)?;
+        for clock_slew in SEQ_SLEWS {
+            for data_slew in SEQ_SLEWS {
+                let mut driven = block.constraints.clone();
+                driven.wire_caps.clear();
+                let clock = driven.inputs.get_mut("clk").unwrap();
+                (clock.transition_rise, clock.transition_fall) = (clock_slew, clock_slew);
+                let data = driven.inputs.get_mut("din").unwrap();
+                (data.transition_rise, data.transition_fall) = (data_slew, data_slew);
+                // Make the boundary path visible in the flat worst-path report.
+                (data.arrival_min, data.arrival_max) = (-1000.0, 1000.0);
+                let macro_result = time(&macro_netlist, &driven, None)?;
+                driven.wire_caps.clone_from(&block.constraints.wire_caps);
+                let flat_result = time(&block.netlist, &driven, None)?;
+                let worst = ["ff1/D", "ff2/D"]
+                    .map(|pin| path(&flat_result, pin, view.analysis).unwrap())
+                    .map(|path| {
+                        assert_eq!(path.startpoint, "din");
+                        path.slack
+                    })
+                    .into_iter()
+                    .reduce(f64::min)
+                    .unwrap();
+                let modeled = path(&macro_result, "u/din", view.analysis).unwrap().slack;
+                assert!(
+                    (modeled - worst).abs() <= EXACT,
+                    "{} at clock slew {clock_slew}, data slew {data_slew}: macro {modeled} ps, flat {worst} ps",
+                    view.analysis
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn clock_to_output_requires_both_edges() -> R<()> {
+    let mut library = library()?;
+    let dff = library
+        .cells
+        .iter_mut()
+        .find(|cell| cell.name == "DFF")
+        .unwrap();
+    let q = dff.pins.iter_mut().find(|pin| pin.name == "Q").unwrap();
+    q.timing[0].timing_sense = Some(TimingSense::PositiveUnate);
+    let block = block(&fixtures::ALL[2], &library)?;
+    let error =
+        extract_block(&block, axes(&SEQ_SLEWS, &REG_LOADS), Default::default()).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<ModelError>(),
+        Some(ModelError::MissingArrival { path, edge: sta::Transition::Fall, .. })
+            if path == "dout from the clock"
+    ));
+    Ok(())
+}
+
+#[test]
+fn setup_only_input_emits_no_hold_table() -> R<()> {
+    let mut library = library()?;
+    let dff = library
+        .cells
+        .iter_mut()
+        .find(|cell| cell.name == "DFF")
+        .unwrap();
+    let d = dff.pins.iter_mut().find(|pin| pin.name == "D").unwrap();
+    d.timing
+        .retain(|arc| arc.timing_type == Some(TimingType::SetupRising));
+    let block = block(&fixtures::ALL[2], &library)?;
+    let model = extract_block(&block, axes(&SEQ_SLEWS, &REG_LOADS), Default::default())?;
+    for view in &model.views {
+        let cell = view.library.cell("reg_to_reg").unwrap();
+        let din = cell.pin("din").unwrap();
+        assert_eq!(din.timing.len(), 1);
+        assert_eq!(din.timing[0].timing_type, Some(TimingType::SetupRising));
+        assert!(din.timing[0].rise_constraint.is_some());
+        assert!(din.timing[0].fall_constraint.is_some());
+    }
+    Ok(())
+}
+
+#[test]
 fn comb_mux_adder_tables_follow_its_arcs() -> R<()> {
     let library = library()?;
     let block = block(&fixtures::ALL[1], &library)?;

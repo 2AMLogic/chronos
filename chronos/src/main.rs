@@ -26,7 +26,7 @@ use chronos::sta::TimingConstraints;
 use chronos::timing_model::{extract, MacroAxes, MacroRequest};
 
 const USAGE: &str =
-    "usage: chronos macro-model --liberty <leaf.lib> --verilog <block.v> --sdc <block.sdc] \
+    "usage: chronos macro-model --liberty <leaf.lib> --verilog <block.v> --sdc <block.sdc> \
        [--spef <block.spef>] [--top <module>] --slews <ps,ps,...> --loads <fF,fF,...> \
        [--reference-load <port>=<fF>]... [--out <dir>]";
 

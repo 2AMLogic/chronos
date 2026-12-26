@@ -27,14 +27,14 @@
 //!   `related_pin` and `timing_type : rising_edge`, or `falling_edge` where an
 //!   inversion in the clock network makes the registers trigger on the falling
 //!   edge at the port. Its delay is measured from that edge at the port.
-//! * **Input constraints.** Every input a register's data pin reaches has
-//!   `setup_*` and `hold_*` groups against the clock port, over the data slew
-//!   at the input and the clock slew at the port. Their values carry the
+//! * **Input constraints.** Each setup or hold check reached from an input
+//!   contributes to a `setup_*` or `hold_*` group against the clock port,
+//!   over the data slew at the input and the clock slew at the port. The
+//!   group keeps the tightest constraint over those checks and carries the
 //!   latency of the internal clock network: a setup value is the register's
 //!   setup time plus the data path to its pin, less the earliest clock latency
-//!   to that pin, and can be negative. The parent finds the same required
-//!   time at the block's clock pin as the flat netlist finds at the
-//!   register's.
+//!   to that pin, and can be negative. The parent check gives the same
+//!   slack as the tightest flat check reached from that input.
 //! * **Thresholds.** The view states the delay thresholds, the slew
 //!   thresholds and `slew_derate_from_library` of the leaf library, in its
 //!   own units of picoseconds and femtofarads.
@@ -44,7 +44,9 @@
 //! # Boundary conditions
 //!
 //! Every table entry is one analysis of the block with its inputs driven at
-//! the axes of the entry:
+//! the axes of the entry. The analysis keeps arrival times from the source
+//! being characterized separate from competing paths. All paths still
+//! contribute to the same slew extrema as in flat STA.
 //!
 //! * **Combinational arcs** are indexed by the slew at `A` and the load at
 //!   `O`. At a sample every data input of the block has the slew of the row,
@@ -106,7 +108,7 @@
 //! * a timing group the analysis does not read, or reads for one output edge
 //!   alone: a three-state, clear, preset, minimum-period, clock-tree or
 //!   no-change arc, or one of `combinational_rise` or `combinational_fall`
-//!   type;
+//!   type. A clock-to-output path must also produce both output edges;
 //! * registers that capture, or launch, on different edges of the port, or a
 //!   clock network whose arcs are not unate;
 //! * a data input whose paths to a register's data pin arrive with both
@@ -223,17 +225,9 @@ use crate::liberty::{self, Direction, Library, TimingSense, TimingType};
 use crate::netlist::{NetId, Netlist, Terminal};
 use crate::spef::Spef;
 use crate::sta::{
-    self, Analysis, AnalysisArrivals, AnalysisOptions, ClockPropagation, EdgeArrival,
-    InputConstraint, InputReference, Path, StaError, TimingConstraints, TimingDetail, Transition,
+    self, Analysis, AnalysisOptions, Analyzer, ClockPropagation, DataSource, EdgeArrival, StaError,
+    TimingConstraints, TimingDetail, Transition,
 };
-
-/// An arrival offset in ps that no delay of a block bridges: an input placed
-/// there never gives the worst arrival under the analysis it is far late for.
-const FAR: f64 = 1.0e6;
-
-/// An arrival in ps nearer zero than this came from the input a
-/// characterization drives; one beyond it came from an input it moved away.
-const NEAR: f64 = 1.0e5;
 
 /// The axes of the tables of a model: the input slews and the output loads
 /// they are sampled at, in ps and in fF.
@@ -665,6 +659,15 @@ pub enum ModelError {
         /// The output port.
         output: String,
     },
+    /// A path being characterized has no arrival on a required edge.
+    MissingArrival {
+        /// The endpoint and the source of the sample.
+        path: String,
+        /// The analysis in which the arrival is missing.
+        analysis: Analysis,
+        /// The edge of the endpoint that has no arrival.
+        edge: Transition,
+    },
     /// The block has no timing graph.
     Graph(GraphError),
     /// The block cannot be analyzed.
@@ -739,6 +742,9 @@ impl fmt::Display for ModelError {
                 f,
                 "the clock reaches output port {output:?} through combinational logic"
             ),
+            Self::MissingArrival { path, analysis, edge } => {
+                write!(f, "no arrival at {path} on the {edge} edge under {analysis}")
+            }
             Self::Graph(error) => error.fmt(f),
             Self::Analysis(error) => error.fmt(f),
             Self::RoundTrip(error) => write!(f, "a view does not read back: {error}"),
@@ -843,7 +849,6 @@ struct Port {
 
 /// A register of the block: an instance of a cell with an `ff` group.
 struct Register {
-    instance: usize,
     clock_pin: VertexId,
     data_pins: Vec<VertexId>,
 }
@@ -1010,7 +1015,6 @@ impl<'a, 'lib> Block<'a, 'lib> {
                 .map(VertexId)
                 .collect();
             registers.push(Register {
-                instance,
                 clock_pin: VertexId(clock_pin),
                 data_pins,
             });
@@ -1137,8 +1141,7 @@ impl<'a, 'lib> Block<'a, 'lib> {
         constraints
     }
 
-    /// Times the block under `constraints`, as every table entry and the
-    /// summary is timed.
+    /// Times the block under its reference constraints for the summary.
     fn run(&self, constraints: &TimingConstraints) -> Result<TimingDetail, ModelError> {
         let options = AnalysisOptions {
             slew_thresholds: self.library.slew_thresholds,
@@ -1163,36 +1166,28 @@ impl<'a, 'lib> Block<'a, 'lib> {
 
     /// The constraints of one characterization: the block under the
     /// reference constraints, every input driving `data_slew` on both edges,
-    /// or `clock_slew` at the clock port, arriving as `arrival` states under
-    /// each analysis, and every output loaded as `loads` states.
+    /// or `clock_slew` at the clock port. All inputs start at zero and
+    /// every output is loaded as `loads` states.
     fn characterization(
         &self,
         reference: &TimingConstraints,
         data_slew: f64,
         clock_slew: f64,
         loads: impl Fn(&str) -> f64,
-        arrival: impl Fn(usize, Analysis) -> f64,
     ) -> TimingConstraints {
         let mut constraints = reference.clone();
-        constraints.inputs.clear();
         for (ai, input) in self.inputs.iter().enumerate() {
-            let is_clock = Some(ai) == self.clock_input;
-            let slew = if is_clock { clock_slew } else { data_slew };
-            let reference_pin = &reference.inputs[&input.name];
-            constraints.inputs.insert(
-                input.name.clone(),
-                InputConstraint {
-                    arrival_min: arrival(ai, Analysis::Min),
-                    arrival_max: arrival(ai, Analysis::Max),
-                    transition_rise: slew,
-                    transition_fall: slew,
-                    reference: if is_clock {
-                        InputReference::Unclocked
-                    } else {
-                        reference_pin.reference.clone()
-                    },
-                },
-            );
+            let slew = if Some(ai) == self.clock_input {
+                clock_slew
+            } else {
+                data_slew
+            };
+            let constraint = constraints
+                .inputs
+                .get_mut(&input.name)
+                .expect("checked by new");
+            (constraint.arrival_min, constraint.arrival_max) = (0.0, 0.0);
+            (constraint.transition_rise, constraint.transition_fall) = (slew, slew);
         }
         for output in &self.outputs {
             constraints
@@ -1202,6 +1197,26 @@ impl<'a, 'lib> Block<'a, 'lib> {
                 .pin_load = loads(&output.name);
         }
         constraints
+    }
+
+    fn sample<'s>(
+        &'s self,
+        constraints: &'s TimingConstraints,
+        source: DataSource,
+    ) -> Result<Analyzer<'s, 'lib>, ModelError> {
+        let options = AnalysisOptions {
+            slew_thresholds: self.library.slew_thresholds,
+            ..AnalysisOptions::default()
+        };
+        Analyzer::sample(
+            self.netlist,
+            &self.graph,
+            constraints,
+            self.spef,
+            &options,
+            source,
+        )
+        .map_err(ModelError::Analysis)
     }
 
     /// The hidden checks of the reference analysis: the worst path of each
@@ -1269,83 +1284,8 @@ impl<'a, 'lib> Block<'a, 'lib> {
         let data_inputs: Vec<usize> = (0..self.inputs.len())
             .filter(|&i| Some(i) != self.clock_input)
             .collect();
-        // A data input `driven` arrives at zero and every other data input is
-        // moved far away, late under Min and early under Max, so that each
-        // analysis keeps the paths of `driven` where they compete with the
-        // others. `drive` moves the clock away too, which leaves the
-        // combinational paths of `driven` alone at the outputs;
-        // `drive_against_clock` keeps the clock at zero, as a check needs it.
-        let clock = self.clock_input;
-        let drive = |driven: usize| {
-            move |input: usize, analysis: Analysis| {
-                if input == driven {
-                    0.0
-                } else {
-                    far(analysis)
-                }
-            }
-        };
-        let drive_against_clock = |driven: usize| {
-            move |input: usize, analysis: Analysis| {
-                if input == driven || Some(input) == clock {
-                    0.0
-                } else {
-                    far(analysis)
-                }
-            }
-        };
-        // Only the clock drives the block: every data input is moved away.
-        let clock_alone = |input: usize, analysis: Analysis| {
-            if Some(input) == clock {
-                0.0
-            } else {
-                far(analysis)
-            }
-        };
-
-        // Combinational arcs: every output swept at every load and slew, for
-        // every data input that reaches it.
-        for output in &self.outputs {
-            for (li, &load) in grid.loads.iter().enumerate() {
-                for (si, &slew) in grid.slews.iter().enumerate() {
-                    for &ai in &data_inputs {
-                        let mask = self.parity[ai][output.vertex.0];
-                        if mask == 0 {
-                            continue;
-                        }
-                        let constraints = self.characterization(
-                            reference,
-                            slew,
-                            slew,
-                            self.loads(Some((output.name.as_str(), load))),
-                            drive(ai),
-                        );
-                        let timing = self.run(&constraints)?;
-                        let arrivals = &timing.vertices[output.vertex.0].data;
-                        for analysis in [Analysis::Min, Analysis::Max] {
-                            let rise = Self::arrived(
-                                arrivals,
-                                analysis,
-                                Transition::Rise,
-                                &format!("{} from {}", output.name, self.inputs[ai].name),
-                            )?;
-                            let fall = Self::arrived(
-                                arrivals,
-                                analysis,
-                                Transition::Fall,
-                                &format!("{} from {}", output.name, self.inputs[ai].name),
-                            )?;
-                            tables
-                                .comb_arc(analysis, &self.inputs[ai].name, &output.name, mask)
-                                .set((si, li), [rise.time, fall.time, rise.slew, fall.slew]);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Clock-to-output arcs: the clock at its slew, every data input moved
-        // away. An output no register drives has none.
+        // Delay arcs: sweep each output at every load and slew, sampling
+        // arrivals from each data input and from the registers.
         let launch_time = self.launch_time();
         for output in &self.outputs {
             for (li, &load) in grid.loads.iter().enumerate() {
@@ -1355,18 +1295,47 @@ impl<'a, 'lib> Block<'a, 'lib> {
                         slew,
                         slew,
                         self.loads(Some((output.name.as_str(), load))),
-                        clock_alone,
                     );
-                    let timing = self.run(&constraints)?;
-                    let arrivals = &timing.vertices[output.vertex.0].data;
-                    for analysis in [Analysis::Min, Analysis::Max] {
-                        let what = format!("{} from the clock", output.name);
-                        let (Ok(rise), Ok(fall)) = (
-                            Self::arrived(arrivals, analysis, Transition::Rise, &what),
-                            Self::arrived(arrivals, analysis, Transition::Fall, &what),
-                        ) else {
+                    for &ai in &data_inputs {
+                        let mask = self.parity[ai][output.vertex.0];
+                        if mask == 0 {
                             continue;
-                        };
+                        }
+                        let input = &self.inputs[ai];
+                        let timing = self.sample(&constraints, DataSource::Input(input.vertex))?;
+                        for analysis in [Analysis::Min, Analysis::Max] {
+                            let arrived = |edge| {
+                                Self::arrived(
+                                    timing.sampled_arrival(output.vertex, analysis, edge),
+                                    analysis,
+                                    edge,
+                                    || format!("{} from {}", output.name, input.name),
+                                )
+                            };
+                            let rise = arrived(Transition::Rise)?;
+                            let fall = arrived(Transition::Fall)?;
+                            tables
+                                .comb_arc(analysis, &input.name, &output.name, mask)
+                                .set((si, li), [rise.time, fall.time, rise.slew, fall.slew]);
+                        }
+                    }
+                    if self.clock_input.is_none() {
+                        continue;
+                    }
+                    let timing = self.sample(&constraints, DataSource::Registers)?;
+                    for analysis in [Analysis::Min, Analysis::Max] {
+                        let rise =
+                            timing.sampled_arrival(output.vertex, analysis, Transition::Rise);
+                        let fall =
+                            timing.sampled_arrival(output.vertex, analysis, Transition::Fall);
+                        // Reachability is a property of the graph and the
+                        // clock waveform, independent of the load and slew.
+                        if rise.is_none() && fall.is_none() {
+                            continue;
+                        }
+                        let what = || format!("{} from the clock", output.name);
+                        let rise = Self::arrived(rise, analysis, Transition::Rise, what)?;
+                        let fall = Self::arrived(fall, analysis, Transition::Fall, what)?;
                         tables.clock_arc(analysis, &output.name).set(
                             (si, li),
                             [
@@ -1384,131 +1353,61 @@ impl<'a, 'lib> Block<'a, 'lib> {
         // Input constraints: the data input at its slew, the clock at its
         // own, swept independently.
         for &ai in &data_inputs {
+            let input = &self.inputs[ai];
+            let reachable: Vec<_> = self
+                .registers
+                .iter()
+                .flat_map(|register| register.data_pins.iter().copied())
+                .filter(|pin| self.parity[ai][pin.0] != 0)
+                .collect();
+            if reachable.is_empty() {
+                continue;
+            }
+            if let Some(&pin) = reachable.iter().find(|pin| self.parity[ai][pin.0] == 3) {
+                return Err(ModelError::AmbiguousPolarity {
+                    input: input.name.clone(),
+                    pin: self.pin_name(pin),
+                });
+            }
             for (si, &data_slew) in grid.slews.iter().enumerate() {
                 for (ci, &clock_slew) in grid.slews.iter().enumerate() {
-                    let constraints = self.characterization(
-                        reference,
-                        data_slew,
-                        clock_slew,
-                        self.loads(None),
-                        drive_against_clock(ai),
-                    );
-                    let timing = self.run(&constraints)?;
-                    for register in &self.registers {
-                        for &pin in &register.data_pins {
-                            let mask = self.parity[ai][pin.0];
-                            if mask == 0 {
-                                continue;
-                            }
-                            if mask == 3 {
-                                return Err(ModelError::AmbiguousPolarity {
-                                    input: self.inputs[ai].name.clone(),
-                                    pin: self.pin_name(pin),
-                                });
-                            }
-                            let endpoint = self.pin_name(pin);
-                            let arrivals = &timing.vertices[pin.0].data;
-                            for analysis in [Analysis::Min, Analysis::Max] {
-                                let Some(path) = timing.result.paths.iter().find(|path| {
-                                    path.endpoint == endpoint && path.analysis == analysis
-                                }) else {
-                                    continue;
+                    let constraints =
+                        self.characterization(reference, data_slew, clock_slew, self.loads(None));
+                    let timing = self.sample(&constraints, DataSource::Input(input.vertex))?;
+                    for &pin in &reachable {
+                        let inverted = self.parity[ai][pin.0] == 2;
+                        for check in &self.graph.vertices[pin.0].checks {
+                            let analysis = if timed_under(check.timing_type, Analysis::Max) {
+                                Analysis::Max
+                            } else {
+                                Analysis::Min
+                            };
+                            let entries = tables.constraint(analysis, &input.name);
+                            for (input_edge, entry) in [Transition::Rise, Transition::Fall]
+                                .into_iter()
+                                .zip(entries)
+                            {
+                                let pin_edge = if inverted {
+                                    other(input_edge)
+                                } else {
+                                    input_edge
                                 };
-                                if path.startpoint != self.inputs[ai].name {
-                                    continue;
-                                }
-                                let Some(latency) = capture_latency(path) else {
-                                    continue;
-                                };
-                                let values = self.check_values(
-                                    &timing.result,
-                                    register.instance,
-                                    pin,
+                                let arrival = Self::arrived(
+                                    timing.sampled_arrival(pin, analysis, pin_edge),
                                     analysis,
-                                );
-                                for input_edge in [Transition::Rise, Transition::Fall] {
-                                    // The polarity of the paths tells which
-                                    // edge of the pin an edge of the input
-                                    // gives.
-                                    let pin_edge = if mask == 2 {
-                                        other(input_edge)
-                                    } else {
-                                        input_edge
-                                    };
-                                    let (Ok(arrival), Some(value)) = (
-                                        Self::arrived(
-                                            arrivals,
-                                            analysis,
-                                            pin_edge,
-                                            &format!("{endpoint} from {}", self.inputs[ai].name),
-                                        ),
-                                        values[usize::from(pin_edge == Transition::Fall)],
-                                    ) else {
-                                        continue;
-                                    };
-                                    let constraint =
-                                        tables.constraint(analysis, &self.inputs[ai].name);
-                                    let entry = match (analysis, input_edge) {
-                                        (Analysis::Max, Transition::Rise) => {
-                                            &mut constraint.setup_rise
-                                        }
-                                        (Analysis::Max, Transition::Fall) => {
-                                            &mut constraint.setup_fall
-                                        }
-                                        (Analysis::Min, Transition::Rise) => {
-                                            &mut constraint.hold_rise
-                                        }
-                                        (Analysis::Min, Transition::Fall) => {
-                                            &mut constraint.hold_fall
-                                        }
-                                    };
-                                    // The parent captures at its clock pin,
-                                    // the flat block at the register's: the
-                                    // latency of the clock between them
-                                    // moves the value.
-                                    let candidate = match analysis {
-                                        Analysis::Max => value + arrival.time - latency,
-                                        Analysis::Min => latency + value - arrival.time,
-                                    };
-                                    // Rows are the clock slew and columns the
-                                    // data slew, as the template states.
-                                    let at = (ci, si);
-                                    entry.set(at, candidate.max(entry.get(at)));
-                                }
+                                    pin_edge,
+                                    || format!("{} from {}", self.pin_name(pin), input.name),
+                                )?;
+                                let candidate = timing
+                                    .sampled_constraint(pin, check, analysis, pin_edge, arrival)
+                                    .map_err(ModelError::Analysis)?;
+                                // Rows are clock slew, columns data slew.
+                                let at = (ci, si);
+                                entry.set(at, candidate.max(entry.get(at)));
                             }
                         }
                     }
                 }
-            }
-        }
-        for analysis in [Analysis::Min, Analysis::Max] {
-            for constraint in tables.of_mut(analysis).constraints.values_mut() {
-                constraint.finish();
-            }
-        }
-        // A setup value is a late quantity and a hold value an early one, and
-        // an analysis reads only the one it times: so that either view states
-        // a check fully, both state the setup tables of the late samples and
-        // the hold tables of the early ones.
-        let names: Vec<String> = tables.max.constraints.keys().cloned().collect();
-        for name in names {
-            let (late, early) = (
-                &tables.max.constraints[&name],
-                &tables.min.constraints[&name],
-            );
-            let (setup, hold) = (
-                (late.setup_rise.clone(), late.setup_fall.clone()),
-                (early.hold_rise.clone(), early.hold_fall.clone()),
-            );
-            for constraint in [
-                tables.max.constraints.get_mut(&name),
-                tables.min.constraints.get_mut(&name),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                (constraint.setup_rise, constraint.setup_fall) = setup.clone();
-                (constraint.hold_rise, constraint.hold_fall) = hold.clone();
             }
         }
         Ok(tables)
@@ -1522,73 +1421,18 @@ impl<'a, 'lib> Block<'a, 'lib> {
         }
     }
 
-    /// The arrival of `edge` at the output or register pin `v` reaches under
-    /// `analysis`, if a path reaches it: an arrival far from zero came from
-    /// an input the characterization moved away.
-    /// The arrival of `edge` under `analysis` at the vertex whose arrivals
-    /// are `arrivals`, if a path reaches it: an arrival far from zero came
-    /// from an input the characterization moved away. `what` names the vertex
-    /// in the error.
+    /// Requires an arrival on a sampled path whose edge should be reachable.
     fn arrived(
-        arrivals: &AnalysisArrivals,
+        arrival: Option<EdgeArrival>,
         analysis: Analysis,
         edge: Transition,
-        what: &str,
+        path: impl FnOnce() -> String,
     ) -> Result<EdgeArrival, ModelError> {
-        let under = match analysis {
-            Analysis::Min => arrivals.min,
-            Analysis::Max => arrivals.max,
-        };
-        let arrival = match edge {
-            Transition::Rise => under.rise,
-            Transition::Fall => under.fall,
-        };
-        arrival
-            .filter(|arrival| arrival.time.abs() < NEAR)
-            .ok_or_else(|| {
-                ModelError::Analysis(StaError::NonFinite {
-                    what: format!("no path reaches {what} on its {edge} edge under {analysis}"),
-                })
-            })
-    }
-
-    /// The values under `analysis` of the checks on the data pin `pin` of
-    /// `instance` that the analysis times, by data edge: the largest the
-    /// cell states for the edge.
-    fn check_values(
-        &self,
-        result: &sta::TimingResult,
-        instance: usize,
-        pin: VertexId,
-        analysis: Analysis,
-    ) -> [Option<f64>; 2] {
-        let Terminal::Pin { pin: index, .. } = self.graph.vertices[pin.0].terminal else {
-            return [None, None];
-        };
-        let mut values: [Option<f64>; 2] = [None, None];
-        let mut raise = |edge: Transition, value: Option<f64>| {
-            if let Some(value) = value {
-                let at = usize::from(edge == Transition::Fall);
-                values[at] = Some(values[at].unwrap_or(f64::NEG_INFINITY).max(value));
-            }
-        };
-        for cell in &result.annotations.cells {
-            if cell.instance != instance {
-                continue;
-            }
-            for check in &cell.checks {
-                if check.pin != index || !timed_under(check.timing_type, analysis) {
-                    continue;
-                }
-                let under = match analysis {
-                    Analysis::Min => (check.rise.min, check.fall.min),
-                    Analysis::Max => (check.rise.max, check.fall.max),
-                };
-                raise(Transition::Rise, under.0);
-                raise(Transition::Fall, under.1);
-            }
-        }
-        values
+        arrival.ok_or_else(|| ModelError::MissingArrival {
+            path: path(),
+            analysis,
+            edge,
+        })
     }
 
     /// The Liberty text of the view of `analysis`, from the sampled `tables`
@@ -1601,7 +1445,7 @@ impl<'a, 'lib> Block<'a, 'lib> {
         grid: &Grid,
     ) -> String {
         let cell = &self.netlist.module;
-        let tables = tables.of(analysis);
+        let delays = tables.of(analysis);
         let clock_pin = self
             .clock_input
             .map_or(String::new(), |i| self.inputs[i].name.clone());
@@ -1670,11 +1514,12 @@ impl<'a, 'lib> Block<'a, 'lib> {
                 out.push_str("      clock : true;\n");
             }
             if let Some(constraint) = tables.constraints.get(&input.name) {
-                for timing_type in [setup_type(self.capture), hold_type(self.capture)] {
-                    let (rise, fall) = if timed_under(timing_type, Analysis::Max) {
-                        (&constraint.setup_rise, &constraint.setup_fall)
-                    } else {
-                        (&constraint.hold_rise, &constraint.hold_fall)
+                for (analysis, timing_type) in [
+                    (Analysis::Max, setup_type(self.capture)),
+                    (Analysis::Min, hold_type(self.capture)),
+                ] {
+                    let Some([rise, fall]) = constraint.get(&analysis) else {
+                        continue;
                     };
                     out.push_str(&format!(
                         "      timing () {{\n        related_pin : \"{clock_pin}\";\n        \
@@ -1702,7 +1547,7 @@ impl<'a, 'lib> Block<'a, 'lib> {
                 .inputs
                 .iter()
                 .filter_map(|input| {
-                    let arc = tables.comb.get(&(input.name.clone(), output.name.clone()))?;
+                    let arc = delays.comb.get(&(input.name.clone(), output.name.clone()))?;
                     Some((
                         format!(
                             "        related_pin : \"{}\";\n        timing_sense : \"{}\";\n        \
@@ -1714,7 +1559,7 @@ impl<'a, 'lib> Block<'a, 'lib> {
                     ))
                 })
                 .collect();
-            if let Some(arc) = tables.clock.get(&output.name) {
+            if let Some(arc) = delays.clock.get(&output.name) {
                 groups.push((
                     format!(
                         "        related_pin : \"{clock_pin}\";\n        timing_sense : \
@@ -1837,12 +1682,6 @@ impl<'a, 'lib> Block<'a, 'lib> {
         }
     }
 }
-/// The latency of the capture clock of `path`: from its source port to the
-/// capture pin.
-fn capture_latency(path: &Path) -> Option<f64> {
-    Some(path.capture_points.last()?.arrival - path.capture_points.first()?.arrival)
-}
-
 /// Whether a check of this type is timed under `analysis`: a setup check
 /// under `Max`, a hold check under `Min`.
 fn timed_under(timing_type: TimingType, analysis: Analysis) -> bool {
@@ -1863,15 +1702,6 @@ fn clock_edge_of(timing_type: TimingType) -> Transition {
     match timing_type {
         TimingType::SetupFalling | TimingType::HoldFalling => Transition::Fall,
         _ => Transition::Rise,
-    }
-}
-
-/// The arrival offset that moves an input away under `analysis`: far late
-/// under `Min`, far early under `Max`.
-fn far(analysis: Analysis) -> f64 {
-    match analysis {
-        Analysis::Min => FAR,
-        Analysis::Max => -FAR,
     }
 }
 
@@ -2023,6 +1853,9 @@ fn axis(points: &[f64]) -> String {
 struct Tables {
     min: AnalysisTables,
     max: AnalysisTables,
+    /// Both views use the same setup (Max) and hold (Min) tables, with a
+    /// rising and a falling data edge for each check the block has.
+    constraints: BTreeMap<String, BTreeMap<Analysis, [Sampled; 2]>>,
 }
 
 impl Tables {
@@ -2030,6 +1863,7 @@ impl Tables {
         Self {
             min: AnalysisTables::new(grid),
             max: AnalysisTables::new(grid),
+            constraints: BTreeMap::new(),
         }
     }
 
@@ -2082,13 +1916,13 @@ impl Tables {
             .or_insert_with(|| DelayTables::zeros(&grid))
     }
 
-    fn constraint(&mut self, analysis: Analysis, input: &str) -> &mut ConstraintTables {
-        let tables = self.of_mut(analysis);
-        let grid = tables.grid;
-        tables
-            .constraints
+    fn constraint(&mut self, analysis: Analysis, input: &str) -> &mut [Sampled; 2] {
+        let slews = self.max.grid.0;
+        self.constraints
             .entry(input.to_owned())
-            .or_insert_with(|| ConstraintTables::zeros(&grid))
+            .or_default()
+            .entry(analysis)
+            .or_insert_with(|| std::array::from_fn(|_| Sampled::unfilled(slews, slews)))
     }
 }
 
@@ -2098,7 +1932,6 @@ struct AnalysisTables {
     grid: (usize, usize),
     comb: BTreeMap<(String, String), CombArc>,
     clock: BTreeMap<String, DelayTables>,
-    constraints: BTreeMap<String, ConstraintTables>,
 }
 
 impl AnalysisTables {
@@ -2107,7 +1940,6 @@ impl AnalysisTables {
             grid: (grid.slews.len(), grid.loads.len()),
             comb: BTreeMap::new(),
             clock: BTreeMap::new(),
-            constraints: BTreeMap::new(),
         }
     }
 }
@@ -2148,46 +1980,6 @@ impl DelayTables {
         self.cell_fall.set(at, fall);
         self.rise_transition.set(at, rise_slew);
         self.fall_transition.set(at, fall_slew);
-    }
-}
-
-/// The four tables of an input constraint, over the data slew axis by the
-/// clock slew axis.
-#[derive(Debug, Clone, PartialEq)]
-struct ConstraintTables {
-    setup_rise: Sampled,
-    setup_fall: Sampled,
-    hold_rise: Sampled,
-    hold_fall: Sampled,
-}
-
-impl ConstraintTables {
-    /// Tables that no sample has filled: a sample raises an entry, and the
-    /// tightest value over the pins an input reaches is the one kept.
-    fn zeros(grid: &(usize, usize)) -> Self {
-        let zeros = || Sampled::unfilled(grid.0, grid.0);
-        Self {
-            setup_rise: zeros(),
-            setup_fall: zeros(),
-            hold_rise: zeros(),
-            hold_fall: zeros(),
-        }
-    }
-
-    /// States zero where no sample raised an entry.
-    fn finish(&mut self) {
-        for table in [
-            &mut self.setup_rise,
-            &mut self.setup_fall,
-            &mut self.hold_rise,
-            &mut self.hold_fall,
-        ] {
-            table.values.iter_mut().for_each(|value| {
-                if *value == f64::NEG_INFINITY {
-                    *value = 0.0;
-                }
-            });
-        }
     }
 }
 

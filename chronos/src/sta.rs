@@ -749,7 +749,8 @@ pub fn analyze_with_options(
     spef: Option<&Spef>,
     options: &AnalysisOptions,
 ) -> Result<TimingResult, StaError> {
-    analyze_detailed(netlist, constraints, spef, options).map(|detailed| detailed.result)
+    let graph = build(netlist)?;
+    Analyzer::new(netlist, &graph, constraints, spef, options)?.run()
 }
 
 /// Analyzes the timing of `netlist` as [`analyze_with_options`] does, and also
@@ -773,7 +774,14 @@ pub fn analyze_detailed(
     options: &AnalysisOptions,
 ) -> Result<TimingDetail, StaError> {
     let graph = build(netlist)?;
-    Analyzer::new(netlist, &graph, constraints, spef, options)?.run()
+    let mut analyzer = Analyzer::new(netlist, &graph, constraints, spef, options)?;
+    let result = analyzer.run()?;
+    let (nets, vertices) = analyzer.detail();
+    Ok(TimingDetail {
+        result,
+        nets,
+        vertices,
+    })
 }
 
 /// What [`analyze_detailed`] states: the result of the analysis, the load of
@@ -1649,7 +1657,8 @@ impl From<AnnotationError> for StaError {
 
 /// The arrivals a vertex must keep separate. A clock retains its source
 /// port and waveform edge through reconvergence and inversion. Data paths
-/// keep their selector state and launch phase for the endpoint requirement.
+/// keep their selector state and launch phase for the endpoint requirement,
+/// and the source selected for macro characterization, if any.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ArrivalTag {
     Clock {
@@ -1661,6 +1670,7 @@ enum ArrivalTag {
         phase: Option<f64>,
         /// The path started without an input delay or a clock waveform.
         bound_only: bool,
+        selected: bool,
     },
 }
 
@@ -1801,7 +1811,14 @@ struct Traced<'a> {
     adjustment: Adjustment,
 }
 
-struct Analyzer<'a, 'lib> {
+/// The data path origins sampled together during macro characterization.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DataSource {
+    Input(VertexId),
+    Registers,
+}
+
+pub(crate) struct Analyzer<'a, 'lib> {
     netlist: &'a Netlist<'lib>,
     graph: &'a TimingGraph<'lib>,
     constraints: &'a TimingConstraints,
@@ -1864,10 +1881,79 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         })
     }
 
-    fn run(mut self) -> Result<TimingDetail, StaError> {
-        self.check_numbers()?;
-        let starts = self.starts()?;
-        let endpoints = self.endpoints()?;
+    /// Propagates every source so that all data paths contribute to the slew
+    /// extrema. Keeps the selected source's arrival time in its own state,
+    /// where a competing source cannot replace it.
+    pub(crate) fn sample(
+        netlist: &'a Netlist<'lib>,
+        graph: &'a TimingGraph<'lib>,
+        constraints: &'a TimingConstraints,
+        spef: Option<&'a Spef>,
+        options: &AnalysisOptions,
+        source: DataSource,
+    ) -> Result<Self, StaError> {
+        let mut analyzer = Self::new(netlist, graph, constraints, spef, options)?;
+        analyzer.check_numbers()?;
+        let starts = analyzer.starts()?;
+        analyzer.propagate(&starts, Some(source))?;
+        Ok(analyzer)
+    }
+
+    /// The worst arrival time from the selected source, with the slew shared
+    /// across data paths at this vertex.
+    pub(crate) fn sampled_arrival(
+        &self,
+        vertex: VertexId,
+        analysis: Analysis,
+        edge: Transition,
+    ) -> Option<EdgeArrival> {
+        worst_arrival(
+            self.arrivals[analysis.index()][vertex.0]
+                .on_edge(edge)
+                .filter(|arrival| matches!(arrival.tag, ArrivalTag::Data { selected: true, .. })),
+            analysis,
+        )
+        .map(|arrival| EdgeArrival {
+            time: arrival.time,
+            slew: arrival.slew,
+        })
+    }
+
+    /// The setup or hold value of a selected data path as seen from the
+    /// block boundary. The sample starts the data port and capture clock at
+    /// zero, relative to the clock's waveform.
+    pub(crate) fn sampled_constraint(
+        &self,
+        pin: VertexId,
+        check: &TimingCheck<'lib>,
+        analysis: Analysis,
+        edge: Transition,
+        data: EdgeArrival,
+    ) -> Result<f64, StaError> {
+        let opposite = analysis.opposite();
+        let capture = &self.arrivals[opposite.index()][check.related.0];
+        let clock = worst_arrival(
+            capture
+                .on_edge(clock_edge_of(check.timing_type))
+                .filter(|arrival| arrival.tag.is_clock()),
+            opposite,
+        )
+        .ok_or_else(|| self.no_capture_clock(pin, check))?;
+        let latency = clock.time - self.phase(clock.tag).unwrap_or_default();
+        let value = self
+            .constraint(pin, check, edge, clock.slew, data.slew)?
+            .ok_or_else(|| self.missing_table(pin, check.arc, constraint_name(edge)))?;
+        Ok(match analysis {
+            Analysis::Min => value + latency - data.time,
+            Analysis::Max => value + data.time - latency,
+        })
+    }
+
+    fn propagate(
+        &mut self,
+        starts: &[Option<Start<'a>>],
+        source: Option<DataSource>,
+    ) -> Result<(), StaError> {
         let mut wire = self.wire()?;
         self.find_driven();
         if let Some(spef) = self.spef {
@@ -1885,8 +1971,16 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             self.wires = annotation.wires;
         }
         self.find_loads(&wire)?;
-        let sweeps = ANALYSES.map(|analysis| self.sweep(analysis, &starts));
+        let sweeps = ANALYSES.map(|analysis| self.sweep(analysis, starts, source));
         self.arrivals = sweeps.into_iter().collect::<Result<Vec<_>, StaError>>()?;
+        Ok(())
+    }
+
+    fn run(&mut self) -> Result<TimingResult, StaError> {
+        self.check_numbers()?;
+        let starts = self.starts()?;
+        let endpoints = self.endpoints()?;
+        self.propagate(&starts, None)?;
         let mut paths = Vec::new();
         let mut seen = vec![false; self.constraints.exceptions.len()];
         for endpoint in &endpoints {
@@ -1908,15 +2002,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             })
             .collect();
         let annotations = self.annotations()?;
-        let (nets, vertices) = self.detail();
-        Ok(TimingDetail {
-            result: TimingResult {
-                paths,
-                unmatched,
-                annotations,
-            },
-            nets,
-            vertices,
+        Ok(TimingResult {
+            paths,
+            unmatched,
+            annotations,
         })
     }
 
@@ -2556,6 +2645,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         &self,
         analysis: Analysis,
         starts: &[Option<Start<'a>>],
+        selected_source: Option<DataSource>,
     ) -> Result<Vec<Arrivals>, StaError> {
         let mut arrivals: Vec<Arrivals> = vec![Arrivals::default(); self.graph.vertices.len()];
         let bounds = self.has_delay_bounds;
@@ -2583,6 +2673,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                             selectors: self.exceptions.at_start(self.netlist, v.0, &origin),
                             phase: clock.map(|_| 0.0),
                             bound_only: *reference == InputReference::PathDelayOnly,
+                            selected: selected_source == Some(DataSource::Input(v)),
                         }
                     }
                 };
@@ -2615,6 +2706,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                             selectors: self.exceptions.at_start(self.netlist, v.0, &origin),
                             phase: launch.clock.edge(edge),
                             bound_only: true,
+                            selected: false,
                         },
                         time,
                         slew,
@@ -2700,6 +2792,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                                     ),
                                     phase: self.phase(source.tag),
                                     bound_only: clock.is_none() && bounds,
+                                    selected: selected_source == Some(DataSource::Registers),
                                 };
                             }
                             if let ArrivalTag::Data { selectors, .. } = &mut tag {
@@ -2739,6 +2832,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                         selectors: 0,
                         phase: None,
                         bound_only: true,
+                        selected: false,
                     };
                     let start = Arrival {
                         tag,
@@ -2760,6 +2854,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                         selectors: 0,
                         phase: None,
                         bound_only: true,
+                        selected: false,
                     };
                 }
                 if let ArrivalTag::Data { bound_only, .. } = candidate.tag {
