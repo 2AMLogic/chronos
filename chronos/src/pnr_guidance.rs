@@ -55,21 +55,24 @@
 //! choose between: the cells whose pins have the same names and directions,
 //! whose output pins have the same boolean `function`, and whose `ff` and
 //! `latch` groups behave alike, each ordered from the weakest to the
-//! strongest drive. Only groups of two cells or more are listed.
+//! strongest drive. A cell needs a function for every output. The comparison
+//! enumerates up to 20 input and state variables and omits cells whose
+//! behaviour cannot be established within those variables. Only groups of
+//! two cells or more are listed.
 //!
-//! Nothing here panics on input. Options that give no criticality are a
-//! [`GuidanceError`]. The values are those of the analysis, in ps and fF.
+//! The values are those of the analysis, in ps and fF.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::liberty::{
-    Cell, ClearPreset, Direction, Expr, FlipFlop, Latch, Library, Table, Variable,
-};
+use crate::liberty::{Cell, ClearPreset, Direction, Expr, Library, Table, Variable};
 use crate::netlist::{Netlist, Terminal};
 use crate::sta::{Analysis, TimingConstraints, TimingResult};
 
 /// The timing guidance of a design for placement and routing.
+///
+/// Supply the library used to link `netlist` and the result of analyzing
+/// that netlist under `constraints`. Net IDs are local to a netlist.
 ///
 /// # Errors
 ///
@@ -77,7 +80,8 @@ use crate::sta::{Analysis, TimingConstraints, TimingResult};
 /// [`criticality_exponent`](GuidanceOptions::criticality_exponent) is not a
 /// positive finite number, and a [`GuidanceError::ReferenceSlack`] when
 /// [`reference_slack_ps`](GuidanceOptions::reference_slack_ps) is not a
-/// positive finite number.
+/// positive finite number. Returns [`GuidanceError::NetLoadMismatch`] if
+/// the result does not contain one load per net bit in net ID order.
 ///
 /// # Examples
 ///
@@ -185,6 +189,14 @@ pub fn guidance(
                 Some(smallest.map_or(period, |kept| kept.min(period)))
             }),
     };
+    if result
+        .loads
+        .iter()
+        .map(|load| load.net.0)
+        .ne(0..netlist.nets.len())
+    {
+        return Err(GuidanceError::NetLoadMismatch);
+    }
     // Each pin states one slack per analysis.
     let mut slacks: BTreeMap<&str, [Option<f64>; 2]> = BTreeMap::new();
     for slack in &result.slacks {
@@ -200,7 +212,7 @@ pub fn guidance(
         .map(|slew| (slew.pin.as_str(), slew.slew))
         .collect();
     let mut nets = Vec::with_capacity(netlist.nets.len());
-    for (net, bit) in netlist.nets.iter().enumerate() {
+    for (bit, load) in netlist.nets.iter().zip(&result.loads) {
         let name = |terminal| netlist.report_name(terminal);
         let pins = || {
             bit.driver
@@ -225,7 +237,6 @@ pub fn guidance(
             .and_then(pin_of)
             .filter(|pin| matches!(pin.direction, Direction::Output | Direction::Inout));
         let max_cap_limit_ff = drives.and_then(|pin| library.max_capacitance(pin));
-        let load = &result.loads[net];
         let cap_slack_ff = max_cap_limit_ff.map(|limit| limit - load.cap);
         // A load that is a port has a slew and no limit of its own.
         let sinks = bit.loads.iter().filter_map(|load| {
@@ -394,7 +405,9 @@ fn limit_violations(
 pub fn cell_groups(library: &Library) -> Vec<CellGroup> {
     let mut groups: Vec<(Behaviour, Vec<&Cell>)> = Vec::new();
     for cell in &library.cells {
-        let key = Behaviour::of(cell);
+        let Some(key) = Behaviour::of(cell) else {
+            continue;
+        };
         match groups.iter_mut().find(|(kept, _)| *kept == key) {
             Some((_, cells)) => cells.push(cell),
             None => groups.push((key, vec![cell])),
@@ -459,7 +472,11 @@ fn load_slope(table: &Table) -> Option<f64> {
         let &last = rest.last()?;
         let (&low, values) = values.split_first()?;
         let &high = values.last()?;
-        (last > first).then(|| (high - low) / (last - first))
+        if last > first {
+            Some((high - low) / (last - first))
+        } else {
+            None
+        }
     };
     match table {
         Table::One { variable_1, table } => match variable_1 {
@@ -491,15 +508,13 @@ fn load_slope(table: &Table) -> Option<f64> {
 
 /// What a cell does that another must do too to stand in for it: its pins,
 /// the functions of its outputs and its sequential behaviour, each as a
-/// truth table over its input pins and two state variables.
+/// truth table over the input pins and all sequential state variables.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Behaviour {
     pins: Vec<(String, Direction)>,
-    outputs: Vec<(String, Option<Vec<bool>>)>,
+    /// One truth table per output pin, in pin name order.
+    outputs: Vec<Vec<bool>>,
     sequential: Vec<Seq>,
-    /// The name of a cell with too many inputs to enumerate, which is like
-    /// no other; `None` otherwise.
-    alone: Option<String>,
 }
 
 /// The `ff` or `latch` groups of a cell as truth tables, with their
@@ -521,117 +536,96 @@ struct Seq {
 const MAX_VARIABLES: usize = 20;
 
 impl Behaviour {
-    fn of(cell: &Cell) -> Self {
-        let mut pins: Vec<(String, Direction)> = cell
-            .pins
+    fn of(cell: &Cell) -> Option<Self> {
+        let mut pins: Vec<_> = cell.pins.iter().collect();
+        pins.sort_unstable_by_key(|pin| &pin.name);
+
+        // Give equivalent cells the same truth-table axes even if pin
+        // declaration order or the spelling of private state names differs.
+        let inputs = pins
             .iter()
-            .map(|pin| (pin.name.clone(), pin.direction))
-            .collect();
-        pins.sort_by(|a, b| a.0.cmp(&b.0));
-        let inputs: Vec<&str> = cell
-            .pins
-            .iter()
-            .filter(|pin| pin.direction == Direction::Input)
-            .map(|pin| pin.name.as_str())
-            .collect();
-        let mut variables: Vec<&str> = inputs.clone();
-        for group in cell
+            .filter(|pin| matches!(pin.direction, Direction::Input | Direction::Inout))
+            .map(|pin| pin.name.as_str());
+        let states = cell
             .ff
             .iter()
-            .map(|ff| (&ff.variable1, &ff.variable2))
+            .flat_map(|ff| [ff.variable1.as_str(), ff.variable2.as_str()])
             .chain(
                 cell.latches
                     .iter()
-                    .map(|latch| (&latch.variable1, &latch.variable2)),
-            )
-        {
-            variables.extend([group.0.as_str(), group.1.as_str()]);
+                    .flat_map(|latch| [latch.variable1.as_str(), latch.variable2.as_str()]),
+            );
+        let mut bits = BTreeMap::new();
+        for name in inputs.chain(states) {
+            let bit = bits.len();
+            if bit == MAX_VARIABLES || bits.insert(name, bit).is_some() {
+                return None;
+            }
         }
-        variables.sort_unstable();
-        variables.dedup();
-        let enumerate = variables.len() + 2 <= MAX_VARIABLES;
-        let table = |expr: &Expr, state: (&str, &str)| -> Option<Vec<bool>> {
-            enumerate.then(|| {
-                let mut names = inputs.clone();
-                names.extend([state.0, state.1]);
-                (0..1_usize << names.len())
+
+        let table = |expr: &Expr| {
+            // Expr::eval defaults an unassigned variable to false. A sizing
+            // group needs a complete assignment for every expression.
+            if !expr.all_variables(&|name| bits.contains_key(name)) {
+                return None;
+            }
+            Some(
+                (0..1_usize << bits.len())
                     .map(|assignment| {
-                        expr.eval(&|name: &str| {
-                            names
-                                .iter()
-                                .position(|candidate| *candidate == name)
-                                .map(|bit| assignment & (1 << bit) != 0)
-                        })
+                        expr.eval(&|name| bits.get(name).map(|bit| assignment & (1 << bit) != 0))
                     })
-                    .collect()
-            })
+                    .collect(),
+            )
         };
-        let outputs = cell
-            .pins
-            .iter()
-            .filter(|pin| matches!(pin.direction, Direction::Output | Direction::Inout))
-            .map(|pin| {
-                let function = pin.function.as_ref().and_then(|function| {
-                    let state = cell
-                        .ff
-                        .iter()
-                        .map(|ff| ff.state())
-                        .chain(cell.latches.iter().map(|latch| latch.state()))
-                        .next()
-                        .unwrap_or(("", ""));
-                    table(function, state)
-                });
-                (pin.name.clone(), function)
-            })
-            .collect();
-        let sequential: Vec<Seq> = cell
-            .ff
-            .iter()
-            .map(|ff| Seq {
+        let optional_table = |expr: Option<&Expr>| match expr {
+            Some(expr) => table(expr).map(Some),
+            None => Some(None),
+        };
+
+        let mut outputs = Vec::new();
+        for pin in &pins {
+            if matches!(pin.direction, Direction::Output | Direction::Inout) {
+                outputs.push(table(pin.function.as_ref()?)?);
+            }
+        }
+        if outputs.is_empty() {
+            return None;
+        }
+        let mut sequential = Vec::new();
+        if let Some(ff) = &cell.ff {
+            sequential.push(Seq {
                 flip_flop: true,
-                clocked_on: table(&ff.clocked_on, ff.state()),
-                next_state: table(&ff.next_state, ff.state()),
+                clocked_on: Some(table(&ff.clocked_on)?),
+                next_state: Some(table(&ff.next_state)?),
                 enable: None,
                 data_in: None,
-                clear: ff.clear.as_ref().and_then(|e| table(e, ff.state())),
-                preset: ff.preset.as_ref().and_then(|e| table(e, ff.state())),
+                clear: optional_table(ff.clear.as_ref())?,
+                preset: optional_table(ff.preset.as_ref())?,
                 clear_preset_var1: ff.clear_preset_var1,
                 clear_preset_var2: ff.clear_preset_var2,
-            })
-            .chain(cell.latches.iter().map(|latch| Seq {
+            });
+        }
+        for latch in &cell.latches {
+            sequential.push(Seq {
                 flip_flop: false,
                 clocked_on: None,
                 next_state: None,
-                enable: latch.enable.as_ref().and_then(|e| table(e, latch.state())),
-                data_in: latch.data_in.as_ref().and_then(|e| table(e, latch.state())),
-                clear: latch.clear.as_ref().and_then(|e| table(e, latch.state())),
-                preset: latch.preset.as_ref().and_then(|e| table(e, latch.state())),
+                enable: optional_table(latch.enable.as_ref())?,
+                data_in: optional_table(latch.data_in.as_ref())?,
+                clear: optional_table(latch.clear.as_ref())?,
+                preset: optional_table(latch.preset.as_ref())?,
                 clear_preset_var1: latch.clear_preset_var1,
                 clear_preset_var2: latch.clear_preset_var2,
-            }))
-            .collect();
-        Self {
-            pins,
+            });
+        }
+        Some(Self {
+            pins: pins
+                .iter()
+                .map(|pin| (pin.name.clone(), pin.direction))
+                .collect(),
             outputs,
             sequential,
-            alone: (!enumerate).then(|| cell.name.clone()),
-        }
-    }
-}
-
-trait State {
-    fn state(&self) -> (&str, &str);
-}
-
-impl State for FlipFlop {
-    fn state(&self) -> (&str, &str) {
-        (&self.variable1, &self.variable2)
-    }
-}
-
-impl State for Latch {
-    fn state(&self) -> (&str, &str) {
-        (&self.variable1, &self.variable2)
+        })
     }
 }
 
@@ -796,9 +790,11 @@ pub struct CellDrive {
     pub footprint: Option<String>,
 }
 
-/// Why the guidance options give no criticality.
+/// Why timing guidance could not be produced.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GuidanceError {
+    /// The timing result's net loads differ in count or order from the netlist.
+    NetLoadMismatch,
     /// `criticality_exponent` is not a positive finite number.
     CriticalityExponent {
         /// The value.
@@ -814,6 +810,9 @@ pub enum GuidanceError {
 impl fmt::Display for GuidanceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NetLoadMismatch => {
+                f.write_str("expected one timing load per net bit in net ID order")
+            }
             Self::CriticalityExponent { value } => {
                 write!(
                     f,
@@ -888,9 +887,11 @@ mod tests {
               lu_table_template (d) {{ variable_1 : input_net_transition;
                 variable_2 : total_output_net_capacitance; index_1 ( \"5, 50\" ); index_2 ( \"1, 20\" ); }}
               cell (weak) {{ pin (A) {{ direction : input; }} pin (Z) {{ direction : output;
+                function : \"A\";
                 timing () {{ related_pin : \"A\"; cell_rise (d) {{ values ( \"10, 48\", \"40, 78\" ); }}
                   cell_fall (d) {{ values ( \"10, 30\", \"40, 60\" ); }} }} }} }}
               cell (strong) {{ pin (A) {{ direction : input; }} pin (Z) {{ direction : output;
+                function : \"A\";
                 timing () {{ related_pin : \"A\"; cell_rise (d) {{ values ( \"10, 11.9\", \"40, 41.9\" ); }}
                   cell_fall (d) {{ values ( \"10, 10.95\", \"40, 40.95\" ); }} }} }} }}
             }}"
@@ -905,6 +906,66 @@ mod tests {
         // (30 - 10) / 19 and (10.95 - 10) / 19: the weakest comes first.
         assert_eq!(drives[0], 20.0 / 19.0);
         assert!((drives[1] - 0.95 / 19.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn every_output_needs_a_function_to_prove_cells_equivalent() {
+        let pins = r#"pin (A) { direction : input; }
+            pin (Y) { direction : output; function : "A"; }
+            pin (Z) { direction : output; }"#;
+        let library = library(&format!(
+            "library (t) {{ {UNITS} cell (one) {{ {pins} }} cell (two) {{ {pins} }} }}"
+        ));
+        assert!(cell_groups(&library).is_empty());
+    }
+
+    #[test]
+    fn an_unassigned_variable_cannot_make_two_outputs_equivalent() {
+        let cell = |name: &str, function: &str| {
+            format!(
+                r#"cell ({name}) {{
+                pin (A) {{ direction : input; }}
+                pin (H) {{ direction : internal; }}
+                pin (Z) {{ direction : output; function : "{function}"; }}
+            }}"#
+            )
+        };
+        let library = library(&format!(
+            "library (t) {{ {UNITS} {} {} }}",
+            cell("buffer", "A"),
+            cell("conditional", "A ^ H")
+        ));
+        assert!(cell_groups(&library).is_empty());
+    }
+
+    #[test]
+    fn cell_group_tables_cover_every_sequential_group() {
+        let cell = |name: &str, state: &str, inverse: &str, q: &str, feedback: &str| {
+            format!(
+                r#"cell ({name}) {{
+                pin (D) {{ direction : input; }} pin (C) {{ direction : input; }}
+                ff (F, FN) {{ clocked_on : "C"; next_state : "{feedback}"; }}
+                latch ({state}, {inverse}) {{ enable : "C"; data_in : "D"; }}
+                pin (Q) {{ direction : output; function : "{q}"; }}
+            }}"#
+            )
+        };
+        let cells = [
+            cell("a", "L", "LN", "L", "LN"),
+            cell("b", "X", "XN", "X", "XN"),
+            cell("different_output", "L", "LN", "LN", "LN"),
+            cell("different_feedback", "L", "LN", "L", "L"),
+        ]
+        .join("\n");
+        let library = library(&format!("library (t) {{ {UNITS} {cells} }}"));
+        let groups = cell_groups(&library);
+        assert_eq!(groups.len(), 1);
+        let names: Vec<_> = groups[0]
+            .cells
+            .iter()
+            .map(|cell| cell.name.as_str())
+            .collect();
+        assert_eq!(names, ["a", "b"]);
     }
 
     #[test]

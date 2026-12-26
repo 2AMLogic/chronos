@@ -22,7 +22,7 @@ use std::path::Path;
 
 use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse, Netlist, Terminal};
-use chronos::pnr_guidance::{cell_groups, guidance, Guidance, GuidanceOptions};
+use chronos::pnr_guidance::{cell_groups, guidance, Guidance, GuidanceError, GuidanceOptions};
 use chronos::sdc;
 use chronos::sta::{AnalysisOptions, TimingConstraints};
 use chronos_harness::design;
@@ -76,6 +76,28 @@ fn fresh(fixture: &Fixture, options: &GuidanceOptions) -> R<GuidanceReport> {
         })?;
     report.round();
     Ok(report)
+}
+
+#[test]
+fn guidance_rejects_incomplete_or_reordered_net_loads() -> R<()> {
+    let library = design::library()?;
+    let fixture = fixtures::by_name("inv_chain").unwrap();
+    design::with_design(fixture, &library, fixture.sdc(), |netlist, constraints| {
+        let mut timing = chronos::sta::analyze(netlist, &constraints)?;
+        let options = GuidanceOptions::default();
+        timing.loads.swap(0, 1);
+        assert_eq!(
+            guidance(netlist, &library, &constraints, &timing, &options),
+            Err(GuidanceError::NetLoadMismatch)
+        );
+        timing.loads.swap(0, 1);
+        timing.loads.pop();
+        assert_eq!(
+            guidance(netlist, &library, &constraints, &timing, &options),
+            Err(GuidanceError::NetLoadMismatch)
+        );
+        Ok(())
+    })
 }
 
 /// For each net bit, the names of its driver and its loads, by net name.
@@ -420,6 +442,31 @@ fn the_drive_limits_match_the_oracle_where_it_checks() -> R<()> {
         (n3.max_cap_limit_ff, n3.cap_slack_ff),
         (Some(40.0), Some(40.0))
     );
+    Ok(())
+}
+
+#[test]
+fn violation_kinds_round_trip_under_their_liberty_names() -> R<()> {
+    for (kind, name, old_name) in [
+        (
+            ViolationKind::MaxCapacitance,
+            "max_capacitance",
+            "maxcapacitance",
+        ),
+        (
+            ViolationKind::MaxTransition,
+            "max_transition",
+            "maxtransition",
+        ),
+    ] {
+        let encoded = serde_json::to_value(kind)?;
+        assert_eq!(encoded, name);
+        assert_eq!(serde_json::from_value::<ViolationKind>(encoded)?, kind);
+        assert_eq!(
+            serde_json::from_value::<ViolationKind>(old_name.into())?,
+            kind
+        );
+    }
     Ok(())
 }
 

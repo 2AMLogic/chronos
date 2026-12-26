@@ -988,8 +988,9 @@ pub struct NetLoad {
 ///
 /// The slack of a path that passes through a pin is its slack where it ends;
 /// a pin keeps the least over the timed paths through it, with the arrival
-/// and the required time of that path at the pin. The required time at the
-/// pin is the one where the path ends, less the delays after the pin.
+/// and the required time of that path at the pin. Both times are on the
+/// launch waveform used by the forward sweep. A reported path may shift
+/// both times to the cycle of its check or the origin of a delay bound.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PinSlack {
     /// The port, or `instance/pin`, as a timing report writes it.
@@ -3364,8 +3365,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     return;
                 };
                 let slot = &mut required[v][index].1[edge.index()];
-                let tightest = |a: f64, b: f64| analysis.opposite().worst(a, b);
-                *slot = Some(slot.map_or(times.required, |kept| tightest(kept, times.required)));
+                // The sweep stores the original data arrival. Express each
+                // capture's requirement in that frame before comparing it.
+                let value = times.required - times.data_shift;
+                *slot = Some(slot.map_or(value, |kept| analysis.opposite().worst(kept, value)));
             };
             match endpoint.kind {
                 End::Output(output) => self.output_times(
@@ -3834,6 +3837,24 @@ mod tests {
         near(path.arrival, arrival);
         near(path.required, required);
         near(path.slack, slack);
+    }
+
+    /// On an unbranched data path, every pin from launch to capture has the endpoint slack.
+    fn check_pin_slacks(timing: &TimingResult, path: &Path, launch_pin: &str) {
+        let launch = path
+            .points
+            .iter()
+            .position(|p| p.pin == launch_pin)
+            .unwrap();
+        for point in &path.points[launch..] {
+            let pin = timing
+                .slacks
+                .iter()
+                .find(|p| p.pin == point.pin && p.analysis == path.analysis)
+                .unwrap_or_else(|| panic!("missing {:?} slack at {}", path.analysis, point.pin));
+            near(pin.slack, path.slack);
+            near(path.analysis.slack(pin.arrival, pin.required), path.slack);
+        }
     }
 
     fn vclk(constraints: &mut TimingConstraints) -> &mut Clock {
@@ -5404,6 +5425,8 @@ mod tests {
         check(hold, 110.0, 55.0, 55.0);
         assert_eq!(capture(hold), [("clk", 50.0), ("ff1/CK", 50.0)]);
         adjusted(hold, Adjustment::Hold(0.0), 5.0);
+        check_pin_slacks(&timing, hold, "din");
+        check_pin_slacks(&timing, setup, "din");
         Ok(())
     }
 
@@ -6057,6 +6080,7 @@ mod tests {
             &netlist,
             &library,
             "set_max_delay 35 -to [get_pins ff1/D]
+             set_max_delay 40 -from [get_pins ff1/CK]
              set_min_delay 25 -from [get_pins ff1/CK]",
         )?;
         let timing = analyze(&netlist, &constraints)?;
@@ -6076,6 +6100,10 @@ mod tests {
             min.adjustments,
             [Adjustment::MinDelay(25.0), Adjustment::OutputDelay(1.0)]
         );
+        check_pin_slacks(&timing, min, "ff1/CK");
+        let max = path(&timing, "dout", Analysis::Max);
+        check(max, 28.0, 40.0 - 5.0, 7.0);
+        check_pin_slacks(&timing, max, "ff1/CK");
         Ok(())
     }
 

@@ -254,11 +254,13 @@ pub fn rounded(value: f64) -> f64 {
 
 /// A drive limit of the Liberty format, as the JSON names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum ViolationKind {
     /// `max_capacitance`: the capacitance a pin may drive, in fF.
+    #[serde(alias = "maxcapacitance")]
     MaxCapacitance,
     /// `max_transition`: the largest slew at a pin, in ps.
+    #[serde(alias = "maxtransition")]
     MaxTransition,
 }
 
