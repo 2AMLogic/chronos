@@ -136,10 +136,10 @@
 //! For each edge, a vertex keeps the earliest or latest arrival with its
 //! predecessor and the smallest or largest transition, respectively. These
 //! extrema are chosen independently. Each clock source edge keeps its own
-//! arrival and transition through reconvergence. Data paths can share a
-//! transition across exception states. On equal arrivals within a state the
-//! last candidate wins, visiting fan-in edges by index and the falling input
-//! edge before the rising one.
+//! arrival and transition for register clock pins. When timed as data, it
+//! shares the data transition at a pin, including across exception states.
+//! On equal arrivals within a state the last candidate wins, visiting fan-in
+//! edges by index and the falling input edge before the rising one.
 //!
 //! An endpoint is an output port with an [`OutputConstraint`] or a path
 //! delay bound, or a pin with a setup, hold, recovery or removal check.
@@ -298,6 +298,7 @@ use crate::netlist::{NetId, Netlist, Terminal};
 use crate::sdc::Exception;
 use crate::spef::{combine_slews_ps, Spef};
 
+mod clock_paths;
 mod exceptions;
 mod from_sdc;
 mod parasitics;
@@ -307,6 +308,7 @@ use parasitics::Wire;
 pub use parasitics::{AnnotationError, WireModel};
 use slew::SlewScale;
 
+use clock_paths::ClockUses;
 use exceptions::{Capture, Origin, Requirement, Tag};
 
 /// Analyzes the timing of `netlist` under `constraints`.
@@ -861,7 +863,7 @@ pub struct AnalysisArrivals {
 /// What reaches one vertex: a port bit or an instance pin.
 ///
 /// The analysis keeps clock-network arrivals separate from data arrivals.
-/// For an ideal clock that also drives a timed data path, [`clock`](Self::clock)
+/// For a clock that also drives a timed data path, [`clock`](Self::clock)
 /// describes its network waveform and [`data`](Self::data) its physical
 /// arrival on the data path. Each view takes the worst time and slew of
 /// each edge over its timing-exception states, independently.
@@ -1716,70 +1718,56 @@ impl From<AnnotationError> for StaError {
     }
 }
 
-/// How to time an edge from a clock source. A propagated clock has the
-/// same arrival for both uses. An ideal clock can reach a register clock
-/// pin and a data endpoint along the same wire with different arrivals.
+/// The origin of a data path determines its eligibility for timing checks
+/// and, at a clock port, the branches on which it is timed as data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ClockPath {
-    IdealNetwork,
-    Propagated,
-    Data,
+enum DataOrigin {
+    ClockPort,
+    Constrained,
+    /// Only a matching path delay bound can time this arrival.
+    BoundOnly,
 }
 
-#[derive(Clone, Copy, Default)]
-struct IdealClockUses {
-    network: bool,
-    data: bool,
-}
-
-/// The arrivals a vertex must keep separate. A clock retains its source
-/// port and waveform edge through reconvergence and inversion, and the
-/// selector state of the path from its source, which an endpoint it reaches
-/// matches its exceptions against. Data paths
-/// keep their selector state and launch phase for the endpoint requirement,
-/// and the source selected for macro characterization, if any.
+/// Clock network waveforms keep their source edge through inversion and
+/// reconvergence. A data arrival carries the selectors matched since its
+/// own start and the launch phase used by endpoint requirements.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ArrivalTag {
     Clock {
-        path: ClockPath,
         launch: usize,
         source_edge: Transition,
-        selectors: Tag,
     },
     Data {
+        origin: DataOrigin,
         selectors: Tag,
         phase: Option<f64>,
-        /// The path started without an input delay or a clock waveform.
-        bound_only: bool,
+        /// The origin selected for macro characterization.
         selected: bool,
     },
 }
 
 impl ArrivalTag {
     fn is_clock_network(self) -> bool {
-        self.clock().is_some()
+        matches!(self, Self::Clock { .. })
     }
 
-    fn is_ideal_network(self) -> bool {
-        matches!(
-            self,
-            Self::Clock {
-                path: ClockPath::IdealNetwork,
-                ..
-            }
-        )
+    /// Data arrivals share slew by eligibility for ordinary cycle checks.
+    /// A clock waveform at a register keeps its own slew.
+    fn data_slew_group(self) -> Option<usize> {
+        match self {
+            Self::Data { origin, .. } => Some(usize::from(origin == DataOrigin::BoundOnly)),
+            Self::Clock { .. } => None,
+        }
     }
 
     /// The waveform a register can launch or capture on at this pin.
     fn clock(self) -> Option<(usize, Transition)> {
         match self {
             Self::Clock {
-                path: ClockPath::IdealNetwork | ClockPath::Propagated,
                 launch,
                 source_edge,
-                ..
             } => Some((launch, source_edge)),
-            _ => None,
+            Self::Data { .. } => None,
         }
     }
 }
@@ -1813,6 +1801,8 @@ struct Via {
 /// A clock leaving one of its source ports.
 #[derive(Debug, Clone, Copy)]
 struct Launch<'a> {
+    /// The input port that supplies this waveform.
+    port: VertexId,
     /// The name of the clock.
     name: &'a str,
     /// The clock.
@@ -1965,8 +1955,8 @@ pub(crate) struct Analyzer<'a, 'lib> {
     constraints: &'a TimingConstraints,
     /// The clock each source port launches.
     launches: Vec<Launch<'a>>,
-    /// Downstream uses at each vertex when an ideal clock has a source port.
-    ideal_clock_uses: Vec<IdealClockUses>,
+    /// Which clock waveforms and clock-origin data paths each vertex carries.
+    clock_uses: Vec<[ClockUses; 2]>,
     /// The net bit each vertex drives, if it is the driver of one.
     driven: Vec<Option<NetId>>,
     /// The lumped capacitance in fF of each net bit.
@@ -2012,7 +2002,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             graph,
             constraints,
             launches: Vec::new(),
-            ideal_clock_uses: Vec::new(),
+            clock_uses: Vec::new(),
             driven: Vec::new(),
             caps: Vec::new(),
             fanout: Vec::new(),
@@ -2094,49 +2084,21 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         })
     }
 
-    /// Follow each use of an ideal clock back to its source. Register clock
-    /// pins consume the ideal waveform. A path to a data endpoint consumes
-    /// physical delays up to that endpoint. A clock-to-Q arc starts a new
-    /// path and cannot carry the output's requirement back into this network.
-    fn ideal_clock_uses(&self, endpoints: &[Endpoint<'_>]) -> Vec<IdealClockUses> {
-        let mut uses = vec![IdealClockUses::default(); self.graph.vertices.len()];
-        for endpoint in endpoints {
-            uses[endpoint.vertex.0].data = true;
-        }
-        for &v in self.graph.order.iter().rev() {
-            let vertex = &self.graph.vertices[v.0];
-            let mut at = uses[v.0];
-            at.network = vertex.clock;
-            for &e in &vertex.fanout {
-                let edge = &self.graph.edges[e.0];
-                if clock_to_output(edge) {
-                    continue;
-                }
-                at.data |= uses[edge.to.0].data;
-                at.network |= uses[edge.to.0].network;
-            }
-            // Untimed clock branches retain their ideal waveform.
-            at.network |= !at.data;
-            uses[v.0] = at;
-        }
-        uses
-    }
-
     /// A register with a clock launches only its network arrival. On other
-    /// edges keep each ideal-clock arrival on the branches that consume it.
-    fn accepts(&self, v: VertexId, tag: ArrivalTag, clock_launch: bool) -> bool {
+    /// edges keep each clock arrival on the branches that consume it.
+    fn accepts(&self, v: VertexId, to: Transition, tag: ArrivalTag, clock_launch: bool) -> bool {
         if clock_launch {
             return tag.is_clock_network();
         }
         match tag {
-            ArrivalTag::Clock {
-                path: ClockPath::IdealNetwork,
+            ArrivalTag::Clock { launch, .. } => {
+                self.launches[launch].clock.propagation == ClockPropagation::Propagated
+                    || self.clock_uses[v.0][to.index()].network
+            }
+            ArrivalTag::Data {
+                origin: DataOrigin::ClockPort,
                 ..
-            } => self.ideal_clock_uses[v.0].network,
-            ArrivalTag::Clock {
-                path: ClockPath::Data,
-                ..
-            } => self.ideal_clock_uses[v.0].data,
+            } => self.clock_uses[v.0][to.index()].data,
             _ => true,
         }
     }
@@ -2147,12 +2109,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         endpoints: &[Endpoint<'_>],
         source: Option<DataSource>,
     ) -> Result<(), StaError> {
-        if self
-            .launches
-            .iter()
-            .any(|launch| launch.clock.propagation == ClockPropagation::Ideal)
-        {
-            self.ideal_clock_uses = self.ideal_clock_uses(endpoints);
+        if !self.launches.is_empty() {
+            self.clock_uses = self.clock_uses(starts, endpoints);
         }
         let mut wire = self.wire()?;
         self.find_driven();
@@ -2427,13 +2385,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         &self,
         edge: &Edge<'_>,
         from: Transition,
+        to: Transition,
         analysis: Analysis,
     ) -> Option<Arrival> {
         let at = &self.arrivals[analysis.index()][edge.from.0];
         let clock_launch = clock_to_output(edge) && at.has_clock();
         worst_arrival(
             at.on_edge(from)
-                .filter(|arrival| self.accepts(edge.to, arrival.tag, clock_launch)),
+                .filter(|arrival| self.accepts(edge.to, to, arrival.tag, clock_launch)),
             analysis,
         )
     }
@@ -2443,7 +2402,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let under = |analysis: Analysis| {
             let slew = match wire {
                 // Only a ramp makes the delay depend on the arrivals.
-                Wire::Ramp(_) => self.annotation_source(edge, to, analysis)?.slew,
+                Wire::Ramp(_) => self.annotation_source(edge, to, to, analysis)?.slew,
                 Wire::Elmore(_) | Wire::Step(_) => 0.0,
             };
             Some(self.through(wire, slew, to).0)
@@ -2502,10 +2461,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let EdgeKind::Arc { arc, .. } = &edge.kind else {
             return Ok(None);
         };
-        let Some(source) = self.annotation_source(edge, from, analysis) else {
+        let Some(source) = self.annotation_source(edge, from, to, analysis) else {
             return Ok(None);
         };
-        let ideal = source.tag.is_ideal_network() && !clock_to_output(edge);
+        let ideal = self.ideal_edge(source.tag, edge);
         let table = match self.table(edge.to, arc, to, false) {
             Ok(table) => Some(table),
             Err(error) => {
@@ -2555,7 +2514,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             .or_else(|| capture.worst(opposite, clock_edge));
             let data = self.arrivals[analysis.index()][v.0]
                 .on_edge(edge)
-                .filter(|arrival| !arrival.tag.is_ideal_network());
+                .filter(|arrival| !arrival.tag.is_clock_network());
             let (Some(data), Some(clock)) = (worst_arrival(data, analysis), clock) else {
                 continue;
             };
@@ -2660,7 +2619,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     slew: [input.transition_rise, input.transition_fall],
                     source: StartSource::Clock(self.launches.len()),
                 });
-                self.launches.push(Launch { name, clock });
+                self.launches.push(Launch {
+                    port: vertex,
+                    name,
+                    clock,
+                });
             }
         }
         for (name, input) in &constraints.inputs {
@@ -2863,7 +2826,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// keeping apart the paths that have matched different sets of selectors.
     /// Where several paths reach a pin in one state, the worst of them is
     /// kept. Data states with the same eligibility for cycle checks share
-    /// their worst slew. Each clock state keeps its own slew.
+    /// their worst slew, including clock-origin data. Register clock waveforms
+    /// keep their own slew.
     fn sweep(
         &self,
         analysis: Analysis,
@@ -2900,23 +2864,23 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 };
                 match start.source {
                     StartSource::Clock(launch) => {
-                        let waveform = self.launches[launch];
-                        let origin = Origin::register(terminal, edge, Some((waveform.name, edge)));
-                        let selectors = self.exceptions.at_start(self.netlist, v.0, &origin);
-                        let paths: &[ClockPath] = match waveform.clock.propagation {
-                            ClockPropagation::Ideal => &[ClockPath::IdealNetwork, ClockPath::Data],
-                            ClockPropagation::Propagated => &[ClockPath::Propagated],
+                        let network = ArrivalTag::Clock {
+                            launch,
+                            source_edge: edge,
                         };
-                        for &path in paths {
-                            let tag = ArrivalTag::Clock {
-                                path,
-                                launch,
-                                source_edge: edge,
-                                selectors,
-                            };
-                            if self.accepts(v, tag, false) {
-                                offer(tag)?;
-                            }
+                        if self.accepts(v, edge, network, false) {
+                            offer(network)?;
+                        }
+                        if self.clock_uses[v.0][edge.index()].data {
+                            let waveform = self.launches[launch];
+                            let origin =
+                                Origin::register(terminal, edge, Some((waveform.name, edge)));
+                            offer(ArrivalTag::Data {
+                                origin: DataOrigin::ClockPort,
+                                selectors: self.exceptions.at_start(self.netlist, v.0, &origin),
+                                phase: waveform.clock.edge(edge),
+                                selected: false,
+                            })?;
                         }
                     }
                     StartSource::Input(reference) => {
@@ -2925,7 +2889,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                         offer(ArrivalTag::Data {
                             selectors: self.exceptions.at_start(self.netlist, v.0, &origin),
                             phase: clock.map(|_| 0.0),
-                            bound_only: *reference == InputReference::PathDelayOnly,
+                            origin: if *reference == InputReference::PathDelayOnly {
+                                DataOrigin::BoundOnly
+                            } else {
+                                DataOrigin::Constrained
+                            },
                             selected: selected_source == Some(DataSource::Input(v)),
                         })?;
                     }
@@ -2978,7 +2946,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 let tag = ArrivalTag::Data {
                     selectors: 0,
                     phase: None,
-                    bound_only: true,
+                    origin: DataOrigin::BoundOnly,
                     selected: false,
                 };
                 if candidates.is_empty() {
@@ -3000,17 +2968,16 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             }
             let mut data_slews = [[None::<f64>; 2]; 2];
             for (edge, candidate) in &candidates {
-                if let ArrivalTag::Data { bound_only, .. } = candidate.tag {
-                    let slew = &mut data_slews[usize::from(bound_only)][edge.index()];
+                if let Some(group) = candidate.tag.data_slew_group() {
+                    let slew = &mut data_slews[group][edge.index()];
                     *slew = Some(
                         slew.map_or(candidate.slew, |kept| analysis.worst(kept, candidate.slew)),
                     );
                 }
             }
             for (edge, mut candidate) in candidates {
-                if let ArrivalTag::Data { bound_only, .. } = candidate.tag {
-                    candidate.slew =
-                        data_slews[usize::from(bound_only)][edge.index()].unwrap_or(candidate.slew);
+                if let Some(group) = candidate.tag.data_slew_group() {
+                    candidate.slew = data_slews[group][edge.index()].unwrap_or(candidate.slew);
                 }
                 self.offer(v, &mut arrivals[v.0], analysis, edge, candidate)?;
             }
@@ -3090,17 +3057,13 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     ) -> Option<ArrivalTag> {
         let edge = &self.graph.edges[e.0];
         let launches_data = clock_to_output(edge);
-        match &edge.kind {
-            EdgeKind::Net(_) if from != to => return None,
-            EdgeKind::Arc { sense, arc } if !propagates(*sense, arc.timing_type, from, to) => {
-                return None
-            }
-            _ => {}
+        if !carries(edge, from, to) {
+            return None;
         }
         // A clock-to-output arc is where the clock stops and data begins: the
         // path starts at the clock pin, which counts as a pin it passes
         // through. Only a clock launches data when one reaches the pin.
-        if !self.accepts(edge.to, source_tag, has_clock) {
+        if !self.accepts(edge.to, to, source_tag, has_clock) {
             return None;
         }
         let mut tag = if launches_data {
@@ -3112,15 +3075,17 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             ArrivalTag::Data {
                 selectors: self.exceptions.at_start(self.netlist, edge.from.0, &origin),
                 phase: self.phase(source_tag),
-                bound_only: clock.is_none() && self.has_delay_bounds,
+                origin: if clock.is_none() && self.has_delay_bounds {
+                    DataOrigin::BoundOnly
+                } else {
+                    DataOrigin::Constrained
+                },
                 selected: selected_source == Some(DataSource::Registers),
             }
         } else {
             source_tag
         };
-        {
-            let (ArrivalTag::Clock { selectors, .. } | ArrivalTag::Data { selectors, .. }) =
-                &mut tag;
+        if let ArrivalTag::Data { selectors, .. } = &mut tag {
             let v = edge.to.0;
             *selectors = self.exceptions.advance(
                 self.netlist,
@@ -3133,6 +3098,12 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         Some(tag)
     }
 
+    /// Only a waveform on an ideal network bypasses the physical delay.
+    fn ideal_edge(&self, tag: ArrivalTag, edge: &Edge<'_>) -> bool {
+        matches!(tag, ArrivalTag::Clock { launch, .. } if self.launches[launch].clock.propagation == ClockPropagation::Ideal)
+            && !clock_to_output(edge)
+    }
+
     /// The delay and outgoing slew of a transition admitted by `crossed`.
     /// Both timing passes use the same input slew and electrical model.
     fn edge_timing(
@@ -3142,7 +3113,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         to: Transition,
     ) -> Result<(f64, f64), StaError> {
         let edge = &self.graph.edges[e.0];
-        if source.tag.is_ideal_network() && !clock_to_output(edge) {
+        if self.ideal_edge(source.tag, edge) {
             return Ok((0.0, source.slew));
         }
         match &edge.kind {
@@ -3382,22 +3353,21 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         analysis: Analysis,
         seen: &mut [bool],
     ) -> Option<Requirement> {
-        if tag.is_ideal_network() {
+        let ArrivalTag::Data {
+            selectors, origin, ..
+        } = tag
+        else {
             return None;
-        }
-        let (selectors, bound_only) = match tag {
-            ArrivalTag::Data {
-                selectors,
-                bound_only,
-                ..
-            } => (selectors, bound_only),
-            ArrivalTag::Clock { selectors, .. } => (selectors, false),
         };
         let matched =
             self.exceptions
                 .matched(self.netlist, selectors, terminal, edge, capture, analysis);
-        self.exceptions
-            .applied(&matched, analysis, bound_only || capture.is_none(), seen)
+        self.exceptions.applied(
+            &matched,
+            analysis,
+            origin == DataOrigin::BoundOnly || capture.is_none(),
+            seen,
+        )
     }
 
     /// The paths to a pin with checks: for each of its data edges in each
@@ -3866,6 +3836,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             cap: net.map(|net| self.caps[net.0]),
             fanout: net.map(|net| self.fanout[net.0]),
         }
+    }
+}
+
+/// Whether a timing graph edge carries this pair of transitions.
+fn carries(edge: &Edge<'_>, from: Transition, to: Transition) -> bool {
+    match &edge.kind {
+        EdgeKind::Net(_) => from == to,
+        EdgeKind::Arc { sense, arc } => propagates(*sense, arc.timing_type, from, to),
     }
 }
 

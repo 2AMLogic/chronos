@@ -23,10 +23,10 @@ use std::path::Path;
 use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse, Netlist, Terminal};
 use chronos::pnr_guidance::{
-    cell_groups, guidance, Guidance, GuidanceError, GuidanceOptions, LimitViolation,
+    cell_groups, guidance, Guidance, GuidanceError, GuidanceOptions, Limit, LimitViolation,
 };
 use chronos::sdc;
-use chronos::sta::{AnalysisOptions, TimingConstraints};
+use chronos::sta::{Analysis, AnalysisOptions, TimingConstraints};
 use chronos_harness::design;
 use chronos_harness::fixtures::{self, Fixture};
 use chronos_harness::guidance::{GuidanceReport, NetReport, ViolationKind};
@@ -204,6 +204,256 @@ fn check_clock_output(propagation_command: &str) -> R<()> {
         }
         Ok(())
     })
+}
+
+/// Query the external oracle on the same netlist and SDC as the in-process test.
+fn live_clock_guidance(
+    top: &str,
+    liberty: &Path,
+    sdc: &str,
+    pins: &[&str],
+    nets: &[&str],
+) -> R<Option<OracleGuidance>> {
+    let Some(sta) = OpenSta::discover()? else {
+        return Ok(None);
+    };
+    let path = std::env::temp_dir().join(format!("chronos-{top}-{}.sdc", std::process::id()));
+    std::fs::write(&path, sdc)?;
+    let run = StaRun::new(top)
+        .liberty(liberty)
+        .verilog(data_dir().join(format!("{top}.v")))
+        .sdc(&path)
+        .digits(6);
+    let out = sta.guidance(&run, pins, nets);
+    std::fs::remove_file(path)?;
+    let out = out?;
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    Ok(Some(out.guidance))
+}
+
+const RECONVERGE_SDC: &str = "create_clock -name ck -period 100 [get_ports clk]\n\
+    set_input_delay 10 -clock ck [get_ports din]\n\
+    set_input_transition 50 [get_ports din]\n\
+    set_input_transition 5 [get_ports clk]\n\
+    set_output_delay 16 -clock ck [get_ports dout]\n";
+
+#[test]
+fn a_clock_used_as_data_shares_the_slew_at_reconvergence() -> R<()> {
+    let library = design::library()?;
+    let top = "clock_reconverge";
+    let verilog = std::fs::read_to_string(data_dir().join(format!("{top}.v")))?;
+    let design = parse(&verilog)?;
+    let netlist = link(design.module(top).unwrap(), &library)?;
+    let bound_from_din = "create_clock -name ck -period 100 [get_ports clk]\n\
+        set_input_delay 35 -clock ck [get_ports din]\n\
+        set_input_transition 5 [get_ports din]\n\
+        set_input_transition 50 [get_ports clk]\n\
+        set_max_delay 100 -from [get_ports din] -to [get_ports dout]\n";
+    // In the first case din sets the slew used by the later clock arrival.
+    // In the second the clock sets the slew on the bounded path from din.
+    // OpenSTA 3.1.0 gives -0.999999 ps and +30 ps, respectively.
+    for (sdc, start, arrival, required) in [
+        (RECONVERGE_SDC, "clk", 85.0, 84.0),
+        (bound_from_din, "din", 70.0, 100.0),
+    ] {
+        for mode in ["", "set_propagated_clock [get_clocks ck]"] {
+            let text = format!("{sdc}{mode}\n");
+            let constraints = TimingConstraints::try_from(&sdc::parse(&text, &netlist, &library)?)?;
+            let timing = chronos::sta::analyze(&netlist, &constraints)?;
+            let setup = timing
+                .paths
+                .iter()
+                .find(|p| p.analysis == Analysis::Max)
+                .unwrap();
+            assert_eq!(setup.startpoint, start);
+            assert_eq!(setup.endpoint, "dout");
+            let input = setup.points.iter().find(|p| p.pin == "b/A").unwrap();
+            assert!((input.slew - 21.0).abs() <= TOLERANCE, "{mode}: {input:?}");
+            assert!(
+                (setup.arrival - arrival).abs() <= TOLERANCE,
+                "{mode}: {setup:?}"
+            );
+            assert!((setup.required - required).abs() <= TOLERANCE);
+            let report = guidance(
+                &netlist,
+                &library,
+                &constraints,
+                &timing,
+                &GuidanceOptions::default(),
+            )?;
+            let expected = required - arrival;
+            for name in [start, "n", "dout"] {
+                let net = report.nets.iter().find(|net| net.net_name == name).unwrap();
+                assert!(
+                    (net.worst_setup_slack_ps.unwrap() - expected).abs() <= TOLERANCE,
+                    "{net:?}"
+                );
+            }
+            let pins = [start, "u/ZN", "b/A", "dout"];
+            let oracle = live_clock_guidance(top, &fixtures::cells(), &text, &pins, &[])?;
+            if let Some(oracle) = &oracle {
+                assert!((setup.slack - oracle.pins["dout"][1].unwrap()).abs() <= TOLERANCE);
+            }
+            for pin in pins {
+                let slack = timing
+                    .slacks
+                    .iter()
+                    .find(|s| s.pin == pin && s.analysis == Analysis::Max)
+                    .unwrap();
+                assert!(
+                    (slack.slack - expected).abs() <= TOLERANCE,
+                    "{mode}: {slack:?}"
+                );
+                if let Some(oracle) = &oracle {
+                    assert!((slack.slack - oracle.pins[pin][1].unwrap()).abs() <= TOLERANCE);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_register_keeps_its_clock_slew_at_data_reconvergence() -> R<()> {
+    let library = design::library()?;
+    let design = parse(
+        "module top(input clk, input din, output dout, output q);
+        wire n;
+        NAND2 u (.A(clk), .B(din), .ZN(n));
+        BUF b (.A(n), .Z(dout));
+        DFF ff (.CK(n), .D(din), .Q(q));
+        endmodule",
+    )?;
+    let netlist = link(design.module("top").unwrap(), &library)?;
+    // The extra 1.5 fF on n adds 0.75 ps to both physical slews. The
+    // register's propagated waveform comes from clk alone, while the
+    // buffer's data delay uses the slower of clk and din.
+    for (mode, clock_slew) in [("", 5.0), ("set_propagated_clock [get_clocks ck]", 12.75)] {
+        let constraints = TimingConstraints::try_from(&sdc::parse(
+            &format!("{RECONVERGE_SDC}{mode}\n"),
+            &netlist,
+            &library,
+        )?)?;
+        let timing = chronos::sta::analyze(&netlist, &constraints)?;
+        let setup = |pin| {
+            timing
+                .paths
+                .iter()
+                .find(|p| p.analysis == Analysis::Max && p.endpoint == pin)
+                .unwrap()
+        };
+        let clock = setup("ff/D").capture_points.last().unwrap();
+        assert_eq!(clock.pin, "ff/CK");
+        assert!((clock.slew - clock_slew).abs() <= TOLERANCE, "{clock:?}");
+        let data = setup("dout")
+            .points
+            .iter()
+            .find(|p| p.pin == "b/A")
+            .unwrap();
+        assert!((data.slew - 21.75).abs() <= TOLERANCE, "{data:?}");
+    }
+    Ok(())
+}
+
+const INDEPENDENT_SDC: &str = "create_clock -name ck -period 100 [get_ports clk]\n\
+    set_input_transition 20 [get_ports clk]\n\
+    set_load 110 [get_nets trunk]\n\
+    set_input_delay 2 -clock ck [get_ports din]\n\
+    set_input_transition 10 [get_ports din]\n\
+    set_output_delay 5 -clock ck [get_ports dout]\n";
+
+#[test]
+fn an_independent_delay_bound_preserves_electrical_guidance() -> R<()> {
+    let top = "independent_bound";
+    let liberty = data_dir().join("drive_limits.lib");
+    let library = Library::from_ast(&parse_library(&std::fs::read_to_string(&liberty)?)?)?;
+    let verilog = std::fs::read_to_string(data_dir().join(format!("{top}.v")))?;
+    let design = parse(&verilog)?;
+    let netlist = link(design.module(top).unwrap(), &library)?;
+    let mut baseline = None;
+    for (command, setup, hold) in [
+        ("", None, None),
+        ("set_max_delay 90 -from [get_ports din] -to [get_ports dout]", None, None),
+        ("set_max_delay 90 -from [get_ports din]", None, None),
+        ("set_min_delay 15 -through [get_pins d/Z]", None, None),
+        ("set_max_delay 90 -from [get_ports din] -to [get_ports monitor]", None, None),
+        // Both through pins are on this branch. Only their order changes.
+        ("set_max_delay 90 -from [get_clocks ck] -through [get_pins u2/A] -through [get_pins u1/ZN] -to [get_ports monitor]", None, None),
+        ("set_max_delay 90 -from [get_clocks ck] -through [get_pins u1/ZN] -through [get_pins u2/A] -to [get_ports monitor]", Some(-65.500008), None),
+        // u1 inverts the clock before it reaches the through pin.
+        ("set_min_delay 40 -rise_from [get_ports clk] -rise_through [get_pins u1/ZN] -rise_to [get_ports monitor]", None, None),
+        ("set_min_delay 40 -rise_from [get_ports clk] -fall_through [get_pins u1/ZN] -rise_to [get_ports monitor]", None, Some(114.899994)),
+    ] {
+        let text = format!("{INDEPENDENT_SDC}{command}\n");
+        let constraints = TimingConstraints::try_from(&sdc::parse(&text, &netlist, &library)?)?;
+        let timing = chronos::sta::analyze(&netlist, &constraints)?;
+        let report = guidance(&netlist, &library, &constraints, &timing, &GuidanceOptions::default())?;
+        let trunk = report.nets.iter().find(|net| net.net_name == "trunk").unwrap();
+        let check = |actual: Option<f64>, expected: Option<f64>| match (actual, expected) {
+            (Some(a), Some(b)) => assert!((a - b).abs() <= TOLERANCE, "{command}: {a} vs {b}"),
+            _ => assert_eq!(actual, expected, "{command}"),
+        };
+        check(trunk.worst_setup_slack_ps, setup);
+        check(trunk.worst_hold_slack_ps, hold);
+        assert_eq!(trunk.total_load_ff, 114.0);
+        let untimed = setup.is_none() && hold.is_none();
+        if untimed {
+            assert_eq!(trunk.worst_sink_slew_ps, Some(20.0), "{command}");
+            assert!(report.violations.iter().all(|v| v.kind != Limit::MaxTransition));
+            let electrical = (timing.slews, report.violations);
+            assert_eq!(&electrical, baseline.get_or_insert_with(|| electrical.clone()), "{command}");
+        }
+        if let Some(oracle) = live_clock_guidance(top, &liberty, &text, &["u1/ZN"], &["trunk"])? {
+            assert!((oracle.nets["trunk"].total_capacitance_ff - trunk.total_load_ff).abs() <= TOLERANCE);
+            let [min, max] = oracle.pins.get("u1/ZN").copied().unwrap_or_default();
+            check(trunk.worst_setup_slack_ps, max);
+            check(trunk.worst_hold_slack_ps, min);
+            if untimed {
+                assert!(oracle.violations.iter().all(|v| v.kind != LimitKind::MaxSlew));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_faster_virtual_clock_changes_criticality_at_fixed_slack() -> R<()> {
+    let library = design::library()?;
+    let design = parse("module top(input din, output dout); BUF b (.A(din), .Z(dout)); endmodule")?;
+    let netlist = link(design.module("top").unwrap(), &library)?;
+    for (extra_clock, period, criticality) in [
+        ("", 100.0, 0.615),
+        ("create_clock -name fast -period 50", 50.0, 0.23),
+    ] {
+        let text = format!(
+            "create_clock -name slow -period 100\n\
+            set_input_delay 30 -clock slow [get_ports din]\n\
+            set_input_transition 5 [get_ports din]\n\
+            set_output_delay 16 -clock slow [get_ports dout]\n{extra_clock}\n"
+        );
+        let constraints = TimingConstraints::try_from(&sdc::parse(&text, &netlist, &library)?)?;
+        let timing = chronos::sta::analyze(&netlist, &constraints)?;
+        let report = guidance(
+            &netlist,
+            &library,
+            &constraints,
+            &timing,
+            &GuidanceOptions::default(),
+        )?;
+        assert_eq!(report.summary.reference_slack_ps, Some(period));
+        assert_eq!(report.nets.len(), 2);
+        for net in &report.nets {
+            assert!(
+                (net.worst_setup_slack_ps.unwrap() - 38.5).abs() <= TOLERANCE,
+                "{net:?}"
+            );
+            assert!(
+                (net.criticality.unwrap() - criticality).abs() <= TOLERANCE,
+                "{net:?}"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]
