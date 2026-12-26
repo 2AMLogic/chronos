@@ -131,14 +131,20 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    `write_sdf` within 0.0001 ps, and OpenSTA reads the files back with
    `read_sdf` and reports the golden slacks within 0.001 ps
    ([`chronos-harness/tests/data/opensta/`](chronos-harness/tests/data/opensta/README.md)).
-6. **Batched `.lib` cell characterizer: combinational cells at one corner**
-   (#116). [`chronos-char`](chronos-char/README.md) discovers the states that
-   sensitize an arc from the output function, runs ngspice transients
-   through a simulator trait and writes input capacitances and NLDM delay and
-   slew tables. Its tests compare a controlled source with an RC ramp response,
-   an inverter and a NAND2 with separate transistor decks, and STA on the
-   resulting library with ngspice on a three-cell chain. The crate README
-   records the grid, measurements and reproducing command.
+6. **Batched `.lib` cell characterizer: combinational cells and flip-flops
+   at one corner** (#116, #117). [`chronos-char`](chronos-char/README.md)
+   discovers the states that sensitize an arc from the output function, runs
+   ngspice transients through a simulator trait and writes input
+   capacitances and NLDM delay and slew tables. A cell with an `ff` group
+   gets clock-to-output tables and setup and hold tables, each margin found
+   by a simulator-free bisection over a trial closure with a typed error
+   when no bracket exists. Its tests compare a controlled source with an RC
+   ramp response, an inverter and a NAND2 with separate transistor decks,
+   and STA on the resulting library with ngspice on a three-cell chain; the
+   flip-flop tests check every reported margin with hand-written decks one
+   resolution on either side and time a two-stage pipeline with the
+   library. The crate README records the grid, measurements and reproducing
+   command.
 
 Also true on `main`:
 
@@ -187,9 +193,9 @@ The rest of plan step 5, each with a differential comparison:
 
 ## Later
 
-- **Extend the cell characterizer** (plan step 6) to sequential cells,
-  including adaptive bisection for setup and hold thresholds (#117),
-  and to leakage and internal power characterization
+- **Extend the cell characterizer** (plan step 6) beyond flip-flops to
+  latches, recovery and removal arcs, and to leakage and internal power
+  characterization
   ([`README.md` §Why build this](README.md#why-build-this), item 2).
 - **In-process multi-corner STA**: all PVT/RC corners over one compiled timing
   graph (README §Why build this, item 1). The plan has no step for it.

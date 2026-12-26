@@ -1,10 +1,11 @@
-//! Each stimulus has its own deck with one instance of the subcircuit, so
-//! that nodes a model shares between instances, such as `.global` ones,
-//! cannot couple two measurements. Decks go to ngspice on stdin.
+//! Each stimulus and each capture has its own deck with one instance of the
+//! subcircuit, so that nodes a model shares between instances, such as
+//! `.global` ones, cannot couple two measurements. Decks go to ngspice on
+//! stdin.
 
-use super::{identifier, Corner, Error, Measurement, Simulator, Stimulus};
+use super::{identifier, Capture, Corner, Error, Measurement, Outcome, Simulator, Stimulus};
 use chronos::liberty::{Cell, Direction};
-use chronos::sta::Transition::Rise;
+use chronos::sta::Transition::{self, Rise};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -20,7 +21,7 @@ pub struct Ngspice<'a> {
     pub source: &'a str,
     /// Maximum transient step in ps.
     pub step_ps: f64,
-    /// Time to wait after the ramp for the output to settle, in ps.
+    /// Time to wait after the last ramp for the output to settle, in ps.
     pub settle_ps: f64,
 }
 
@@ -96,22 +97,191 @@ impl<'a> Ngspice<'a> {
         deck
     }
 
+    fn capture_body(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        c: &Capture,
+        prefix: &str,
+    ) -> Result<String, Error> {
+        let volts = corner.voltage;
+        let [init, returned, measured] = c.clock_at_ps;
+        let end = c.horizon_ps + self.settle_ps;
+        let step = self
+            .step_ps
+            .min(c.clock_ramp_ps / 100.0)
+            .min(c.data_ramp_ps / 100.0);
+        let (inactive, active) = if c.clock_edge == Rise {
+            (0.0, volts)
+        } else {
+            (volts, 0.0)
+        };
+        // The fraction of a ramp before its crossing: the input threshold on
+        // a rise, its complement on a fall.
+        let lead = |edge: Transition| {
+            if edge == Rise {
+                c.rise_v / volts
+            } else {
+                1.0 - c.fall_v / volts
+            }
+        };
+        let supply = format!("{prefix}supply");
+        let clock = format!("{prefix}ck");
+        let data = format!("{prefix}d");
+        let output = format!("{prefix}q");
+        let mut deck = format!(
+            "chronos sequential characterization\n{}\n.temp {}\n.options reltol=1e-5\nV{prefix}dd {supply} 0 {volts}\n",
+            self.source, corner.temperature
+        );
+        let mut edges = vec![(0.0, inactive)];
+        for (at, edge, from, to) in [
+            (init, c.clock_edge, inactive, active),
+            (returned, other(c.clock_edge), active, inactive),
+            (measured, c.clock_edge, inactive, active),
+        ] {
+            ramp(&mut edges, at, lead(edge), from, to, c.clock_ramp_ps);
+        }
+        let first = if c.data_high { Transition::Fall } else { Rise };
+        let (from, to) = if c.data_high {
+            (volts, 0.0)
+        } else {
+            (0.0, volts)
+        };
+        let mut transitions = vec![(0.0, from)];
+        ramp(
+            &mut transitions,
+            c.data_at_ps[0],
+            lead(first),
+            from,
+            to,
+            c.data_ramp_ps,
+        );
+        ramp(
+            &mut transitions,
+            c.data_at_ps[1],
+            lead(other(first)),
+            to,
+            from,
+            c.data_ramp_ps,
+        );
+        writeln!(deck, "V{clock} {clock} 0 PWL({})", pwl(c.clock, &edges)?).unwrap();
+        writeln!(deck, "V{data} {data} 0 PWL({})", pwl(c.data, &transitions)?).unwrap();
+        if c.load_ff > 0.0 {
+            writeln!(deck, "C{prefix}load {output} 0 {}f", c.load_ff).unwrap();
+        }
+        write!(deck, "X{prefix}cell").unwrap();
+        for (j, pin) in cell.pins.iter().enumerate() {
+            if pin.name == c.clock {
+                write!(deck, " {clock}").unwrap();
+            } else if pin.name == c.data {
+                write!(deck, " {data}").unwrap();
+            } else if pin.name == c.output {
+                write!(deck, " {output}").unwrap();
+            } else if pin.direction == Direction::Output {
+                write!(deck, " {prefix}unused{j}").unwrap();
+            } else {
+                deck.push_str(" 0");
+            }
+        }
+        writeln!(deck, " {supply} 0 {}", cell.name).unwrap();
+        // Each target is the first output crossing after the clock returned,
+        // long after the initializing capture settled.
+        let clock_v = if c.clock_edge == Rise {
+            c.rise_v
+        } else {
+            c.fall_v
+        };
+        for (key, volts_at) in [
+            ("delay", c.output_v),
+            ("lo", c.slew_from_v),
+            ("hi", c.slew_to_v),
+        ] {
+            writeln!(
+                deck,
+                ".meas tran {key} TRIG v({clock}) VAL={clock_v} {}=2 TARG v({output}) VAL={volts_at} {}=1 TD={returned}p",
+                c.clock_edge, c.output_edge
+            )
+            .unwrap();
+        }
+        // Each charge covers one transition of its source.
+        let clock_from = measured - c.clock_ramp_ps;
+        let clock_to = end
+            .min((measured + c.data_at_ps[1]) / 2.0)
+            .max(clock_from + step);
+        let data_from = c.data_at_ps[0] - c.data_ramp_ps;
+        let data_to =
+            ((c.data_at_ps[0] + c.data_at_ps[1].min(measured)) / 2.0).max(data_from + step);
+        writeln!(
+            deck,
+            ".meas tran q_ck INTEG i(V{clock}) FROM={clock_from}p TO={clock_to}p"
+        )
+        .unwrap();
+        writeln!(
+            deck,
+            ".meas tran q_d INTEG i(V{data}) FROM={data_from}p TO={data_to}p"
+        )
+        .unwrap();
+        // The last solver point can fall just short of the stop time.
+        writeln!(deck, ".meas tran final FIND v({output}) AT={}p", end - step).unwrap();
+        writeln!(deck, ".tran {step}p {end}p 0 {step}p").unwrap();
+        Ok(deck)
+    }
+
+    fn check(&self) -> Result<(), Error> {
+        if !self.step_ps.is_finite()
+            || self.step_ps <= 0.0
+            || !self.settle_ps.is_finite()
+            || self.settle_ps <= 0.0
+        {
+            return Err(Error::Invalid(
+                "ngspice transient step or settling time".into(),
+            ));
+        }
+        Ok(())
+    }
+
     // Ask ngspice to read the same cell and includes as the transient decks.
     // Its deck listing joins continuation lines and includes nested model files.
     // Looking for an unused prefix also keeps generated instance and device
     // names clear of the model, without a second implementation of SPICE syntax.
-    fn testbench_prefix(
-        &self,
-        cell: &Cell,
-        corner: Corner,
-        point: &Stimulus,
-    ) -> Result<String, Error> {
-        let mut probe = self.deck_body(cell, corner, point, "probe_");
+    fn testbench_prefix(&self, mut probe: String) -> Result<String, Error> {
         probe.push_str(".control\nlisting deck\nquit\n.endc\n.end\n");
         let output = run(&probe).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
         let log = simulator_log(&output)?;
         unused_prefix(&log)
     }
+}
+
+fn other(edge: Transition) -> Transition {
+    match edge {
+        Rise => Transition::Fall,
+        Transition::Fall => Rise,
+    }
+}
+
+/// Add a ramp to the breakpoints of a source: a crossing at `at`, where the
+/// ramp has completed the fraction `lead`, from `from` to `to` over `ramp_ps`.
+fn ramp(points: &mut Vec<(f64, f64)>, at: f64, lead: f64, from: f64, to: f64, ramp_ps: f64) {
+    points.push((at - lead * ramp_ps, from));
+    points.push((at + (1.0 - lead) * ramp_ps, to));
+}
+
+fn pwl(pin: &str, points: &[(f64, f64)]) -> Result<String, Error> {
+    // At a large absolute time even a positive ramp duration can round
+    // away. ngspice accepts repeated or reversed times with a warning.
+    if !points
+        .windows(2)
+        .all(|p| p[0].0 < p[1].0 && p[1].0.is_finite())
+    {
+        return Err(Error::Invalid(format!(
+            "PWL breakpoints for {pin} must have finite, increasing times"
+        )));
+    }
+    Ok(points
+        .iter()
+        .map(|(at, volts)| format!("{at}p {volts}"))
+        .collect::<Vec<_>>()
+        .join(" "))
 }
 
 fn unused_prefix(listing: &str) -> Result<String, Error> {
@@ -146,19 +316,11 @@ impl Simulator for Ngspice<'_> {
         points: &[Stimulus],
     ) -> Result<Vec<Measurement>, Error> {
         identifier(&cell.name)?;
-        if !self.step_ps.is_finite()
-            || self.step_ps <= 0.0
-            || !self.settle_ps.is_finite()
-            || self.settle_ps <= 0.0
-        {
-            return Err(Error::Invalid(
-                "ngspice transient step or settling time".into(),
-            ));
-        }
+        self.check()?;
         let Some(first) = points.first() else {
             return Ok(Vec::new());
         };
-        let prefix = self.testbench_prefix(cell, corner, first)?;
+        let prefix = self.testbench_prefix(self.deck_body(cell, corner, first, "probe_"))?;
         points
             .iter()
             .map(|p| {
@@ -175,6 +337,43 @@ impl Simulator for Ngspice<'_> {
                     delay_ps: read("delay")? * 1e12,
                     slew_ps: read("slew")? * 1e12,
                     charge_fc: read("charge")? * 1e15,
+                })
+            })
+            .collect()
+    }
+
+    fn capture(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        captures: &[Capture],
+    ) -> Result<Vec<Outcome>, Error> {
+        identifier(&cell.name)?;
+        self.check()?;
+        let Some(first) = captures.first() else {
+            return Ok(Vec::new());
+        };
+        let prefix = self.testbench_prefix(self.capture_body(cell, corner, first, "probe_")?)?;
+        captures
+            .iter()
+            .map(|c| {
+                let mut deck = self.capture_body(cell, corner, c, &prefix)?;
+                deck.push_str(".end\n");
+                let output = run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
+                let log = simulator_log(&output)?;
+                let interval = |key| measurement(&log, key).map(|seconds| seconds * 1e12);
+                let read = |key| {
+                    measurement(&log, key).ok_or_else(|| {
+                        Error::Measurement(format!("{} {c:?}: missing or invalid {key}", cell.name))
+                    })
+                };
+                let (lo, hi) = (interval("lo"), interval("hi"));
+                Ok(Outcome {
+                    delay_ps: interval("delay"),
+                    slew_ps: lo.zip(hi).map(|(lo, hi)| (hi - lo).abs()),
+                    final_v: read("final")?,
+                    clock_charge_fc: read("q_ck")? * 1e15,
+                    data_charge_fc: read("q_d")? * 1e15,
                 })
             })
             .collect()
@@ -239,6 +438,13 @@ fn measurement(log: &str, name: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ramp_must_have_distinct_breakpoints_at_its_scheduled_time() {
+        let mut points = vec![(0.0, 0.0)];
+        ramp(&mut points, 500.0, 0.5, 0.0, 1.0, 1e-16);
+        assert!(matches!(pwl("D", &points), Err(Error::Invalid(s)) if s.contains("D")));
+    }
 
     #[test]
     fn testbench_names_require_a_complete_listing_and_an_unused_prefix() {
