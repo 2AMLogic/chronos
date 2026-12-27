@@ -3201,10 +3201,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 .filter(move |&from| carries(edge, from, to))
                 .map(move |from| (e, edge, from))
         });
-        let needs_physical_slew = self
+        let demand = self
             .clock_uses
             .get(v.0)
-            .is_some_and(|uses| uses[to.index()].physical);
+            .map_or_else(ClockUses::default, |uses| uses[to.index()]);
         let mut worst: Option<f64> = None;
         let mut keep = |slew: f64| {
             worst = Some(worst.map_or(slew, |kept| analysis.worst(kept, slew)));
@@ -3220,7 +3220,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             // Use the clock waveform for clock-to-output arcs and branches
             // serving only the clock network.
             let mut waveform = false;
-            if clock_to_output(edge) || !needs_physical_slew {
+            if clock_to_output(edge) || !(demand.data || demand.physical) {
                 for &(tag, slots) in &arrivals[edge.from.0].states {
                     let Some(source) = slots[from.index()].filter(|_| tag.is_clock_network())
                     else {
@@ -3238,14 +3238,13 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 }
             }
             if !waveform {
-                // The physical sweep seeds both edges at roots. A clock-only
-                // branch has no fallback for an edge absent from its waveform.
-                if !needs_physical_slew
-                    && self
-                        .clock_uses
-                        .get(edge.from.0)
-                        .is_some_and(|uses| uses[from.index()].clock_branch)
-                {
+                // Both edges start with physical slew at roots. On a clock
+                // branch, use it for a waveform edge timed as data or for
+                // either polarity when the branch meets ordinary data.
+                if self.clock_uses.get(edge.from.0).is_some_and(|uses| {
+                    let source = uses[from.index()];
+                    source.clock_branch && !(demand.physical || (demand.data && source.waveform))
+                }) {
                     continue;
                 }
                 let Some(input) = physical[edge.from.0][from.index()] else {

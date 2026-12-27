@@ -2178,6 +2178,79 @@ fn a_rising_only_ideal_clock_skips_the_falling_transition() {
 }
 
 #[test]
+fn a_constrained_output_times_only_the_edges_its_clock_launches() {
+    let mut constraints = sequential(ClockPropagation::Ideal);
+    constraints.inputs.remove("din");
+    constraints.clocks.get_mut("clk").unwrap().waveform = vec![0.0];
+    let mut library = stdcells();
+    let source = "module top (input clk, output dout);
+                    BUF ckbuf (.A(clk), .Z(dout));
+                  endmodule";
+
+    let invalid_fall = table_1d(Variable::InputNetTransition, [25.0, 30.0], [1.0, 6.0]);
+    // With a 20 ps input slew the fall table would return -4 ps.
+    for table in [None, Some(invalid_fall)] {
+        library.cells[1].pins[1].timing[0].fall_transition = table;
+        let netlist = design(source, &library);
+        for wire_model in [WireModel::Elmore, WireModel::EffectiveCapacitance] {
+            let options = AnalysisOptions {
+                wire_model,
+                ..AnalysisOptions::default()
+            };
+            let result = analyze_with_options(&netlist, &constraints, None, &options).unwrap();
+            let setup = path(&result, "dout", Analysis::Max);
+            near(setup.arrival, 21.8);
+            near(setup.slack, 73.2);
+            near(point(setup, "ckbuf/Z").slew, 15.5);
+            assert_eq!(setup.points.last().unwrap().transition, Transition::Rise);
+            let sdf = chronos::sdf::write(&netlist, &result.annotations).unwrap();
+            assert!(
+                sdf.contains("(IOPATH A Z (21.800000::21.800000) ())"),
+                "{sdf}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_non_unate_clock_arc_uses_only_its_reachable_input_edge() {
+    let mut constraints = sequential(ClockPropagation::Ideal);
+    constraints.inputs.remove("din");
+    constraints.clocks.get_mut("clk").unwrap().waveform = vec![0.0];
+    let mut library = stdcells();
+    let mut non_unate = library.cell("BUF").unwrap().clone();
+    non_unate.name = "NON_UNATE".into();
+    non_unate.pins[1].timing[0].timing_sense = Some(chronos::liberty::TimingSense::NonUnate);
+    library.cells.push(non_unate);
+    library.cells[1].pins[1].timing[0].fall_transition = Some(table_1d(
+        Variable::InputNetTransition,
+        [25.0, 30.0],
+        [1.0, 6.0],
+    ));
+    let netlist = design(
+        "module top (input clk, output dout);
+           wire ck;
+           BUF ckbuf (.A(clk), .Z(ck));
+           NON_UNATE gate (.A(ck), .Z(dout));
+         endmodule",
+        &library,
+    );
+
+    let result = analyze(&netlist, &constraints).unwrap();
+    let setup = path(&result, "dout", Analysis::Max);
+    // The first buffer gives 21.2 ps of delay and 15 ps of slew.
+    // The non-unate arc gives both edges from that rise, each after 20.3 ps.
+    near(setup.arrival, 41.5);
+    near(setup.slack, 53.5);
+    let buffer = &result.annotations.cells[0].arcs[0];
+    let gate = &result.annotations.cells[1].arcs[0];
+    assert!(buffer.rise.is_stated());
+    assert!(!buffer.fall.is_stated());
+    near(gate.rise.max.unwrap(), 20.3);
+    near(gate.fall.max.unwrap(), 20.3);
+}
+
+#[test]
 fn ideal_clock_sdf_delay_is_independent_of_the_transition_table() {
     // The root jumps past both slew thresholds, so the effective loads are
     // zero. The delay is 14 + 0.30 * 20 = 20 ps at the clock port's slew.
