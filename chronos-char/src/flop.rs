@@ -625,6 +625,7 @@ pub(crate) fn characterize(
 
     // Setup and hold tables, searched over the first output at the smallest
     // load of the sweep.
+    let first_search = report.searches.len();
     let (observed, inverting) = flop.outputs[0];
     let load_ff = sweep.loads_ff[0];
     let mut constraints = Vec::new();
@@ -800,6 +801,11 @@ pub(crate) fn characterize(
             });
         }
     }
+
+    // The file writes constraints by pin, in skeleton order, and the reset
+    // pin may come before the data pin. The sort is stable, so the groups and
+    // table points of a pin keep the order they were searched in.
+    report.searches[first_search..].sort_by_key(|s| cell.pins.iter().position(|p| p.name == s.pin));
 
     write::cell(
         text,

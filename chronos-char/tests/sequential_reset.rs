@@ -637,6 +637,56 @@ fn reset_tables_timing_types_and_run_report() {
     // over the one release edge, at every pair of slews.
     let points = SWEEP.slews_ps.len() * SWEEP.slews_ps.len();
     assert_eq!(report.searches.len(), FLOPS.len() * 6 * points);
+    // The entries follow the file: cells, pins, timing groups and table
+    // points, including where the reset pin comes before the data pin.
+    let mut written = Vec::new();
+    for flop in &FLOPS {
+        for pin in &lib.cell(flop.cell).unwrap().pins {
+            for arc in &pin.timing {
+                let check = match arc.timing_type {
+                    Some(TimingType::SetupRising | TimingType::SetupFalling) => Check::Setup,
+                    Some(TimingType::HoldRising | TimingType::HoldFalling) => Check::Hold,
+                    Some(TimingType::RecoveryRising | TimingType::RecoveryFalling) => {
+                        Check::Recovery
+                    }
+                    Some(TimingType::RemovalRising | TimingType::RemovalFalling) => Check::Removal,
+                    _ => continue,
+                };
+                for (table, edge) in [(&arc.rise_constraint, Rise), (&arc.fall_constraint, Fall)] {
+                    if table.is_none() {
+                        continue;
+                    }
+                    for &clock_slew in SWEEP.slews_ps {
+                        for &data_slew in SWEEP.slews_ps {
+                            written.push((
+                                flop.cell,
+                                pin.name.as_str(),
+                                check,
+                                edge,
+                                clock_slew,
+                                data_slew,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let reported: Vec<_> = report
+        .searches
+        .iter()
+        .map(|s| {
+            (
+                s.cell.as_str(),
+                s.pin.as_str(),
+                s.check,
+                s.edge,
+                s.clock_slew_ps,
+                s.data_slew_ps,
+            )
+        })
+        .collect();
+    assert_eq!(reported, written);
     for s in &report.searches {
         let flop = Flop::get(&s.cell);
         let rising = flop.rising;
