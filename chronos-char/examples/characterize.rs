@@ -1,5 +1,6 @@
-//! Write a one-corner library on stdout and the runs behind every setup and
-//! hold table point on stderr. The SPICE files are trusted inputs.
+//! Write a one-corner library on stdout and the runs behind every setup,
+//! hold, recovery and removal table point on stderr. The SPICE files are
+//! trusted inputs.
 
 use chronos_char::{characterize_with_report, Corner, Ngspice, SetupHold, Sweep};
 use std::{env, fs};

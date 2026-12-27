@@ -7,10 +7,13 @@
 //! the first input being the low bit.
 //!
 //! A cell with an `ff` group is an edge-triggered flip-flop with one clock
-//! and one data input. It receives clock-to-output delay and slew tables over
-//! clock slew and output load, and setup and hold tables over clock slew and
-//! data slew that [`search`] finds by bisection. [`SetupHold`] states when a
-//! capture passes.
+//! and one data input, and at most one asynchronous clear or preset pin. It
+//! receives clock-to-output delay and slew tables over clock slew and output
+//! load, and setup and hold tables over clock slew and data slew that
+//! [`search`] finds by bisection. A clear or preset pin is held inactive for
+//! those tables; its recovery and removal tables over clock slew and release
+//! slew come from the same search. [`SetupHold`] states when a capture
+//! passes.
 //!
 //! The runner is separate from the timing engine. See the crate README for
 //! the SPICE interface, measurement conventions and reproducible comparisons.
@@ -45,17 +48,20 @@ pub struct Corner {
 pub struct Sweep<'a> {
     pub corner: Corner,
     /// Input transitions in the library's slew convention, in ps. For a
-    /// flip-flop they are the clock slews of both tables and the data slews
-    /// of the constraint tables.
+    /// flip-flop they are the clock slews of every table, the data slews of
+    /// the setup and hold tables and the release slews of the recovery and
+    /// removal tables.
     pub slews_ps: &'a [f64],
     /// External capacitive loads in fF.
     pub loads_ff: &'a [f64],
-    /// How the setup and hold margins of a flip-flop are searched.
+    /// How the setup, hold, recovery and removal margins of a flip-flop are
+    /// searched.
     pub setup_hold: SetupHold,
 }
 
 /// How the setup and hold margins of a flip-flop are searched, and when a
-/// capture passes.
+/// capture passes. The recovery and removal margins of its clear or preset
+/// pin are searched with the same settings.
 ///
 /// A trial gives the measured clock edge one constrained data transition at
 /// a margin from it: before the edge for setup, after it for hold. The data
@@ -69,7 +75,8 @@ pub struct Sweep<'a> {
 ///
 /// A capture passes when the output ends within 5 % of the supply at the rail
 /// opposite to its start. Its clock-to-output delay may exceed the settled
-/// delay by at most `degradation` times the magnitude of that delay.
+/// delay by at most `degradation` times the magnitude of that delay. A
+/// recovery or removal trial is judged by the level alone.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SetupHold {
     /// The bracket the search starts from, how far it widens and when it
@@ -130,10 +137,13 @@ pub struct Measurement {
 /// The clock rests at its inactive level, takes its active edge at
 /// `clock_at_ps[0]` and again at `clock_at_ps[2]`, and returns to the
 /// inactive level at `clock_at_ps[1]` in between. The data holds
-/// `data_high` until its first transition, changes at
-/// `data_at_ps[0]` and returns at `data_at_ps[1]`. Every clock ramp takes
-/// `clock_ramp_ps` and every data ramp `data_ramp_ps`. The output is left to
-/// settle past `horizon_ps` before its final level is read.
+/// `data_high` until its first transition, changes at `data_at_ps[0]` and
+/// returns at `data_at_ps[1]`, or holds it throughout when `data_at_ps` is
+/// `None`. An asynchronous clear or preset pin, when `reset` names one, is
+/// driven as that says: inactive, asserted throughout, or asserted until a
+/// release. Every clock ramp takes `clock_ramp_ps` and every data ramp
+/// `data_ramp_ps`. The output is left to settle past `horizon_ps` before
+/// its final level is read.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Capture<'a> {
     pub clock: &'a str,
@@ -148,13 +158,15 @@ pub struct Capture<'a> {
     pub clock_at_ps: [f64; 3],
     /// The level of the data until its first transition.
     pub data_high: bool,
-    /// The threshold crossings of the two data transitions, in time order.
-    pub data_at_ps: [f64; 2],
+    /// The threshold crossings of the two data transitions, in time order,
+    /// or `None` when the data holds `data_high` throughout.
+    pub data_at_ps: Option<[f64; 2]>,
     /// A time by which every ramp has ended. The settled reference and all
     /// trials of a table point share it, whatever margin they try, so that
     /// each gives the output the same time after the measured edge.
     pub horizon_ps: f64,
-    /// Full rail-to-rail durations, in ps.
+    /// Full rail-to-rail durations, in ps. The data's is unread when the
+    /// data holds its level.
     pub clock_ramp_ps: f64,
     pub data_ramp_ps: f64,
     pub load_ff: f64,
@@ -165,6 +177,53 @@ pub struct Capture<'a> {
     /// The first and last slew crossings in time order.
     pub slew_from_v: f64,
     pub slew_to_v: f64,
+    /// The asynchronous clear or preset pin of the cell, when it has one.
+    pub reset: Option<Reset<'a>>,
+}
+
+/// How a capture drives the asynchronous clear or preset pin of a cell,
+/// which asserts its reset while the pin is high when `active_high` and
+/// while it is low otherwise.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Reset<'a> {
+    /// Held at its inactive level throughout.
+    Inactive { pin: &'a str, active_high: bool },
+    /// Held asserted throughout.
+    Asserted { pin: &'a str, active_high: bool },
+    /// Asserted from the start until the threshold crossing `release_at_ps`
+    /// of its release to the inactive level, a ramp of `ramp_ps` ps.
+    Released {
+        pin: &'a str,
+        active_high: bool,
+        release_at_ps: f64,
+        ramp_ps: f64,
+    },
+}
+
+impl Reset<'_> {
+    /// The pin and whether it asserts while high.
+    pub fn pin(&self) -> (&str, bool) {
+        match *self {
+            Self::Inactive { pin, active_high }
+            | Self::Asserted { pin, active_high }
+            | Self::Released {
+                pin, active_high, ..
+            } => (pin, active_high),
+        }
+    }
+
+    /// The crossing of its release and the duration of that ramp, when it
+    /// releases.
+    pub fn release(&self) -> Option<(f64, f64)> {
+        match *self {
+            Self::Released {
+                release_at_ps,
+                ramp_ps,
+                ..
+            } => Some((release_at_ps, ramp_ps)),
+            _ => None,
+        }
+    }
 }
 
 /// What one capture attempt produced.
@@ -183,8 +242,12 @@ pub struct Outcome {
     /// in femtocoulombs.
     pub clock_charge_fc: f64,
     /// Signed integral of the data source current around its first
-    /// transition, in femtocoulombs.
+    /// transition, in femtocoulombs, or zero when the data does not
+    /// transition.
     pub data_charge_fc: f64,
+    /// Signed integral of the reset source current around its release, in
+    /// femtocoulombs, or zero when the pin does not release.
+    pub reset_charge_fc: f64,
 }
 
 /// Simulate independent transitions. Return one measurement per stimulus,
@@ -229,16 +292,19 @@ pub enum Error {
     AmbiguousSubcircuit(String),
     Simulation(String),
     Measurement(String),
-    /// A setup or hold search found no margin with one verdict up to its
-    /// limit, so the table point has no value.
+    /// A setup, hold, recovery or removal search found no margin with one
+    /// verdict up to its limit, so the table point has no value.
     NoBracket {
         cell: String,
-        /// The data pin whose table holds the point.
+        /// The pin whose table holds the point: the data pin, or the clear
+        /// or preset pin of a recovery or removal check.
         pin: String,
         check: Check,
-        /// The data edge whose table holds the point.
+        /// The data edge whose table holds the point: the release edge of
+        /// the clear or preset pin for a recovery or removal check.
         edge: Transition,
         clock_slew_ps: f64,
+        /// The data or release slew of the point.
         data_slew_ps: f64,
         /// The verdict no margin had.
         missing: search::Missing,
@@ -274,8 +340,9 @@ impl fmt::Display for Error {
             } => write!(
                 f,
                 "no {missing} margin for the {check} {} of {cell}/{pin} at clock slew \
-                 {clock_slew_ps} ps and data slew {data_slew_ps} ps within {limit_ps} ps",
-                constraint_name(*edge)
+                 {clock_slew_ps} ps and {} slew {data_slew_ps} ps within {limit_ps} ps",
+                constraint_name(*edge),
+                check.slew()
             ),
         }
     }
@@ -289,11 +356,25 @@ impl From<LibertyError> for Error {
     }
 }
 
-/// A constraint table of a flip-flop's data pin: setup or hold.
+/// A constraint table of a flip-flop: setup or hold on its data pin, or
+/// recovery or removal on its asynchronous clear or preset pin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Check {
     Setup,
     Hold,
+    Recovery,
+    Removal,
+}
+
+impl Check {
+    /// The slew of the constrained pin along the second axis of its tables,
+    /// as an error names it.
+    fn slew(self) -> &'static str {
+        match self {
+            Self::Setup | Self::Hold => "data",
+            Self::Recovery | Self::Removal => "release",
+        }
+    }
 }
 
 impl fmt::Display for Check {
@@ -301,7 +382,17 @@ impl fmt::Display for Check {
         f.write_str(match self {
             Self::Setup => "setup",
             Self::Hold => "hold",
+            Self::Recovery => "recovery",
+            Self::Removal => "removal",
         })
+    }
+}
+
+/// The other edge.
+pub(crate) fn other(edge: Transition) -> Transition {
+    match edge {
+        Rise => Fall,
+        Fall => Rise,
     }
 }
 
@@ -312,16 +403,20 @@ fn constraint_name(edge: Transition) -> &'static str {
     }
 }
 
-/// One setup or hold table point that was searched.
+/// One constraint table point that was searched: setup, hold, recovery or
+/// removal.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchReport {
     pub cell: String,
-    /// The data pin whose table holds the point.
+    /// The pin whose table holds the point: the data pin, or the clear or
+    /// preset pin.
     pub pin: String,
     pub check: Check,
-    /// The data edge whose table holds the point.
+    /// The data edge whose table holds the point: the release edge of the
+    /// clear or preset pin for a recovery or removal check.
     pub edge: Transition,
     pub clock_slew_ps: f64,
+    /// The data or release slew of the point.
     pub data_slew_ps: f64,
     /// The margin written to the table, in ps.
     pub margin_ps: f64,
@@ -332,8 +427,8 @@ pub struct SearchReport {
 /// What characterizing the sequential cells took.
 #[derive(Debug, Default, PartialEq)]
 pub struct Report {
-    /// One entry per setup or hold table point, in the order the file writes
-    /// them.
+    /// One entry per setup, hold, recovery and removal table point, in the
+    /// order the file writes them.
     pub searches: Vec<SearchReport>,
 }
 
@@ -421,14 +516,16 @@ struct Timing<'a> {
 }
 
 /// One `timing` group of a constraint: a setup or hold check with a table
-/// per data edge, row-major over the clock slews then the data slews.
+/// per data edge, or a recovery or removal check with the table of the one
+/// edge that releases its pin; row-major over the clock slews then the
+/// constrained pin's slews.
 struct Constraint<'a> {
-    /// The data pin the group sits on and the clock it relates to.
+    /// The constrained pin the group sits on and the clock it relates to.
     pin: &'a str,
     related: &'a str,
     timing_type: &'static str,
-    rise: Vec<f64>,
-    fall: Vec<f64>,
+    rise: Option<Vec<f64>>,
+    fall: Option<Vec<f64>>,
 }
 
 fn identifier(name: &str) -> Result<(), Error> {
@@ -449,11 +546,16 @@ fn identifier(name: &str) -> Result<(), Error> {
 /// All output functions must depend only on scalar inputs.
 ///
 /// A cell with an `ff` group is a flip-flop with one clock and one data
-/// input, each output equal to the state or its inverse. It gets clock-to-output
-/// tables over clock slew and load, with the data switching at the clock's
-/// slew, and setup and hold tables over clock slew and data slew, searched
-/// as [`Sweep::setup_hold`] says over the first output, which carries the
-/// smallest load of the sweep.
+/// input, each output equal to the state or its inverse, and at most one
+/// asynchronous clear or preset pin, which names one pin. It gets
+/// clock-to-output tables over clock slew and load, with the data switching
+/// at the clock's slew, and setup and hold tables over clock slew and data
+/// slew, searched as [`Sweep::setup_hold`] says over the first output, which
+/// carries the smallest load of the sweep. The clear or preset pin is held
+/// inactive for all of these and gets recovery and removal tables over
+/// clock slew and release slew from the same search: the table of its
+/// release edge alone. Its input capacitance is the charge of its release
+/// in the settled reference of recovery.
 ///
 /// Returns an error on unsupported cells, bad axes, unused inputs or any
 /// failed simulation or measurement.
@@ -496,7 +598,7 @@ pub fn characterize_with_report(
         || setup_hold.settled_ps <= setup_hold.limits.limit_ps
         || !(setup_hold.degradation.is_finite() && setup_hold.degradation >= 0.0)
     {
-        return Err(Error::Invalid("setup and hold search".into()));
+        return Err(Error::Invalid("constraint search".into()));
     }
     let ast = parse(skeleton).map_err(LibertyError::from)?;
     let library = Library::from_ast(&ast)?;

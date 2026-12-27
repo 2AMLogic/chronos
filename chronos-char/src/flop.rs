@@ -1,4 +1,5 @@
-//! Characterize an edge-triggered flip-flop with one clock and one data pin.
+//! Characterize an edge-triggered flip-flop with one clock and one data pin,
+//! and at most one asynchronous clear or preset pin.
 //!
 //! The clock-to-output tables come from captures with the data settled on
 //! both sides of the measured edge. The setup and hold tables come from the
@@ -9,12 +10,25 @@
 //! at most the settled delay plus the stated fraction of its magnitude.
 //! The two searches see the same stimulus except for the
 //! margin of the constrained transition, so neither depends on the other.
+//!
+//! A clear or preset pin is held inactive for all of that. Its recovery and
+//! removal tables come from the same search, with the data at the value
+//! opposite to the reset state and the pin asserted from the start until it
+//! releases: a margin before the measured edge in a recovery trial and after
+//! it in a removal trial. Both are judged by the level alone, since a late
+//! capture relaxes towards the settled delay and has no sharp delay bound.
+//! A recovery trial passes when the output ends within [`CAPTURE_TOLERANCE`]
+//! of the supply at the rail of the data, so the edge still captured, however
+//! late. A removal trial passes when it ends that close to the rail of the
+//! reset state, so the edge did not capture. Before the searches, a capture
+//! with the pin asserted throughout must hold that rail, and one released a
+//! settled margin before the edge must capture, or characterization fails.
 
 use super::search::{self, Missing, SearchError};
 use super::write;
 use super::{
-    constraint_name, groups, identifier, Capture, Check, Constraint, Error, Item, Job, Measurement,
-    Outcome, Report, SearchReport, Timing,
+    constraint_name, groups, identifier, other, Capture, Check, Constraint, Error, Item, Job,
+    Measurement, Outcome, Report, Reset, SearchReport, Timing,
 };
 use chronos::liberty::{Cell, Direction, Expr, FlipFlop, Group, TimingSense};
 use chronos::sta::Transition::{self, Fall, Rise};
@@ -30,8 +44,32 @@ pub(crate) struct Flop<'a> {
     /// The clock edge that captures.
     pub edge: Transition,
     pub data: &'a str,
+    /// The asynchronous clear or preset pin, when the cell has one.
+    pub reset: Option<ResetPin<'a>>,
     /// Each output pin and whether it inverts the state.
     pub outputs: Vec<(&'a str, bool)>,
+}
+
+/// The asynchronous clear or preset pin of a flip-flop.
+pub(crate) struct ResetPin<'a> {
+    pub pin: &'a str,
+    /// Whether the pin asserts the reset while high.
+    pub active_high: bool,
+    /// Whether the state is high while the pin asserts: a preset rather
+    /// than a clear.
+    pub state_high: bool,
+}
+
+impl ResetPin<'_> {
+    /// The edge of its release, which leaves the asserted level: a rise of
+    /// an active-low pin and a fall of an active-high one.
+    fn release_edge(&self) -> Transition {
+        if self.active_high {
+            Fall
+        } else {
+            Rise
+        }
+    }
 }
 
 /// The `timing_type` of the clock-to-output arc of a flip-flop clocked on
@@ -50,11 +88,27 @@ fn check_type(check: Check, edge: Transition) -> &'static str {
         (Check::Setup, Fall) => "setup_falling",
         (Check::Hold, Rise) => "hold_rising",
         (Check::Hold, Fall) => "hold_falling",
+        (Check::Recovery, Rise) => "recovery_rising",
+        (Check::Recovery, Fall) => "recovery_falling",
+        (Check::Removal, Rise) => "removal_rising",
+        (Check::Removal, Fall) => "removal_falling",
     }
 }
 
-/// Read the flip-flop of a cell with an `ff` group: its clock and data pins
-/// and the outputs that show its state.
+/// The one pin an attribute names, and whether it is negated.
+fn named_pin(expr: &Expr) -> Option<(&str, bool)> {
+    match expr {
+        Expr::Var(pin) => Some((pin.as_str(), false)),
+        Expr::Not(inner) => match &**inner {
+            Expr::Var(pin) => Some((pin.as_str(), true)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Read the flip-flop of a cell with an `ff` group: its clock and data pins,
+/// its clear or preset pin, and the outputs that show its state.
 pub(crate) fn plan<'a>(cell: &'a Cell, group: &Group, ff: &'a FlipFlop) -> Result<Flop<'a>, Error> {
     for item in &group.items {
         if let Item::Group(child) = item {
@@ -89,26 +143,46 @@ pub(crate) fn plan<'a>(cell: &'a Cell, group: &Group, ff: &'a FlipFlop) -> Resul
             cell.name
         )));
     }
-    if ff.clocked_on_also.is_some() || ff.clear.is_some() || ff.preset.is_some() {
+    if ff.clocked_on_also.is_some() {
         return Err(Error::Invalid(format!(
-            "expected a single-stage flip-flop without clear or preset in {}",
+            "unsupported clocked_on_also in {}",
             cell.name
         )));
     }
-    let (clock, edge) = match &ff.clocked_on {
-        Expr::Var(pin) => Some((pin.as_str(), Rise)),
-        Expr::Not(inner) => match &**inner {
-            Expr::Var(pin) => Some((pin.as_str(), Fall)),
-            _ => None,
-        },
-        _ => None,
-    }
-    .ok_or_else(|| {
+    let reset = match (&ff.clear, &ff.preset) {
+        (Some(_), Some(_)) => {
+            return Err(Error::Invalid(format!(
+                "expected at most one of clear and preset in {}",
+                cell.name
+            )));
+        }
+        (Some(expr), None) | (None, Some(expr)) => {
+            let attribute = if ff.clear.is_some() {
+                "clear"
+            } else {
+                "preset"
+            };
+            let (pin, inverted) = named_pin(expr).ok_or_else(|| {
+                Error::Invalid(format!(
+                    "expected {attribute} of {} to name one pin",
+                    cell.name
+                ))
+            })?;
+            Some(ResetPin {
+                pin,
+                active_high: !inverted,
+                state_high: ff.preset.is_some(),
+            })
+        }
+        (None, None) => None,
+    };
+    let (clock, inverted) = named_pin(&ff.clocked_on).ok_or_else(|| {
         Error::Invalid(format!(
             "expected clocked_on of {} to name one clock pin",
             cell.name
         ))
     })?;
+    let edge = if inverted { Fall } else { Rise };
     let Expr::Var(data) = &ff.next_state else {
         return Err(Error::Invalid(format!(
             "expected next_state of {} to name one data pin",
@@ -126,15 +200,23 @@ pub(crate) fn plan<'a>(cell: &'a Cell, group: &Group, ff: &'a FlipFlop) -> Resul
             _ => return Err(Error::Invalid(format!("unsupported pin {}", pin.name))),
         }
     }
-    if inputs.len() != 2
+    if inputs.len() != 2 + usize::from(reset.is_some())
         || !inputs.contains(&clock)
         || !inputs.contains(&data)
         || clock == data
+        || reset.as_ref().is_some_and(|reset| {
+            !inputs.contains(&reset.pin) || reset.pin == clock || reset.pin == data
+        })
         || outputs.is_empty()
         || cell.pins.iter().any(|pin| !pin.timing.is_empty())
     {
         return Err(Error::Invalid(format!(
-            "expected a table-free skeleton of a flip-flop with one clock and one data input for {}",
+            "expected a table-free skeleton of a flip-flop with one clock and one data input{} for {}",
+            if reset.is_some() {
+                " and its clear or preset pin"
+            } else {
+                ""
+            },
             cell.name
         )));
     }
@@ -165,6 +247,7 @@ pub(crate) fn plan<'a>(cell: &'a Cell, group: &Group, ff: &'a FlipFlop) -> Resul
         clock,
         edge,
         data,
+        reset,
         outputs,
     })
 }
@@ -189,6 +272,25 @@ struct Bench<'a> {
     clock_ramp_ps: f64,
     data_ramp_ps: f64,
     load_ff: f64,
+    /// The reset pin and the full duration of its release ramp, which only
+    /// a capture that releases the pin reads.
+    reset: Option<(&'a ResetPin<'a>, f64)>,
+}
+
+/// What a capture tries at its measured clock edge.
+#[derive(Clone, Copy, PartialEq)]
+enum Trial {
+    /// The data settled on both sides of the edge and the reset pin inactive.
+    Settled,
+    /// The reset pin released a settled margin before the edge: the
+    /// reference of recovery.
+    Released,
+    /// The reset pin asserted throughout: the reference of removal.
+    Asserted,
+    /// A trial of one check at a margin from the edge. The constrained
+    /// transition of the data, or the release of the reset pin, comes before
+    /// the edge for setup and recovery and after it for hold and removal.
+    Search(Check, f64),
 }
 
 impl Bench<'_> {
@@ -197,7 +299,7 @@ impl Bench<'_> {
         job: &Job<'_>,
         output_edge: Transition,
         data_high: bool,
-        trial: Option<(Check, f64)>,
+        trial: Trial,
     ) -> Result<Capture<'_>, Error> {
         let t = job.thresholds;
         let volts = |percent: f64| percent * job.sweep.corner.voltage / 100.0;
@@ -207,7 +309,12 @@ impl Bench<'_> {
         // trailing ramp and the next leading ramp between crossings. Only
         // the constrained crossing moves between the reference and a trial.
         let settings = &job.sweep.setup_hold;
-        let clearance = 2.0 * self.clock_ramp_ps.max(self.data_ramp_ps);
+        let release_ramp_ps = self.reset.map_or(0.0, |(_, ramp_ps)| ramp_ps);
+        let clearance = 2.0
+            * self
+                .clock_ramp_ps
+                .max(self.data_ramp_ps)
+                .max(release_ramp_ps);
         let settled = settings
             .settled_ps
             .max(settings.limits.limit_ps + clearance);
@@ -216,15 +323,44 @@ impl Bench<'_> {
         let returned = init + spacing;
         let measured = returned + spacing + settled;
         let (before, after) = match trial {
-            Some((Check::Setup, margin)) => (margin, settled),
-            Some((Check::Hold, margin)) => (settled, margin),
-            None => (settled, settled),
+            Trial::Search(Check::Setup, margin) => (margin, settled),
+            Trial::Search(Check::Hold, margin) => (settled, margin),
+            _ => (settled, settled),
+        };
+        // The reset pin releases at the settled margin in the reference of
+        // recovery, as the data moves at it in the reference of setup.
+        let release_at_ps = match trial {
+            Trial::Released => Some(measured - settled),
+            Trial::Search(Check::Recovery, margin) => Some(measured - margin),
+            Trial::Search(Check::Removal, margin) => Some(measured + margin),
+            _ => None,
         };
         if !(measured + settled + clearance).is_finite() {
             return Err(Error::Invalid(
                 "capture timeline exceeds finite time".into(),
             ));
         }
+        let reset = self.reset.map(|(reset, _)| {
+            let ResetPin {
+                pin, active_high, ..
+            } = reset;
+            match release_at_ps {
+                Some(release_at_ps) => Reset::Released {
+                    pin,
+                    active_high: *active_high,
+                    release_at_ps,
+                    ramp_ps: release_ramp_ps,
+                },
+                None if trial == Trial::Asserted => Reset::Asserted {
+                    pin,
+                    active_high: *active_high,
+                },
+                None => Reset::Inactive {
+                    pin,
+                    active_high: *active_high,
+                },
+            }
+        });
         Ok(Capture {
             clock: self.clock,
             data: self.data,
@@ -233,9 +369,14 @@ impl Bench<'_> {
             output_edge,
             clock_at_ps: [init, returned, measured],
             data_high,
-            data_at_ps: [measured - before, measured + after],
-            // No trial or reference moves a data edge past the settled
-            // margin, so all of them are judged at the same time.
+            // The data sits still wherever the reset pin has a part.
+            data_at_ps: if release_at_ps.is_some() || trial == Trial::Asserted {
+                None
+            } else {
+                Some([measured - before, measured + after])
+            },
+            // No trial or reference moves a data edge or a release past the
+            // settled margin, so all of them are judged at the same time.
             horizon_ps: measured + settled + self.data_ramp_ps,
             clock_ramp_ps: self.clock_ramp_ps,
             data_ramp_ps: self.data_ramp_ps,
@@ -249,6 +390,7 @@ impl Bench<'_> {
             }),
             slew_from_v: volts(slew_from),
             slew_to_v: volts(slew_to),
+            reset,
         })
     }
 }
@@ -285,6 +427,12 @@ fn captured_ok(outcome: &Outcome, output_edge: Transition, voltage: f64) -> bool
     (outcome.final_v - rail).abs() <= CAPTURE_TOLERANCE * voltage
 }
 
+/// Whether the output stayed where it was, at the rail the capture's edge
+/// leaves: the reset state in a removal trial, whose edge did not capture.
+fn kept(outcome: &Outcome, output_edge: Transition, voltage: f64) -> bool {
+    captured_ok(outcome, other(output_edge), voltage)
+}
+
 /// Whether a trial passes the criterion against the settled delay.
 fn passes(
     outcome: &Outcome,
@@ -297,6 +445,88 @@ fn passes(
         && outcome
             .delay_ps
             .is_some_and(|delay| delay <= settled_delay_ps + degradation * settled_delay_ps.abs())
+}
+
+/// The searches of one constraint table point: what stays the same across
+/// its captures, and the slews and edges its report names.
+struct Point<'a> {
+    bench: Bench<'a>,
+    /// The pin whose table holds the point.
+    pin: &'a str,
+    /// The data or release edge whose table holds the point.
+    edge: Transition,
+    clock_slew_ps: f64,
+    data_slew_ps: f64,
+    /// The level the data holds or starts at.
+    data_high: bool,
+    /// The edge the output takes when the measured edge captures.
+    output_edge: Transition,
+}
+
+impl Point<'_> {
+    /// Run one capture of the point.
+    fn capture(&self, job: &Job<'_>, trial: Trial) -> Result<Outcome, Error> {
+        run(
+            job,
+            &self
+                .bench
+                .capture(job, self.output_edge, self.data_high, trial)?,
+        )
+    }
+
+    /// Bisect the margins of `check`, each judged by `verdict`, and record
+    /// the margin found and the runs it took with the reference.
+    fn search(
+        &self,
+        job: &Job<'_>,
+        check: Check,
+        verdict: impl Fn(&Outcome) -> bool,
+        report: &mut Report,
+    ) -> Result<f64, Error> {
+        let cell = job.cell;
+        let Self {
+            pin,
+            edge,
+            clock_slew_ps,
+            data_slew_ps,
+            ..
+        } = *self;
+        let trial = |margin| Ok(verdict(&self.capture(job, Trial::Search(check, margin))?));
+        let no_bracket = |missing| Error::NoBracket {
+            cell: cell.name.clone(),
+            pin: pin.to_string(),
+            check,
+            edge,
+            clock_slew_ps,
+            data_slew_ps,
+            missing,
+            limit_ps: job.sweep.setup_hold.limits.limit_ps,
+        };
+        let found = search::find(&job.sweep.setup_hold.limits, trial).map_err(|e| match e {
+            SearchError::InvalidLimits => Error::Invalid("constraint search".into()),
+            SearchError::Trial(e) => e,
+            SearchError::NoPass { .. } => no_bracket(Missing::Pass),
+            SearchError::NoFail { .. } => no_bracket(Missing::Fail),
+            e @ (SearchError::NotMonotone { .. } | SearchError::Unresolvable { .. }) => {
+                Error::Measurement(format!(
+                    "{}/{pin} {check} {}: {e}",
+                    cell.name,
+                    constraint_name(edge)
+                ))
+            }
+        })?;
+        report.searches.push(SearchReport {
+            cell: cell.name.clone(),
+            pin: pin.to_string(),
+            check,
+            edge,
+            clock_slew_ps,
+            data_slew_ps,
+            margin_ps: found.passing_ps,
+            runs: found.trials + 1,
+        });
+        Ok(found.passing_ps)
+    }
 }
 
 /// Write the tables of one flip-flop and record what its searches took.
@@ -312,6 +542,9 @@ pub(crate) fn characterize(
     let sweep = job.sweep;
     let settings = &sweep.setup_hold;
     let voltage = sweep.corner.voltage;
+    let t = job.thresholds;
+    // The reset pin rests at its inactive level wherever it has no part.
+    let inactive = flop.reset.as_ref().map(|reset| (reset, 0.0));
 
     // Clock-to-output tables. The data settles on both sides of the measured
     // edge and switches with the clock's slew.
@@ -326,13 +559,12 @@ pub(crate) fn characterize(
             values: Vec::new(),
         };
         for &clock_slew in sweep.slews_ps {
-            let clock_ramp_ps = job.thresholds.ramp_ps(clock_slew, flop.edge)?;
+            let clock_ramp_ps = t.ramp_ps(clock_slew, flop.edge)?;
             for &load_ff in sweep.loads_ff {
                 for output_edge in [Rise, Fall] {
                     let data_high = (output_edge == Fall) != inverting;
-                    let data_ramp_ps = job
-                        .thresholds
-                        .ramp_ps(clock_slew, if data_high { Fall } else { Rise })?;
+                    let data_ramp_ps =
+                        t.ramp_ps(clock_slew, if data_high { Fall } else { Rise })?;
                     let bench = Bench {
                         clock: flop.clock,
                         data: flop.data,
@@ -341,8 +573,9 @@ pub(crate) fn characterize(
                         clock_ramp_ps,
                         data_ramp_ps,
                         load_ff,
+                        reset: inactive,
                     };
-                    let capture = bench.capture(job, output_edge, data_high, None)?;
+                    let capture = bench.capture(job, output_edge, data_high, Trial::Settled)?;
                     let outcome = run(job, &capture)?;
                     if !captured_ok(&outcome, output_edge, voltage) {
                         return Err(Error::Measurement(format!(
@@ -358,7 +591,7 @@ pub(crate) fn characterize(
                             cell.name
                         )));
                     };
-                    let slew_ps = slew_ps / job.thresholds.slew.derate;
+                    let slew_ps = slew_ps / t.slew.derate;
                     if !delay_ps.is_finite() || !slew_ps.is_finite() || slew_ps <= 0.0 {
                         return Err(Error::Measurement(format!(
                             "{}/{output} {output_edge}: delay {delay_ps} ps, slew {slew_ps} ps",
@@ -393,6 +626,7 @@ pub(crate) fn characterize(
     // Setup and hold tables, searched over the first output at the smallest
     // load of the sweep.
     let (observed, inverting) = flop.outputs[0];
+    let load_ff = sweep.loads_ff[0];
     let mut constraints = Vec::new();
     for check in [Check::Setup, Check::Hold] {
         let (mut rise, mut fall) = (Vec::new(), Vec::new());
@@ -403,82 +637,56 @@ pub(crate) fn characterize(
             let data_high = match check {
                 Check::Setup => edge == Fall,
                 Check::Hold => edge == Rise,
+                _ => unreachable!("a data check"),
             };
-            let output_edge = captured(data_high, inverting);
             for &clock_slew in sweep.slews_ps {
-                let clock_ramp_ps = job.thresholds.ramp_ps(clock_slew, flop.edge)?;
+                let clock_ramp_ps = t.ramp_ps(clock_slew, flop.edge)?;
                 for &data_slew in sweep.slews_ps {
-                    let bench = Bench {
-                        clock: flop.clock,
-                        data: flop.data,
-                        output: observed,
-                        clock_edge: flop.edge,
-                        clock_ramp_ps,
-                        data_ramp_ps: job.thresholds.ramp_ps(data_slew, edge)?,
-                        load_ff: sweep.loads_ff[0],
+                    let point = Point {
+                        bench: Bench {
+                            clock: flop.clock,
+                            data: flop.data,
+                            output: observed,
+                            clock_edge: flop.edge,
+                            clock_ramp_ps,
+                            data_ramp_ps: t.ramp_ps(data_slew, edge)?,
+                            load_ff,
+                            reset: inactive,
+                        },
+                        pin: flop.data,
+                        edge,
+                        clock_slew_ps: clock_slew,
+                        data_slew_ps: data_slew,
+                        data_high,
+                        output_edge: captured(data_high, inverting),
                     };
-                    let reference = run(job, &bench.capture(job, output_edge, data_high, None)?)?;
+                    let reference = point.capture(job, Trial::Settled)?;
                     let settled_delay_ps = match reference.delay_ps {
-                        Some(delay) if captured_ok(&reference, output_edge, voltage) => delay,
+                        Some(delay) if captured_ok(&reference, point.output_edge, voltage) => delay,
                         _ => {
                             return Err(Error::Measurement(format!(
-                                "{}/{observed} {output_edge}: the {} {} capture with the \
-                                 data settled did not take",
+                                "{}/{observed} {}: the {check} {} capture with the data settled \
+                                 did not take",
                                 cell.name,
-                                check,
+                                point.output_edge,
                                 constraint_name(edge)
                             )));
                         }
                     };
-                    let trial = |margin| {
-                        let capture =
-                            bench.capture(job, output_edge, data_high, Some((check, margin)))?;
-                        let outcome = run(job, &capture)?;
-                        Ok(passes(
-                            &outcome,
-                            output_edge,
-                            settled_delay_ps,
-                            settings.degradation,
-                            voltage,
-                        ))
-                    };
-                    let no_bracket = |missing| Error::NoBracket {
-                        cell: cell.name.clone(),
-                        pin: flop.data.to_string(),
+                    values.push(point.search(
+                        job,
                         check,
-                        edge,
-                        clock_slew_ps: clock_slew,
-                        data_slew_ps: data_slew,
-                        missing,
-                        limit_ps: settings.limits.limit_ps,
-                    };
-                    let found =
-                        search::find(&settings.limits, trial).map_err(|e| match e {
-                            SearchError::InvalidLimits => {
-                                Error::Invalid("setup and hold search".into())
-                            }
-                            SearchError::Trial(e) => e,
-                            SearchError::NoPass { .. } => no_bracket(Missing::Pass),
-                            SearchError::NoFail { .. } => no_bracket(Missing::Fail),
-                            e @ (SearchError::NotMonotone { .. }
-                            | SearchError::Unresolvable { .. }) => Error::Measurement(format!(
-                                "{}/{observed} {check} {}: {}",
-                                cell.name,
-                                constraint_name(edge),
-                                e
-                            )),
-                        })?;
-                    values.push(found.passing_ps);
-                    report.searches.push(SearchReport {
-                        cell: cell.name.clone(),
-                        pin: flop.data.to_string(),
-                        check,
-                        edge,
-                        clock_slew_ps: clock_slew,
-                        data_slew_ps: data_slew,
-                        margin_ps: found.passing_ps,
-                        runs: found.trials + 1,
-                    });
+                        |outcome| {
+                            passes(
+                                outcome,
+                                point.output_edge,
+                                settled_delay_ps,
+                                settings.degradation,
+                                voltage,
+                            )
+                        },
+                        report,
+                    )?);
                 }
             }
         }
@@ -486,10 +694,113 @@ pub(crate) fn characterize(
             pin: flop.data,
             related: flop.clock,
             timing_type: check_type(check, flop.edge),
-            rise,
-            fall,
+            rise: Some(rise),
+            fall: Some(fall),
         });
     }
+
+    // Recovery and removal tables of the reset pin, over the clock slews
+    // and its release slews: the table of its release edge alone.
+    if let Some(reset) = &flop.reset {
+        let edge = reset.release_edge();
+        // The data sits at the value opposite to the reset state, so that
+        // a capture shows and a reset holds. The output goes from the reset
+        // state to the data, as a settled capture whose data starts at the
+        // reset state would take it.
+        let data_high = !reset.state_high;
+        let output_edge = captured(!data_high, inverting);
+        for check in [Check::Recovery, Check::Removal] {
+            let mut values = Vec::new();
+            for &clock_slew in sweep.slews_ps {
+                let clock_ramp_ps = t.ramp_ps(clock_slew, flop.edge)?;
+                for &release_slew in sweep.slews_ps {
+                    let release_ramp_ps = t.ramp_ps(release_slew, edge)?;
+                    let point = Point {
+                        bench: Bench {
+                            clock: flop.clock,
+                            data: flop.data,
+                            output: observed,
+                            clock_edge: flop.edge,
+                            clock_ramp_ps,
+                            data_ramp_ps: release_ramp_ps,
+                            load_ff,
+                            reset: Some((reset, release_ramp_ps)),
+                        },
+                        pin: reset.pin,
+                        edge,
+                        clock_slew_ps: clock_slew,
+                        data_slew_ps: release_slew,
+                        data_high,
+                        output_edge,
+                    };
+                    let found = match check {
+                        Check::Recovery => {
+                            // The reference released the reset a settled
+                            // margin before the edge and captured. The
+                            // charge of that release is the pin's load.
+                            let reference = point.capture(job, Trial::Released)?;
+                            if !captured_ok(&reference, output_edge, voltage) {
+                                return Err(Error::Measurement(format!(
+                                    "{cell}/{observed} {output_edge}: the capture with the reset \
+                                     released did not take",
+                                    cell = cell.name
+                                )));
+                            }
+                            let charge = reference.reset_charge_fc;
+                            let cap = charge.abs() / voltage;
+                            if !cap.is_finite() {
+                                return Err(Error::Measurement(format!(
+                                    "{}/{}: input charge {charge} fC",
+                                    cell.name, reset.pin
+                                )));
+                            }
+                            let max: &mut f64 = caps.entry(reset.pin).or_insert(cap);
+                            *max = max.max(cap);
+                            point.search(
+                                job,
+                                check,
+                                |outcome| captured_ok(outcome, output_edge, voltage),
+                                report,
+                            )?
+                        }
+                        Check::Removal => {
+                            // With the reset asserted throughout, the
+                            // output holds the reset level through the edge.
+                            let reference = point.capture(job, Trial::Asserted)?;
+                            if !kept(&reference, output_edge, voltage) {
+                                return Err(Error::Measurement(format!(
+                                    "{}/{observed} {output_edge}: the output did not hold the \
+                                     reset level with {} asserted",
+                                    cell.name, reset.pin
+                                )));
+                            }
+                            point.search(
+                                job,
+                                check,
+                                |outcome| kept(outcome, output_edge, voltage),
+                                report,
+                            )?
+                        }
+                        _ => unreachable!("a reset check"),
+                    };
+                    values.push(found);
+                }
+            }
+            // The table of the release edge alone.
+            let (rise, fall) = match edge {
+                Rise => (Some(values), None),
+                Fall => (None, Some(values)),
+            };
+            constraints.push(Constraint {
+                pin: reset.pin,
+                related: flop.clock,
+                timing_type: check_type(check, flop.edge),
+                rise,
+                fall,
+            });
+        }
+    }
+
     write::cell(
         text,
         cell,
@@ -517,6 +828,7 @@ mod tests {
             final_v: 1.2,
             clock_charge_fc: 0.0,
             data_charge_fc: 0.0,
+            reset_charge_fc: 0.0,
         };
         for delay in [-20.1, -20.0, -19.0] {
             assert!(passes(&capture(delay), Rise, -20.0, 0.05, 1.2), "{delay}");

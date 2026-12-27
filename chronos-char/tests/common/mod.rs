@@ -1,9 +1,11 @@
 //! Shared by the sequential tests: link a two-flip-flop pipeline against a
-//! characterized library and read its checks back with `chronos::sta`.
+//! characterized library and read its checks back with `chronos::sta`, and
+//! time a flip-flop with an asynchronous reset pin the same way. Each test
+//! binary compiles the module and calls the helpers it needs.
 
 use chronos::liberty::{Library, Table, TimingType};
-use chronos::sta::Transition;
-use chronos::{netlist, sdc, sta};
+use chronos::sta::{self, Adjustment, Analysis, Transition};
+use chronos::{netlist, sdc};
 
 /// The value of a 2D constraint table at a clock slew and a data slew.
 pub fn constraint(table: &Option<Table>, clock_slew: f64, data_slew: f64) -> f64 {
@@ -16,6 +18,7 @@ pub fn constraint(table: &Option<Table>, clock_slew: f64, data_slew: f64) -> f64
 /// Time `cell` as a two-stage pipeline `din -> ff1 -> ff2 -> dout` on one
 /// ideal clock, and check that every setup and hold value `chronos::sta`
 /// reports is the one in the library at the slews of its data and clock.
+#[allow(dead_code)]
 pub fn pipeline(lib: &Library, cell: &str, rising: bool) {
     let source = format!(
         "module pipe (clk, din, dout);
@@ -110,5 +113,100 @@ pub fn pipeline(lib: &Library, cell: &str, rising: bool) {
             assert!(annotated.arcs.iter().any(|arc| arc.rise.max.is_some()));
             assert!(annotated.arcs.iter().any(|arc| arc.fall.max.is_some()));
         }
+    }
+}
+
+/// Time one `cell` whose clock captures on a rising edge when `rising` and
+/// a falling one otherwise, with its asynchronous reset pin `pin` on the
+/// input port `rst`, on one ideal clock. Check that `chronos::sta` reports
+/// a recovery check under `Max` and a removal check under `Min` at that
+/// pin, each with the one adjustment of its kind, equal to the value the
+/// check's table of the release edge `release` holds at the slews of the
+/// release and of the clock.
+#[allow(dead_code)]
+pub fn reset_checks(lib: &Library, cell: &str, pin: &str, rising: bool, release: Transition) {
+    let source = format!(
+        "module top (clk, rst, din, dout);
+         input clk, rst, din;
+         output dout;
+         {cell} ff1 (.CK(clk), .D(din), .{pin}(rst), .Q(dout));
+         endmodule"
+    );
+    let design = netlist::parse(&source).unwrap();
+    let netlist = netlist::link(&design.modules[0], lib).unwrap();
+    let constraints = sdc::parse(
+        "create_clock -name clk -period 1000 [get_ports clk]
+         set_input_transition 20 [get_ports clk]
+         set_input_transition 10 [get_ports rst]
+         set_input_delay 0 -clock clk [get_ports rst]
+         set_input_delay 0 -clock clk [get_ports din]
+         set_input_transition 10 [get_ports din]
+         set_load -pin_load 4 [get_ports dout]
+         set_output_delay 0 -clock clk [get_ports dout]",
+        &netlist,
+        lib,
+    )
+    .unwrap();
+    let timing = sta::TimingConstraints::try_from(&constraints).unwrap();
+    let result = sta::analyze(&netlist, &timing).unwrap();
+    let reset = lib
+        .cell(cell)
+        .expect("the cell")
+        .pin(pin)
+        .expect("the reset pin");
+    let kinds = if rising {
+        (TimingType::RecoveryRising, TimingType::RemovalRising)
+    } else {
+        (TimingType::RecoveryFalling, TimingType::RemovalFalling)
+    };
+    for (analysis, kind, adjustment) in [
+        (Analysis::Max, kinds.0, Adjustment::Recovery(0.0)),
+        (Analysis::Min, kinds.1, Adjustment::Removal(0.0)),
+    ] {
+        let check = reset
+            .timing
+            .iter()
+            .find(|arc| arc.timing_type == Some(kind))
+            .unwrap_or_else(|| panic!("the {kind:?} check of {cell}/{pin}"));
+        assert_eq!(check.related_pin.as_deref(), Some("CK"));
+        let endpoint = format!("ff1/{pin}");
+        let path = result
+            .paths
+            .iter()
+            .find(|p| p.endpoint == endpoint && p.analysis == analysis && p.startpoint == "rst")
+            .unwrap_or_else(|| {
+                panic!(
+                    "no {analysis:?} path from rst to {endpoint}: {:?}",
+                    result
+                        .paths
+                        .iter()
+                        .map(|p| (&p.startpoint, &p.endpoint, p.analysis))
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(path.points.last().unwrap().transition, release);
+        let release_slew = path.points.last().unwrap().slew;
+        let clock_slew = path.capture_points.last().unwrap().slew;
+        let table = match release {
+            Transition::Rise => &check.rise_constraint,
+            Transition::Fall => &check.fall_constraint,
+        };
+        let expected = constraint(table, clock_slew, release_slew);
+        let [found] = path.adjustments.as_slice() else {
+            panic!("one adjustment, not {}", path.adjustments.len())
+        };
+        assert_eq!(
+            std::mem::discriminant(found),
+            std::mem::discriminant(&adjustment),
+            "{cell}/{pin} {kind:?}"
+        );
+        let value = match found {
+            Adjustment::Recovery(v) | Adjustment::Removal(v) => *v,
+            _ => unreachable!(),
+        };
+        assert!(
+            (value - expected).abs() < 1e-9,
+            "{cell}/{pin} {kind:?} at slews {clock_slew}/{release_slew}: {value} vs {expected} ps"
+        );
     }
 }
