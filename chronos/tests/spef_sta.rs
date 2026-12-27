@@ -1930,3 +1930,50 @@ fn pi_reduction_preserves_a_finite_resistance_at_extreme_capacitances() {
         within(pi.far_ff, cap, 1e-12);
     }
 }
+
+#[test]
+fn a_negative_effective_transition_leaves_the_net_at_its_total() {
+    use chronos::liberty::{Table, Variable};
+    use chronos::nldm::Table1d;
+
+    // The inverter's transition table starts at 2 fF. Behind 5 kΩ the root
+    // of the 1 kΩ step driver jumps to 5/6 of the swing, so it takes no time
+    // from 20% to 80%, and the table extrapolated to no load gives -3 ps.
+    let mut library = step_driver(true);
+    let arc = &mut library.cells[0].pins[1].timing[0];
+    arc.rise_transition = Some(Table::One {
+        variable_1: Variable::TotalOutputNetCapacitance,
+        table: Table1d::new(vec![2.0, 8.0], vec![1.0, 13.0]).unwrap(),
+    });
+    arc.fall_transition = arc.rise_transition.clone();
+
+    let netlist = design(
+        &CHAIN.replace("INV u2 (.A(n), .ZN(b))", "BUF u2 (.A(n), .Z(b))"),
+        &library,
+    );
+    let mut constraints = combinational(&["a"], &["b"]);
+    constraints.clocks.get_mut("vclk").unwrap().period = 55.0;
+    let spef = parasitics(
+        "*D_NET n 3\n*CONN\n*I u1:ZN O\n*I u2:A I\n*CAP\n1 u2:A 3\n*RES\n1 u1:ZN u2:A 5\n*END\n",
+    );
+    let shielded = effective_capacitance(&library, &netlist, &constraints, &spef);
+
+    // Both tables are read at the 5 fF of the net: 5 ln 2 ps of delay and
+    // 7 ps of transition. The wire adds 25 ps, and the buffer takes
+    // 15.8 + 0.3 * 7 ps, past the 50 ps the output requires.
+    let to_b = path(&shielded, "b", Analysis::Max);
+    let driver = point(to_b, "u1/ZN");
+    near(driver.delay, 5.0 * LN_2);
+    near(driver.slew, 7.0);
+    near(point(to_b, "u2/A").slew, 7.0);
+    near(to_b.slack, 50.0 - (10.0 + 5.0 * LN_2 + 25.0 + 17.9));
+
+    let options = AnalysisOptions {
+        wire_model: WireModel::Elmore,
+        slew_thresholds: library.slew_thresholds,
+        ..AnalysisOptions::default()
+    };
+    let elmore = analyze_with_options(&netlist, &constraints, Some(&spef), &options).unwrap();
+    assert_eq!(shielded.paths, elmore.paths);
+    assert_eq!(shielded.annotations, elmore.annotations);
+}

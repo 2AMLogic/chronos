@@ -2639,7 +2639,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 // analysis never read it and there is no delay to state.
                 Err(_) => return Ok(None),
             };
-            let loads = self.arc_loads(e, table, source.slew, to);
+            let loads = self.arc_loads(e, arc, table, source.slew, to);
             eval(table, source.slew, loads.delay_ff)
         } else {
             self.physical_timing(e, source.slew, to)?.0
@@ -3363,7 +3363,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             }
             EdgeKind::Arc { arc, .. } => {
                 let table = self.table(edge.to, arc, to, false)?;
-                let loads = self.arc_loads(e, table, slew, to);
+                let loads = self.arc_loads(e, arc, table, slew, to);
                 let delay = eval(table, slew, loads.delay_ff);
                 let slew = eval(self.table(edge.to, arc, to, true)?, slew, loads.slew_ff);
                 Ok((delay, slew))
@@ -3376,15 +3376,38 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// slew `slew`: the total capacitance of the net bit it drives, or under
     /// [`WireModel::EffectiveCapacitance`] the effective capacitances of an
     /// annotated net bit with a driver, between the thresholds of the library.
-    fn arc_loads(&self, e: EdgeId, table: &'lib Table, slew: f64, to: Transition) -> ceff::Loads {
+    /// Where the transition table of the arc gives a negative or non-finite
+    /// transition at its effective capacitance, both are the total.
+    fn arc_loads(
+        &self,
+        e: EdgeId,
+        arc: &'lib TimingArc,
+        table: &'lib Table,
+        slew: f64,
+        to: Transition,
+    ) -> ceff::Loads {
         let total = self.load(self.graph.edges[e.0].to);
         let Some(pi) = self.pi_of(self.graph.edges[e.0].to) else {
             return ceff::Loads::lumped(total);
         };
-        ceff::loads(pi, self.slews.levels(to), |load| {
+        let loads = ceff::loads(pi, self.slews.levels(to), |load| {
             // At the 50% delay threshold, dt/dC = Rd ln 2.
             load_slope(table, slew, load) / std::f64::consts::LN_2
-        })
+        });
+        // The effective capacitance can lie below the load axis, where the
+        // table is extrapolated, and no arc can be timed behind a negative
+        // transition. An ideal clock may have no transition table to check.
+        let unusable = self
+            .table(self.graph.edges[e.0].to, arc, to, true)
+            .is_ok_and(|transition| {
+                let out = eval(transition, slew, loads.slew_ff);
+                !(out.is_finite() && out >= 0.0)
+            });
+        if unusable {
+            ceff::Loads::lumped(total)
+        } else {
+            loads
+        }
     }
 
     /// Under [`WireModel::EffectiveCapacitance`], the pi model of the

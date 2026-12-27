@@ -75,10 +75,12 @@
 //! capacitance**, as under [`WireModel::Elmore`](super::WireModel::Elmore):
 //! when `Rd` is not a positive finite number, a delay table that does not
 //! rise with its load or has no load axis; when a crossing or a slope is not
-//! finite; and when [`MAX_ROUNDS`] pass without convergence. The analysis
-//! states the total capacitance of every net in either case
+//! finite; when [`MAX_ROUNDS`] pass without convergence; and when the
+//! transition table, extrapolated to the effective capacitance for the
+//! transition, gives a negative or non-finite transition. The analysis
+//! states the total capacitance of every net in every case
 //! ([`TimingResult::loads`](super::TimingResult::loads)), and nothing tells
-//! the two apart.
+//! a fallback apart from a converged load.
 
 use crate::spef::PiModel;
 
