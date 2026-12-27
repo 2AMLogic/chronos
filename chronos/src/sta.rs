@@ -27,7 +27,7 @@
 //!   records, the capacitance of the pins that load it and the pin load of
 //!   an output port it reaches. A delay arc reads its tables at that load,
 //!   as it does at a lumped one: the resistance of the wire hides none of it
-//!   from the driver.
+//!   from the driver, except under [`WireModel::EffectiveCapacitance`].
 //! * The wire from the driver to a load delays the edge, after the
 //!   [`WireModel`] of the analysis, which
 //!   [`analyze_with_options`] states and the other entry points leave at its
@@ -50,6 +50,16 @@
 //!     load ([`TreeDelay::ramp_response`](crate::spef::TreeDelay::ramp_response)).
 //!     The slew at a driver is the worst of its edge and analysis, as a delay
 //!     arc reads it, not necessarily that of the path that gave the arrival.
+//!   * [`WireModel::EffectiveCapacitance`] as under [`WireModel::Elmore`],
+//!     and the driver's tables are read at an effective capacitance: the net
+//!     is reduced to the pi model of its driving-point admittance
+//!     ([`Net::driving_point_pi`](crate::spef::Net::driving_point_pi)), and
+//!     the delay and the transition table of each arc are read at the lumped
+//!     capacitance a driver with the slope of the delay table would see of
+//!     it, found by iteration and below the total for the delay. A net
+//!     without resistance gives the total, exactly. A driver whose table
+//!     gives the model no answer, or an iteration that does not settle, is
+//!     timed at the total.
 //! * An ideal clock ignores the wire of its network, its delay and its
 //!   effect on the slew alike, as it ignores the delay of the cells in it. A
 //!   propagated clock is delayed and slowed down by the wires on the way to
@@ -59,6 +69,10 @@
 //! both a block and a wire capacitance in the constraints is refused, so
 //! that no wire is counted twice, and so is a block that does not fit the
 //! netlist: an [`AnnotationError`] names it.
+//!
+//! Whatever load the tables of a driver are read at, the result states the
+//! total capacitance of every net bit ([`TimingResult::loads`]) and every
+//! reported pin that drives one ([`PathPoint::cap`]).
 //!
 //! The connections of a block must be the terminals the netlist ties to the
 //! net bit, each once: its driver (if any) and its loads. Its resistors must
@@ -298,8 +312,9 @@ use crate::liberty::{
 };
 use crate::netlist::{NetId, Netlist, Terminal};
 use crate::sdc::Exception;
-use crate::spef::{combine_slews_ps, Spef};
+use crate::spef::{combine_slews_ps, PiModel, Spef};
 
+mod ceff;
 mod clock_paths;
 mod exceptions;
 mod from_sdc;
@@ -587,12 +602,14 @@ pub fn analyze_with_spef(
 /// [`DEFAULT_MAX_ARRIVALS_PER_VERTEX`](Self::DEFAULT_MAX_ARRIVALS_PER_VERTEX)
 /// arrivals under each analysis, which is what [`analyze`] and
 /// [`analyze_with_spef`] analyze with. A library that states other
-/// thresholds matters under [`WireModel::TwoMoment`] and
-/// [`WireModel::TwoMomentRamp`] alone.
+/// thresholds matters under [`WireModel::TwoMoment`],
+/// [`WireModel::TwoMomentRamp`] and [`WireModel::EffectiveCapacitance`]
+/// alone.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AnalysisOptions {
     /// How the wire of an annotated net bit delays an edge and changes its
-    /// slew.
+    /// slew, and under [`WireModel::EffectiveCapacitance`] the load its
+    /// driver reads its tables at.
     pub wire_model: WireModel,
     /// The thresholds between which the library measures a transition, and
     /// its slew derate:
@@ -1257,7 +1274,10 @@ impl MinMax {
 /// transition the analysis kept at the pin the arc starts from, for the
 /// input edge that gives the output, and at the load of the net the arc
 /// ends in. Under `Min` the tables are read at the transitions of the `Min`
-/// analysis, under `Max` at those of the `Max` analysis.
+/// analysis, under `Max` at those of the `Max` analysis. Under
+/// [`WireModel::EffectiveCapacitance`] the load of a net bit with extracted
+/// parasitics is the effective capacitance the forward sweep timed the arc
+/// at, so the two agree.
 ///
 /// * **One input edge per output edge.** A `positive_unate` or
 ///   `negative_unate` arc gives each output edge from one input edge alone,
@@ -1280,9 +1300,10 @@ impl MinMax {
 /// * **An ideal clock network** is stated with the table delays of its cells
 ///   and the wire delays of its nets, although the analysis lets the clock
 ///   through them unchanged. Each pin of such a network keeps the transition
-///   of the clock's source port, so the tables are read at that transition.
-///   An arc of the network without a delay table is left empty, since the
-///   analysis never reads it.
+///   of the clock's source port, so the tables are read at that transition,
+///   and, under [`WireModel::EffectiveCapacitance`], a cell at the effective
+///   load of its net like any other. An arc of the network without a delay
+///   table is left empty, since the analysis never reads it.
 ///
 /// # Wires
 ///
@@ -2094,6 +2115,10 @@ pub(crate) struct Analyzer<'a, 'lib> {
     /// what the wire model states of it; `None` along a delay arc and a net bit without
     /// parasitics. Empty without parasitics.
     wires: Vec<Option<Wire>>,
+    /// Under [`WireModel::EffectiveCapacitance`], the pi model of the
+    /// admittance each annotated net bit with a driver presents at its
+    /// driver; `None` elsewhere and under the other models. By [`NetId`].
+    pi: Vec<Option<PiModel>>,
     /// Puts the slew of each edge on the 10–90 % thresholds and back.
     slews: SlewScale,
     /// The most arrivals a vertex keeps under one analysis.
@@ -2129,6 +2154,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             spef,
             wire_model: options.wire_model,
             wires: Vec::new(),
+            pi: Vec::new(),
             slews: SlewScale::new(&options.slew_thresholds)?,
             max_arrivals_per_vertex: options.max_arrivals_per_vertex,
         })
@@ -2246,6 +2272,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 wire[net.0] = cap;
             }
             self.wires = annotation.wires;
+            self.pi = vec![None; self.netlist.nets.len()];
+            for (net, pi) in annotation.pi {
+                self.pi[net.0] = Some(pi);
+            }
         }
         self.find_loads(&wire)?;
         self.arrivals = Vec::new();
@@ -2579,6 +2609,12 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// `from` under `analysis`: the delay its table states, and the arrival
     /// that gives the pin. `None` when no arrival reaches the input edge, or
     /// when an ideal clock reaches the pin through an arc without a table.
+    ///
+    /// A pin that an edge is timed through gets the delay the forward sweep
+    /// gave it ([`Analyzer::physical_timing`]), so that a back-annotation and
+    /// a report agree under every wire model. An ideal clock skips the arc,
+    /// and states the delay of its table alone at the load the driver sees:
+    /// the sweep never reads the transition table, so none is needed.
     fn carried(
         &self,
         e: EdgeId,
@@ -2594,22 +2630,18 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             return Ok(None);
         };
         let ideal = self.ideal_edge(source.tag, edge);
-        let table = match self.table(edge.to, arc, to, false) {
-            Ok(table) => Some(table),
-            Err(error) => {
+        let delay = if ideal {
+            let table = match self.table(edge.to, arc, to, false) {
+                Ok(table) => table,
                 // An ideal clock reaches the pin without the table, so the
                 // analysis never read it and there is no delay to state.
-                if ideal {
-                    None
-                } else {
-                    return Err(error);
-                }
-            }
+                Err(_) => return Ok(None),
+            };
+            let loads = self.arc_loads(e, table, source.slew, to);
+            eval(table, source.slew, loads.delay_ff)
+        } else {
+            self.physical_timing(e, source.slew, to)?.0
         };
-        let Some(table) = table else {
-            return Ok(None);
-        };
-        let delay = eval(table, source.slew, self.load(edge.to));
         let time = if ideal {
             source.time
         } else {
@@ -3328,14 +3360,36 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 Ok((delay, out.unwrap_or(slew)))
             }
             EdgeKind::Arc { arc, .. } => {
-                let load = self.load(edge.to);
-                let lookup = |transition| {
-                    self.table(edge.to, arc, to, transition)
-                        .map(|table| eval(table, slew, load))
-                };
-                Ok((lookup(false)?, lookup(true)?))
+                let table = self.table(edge.to, arc, to, false)?;
+                let loads = self.arc_loads(e, table, slew, to);
+                let delay = eval(table, slew, loads.delay_ff);
+                let slew = eval(self.table(edge.to, arc, to, true)?, slew, loads.slew_ff);
+                Ok((delay, slew))
             }
         }
+    }
+
+    /// The loads in fF at which the tables of the delay arc on `e`, whose
+    /// delay table is `table`, are read for its `to` edge behind the input
+    /// slew `slew`: the total capacitance of the net bit it drives, or under
+    /// [`WireModel::EffectiveCapacitance`] the effective capacitances of an
+    /// annotated net bit with a driver, between the thresholds of the library.
+    fn arc_loads(&self, e: EdgeId, table: &'lib Table, slew: f64, to: Transition) -> ceff::Loads {
+        let total = self.load(self.graph.edges[e.0].to);
+        let Some(pi) = self.pi_of(self.graph.edges[e.0].to) else {
+            return ceff::Loads::lumped(total);
+        };
+        ceff::loads(pi, self.slews.levels(to), |load| {
+            load_slope(table, slew, load)
+        })
+    }
+
+    /// Under [`WireModel::EffectiveCapacitance`], the pi model of the
+    /// annotated net bit the vertex `v` drives, if it drives one.
+    fn pi_of(&self, v: VertexId) -> Option<&PiModel> {
+        self.driven[v.0]
+            .and_then(|net| self.pi.get(net.0))
+            .and_then(|pi| pi.as_ref())
     }
 
     /// Time of the active source edge in the waveform, if the path has one.
@@ -4159,6 +4213,53 @@ fn eval(table: &Table, slew: f64, load: f64) -> f64 {
     } else {
         table.eval(load, slew)
     }
+}
+
+/// How much `table` rises per fF of load at the input transition `slew` and
+/// the load `load`, in ps per fF: the slope of the interpolated table along
+/// the axis that is not the input transition, which is the load, as for
+/// [`eval`]. Between axis points it is the slope of the interpolated table,
+/// beyond them that of the nearest segment. A one-dimensional table has no
+/// slope here, whatever its axis holds.
+fn load_slope(table: &Table, slew: f64, load: f64) -> f64 {
+    let Some(axis2) = table.axis2() else {
+        return 0.0;
+    };
+    let (axis1, values) = (table.axis1(), table.values());
+    let at = |row: usize, col: usize| values[row * axis2.len() + col];
+    let transition_first = table.variable_1() == Variable::InputNetTransition;
+    let (transition_axis, load_axis) = if transition_first {
+        (axis1, axis2)
+    } else {
+        (axis2, axis1)
+    };
+    let at_load = segment(load_axis, load).0;
+    let (at_transition, across) = segment(transition_axis, slew);
+    let width = load_axis[at_load + 1] - load_axis[at_load];
+    // The slope along the load axis in the two rows, or columns, of the
+    // transition points that bracket the transition, and its value between
+    // them.
+    let slope = |at_transition: usize| {
+        if transition_first {
+            (at(at_transition, at_load + 1) - at(at_transition, at_load)) / width
+        } else {
+            (at(at_load + 1, at_transition) - at(at_load, at_transition)) / width
+        }
+    };
+    let (before, after) = (slope(at_transition), slope(at_transition + 1));
+    before + across * (after - before)
+}
+
+/// The segment of a strictly increasing `axis` that holds `x`: its index and
+/// the fraction of the way through it, beyond the axis as [`Table::eval`]
+/// extrapolates.
+fn segment(axis: &[f64], x: f64) -> (usize, f64) {
+    let last = axis.len() - 2;
+    let at = axis
+        .partition_point(|&point| point < x)
+        .saturating_sub(1)
+        .min(last);
+    (at, (x - axis[at]) / (axis[at + 1] - axis[at]))
 }
 
 /// The capacitance in fF an input pin loads its net with: `capacitance`, or

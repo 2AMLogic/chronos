@@ -2,11 +2,13 @@
 //! “The Transient Response of Damped Linear Networks with Particular Regard
 //! to Wideband Amplifiers”, J. Appl. Phys. 19, 55–63 (1948),
 //! doi:10.1063/1.1697872. The tree assembled here also carries the second
-//! moment behind [`Net::two_moment_delays_ps`].
+//! moment behind [`Net::two_moment_delays_ps`], and gives the moments of
+//! the admittance its root presents behind [`Net::driving_point_pi`].
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
+use super::moments::PiModel;
 use super::{Connection, ConnectionKind, Direction, NameDelimiters, Net};
 
 const OHM_FF_TO_PS: f64 = 1e-3;
@@ -325,6 +327,55 @@ impl<'a> Tree<'a> {
     /// Each load connection with the id of its node.
     pub(super) fn loads(&self) -> impl Iterator<Item = (&'a str, usize)> + '_ {
         self.loads.iter().map(|&(pin, id)| (pin.node.as_str(), id))
+    }
+
+    /// The pi model of the driving-point admittance at the root, from the
+    /// moments of the tree ([`Net::driving_point_pi`] states the model).
+    pub(super) fn driving_point_pi(&self) -> Result<PiModel, TreeError> {
+        let first = self.first_moments_ps()?;
+        let sqrt_second = self.sqrt_second_moments_ps(&first)?;
+        let overflow = || TreeError::MomentOverflow {
+            node: self.names[self.order[0].node].into(),
+        };
+        let (mut total, mut second, mut third) = (0.0, 0.0, 0.0);
+        for ((&cap, &m1), &sqrt_m2) in self.cap.iter().zip(&first).zip(&sqrt_second) {
+            total += cap;
+            second += cap * m1;
+            third += cap * sqrt_m2 * sqrt_m2;
+        }
+        if ![total, second, third].iter().all(|value| value.is_finite()) {
+            return Err(overflow());
+        }
+        let pi = if second == 0.0 || third == 0.0 {
+            PiModel {
+                near_ff: total,
+                ohms: 0.0,
+                far_ff: 0.0,
+            }
+        } else {
+            let far = second * second / third;
+            if far <= total {
+                PiModel {
+                    near_ff: total - far,
+                    ohms: 1e3 * third * third / (second * second * second),
+                    far_ff: far,
+                }
+            } else {
+                PiModel {
+                    near_ff: 0.0,
+                    ohms: 1e3 * second / (total * total),
+                    far_ff: total,
+                }
+            }
+        };
+        if [pi.near_ff, pi.ohms, pi.far_ff]
+            .iter()
+            .all(|value| value.is_finite())
+        {
+            Ok(pi)
+        } else {
+            Err(overflow())
+        }
     }
 }
 

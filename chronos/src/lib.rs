@@ -23,7 +23,10 @@
 //! and
 //! degrades the slew along a wire, putting the slews of the library, which it
 //! reads with [`liberty::SlewThresholds`], on the thresholds of the wire's
-//! step response and back.
+//! step response and back, and [`sta::WireModel::EffectiveCapacitance`]
+//! times the Elmore wire behind a driver that reads its tables at the
+//! effective capacitance of its net, from the pi model of the net's
+//! driving-point admittance ([`spef::Net::driving_point_pi`]).
 //! [`sdf`] writes the delays and the checks an analysis states as an SDF 3.0
 //! file, for back-annotation. The analysis also states the least slack over
 //! the timed paths through every pin, and [`pnr_guidance`] reads that into

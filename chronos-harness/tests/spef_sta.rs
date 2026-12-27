@@ -3,10 +3,12 @@
 //! `rc_pipeline` is analyzed with its SPEF file and checked against the
 //! loads, wire delays, arrivals and slacks its `README.md` derives by hand,
 //! and against its `golden.json`: once under the default wire model, whose
-//! derivation is the golden report, and once under the two-moment wire
-//! model, which degrades the slew along a wire. The fixtures that state
-//! `set_load` wire loads are analyzed once more with those loads turned into
-//! a SPEF file whose resistances are all zero, which must change nothing.
+//! derivation is the golden report, once under the two-moment wire model,
+//! which degrades the slew along a wire, and once under the
+//! effective-capacitance model, which loads each driver with less than its
+//! whole net. The fixtures that state `set_load` wire loads are analyzed once
+//! more with those loads turned into a SPEF file whose resistances are all
+//! zero, which must change nothing.
 //!
 //! The analysis is then compared with the OpenSTA oracle. No delay
 //! calculator of that program uses the wire model of `chronos::sta`, so the
@@ -95,6 +97,12 @@ fn points<'a>(path: &'a PathReport, pin: &'a str) -> impl Iterator<Item = &'a Pa
         .iter()
         .chain(&path.capture_points)
         .filter(move |point| point.pin == pin)
+}
+
+/// The points of the launch network of `path`, then those of its capture
+/// network.
+fn along(path: &PathReport) -> Vec<&PathPoint> {
+    path.points.iter().chain(&path.capture_points).collect()
 }
 
 /// The load in fF on the driver of each net of `rc_pipeline`, as its
@@ -313,6 +321,26 @@ fn a_spef_of_zero_resistances_equals_the_wire_loads_of_a_lumped_fixture() -> R<(
             assert_ne!(bare.annotations.cells, lumped.annotations.cells);
 
             let report = TimingReport::from_sta(&netlist.module, &extracted, &wired);
+            let differences = compare(&report, &golden(fixture)?, TOLERANCE);
+            assert!(differences.is_empty(), "{}: {differences}", fixture.name);
+
+            // The effective-capacitance model reads its tables at the total
+            // capacitance of a net without resistance, so it changes nothing
+            // either, the back-annotation included.
+            let options = sta::AnalysisOptions {
+                wire_model: sta::WireModel::EffectiveCapacitance,
+                slew_thresholds: library.slew_thresholds,
+                ..sta::AnalysisOptions::default()
+            };
+            let shielded =
+                sta::analyze_with_options(netlist, &extracted, Some(&parasitics), &options)?;
+            assert_eq!(shielded.paths, lumped.paths, "{}", fixture.name);
+            assert_eq!(
+                shielded.annotations.cells, lumped.annotations.cells,
+                "{}",
+                fixture.name
+            );
+            let report = TimingReport::from_sta(&netlist.module, &extracted, &shielded);
             let differences = compare(&report, &golden(fixture)?, TOLERANCE);
             assert!(differences.is_empty(), "{}: {differences}", fixture.name);
             Ok(())
@@ -1340,5 +1368,436 @@ fn ngspice_agrees_with_the_ramp_model_on_the_wires_of_rc_pipeline() -> R<()> {
             "{load}: the step response passes, {step_error:+.4}"
         );
     }
+    Ok(())
+}
+
+/// The analysis of `rc_pipeline` under `wire_model`, with the netlist it was
+/// made from, for a caller that names the instances of its annotations.
+fn rc_pipeline_netlist<T>(
+    wire_model: sta::WireModel,
+    with: impl FnOnce(&Netlist<'_>, &TimingResult, &TimingReport) -> T,
+) -> R<T> {
+    let library = design::library()?;
+    let options = sta::AnalysisOptions {
+        wire_model,
+        slew_thresholds: library.slew_thresholds,
+        ..sta::AnalysisOptions::default()
+    };
+    design::with_design(
+        &RC_PIPELINE,
+        &library,
+        RC_PIPELINE.sdc(),
+        |netlist, constraints| {
+            let result = design::analyze(netlist, &RC_PIPELINE, &constraints, &options)?;
+            let report = TimingReport::from_sta(&netlist.module, &constraints, &result);
+            Ok(with(netlist, &result, &report))
+        },
+    )
+}
+
+/// The delay in ps the back-annotation states for the arcs from the pin
+/// `from` to the pin `to` of `instance`, for the edge `edge` at `to` under
+/// `analysis`.
+#[track_caller]
+fn annotated(
+    netlist: &Netlist<'_>,
+    result: &TimingResult,
+    instance: &str,
+    from: &str,
+    to: &str,
+    edge: Transition,
+    analysis: Analysis,
+) -> f64 {
+    let (index, cell) = netlist
+        .instances
+        .iter()
+        .enumerate()
+        .find(|(_, found)| found.name == instance)
+        .unwrap_or_else(|| panic!("no instance {instance}"));
+    let pin = |name: &str| {
+        cell.pins
+            .iter()
+            .position(|connected| connected.pin.name == name)
+            .unwrap_or_else(|| panic!("no pin {name} of {instance}"))
+    };
+    let arcs = &result
+        .annotations
+        .cells
+        .iter()
+        .find(|cell| cell.instance == index)
+        .unwrap_or_else(|| panic!("{instance} is not annotated"))
+        .arcs;
+    let delays = arcs
+        .iter()
+        .find(|arc| arc.from == pin(from) && arc.to == pin(to))
+        .unwrap_or_else(|| panic!("no arc from {from} to {to} of {instance}"));
+    let delays = match edge {
+        Transition::Rise => delays.rise,
+        Transition::Fall => delays.fall,
+    };
+    match analysis {
+        Analysis::Min => delays.min,
+        Analysis::Max => delays.max,
+    }
+    .unwrap_or_else(|| panic!("no {edge} delay under {analysis}"))
+}
+
+/// The cell delay and the slew at the output of each driver of an annotated
+/// net of `rc_pipeline` under the effective-capacitance model, in ps, as its
+/// `README.md` derives them: the delay table at the effective capacitance
+/// for the delay and the transition table at that for the transition.
+const CEFF_DRIVERS: [(&str, Transition, f64, f64); 7] = [
+    ("ckbuf/Z", Transition::Rise, 20.6592, 18.1167),
+    ("ff1/Q", Transition::Rise, 31.2915, 19.01),
+    ("ff1/Q", Transition::Fall, 28.2915, 19.01),
+    ("u1/ZN", Transition::Rise, 27.8244, 16.7802),
+    ("u1/ZN", Transition::Fall, 20.8502, 16.3156),
+    // `dout` has no SPEF block: `ff2/Q` reads its tables at the lumped 12 fF.
+    ("ff2/Q", Transition::Rise, 37.635, 19.6233),
+    ("ff2/Q", Transition::Fall, 34.635, 19.6233),
+];
+
+#[test]
+fn rc_pipeline_under_the_effective_capacitance_model_matches_its_hand_derivation() -> R<()> {
+    rc_pipeline_netlist(
+        sta::WireModel::EffectiveCapacitance,
+        |netlist, result, report| -> R<()> {
+            report.validate()?;
+            assert_eq!(result.paths.len(), 8, "one path per endpoint and analysis");
+
+            // The loads are the totals, as under the Elmore model: the model
+            // moves no capacitance, it changes what the tables of a driver
+            // read. The wires delay by their Elmore delay and keep the slew.
+            let mut met = std::collections::BTreeSet::new();
+            for path in &report.paths {
+                for (pin, load) in LOADS {
+                    for point in points(path, pin) {
+                        let cap = point.cap_ff.expect("a driver states its load");
+                        assert!((cap - load).abs() <= TOLERANCE.ff, "{pin}: {cap} fF");
+                        met.insert(pin);
+                    }
+                }
+                for (pin, delay) in WIRE_DELAYS {
+                    for point in points(path, pin) {
+                        near(point.delay_ps, delay, pin);
+                        met.insert(pin);
+                    }
+                }
+                for points in [&path.points, &path.capture_points] {
+                    for pair in points.windows(2) {
+                        let (driver, receiver) = (&pair[0], &pair[1]);
+                        if receiver.cap_ff.is_none() {
+                            assert_eq!(receiver.slew_ps, driver.slew_ps, "{}", receiver.pin);
+                        }
+                    }
+                }
+            }
+            assert_eq!(met.len(), LOADS.len() + WIRE_DELAYS.len(), "{met:?}");
+
+            // The drivers, wherever a path meets them.
+            let mut driven = Vec::new();
+            for path in &report.paths {
+                for (pin, edge, delay, slew) in CEFF_DRIVERS {
+                    for point in points(path, pin) {
+                        if point.transition == edge {
+                            near(point.delay_ps, delay, pin);
+                            near(point.slew_ps.unwrap(), slew, pin);
+                            if !driven.contains(&(pin, edge)) {
+                                driven.push((pin, edge));
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(driven.len(), CEFF_DRIVERS.len(), "{driven:?}");
+
+            // The driver of the propagated clock switches sooner than into
+            // the 7.5 fF of its net as one lump, 24.5 ps, and is loaded with
+            // all of it on the report.
+            let setup = path(report, "ff2/D", Analysis::Max);
+            let buffer = points(setup, "ckbuf/Z").next().unwrap();
+            assert!(buffer.delay_ps < 24.5, "{}", buffer.delay_ps);
+            assert!((buffer.cap_ff.unwrap() - 7.5).abs() <= TOLERANCE.ff);
+            for (pin, transition, arrival) in [
+                ("clk", Transition::Rise, 0.0),
+                ("ckbuf/Z", Transition::Rise, 20.6592),
+                ("ff1/CK", Transition::Rise, 26.9092),
+                ("ff1/Q", Transition::Fall, 55.2008),
+                ("u1/A", Transition::Fall, 62.9508),
+                ("u1/ZN", Transition::Rise, 90.7751),
+                ("ff2/D", Transition::Rise, 98.2751),
+            ] {
+                let point = setup.points.iter().find(|point| point.pin == pin);
+                let point = point.unwrap_or_else(|| panic!("no point {pin}"));
+                assert_eq!(point.transition, transition, "{pin}");
+                near(point.arrival_ps, arrival, pin);
+            }
+            let captured = setup.capture_points.last().ok_or("a capture network")?;
+            assert_eq!(captured.pin, "ff2/CK");
+            near(captured.arrival_ps, 80.0 + 30.4092, "the capture edge");
+
+            // Arrival, required time and slack of every endpoint.
+            for (endpoint, analysis, arrival, required, slack) in [
+                ("dout", Analysis::Max, 68.0442, 75.0, 6.9558),
+                ("dout", Analysis::Min, 65.0442, -2.0, 67.0442),
+                ("tap", Analysis::Max, 69.9508, 75.0, 5.0492),
+                ("tap", Analysis::Min, 66.9508, -2.0, 68.9508),
+                ("ff1/D", Analysis::Max, 40.0, 93.9092, 53.9092),
+                ("ff1/D", Analysis::Min, 40.0, 31.9092, 8.0908),
+                ("ff2/D", Analysis::Max, 98.2751, 98.2142, -0.0609),
+                ("ff2/D", Analysis::Min, 94.301, 34.0408, 60.2602),
+            ] {
+                let path = path(report, endpoint, analysis);
+                near(path.arrival_ps, arrival, endpoint);
+                near(path.required_ps, required, endpoint);
+                near(path.slack_ps, slack, endpoint);
+            }
+            // ff2/D still fails setup, by a hair instead of 8.135 ps.
+            near(report.worst_negative_slack_ps, -0.0609, "WNS");
+            near(report.total_negative_slack_ps, -0.0609, "TNS");
+
+            // A back-annotation states the delay the forward sweep gave, for
+            // the driver of the clock and for a data driver alike, on every
+            // edge a path was timed on.
+            for (instance, from, to, pin, edge, analysis, endpoint) in [
+                (
+                    "ckbuf",
+                    "A",
+                    "Z",
+                    "ckbuf/Z",
+                    Transition::Rise,
+                    Analysis::Max,
+                    "dout",
+                ),
+                (
+                    "ckbuf",
+                    "A",
+                    "Z",
+                    "ckbuf/Z",
+                    Transition::Rise,
+                    Analysis::Min,
+                    "dout",
+                ),
+                (
+                    "ff1",
+                    "CK",
+                    "Q",
+                    "ff1/Q",
+                    Transition::Fall,
+                    Analysis::Max,
+                    "ff2/D",
+                ),
+                (
+                    "ff1",
+                    "CK",
+                    "Q",
+                    "ff1/Q",
+                    Transition::Rise,
+                    Analysis::Min,
+                    "ff2/D",
+                ),
+                (
+                    "u1",
+                    "A",
+                    "ZN",
+                    "u1/ZN",
+                    Transition::Rise,
+                    Analysis::Max,
+                    "ff2/D",
+                ),
+                (
+                    "u1",
+                    "A",
+                    "ZN",
+                    "u1/ZN",
+                    Transition::Fall,
+                    Analysis::Min,
+                    "ff2/D",
+                ),
+                (
+                    "ff2",
+                    "CK",
+                    "Q",
+                    "ff2/Q",
+                    Transition::Rise,
+                    Analysis::Max,
+                    "dout",
+                ),
+            ] {
+                let path = path(report, endpoint, analysis);
+                let point = points(path, pin)
+                    .find(|point| point.transition == edge)
+                    .unwrap_or_else(|| panic!("no {edge} at {pin}"));
+                let stated = annotated(netlist, result, instance, from, to, edge, analysis);
+                assert!(
+                    (stated - point.delay_ps).abs() <= 1e-9,
+                    "{instance}: {stated} annotated, {} propagated",
+                    point.delay_ps
+                );
+            }
+            Ok(())
+        },
+    )??;
+    Ok(())
+}
+
+/// Oracle `dmp_ceff_elmore`, the calculator the program uses when none is
+/// chosen (OpenSTA 3.1.0), less the effective-capacitance model, in ps.
+///
+/// The oracle switches `ckbuf/Z` after 23.2553 ps where the tables give
+/// 24.5 ps into the whole net; this model, whose source switches as a step,
+/// after 20.6592 ps. So the model is on the other side of the oracle from
+/// the Elmore model at every driver of an annotated net, and the oracle
+/// arrives 2.2867 to 8.511 ps after it. Its wires are the Elmore delays,
+/// 0.31 to 1.48 ps longer than the oracle's, and its slews at the five
+/// receivers are 1.44 to 6.44 ps below the oracle's, where the Elmore
+/// model's were 1.81 to 7.15 ps above them.
+const CEFF_RECORDED: [Recorded; 8] = [
+    ("dout", Analysis::Min, 2.9026, 0.0, 2.9026),
+    ("dout", Analysis::Max, 2.9026, 0.0, -2.9026),
+    ("ff1/D", Analysis::Min, 0.0, 2.2867, -2.2867),
+    ("ff1/D", Analysis::Max, 0.0, 2.2867, 2.2867),
+    ("ff2/D", Analysis::Min, 7.6119, 1.9141, 5.6978),
+    ("ff2/D", Analysis::Max, 8.511, 0.8128, -7.6982),
+    ("tap", Analysis::Min, 4.2843, 0.0, 4.2843),
+    ("tap", Analysis::Max, 4.2843, 0.0, -4.2843),
+];
+
+/// Oracle `lumped_cap` less the effective-capacitance model, in ps: the
+/// cell delays the shielding takes out, the Elmore wire delays it leaves in,
+/// and nothing else.
+const CEFF_AGAINST_LUMPED: [Recorded; 8] = [
+    ("dout", Analysis::Min, -6.0192, 0.0, -6.0192),
+    ("dout", Analysis::Max, -6.0192, 0.0, 6.0192),
+    ("ff1/D", Analysis::Min, 0.0, -2.4092, 2.4092),
+    ("ff1/D", Analysis::Max, 0.0, -2.4092, -2.4092),
+    ("ff2/D", Analysis::Min, -10.286, -5.9248, -4.3612),
+    ("ff2/D", Analysis::Max, -9.4301, -5.7542, 3.6759),
+    ("tap", Analysis::Min, -9.4258, 0.0, -9.4258),
+    ("tap", Analysis::Max, -9.4258, 0.0, 9.4258),
+];
+
+/// Oracle `dmp_ceff_elmore` less the model at each pin of the latest and of
+/// the earliest path to `ff2/D`, launch network first and capture network
+/// last: the pin and its edge, then the differences in arrival, in the delay
+/// that produced the edge, and in the slew.
+type PinRecorded = (&'static str, Transition, f64, f64, f64);
+
+const CEFF_PINS_MAX: [PinRecorded; 12] = [
+    ("clk", Transition::Rise, 0.0, 0.0, 0.0),
+    ("ckbuf/A", Transition::Rise, 0.0, 0.0, 0.0),
+    ("ckbuf/Z", Transition::Rise, 2.5961, 2.5961, -0.333),
+    ("ff1/CK", Transition::Rise, 2.2867, -0.3094, 1.4388),
+    ("ff1/Q", Transition::Fall, 5.7678, 3.4813, -0.5206),
+    ("u1/A", Transition::Fall, 5.2356, -0.5322, 2.7009),
+    ("u1/ZN", Transition::Rise, 9.0556, 3.8199, 0.3913),
+    ("ff2/D", Transition::Rise, 8.511, -0.5447, 3.1532),
+    ("clk", Transition::Rise, 0.0, 0.0, 0.0),
+    ("ckbuf/A", Transition::Rise, 0.0, 0.0, 0.0),
+    ("ckbuf/Z", Transition::Rise, 2.5961, 2.5961, -0.333),
+    ("ff2/CK", Transition::Rise, 1.6011, -0.995, 4.3382),
+];
+
+const CEFF_PINS_MIN: [PinRecorded; 12] = [
+    ("clk", Transition::Rise, 0.0, 0.0, 0.0),
+    ("ckbuf/A", Transition::Rise, 0.0, 0.0, 0.0),
+    ("ckbuf/Z", Transition::Rise, 2.5961, 2.5961, -0.333),
+    ("ff1/CK", Transition::Rise, 2.2867, -0.3094, 1.4388),
+    ("ff1/Q", Transition::Rise, 5.7679, 3.4813, -0.5206),
+    ("u1/A", Transition::Rise, 5.2356, -0.5322, 2.7009),
+    ("u1/ZN", Transition::Fall, 8.1426, 2.9069, 0.675),
+    ("ff2/D", Transition::Fall, 7.6119, -0.5307, 3.1297),
+    ("clk", Transition::Rise, 0.0, 0.0, 0.0),
+    ("ckbuf/A", Transition::Rise, 0.0, 0.0, 0.0),
+    ("ckbuf/Z", Transition::Rise, 2.5961, 2.5961, -0.333),
+    ("ff2/CK", Transition::Rise, 1.6011, -0.995, 4.3382),
+];
+
+#[test]
+fn the_effective_capacitance_model_differs_from_both_oracle_reports_by_the_recorded_amounts(
+) -> R<()> {
+    // Reproduce with `cargo test --locked -p chronos-harness --test spef_sta`.
+    let (result, native) = rc_pipeline_with(sta::WireModel::EffectiveCapacitance)?;
+    assert!(result.annotations.wires.len() >= 3);
+    for (calculator, recorded) in [
+        ("dmp_ceff_elmore", &CEFF_RECORDED),
+        ("lumped_cap", &CEFF_AGAINST_LUMPED),
+    ] {
+        let oracle = oracle(calculator)?;
+        let actual = differences(&native, &oracle);
+        assert_eq!(actual.len(), recorded.len(), "{calculator}");
+        for ((endpoint, analysis, arrival, required, slack), &(at, under, a, r, s)) in
+            actual.iter().zip(recorded.iter())
+        {
+            assert_eq!((*endpoint, *analysis), (at, under), "{calculator}");
+            let what = format!("{calculator}: {endpoint} {analysis}");
+            near(*arrival, a, &what);
+            near(*required, r, &what);
+            near(*slack, s, &what);
+        }
+        // The same pins, on the same edges, with the same loads and fanouts:
+        // nothing keeps a pin-level comparison from being made.
+        for (ours, theirs) in native.paths.iter().zip(&oracle.paths) {
+            assert_eq!(ours.endpoint, theirs.endpoint, "{calculator}");
+            let what = format!("{calculator}: {}", ours.endpoint);
+            assert_eq!(
+                ours.points.len() + ours.capture_points.len(),
+                theirs.points.len() + theirs.capture_points.len(),
+                "{what}"
+            );
+            for (ours, theirs) in ours
+                .points
+                .iter()
+                .chain(&ours.capture_points)
+                .zip(theirs.points.iter().chain(&theirs.capture_points))
+            {
+                assert_eq!(
+                    (&ours.pin, ours.transition, ours.fanout),
+                    (&theirs.pin, theirs.transition, theirs.fanout),
+                    "{what}"
+                );
+                if let (Some(ours), Some(theirs)) = (ours.cap_ff, theirs.cap_ff) {
+                    assert!((ours - theirs).abs() <= TOLERANCE.ff);
+                }
+            }
+        }
+    }
+
+    // Pin by pin on both paths to the endpoint that fails setup.
+    let oracle = oracle("dmp_ceff_elmore")?;
+    for (analysis, recorded) in [
+        (Analysis::Max, &CEFF_PINS_MAX),
+        (Analysis::Min, &CEFF_PINS_MIN),
+    ] {
+        let ours = path(&native, "ff2/D", analysis);
+        let theirs = path(&oracle, "ff2/D", analysis);
+        let (ours_pins, theirs_pins) = (along(ours), along(theirs));
+        assert_eq!(
+            (ours_pins.len(), theirs_pins.len()),
+            (recorded.len(), recorded.len()),
+            "{analysis}"
+        );
+        for ((ours, theirs), &(pin, edge, arrival, delay, slew)) in
+            ours_pins.into_iter().zip(theirs_pins).zip(recorded.iter())
+        {
+            assert_eq!((ours.pin.as_str(), ours.transition), (pin, edge), "{pin}");
+            let what = format!("{analysis}: {pin} {edge}");
+            near(theirs.arrival_ps - ours.arrival_ps, arrival, &what);
+            near(theirs.delay_ps - ours.delay_ps, delay, &what);
+            near(theirs.slew_ps.unwrap() - ours.slew_ps.unwrap(), slew, &what);
+        }
+    }
+    near(oracle.worst_negative_slack_ps, -7.7591, "the oracle's WNS");
+
+    // A data driver behind annotated resistance is timed differently from
+    // the total-load result: ff1/Q falls 4.7335 ps sooner.
+    let (_, elmore) = rc_pipeline()?;
+    let fall = |report: &TimingReport| {
+        points(path(report, "ff2/D", Analysis::Max), "ff1/Q")
+            .find(|point| point.transition == Transition::Fall)
+            .unwrap()
+            .delay_ps
+    };
+    near(fall(&elmore) - fall(&native), 4.7335, "ff1/Q");
     Ok(())
 }

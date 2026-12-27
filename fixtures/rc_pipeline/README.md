@@ -166,8 +166,8 @@ slack of 3.615 ps, and `tap` rises at 24.5 + 36.025 = 60.525 ps, a slack of
 `chronos-harness/tests/spef_sta.rs` analyzes the fixture with
 `chronos::sta::analyze_with_spef` and compares the loads, wire delays,
 arrivals, required times and slacks above within 1e-4 ps and 1e-4 fF, and
-once more under the two-moment wire model and under the ramp model against
-their derivations below.
+once more under the two-moment wire model, under the ramp model and under
+the effective-capacitance model against their derivations below.
 [`golden.json`](golden.json) is that analysis, serialized by
 
 ```sh
@@ -370,7 +370,8 @@ The oracle's worst and total negative slack are both -7.7591 ps, against
 which fails by 3.525 ps here, meets by 0.7649 ps in the oracle.
 
 Effective capacitance at the driver is part of neither wire model of this
-analysis.
+section; [the effective-capacitance model](#the-effective-capacitance-model)
+below has it, and overshoots the oracle on this fixture.
 
 ### The two-moment model beside both oracle reports
 
@@ -657,8 +658,227 @@ the shorter wires of the step model offset part of that.
 
 ### What this says about the default
 
-Elmore stays the default; this issue does not change it. Against ngspice the
-ramp model is the nearest of the three on these wires. Against the default
-calculator of the oracle it is not the nearest in arrival, and it inherits the
-two-moment error near a driver. Weighing it again is of most use once a driver
-is loaded with an effective capacitance.
+Elmore stays the default; neither this model nor the next one changes it.
+Against ngspice the ramp model is the nearest of the three on these wires.
+Against the default calculator of the oracle it is not the nearest in
+arrival, and it inherits the two-moment error near a driver.
+
+## The effective-capacitance model
+
+`chronos::sta::WireModel::EffectiveCapacitance` loads each driver of an
+annotated net with less than the whole capacitance of its net, and times the
+wire as the default model does (#161). It is not the default.
+
+```sh
+cargo run -p chronos-harness --example chronos_report -- rc_pipeline --wire-model effective-capacitance
+```
+
+- The net is reduced to the pi model of the admittance its driver sees: a
+  capacitance `C1` at the driver, a resistance `R`, and a capacitance `C2`
+  at the far end, from the first three moments of that admittance (P. R.
+  O'Brien and T. L. Savarino, “Modeling the driving-point characteristic of
+  resistive interconnect for accurate delay estimation”, Proc. ICCAD, 1989,
+  pp. 512–515; [`Net::driving_point_pi`](../../chronos/src/spef/moments.rs)).
+- The driver is a voltage step behind a resistance `Rd`, the slope of its
+  delay table along the load axis, in ps per fF, which is kilohms. The delay
+  table is read at the lumped capacitance whose step response behind `Rd`
+  crosses 50 % when the root of `Rd` and the pi does, `Ceff_d = t50 / (Rd ln 2)`;
+  the transition table at the one that takes the same time as that response
+  between 20 % and 80 %, `Ceff_s = (t80 − t20) / (Rd ln 4)`, which can exceed
+  the total (J. Qian, S. Pullela and L. Pillage, “Modeling the ‘effective
+  capacitance’ for the RC interconnect of CMOS gates”, IEEE Trans.
+  Computer-Aided Design 13(12), 1526–1535, 1994; F. Dartu, N. Menezes,
+  J. Qian and L. T. Pillage, “A gate-delay model for high-speed CMOS
+  circuits”, Proc. DAC, 1994, pp. 576–580).
+- `Rd` is read at the effective load, so the load is a fixed point; the
+  tables here are linear, and the iteration ends in its second round. Where
+  the model gives no answer the net is timed at its total capacitance. The
+  model, the iteration and the failure policy are documented in
+  [`chronos/src/sta/ceff.rs`](../../chronos/src/sta/ceff.rs).
+- The wires delay by their Elmore delays and keep the slew, as under the
+  default model. Loads in the report are the totals, and an ideal clock
+  ignores the wire as before.
+
+### Pi models
+
+With `m1` and `m2` from the [two-moment table](#derivation-1), pin
+capacitances included, the admittance at the driver has the coefficients
+`y1 = Σ C`, `y2 = Σ C · m1` and `y3 = Σ C · m2` over the nodes of the net,
+and `C2 = y2² / y3`, `R = y3² / y2³`, `C1 = y1 − C2`.
+
+| Net | `y1` (fF) | `y2` (fF·ps) | `y3` (fF·ps²) | `C1` (fF) | `R` (kΩ) | `C2` (fF) |
+|---|---|---|---|---|---|---|
+| `ck` | 7.5 | 52.375 | 410.96875 | 0.8252 | 1.1756 | 6.6748 |
+| `tap` | 9.5 | 78.625 | 731.09375 | 1.0443 | 1.0997 | 8.4557 |
+| `n1` | 5.0 | 31.25 | 203.125 | 0.1923 | 1.352 | 4.8077 |
+
+The resistance of the wires pushes most of each net behind the model's
+resistance: the driver sees 0.19 to 1.04 fF at its own pin.
+
+### Effective capacitances
+
+The step response at the root of `Rd` and the pi, and the two loads, in ps
+and fF. `u1` reads a different table for each edge, so its two rows differ.
+
+| Net | Driver edge | `Rd` (ps/fF) | `t20` | `t50` | `t80` | `Ceff_d` (fF) | `Ceff_s` (fF) |
+|---|---|---|---|---|---|---|---|
+| `ck` | `ckbuf/Z` | 0.6 | 0.1179 | 0.4570 | 6.9662 | 1.0987 | 8.2334 |
+| `tap` | `ff1/Q` | 0.6 | 0.1499 | 0.5937 | 9.1108 | 1.4275 | 10.7733 |
+| `n1` | `u1/ZN` rise | 0.8 | 0.0370 | 0.1528 | 6.6430 | 0.2755 | 5.9565 |
+| `n1` | `u1/ZN` fall | 0.6 | 0.0272 | 0.1021 | 4.2087 | 0.2454 | 5.0272 |
+
+The delay sees a small fraction of each net, 5 to 15 %, and the transition
+more than all of it: the far capacitance charges through the resistance and
+stretches the tail of the response.
+
+### Derivation
+
+`ckbuf` reads its delay table at 1.0987 fF, `14 + 0.30 · 20 + 0.6 · 1.0987 =
+20.6592` ps, and its transition table at 8.2334 fF, `10 + 0.20 · 20 +
+0.5 · 8.2334 = 18.1167` ps.
+
+| Clock pin | Arrival (ps) | Slew (ps) |
+|---|---|---|
+| `ff1/CK` | 20.6592 + 6.25 = 26.9092 | 18.1167 |
+| `ff2/CK` | 20.6592 + 9.75 = 30.4092 | 18.1167 |
+
+| Cell | Slew at its input (ps) | Delay load (fF) | Transition load (fF) | `cell_rise` (ps) | `cell_fall` (ps) | Output transition (ps) |
+|---|---|---|---|---|---|---|
+| `ff1` | 18.1167 | 1.4275 | 10.7733 | 25 + 0.30 · 18.1167 + 0.6 · 1.4275 = 31.2915 | 22 + 0.30 · 18.1167 + 0.6 · 1.4275 = 28.2915 | 10 + 0.20 · 18.1167 + 0.5 · 10.7733 = 19.0100 |
+| `u1` | 19.0100 | 0.2755 rise, 0.2454 fall | 5.9565 rise, 5.0272 fall | 20 + 0.40 · 19.0100 + 0.8 · 0.2755 = 27.8244 | 15 + 0.30 · 19.0100 + 0.6 · 0.2454 = 20.8502 | 16.7802 rise, 16.3156 fall |
+| `ff2` | 18.1167 | 12.0 (lumped) | 12.0 | 25 + 0.30 · 18.1167 + 0.6 · 12 = 37.6350 | 34.6350 | 19.6233 |
+
+| Pin | Rising arrival (ps) | Falling arrival (ps) |
+|---|---|---|
+| `ff1/Q` | 26.9092 + 31.2915 = 58.2008 | 26.9092 + 28.2915 = 55.2008 |
+| `u1/A` | 58.2008 + 7.75 = 65.9508 | 55.2008 + 7.75 = 62.9508 |
+| `tap` (port) | 58.2008 + 11.75 = 69.9508 | 55.2008 + 11.75 = 66.9508 |
+| `u1/ZN` | 62.9508 + 27.8244 = 90.7751 | 65.9508 + 20.8502 = 86.8010 |
+| `ff2/D` | 90.7751 + 7.5 = 98.2751 | 86.8010 + 7.5 = 94.3010 |
+
+`dout` rises at 30.4092 + 37.6350 = 68.0442 ps and falls at
+30.4092 + 34.6350 = 65.0442 ps.
+
+| Endpoint | Analysis | Arrival (ps) | Constraint (ps) | Required time (ps) | Slack (ps) |
+|---|---|---|---|---|---|
+| `ff1/D` | max | 40.0 (from `din`, rise) | setup rise 13.0 | 80 + 26.9092 − 13.0 = 93.9092 | **53.9092** (MET) |
+| `ff1/D` | min | 40.0 | hold rise 5.0 | 26.9092 + 5.0 = 31.9092 | **8.0908** (MET) |
+| `ff2/D` | max | 98.2751 (rise) | setup rise 8 + 0.25 · 16.7802 = 12.1951 | 80 + 30.4092 − 12.1951 = 98.2142 | **-0.0609** (VIOLATED) |
+| `ff2/D` | min | 94.3010 (fall) | hold fall 2 + 0.10 · 16.3156 = 3.6316 | 30.4092 + 3.6316 = 34.0408 | **60.2602** (MET) |
+| `dout` | max | 68.0442 (rise) | output delay 5 | 80 − 5 = 75.0 | **6.9558** (MET) |
+| `dout` | min | 65.0442 (fall) | output delay 2 | 0 − 2 = −2.0 | **67.0442** (MET) |
+| `tap` | max | 69.9508 (rise) | output delay 5 | 80 − 5 = 75.0 | **5.0492** (MET) |
+| `tap` | min | 66.9508 (fall) | output delay 2 | 0 − 2 = −2.0 | **68.9508** (MET) |
+
+The worst negative slack is -0.0609 ps and the total is the same.
+
+Against the Elmore model the three drivers of an annotated net switch
+3.4956 to 4.7335 ps sooner (`ckbuf/Z` after 20.6592 ps instead of 24.5,
+`ff1/Q` falls after 28.2915 instead of 33.025, `u1/ZN` rises after 27.8244
+instead of 31.32), with transitions 0.16 to 0.71 ps slower, since the
+transition table is read above the total. `tap` now meets, by 5.0492 ps
+instead of failing by 3.525 ps, and `ff2/D` fails by 0.0609 ps instead of
+8.135 ps: its data path is 12.07 ps shorter and its capture path 3.84 ps,
+and its setup time is 0.1551 ps longer.
+
+`chronos-harness/tests/spef_sta.rs` compares the analysis under this model
+with the tables above within 1e-4 ps and 1e-4 fF, checks that the back-
+annotation states the same cell delays as the paths, and records the
+differences from the two oracle reports that follow.
+
+### Beside both oracle reports
+
+Oracle less this model, in ps, with `dmp_ceff_elmore`:
+
+| Endpoint | Analysis | Arrival | Required time | Slack |
+|---|---|---|---|---|
+| `dout` | min | 2.9026 | 0 | 2.9026 |
+| `dout` | max | 2.9026 | 0 | -2.9026 |
+| `ff1/D` | min | 0 | 2.2867 | -2.2867 |
+| `ff1/D` | max | 0 | 2.2867 | 2.2867 |
+| `ff2/D` | min | 7.6119 | 1.9141 | 5.6978 |
+| `ff2/D` | max | 8.5110 | 0.8128 | -7.6982 |
+| `tap` | min | 4.2843 | 0 | 4.2843 |
+| `tap` | max | 4.2843 | 0 | -4.2843 |
+
+And with `lumped_cap`, which shares the loads and the cell delays of the
+Elmore model and has no wire delay:
+
+| Endpoint | Analysis | Arrival | Required time | Slack |
+|---|---|---|---|---|
+| `dout` | min | -6.0192 | 0 | -6.0192 |
+| `dout` | max | -6.0192 | 0 | 6.0192 |
+| `ff1/D` | min | 0 | -2.4092 | 2.4092 |
+| `ff1/D` | max | 0 | -2.4092 | -2.4092 |
+| `ff2/D` | min | -10.2860 | -5.9248 | -4.3612 |
+| `ff2/D` | max | -9.4301 | -5.7542 | 3.6759 |
+| `tap` | min | -9.4258 | 0 | -9.4258 |
+| `tap` | max | -9.4258 | 0 | 9.4258 |
+
+The eight paths have the same pins on the same edges in all three reports,
+so every pin can be compared; nothing prevents it. Oracle
+`dmp_ceff_elmore` less this model at each pin of the two paths to `ff2/D`,
+each with its launch network first and its capture network last. The latest:
+
+| Pin | Edge | Arrival | Delay | Slew |
+|---|---|---|---|---|
+| `clk` | rise | 0 | 0 | 0 |
+| `ckbuf/A` | rise | 0 | 0 | 0 |
+| `ckbuf/Z` | rise | 2.5961 | 2.5961 | -0.3330 |
+| `ff1/CK` | rise | 2.2867 | -0.3094 | 1.4388 |
+| `ff1/Q` | fall | 5.7678 | 3.4813 | -0.5206 |
+| `u1/A` | fall | 5.2356 | -0.5322 | 2.7009 |
+| `u1/ZN` | rise | 9.0556 | 3.8199 | 0.3913 |
+| `ff2/D` | rise | 8.5110 | -0.5447 | 3.1532 |
+| `clk` (capture) | rise | 0 | 0 | 0 |
+| `ckbuf/A` (capture) | rise | 0 | 0 | 0 |
+| `ckbuf/Z` (capture) | rise | 2.5961 | 2.5961 | -0.3330 |
+| `ff2/CK` (capture) | rise | 1.6011 | -0.9950 | 4.3382 |
+
+The earliest:
+
+| Pin | Edge | Arrival | Delay | Slew |
+|---|---|---|---|---|
+| `clk` | rise | 0 | 0 | 0 |
+| `ckbuf/A` | rise | 0 | 0 | 0 |
+| `ckbuf/Z` | rise | 2.5961 | 2.5961 | -0.3330 |
+| `ff1/CK` | rise | 2.2867 | -0.3094 | 1.4388 |
+| `ff1/Q` | rise | 5.7679 | 3.4813 | -0.5206 |
+| `u1/A` | rise | 5.2356 | -0.5322 | 2.7009 |
+| `u1/ZN` | fall | 8.1426 | 2.9069 | 0.6750 |
+| `ff2/D` | fall | 7.6119 | -0.5307 | 3.1297 |
+| `clk` (capture) | rise | 0 | 0 | 0 |
+| `ckbuf/A` (capture) | rise | 0 | 0 | 0 |
+| `ckbuf/Z` (capture) | rise | 2.5961 | 2.5961 | -0.3330 |
+| `ff2/CK` (capture) | rise | 1.6011 | -0.9950 | 4.3382 |
+
+The subtraction order is oracle less model, and the tolerance of every
+recorded number is 1e-4 ps: `cargo test --locked -p chronos-harness --test
+spef_sta`.
+
+| Model | Widest arrival difference (ps) | Worst slack: oracle less model (ps) |
+|---|---|---|
+| Elmore | 4.2899 | 0.3759 |
+| Step | 1.1927 | -0.7161 |
+| Ramp | 3.6672 | 1.5050 |
+| Effective capacitance | 8.5110 | -7.6982 |
+
+### What this says about the step source
+
+The model has the cause of the oracle's driver delays, and more of it than
+the oracle has: `ckbuf/Z` switches after 20.6592 ps where the oracle has
+23.2553 and the tables give 24.5 at the whole net, and the two data drivers
+alike. Its source switches as a step, which leaves out the transition the
+driver would have into a small load. These drivers switch slowly against
+their nets, `Rd · C · ln 2` being about 3 ps against transitions of 18 to
+20 ps, and a driver that switches slowly sees more of its net than a step
+does. The wires are the Elmore delays, as under the default model, 0.31 to
+1.48 ps longer than the oracle's, and the transitions at the five receivers
+are 1.44 to 6.44 ps below the oracle's, where the default model passed on
+slews 1.81 to 7.15 ps above them.
+
+So, against the default calculator of the oracle, the model is farther from
+it in arrival than any model above, by 8.5110 ps at `ff2/D`, and the worst
+slack is 7.6982 ps apart where the Elmore model was 0.3759 ps from it. A
+source with the transition of the driver, as Dartu et al. model it, is the
+next refinement; until it is weighed, Elmore stays the default.
