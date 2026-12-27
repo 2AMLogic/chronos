@@ -4,7 +4,9 @@
 //! evaluating the pin functions. For each output edge and grid point it keeps
 //! the largest delay over all sensitizing side inputs, with that same
 //! measurement's slew. A tie keeps the first state in ascending binary order,
-//! the first input being the low bit.
+//! the first input being the low bit. It also measures the leakage of every
+//! input state and, from the same runs as the delay, the internal energy of
+//! each edge ([`internal_energy`]), and writes both as power groups.
 //!
 //! A cell with an `ff` group is an edge-triggered flip-flop with one clock
 //! and one data input, and at most one asynchronous clear or preset pin. It
@@ -142,6 +144,36 @@ pub struct Measurement {
     pub slew_ps: f64,
     /// Signed integral of the switching source current, in femtocoulombs.
     pub charge_fc: f64,
+    /// Charge the cell drew from the supply over the whole run, in
+    /// femtocoulombs: positive when the cell consumes. It still holds the
+    /// leakage current of the rests in `rest_ps`.
+    pub supply_fc: f64,
+    /// How long the input rested at its first level before its ramp began,
+    /// and how long the run continued after the ramp ended, in ps.
+    pub rest_ps: [f64; 2],
+}
+
+/// The energy a cell consumes inside on one output edge, in femtojoules, from
+/// the supply charge of its run: the charge times the supply, less the
+/// leakage `before_a` and `after_a` amperes draw over the two rests of
+/// `rest_ps` ps, less the energy the supply delivered to a load of `load_ff`
+/// femtofarads when the output rises. A fall returns the load's charge to
+/// ground, which costs the supply nothing. The value is positive when the
+/// cell consumes and is not cut off at zero: a cell that dissipates nothing
+/// on an edge reads the leakage estimate, of either sign.
+pub fn internal_energy(
+    volts: f64,
+    supply_fc: f64,
+    rest_ps: [f64; 2],
+    before_a: f64,
+    after_a: f64,
+    rising: bool,
+    load_ff: f64,
+) -> f64 {
+    // Amperes times volts times picoseconds is a thousand femtojoules.
+    supply_fc * volts
+        - 1000.0 * volts * (before_a * rest_ps[0] + after_a * rest_ps[1])
+        - if rising { load_ff * volts * volts } else { 0.0 }
 }
 
 /// One clocked capture attempt of a sequential cell: a flip-flop at its
@@ -279,6 +311,21 @@ pub trait Simulator {
         corner: Corner,
         points: &[Stimulus],
     ) -> Result<Vec<Measurement>, Error>;
+
+    /// Find the current each input state draws from the supply at its
+    /// operating point, in amperes, one per state in request order. The
+    /// inputs each state names are tied to the supply and the others to
+    /// ground; the outputs carry no load.
+    fn leakage(
+        &self,
+        _cell: &Cell,
+        _corner: Corner,
+        _states: &[&[&str]],
+    ) -> Result<Vec<f64>, Error> {
+        Err(Error::Simulation(
+            "power tables need a simulator that measures leakage".into(),
+        ))
+    }
 
     /// Simulate clocked captures of a sequential cell. Return one outcome
     /// per capture, in request order. A capture whose output never crosses
@@ -543,6 +590,22 @@ struct Timing<'a> {
     values: Vec<Measurement>,
 }
 
+/// One `internal_power` group: on the output of an arc, with its input as
+/// the related pin. The internal energy in femtojoules of each output edge
+/// at each grid point, in the order of [`Timing::values`].
+struct Power<'a> {
+    pin: &'a str,
+    related: &'a str,
+    values: Vec<f64>,
+}
+
+/// The leakage of a cell over its input states, in watts: one `leakage_power`
+/// group per state, by its `when` condition, and the largest of them.
+struct Leakage {
+    states: Vec<(String, f64)>,
+    largest: f64,
+}
+
 /// One `timing` group of a constraint: a setup or hold check with a table
 /// per data edge, or a recovery or removal check with the table of the one
 /// edge that releases its pin; row-major over the clock slews then the
@@ -568,10 +631,36 @@ fn identifier(name: &str) -> Result<(), Error> {
     }
 }
 
+/// The `when` condition of an input state: each input, in pin order, or its
+/// inversion, ANDed. Bit i of `mask` says input i is high.
+fn condition(inputs: &[&str], mask: usize) -> String {
+    inputs
+        .iter()
+        .enumerate()
+        .map(|(i, pin)| {
+            if mask & (1 << i) != 0 {
+                (*pin).to_owned()
+            } else {
+                format!("!{pin}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 /// Characterize every cell in a table-free Liberty skeleton and return
 /// one Liberty file in ps and fF. Use the six unit declarations required
 /// by [`Library::from_ast`], simple identifiers and up to 12 inputs per cell.
 /// All output functions must depend only on scalar inputs.
+///
+/// A combinational cell also gets its power: a `leakage_power` group per
+/// input state, from the supply current of its operating point, and an
+/// `internal_power` group per arc on the output, over input slew and load.
+/// Each table point holds the largest internal energy over the sensitizing
+/// states: the supply charge of the delay run, less the leakage of the two
+/// rests and the energy the supply delivered to the load on a rise
+/// ([`internal_energy`]). The energy of a transition that leaves every
+/// output unchanged is not measured.
 ///
 /// A cell with an `ff` group is a flip-flop with one clock and one data
 /// input, each output equal to the state or its inverse, and at most one
@@ -583,7 +672,7 @@ fn identifier(name: &str) -> Result<(), Error> {
 /// inactive for all of these and gets recovery and removal tables over
 /// clock slew and release slew from the same search: the table of its
 /// release edge alone. Its input capacitance is the charge of its release
-/// in the settled reference of recovery.
+/// in the settled reference of recovery. It gets no power group.
 ///
 /// A cell with a `latch` group is a level-sensitive latch with one enable
 /// and one data input, each output equal to the state or its inverse and
@@ -595,7 +684,8 @@ fn identifier(name: &str) -> Result<(), Error> {
 /// data changed while the latch was closed, at the enable's slew. The setup
 /// and hold tables over enable slew and data slew are searched as
 /// [`Sweep::setup_hold`] says against the closing edge, on the first output
-/// at the smallest load, and judged by the captured level alone.
+/// at the smallest load, and judged by the captured level alone. It gets no
+/// power group.
 ///
 /// Returns an error on unsupported cells, bad axes, unused inputs or any
 /// failed simulation or measurement.
@@ -699,15 +789,25 @@ impl Job<'_> {
     fn characterize_combinational(&self, text: &mut String, group: &Group) -> Result<(), Error> {
         let cell = self.cell;
         let arcs::Plan { inputs, arcs } = arcs::plan(cell, group)?;
+        let volts = self.sweep.corner.voltage;
+        // The leakage of each input state, by its mask: bit i is input i high.
+        let current = self.leakage(&inputs)?;
         let mut caps = BTreeMap::new();
         let mut timings = Vec::new();
+        let mut powers = Vec::new();
         for (output, arc) in arcs {
             let input = inputs[arc.input];
+            let bit = 1 << arc.input;
             let mut timing = Timing {
                 pin: output,
                 related: input,
                 sense: arc.sense,
                 timing_type: "combinational",
+                values: Vec::new(),
+            };
+            let mut power = Power {
+                pin: output,
+                related: input,
                 values: Vec::new(),
             };
             for state in arc.states {
@@ -722,7 +822,7 @@ impl Job<'_> {
                     .into_iter()
                     .enumerate()
                 {
-                    let cap = value.charge_fc.abs() / self.sweep.corner.voltage;
+                    let cap = value.charge_fc.abs() / volts;
                     let max: &mut f64 = caps.entry(input).or_insert(cap);
                     *max = max.max(cap);
                     if let Some(best) = timing.values.get_mut(i) {
@@ -732,10 +832,52 @@ impl Job<'_> {
                     } else {
                         timing.values.push(value);
                     }
+                    // The input rests low before a rise and high before a fall.
+                    let (low, high) = (state.high, state.high | bit);
+                    let (before, after) = if points[i].input_edge == Rise {
+                        (low, high)
+                    } else {
+                        (high, low)
+                    };
+                    let rising = points[i].output_edge == Rise;
+                    let energy = internal_energy(
+                        volts,
+                        value.supply_fc,
+                        value.rest_ps,
+                        current[before],
+                        current[after],
+                        rising,
+                        points[i].load_ff,
+                    );
+                    if !energy.is_finite() {
+                        return Err(Error::Measurement(format!(
+                            "{} {:?}: internal energy {energy} fJ",
+                            cell.name, points[i]
+                        )));
+                    }
+                    if let Some(best) = power.values.get_mut(i) {
+                        *best = best.max(energy);
+                    } else {
+                        power.values.push(energy);
+                    }
                 }
             }
             timings.push(timing);
+            powers.push(power);
         }
+        let leakage = Leakage {
+            largest: current
+                .iter()
+                .copied()
+                .reduce(f64::max)
+                .expect("at least one input")
+                * volts,
+            states: current
+                .iter()
+                .enumerate()
+                .map(|(mask, amperes)| (condition(&inputs, mask), amperes * volts))
+                .collect(),
+        };
         write::cell(
             text,
             cell,
@@ -746,9 +888,44 @@ impl Job<'_> {
                 caps,
                 timings,
                 constraints: Vec::new(),
+                leakage: Some(leakage),
+                powers,
             },
         );
         Ok(())
+    }
+
+    /// The current every input state draws from the supply, in amperes, by
+    /// the mask of the inputs that are high: bit i is input i.
+    fn leakage(&self, inputs: &[&str]) -> Result<Vec<f64>, Error> {
+        let highs: Vec<Vec<&str>> = (0..1 << inputs.len())
+            .map(|mask| {
+                inputs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &pin)| (mask & (1 << i) != 0).then_some(pin))
+                    .collect()
+            })
+            .collect();
+        let states: Vec<&[&str]> = highs.iter().map(Vec::as_slice).collect();
+        let amperes = self
+            .simulator
+            .leakage(self.cell, self.sweep.corner, &states)?;
+        if amperes.len() != states.len() {
+            return Err(Error::Measurement(format!(
+                "{}: expected {} leakage results, got {}",
+                self.cell.name,
+                states.len(),
+                amperes.len()
+            )));
+        }
+        if let Some(bad) = amperes.iter().find(|a| !a.is_finite()) {
+            return Err(Error::Measurement(format!(
+                "{}: leakage current {bad} A",
+                self.cell.name
+            )));
+        }
+        Ok(amperes)
     }
 
     /// Run one grid of a delay arc and return its measurements, in point
@@ -774,10 +951,15 @@ impl Job<'_> {
             .enumerate()
             .map(|(i, mut value)| {
                 value.slew_ps /= self.thresholds.slew.derate;
-                if !value.charge_fc.is_finite()
+                if !(value.charge_fc / self.sweep.corner.voltage).is_finite()
                     || !value.delay_ps.is_finite()
                     || !value.slew_ps.is_finite()
                     || value.slew_ps <= 0.0
+                    || !value.supply_fc.is_finite()
+                    || value
+                        .rest_ps
+                        .iter()
+                        .any(|rest| !rest.is_finite() || *rest < 0.0)
                 {
                     return Err(Error::Measurement(format!(
                         "{} {:?}: {value:?}",

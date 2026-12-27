@@ -3,7 +3,8 @@
 `chronos_char::characterize` turns a Liberty skeleton and a SPICE model of
 each cell into one Liberty library for a supply voltage and temperature.
 It measures input capacitance, combinational delay and output transition,
-and for flip-flops clock-to-output delay and slew, setup and hold times and,
+the leakage of every input state and the internal energy of every arc, and
+for flip-flops clock-to-output delay and slew, setup and hold times and,
 for a flip-flop with an asynchronous clear or preset pin, its recovery and
 removal times. For a latch it measures data-to-output and enable-to-output
 delay and transition and setup and hold times against the closing edge of
@@ -99,11 +100,63 @@ and `Ngspice::settle_ps` for circuits that need different limits.
   This includes coupling and any leakage during that interval. It is
   an effective switching load, so it can depend on the sweep.
 
+## Power of a combinational cell
+
+- **Leakage.** Every input combination has its own operating point: the
+  inputs at their rails, no load, no stimulus. Its `leakage_power` group
+  holds the supply current times the supply, in watts, under a `when`
+  condition that ANDs each input or its inversion in pin order, so a
+  two-input cell has `!A&!B`, `A&!B`, `!A&B` and `A&B`. The largest of
+  them is also the cell's `cell_leakage_power`, the value a tool uses
+  when no condition holds. Ngspice takes no `.meas` on an `.op`
+  analysis, so the operating point is a 1 ps transient that starts there
+  and changes nothing; its average supply current equals the operating
+  point to six digits.
+- **Internal energy.** Each arc on an output has one `internal_power`
+  group over input slew and load, from the same runs as its delay: the
+  supply source's current is integrated over the whole run. Per output
+  edge and grid point, the energy is the supply charge times the supply,
+  less the leakage of the two rests, less the energy the supply delivered
+  to the load. The rests are the 10 ps before the ramp, in the state
+  before the transition, and the settling time after it, in the state
+  after: the input rests low before a rise and high before a fall. The
+  leakage during the ramp itself stays with the switching energy.
+- **The load's share.** The supply delivers a rising output's charge to
+  the load, C·V², and nothing on a fall, when the load returns its charge
+  to ground through the cell. So C·V² leaves `rise_power` alone and
+  nothing leaves `fall_power`. The two edges of one transition then sum
+  to what the supply spent beyond the load, and a cell that dissipates
+  nothing reads zero on both. Splitting C·V²/2 over each edge gives the
+  same sum with a negative fall for every cell; this split keeps a fall
+  negative only when the cell really returns charge to the supply.
+- **Sign.** A value is positive when the cell consumes, and is written
+  as measured with nothing cut off at zero. The MOS inverter below has a
+  negative `fall_power`: as its output falls, the junction and channel
+  charge of its pull-up flows back into the supply, and the cycle's
+  energy is the sum of the two edges, 6.2 fJ at 4 ps and 1 fF. The
+  leakage estimate is the size of the residual on an edge that
+  dissipates nothing, so a small value of either sign is noise.
+- **Several sensitizing states.** Delay keeps the worst state. Energy
+  keeps the largest over the sensitizing states too, per edge and grid
+  point, so `rise_power` and `fall_power` may come from different
+  states and the group carries no `when`. One group per state would
+  need the tool to know the side inputs, which a delay table never asks.
+- **A transition that changes no output** is not measured. The sweep
+  only runs sensitizing states, so there is nothing to reuse; the
+  non-sensitizing states of a wide AND or OR tree are exponentially
+  many; and in a static CMOS cell such a transition draws leakage and
+  short-circuit current alone, its input capacitance being charged by
+  the driving net and counted as that net's switching energy.
+- **Flip-flops** get no power group: their leakage and clock energy
+  depend on the stored state and are left to a separate change.
+
 The file states the nominal voltage and temperature, thresholds and
 derate. It preserves cell and pin order, orders arcs by input and prints
 17 significant digits in scientific notation. Slews index rows and loads
-index columns. A failed simulation, missing crossing, invalid measurement
-or input with no sensitized arc returns an error and no library.
+index columns. Leakage is written in nanowatts and energy in femtojoules,
+the units the header declares. A failed simulation, missing crossing,
+invalid measurement or input with no sensitized arc returns an error and
+no library.
 
 ## Flip-flops
 
@@ -278,8 +331,8 @@ through to the output whether the latch is open or closed.
 
 Minimum pulse width, the propagation arcs from a clear or preset pin to
 the outputs, a cell with both, latches with clear or preset, scan cells,
-power tables, conditional timing groups, current-source models and a
-capsaicin backend are outside this implementation.
+flip-flop and latch power, conditional timing groups, current-source models
+and a capsaicin backend are outside this implementation.
 
 ## Reproduce the comparisons
 
@@ -289,7 +342,9 @@ Run the following from the workspace root.
 cargo test -p chronos-char -- --nocapture
 ```
 
-The arc and stand-in simulator tests run without ngspice. The [live
+The arc and stand-in simulator tests run without ngspice, the power
+arithmetic among them: a stand-in whose supply charge, rests and leakage
+are known writes the groups the rules above give it. The [live
 tests](tests/ngspice.rs) and the live flip-flop and latch tests print a
 skip message if ngspice is absent.
 The following record is for ngspice-47 on an Intel Xeon Platinum 8488C
@@ -380,6 +435,40 @@ capture: a negative recovery time with a positive removal time. For cells
 without a clear or preset, the written library is byte for byte what it
 was before these tables were added.
 
+**Power.** The [switch fixture](tests/data/power.sp) is an inverter
+`SINV` of ideal voltage-controlled switches with 10 fF inside at its
+output and 2 fF at its input, and a NAND2 `SNAND2` of the same switches
+with three resistive paths from the supply: 10 kΩ while A is high, 20 kΩ
+while B is high and 40 kΩ while both are high, each gated by a 1 Ω
+switch. Neither has gate charge, junction capacitance or short-circuit
+current, since neither output switch is on between 40 % and 67 % of the
+1.2 V supply. The grid is 4 and 16 ps by 0, 4 and 16 fF.
+
+- `SINV` charges 10 fF and the load through 1 kΩ on a rise and
+  discharges them on a fall, so its closed form is 10 fF × 1.2² = 14.4 fJ
+  on the rise and zero on the fall at every load. Measured, 14.376 to
+  14.400 fJ on the rise and at most 3.3e-5 fJ of either sign on the
+  fall. The 0.17 % at 16 ps and 0 fF is the solver's 0.1 ps step at the
+  abrupt turn-on of an ideal switch, which the test's 2 % covers. Its
+  input capacitance is 2 fF.
+- `SINV` leaks 1.2 V through the 1 GΩ of its off switch in either
+  state: 1.44 nW, measured to six digits.
+- `SNAND2` leaks the sum of its gated paths and of the output's own
+  pull-up and pull-down in series: 4.32 nW, 144.0 µW, 72.0 µW and
+  252.0 µW for `!A&!B`, `A&!B`, `!A&B` and `A&B`. The test derives each
+  from V²/R with the switches' 1 Ω and 1 G and checks 2 %; measured to
+  3e-6 relative.
+- The MOS cells of the earlier sections get 2 and 4 leakage groups of
+  1.4 to 3.1 pW: the level-1 models leak nothing themselves, and this is
+  the simulator's minimum junction conductance, gmin, 1.2 pA at 1.2 V,
+  through the junctions of the output. Their energy tables are read
+  back from the file against the arithmetic of the rule, sample by
+  sample.
+- OpenSTA 3.1.0, run as an external program, reads both libraries and
+  reports the `!A` group of `SINV` as the leakage of a design with A
+  held low. The live test prints a skip message when no `sta` is found.
+  The record, the command and the output are in
+  [tests/data/opensta/README.md](tests/data/opensta/README.md).
 **Latches.** The same parameters and the [latches](tests/data/latch.sp):
 transmission-gate latches built like the master stage of the flip-flops
 with an output inverter, `LATH` open while E is high and `LATL` open while

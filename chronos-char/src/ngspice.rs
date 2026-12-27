@@ -14,6 +14,13 @@ use std::fmt::Write;
 use std::io::Write as _;
 use std::process::{Command, Output, Stdio};
 
+/// The lead-in before an input ramp, in ps, and the transient an operating
+/// point is read over, in ps: ngspice takes no `.meas` on an `.op`
+/// analysis, so a transient that starts at the operating point and changes
+/// nothing stands in for it, in steps of a tenth of it.
+const LEAD_IN_PS: f64 = 10.0;
+const OPERATING_POINT_PS: f64 = 1.0;
+
 /// The ngspice backend. Use only trusted SPICE input, including any files
 /// referenced by `.include`. Subcircuit terminals are in Liberty pin order
 /// followed by supply and ground. Each transient runs separately after a
@@ -38,7 +45,7 @@ impl<'a> Ngspice<'a> {
 
     fn deck_body(&self, cell: &Cell, corner: Corner, p: &Stimulus, prefix: &str) -> String {
         // Start at the DC operating point, with a short flat lead-in.
-        let start = 10.0;
+        let start = LEAD_IN_PS;
         let end = start + p.ramp_ps;
         let until = end + self.settle_ps;
         let step = self.step_ps.min(p.ramp_ps / 100.0);
@@ -95,7 +102,41 @@ impl<'a> Ngspice<'a> {
             ".meas tran charge INTEG i(V{input}) FROM=0 TO={until}p"
         )
         .unwrap();
+        // The supply current is negative while the source delivers.
+        writeln!(
+            deck,
+            ".meas tran supply INTEG i(V{prefix}dd) FROM=0 TO={until}p"
+        )
+        .unwrap();
         writeln!(deck, ".tran {step}p {until}p 0 {step}p").unwrap();
+        deck
+    }
+
+    // One operating point: the inputs at their rails, no load, no stimulus.
+    fn leakage_body(&self, cell: &Cell, corner: Corner, high: &[&str], prefix: &str) -> String {
+        let supply = format!("{prefix}supply");
+        let mut deck = format!(
+            "chronos leakage characterization\n{}\n.temp {}\nV{prefix}dd {supply} 0 {}\n",
+            self.source, corner.temperature, corner.voltage
+        );
+        write!(deck, "X{prefix}cell").unwrap();
+        for (j, pin) in cell.pins.iter().enumerate() {
+            if pin.direction == Direction::Output {
+                write!(deck, " {prefix}unused{j}").unwrap();
+            } else if high.contains(&pin.name.as_str()) {
+                write!(deck, " {supply}").unwrap();
+            } else {
+                deck.push_str(" 0");
+            }
+        }
+        writeln!(deck, " {supply} 0 {}", cell.name).unwrap();
+        let until = OPERATING_POINT_PS;
+        let step = until / 10.0;
+        writeln!(
+            deck,
+            ".meas tran leakage AVG i(V{prefix}dd) FROM=0 TO={until}p\n.tran {step}p {until}p 0 {step}p"
+        )
+        .unwrap();
         deck
     }
 
@@ -396,7 +437,37 @@ impl Simulator for Ngspice<'_> {
                     delay_ps: read("delay")? * 1e12,
                     slew_ps: read("slew")? * 1e12,
                     charge_fc: read("charge")? * 1e15,
+                    supply_fc: -read("supply")? * 1e15,
+                    rest_ps: [LEAD_IN_PS, self.settle_ps],
                 })
+            })
+            .collect()
+    }
+
+    fn leakage(&self, cell: &Cell, corner: Corner, states: &[&[&str]]) -> Result<Vec<f64>, Error> {
+        identifier(&cell.name)?;
+        self.check()?;
+        let Some(first) = states.first() else {
+            return Ok(Vec::new());
+        };
+        let prefix = self.testbench_prefix(self.leakage_body(cell, corner, first, "probe_"))?;
+        states
+            .iter()
+            .map(|high| {
+                let mut deck = self.leakage_body(cell, corner, high, &prefix);
+                deck.push_str(".end\n");
+                let output = run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
+                let log = simulator_log(&output)?;
+                measurement(&log, "leakage").map_or_else(
+                    || {
+                        Err(Error::Measurement(format!(
+                            "{} {high:?}: missing or invalid leakage",
+                            cell.name
+                        )))
+                    },
+                    // The supply current is negative while the source delivers.
+                    |amperes| Ok(-amperes),
+                )
             })
             .collect()
     }

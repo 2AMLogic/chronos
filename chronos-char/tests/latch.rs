@@ -398,6 +398,8 @@ impl Simulator for Fake {
                     // The library's convention undoes the derate.
                     slew_ps: 0.8 * transition,
                     charge_fc: -p.ramp_ps,
+                    supply_fc: 0.0,
+                    rest_ps: [0.0; 2],
                 })
             })
             .collect()
