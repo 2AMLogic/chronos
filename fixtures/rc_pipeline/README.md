@@ -691,10 +691,11 @@ cargo run -p chronos-harness --example chronos_report -- rc_pipeline --wire-mode
   Computer-Aided Design 13(12), 1526–1535, 1994; F. Dartu, N. Menezes,
   J. Qian and L. T. Pillage, “A gate-delay model for high-speed CMOS
   circuits”, Proc. DAC, 1994, pp. 576–580).
-- `Rd` is read at the effective load, so the load is a fixed point; the
-  tables here are linear, and the iteration ends in its second round. Where
-  the model gives no answer the net is timed at its total capacitance. The
-  model, the iteration and the failure policy are documented in
+- The effective load is a fixed point once its table slope gives the same
+  `Rd` used to compute it. The tables here are linear and reach a fixed point
+  after one step response and two slope reads. If the model gives no answer,
+  the net is timed at its total capacitance. The model, iteration and failure
+  policy are documented in
   [`chronos/src/sta/ceff.rs`](../../chronos/src/sta/ceff.rs).
 - The wires delay by their Elmore delays and keep the slew, as under the
   default model. Loads in the report are the totals, and an ideal clock

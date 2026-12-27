@@ -58,19 +58,16 @@
 //!
 //! `Rd` is read at the load the driver is taken to see, which is what is
 //! being computed, so the effective capacitance is a fixed point. The
-//! iteration starts from the total capacitance, reads `Rd` at the current
-//! load, and takes the effective capacitance of the response as the next
-//! load. It stops when the next load is within [`TOLERANCE`] of the current
-//! one, as a fraction of the total, and `Rd` there is within [`TOLERANCE`] of
-//! the `Rd` that gave it, relatively: two close loads on two sides of an axis
-//! point of the table read different slopes and do not count. It runs at most
-//! [`MAX_ROUNDS`] rounds.
-//! A table linear in its load has one slope and the iteration ends in its
-//! second round. The slope of an interpolated table is piecewise constant in
-//! the load, so the step from one load to the next is too: the iteration
-//! settles once consecutive loads fall on one side of an axis point, and
-//! otherwise jumps between two sides for good. The effective capacitance for
-//! the delay is held between zero and the total capacitance.
+//! iteration reads `Rd` at the total capacitance first. Each round computes
+//! a candidate load from the step response and reads `Rd` at that candidate.
+//! For a fixed input slew, the load slope of an interpolated table is
+//! piecewise constant. If the candidate gives the same `Rd`, the same step
+//! response gives the candidate again, so both the delay and transition
+//! loads come from a fixed point. Any change in `Rd` can move the load across
+//! an axis point, so the next round uses the new resistance. A table linear
+//! in load settles after one step response and two slope reads. The solver
+//! tries at most [`MAX_ROUNDS`] rounds, with the delay load held between zero
+//! and the total capacitance.
 //!
 //! # Failure policy
 //!
@@ -89,11 +86,6 @@ const LN_2: f64 = std::f64::consts::LN_2;
 
 /// The most rounds of the iteration behind the effective capacitance.
 pub(super) const MAX_ROUNDS: usize = 32;
-
-/// The iteration has converged when two loads in a row are this close, as a
-/// fraction of the total capacitance of the net, and their driver resistances
-/// are this close, as a fraction of the resistance.
-const TOLERANCE: f64 = 1e-6;
 
 /// The loads in fF the delay table and the transition table of a driver are
 /// read at.
@@ -130,28 +122,24 @@ fn converged(pi: &PiModel, levels: (f64, f64), resistance: impl Fn(f64) -> f64) 
     if pi.far_ff == 0.0 || pi.ohms == 0.0 {
         return Some(Loads::lumped(total));
     }
-    let mut load = total;
-    let mut rd = resistance(load);
+    let mut rd = resistance(total);
     for _ in 0..MAX_ROUNDS {
         if !(rd.is_finite() && rd > 0.0) {
             return None;
         }
         let step = Step::of(rd, pi)?;
-        let next = (step.crossing(0.5)? / (rd * LN_2)).clamp(0.0, total);
-        // Loads this close can still lie on two sides of an axis point of
-        // the table, so the accepted load must select the same resistance.
-        let next_rd = if next == load { rd } else { resistance(next) };
-        let settled =
-            (next - load).abs() <= TOLERANCE * total && (next_rd - rd).abs() <= TOLERANCE * rd;
-        if !settled {
-            (load, rd) = (next, next_rd);
+        let delay_ff = (step.crossing(0.5)? / (rd * LN_2)).clamp(0.0, total);
+        let next_rd = resistance(delay_ff);
+        // The same resistance reproduces this load and the same response.
+        if next_rd != rd {
+            rd = next_rd;
             continue;
         }
         let (lower, upper) = levels;
         let transition = step.crossing(upper)? - step.crossing(lower)?;
         let slew = transition / (rd * ((1.0 - lower) / (1.0 - upper)).ln());
         return (slew.is_finite() && slew >= 0.0).then_some(Loads {
-            delay_ff: next,
+            delay_ff,
             slew_ff: slew,
         });
     }
@@ -421,7 +409,7 @@ mod tests {
     }
 
     #[test]
-    fn a_table_linear_in_its_load_ends_the_iteration_in_its_second_round() {
+    fn a_table_linear_in_its_load_needs_two_slope_reads() {
         use std::cell::Cell;
         let pi = PiModel {
             near_ff: 1.0,

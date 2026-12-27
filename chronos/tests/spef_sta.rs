@@ -1631,38 +1631,36 @@ fn a_table_whose_slope_jumps_with_the_load_leaves_the_net_at_its_total() {
     assert_ne!(shielded.paths, elmore.paths);
 }
 
-#[test]
-fn loads_within_the_tolerance_but_across_a_table_knot_are_not_converged() {
+#[track_caller]
+fn assert_knot_cycle_uses_total_load(
+    knots: &[f64],
+    resistances: &[f64],
+    spef: &str,
+    delay_ps: f64,
+) {
     use chronos::liberty::{Table, Variable};
     use chronos::nldm::Table1d;
 
-    // Delay slopes of ln 2 times 2, 0.799999 and 0.8 ps/fF, so Rd is those
-    // figures in kilohm. From the 5 fF of the net the loads run 1.65383151,
-    // 1.65383003, 3.71602337 and 1.65383151 fF again. The first two are
-    // within the tolerance but on two sides of the knot at 1.653831 fF.
-    let knots = vec![0.0, 1.653831, 3.0, 10.0];
     let mut delays = vec![0.0];
-    for (span, slope) in knots.windows(2).zip([2.0, 0.799999, 0.8]) {
-        delays.push(delays[delays.len() - 1] + LN_2 * slope * (span[1] - span[0]));
+    for (span, rd) in knots.windows(2).zip(resistances) {
+        delays.push(delays[delays.len() - 1] + LN_2 * rd * (span[1] - span[0]));
     }
     let table = |values: Vec<f64>| {
         Some(Table::One {
             variable_1: Variable::TotalOutputNetCapacitance,
-            table: Table1d::new(knots.clone(), values).unwrap(),
+            table: Table1d::new(knots.to_vec(), values).unwrap(),
         })
     };
     let mut library = stdcells();
     let arc = &mut library.cells[0].pins[1].timing[0];
-    arc.cell_rise = table(delays.clone());
+    arc.cell_rise = table(delays);
     arc.cell_fall = arc.cell_rise.clone();
     arc.rise_transition = table(knots.iter().map(|c| c * 4.0_f64.ln()).collect());
     arc.fall_transition = arc.rise_transition.clone();
 
     let netlist = design(CHAIN, &library);
     let constraints = combinational(&["a"], &["b"]);
-    let spef = parasitics(
-        "*D_NET n 3\n*CONN\n*I u1:ZN O\n*I u2:A I\n*CAP\n1 u1:ZN 1\n2 u2:A 2\n*RES\n1 u1:ZN u2:A 1\n*END\n",
-    );
+    let spef = parasitics(spef);
     let shielded = effective_capacitance(&library, &netlist, &constraints, &spef);
     let options = AnalysisOptions {
         wire_model: WireModel::Elmore,
@@ -1670,11 +1668,37 @@ fn loads_within_the_tolerance_but_across_a_table_knot_are_not_converged() {
         ..AnalysisOptions::default()
     };
     let elmore = analyze_with_options(&netlist, &constraints, Some(&spef), &options).unwrap();
+    let driver = point(path(&shielded, "b", Analysis::Max), "u1/ZN");
+    within(driver.delay, delay_ps, 1e-6);
+    within(driver.slew, 5.0 * 4.0_f64.ln(), 1e-9);
     assert_eq!(shielded.paths, elmore.paths);
     assert_eq!(shielded.annotations, elmore.annotations);
-    let driver = point(path(&shielded, "b", Analysis::Max), "u1/ZN");
-    within(driver.delay, 4.148_206, 1e-6);
-    within(driver.slew, 5.0 * 4.0_f64.ln(), 1e-9);
+}
+
+#[test]
+fn close_loads_across_a_table_knot_can_cycle() {
+    // From 5 fF the loads run 1.65383151, 1.65383003, 3.71602337 and
+    // 1.65383151 fF again. The first two straddle the knot at 1.653831 fF.
+    assert_knot_cycle_uses_total_load(
+        &[0.0, 1.653831, 3.0, 10.0],
+        &[2.0, 0.799999, 0.8],
+        "*D_NET n 3\n*CONN\n*I u1:ZN O\n*I u2:A I\n*CAP\n1 u1:ZN 1\n2 u2:A 2\n*RES\n1 u1:ZN u2:A 1\n*END\n",
+        4.148_206,
+    );
+}
+
+#[test]
+fn close_resistances_across_table_knots_can_cycle() {
+    // The 1 kΩ wire has 3 fF plus the 2 fF receiver at its far end. From
+    // 5 fF the loads run 0.3393767011, 0.3393735085, 0.3393671234,
+    // 3.8997500048 and 0.3393767011 fF again. The first two read driver
+    // resistances that differ by less than one part per million.
+    assert_knot_cycle_uses_total_load(
+        &[0.0, 0.339370, 0.339375, 3.0, 10.0],
+        &[3.0, 1.0499985, 1.0499995, 1.05],
+        "*D_NET n 3\n*CONN\n*I u1:ZN O\n*I u2:A I\n*CAP\n1 u2:A 3\n*RES\n1 u1:ZN u2:A 1\n*END\n",
+        4.097_727,
+    );
 }
 
 #[test]
