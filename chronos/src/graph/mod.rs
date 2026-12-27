@@ -7,17 +7,17 @@
 //! delay arc of a cell gives an edge from its related pin to the pin it sits
 //! on, and the edge carries the arc's sense and its tables. A combinational
 //! arc is a delay arc, and so is the clock-to-output arc of a sequential cell,
-//! `rising_edge` or `falling_edge`. A timing group with no `timing_type` is
-//! combinational, the attribute's default.
+//! `rising_edge` or `falling_edge`, and the `clear` or `preset` arc of one,
+//! unless [`GraphOptions`] leaves it out. A timing group with no
+//! `timing_type` is combinational, the attribute's default.
 //!
 //! A setup, hold, recovery or removal arc is not an edge: it propagates
 //! nothing. It is kept as a [`TimingCheck`] on its pin, against the related
 //! pin. The related pin of a check or of a clock-to-output arc is the clock
 //! pin of a sequential cell. Timing starts at an input port and at such a
 //! clock pin, and ends at an output port and at a pin with a check; an
-//! `inout` port is both. Any other timing group — a three-state, clear or
-//! preset arc, a clock period or path check — is passed over: it is neither
-//! an edge nor a check.
+//! `inout` port is both. Any other timing group — a three-state arc, a clock
+//! period or path check — is passed over: it is neither an edge nor a check.
 //!
 //! The levels follow Kahn's algorithm (A. B. Kahn, "Topological sorting of
 //! large networks", Communications of the ACM 5(11), 1962). A vertex that no
@@ -37,14 +37,12 @@ use crate::liberty::{Direction, TimingArc, TimingSense, TimingType};
 use crate::netlist::{NetId, Netlist, Terminal};
 
 /// Builds the timing graph of a netlist that [`link`](crate::netlist::link)
-/// resolved against a library.
+/// resolved against a library, with every delay arc the library states: what
+/// [`build_with`] gives under [`GraphOptions::default`].
 ///
 /// # Errors
 ///
-/// Returns a [`GraphError::Loop`] when the propagation edges form a cycle, a
-/// [`GraphError::NoRelatedPin`] or a [`GraphError::UnknownRelatedPin`] when a
-/// delay arc or a check of an instantiated cell names no related pin, or one
-/// its cell does not have.
+/// Returns the errors of [`build_with`].
 ///
 /// # Examples
 ///
@@ -83,7 +81,96 @@ use crate::netlist::{NetId, Netlist, Terminal};
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn build<'lib>(netlist: &Netlist<'lib>) -> Result<TimingGraph<'lib>, GraphError> {
-    Builder::new(netlist).run()
+    build_with(netlist, &GraphOptions::default())
+}
+
+/// What the graph reads of the timing groups of the library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GraphOptions {
+    /// Whether the `clear` and `preset` arcs of a sequential cell are delay
+    /// arcs, which an edge carries from the clear or preset pin to the pin
+    /// it sits on. A `clear` arc drives a falling edge at that pin alone, a
+    /// `preset` arc a rising one, and the arc's `timing_sense` says which
+    /// edges of its related pin launch it, as for any other arc. The
+    /// default reads them. Left out, a path through a reset or a set pin
+    /// ends at the pin's recovery and removal checks, as a path through an
+    /// arc the graph does not read does.
+    pub clear_preset_arcs: bool,
+}
+
+impl Default for GraphOptions {
+    /// The `clear` and `preset` arcs are delay arcs.
+    fn default() -> Self {
+        Self {
+            clear_preset_arcs: true,
+        }
+    }
+}
+
+/// Builds the timing graph of a netlist that [`link`](crate::netlist::link)
+/// resolved against a library, reading the timing groups of the library as
+/// `options` says. [`build`] is this under [`GraphOptions::default`].
+///
+/// # Errors
+///
+/// Returns a [`GraphError::Loop`] when the propagation edges form a cycle, a
+/// [`GraphError::NoRelatedPin`] or a [`GraphError::UnknownRelatedPin`] when a
+/// delay arc or a check of an instantiated cell names no related pin, or one
+/// its cell does not have.
+///
+/// # Examples
+///
+/// ```
+/// use chronos::graph::{build, build_with, EdgeKind, GraphOptions};
+/// use chronos::liberty::{parse as parse_library, Library, TimingType};
+/// use chronos::netlist::{link, parse};
+///
+/// let library_src = r#"
+///   library (demo) {
+///     time_unit : "1ps"; capacitive_load_unit (1, ff); voltage_unit : "1V";
+///     current_unit : "1mA"; pulling_resistance_unit (1, kohm); leakage_power_unit : "1nW";
+///     lu_table_template (t) {
+///       variable_1 : input_net_transition;
+///       index_1 ( "5.0, 50.0" );
+///     }
+///     cell (DFFRN) {
+///       ff (IQ, IQN) { clocked_on : "CK"; next_state : "D"; clear : "RN'"; }
+///       pin (CK) { direction : input; }
+///       pin (D) { direction : input; }
+///       pin (RN) { direction : input; }
+///       pin (Q) {
+///         direction : output;
+///         timing () {
+///           related_pin : "RN"; timing_sense : positive_unate; timing_type : clear;
+///           cell_fall (t) { values ( "20.0, 35.0" ); }
+///           fall_transition (t) { values ( "10.0, 20.0" ); }
+///         }
+///       }
+///     }
+///   }
+/// "#;
+/// let library = Library::from_ast(&parse_library(library_src)?)?;
+/// let netlist_src = "module top (ck, d, rn, q);\n  input ck, d, rn;\n  output q;\n  DFFRN ff1 (.CK(ck), .D(d), .RN(rn), .Q(q));\nendmodule\n";
+/// let netlist = link(&parse(netlist_src)?.modules[0], &library)?;
+///
+/// // By default the clear arc joins RN to Q, as a delay arc of the cell.
+/// let graph = build(&netlist)?;
+/// assert_eq!(graph.edges.len(), 5, "four net edges and the clear arc");
+/// let EdgeKind::Arc { arc, .. } = graph.edges[4].kind else {
+///     panic!("the last edge is the cell's arc")
+/// };
+/// assert_eq!(arc.timing_type, Some(TimingType::Clear));
+///
+/// // Told otherwise, the graph passes the arc over and has one edge less.
+/// let graph = build_with(&netlist, &GraphOptions { clear_preset_arcs: false })?;
+/// assert_eq!(graph.edges.len(), 4);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn build_with<'lib>(
+    netlist: &Netlist<'lib>,
+    options: &GraphOptions,
+) -> Result<TimingGraph<'lib>, GraphError> {
+    Builder::new(netlist, *options).run()
 }
 
 /// A vertex of a [`TimingGraph`]: its index among its `vertices`.
@@ -357,14 +444,18 @@ enum Role {
     Combinational,
     /// The clock-to-output arc of a sequential cell, which an edge carries.
     ClockToOutput,
+    /// The `clear` or `preset` arc of a sequential cell, which an edge
+    /// carries when the options read it.
+    ClearPreset,
     /// A check, which stays on its pin.
     Check(TimingType),
 }
 
 impl Role {
     /// The role of a timing group with `timing_type`, or `None` for a group
-    /// the graph does not read.
-    fn of(timing_type: Option<TimingType>) -> Option<Self> {
+    /// the graph does not read. A `clear` or `preset` arc is read when
+    /// `clear_preset_arcs` says so.
+    fn of(timing_type: Option<TimingType>, clear_preset_arcs: bool) -> Option<Self> {
         match timing_type {
             None
             | Some(
@@ -373,6 +464,9 @@ impl Role {
                 | TimingType::CombinationalFall,
             ) => Some(Self::Combinational),
             Some(TimingType::RisingEdge | TimingType::FallingEdge) => Some(Self::ClockToOutput),
+            Some(TimingType::Clear | TimingType::Preset) if clear_preset_arcs => {
+                Some(Self::ClearPreset)
+            }
             Some(
                 timing_type @ (TimingType::SetupRising
                 | TimingType::SetupFalling
@@ -396,6 +490,7 @@ impl Role {
 
 struct Builder<'net, 'lib> {
     netlist: &'net Netlist<'lib>,
+    options: GraphOptions,
     /// The vertex of each port bit, by net bit. A net bit that is not a port
     /// holds the number of port bits before it, which nothing looks up: a
     /// terminal is a port exactly when a port declaration covers its net bit.
@@ -407,9 +502,10 @@ struct Builder<'net, 'lib> {
 }
 
 impl<'net, 'lib> Builder<'net, 'lib> {
-    fn new(netlist: &'net Netlist<'lib>) -> Self {
+    fn new(netlist: &'net Netlist<'lib>, options: GraphOptions) -> Self {
         Self {
             netlist,
+            options,
             port_vertex: Vec::new(),
             first_pin: Vec::new(),
             graph: TimingGraph {
@@ -493,7 +589,7 @@ impl<'net, 'lib> Builder<'net, 'lib> {
     /// that sits on its cell's pin `pin`, and marks the pin the arc makes a
     /// clock.
     fn add_arc(&mut self, index: usize, pin: &str, arc: &'lib TimingArc) -> Result<(), GraphError> {
-        let Some(role) = Role::of(arc.timing_type) else {
+        let Some(role) = Role::of(arc.timing_type, self.options.clear_preset_arcs) else {
             return Ok(());
         };
         let instance = &self.netlist.instances[index];
@@ -532,7 +628,7 @@ impl<'net, 'lib> Builder<'net, 'lib> {
             return Ok(());
         };
         match role {
-            Role::Combinational | Role::ClockToOutput => self.add_edge(
+            Role::Combinational | Role::ClockToOutput | Role::ClearPreset => self.add_edge(
                 from,
                 to,
                 EdgeKind::Arc {
@@ -568,49 +664,67 @@ impl<'net, 'lib> Builder<'net, 'lib> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Role, TimingType};
+    use super::{build, build_with, EdgeKind, GraphOptions, Role, TimingType, VertexId};
+    use crate::liberty::{parse as parse_library, Library, TimingSense};
+    use crate::netlist::{link, parse, Terminal};
+
+    type R<T> = Result<T, Box<dyn std::error::Error>>;
 
     #[test]
     fn each_timing_type_has_its_role() {
         use TimingType::*;
-        for combinational in [Combinational, CombinationalRise, CombinationalFall] {
-            assert_eq!(Role::of(Some(combinational)), Some(Role::Combinational));
+        for clear_preset_arcs in [true, false] {
+            for combinational in [Combinational, CombinationalRise, CombinationalFall] {
+                assert_eq!(
+                    Role::of(Some(combinational), clear_preset_arcs),
+                    Some(Role::Combinational)
+                );
+            }
+            assert_eq!(Role::of(None, clear_preset_arcs), Some(Role::Combinational));
+            for clock_to_output in [RisingEdge, FallingEdge] {
+                assert_eq!(
+                    Role::of(Some(clock_to_output), clear_preset_arcs),
+                    Some(Role::ClockToOutput)
+                );
+            }
+            for check in [
+                SetupRising,
+                SetupFalling,
+                HoldRising,
+                HoldFalling,
+                RecoveryRising,
+                RecoveryFalling,
+                RemovalRising,
+                RemovalFalling,
+            ] {
+                assert_eq!(
+                    Role::of(Some(check), clear_preset_arcs),
+                    Some(Role::Check(check))
+                );
+            }
+            for passed in [
+                ThreeStateStable,
+                ThreeStateRise,
+                ThreeStateFall,
+                ThreeStateDisable,
+                ThreeStateDisableRise,
+                ThreeStateDisableFall,
+                NonUnate,
+                MinimumPeriod,
+                MaxClockTreePath,
+                MinClockTreePath,
+                NochangeHighHigh,
+                NochangeHighLow,
+                NochangeLowHigh,
+                NochangeLowLow,
+            ] {
+                assert_eq!(Role::of(Some(passed), clear_preset_arcs), None);
+            }
         }
-        assert_eq!(Role::of(None), Some(Role::Combinational));
-        for clock_to_output in [RisingEdge, FallingEdge] {
-            assert_eq!(Role::of(Some(clock_to_output)), Some(Role::ClockToOutput));
-        }
-        for check in [
-            SetupRising,
-            SetupFalling,
-            HoldRising,
-            HoldFalling,
-            RecoveryRising,
-            RecoveryFalling,
-            RemovalRising,
-            RemovalFalling,
-        ] {
-            assert_eq!(Role::of(Some(check)), Some(Role::Check(check)));
-        }
-        for passed in [
-            ThreeStateStable,
-            ThreeStateRise,
-            ThreeStateFall,
-            ThreeStateDisable,
-            ThreeStateDisableRise,
-            ThreeStateDisableFall,
-            NonUnate,
-            Clear,
-            Preset,
-            MinimumPeriod,
-            MaxClockTreePath,
-            MinClockTreePath,
-            NochangeHighHigh,
-            NochangeHighLow,
-            NochangeLowHigh,
-            NochangeLowLow,
-        ] {
-            assert_eq!(Role::of(Some(passed)), None);
+        // A clear or preset arc is a delay arc of its own kind, or nothing.
+        for arc in [Clear, Preset] {
+            assert_eq!(Role::of(Some(arc), true), Some(Role::ClearPreset));
+            assert_eq!(Role::of(Some(arc), false), None);
         }
     }
 
@@ -619,5 +733,60 @@ mod tests {
         assert!(Role::ClockToOutput.is_clocked());
         assert!(Role::Check(TimingType::SetupRising).is_clocked());
         assert!(!Role::Combinational.is_clocked());
+        assert!(!Role::ClearPreset.is_clocked());
+    }
+
+    /// A flop with a `clear` or a `preset` arc of `timing_type` and `sense`
+    /// from `RN` to `Q`, stating every table.
+    fn with_arc(timing_type: &str, sense: &str) -> String {
+        format!(
+            "library (demo) {{\n    time_unit : \"1ps\"; capacitive_load_unit (1, ff); voltage_unit : \"1V\";\n    current_unit : \"1mA\"; pulling_resistance_unit (1, kohm); leakage_power_unit : \"1nW\";\n    lu_table_template (t) {{\n      variable_1 : input_net_transition;\n      index_1 ( \"5.0, 50.0\" );\n    }}\n    cell (DFFRN) {{\n      ff (IQ, IQN) {{ clocked_on : \"CK\"; next_state : \"D\"; clear : \"RN'\"; }}\n      pin (CK) {{ direction : input; }}\n      pin (D) {{ direction : input; }}\n      pin (RN) {{ direction : input; }}\n      pin (Q) {{\n        direction : output;\n        timing () {{\n          related_pin : \"RN\"; timing_sense : {sense}; timing_type : {timing_type};\n          cell_rise (t) {{ values ( \"20.0, 35.0\" ); }}\n          cell_fall (t) {{ values ( \"20.0, 35.0\" ); }}\n          rise_transition (t) {{ values ( \"10.0, 20.0\" ); }}\n          fall_transition (t) {{ values ( \"10.0, 20.0\" ); }}\n        }}\n      }}\n    }}\n  }}\n"
+        )
+    }
+
+    const NETLIST: &str = "module top (ck, d, rn, q);\n  input ck, d, rn;\n  output q;\n  DFFRN ff1 (.CK(ck), .D(d), .RN(rn), .Q(q));\nendmodule\n";
+
+    #[test]
+    fn a_clear_or_preset_arc_is_an_edge_unless_the_options_leave_it_out() -> R<()> {
+        for (timing_type, sense) in [
+            ("clear", "positive_unate"),
+            ("preset", "positive_unate"),
+            ("clear", "negative_unate"),
+        ] {
+            let library = Library::from_ast(&parse_library(&with_arc(timing_type, sense))?)?;
+            let netlist = link(&parse(NETLIST)?.modules[0], &library)?;
+
+            let graph = build(&netlist)?;
+            // Four net edges, then the arc from RN to Q with its sense.
+            let vertex_of = |pin: usize| {
+                graph
+                    .vertices
+                    .iter()
+                    .position(|v| v.terminal == Terminal::Pin { instance: 0, pin })
+                    .unwrap()
+            };
+            let (from, to) = (VertexId(vertex_of(2)), VertexId(vertex_of(3)));
+            assert_eq!(graph.edges.len(), 5);
+            let EdgeKind::Arc { sense: stated, arc } = &graph.edges[4].kind else {
+                panic!("the last edge is the cell's arc")
+            };
+            assert_eq!((graph.edges[4].from, graph.edges[4].to), (from, to));
+            assert_eq!(*stated, TimingSense::from_name(sense));
+            assert_eq!(arc.timing_type, TimingType::from_name(timing_type));
+            assert!(!graph.vertices[from.0].clock, "the clear pin is no clock");
+
+            let graph = build_with(
+                &netlist,
+                &GraphOptions {
+                    clear_preset_arcs: false,
+                },
+            )?;
+            assert_eq!(graph.edges.len(), 4, "{timing_type} left out");
+            assert!(graph
+                .edges
+                .iter()
+                .all(|edge| matches!(edge.kind, EdgeKind::Net(_))));
+        }
+        Ok(())
     }
 }

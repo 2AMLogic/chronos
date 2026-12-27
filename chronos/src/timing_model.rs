@@ -105,10 +105,11 @@
 //! * a register with an asynchronous clear or preset, and any recovery or
 //!   removal check;
 //! * a latch;
-//! * a timing group the analysis does not read, or reads for one output edge
-//!   alone: a three-state, clear, preset, minimum-period, clock-tree or
-//!   no-change arc, or one of `combinational_rise` or `combinational_fall`
-//!   type. A clock-to-output path must also produce both output edges;
+//! * a timing group the model cannot state: one the analysis does not read,
+//!   a three-state, minimum-period, clock-tree or no-change arc; a `clear`
+//!   or `preset` arc, which the analysis reads for one output edge alone; or
+//!   one of `combinational_rise` or `combinational_fall` type, likewise. A
+//!   clock-to-output path must also produce both output edges;
 //! * registers that capture, or launch, on different edges of the port, or a
 //!   clock network whose arcs are not unate;
 //! * a data input whose paths to a register's data pin arrive with both

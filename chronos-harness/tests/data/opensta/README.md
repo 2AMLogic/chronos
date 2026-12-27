@@ -23,6 +23,15 @@ again, byte for byte, so its report of `async_reset` comes from the same
 program that produced them. It runs as an external program in a container;
 nothing of it is linked, embedded or vendored here.
 
+The reports of `async_reset`, its four exception cases among them, were taken
+again when its cell got a `clear` arc and the fixture a second register, with
+the program told to search the arc: the run of a fixture whose library states
+a `clear` or `preset` arc sets `sta_preset_clear_arcs_enabled 1`, which the
+program leaves at 0 by default, and says so on a `CHRONOS_PRESET_CLEAR_ARCS`
+line, as it names a delay calculator on a `CHRONOS_DELAY_CALCULATOR` one.
+`chronos::sta` times those arcs by default, so its report is the one the
+program prints with them searched.
+
 `<fixture>.<case>.txt` is the same run for each constraint case under
 `fixtures/<fixture>/exceptions/`. The [delay cases](../../../../fixtures/README.md#delay-bounds)
 omit only the trailing blank lines from the raw output. Two cases have
@@ -66,6 +75,36 @@ is data derived from the fixture tables. Nothing here comes from the tool's
 source or repository. `tests/opensta.rs` and `tests/spef_sta.rs` parse these
 files to check the adapter and the analysis without needing the program
 installed.
+
+## The clear and preset arcs
+
+`clear_preset/` is a small design of the harness's own, written like the
+fixtures and from the same hand-linear formulas: a flip-flop with a clear
+arc whose output feeds a flip-flop with a preset arc, with its library,
+netlist, constraints and a `README.md` deriving the numbers. It is not a
+fixture: `tests/clear_preset_sta.rs` loads it, analyzes it through
+`chronos::sta` and compares the report with the two captures, within
+0.0001 ps:
+
+```sh
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- \
+  --top clear_preset --lib tests/data/opensta/clear_preset/clear_preset.lib \
+  --verilog tests/data/opensta/clear_preset/clear_preset.v \
+  --sdc tests/data/opensta/clear_preset/clear_preset.sdc --preset-clear-arcs --raw
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- \
+  --top clear_preset --lib tests/data/opensta/clear_preset/clear_preset.lib \
+  --verilog tests/data/opensta/clear_preset/clear_preset.v \
+  --sdc tests/data/opensta/clear_preset/clear_preset.sdc --raw
+```
+
+| File | Setting |
+|---|---|
+| `clear_preset/clear_preset.txt` | `--preset-clear-arcs`: the program searches the `clear` and `preset` arcs, as `chronos::sta` does by default (`AnalysisOptions::clear_preset_arcs` on) |
+| `clear_preset/clear_preset.arcs_off.txt` | the program's default, no such arc searched: what `chronos::sta` reports with the option off, no path through a reset or a set pin |
+
+The test runs the program again under both settings whenever it is installed.
+Like the other captures, these files hold only `CHRONOS_*` lines and data the
+program derived from the inputs.
 
 ## Captured guidance reports
 

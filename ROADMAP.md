@@ -49,7 +49,22 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    clock edge their `timing_type` names, and a data edge without a constraint
    table has no check (#101,
    [`fixtures/async_reset/README.md`](fixtures/async_reset/README.md)).
-   Propagation through `clear` and `preset` arcs is not analyzed.
+   The `clear` and `preset` arcs of a register are timed as delay arcs
+   (#172): a `clear` arc drives a falling output edge alone and a `preset`
+   arc a rising one, from the input edges its `timing_sense` names, and a
+   path through a reset or a set pin goes on through the register's output
+   past the pin's recovery and removal checks. `chronos::sta` reads them
+   by default, where OpenSTA searches them only with
+   `sta_preset_clear_arcs_enabled` set;
+   `AnalysisOptions::clear_preset_arcs` leaves them out. `async_reset` has a
+   second register whose data pin the reset reaches through the clear arc as
+   the latest and the earliest arrival, and agrees with the oracle within
+   1e-4 ps with the arcs searched
+   ([`fixtures/async_reset/README.md`](fixtures/async_reset/README.md));
+   `chronos-harness/tests/clear_preset_sta.rs` compares a clear and a preset
+   arc with the oracle under both settings of the option. An arc without the
+   table of the edge it drives is a typed error once a path needs it, and a
+   reset fed from the register's own output is a loop.
 4. **SDC drives fixture timing, with timing exceptions.** The fixtures use
    `TimingConstraints::try_from` to analyze the clocks, I/O delays, transitions
    and loads in their committed `.sdc` files (#39, #56, #84). A vertex keeps
@@ -206,8 +221,11 @@ Also true on `main`:
 ## Now
 
 The four timing exceptions of plan step 4 are implemented, and so is the
-effective capacitance of plan step 5 (#161). What remains of step 5 is
-to weigh the default wire model again with it.
+effective capacitance of plan step 5 (#161). The `clear` and `preset` arcs
+of plan step 3 are timed (#172); what remains there is to characterize them
+(plan step 6) and to let the black-box model extract a register that has
+one. What remains of step 5 is to weigh the default wire model again with
+it.
 
 ## Next
 

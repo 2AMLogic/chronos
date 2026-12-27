@@ -224,12 +224,14 @@ fn async_reset_golden_matches_the_hand_derivation() {
             ("ff1/D", Analysis::Min, 22.3),
             ("ff1/D", Analysis::Max, 59.7),
             ("ff1/RN", Analysis::Min, -1.7125),
-            ("ff1/RN", Analysis::Max, -2.7125)
+            ("ff1/RN", Analysis::Max, -2.7125),
+            ("ff2/D", Analysis::Min, 24.38),
+            ("ff2/D", Analysis::Max, -21.95)
         ]
     );
     assert_eq!(
         (g.worst_negative_slack_ps, g.total_negative_slack_ps),
-        (-2.7125, -4.425)
+        (-21.95, -26.375)
     );
 
     // The rising edge of rn ends the reset: recovered against the clock
@@ -273,18 +275,73 @@ fn async_reset_golden_matches_the_hand_derivation() {
     endpoint(path(&g, "ff1/D", Analysis::Min), "din", 22.3, 50.0, 27.7);
     endpoint(path(&g, "ff1/D", Analysis::Max), "din", 59.7, 50.0, 109.7);
 
+    // The falling edge of rn begins the reset and clears Q of ff1 through
+    // the clear arc, 16 + 0.30 * 16 + 0.6 * 4 = 23.2 ps later with a
+    // 10 + 0.20 * 16 + 0.5 * 4 = 15.2 ps transition. It is both the latest
+    // and the earliest arrival at ff2/D, whose transition is the worse of
+    // the arc's and the 15.25 ps of the clock-to-output arc: a setup time of
+    // 6 + 0.20 * 15.25 and a hold time of 2 + 0.10 * 15.2.
+    let setup = path(&g, "ff2/D", Analysis::Max);
+    endpoint(setup, "rn", -21.95, 135.6, 113.65);
+    check(setup, "rn", (Transition::Fall, 90.0, 0.0, 20.0, 2.0, 1));
+    check(
+        setup,
+        "ff1/Q",
+        (Transition::Fall, 135.6, 23.2, 15.25, 4.0, 1),
+    );
+    check_capture(
+        setup,
+        "ckbuf2/Z",
+        (Transition::Rise, 122.7, 22.7, 16.25, 4.5, 1),
+    );
+    // A pin that drives no net states its arrival, delay and transition
+    // alone.
+    let at = |pin: &str, (arrival, delay, slew): (f64, f64, f64)| {
+        let q = point(setup, pin);
+        assert_eq!(q.transition, Transition::Fall, "{pin}");
+        assert_eq!(
+            (q.arrival_ps, q.delay_ps, q.slew_ps),
+            (arrival, delay, Some(slew)),
+            "{pin}"
+        );
+        assert_eq!((q.cap_ff, q.fanout), (None, None), "{pin}");
+    };
+    at("ff1/RN", (112.4, 0.0, 16.0));
+    at("ff2/D", (135.6, 0.0, 15.25));
+    assert_eq!(setup.adjustments.len(), 1);
+    assert_eq!(setup.adjustments[0].label, "library setup time");
+    assert_eq!(setup.adjustments[0].delay_ps, -9.05);
+    let hold = path(&g, "ff2/D", Analysis::Min);
+    endpoint(hold, "rn", 24.38, 50.6, 26.22);
+    check(hold, "rn", (Transition::Fall, 5.0, 0.0, 20.0, 2.0, 1));
+    check(hold, "ff1/Q", (Transition::Fall, 50.6, 23.2, 15.2, 4.0, 1));
+    check_capture(
+        hold,
+        "ckbuf2/Z",
+        (Transition::Rise, 22.7, 22.7, 16.25, 4.5, 1),
+    );
+    assert_eq!(hold.adjustments[0].label, "library hold time");
+    assert_eq!(hold.adjustments[0].delay_ps, 3.52);
+
+    // dout is launched by ff2, behind a clock buffer of its own that sees
+    // the edge at the same 22.7 ps and 16.25 ps as ff1 does.
     let dout_min = path(&g, "dout", Analysis::Min);
-    endpoint(dout_min, "ff1", 76.775, 56.775, -20.0);
+    endpoint(dout_min, "ff2", 76.775, 56.775, -20.0);
     check(
         dout_min,
-        "ff1/Q",
+        "ckbuf2/Z",
+        (Transition::Rise, 22.7, 22.7, 16.25, 4.5, 1),
+    );
+    check(
+        dout_min,
+        "ff2/Q",
         (Transition::Fall, 56.775, 34.075, 19.25, 12.0, 1),
     );
     let dout_max = path(&g, "dout", Analysis::Max);
-    endpoint(dout_max, "ff1", 30.225, 59.775, 90.0);
+    endpoint(dout_max, "ff2", 30.225, 59.775, 90.0);
     check(
         dout_max,
-        "ff1/Q",
+        "ff2/Q",
         (Transition::Rise, 59.775, 37.075, 19.25, 12.0, 1),
     );
 }

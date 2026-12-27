@@ -10,8 +10,10 @@
 //! depends only on the program's documented command line and report text:
 //! nothing of the tool is linked, embedded or vendored, and its licence
 //! splash is switched off so that no tool text reaches the output. A run
-//! may also read SPEF parasitics and choose the program's delay calculator.
-//! Tested with OpenSTA 3.1.0.
+//! may also read SPEF parasitics, choose the program's delay calculator,
+//! and have the program search the `clear` and `preset` arcs of the library
+//! ([`StaRun::preset_clear_arcs`]), which it leaves out by default where
+//! `chronos::sta` times them. Tested with OpenSTA 3.1.0.
 //!
 //! [`TimingReport`]: crate::report::TimingReport
 
@@ -79,6 +81,7 @@ pub struct StaRun {
     sdc: Option<PathBuf>,
     spef: Option<PathBuf>,
     delay_calculator: Option<String>,
+    preset_clear_arcs: bool,
     sdf: Option<PathBuf>,
     write_sdf: Option<PathBuf>,
     digits: u32,
@@ -94,6 +97,7 @@ impl StaRun {
             sdc: None,
             spef: None,
             delay_calculator: None,
+            preset_clear_arcs: false,
             sdf: None,
             write_sdf: None,
             digits: DEFAULT_TIME_DIGITS,
@@ -101,13 +105,16 @@ impl StaRun {
     }
 
     /// The run of a fixture: the shared cell library, its netlist, its
-    /// constraints and, if it has parasitics, its SPEF file.
+    /// constraints and, if it has parasitics, its SPEF file. The program
+    /// searches the `clear` and `preset` arcs when the fixture says it has
+    /// some ([`Fixture::preset_clear_arcs`]), as `chronos::sta` does.
     /// [`StaRun::sdc`] and [`StaRun::spef`] replace a file chosen here.
     pub fn of(fixture: &Fixture) -> Self {
         let run = Self::new(fixture.top())
             .liberty(fixtures::cells())
             .verilog(fixture.verilog())
-            .sdc(fixture.sdc());
+            .sdc(fixture.sdc())
+            .preset_clear_arcs(fixture.preset_clear_arcs);
         match fixture.spef() {
             Some(spef) => run.spef(spef),
             None => run,
@@ -148,10 +155,22 @@ impl StaRun {
 
     /// Chooses the delay calculator of the program by name, such as
     /// `lumped_cap` or `dmp_ceff_elmore`, in place of its default. The run
-    /// prints the name on a `CHRONOS_DELAY_CALCULATOR` line of its own, so
-    /// that captured text records the setting it was produced with.
+    /// prints the name on a [`DELAY_CALCULATOR_LINE`] of its own, so that
+    /// captured text records the setting it was produced with.
     pub fn delay_calculator(mut self, name: impl Into<String>) -> Self {
         self.delay_calculator = Some(name.into());
+        self
+    }
+
+    /// Has the program search the `clear` and `preset` arcs of the library,
+    /// with its `sta_preset_clear_arcs_enabled`, which it leaves out of
+    /// every path by default. `chronos::sta` times them unless
+    /// `AnalysisOptions::clear_preset_arcs` is off, so a run compared with
+    /// that analysis of a design with such arcs sets this. The run prints
+    /// the setting on a [`PRESET_CLEAR_ARCS_LINE`] of its own, so that
+    /// captured text records the setting it was produced with.
+    pub fn preset_clear_arcs(mut self, search: bool) -> Self {
+        self.preset_clear_arcs = search;
         self
     }
 
@@ -180,9 +199,10 @@ impl StaRun {
     }
 
     /// The Tcl commands the run consists of: read, link, constrain, read
-    /// the parasitics, choose the delay calculator and read an SDF file if
-    /// the run has them, then report every endpoint's worst early and late
-    /// path in ps and fF, or write the run's SDF file.
+    /// the parasitics, choose the delay calculator, search the `clear` and
+    /// `preset` arcs and read an SDF file if the run has them, then report
+    /// every endpoint's worst early and late path in ps and fF, or write
+    /// the run's SDF file.
     pub fn command_file(&self) -> String {
         self.command_file_from(Path::new(""))
     }
@@ -202,8 +222,9 @@ impl StaRun {
     }
 
     /// The commands a run starts with: read, link, constrain, read the
-    /// parasitics, choose the delay calculator and read an SDF file if the
-    /// run has them, then write its SDF file if it has one.
+    /// parasitics, choose the delay calculator, search the `clear` and
+    /// `preset` arcs and read an SDF file if the run has them, then write
+    /// its SDF file if it has one.
     fn setup_tcl(&self, base: &Path) -> String {
         let mut tcl = format!(
             "set top {}\nputs \"CHRONOS_DESIGN\\t$top\"\n",
@@ -232,6 +253,11 @@ impl StaRun {
             tcl.push_str(&format!(
                 "read_spef {}\n",
                 tcl_word(&base.join(sdf).to_string_lossy())
+            ));
+        }
+        if self.preset_clear_arcs {
+            tcl.push_str(&format!(
+                "set sta_preset_clear_arcs_enabled 1\nputs \"{PRESET_CLEAR_ARCS_LINE}\\t$sta_preset_clear_arcs_enabled\"\n"
             ));
         }
         if let Some(sdf) = &self.sdf {
@@ -881,6 +907,9 @@ fn is_diagnostic(line: &str, kind: &str) -> bool {
 /// The marker a run prints before the name of the delay calculator it was
 /// told to use.
 pub const DELAY_CALCULATOR_LINE: &str = "CHRONOS_DELAY_CALCULATOR";
+/// The marker a run prints before the value it set the program's
+/// `sta_preset_clear_arcs_enabled` to.
+pub const PRESET_CLEAR_ARCS_LINE: &str = "CHRONOS_PRESET_CLEAR_ARCS";
 const DESIGN_LINE: &str = "CHRONOS_DESIGN\t";
 const CLOCK_LINE: &str = "CHRONOS_CLOCK\t";
 const SOURCE_LINE: &str = "CHRONOS_SOURCE\t";

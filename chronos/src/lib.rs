@@ -10,8 +10,9 @@
 //! typed constraint model it builds, [`spef`], the parasitic RC net reader
 //! and RC tree delay and slew calculator, and [`sta`], the static timing analysis
 //! of a netlist under parsed SDC or programmatic constraints, with
-//! register-to-register setup and hold checks and with the recovery and
-//! removal checks of asynchronous resets, on ideal or propagated clocks, and
+//! register-to-register setup and hold checks, with the recovery and
+//! removal checks of asynchronous resets and with propagation through the
+//! `clear` and `preset` arcs of a register, on ideal or propagated clocks, and
 //! with `set_false_path`, `set_multicycle_path`, `set_max_delay` and
 //! `set_min_delay` timing exceptions. The
 //! analysis matches the five fixtures without parasitics (`inv_chain`,

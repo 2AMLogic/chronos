@@ -12,7 +12,8 @@ the timing graph supports topological levelization and combinational loop
 detection. STA propagates arrivals, slews and slack under constraints read
 from SDC or built in Rust, with register-to-register setup and hold checks
 on ideal or propagated clocks, with the recovery and removal checks of
-asynchronous resets, and matches the five fixtures without parasitics
+asynchronous resets and with propagation through their `clear` and `preset`
+arcs, and matches the five fixtures without parasitics
 (`inv_chain`, `comb_mux_adder`, `reg_to_reg`, `async_reset`,
 `false_reconverge`). A `set_false_path` removes a check, `set_multicycle_path`
 moves its capture edge, and `set_max_delay` and `set_min_delay` replace the

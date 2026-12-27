@@ -14,7 +14,9 @@
 //! `DFFRN` is the same flop with a reset pin that needs
 //! `9 + 0.20 r + 0.05 c` ps of recovery before its rising edge and
 //! `4 + 0.10 r + 0.05 c` ps of removal after its falling one, for a reset
-//! transition `r` and a clock transition `c`.
+//! transition `r` and a clock transition `c`. Its `clear` arc from `RN` to
+//! `Q` drives the falling edge alone, `16 + 0.30 r + 0.6 c` ps after the
+//! falling edge of `RN`.
 
 use std::collections::BTreeMap;
 
@@ -475,7 +477,7 @@ const MUX_CELLS: &str = r#"
 "#;
 
 #[test]
-fn a_reset_flop_states_its_recovery_and_removal_checks() {
+fn a_reset_flop_states_its_recovery_and_removal_checks_and_its_clear_arc() {
     let library = stdcells();
     let (netlist, constraints) = fixture(&library, "async_reset");
     let timing = analyze(&netlist, &constraints).unwrap();
@@ -483,15 +485,24 @@ fn a_reset_flop_states_its_recovery_and_removal_checks() {
 
     // Each check of the reset pin states the one edge of it whose table the
     // cell gives, 9 + 0.2 * 16 + 0.05 * 16.25 and 4 + 0.1 * 16 + 0.05 * 16.25,
-    // and the same under both analyses.
+    // and the same under both analyses. The clear arc states its falling
+    // delay alone, 16 + 0.3 * 16 + 0.6 * 4, and an empty triple for the
+    // rising edge, which no clear arc drives. At ff2 the two arcs leave
+    // different slews at D, 15.25 from the clock and 15.2 from the clear arc,
+    // so the falling setup and hold checks state an end per analysis.
     assert_eq!(
         file,
         sdf_file(
             "async_reset",
             &format!(
-                "{}{}{}",
+                "{}{}{}{}{}",
                 cell(
                     "ckbuf",
+                    "BUF",
+                    &delay(&[&format!("(IOPATH A Z {} {})", both(22.7), both(22.7))])
+                ),
+                cell(
+                    "ckbuf2",
                     "BUF",
                     &delay(&[&format!("(IOPATH A Z {} {})", both(22.7), both(22.7))])
                 ),
@@ -505,7 +516,10 @@ fn a_reset_flop_states_its_recovery_and_removal_checks() {
                     "DFFRN",
                     &format!(
                         "{}{}",
-                        delay(&[&format!("(IOPATH CK Q {} {})", both(37.075), both(34.075))]),
+                        delay(&[
+                            &format!("(IOPATH CK Q {} {})", both(32.275), both(29.275)),
+                            &format!("(IOPATH RN Q () {})", both(23.2)),
+                        ]),
                         timingcheck(&[
                             "(SETUP (posedge D) (posedge CK) (13.000000::13.000000))",
                             "(SETUP (negedge D) (posedge CK) (10.000000::10.000000))",
@@ -513,6 +527,20 @@ fn a_reset_flop_states_its_recovery_and_removal_checks() {
                             "(HOLD (negedge D) (posedge CK) (4.000000::4.000000))",
                             "(RECOVERY (posedge RN) (posedge CK) (13.012500::13.012500))",
                             "(REMOVAL (negedge RN) (posedge CK) (6.412500::6.412500))",
+                        ])
+                    )
+                ),
+                cell(
+                    "ff2",
+                    "DFF",
+                    &format!(
+                        "{}{}",
+                        delay(&[&format!("(IOPATH CK Q {} {})", both(37.075), both(34.075))]),
+                        timingcheck(&[
+                            "(SETUP (posedge D) (posedge CK) (11.812500::11.812500))",
+                            "(SETUP (negedge D) (posedge CK) (9.040000::9.050000))",
+                            "(HOLD (posedge D) (posedge CK) (4.525000::4.525000))",
+                            "(HOLD (negedge D) (posedge CK) (3.520000::3.525000))",
                         ])
                     )
                 )
@@ -529,6 +557,94 @@ fn a_reset_flop_states_its_recovery_and_removal_checks() {
     near(removal.fall.min.unwrap(), 6.4125);
     near(removal.fall.max.unwrap(), 6.4125);
     assert_eq!(removal.rise, MinMax::default());
+    // The clear arc from RN to Q: its falling delay under each analysis,
+    // and nothing for the rising edge, which it does not drive.
+    let clear = arc(&netlist, ff1, "RN", "Q");
+    assert_eq!(clear.rise, MinMax::default());
+    near(clear.fall.min.unwrap(), 23.2);
+    near(clear.fall.max.unwrap(), 23.2);
+    arcs_on_paths_agree(&netlist, &timing);
+}
+
+/// A flip-flop with an asynchronous set: `CK -> Q`, the setup and hold checks
+/// of `D` against `CK` over the template `c`, and a `preset` arc from `SN` to
+/// `Q` that drives the rising edge alone, `16 + 0.3 * s` ps after a transition
+/// `s` at `SN`. Its setup and hold times are those of the `DFF` of the
+/// fixtures.
+fn set_flop_library() -> Library {
+    let cells = "  cell (DFFSN) {\n    pin (CK) { direction : input; capacitance : 1.5; }\n    pin (D) { direction : input; capacitance : 2.0;\n      timing () { related_pin : \"CK\"; timing_type : setup_rising;\n        rise_constraint (c) { values ( \"9.25, 20.5\", \"9.25, 20.5\" ); } fall_constraint (c) { values ( \"7.0, 16.0\", \"7.0, 16.0\" ); } }\n      timing () { related_pin : \"CK\"; timing_type : hold_rising;\n        rise_constraint (c) { values ( \"3.5, 8.0\", \"3.5, 8.0\" ); } fall_constraint (c) { values ( \"2.5, 7.0\", \"2.5, 7.0\" ); } }\n    }\n    pin (SN) { direction : input; capacitance : 2.0; }\n    pin (Q) { direction : output;\n      timing () { related_pin : \"CK\"; timing_type : rising_edge; timing_sense : non_unate;\n        cell_rise (t) { values ( \"22.0, 40.0\" ); } cell_fall (t) { values ( \"16.5, 30.0\" ); }\n        rise_transition (t) { values ( \"11.0, 20.0\" ); } fall_transition (t) { values ( \"11.0, 20.0\" ); } }\n      timing () { related_pin : \"SN\"; timing_type : preset; timing_sense : positive_unate;\n        cell_rise (t) { values ( \"17.5, 31.0\" ); } rise_transition (t) { values ( \"11.0, 20.0\" ); } }\n    }\n  }\n";
+    let src = format!(
+        "library (synthetic) {{\n{UNITS}\n{TEMPLATE}\n  lu_table_template (c) {{\n    variable_1 : related_pin_transition;\n    variable_2 : constrained_pin_transition;\n    index_1 ( \"5.0, 50.0\" );\n    index_2 ( \"5.0, 50.0\" );\n  }}\n{cells}}}\n"
+    );
+    Library::from_ast(&parse_library(&src).unwrap()).unwrap()
+}
+
+#[test]
+fn a_preset_arc_states_its_rising_delay_alone() {
+    let library = set_flop_library();
+    let netlist = design(
+        "module top (clk, sn, din, dout);\n  input clk, sn, din;\n  output dout;\n  wire q;\n  DFFSN ff1 (.CK(clk), .D(din), .SN(sn), .Q(q));\n  DFFSN ff2 (.CK(clk), .D(q), .Q(dout));\nendmodule\n",
+        &library,
+    );
+    let mut constraints = ideal_clock();
+    constraints
+        .inputs
+        .insert("sn".to_owned(), input(10.0, 10.0));
+    let timing = analyze(&netlist, &constraints).unwrap();
+    let file = sdf::write(&netlist, &timing.annotations).unwrap();
+
+    // The preset arc states its rising delay alone, 16 + 0.3 * 10 = 19 ps,
+    // and an empty triple for the falling edge; the clock-to-output arc
+    // states both as ever. The constraints of `D` read the slews at D: the
+    // 10 ps of din at ff1, and at ff2, for the rising edge, the 12 ps the
+    // preset arc leaves under `Min` and the 14 ps of the clock-to-output arc
+    // under `Max`; the falling edge comes from the clock-to-output arc alone,
+    // at 14 ps.
+    assert_eq!(
+        file,
+        sdf_file(
+            "top",
+            &format!(
+                "{}{}",
+                cell(
+                    "ff1",
+                    "DFFSN",
+                    &format!(
+                        "{}{}",
+                        delay(&[
+                            "(IOPATH CK Q (28.000000::28.000000) (21.000000::21.000000))",
+                            "(IOPATH SN Q (19.000000::19.000000) ())",
+                        ]),
+                        timingcheck(&[
+                            "(SETUP (posedge D) (posedge CK) (10.500000::10.500000))",
+                            "(SETUP (negedge D) (posedge CK) (8.000000::8.000000))",
+                            "(HOLD (posedge D) (posedge CK) (4.000000::4.000000))",
+                            "(HOLD (negedge D) (posedge CK) (3.000000::3.000000))",
+                        ])
+                    )
+                ),
+                cell(
+                    "ff2",
+                    "DFFSN",
+                    &format!(
+                        "{}{}",
+                        delay(&[&format!("(IOPATH CK Q {} {})", both(28.0), both(21.0))]),
+                        timingcheck(&[
+                            "(SETUP (posedge D) (posedge CK) (11.000000::11.500000))",
+                            "(SETUP (negedge D) (posedge CK) (8.800000::8.800000))",
+                            "(HOLD (posedge D) (posedge CK) (4.200000::4.400000))",
+                            "(HOLD (negedge D) (posedge CK) (3.400000::3.400000))",
+                        ])
+                    )
+                )
+            )
+        )
+    );
+    let ff1 = annotations(&netlist, &timing.annotations, "ff1");
+    let preset = arc(&netlist, ff1, "SN", "Q");
+    assert_eq!(preset.fall, MinMax::default());
+    near(preset.rise.min.unwrap(), 19.0);
+    near(preset.rise.max.unwrap(), 19.0);
     arcs_on_paths_agree(&netlist, &timing);
 }
 

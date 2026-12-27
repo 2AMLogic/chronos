@@ -11,7 +11,9 @@ set_input_delay 90 -clock clk [get_ports rn]
 set_input_delay -min 5 -clock clk [get_ports rn]
 
 set_load 3 [get_nets clk1]
+set_load 3 [get_nets clk2]
 set_load 2 [get_nets rn1]
+set_load 2 [get_nets dq]
 
 set_load -pin_load 10 [get_ports dout]
 set_load 2 [get_nets dout]
