@@ -2056,6 +2056,128 @@ fn a_transition_still_negative_at_total_load_reports_the_arc() {
 }
 
 #[test]
+fn clock_to_q_annotation_selects_the_clock_by_arrival_at_q() {
+    let mut library = stdcells();
+    for arc in &mut library.cells[3].pins[3].timing[..2] {
+        arc.cell_rise = Some(table_1d(
+            Variable::InputNetTransition,
+            [5.0, 20.0],
+            [10.0, 10.0],
+        ));
+        arc.rise_transition = Some(table_1d(
+            Variable::InputNetTransition,
+            [5.0, 20.0],
+            [5.0, 20.0],
+        ));
+    }
+    let arc = &mut library.cells[4].pins[2].timing[0];
+    arc.cell_rise = Some(Table::Two {
+        variable_1: Variable::InputNetTransition,
+        variable_2: Variable::TotalOutputNetCapacitance,
+        table: chronos::nldm::Table2d::new(
+            vec![5.0, 20.0],
+            vec![0.0, 5.0],
+            vec![5.0, 20.0, 18.0, 20.5],
+        )
+        .unwrap(),
+    });
+    arc.cell_fall = arc.cell_rise.clone();
+    let netlist = design(
+        "module top (input a, input b, input s, input d, output q);
+           wire ck;
+           MUX2 mux (.A(a), .B(b), .S(s), .Z(ck));
+           DFF ff (.CK(ck), .D(d), .Q(q));
+         endmodule",
+        &library,
+    );
+    let mut constraints = combinational(&["a", "b", "d"], &["q"]);
+    constraints.outputs.get_mut("q").unwrap().pin_load = 2.0;
+    for (name, arrival, slew) in [("a", 1.0, 5.0), ("b", 0.0, 20.0)] {
+        constraints.clocks.insert(
+            name.into(),
+            Clock {
+                period: 200.0,
+                waveform: vec![0.0, 100.0],
+                propagation: ClockPropagation::Propagated,
+                sources: vec![name.into()],
+            },
+        );
+        let input = constraints.inputs.get_mut(name).unwrap();
+        input.arrival_min = arrival;
+        input.arrival_max = arrival;
+        input.transition_rise = slew;
+    }
+    let spef =
+        parasitics("*D_NET q 3\n*CONN\n*I ff:Q O\n*P q O\n*CAP\n1 q 3\n*RES\n1 ff:Q q 10\n*END\n");
+    // At CK, A arrives at 11 ps and B at 10 ps. Shielding reverses
+    // their order at Q, where A arrives at 16 ps and B at 28 ps.
+    for (model, min, max) in [
+        (WireModel::Elmore, 20.5, 20.0),
+        (WireModel::EffectiveCapacitance, 5.0, 18.0),
+    ] {
+        let options = AnalysisOptions {
+            wire_model: model,
+            ..AnalysisOptions::default()
+        };
+        let result = analyze_with_options(&netlist, &constraints, Some(&spef), &options).unwrap();
+        near(point(path(&result, "q", Analysis::Min), "ff/Q").delay, min);
+        near(point(path(&result, "q", Analysis::Max), "ff/Q").delay, max);
+        let sdf = chronos::sdf::write(&netlist, &result.annotations).unwrap();
+        let triple = format!("({min:.6}::{max:.6})");
+        assert!(
+            sdf.contains(&format!("(IOPATH CK Q {triple} {triple})")),
+            "{sdf}"
+        );
+    }
+}
+
+#[test]
+fn a_rising_only_ideal_clock_skips_the_falling_transition() {
+    let mut constraints = sequential(ClockPropagation::Ideal);
+    constraints.clocks.get_mut("clk").unwrap().waveform = vec![0.0];
+    let spef = parasitics(CLOCK_NET);
+    let mut library = stdcells();
+    // At 20 ps this unused table would extrapolate to -4 ps.
+    library.cells[1].pins[1].timing[0].fall_transition = Some(table_1d(
+        Variable::InputNetTransition,
+        [25.0, 30.0],
+        [1.0, 6.0],
+    ));
+    let netlist = design(PIPELINE, &library);
+    for model in [WireModel::Elmore, WireModel::EffectiveCapacitance] {
+        let options = AnalysisOptions {
+            wire_model: model,
+            ..AnalysisOptions::default()
+        };
+        let result = analyze_with_options(&netlist, &constraints, Some(&spef), &options).unwrap();
+        near(path(&result, "ff2/D", Analysis::Max).slack, 56.05);
+        let arc = &result.annotations.cells[0].arcs[0];
+        assert!(arc.rise.is_stated());
+        assert!(!arc.fall.is_stated());
+    }
+
+    // The same clock branch must supply both physical slews where it
+    // meets data, even though the clock launches only a rise.
+    let mixed = design(
+        "module top (input clk, input din, output dout);
+           wire ck;
+           BUF ckbuf (.A(clk), .Z(ck));
+           NAND2 gate (.A(ck), .B(din), .ZN(dout));
+         endmodule",
+        &library,
+    );
+    let error = analyze(&mixed, &constraints).unwrap_err();
+    assert!(matches!(
+        error,
+        StaError::InvalidTransition {
+            edge: Transition::Fall,
+            value: -4.0,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn ideal_clock_sdf_delay_is_independent_of_the_transition_table() {
     // The root jumps past both slew thresholds, so the effective loads are
     // zero. The delay is 14 + 0.30 * 20 = 20 ps at the clock port's slew.

@@ -11,6 +11,8 @@ use crate::sdc::Path;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct ClockUses {
+    /// Reachable from a clock port, including edges absent from its waveform.
+    pub(super) clock_branch: bool,
     pub(super) network: bool,
     pub(super) data: bool,
     /// Whether delay calculation needs the physical slew along this branch.
@@ -49,6 +51,7 @@ impl Analyzer<'_, '_> {
             let physical_root = delay_root(&self.graph.vertices[v.0]) && !clock_port;
             for to in EDGES_BY_INDEX {
                 let mut at = ClockUses {
+                    clock_branch: clock_port,
                     physical: physical_root,
                     ..ClockUses::default()
                 };
@@ -68,6 +71,7 @@ impl Analyzer<'_, '_> {
                         at.data |= source.network;
                         at.physical = true;
                     } else {
+                        at.clock_branch |= source.clock_branch;
                         at.network |= source.network;
                         at.data |= source.data;
                         at.physical |= source.physical;
@@ -86,7 +90,10 @@ impl Analyzer<'_, '_> {
                 match endpoint.kind {
                     End::Output(None) if at.network && !at.data => clock_only_outputs.push((v, to)),
                     End::Output(None) => {}
-                    _ => at.data = true,
+                    _ => {
+                        at.data = true;
+                        at.physical = true;
+                    }
                 }
             }
         }
@@ -95,7 +102,7 @@ impl Analyzer<'_, '_> {
         // that data path. Timing tags still follow the endpoint rules.
         for at in uses.iter_mut().flatten() {
             at.data &= at.network;
-            at.physical &= at.network;
+            at.physical &= at.clock_branch;
             at.network = false;
         }
         if !clock_only_outputs.is_empty() {

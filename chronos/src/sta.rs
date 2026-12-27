@@ -1296,6 +1296,10 @@ impl MinMax {
 ///   visited, so the rising one is kept. The same choice is made over the
 ///   arcs of several `timing()` groups between the same two pins. A delay
 ///   so stated is the delay of that arc on the path a timing report lists.
+/// * **Several arrivals on one input edge.** When clocks meet at a pin,
+///   each brings its own slew. Each eligible arrival is timed through the
+///   arc before choosing the earliest or latest arrival at the output,
+///   keeping the last visited on a tie.
 /// * **An arc that no arrival reaches** has no transition to read its tables
 ///   at. It is left out, and so is an instance left with neither an arc nor
 ///   a check. Where only one output edge of an arc is reached, the other is
@@ -2562,22 +2566,18 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         self.graph.vertices[v].terminal
     }
 
-    /// The input arrival for a back-annotation, among those that traverse
-    /// this edge in the forward sweep.
-    fn annotation_source(
-        &self,
-        edge: &Edge<'_>,
+    /// The input states that traverse this edge in the forward sweep.
+    fn annotation_sources<'s>(
+        &'s self,
+        edge: &'s Edge<'_>,
         from: Transition,
         to: Transition,
         analysis: Analysis,
-    ) -> Option<Arrival> {
+    ) -> impl Iterator<Item = Arrival> + 's {
         let at = &self.arrivals[analysis.index()][edge.from.0];
         let clock_launch = clock_to_output(edge) && at.has_clock();
-        worst_arrival(
-            at.on_edge(from)
-                .filter(|arrival| self.accepts(edge.to, to, arrival.tag, clock_launch)),
-            analysis,
-        )
+        at.on_edge(from)
+            .filter(move |arrival| self.accepts(edge.to, to, arrival.tag, clock_launch))
     }
 
     /// The delay of the annotated wire on `edge` for each analysis.
@@ -2585,7 +2585,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let under = |analysis: Analysis| {
             let slew = match wire {
                 // Only a ramp makes the delay depend on the arrivals.
-                Wire::Ramp(_) => self.annotation_source(edge, to, to, analysis)?.slew,
+                Wire::Ramp(_) => {
+                    worst_arrival(self.annotation_sources(edge, to, to, analysis), analysis)?.slew
+                }
                 Wire::Elmore(_) | Wire::Step(_) => 0.0,
             };
             Some(self.through(wire, slew, to).0)
@@ -2605,18 +2607,23 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         for analysis in ANALYSES {
             let mut kept: Option<(f64, f64)> = None;
             for &e in edges {
-                let EdgeKind::Arc { sense, arc } = &self.graph.edges[e.0].kind else {
+                let edge = &self.graph.edges[e.0];
+                let EdgeKind::Arc { sense, arc } = &edge.kind else {
                     continue;
                 };
                 for from in EDGES {
                     if !propagates(*sense, arc.timing_type, from, to) {
                         continue;
                     }
-                    let Some(candidate) = self.carried(e, from, to, analysis)? else {
-                        continue;
-                    };
-                    if kept.is_none_or(|(_, time)| !analysis.is_worse(time, candidate.1)) {
-                        kept = Some(candidate);
+                    // Different clock slews can reverse the arrival order
+                    // across this arc. Compare at the output, as in the sweep.
+                    for source in self.annotation_sources(edge, from, to, analysis) {
+                        let Some(candidate) = self.carried(e, source, to)? else {
+                            continue;
+                        };
+                        if kept.is_none_or(|(_, time)| !analysis.is_worse(time, candidate.1)) {
+                            kept = Some(candidate);
+                        }
                     }
                 }
             }
@@ -2629,10 +2636,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         Ok(values)
     }
 
-    /// What the delay arc `e` gives its output edge `to` from its input edge
-    /// `from` under `analysis`: the delay its table states, and the arrival
-    /// that gives the pin. `None` when no arrival reaches the input edge, or
-    /// when an ideal clock reaches the pin through an arc without a table.
+    /// The delay stated by arc `e` and the arrival it gives the output
+    /// edge `to` from `source`. An ideal clock can traverse an arc without
+    /// a delay table, in which case there is no delay to state.
     ///
     /// A pin that an edge is timed through gets the delay the forward sweep
     /// gave it ([`Analyzer::physical_timing`]), so that a back-annotation and
@@ -2642,15 +2648,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     fn carried(
         &self,
         e: EdgeId,
-        from: Transition,
+        source: Arrival,
         to: Transition,
-        analysis: Analysis,
     ) -> Result<Option<(f64, f64)>, StaError> {
         let edge = &self.graph.edges[e.0];
         let EdgeKind::Arc { arc, .. } = &edge.kind else {
-            return Ok(None);
-        };
-        let Some(source) = self.annotation_source(edge, from, to, analysis) else {
             return Ok(None);
         };
         let ideal = self.ideal_edge(source.tag, edge);
@@ -3236,6 +3238,16 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 }
             }
             if !waveform {
+                // The physical sweep seeds both edges at roots. A clock-only
+                // branch has no fallback for an edge absent from its waveform.
+                if !needs_physical_slew
+                    && self
+                        .clock_uses
+                        .get(edge.from.0)
+                        .is_some_and(|uses| uses[from.index()].clock_branch)
+                {
+                    continue;
+                }
                 let Some(input) = physical[edge.from.0][from.index()] else {
                     continue;
                 };
