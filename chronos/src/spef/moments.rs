@@ -249,15 +249,10 @@ impl Net {
         driver: &str,
         pin_caps_ff: &[(&str, f64)],
     ) -> Result<PiModel, TreeError> {
-        self.elmore_delays(
-            Some(driver),
-            pin_caps_ff,
-            self.delimiters,
-            true,
-            std::convert::identity,
-        )?
-        .1
-        .ok_or(TreeError::MissingDriver)
+        // Not through `Net::elmore_delays`: this caller has no use for the
+        // map of load delays.
+        let tree = Tree::rooted(self, Some(driver), pin_caps_ff, self.delimiters)?;
+        tree.driving_point_pi(&tree.first_moments_ps()?)
     }
 }
 
