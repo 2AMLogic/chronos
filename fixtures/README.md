@@ -16,7 +16,7 @@ them, so a change to these files changes the live page as well.
 | [`inv_chain/`](inv_chain/README.md) | A 4-stage inverter chain with explicit wire loads: one setup violation |
 | [`comb_mux_adder/`](comb_mux_adder/README.md) | A 2:1 multiplexer feeding a half adder built from NAND gates: `positive_unate`, `negative_unate` and `non_unate` arcs converge on two violating endpoints |
 | [`reg_to_reg/`](reg_to_reg/README.md) | A two-flop pipeline behind a buffered, propagated clock tree: setup and hold checks with clock skew |
-| [`async_reset/`](async_reset/README.md) | A flop with an asynchronous reset behind buffers on its clock and on its reset: a recovery and a removal check, both violated |
+| [`async_reset/`](async_reset/README.md) | A reset flop behind buffers on its clock and on its reset, feeding a second flop: a recovery and a removal check, both violated, and the path the assertion of the reset launches through the flop's `clear` arc, the latest and the earliest arrival at the second flop's data pin, failing setup |
 | [`rc_pipeline/`](rc_pipeline/README.md) | A two-flop pipeline whose clock and data nets carry extracted RC trees from a SPEF file, with two branched nets and a coupling capacitor: net load and Elmore wire delay on a propagated clock and on data, and the two-moment wire model that degrades the slew along a wire |
 | [`false_reconverge/`](false_reconverge/README.md) | A register path and an input path reconverging on one pin, where a `set_false_path` hides the input path and leaves the register path: timing exceptions |
 
@@ -131,6 +131,7 @@ input of the arc in ps and `c` the total load on the output net in fF:
 | `MUX2` | S → Z | `non_unate` | 22 + 0.40 s + 0.7 c | 20 + 0.35 s + 0.6 c |
 | `DFF` | CK → Q | `rising_edge` | 25 + 0.30 s + 0.6 c | 22 + 0.30 s + 0.6 c |
 | `DFFRN` | CK → Q | `rising_edge` | 25 + 0.30 s + 0.6 c | 22 + 0.30 s + 0.6 c |
+| `DFFRN` | RN → Q | `clear`, `positive_unate` | none | 16 + 0.30 s + 0.6 c |
 
 Every cell has the same output transition, `10 + 0.20 s + 0.5 c`, for both
 edges, so a net's rise and fall slews are equal. The `DFF` checks, with `d`
@@ -150,6 +151,16 @@ edge of `CK`; each states the table of the one edge of `RN` it constrains:
 |---|---|---|
 | `recovery_rising` | 9 + 0.20 rn + 0.05 ck | none |
 | `removal_rising` | none | 4 + 0.10 rn + 0.05 ck |
+
+The `clear` arc of `DFFRN` states its falling tables alone, with the output
+transition every cell has: a clear arc drives `Q` low, so it gives the falling
+edge alone, and its `positive_unate` sense has the falling edge of `RN`, which
+begins the reset, launch it. `chronos::sta` times the arc unless
+`AnalysisOptions::clear_preset_arcs` is off; the oracle searches it only with
+`set sta_preset_clear_arcs_enabled 1`, which the harness sets for this
+fixture. A `preset` arc, which no cell of the library states, gives the rising
+edge alone the same way; `chronos-harness/tests/clear_preset_sta.rs` compares
+both with the oracle on a design of the harness's own.
 
 Input pin capacitances are 2.0 fF, except `MUX2/S` at 2.5 fF and the clock
 pins `DFF/CK` and `DFFRN/CK` at 1.5 fF. The delay tables are evaluated at

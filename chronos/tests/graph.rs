@@ -11,7 +11,9 @@ use std::error::Error;
 use std::fs;
 use std::path::Path;
 
-use chronos::graph::{build, Edge, EdgeId, EdgeKind, GraphError, TimingGraph, VertexId};
+use chronos::graph::{
+    build, build_with, Edge, EdgeId, EdgeKind, GraphError, GraphOptions, TimingGraph, VertexId,
+};
 use chronos::liberty::{parse as parse_library, Library, TimingSense, TimingType};
 use chronos::netlist::{link, parse, Module, NetId, Netlist, Terminal};
 
@@ -316,6 +318,8 @@ fn type_name(timing_type: Option<TimingType>) -> &'static str {
         Some(TimingType::HoldRising) => "hold_rising",
         Some(TimingType::RecoveryRising) => "recovery_rising",
         Some(TimingType::RemovalFalling) => "removal_falling",
+        Some(TimingType::Clear) => "clear",
+        Some(TimingType::Preset) => "preset",
         Some(_) => "other",
     }
 }
@@ -684,8 +688,6 @@ fn timing_groups_the_graph_does_not_read_are_passed_over() -> R<()> {
     for group in [
         "timing () { related_pin : \"EN\"; timing_type : three_state_stable; }",
         "timing () { related_pin : \"EN\"; timing_type : three_state_disable; }",
-        "timing () { related_pin : \"EN\"; timing_type : clear; }",
-        "timing () { related_pin : \"EN\"; timing_type : preset; }",
         "timing () { related_pin : \"EN\"; timing_type : non_unate; }",
         "timing () { timing_type : minimum_period; }",
     ] {
@@ -716,6 +718,105 @@ fn timing_groups_the_graph_does_not_read_are_passed_over() -> R<()> {
             "{group:?}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn clear_and_preset_arcs_are_edges_from_their_pin_to_the_output() -> R<()> {
+    // An active-low reset clears Q and an active-low set presets it. The
+    // arc joins the pin to the output whatever sense it states, and the
+    // graph keeps the sense: the propagation decides which edges it carries.
+    for (timing_type, sense) in [
+        ("clear", "positive_unate"),
+        ("clear", "negative_unate"),
+        ("clear", "non_unate"),
+        ("preset", "positive_unate"),
+        ("preset", "negative_unate"),
+    ] {
+        let library = cell_library(
+            "X",
+            &format!(
+                "    pin (CK) {{ direction : input; }}\n    pin (RN) {{ direction : input; }}\n    pin (SN) {{ direction : input; }}\n    pin (Q) {{\n      direction : output;\n      timing () {{ related_pin : \"CK\"; timing_type : rising_edge; timing_sense : non_unate; }}\n      timing () {{ related_pin : \"RN\"; timing_type : clear; timing_sense : positive_unate; }}\n      timing () {{ related_pin : \"SN\"; timing_type : preset; timing_sense : positive_unate; }}\n      timing () {{ related_pin : \"SN\"; timing_type : {timing_type}; timing_sense : {sense}; }}\n    }}\n"
+            ),
+        )?;
+        let netlist = linked(
+            "module m (c, r, s, q);\n  input  c, r, s;\n  output q;\n  X u1 (.CK(c), .RN(r), .SN(s), .Q(q));\nendmodule\n",
+            &library,
+        )?;
+        let graph = built(&netlist)?;
+        let mut edges = edge_list(&netlist, &graph);
+        edges.retain(|edge| edge.contains("u1.SN -> u1.Q") || edge.contains("u1.RN -> u1.Q"));
+        assert_eq!(
+            edges,
+            [
+                "u1.RN -> u1.Q: positive_unate clear".to_owned(),
+                format!("u1.SN -> u1.Q: {sense} {timing_type}"),
+                "u1.SN -> u1.Q: positive_unate preset".to_owned(),
+            ],
+            "{timing_type} {sense}"
+        );
+        // Neither pin is a clock, and the arc makes Q neither a start nor an
+        // end point: the checks of the pins are what end paths there.
+        let (rn, q) = (
+            vertex_of(&netlist, &graph, "u1.RN"),
+            vertex_of(&netlist, &graph, "u1.Q"),
+        );
+        assert!(!graph.vertices[rn.0].clock && !graph.vertices[rn.0].is_start_point());
+        assert!(!graph.vertices[q.0].is_end_point());
+        // The output sits above both pins.
+        let sn = vertex_of(&netlist, &graph, "u1.SN");
+        assert!(graph.vertices[q.0].level > graph.vertices[rn.0].level);
+        assert!(graph.vertices[q.0].level > graph.vertices[sn.0].level);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_clear_or_preset_arc_the_options_leave_out_is_passed_over() -> R<()> {
+    let library = cell_library(
+        "X",
+        concat!(
+            "    pin (CK) { direction : input; }\n",
+            "    pin (RN) { direction : input; }\n",
+            "    pin (Q) {\n",
+            "      direction : output;\n",
+            "      timing () { related_pin : \"CK\"; timing_type : rising_edge; timing_sense : non_unate; }\n",
+            "      timing () { related_pin : \"RN\"; timing_type : clear; timing_sense : positive_unate; }\n",
+            "    }\n",
+        ),
+    )?;
+    let netlist = linked(
+        "module m (c, r, q);\n  input  c, r;\n  output q;\n  X u1 (.CK(c), .RN(r), .Q(q));\nendmodule\n",
+        &library,
+    )?;
+    // Default options: the arc is an edge.
+    assert_eq!(
+        edge_list(&netlist, &built(&netlist)?),
+        [
+            "c -> u1.CK: net",
+            "r -> u1.RN: net",
+            "u1.CK -> u1.Q: non_unate rising_edge",
+            "u1.Q -> q: net",
+            "u1.RN -> u1.Q: positive_unate clear",
+        ]
+    );
+    let graph = build_with(
+        &netlist,
+        &GraphOptions {
+            clear_preset_arcs: false,
+        },
+    )?;
+    assert_eq!(
+        edge_list(&netlist, &graph),
+        [
+            "c -> u1.CK: net",
+            "r -> u1.RN: net",
+            "u1.CK -> u1.Q: non_unate rising_edge",
+            "u1.Q -> q: net",
+        ]
+    );
+    let rn = vertex_of(&netlist, &graph, "u1.RN");
+    assert!(graph.vertices[rn.0].fanout.is_empty());
     Ok(())
 }
 

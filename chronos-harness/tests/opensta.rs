@@ -416,14 +416,15 @@ fn parses_the_captured_async_reset_report() {
     assert_eq!(report.design, "async_reset");
     assert_eq!(report.clocks.len(), 1);
     assert_eq!(report.clocks[0].sources, ["clk"]);
-    // The recovery and the removal check of the reset pin both fail, and
-    // are the only failures.
+    // The recovery and the removal check of the reset pin fail, and so
+    // does the setup check at the second flop, on the path the assertion of
+    // the reset launches through the clear arc of the first.
     assert_eq!(
         (
             report.worst_negative_slack_ps,
             report.total_negative_slack_ps
         ),
-        (-2.7125, -4.425)
+        (-21.95, -26.375)
     );
     let slacks: Vec<(&str, Analysis, f64)> = report
         .endpoints
@@ -438,7 +439,9 @@ fn parses_the_captured_async_reset_report() {
             ("ff1/D", Analysis::Min, 22.3),
             ("ff1/D", Analysis::Max, 59.7),
             ("ff1/RN", Analysis::Min, -1.7125),
-            ("ff1/RN", Analysis::Max, -2.7125)
+            ("ff1/RN", Analysis::Max, -2.7125),
+            ("ff2/D", Analysis::Min, 24.38),
+            ("ff2/D", Analysis::Max, -21.95)
         ]
     );
 
@@ -509,6 +512,47 @@ fn parses_the_captured_async_reset_report() {
         [Adjustment {
             label: "library removal time".to_string(),
             delay_ps: 6.4125
+        }]
+    );
+
+    // The setup check at the second flop: the falling edge of rn clears Q
+    // of the first through its clear arc, the only arc the oracle searched
+    // because the run set `sta_preset_clear_arcs_enabled`, and the edge
+    // reaches ff2/D 23.2 ps later as the latest arrival there, from the
+    // port and against the clock edge at ff2.
+    let setup = path(&report, "ff2/D", Analysis::Max);
+    assert_eq!(
+        (setup.startpoint.as_str(), setup.clock.as_str()),
+        ("rn", "clk")
+    );
+    assert_eq!((setup.arrival_ps, setup.required_ps), (135.6, 113.65));
+    assert_eq!(
+        pins(&setup.points),
+        ["rn", "rnbuf/A", "rnbuf/Z", "ff1/RN", "ff1/Q", "ff2/D"]
+    );
+    assert!(setup
+        .points
+        .iter()
+        .all(|point| point.transition == Transition::Fall));
+    let cleared = point(setup, "ff1/Q");
+    assert_eq!(
+        (
+            cleared.arrival_ps,
+            cleared.delay_ps,
+            cleared.slew_ps,
+            cleared.cap_ff
+        ),
+        (135.6, 23.2, Some(15.25), Some(4.0))
+    );
+    assert_eq!(
+        pins(&setup.capture_points),
+        ["clk", "ckbuf2/A", "ckbuf2/Z", "ff2/CK"]
+    );
+    assert_eq!(
+        setup.adjustments,
+        [Adjustment {
+            label: "library setup time".to_string(),
+            delay_ps: -9.05
         }]
     );
     report.validate().unwrap();
@@ -876,13 +920,29 @@ fn the_run_of_a_fixture_takes_every_file_the_fixture_has() {
         let mut by_hand = StaRun::new(fixture.top())
             .liberty(fixtures::cells())
             .verilog(fixture.verilog())
-            .sdc(fixture.sdc());
+            .sdc(fixture.sdc())
+            .preset_clear_arcs(fixture.preset_clear_arcs);
         if let Some(spef) = fixture.spef() {
             by_hand = by_hand.spef(spef);
         }
         assert_eq!(
             StaRun::of(fixture).command_file(),
             by_hand.command_file(),
+            "{}",
+            fixture.name
+        );
+        // The fixture with a clear arc has the oracle search it, and the
+        // captured text records the setting; the others leave it alone.
+        let tcl = StaRun::of(fixture).command_file();
+        assert_eq!(
+            tcl.contains("set sta_preset_clear_arcs_enabled 1\n"),
+            fixture.preset_clear_arcs,
+            "{}",
+            fixture.name
+        );
+        assert_eq!(
+            tcl.contains("CHRONOS_PRESET_CLEAR_ARCS\\t"),
+            fixture.preset_clear_arcs,
             "{}",
             fixture.name
         );
@@ -932,6 +992,54 @@ fn the_command_file_reads_parasitics_and_names_the_delay_calculator() {
         .position(|l| l.starts_with("report_checks "))
         .unwrap();
     assert!(spef < report && calculator < report);
+}
+
+#[test]
+fn the_command_file_has_the_oracle_search_the_clear_and_preset_arcs() {
+    let plain = StaRun::new("top").sdc("constraints.sdc");
+    let tcl = plain.command_file();
+    assert!(!tcl.contains("sta_preset_clear_arcs_enabled"));
+    assert!(!tcl.contains("CHRONOS_PRESET_CLEAR_ARCS"));
+
+    // Set once the design is linked and constrained, before an SDF file is
+    // read and anything is reported, with the setting on a record of its own.
+    let tcl = plain
+        .clone()
+        .preset_clear_arcs(true)
+        .preset_clear_arcs(true)
+        .sdf("delays.sdf")
+        .command_file();
+    let lines: Vec<&str> = tcl.lines().collect();
+    let at = |line: &str| {
+        lines
+            .iter()
+            .position(|l| *l == line)
+            .unwrap_or_else(|| panic!("no line {line:?} in\n{tcl}"))
+    };
+    let set = at("set sta_preset_clear_arcs_enabled 1");
+    assert!(at(r#"read_sdc "constraints.sdc""#) < set);
+    assert_eq!(
+        at(r#"puts "CHRONOS_PRESET_CLEAR_ARCS\t$sta_preset_clear_arcs_enabled""#),
+        set + 1
+    );
+    assert!(set < at(r#"read_sdf "delays.sdf""#));
+    assert!(
+        at(r#"read_sdf "delays.sdf""#)
+            < lines
+                .iter()
+                .position(|l| l.starts_with("report_checks "))
+                .unwrap()
+    );
+    // Said once, it stays said; a run that writes an SDF file sets it too.
+    let write = plain
+        .preset_clear_arcs(true)
+        .write_sdf("out.sdf")
+        .command_file();
+    assert_eq!(
+        write.matches("set sta_preset_clear_arcs_enabled 1").count(),
+        1
+    );
+    assert!(write.contains("write_sdf"));
 }
 
 #[test]

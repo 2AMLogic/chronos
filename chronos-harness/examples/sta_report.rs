@@ -4,6 +4,9 @@
 //! cargo run -p chronos-harness --example sta_report -- <fixture> [--raw]
 //!     [--delay-calculator <name>] [--write-sdf <file>]
 //! cargo run -p chronos-harness --example sta_report -- <path/to/file.sdc> [--raw]
+//! cargo run -p chronos-harness --example sta_report -- --top <module>
+//!     --lib <file.lib> --verilog <file.v> --sdc <file.sdc>
+//!     [--preset-clear-arcs] [--raw] [--write-sdf <file>]
 //! ```
 //!
 //! Without `--raw` the JSON timing report parsed out of the oracle's text is
@@ -17,21 +20,43 @@
 //! default. An argument that names an `.sdc` file times the netlist of the
 //! fixture directory the file is in or under, such as the exception cases
 //! under `<fixture>/exceptions/`, with that file in place of the fixture's
-//! own. The executable is taken from `OPENSTA_BIN`, else `sta` on `PATH`.
+//! own. `--top` with `--lib`, `--verilog` and `--sdc` times a design of the
+//! harness's own instead of a fixture, as `tests/data/opensta/clear_preset/`
+//! is; `--preset-clear-arcs` then has the oracle search the `clear` and
+//! `preset` arcs of the library, which the run of a fixture does when the
+//! fixture says it has some. The executable is taken from `OPENSTA_BIN`, else
+//! `sta` on `PATH`.
 
 use chronos_harness::fixtures;
 use chronos_harness::opensta::{OpenSta, StaRun};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let mut raw = false;
     let mut delay_calculator = None;
     let mut write_sdf = None;
+    let mut preset_clear_arcs = false;
+    let mut own: Option<(String, StaRun)> = None;
+    let mut top = None;
+    let mut lib = Vec::new();
+    let mut verilog = Vec::new();
+    let mut sdc = None;
     let mut names = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--raw" {
             raw = true;
+        } else if arg == "--preset-clear-arcs" {
+            preset_clear_arcs = true;
+        } else if arg == "--top" {
+            top = args.next();
+        } else if arg == "--lib" {
+            lib.extend(args.next().map(PathBuf::from));
+        } else if arg == "--verilog" {
+            verilog.extend(args.next().map(PathBuf::from));
+        } else if arg == "--sdc" {
+            sdc = args.next().map(PathBuf::from);
         } else if arg == "--delay-calculator" {
             let Some(name) = args.next() else {
                 eprintln!("--delay-calculator needs the name of a delay calculator");
@@ -48,10 +73,28 @@ fn main() -> ExitCode {
             names.push(arg);
         }
     }
-    if names.is_empty() {
+    match (top.as_deref(), lib.first(), verilog.first(), sdc.as_ref()) {
+        (Some(top), Some(_), Some(_), Some(_)) => {
+            let mut run = StaRun::new(top).preset_clear_arcs(preset_clear_arcs);
+            for lib in &lib {
+                run = run.liberty(lib);
+            }
+            for verilog in &verilog {
+                run = run.verilog(verilog);
+            }
+            own = Some((top.to_owned(), run.sdc(sdc.expect("--sdc"))));
+        }
+        (Some(_), _, _, _) => {
+            eprintln!("--top needs --lib, --verilog and --sdc");
+            return ExitCode::from(2);
+        }
+        (None, _, _, _) => {}
+    }
+    if names.is_empty() && own.is_none() {
         names = fixtures::ALL.iter().map(|f| f.name.to_owned()).collect();
     }
     let mut runs: Vec<(String, StaRun)> = Vec::new();
+    runs.extend(own);
     for name in &names {
         if name.ends_with(".sdc") {
             let Some(fixture) = fixtures::of_sdc(name) else {

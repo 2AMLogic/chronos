@@ -373,9 +373,11 @@ fn the_oracle_reading_our_sdf_reports_the_golden_slacks() {
         assert!(out.errors.is_empty(), "{}: {:?}", fixture.name, out.errors);
         // The oracle does not round-trip a hold check whose two ends differ:
         // reading an SDF file it takes the max end, the one its own delay
-        // calculation calls the min. `false_reconverge` has one, on ff2/D, so
-        // its reference is what the oracle reports from its own SDF file.
-        let reference = if fixture.name == "false_reconverge" {
+        // calculation calls the min. `false_reconverge` has one, on ff2/D,
+        // and `async_reset` another, where the clear arc and the
+        // clock-to-output arc leave different slews at ff2/D; their reference
+        // is what the oracle reports from their own SDF files.
+        let reference = if matches!(fixture.name, "false_reconverge" | "async_reset") {
             let own = data_dir().join(format!("{}.sdf", fixture.name));
             sta.report(&StaRun::of(fixture).sdf(&own)).unwrap().report
         } else {

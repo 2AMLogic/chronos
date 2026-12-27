@@ -358,15 +358,15 @@ fn async_reset_matches_its_golden_report() -> R<()> {
     let fixture = &fixtures::ALL[3];
     let (result, report) = analyze(fixture)?;
 
-    assert_eq!(result.paths.len(), 6, "one path per endpoint and analysis");
-    near(result.worst_negative_slack(), -2.7125);
-    near(result.total_negative_slack(), -4.425);
+    assert_eq!(result.paths.len(), 8, "one path per endpoint and analysis");
+    near(result.worst_negative_slack(), -21.95);
+    near(result.total_negative_slack(), -26.375);
     endpoint(
         &result,
         "dout",
         Analysis::Max,
         "clk",
-        "ff1",
+        "ff2",
         [59.775, 90.0, 30.225],
     );
     endpoint(
@@ -374,7 +374,7 @@ fn async_reset_matches_its_golden_report() -> R<()> {
         "dout",
         Analysis::Min,
         "clk",
-        "ff1",
+        "ff2",
         [56.775, -20.0, 76.775],
     );
     endpoint(
@@ -442,6 +442,40 @@ fn async_reset_matches_its_golden_report() -> R<()> {
         [Adjustment::Removal(_)]
     ));
     near(removal.adjustments[0].signed(), 6.4125);
+
+    // The assertion of rn clears Q through the clear arc of the cell, and
+    // what it launches is both the latest and the earliest arrival at the
+    // data pin of the second flop: the falling edge of rn throughout, from
+    // the port and not from a register, against the clock edge at ff2.
+    let launch = ["rn", "rnbuf/A", "rnbuf/Z", "ff1/RN", "ff1/Q", "ff2/D"];
+    let capture = ["clk", "ckbuf2/A", "ckbuf2/Z", "ff2/CK"];
+    let setup = path(&result, "ff2/D", Analysis::Max);
+    assert_eq!(route(setup), launch);
+    assert_eq!(capture_route(setup), capture);
+    assert_eq!(
+        setup
+            .points
+            .iter()
+            .map(|point| point.transition)
+            .collect::<Vec<_>>(),
+        [Transition::Fall; 6]
+    );
+    near(setup.points[4].delay, 23.2);
+    near(setup.points[4].slew, 15.25);
+    near(setup.capture, 122.7);
+    assert!(matches!(
+        setup.adjustments.as_slice(),
+        [Adjustment::Setup(_)]
+    ));
+    near(setup.adjustments[0].signed(), -9.05);
+    let hold = path(&result, "ff2/D", Analysis::Min);
+    assert_eq!(route(hold), launch);
+    assert_eq!(capture_route(hold), capture);
+    near(hold.points[4].delay, 23.2);
+    near(hold.points[4].slew, 15.2);
+    near(hold.capture, 22.7);
+    assert!(matches!(hold.adjustments.as_slice(), [Adjustment::Hold(_)]));
+    near(hold.adjustments[0].signed(), 3.52);
 
     report.validate()?;
     let differences = compare(&report, &golden(fixture)?, TOLERANCE);
@@ -568,8 +602,10 @@ fn swapping_the_recovery_and_removal_tables_fails_the_captured_report() -> R<()>
         swapped_check("ff1/RN", report::Analysis::Min).slack_ps,
         -8.3125,
     );
-    near(native.worst_negative_slack_ps, -8.3125);
-    near(native.total_negative_slack_ps, -8.3125);
+    // The setup check at ff2/D, which the swapped tables do not touch,
+    // fails by 21.95 ps on the clear path from rn.
+    near(native.worst_negative_slack_ps, -21.95);
+    near(native.total_negative_slack_ps, -30.2625);
 
     // The same comparison with the library as it is committed.
     let (_, native) = analyze_with(fixture, &library(&source)?)?;

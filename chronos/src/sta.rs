@@ -3,7 +3,7 @@
 //! computes when it is also given the extracted parasitics of a [`Spef`], and
 //! what [`analyze_with_options`] computes under any [`WireModel`] and the
 //! thresholds of any library. Each of them builds the
-//! [`TimingGraph`] it walks from the netlist, with [`build`].
+//! [`TimingGraph`] it walks from the netlist, with [`build`](crate::graph::build).
 //!
 //! # The model
 //!
@@ -148,6 +148,9 @@
 //! an arc that states none is read as `non_unate`. The clock-to-output arc of
 //! a register, `rising_edge` or `falling_edge`, is a delay arc of the same
 //! kind that the rising, or the falling, edge at the clock pin alone launches.
+//! So is the `clear` or `preset` arc of a register, unless
+//! [`AnalysisOptions::clear_preset_arcs`] leaves it out; the
+//! [section below](#clear-and-preset-arcs) says which edges it carries.
 //!
 //! For each edge, a vertex keeps the earliest or latest arrival with its
 //! predecessor and the smallest or largest transition, respectively. These
@@ -173,6 +176,45 @@
 //! a check captures on is the one its `timing_type` names: the rising edge
 //! at the related pin for a `*_rising` type, the falling one for a
 //! `*_falling` type.
+//!
+//! # Clear and preset arcs
+//!
+//! A `timing` group of `timing_type : clear` or `preset` is a delay arc from
+//! the clear or the preset pin of a register to the output it sits on. A
+//! `clear` arc drives that output low and a `preset` arc high, so the arc
+//! gives one output edge alone: a falling one for `clear`, a rising one for
+//! `preset`, whichever tables it states. Which edges of its related pin
+//! launch that edge follows the arc's `timing_sense`, as for any other arc: a
+//! `positive_unate` clear arc from an active-low reset pin carries the
+//! falling edge of the pin alone, a `negative_unate` one the rising edge
+//! alone, and an arc that states no sense both. The arc's `cell_fall` and
+//! `fall_transition` tables, or `cell_rise` and `rise_transition`, are read
+//! at the transition at the clear or preset pin and the load of the net the
+//! output drives, as any delay arc's are; a wire with extracted parasitics
+//! delays the edge on either side of it as it does any other, and the
+//! exceptions of the constraints match the path by the pins it passes
+//! through, the reset or set pin included.
+//!
+//! A path through the arc starts wherever the clear or preset pin is driven
+//! from, at an input port or a register, and the pin's own recovery and
+//! removal checks are timed as before: the pin is both an endpoint and a pin
+//! the path goes on through, so its slack is the lesser of the two. The arc
+//! states its falling delay alone in the [`Annotations`] under `clear`, its
+//! rising delay alone under `preset`; the other edge is left empty.
+//!
+//! The arc needs the tables of the edge it drives: a path that reaches a
+//! `clear` arc with no `cell_fall` or no `fall_transition` table is a
+//! [`StaError::MissingTable`], never a path silently left out, and the same
+//! for a `preset` arc and its rising tables. A `clear` arc that states its
+//! rising tables too is timed through the falling edge alone; a `preset` arc
+//! through the rising edge alone. Since the arc joins the output of a
+//! register to a pin of its own cell, it can close a loop the rest of the
+//! graph leaves open: a reset pin fed from logic that the register's own
+//! output drives is a [`StaError::Graph`] naming the loop. With
+//! [`AnalysisOptions::clear_preset_arcs`] off, the arcs are left out of the
+//! graph altogether: no path goes through them, their tables are never read,
+//! and such a netlist analyzes as it did before the arcs were read, which is
+//! also what OpenSTA reports by default.
 //!
 //! `rise_constraint` and `fall_constraint` are read at the transition of the
 //! clock edge and that of the data edge. The check with the least slack
@@ -307,7 +349,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use crate::graph::{
-    build, Edge, EdgeId, EdgeKind, GraphError, TimingCheck, TimingGraph, Vertex, VertexId,
+    build_with, Edge, EdgeId, EdgeKind, GraphError, GraphOptions, TimingCheck, TimingGraph, Vertex,
+    VertexId,
 };
 use crate::liberty::{
     Direction, Pin, SlewThresholds, Table, TimingArc, TimingSense, TimingType, Variable,
@@ -343,7 +386,8 @@ use exceptions::{Capture, Origin, Requirement, Tag};
 /// gives a negative or non-finite output slew at total load.
 ///
 /// Returns a [`StaError::Graph`] when the netlist has no timing graph, for
-/// one because of a combinational loop; a
+/// one because of a combinational loop, or a loop closed by a `clear` or
+/// `preset` arc; a
 /// [`StaError::NoCaptureClock`] when the clock pin of a check is reached by
 /// no clock when there are no delay bounds, a
 /// [`StaError::NoEdges`] or a [`StaError::NonFinite`] when a constraint states
@@ -598,15 +642,15 @@ pub fn analyze_with_spef(
 
 /// What an analysis takes beyond its constraints: how the wire of a net bit
 /// with extracted parasitics acts on an edge, between which thresholds
-/// the library measures a transition, and how many arrivals a vertex may
-/// keep.
+/// the library measures a transition, how many arrivals a vertex may
+/// keep, and whether the `clear` and `preset` arcs of the library are timed.
 ///
 /// [`AnalysisOptions::default`] times a wire by its Elmore delay, takes
-/// the thresholds of a library that states none, and lets a vertex keep
+/// the thresholds of a library that states none, lets a vertex keep
 /// [`DEFAULT_MAX_ARRIVALS_PER_VERTEX`](Self::DEFAULT_MAX_ARRIVALS_PER_VERTEX)
-/// arrivals under each analysis, which is what [`analyze`] and
-/// [`analyze_with_spef`] analyze with. A library that states other
-/// thresholds matters under [`WireModel::TwoMoment`],
+/// arrivals under each analysis, and times the `clear` and `preset` arcs,
+/// which is what [`analyze`] and [`analyze_with_spef`] analyze with. A
+/// library that states other thresholds matters under [`WireModel::TwoMoment`],
 /// [`WireModel::TwoMomentRamp`] and [`WireModel::EffectiveCapacitance`]
 /// alone.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -615,6 +659,17 @@ pub struct AnalysisOptions {
     /// slew, and under [`WireModel::EffectiveCapacitance`] the load its
     /// driver reads its tables at.
     pub wire_model: WireModel,
+    /// Whether the `clear` and `preset` arcs of the library are delay arcs
+    /// the analysis propagates through, as the [module
+    /// documentation](self#clear-and-preset-arcs) describes. On, which is
+    /// the default, a path from a reset or a set pin through the output of
+    /// its register is timed like any other, and the graph has an edge for
+    /// the arc, so a loop closed by one is a [`StaError::Graph`]. Off, the
+    /// arcs are left out of the graph, as OpenSTA does unless
+    /// `sta_preset_clear_arcs_enabled` is set: a path through a reset or a
+    /// set pin ends at the pin's recovery and removal checks, and the
+    /// tables of the arcs are never read.
+    pub clear_preset_arcs: bool,
     /// The thresholds between which the library measures a transition, and
     /// its slew derate:
     /// [`Library::slew_thresholds`](crate::liberty::Library::slew_thresholds)
@@ -639,12 +694,14 @@ impl AnalysisOptions {
 
 impl Default for AnalysisOptions {
     /// The Elmore wire model, the thresholds of a library that states
-    /// none: 10 and 90 %, and no derate; and a vertex keeps
+    /// none: 10 and 90 %, and no derate; a vertex keeps
     /// [`DEFAULT_MAX_ARRIVALS_PER_VERTEX`](Self::DEFAULT_MAX_ARRIVALS_PER_VERTEX)
-    /// arrivals under each analysis.
+    /// arrivals under each analysis; and the `clear` and `preset` arcs are
+    /// timed.
     fn default() -> Self {
         Self {
             wire_model: WireModel::Elmore,
+            clear_preset_arcs: true,
             slew_thresholds: SlewThresholds::default(),
             max_arrivals_per_vertex: Self::DEFAULT_MAX_ARRIVALS_PER_VERTEX,
         }
@@ -797,17 +854,27 @@ pub fn analyze_with_options(
     spef: Option<&Spef>,
     options: &AnalysisOptions,
 ) -> Result<TimingResult, StaError> {
-    let graph = build(netlist)?;
+    let graph = build_with(
+        netlist,
+        &GraphOptions {
+            clear_preset_arcs: options.clear_preset_arcs,
+        },
+    )?;
     analyze_with_graph(netlist, &graph, constraints, spef, options)
 }
 
-/// [`analyze_with_options`] on `graph`, the timing graph [`build`] has already
-/// made of `netlist`, so that a caller that holds the graph need not make it
-/// again.
+/// [`analyze_with_options`] on `graph`, the timing graph
+/// [`build`](crate::graph::build) or
+/// [`build_with`] has already made of `netlist`, so that a caller that holds
+/// the graph need not make it again. The graph is the caller's: the analysis
+/// times the arcs it holds, whatever [`AnalysisOptions::clear_preset_arcs`]
+/// of `options` says, which [`analyze_with_options`] reads when it makes
+/// the graph itself.
 ///
 /// # Errors
 ///
-/// Returns the errors of [`analyze_with_options`] and none of [`build`]: the
+/// Returns the errors of [`analyze_with_options`] and none of
+/// [`build`](crate::graph::build): the
 /// graph is the caller's.
 pub(crate) fn analyze_with_graph<'a, 'lib>(
     netlist: &'a Netlist<'lib>,
@@ -940,7 +1007,12 @@ pub fn analyze_detailed(
     spef: Option<&Spef>,
     options: &AnalysisOptions,
 ) -> Result<TimingDetail, StaError> {
-    let graph = build(netlist)?;
+    let graph = build_with(
+        netlist,
+        &GraphOptions {
+            clear_preset_arcs: options.clear_preset_arcs,
+        },
+    )?;
     let mut analyzer = Analyzer::new(netlist, &graph, constraints, spef, options)?;
     let result = analyzer.run()?;
     Ok(TimingDetail {
@@ -1296,6 +1368,10 @@ impl MinMax {
 ///   visited, so the rising one is kept. The same choice is made over the
 ///   arcs of several `timing()` groups between the same two pins. A delay
 ///   so stated is the delay of that arc on the path a timing report lists.
+/// * **One output edge alone, by its type.** A `clear` arc gives a falling
+///   output edge alone and a `preset` arc a rising one, from the input edges
+///   its `timing_sense` names. Its other output edge is left empty under
+///   that analysis: `None` here, `()` in the file.
 /// * **Several arrivals on one input edge.** When clocks meet at a pin,
 ///   each brings its own slew. Each eligible arrival is timed through the
 ///   arc before choosing the earliest or latest arrival at the output,
@@ -1626,7 +1702,7 @@ const ANALYSES: [Analysis; 2] = [Analysis::Min, Analysis::Max];
 /// Why a netlist could not be analyzed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StaError {
-    /// The netlist has no timing graph: [`build`]
+    /// The netlist has no timing graph: [`build`](crate::graph::build)
     /// refused it.
     Graph(GraphError),
     /// A pin carries a check whose clock pin no clock reaches, so the check
@@ -4174,9 +4250,12 @@ fn propagates(
     from: Transition,
     to: Transition,
 ) -> bool {
+    // A clear arc drives its pin low and a preset arc high, so each gives
+    // one output edge alone; which input edges launch it is its sense's to
+    // say, as for any other arc.
     let launched = match timing_type {
-        Some(TimingType::CombinationalRise) => to == Transition::Rise,
-        Some(TimingType::CombinationalFall) => to == Transition::Fall,
+        Some(TimingType::CombinationalRise | TimingType::Preset) => to == Transition::Rise,
+        Some(TimingType::CombinationalFall | TimingType::Clear) => to == Transition::Fall,
         Some(TimingType::RisingEdge) => from == Transition::Rise,
         Some(TimingType::FallingEdge) => from == Transition::Fall,
         _ => true,
@@ -4589,13 +4668,26 @@ mod tests {
     /// ps transition on its rising and a `fall` ps transition on its falling
     /// edge.
     fn with_rn(
+        constraints: TimingConstraints,
+        arrival: f64,
+        rise: f64,
+        fall: f64,
+    ) -> TimingConstraints {
+        with_port(constraints, "rn", arrival, rise, fall)
+    }
+
+    /// `constraints` with an input port `port` that arrives at `arrival` ps
+    /// under either analysis, with a `rise` ps transition on its rising and a
+    /// `fall` ps transition on its falling edge, in place of one it may have.
+    fn with_port(
         mut constraints: TimingConstraints,
+        port: &str,
         arrival: f64,
         rise: f64,
         fall: f64,
     ) -> TimingConstraints {
         constraints.inputs.insert(
-            "rn".to_owned(),
+            port.to_owned(),
             InputConstraint {
                 arrival_min: arrival,
                 arrival_max: arrival,
@@ -5376,6 +5468,537 @@ mod tests {
         near(removal.capture, 50.0);
         adjusted(removal, Adjustment::Removal(0.0), 6.0);
         assert_eq!(capture(removal), [("clk", 50.0), ("ff1/CK", 50.0)]);
+        Ok(())
+    }
+
+    /// The timing group of an arc of `timing_type`, `clear` or `preset`, from
+    /// `pin` to `Q` with the sense `sense`, or none stated when `None`, and
+    /// the tables `tables` name: `cell_fall`, `fall_transition`, `cell_rise`
+    /// or `rise_transition`. Its delay is `16 + 0.3 * s` ps and its output
+    /// transition `10 + 0.2 * s` ps, for a transition `s` at `pin`.
+    fn async_arc(pin: &str, timing_type: &str, sense: Option<&str>, tables: &[&str]) -> String {
+        let table = |kind: &str, values: &str| {
+            format!("        {kind} (t) {{ values ( \"{values}\" ); }}\n")
+        };
+        let groups: String = tables
+            .iter()
+            .map(|kind| match *kind {
+                "cell_fall" | "cell_rise" => table(kind, "17.5, 31.0"),
+                _ => table(kind, "11.0, 20.0"),
+            })
+            .collect();
+        format!(
+            "      timing () {{\n        related_pin : \"{pin}\"; timing_type : {timing_type};{}\n{groups}      }}\n",
+            sense.map_or_else(String::new, |sense| format!(" timing_sense : {sense};"))
+        )
+    }
+
+    /// `cells`, a flip-flop of `flipflop` with a reset pin, with `groups` as
+    /// further timing groups of its output `Q`.
+    fn on_q(cells: &str, groups: &str) -> String {
+        cells.replacen(
+            "    pin (Q) {\n      direction : output;\n",
+            &format!("    pin (Q) {{\n      direction : output;\n{groups}"),
+            1,
+        )
+    }
+
+    /// The reset flip-flop with a `clear` arc from `RN` to `Q` of `sense`
+    /// stating `tables`: as a library states one, its falling tables alone.
+    fn clear_flop(sense: Option<&str>, tables: &[&str]) -> String {
+        on_q(
+            &reset_flipflop("rising", "c"),
+            &async_arc("RN", "clear", sense, tables),
+        )
+    }
+
+    /// The same flip-flop with a set pin `SN` in place of its reset pin, and
+    /// a `preset` arc from `SN` to `Q`.
+    fn preset_flop(sense: Option<&str>, tables: &[&str]) -> String {
+        on_q(
+            &reset_flipflop("rising", "c").replace("RN", "SN"),
+            &async_arc("SN", "preset", sense, tables),
+        )
+    }
+
+    const FALL_TABLES: [&str; 2] = ["cell_fall", "fall_transition"];
+    const RISE_TABLES: [&str; 2] = ["cell_rise", "rise_transition"];
+
+    /// A flip-flop `ff1` with the reset pin `rn` taking `din`, and a flip-flop
+    /// `ff2` taking what `ff1` launches and driving `dout`, both clocked by
+    /// the port.
+    const TWO_RESET_FLOPS: &str = "module top (clk, rn, din, dout);\n  input clk, rn, din;\n  output dout;\n  wire q;\n  DFF ff1 (.CK(clk), .D(din), .RN(rn), .Q(q));\n  DFF ff2 (.CK(clk), .D(q), .Q(dout));\nendmodule\n";
+
+    /// The same two flip-flops with the set pin `sn` on each.
+    const TWO_SET_FLOPS: &str = "module top (clk, sn, din, dout);\n  input clk, sn, din;\n  output dout;\n  wire q;\n  DFF ff1 (.CK(clk), .D(din), .SN(sn), .Q(q));\n  DFF ff2 (.CK(clk), .D(q), .Q(dout));\nendmodule\n";
+
+    /// The options that leave the `clear` and `preset` arcs out.
+    fn arcs_off() -> AnalysisOptions {
+        AnalysisOptions {
+            clear_preset_arcs: false,
+            ..AnalysisOptions::default()
+        }
+    }
+
+    #[test]
+    fn a_clear_arc_carries_the_falling_edge_of_the_reset_on_through_the_output() -> R<()> {
+        let library = library_with(
+            CONSTRAINT_TEMPLATES,
+            &clear_flop(Some("positive_unate"), &FALL_TABLES),
+        )?;
+        let netlist = design(TWO_RESET_FLOPS, &library)?;
+
+        // rn arrives at 80 ps on either edge, with a 10 ps transition rising
+        // and a 50 ps one falling. Its falling edge begins the reset and
+        // clears Q 16 + 0.3 * 50 = 31 ps later, with a 10 + 0.2 * 50 = 20 ps
+        // transition: the latest arrival at ff2/D, where the transition is
+        // the larger of the arc's and the 14 ps of the clock-to-output arc.
+        let constraints = with_rn(sequential(ClockPropagation::Ideal), 80.0, 10.0, 50.0);
+        let timing = analyze(&netlist, &constraints)?;
+        assert_eq!(
+            summary(&timing),
+            [
+                ("dout", Analysis::Min),
+                ("dout", Analysis::Max),
+                ("ff1/D", Analysis::Min),
+                ("ff1/D", Analysis::Max),
+                ("ff1/RN", Analysis::Min),
+                ("ff1/RN", Analysis::Max),
+                ("ff2/D", Analysis::Min),
+                ("ff2/D", Analysis::Max)
+            ]
+        );
+        let latest = path(&timing, "ff2/D", Analysis::Max);
+        assert_eq!(
+            (latest.startpoint.as_str(), latest.clock.as_str()),
+            ("rn", "clk")
+        );
+        assert_eq!(pins(latest), ["rn", "ff1/RN", "ff1/Q", "ff2/D"]);
+        assert_eq!(edges(latest), [Transition::Fall; 4]);
+        assert_eq!(capture(latest), [("clk", 100.0), ("ff2/CK", 100.0)]);
+        // The setup time of a falling data edge is 6 + 0.2 * 20 + 0.1 * 20.
+        check(latest, 111.0, 88.0, -23.0);
+        let (rn, q) = (&latest.points[1], &latest.points[2]);
+        near(rn.arrival, 80.0);
+        near(rn.slew, 50.0);
+        near(q.delay, 31.0);
+        near(q.slew, 20.0);
+        near(latest.adjustments[0].signed(), -12.0);
+
+        // The rising edge of rn ends the reset and launches nothing through
+        // the arc: the latest rising arrival at ff2/D is the one ff1 launches
+        // from din, and the earliest arrival is the falling one of that arc.
+        let earliest = path(&timing, "ff2/D", Analysis::Min);
+        assert_eq!(earliest.startpoint, "ff1");
+        assert_eq!(pins(earliest), ["clk", "ff1/CK", "ff1/Q", "ff2/D"]);
+        // The hold time of a falling data edge is 2 + 0.1 * 14 + 0.05 * 20.
+        check(earliest, 21.0, 4.4, 16.6);
+
+        // The checks of the reset pin are as without the arc.
+        check(path(&timing, "ff1/RN", Analysis::Max), 80.0, 88.0, 8.0);
+        check(path(&timing, "ff1/RN", Analysis::Min), 80.0, 10.0, 70.0);
+
+        // With rn arriving at 0 ps and a 5 ps transition, the arc is the
+        // earliest way to ff2/D as well: 16 + 0.3 * 5 = 17.5 ps, before the
+        // 21 ps of the clock-to-output arc, with an 11 ps transition; the
+        // hold time is 2 + 0.1 * 11 + 0.05 * 20.
+        let timing = analyze(
+            &netlist,
+            &with_rn(sequential(ClockPropagation::Ideal), 0.0, 5.0, 5.0),
+        )?;
+        let earliest = path(&timing, "ff2/D", Analysis::Min);
+        assert_eq!(earliest.startpoint, "rn");
+        assert_eq!(pins(earliest), ["rn", "ff1/RN", "ff1/Q", "ff2/D"]);
+        assert_eq!(edges(earliest), [Transition::Fall; 4]);
+        check(earliest, 17.5, 4.1, 13.4);
+        near(earliest.points[2].slew, 11.0);
+
+        // The back-annotation states the arc's falling delay alone.
+        let ff1 = &timing.annotations.cells[0];
+        assert_eq!(ff1.instance, 0);
+        let clear = ff1
+            .arcs
+            .iter()
+            .find(|arc| (arc.from, arc.to) == (2, 3))
+            .expect("the arc from RN to Q");
+        assert_eq!(clear.rise, MinMax::default());
+        assert_eq!((clear.fall.min, clear.fall.max), (Some(17.5), Some(17.5)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_preset_arc_carries_the_rising_edge_of_the_set_alone() -> R<()> {
+        let library = library_with(
+            CONSTRAINT_TEMPLATES,
+            &preset_flop(Some("positive_unate"), &RISE_TABLES),
+        )?;
+        let netlist = design(TWO_SET_FLOPS, &library)?;
+
+        // sn arrives at 80 ps on either edge, with a 10 ps transition rising
+        // and a 50 ps one falling. Its rising edge sets Q 16 + 0.3 * 10 =
+        // 19 ps later: the latest arrival at ff2/D, with a 12 ps transition
+        // under the 14 ps of the clock-to-output arc, against a setup time
+        // of 8 + 0.25 * 14 + 0.1 * 20.
+        let constraints = with_port(sequential(ClockPropagation::Ideal), "sn", 80.0, 10.0, 50.0);
+        let timing = analyze(&netlist, &constraints)?;
+        let latest = path(&timing, "ff2/D", Analysis::Max);
+        assert_eq!(latest.startpoint, "sn");
+        assert_eq!(pins(latest), ["sn", "ff1/SN", "ff1/Q", "ff2/D"]);
+        assert_eq!(edges(latest), [Transition::Rise; 4]);
+        check(latest, 99.0, 86.5, -12.5);
+        near(latest.points[2].delay, 19.0);
+        // The slew reported at Q is the worst of its arcs', the 14 ps of the
+        // clock-to-output arc.
+        near(latest.points[2].slew, 14.0);
+        // Were the falling edge of sn to pass, the arc would give 80 + 16 +
+        // 0.3 * 50 = 111 ps at ff2/D, the worse slack: it is the rising edge
+        // alone that is reported.
+        assert_eq!(
+            path(&timing, "ff2/D", Analysis::Max)
+                .points
+                .last()
+                .map(|p| p.transition),
+            Some(Transition::Rise)
+        );
+
+        // The falling edge of sn reaches the pin for its removal check and
+        // goes no further.
+        let removal = path(&timing, "ff1/SN", Analysis::Min);
+        assert_eq!(pins(removal), ["sn", "ff1/SN"]);
+        assert_eq!(edges(removal), [Transition::Fall; 2]);
+        check(removal, 80.0, 10.0, 70.0);
+
+        // The back-annotation states the arc's rising delay alone.
+        let preset = timing.annotations.cells[0]
+            .arcs
+            .iter()
+            .find(|arc| (arc.from, arc.to) == (2, 3))
+            .expect("the arc from SN to Q");
+        assert_eq!(preset.fall, MinMax::default());
+        assert_eq!((preset.rise.min, preset.rise.max), (Some(19.0), Some(19.0)));
+        Ok(())
+    }
+
+    #[test]
+    fn the_sense_of_a_clear_arc_says_which_edges_of_its_pin_launch_it() -> R<()> {
+        // rn arrives at 80 ps, with a 10 ps transition rising and a 50 ps
+        // one falling, so the arc delays the rising edge 19 ps and the
+        // falling one 31 ps; and at 0 ps with 5 ps and 10 ps transitions,
+        // when it delays them 17.5 ps and 19 ps, both before the 21 ps of
+        // the clock-to-output arc.
+        let late = with_rn(sequential(ClockPropagation::Ideal), 80.0, 10.0, 50.0);
+        let early = with_rn(sequential(ClockPropagation::Ideal), 0.0, 5.0, 10.0);
+        for (sense, tables, late_edge, latest, early_edge, earliest) in [
+            // The falling edge alone: a library's clear arc.
+            (
+                Some("positive_unate"),
+                &FALL_TABLES[..],
+                Transition::Fall,
+                111.0,
+                Transition::Fall,
+                19.0,
+            ),
+            // The rising edge alone.
+            (
+                Some("negative_unate"),
+                &FALL_TABLES[..],
+                Transition::Rise,
+                99.0,
+                Transition::Rise,
+                17.5,
+            ),
+            // Both edges: the later of the two is the falling one, the
+            // earlier the rising one.
+            (
+                None,
+                &FALL_TABLES[..],
+                Transition::Fall,
+                111.0,
+                Transition::Rise,
+                17.5,
+            ),
+            (
+                Some("non_unate"),
+                &FALL_TABLES[..],
+                Transition::Fall,
+                111.0,
+                Transition::Rise,
+                17.5,
+            ),
+            // With rising tables stated too, the output still only falls.
+            (
+                Some("positive_unate"),
+                &[
+                    "cell_rise",
+                    "cell_fall",
+                    "rise_transition",
+                    "fall_transition",
+                ][..],
+                Transition::Fall,
+                111.0,
+                Transition::Fall,
+                19.0,
+            ),
+        ] {
+            let library = library_with(CONSTRAINT_TEMPLATES, &clear_flop(sense, tables))?;
+            let netlist = design(TWO_RESET_FLOPS, &library)?;
+            let timing = analyze(&netlist, &late)?;
+            let max = path(&timing, "ff2/D", Analysis::Max);
+            assert_eq!(max.startpoint, "rn", "{sense:?}");
+            assert_eq!(
+                edges(max),
+                [late_edge, late_edge, Transition::Fall, Transition::Fall]
+            );
+            near(max.arrival, latest);
+            assert!(
+                timing.paths.iter().all(|path| {
+                    path.points
+                        .iter()
+                        .zip(path.points.iter().skip(1))
+                        .all(|(a, b)| {
+                            !(a.pin == "ff1/RN"
+                                && b.pin == "ff1/Q"
+                                && b.transition == Transition::Rise)
+                        })
+                }),
+                "{sense:?}: a clear arc drives Q low alone"
+            );
+            let timing = analyze(&netlist, &early)?;
+            let min = path(&timing, "ff2/D", Analysis::Min);
+            assert_eq!(min.startpoint, "rn", "{sense:?}");
+            assert_eq!(
+                edges(min),
+                [early_edge, early_edge, Transition::Fall, Transition::Fall]
+            );
+            near(min.arrival, earliest);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_clear_or_preset_arc_without_the_table_of_the_edge_it_drives_is_refused() -> R<()> {
+        let constraints = with_rn(sequential(ClockPropagation::Ideal), 80.0, 10.0, 50.0);
+        for (timing_type, pin, tables, missing) in [
+            // A clear arc stating its rising tables alone, as one written
+            // for a tool that reads the sense alone might: nothing drives Q
+            // low with them.
+            (
+                "clear",
+                "RN",
+                &["cell_rise", "rise_transition"][..],
+                "cell_fall",
+            ),
+            ("clear", "RN", &["cell_fall"][..], "fall_transition"),
+            (
+                "clear",
+                "RN",
+                &["cell_rise", "fall_transition"][..],
+                "cell_fall",
+            ),
+            (
+                "preset",
+                "SN",
+                &["cell_fall", "fall_transition"][..],
+                "cell_rise",
+            ),
+            ("preset", "SN", &["cell_rise"][..], "rise_transition"),
+            (
+                "preset",
+                "SN",
+                &["cell_fall", "rise_transition"][..],
+                "cell_rise",
+            ),
+        ] {
+            let cells = on_q(
+                &reset_flipflop("rising", "c").replace("RN", pin),
+                &async_arc(pin, timing_type, Some("positive_unate"), tables),
+            );
+            let library = library_with(CONSTRAINT_TEMPLATES, &cells)?;
+            let netlist = design(
+                &TWO_RESET_FLOPS.replace("RN(rn)", &format!("{pin}(rn)")),
+                &library,
+            )?;
+            let refused = analyze(&netlist, &constraints)
+                .expect_err("a path needs the table of the edge the arc drives");
+            assert_eq!(
+                refused,
+                StaError::MissingTable {
+                    cell: "DFF".to_owned(),
+                    pin: "ff1.Q".to_owned(),
+                    related_pin: pin.to_owned(),
+                    table: missing,
+                },
+                "{timing_type} {tables:?}"
+            );
+            assert_eq!(
+                refused.to_string(),
+                format!(
+                    "the arc from \"{pin}\" to \"ff1.Q\" of cell \"DFF\" has no {missing} table"
+                )
+            );
+            // Left out of the graph, the arc is never read: the design
+            // analyzes, and no path goes through it.
+            let timing = analyze_with_options(&netlist, &constraints, None, &arcs_off())?;
+            let latest = path(&timing, "ff2/D", Analysis::Max);
+            assert_eq!(latest.startpoint, "ff1", "{timing_type} {tables:?}");
+            check(latest, 28.0, 86.5, 58.5);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_reset_pin_fed_from_its_own_output_is_a_loop_unless_the_arcs_are_left_out() -> R<()> {
+        let library = library_with(
+            CONSTRAINT_TEMPLATES,
+            &format!(
+                "{}{}",
+                clear_flop(Some("positive_unate"), &FALL_TABLES),
+                inverter()
+            ),
+        )?;
+        // The reset of ff1 is driven by an inverter on its own output, which
+        // the clear arc joins back to the output: a loop of propagation edges.
+        let netlist = design(
+            "module top (clk, din);\n  input clk, din;\n  wire q, n;\n  DFF ff1 (.CK(clk), .D(din), .RN(n), .Q(q));\n  INV u1 (.A(q), .ZN(n));\nendmodule\n",
+            &library,
+        )?;
+        let mut constraints = sequential(ClockPropagation::Ideal);
+        constraints.outputs.clear();
+        let refused = analyze(&netlist, &constraints)
+            .expect_err("the clear arc closes a loop through the inverter");
+        assert_eq!(
+            refused,
+            StaError::Graph(GraphError::Loop {
+                cycle: ["ff1.RN", "ff1.Q", "u1.A", "u1.ZN"]
+                    .map(String::from)
+                    .to_vec(),
+            })
+        );
+        assert_eq!(
+            refused.to_string(),
+            "loop in the timing graph -> ff1.RN -> ff1.Q -> u1.A -> u1.ZN -> ff1.RN"
+        );
+
+        // Without the arc the netlist is a register whose reset is driven
+        // from its output through logic: the reset pin is reached from the
+        // register, and timed for its recovery and removal checks alone.
+        let timing = analyze_with_options(&netlist, &constraints, None, &arcs_off())?;
+        assert_eq!(
+            summary(&timing),
+            [
+                ("ff1/D", Analysis::Min),
+                ("ff1/D", Analysis::Max),
+                ("ff1/RN", Analysis::Min),
+                ("ff1/RN", Analysis::Max)
+            ]
+        );
+        let recovery = path(&timing, "ff1/RN", Analysis::Max);
+        assert_eq!(recovery.startpoint, "ff1");
+        assert_eq!(
+            pins(recovery),
+            ["clk", "ff1/CK", "ff1/Q", "u1/A", "u1/ZN", "ff1/RN"]
+        );
+        assert_eq!(
+            edges(recovery),
+            [
+                Transition::Rise,
+                Transition::Rise,
+                Transition::Fall,
+                Transition::Fall,
+                Transition::Rise,
+                Transition::Rise
+            ]
+        );
+        // Q falls at 15 + 0.3 * 20 = 21 ps and the inverter rises 20 + 0.4 *
+        // 14 = 25.6 ps later; the recovery time is 9 + 0.2 * 12.8 + 0.05 * 20.
+        check(recovery, 46.6, 100.0 - 12.56, 40.84);
+        Ok(())
+    }
+
+    #[test]
+    fn with_the_arcs_left_out_no_path_goes_through_them() -> R<()> {
+        let constraints = with_rn(sequential(ClockPropagation::Ideal), 80.0, 10.0, 50.0);
+        let with = library_with(
+            CONSTRAINT_TEMPLATES,
+            &clear_flop(Some("positive_unate"), &FALL_TABLES),
+        )?;
+        let without = library_with(CONSTRAINT_TEMPLATES, &reset_flipflop("rising", "c"))?;
+        let (with, without) = (
+            design(TWO_RESET_FLOPS, &with)?,
+            design(TWO_RESET_FLOPS, &without)?,
+        );
+
+        // The analysis without the arcs is the analysis of the library that
+        // states none, on every path, pin slack and slew.
+        let off = analyze_with_options(&with, &constraints, None, &arcs_off())?;
+        assert_eq!(off, analyze(&without, &constraints)?);
+        assert_eq!(path(&off, "ff2/D", Analysis::Max).startpoint, "ff1");
+
+        // With them, the reset path is the latest one at the second register.
+        let on = analyze(&with, &constraints)?;
+        assert_eq!(path(&on, "ff2/D", Analysis::Max).startpoint, "rn");
+        near(on.worst_negative_slack(), -23.0);
+        // The pin slacks: ff1/RN states the lesser of its checks and the
+        // paths through it, and ff1/Q is on the reset path.
+        let slack = |timing: &TimingResult, pin: &str, analysis| {
+            timing
+                .slacks
+                .iter()
+                .find(|s| s.pin == pin && s.analysis == analysis)
+                .map(|s| s.slack)
+        };
+        assert_eq!(slack(&on, "ff1/Q", Analysis::Max), Some(-23.0));
+        assert_eq!(slack(&on, "ff1/RN", Analysis::Max), Some(-23.0));
+        assert_eq!(slack(&off, "ff1/Q", Analysis::Max), Some(58.5));
+        assert_eq!(slack(&off, "ff1/RN", Analysis::Max), Some(8.0));
+        Ok(())
+    }
+
+    #[test]
+    fn the_exceptions_match_a_path_through_a_clear_arc_by_its_pins() -> R<()> {
+        let library = library_with(
+            CONSTRAINT_TEMPLATES,
+            &clear_flop(Some("positive_unate"), &FALL_TABLES),
+        )?;
+        let netlist = design(TWO_RESET_FLOPS, &library)?;
+        let mut constraints = with_rn(sequential(ClockPropagation::Ideal), 80.0, 10.0, 50.0);
+
+        // A false path from the port, or through the reset pin, takes the
+        // reset path away and leaves the register path behind it.
+        for command in [
+            "set_false_path -from [get_ports rn]",
+            "set_false_path -through [get_pins ff1/RN]",
+            "set_false_path -fall_to [get_pins ff2/D]",
+        ] {
+            exceptions(&mut constraints, &netlist, &library, command)?;
+            let timing = analyze(&netlist, &constraints)?;
+            assert!(timing.unmatched.is_empty(), "{command}");
+            let latest = path(&timing, "ff2/D", Analysis::Max);
+            assert_eq!(latest.startpoint, "ff1", "{command}");
+            check(latest, 28.0, 86.5, 58.5);
+        }
+        // A multicycle path of two on the second register gives the reset
+        // path a period more; a false path on the recovery check alone does
+        // not touch it; a bound from the port replaces the capture edge.
+        for (command, required, slack) in [
+            (
+                "set_multicycle_path 2 -setup -to [get_pins ff2/D]",
+                188.0,
+                77.0,
+            ),
+            ("set_false_path -to [get_pins ff1/RN]", 88.0, -23.0),
+            (
+                "set_max_delay 50 -from [get_ports rn] -to [get_pins ff2/D]",
+                38.0,
+                -73.0,
+            ),
+        ] {
+            exceptions(&mut constraints, &netlist, &library, command)?;
+            let timing = analyze(&netlist, &constraints)?;
+            let latest = path(&timing, "ff2/D", Analysis::Max);
+            assert_eq!(latest.startpoint, "rn", "{command}");
+            check(latest, 111.0, required, slack);
+        }
         Ok(())
     }
 

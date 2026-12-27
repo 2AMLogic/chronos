@@ -1208,7 +1208,7 @@ mod tests {
     }
 
     #[test]
-    fn preset_async_reset_emits_its_recovery_and_removal_checks() {
+    fn preset_async_reset_emits_its_reset_checks_and_the_clear_path() {
         let req = build_payload(
             None,
             include_str!("../../fixtures/async_reset/async_reset.v"),
@@ -1216,11 +1216,86 @@ mod tests {
             "",
         );
         let json = run_sta_json(&req).expect("async_reset STA succeeds");
-        serde_json::from_str::<serde_json::Value>(&json).expect("valid RFC 8259 JSON");
+        let report: serde_json::Value = serde_json::from_str(&json).expect("valid RFC 8259 JSON");
         assert!(json.contains("\"design\":\"async_reset\""), "{json}");
         assert!(json.contains("\"status\":\"VIOLATED\""), "{json}");
-        assert!(json.contains("\"wns_ps\":-2.7125"), "{json}");
-        assert!(json.contains("\"tns_ps\":-4.425"), "{json}");
+        // The worst path is the one the assertion of rn launches through the
+        // clear arc of ff1 to the data pin of ff2.
+        assert!(json.contains("\"wns_ps\":-21.95"), "{json}");
+        assert!(json.contains("\"tns_ps\":-26.375"), "{json}");
+        let worst = &report["paths"][0];
+        assert_eq!(
+            (
+                worst["endpoint"].as_str(),
+                worst["analysis"].as_str(),
+                worst["startpoint"].as_str(),
+                worst["slack_ps"].as_f64(),
+            ),
+            (Some("ff2/D"), Some("max"), Some("rn"), Some(-21.95)),
+            "{worst}"
+        );
+        let stages = worst["stages"].as_array().unwrap();
+        let of = |pin: &str| {
+            stages
+                .iter()
+                .find(|s| s["pin"] == pin)
+                .unwrap_or_else(|| panic!("no stage {pin} in {worst}"))
+        };
+        assert_eq!(
+            (
+                of("ff1/Q")["instance"].as_str(),
+                of("ff1/Q")["cell_type"].as_str(),
+                of("ff1/Q")["transition"].as_str(),
+                of("ff1/Q")["cell_delay_ps"].as_f64(),
+                of("ff1/Q")["segment"].as_str(),
+                of("ff1/Q")["arrival_ps"].as_f64(),
+            ),
+            (
+                Some("ff1"),
+                Some("DFFRN"),
+                Some("fall"),
+                Some(23.2),
+                Some("data"),
+                Some(135.6)
+            ),
+            "{worst}"
+        );
+        // The graph carries the clear arc as an edge from the reset pin to
+        // the output of ff1, with its delay and the slack of the path.
+        let nodes = report["graph"]["nodes"].as_array().unwrap();
+        let id_of = |label: &str| {
+            nodes
+                .iter()
+                .find(|n| n["label"] == label)
+                .map(|n| n["id"].as_u64().unwrap())
+                .unwrap_or_else(|| panic!("no node {label} in {report}"))
+        };
+        let clear = report["graph"]["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| {
+                e["from"].as_u64() == Some(id_of("ff1/RN"))
+                    && e["to"].as_u64() == Some(id_of("ff1/Q"))
+            })
+            .unwrap_or_else(|| panic!("no edge from ff1/RN to ff1/Q in {report}"));
+        assert_eq!(
+            (
+                clear["kind"].as_str(),
+                clear["timing_sense"].as_str(),
+                clear["delay_max_ps"].as_f64(),
+                clear["worst_slack_ps"].as_f64(),
+                clear["on_critical_path"].as_bool(),
+            ),
+            (
+                Some("arc"),
+                Some("positive_unate"),
+                Some(23.2),
+                Some(-21.95),
+                Some(true)
+            ),
+            "{clear}"
+        );
         // Each check of the reset pin is reported under its own name.
         assert!(
             json.contains("\"check_type\":\"recovery\"")

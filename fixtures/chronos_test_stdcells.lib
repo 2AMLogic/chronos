@@ -46,6 +46,9 @@
  *                                             + c * clock_transition (ps)
  *
  * evaluated at index_1 = index_2 = (5, 50) ps as well.
+ *
+ * The clear arc of DFFRN states its falling tables alone, as a clear arc
+ * drives Q low; it follows the delay form of the other arcs.
  */
 library ( "chronos_test_stdcells" ) {
   delay_model : "table_lookup";
@@ -469,8 +472,13 @@ library ( "chronos_test_stdcells" ) {
    *     rise_constraint  = 9 + 0.20 * rn + 0.05 * ck
    *   removal_rising (RN relative to CK):
    *     fall_constraint  = 4 + 0.10 * rn + 0.05 * ck
-   * The ff group states that RN clears the flop; no clear arc from RN to Q
-   * is stated.
+   * The ff group states that RN clears the flop, and a clear arc carries the
+   * falling edge of RN, which begins the reset, to a falling edge of Q. It
+   * is positive_unate, so the rising edge of RN launches nothing through
+   * it, and states its falling tables alone:
+   *   RN -> Q (clear, positive_unate):
+   *     cell_fall        = 16 + 0.30 * rn + 0.6 * c
+   *     fall_transition  = 10 + 0.20 * rn + 0.5 * c
    */
   cell ( DFFRN ) {
     area : 7.0;
@@ -564,6 +572,21 @@ library ( "chronos_test_stdcells" ) {
           index_1 ( "5.0, 50.0" );
           index_2 ( "1.0, 20.0" );
           values ( "11.5, 21.0", "20.5, 30.0" );
+        }
+        fall_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "11.5, 21.0", "20.5, 30.0" );
+        }
+      }
+      timing () {
+        related_pin : "RN";
+        timing_sense : positive_unate;
+        timing_type : clear;
+        cell_fall ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "18.1, 29.5", "31.6, 43.0" );
         }
         fall_transition ( delay_2x2 ) {
           index_1 ( "5.0, 50.0" );

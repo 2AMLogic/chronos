@@ -1,4 +1,5 @@
 CHRONOS_DESIGN	async_reset
+CHRONOS_PRESET_CLEAR_ARCS	1
 CHRONOS_CLOCK	clk	100.000000
 CHRONOS_SOURCE	clk	clk
 Clock                   Period          Waveform
@@ -24,7 +25,7 @@ Fanout       Cap      Slew     Delay      Time   Description
 
                             100.0000  100.0000   clock clk (rise edge)
                               0.0000  100.0000   clock source latency
-     1    2.0000   20.0000    0.0000  100.0000 ^ clk (in)
+     2    4.0000   20.0000    0.0000  100.0000 ^ clk (in)
                                                  clk (net)
                    20.0000    0.0000  100.0000 ^ ckbuf/A (BUF)
      1    4.5000   16.2500   22.7000  122.7000 ^ ckbuf/Z (BUF)
@@ -57,7 +58,7 @@ Fanout       Cap      Slew     Delay      Time   Description
 
                               0.0000    0.0000   clock clk (rise edge)
                               0.0000    0.0000   clock source latency
-     1    2.0000   20.0000    0.0000    0.0000 ^ clk (in)
+     2    4.0000   20.0000    0.0000    0.0000 ^ clk (in)
                                                  clk (net)
                    20.0000    0.0000    0.0000 ^ ckbuf/A (BUF)
      1    4.5000   16.2500   22.7000   22.7000 ^ ckbuf/Z (BUF)
@@ -73,7 +74,46 @@ Fanout       Cap      Slew     Delay      Time   Description
                                        22.3000   slack (MET)
 
 
-Startpoint: ff1 (rising edge-triggered flip-flop clocked by clk)
+Startpoint: rn (input port clocked by clk)
+Endpoint: ff2 (rising edge-triggered flip-flop clocked by clk)
+Path Group: clk
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock clk (rise edge)
+                              0.0000    0.0000   clock network delay (propagated)
+                              5.0000    5.0000 v input external delay
+     1    2.0000   20.0000    0.0000    5.0000 v rn (in)
+                                                 rn (net)
+                   20.0000    0.0000    5.0000 v rnbuf/A (BUF)
+     1    4.0000   16.0000   22.4000   27.4000 v rnbuf/Z (BUF)
+                                                 rn1 (net)
+                   16.0000    0.0000   27.4000 v ff1/RN (DFFRN)
+     1    4.0000   15.2000   23.2000   50.6000 v ff1/Q (DFFRN)
+                                                 dq (net)
+                   15.2000    0.0000   50.6000 v ff2/D (DFF)
+                                       50.6000   data arrival time
+
+                              0.0000    0.0000   clock clk (rise edge)
+                              0.0000    0.0000   clock source latency
+     2    4.0000   20.0000    0.0000    0.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000    0.0000 ^ ckbuf2/A (BUF)
+     1    4.5000   16.2500   22.7000   22.7000 ^ ckbuf2/Z (BUF)
+                                                 clk2 (net)
+                   16.2500    0.0000   22.7000 ^ ff2/CK (DFF)
+                              0.0000   22.7000   clock reconvergence pessimism
+                              3.5200   26.2200   library hold time
+                                       26.2200   data required time
+-------------------------------------------------------------------------------------
+                                       26.2200   data required time
+                                      -50.6000   data arrival time
+-------------------------------------------------------------------------------------
+                                       24.3800   slack (MET)
+
+
+Startpoint: ff2 (rising edge-triggered flip-flop clocked by clk)
 Endpoint: dout (output port clocked by clk)
 Path Group: clk
 Path Type: min
@@ -82,13 +122,13 @@ Fanout       Cap      Slew     Delay      Time   Description
 -------------------------------------------------------------------------------------
                               0.0000    0.0000   clock clk (rise edge)
                               0.0000    0.0000   clock source latency
-     1    2.0000   20.0000    0.0000    0.0000 ^ clk (in)
+     2    4.0000   20.0000    0.0000    0.0000 ^ clk (in)
                                                  clk (net)
-                   20.0000    0.0000    0.0000 ^ ckbuf/A (BUF)
-     1    4.5000   16.2500   22.7000   22.7000 ^ ckbuf/Z (BUF)
-                                                 clk1 (net)
-                   16.2500    0.0000   22.7000 ^ ff1/CK (DFFRN)
-     1   12.0000   19.2500   34.0750   56.7750 v ff1/Q (DFFRN)
+                   20.0000    0.0000    0.0000 ^ ckbuf2/A (BUF)
+     1    4.5000   16.2500   22.7000   22.7000 ^ ckbuf2/Z (BUF)
+                                                 clk2 (net)
+                   16.2500    0.0000   22.7000 ^ ff2/CK (DFF)
+     1   12.0000   19.2500   34.0750   56.7750 v ff2/Q (DFF)
                                                  dout (net)
                    19.2500    0.0000   56.7750 v dout (out)
                                        56.7750   data arrival time
@@ -125,7 +165,7 @@ Fanout       Cap      Slew     Delay      Time   Description
 
                             200.0000  200.0000   clock clk (rise edge)
                               0.0000  200.0000   clock source latency
-     1    2.0000   20.0000    0.0000  200.0000 ^ clk (in)
+     2    4.0000   20.0000    0.0000  200.0000 ^ clk (in)
                                                  clk (net)
                    20.0000    0.0000  200.0000 ^ ckbuf/A (BUF)
      1    4.5000   16.2500   22.7000  222.7000 ^ ckbuf/Z (BUF)
@@ -141,7 +181,46 @@ Fanout       Cap      Slew     Delay      Time   Description
                                        97.2875   slack (MET)
 
 
-Startpoint: ff1 (rising edge-triggered flip-flop clocked by clk)
+Startpoint: rn (input port clocked by clk)
+Endpoint: ff2 (rising edge-triggered flip-flop clocked by clk)
+Path Group: clk
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock clk (rise edge)
+                              0.0000    0.0000   clock network delay (propagated)
+                             90.0000   90.0000 v input external delay
+     1    2.0000   20.0000    0.0000   90.0000 v rn (in)
+                                                 rn (net)
+                   20.0000    0.0000   90.0000 v rnbuf/A (BUF)
+     1    4.0000   16.0000   22.4000  112.4000 v rnbuf/Z (BUF)
+                                                 rn1 (net)
+                   16.0000    0.0000  112.4000 v ff1/RN (DFFRN)
+     1    4.0000   15.2500   23.2000  135.6000 v ff1/Q (DFFRN)
+                                                 dq (net)
+                   15.2500    0.0000  135.6000 v ff2/D (DFF)
+                                      135.6000   data arrival time
+
+                            100.0000  100.0000   clock clk (rise edge)
+                              0.0000  100.0000   clock source latency
+     2    4.0000   20.0000    0.0000  100.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000  100.0000 ^ ckbuf2/A (BUF)
+     1    4.5000   16.2500   22.7000  122.7000 ^ ckbuf2/Z (BUF)
+                                                 clk2 (net)
+                   16.2500    0.0000  122.7000 ^ ff2/CK (DFF)
+                              0.0000  122.7000   clock reconvergence pessimism
+                             -9.0500  113.6500   library setup time
+                                      113.6500   data required time
+-------------------------------------------------------------------------------------
+                                      113.6500   data required time
+                                     -135.6000   data arrival time
+-------------------------------------------------------------------------------------
+                                      -21.9500   slack (VIOLATED)
+
+
+Startpoint: ff2 (rising edge-triggered flip-flop clocked by clk)
 Endpoint: dout (output port clocked by clk)
 Path Group: clk
 Path Type: max
@@ -150,13 +229,13 @@ Fanout       Cap      Slew     Delay      Time   Description
 -------------------------------------------------------------------------------------
                               0.0000    0.0000   clock clk (rise edge)
                               0.0000    0.0000   clock source latency
-     1    2.0000   20.0000    0.0000    0.0000 ^ clk (in)
+     2    4.0000   20.0000    0.0000    0.0000 ^ clk (in)
                                                  clk (net)
-                   20.0000    0.0000    0.0000 ^ ckbuf/A (BUF)
-     1    4.5000   16.2500   22.7000   22.7000 ^ ckbuf/Z (BUF)
-                                                 clk1 (net)
-                   16.2500    0.0000   22.7000 ^ ff1/CK (DFFRN)
-     1   12.0000   19.2500   37.0750   59.7750 ^ ff1/Q (DFFRN)
+                   20.0000    0.0000    0.0000 ^ ckbuf2/A (BUF)
+     1    4.5000   16.2500   22.7000   22.7000 ^ ckbuf2/Z (BUF)
+                                                 clk2 (net)
+                   16.2500    0.0000   22.7000 ^ ff2/CK (DFF)
+     1   12.0000   19.2500   37.0750   59.7750 ^ ff2/Q (DFF)
                                                  dout (net)
                    19.2500    0.0000   59.7750 ^ dout (out)
                                        59.7750   data arrival time
@@ -190,7 +269,7 @@ Fanout       Cap      Slew     Delay      Time   Description
 
                             100.0000  100.0000   clock clk (rise edge)
                               0.0000  100.0000   clock source latency
-     1    2.0000   20.0000    0.0000  100.0000 ^ clk (in)
+     2    4.0000   20.0000    0.0000  100.0000 ^ clk (in)
                                                  clk (net)
                    20.0000    0.0000  100.0000 ^ ckbuf/A (BUF)
      1    4.5000   16.2500   22.7000  122.7000 ^ ckbuf/Z (BUF)

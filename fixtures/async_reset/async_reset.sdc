@@ -1,7 +1,7 @@
 # async_reset.sdc
 #
-# A 100 ps clock on the clk port, propagated through the clock buffer so the
-# clock tree delay takes part in every check. Times are ps and capacitances
+# A 100 ps clock on the clk port, propagated through the clock buffers so
+# the clock tree delay takes part in every check. Times are ps and capacitances
 # fF throughout.
 
 create_clock -name clk -period 100 -waveform {0 50} [get_ports clk]
@@ -21,9 +21,12 @@ set_input_delay 90 -clock clk [get_ports rn]
 set_input_delay -min 5 -clock clk [get_ports rn]
 
 # Wire capacitance of each internal net, on top of the pin capacitances
-# (BUF/A 2.0 fF, DFFRN/CK 1.5 fF, DFFRN/D 2.0 fF, DFFRN/RN 2.0 fF).
+# (BUF/A 2.0 fF, DFF/CK 1.5 fF, DFF/D 2.0 fF, DFFRN/CK 1.5 fF, DFFRN/D 2.0 fF,
+# DFFRN/RN 2.0 fF).
 set_load 3 [get_nets clk1]
+set_load 3 [get_nets clk2]
 set_load 2 [get_nets rn1]
+set_load 2 [get_nets dq]
 
 # Load of the block driven by dout: 10 fF of pin load and 2 fF of wire.
 set_load -pin_load 10 [get_ports dout]

@@ -31,6 +31,10 @@ pub struct Fixture {
     pub name: &'static str,
     /// Whether the fixture has extracted parasitics, in `<name>.spef`.
     pub parasitics: bool,
+    /// Whether the library states a `clear` or `preset` arc on a cell of
+    /// the fixture, which `chronos::sta` times and the oracle searches only
+    /// when told to ([`crate::opensta::StaRun::preset_clear_arcs`]).
+    pub preset_clear_arcs: bool,
 }
 
 impl Fixture {
@@ -77,18 +81,22 @@ pub const ALL: &[Fixture] = &[
     Fixture {
         name: "inv_chain",
         parasitics: false,
+        preset_clear_arcs: false,
     },
     Fixture {
         name: "comb_mux_adder",
         parasitics: false,
+        preset_clear_arcs: false,
     },
     Fixture {
         name: "reg_to_reg",
         parasitics: false,
+        preset_clear_arcs: false,
     },
     Fixture {
         name: "async_reset",
         parasitics: false,
+        preset_clear_arcs: true,
     },
     FALSE_RECONVERGE,
     RC_PIPELINE,
@@ -101,6 +109,7 @@ pub const ALL: &[Fixture] = &[
 pub const FALSE_RECONVERGE: Fixture = Fixture {
     name: "false_reconverge",
     parasitics: false,
+    preset_clear_arcs: false,
 };
 
 /// The fixture with extracted parasitics: a two-flop pipeline whose clock
@@ -108,6 +117,7 @@ pub const FALSE_RECONVERGE: Fixture = Fixture {
 pub const RC_PIPELINE: Fixture = Fixture {
     name: "rc_pipeline",
     parasitics: true,
+    preset_clear_arcs: false,
 };
 
 /// The fixture of [`ALL`] called `name`.

@@ -55,14 +55,28 @@
       "slack_ps": -2.7125,
       "arrival_ps": 112.4,
       "required_ps": 109.6875
+    },
+    {
+      "pin": "ff2/D",
+      "analysis": "min",
+      "slack_ps": 24.38,
+      "arrival_ps": 50.6,
+      "required_ps": 26.22
+    },
+    {
+      "pin": "ff2/D",
+      "analysis": "max",
+      "slack_ps": -21.95,
+      "arrival_ps": 135.6,
+      "required_ps": 113.65
     }
   ],
-  "worst_negative_slack_ps": -2.7125,
-  "total_negative_slack_ps": -4.425,
+  "worst_negative_slack_ps": -21.95,
+  "total_negative_slack_ps": -26.375,
   "paths": [
     {
       "analysis": "min",
-      "startpoint": "ff1",
+      "startpoint": "ff2",
       "endpoint": "dout",
       "clock": "clk",
       "slack_ps": 76.775,
@@ -75,11 +89,11 @@
           "arrival_ps": 0.0,
           "delay_ps": 0.0,
           "slew_ps": 20.0,
-          "cap_ff": 2.0,
-          "fanout": 1
+          "cap_ff": 4.0,
+          "fanout": 2
         },
         {
-          "pin": "ckbuf/A",
+          "pin": "ckbuf2/A",
           "transition": "rise",
           "arrival_ps": 0.0,
           "delay_ps": 0.0,
@@ -88,7 +102,7 @@
           "fanout": null
         },
         {
-          "pin": "ckbuf/Z",
+          "pin": "ckbuf2/Z",
           "transition": "rise",
           "arrival_ps": 22.7,
           "delay_ps": 22.7,
@@ -97,7 +111,7 @@
           "fanout": 1
         },
         {
-          "pin": "ff1/CK",
+          "pin": "ff2/CK",
           "transition": "rise",
           "arrival_ps": 22.7,
           "delay_ps": 0.0,
@@ -106,7 +120,7 @@
           "fanout": null
         },
         {
-          "pin": "ff1/Q",
+          "pin": "ff2/Q",
           "transition": "fall",
           "arrival_ps": 56.775,
           "delay_ps": 34.075,
@@ -134,7 +148,7 @@
     },
     {
       "analysis": "max",
-      "startpoint": "ff1",
+      "startpoint": "ff2",
       "endpoint": "dout",
       "clock": "clk",
       "slack_ps": 30.225,
@@ -147,11 +161,11 @@
           "arrival_ps": 0.0,
           "delay_ps": 0.0,
           "slew_ps": 20.0,
-          "cap_ff": 2.0,
-          "fanout": 1
+          "cap_ff": 4.0,
+          "fanout": 2
         },
         {
-          "pin": "ckbuf/A",
+          "pin": "ckbuf2/A",
           "transition": "rise",
           "arrival_ps": 0.0,
           "delay_ps": 0.0,
@@ -160,7 +174,7 @@
           "fanout": null
         },
         {
-          "pin": "ckbuf/Z",
+          "pin": "ckbuf2/Z",
           "transition": "rise",
           "arrival_ps": 22.7,
           "delay_ps": 22.7,
@@ -169,7 +183,7 @@
           "fanout": 1
         },
         {
-          "pin": "ff1/CK",
+          "pin": "ff2/CK",
           "transition": "rise",
           "arrival_ps": 22.7,
           "delay_ps": 0.0,
@@ -178,7 +192,7 @@
           "fanout": null
         },
         {
-          "pin": "ff1/Q",
+          "pin": "ff2/Q",
           "transition": "rise",
           "arrival_ps": 59.775,
           "delay_ps": 37.075,
@@ -239,8 +253,8 @@
           "arrival_ps": 0.0,
           "delay_ps": 0.0,
           "slew_ps": 20.0,
-          "cap_ff": 2.0,
-          "fanout": 1
+          "cap_ff": 4.0,
+          "fanout": 2
         },
         {
           "pin": "ckbuf/A",
@@ -312,8 +326,8 @@
           "arrival_ps": 100.0,
           "delay_ps": 0.0,
           "slew_ps": 20.0,
-          "cap_ff": 2.0,
-          "fanout": 1
+          "cap_ff": 4.0,
+          "fanout": 2
         },
         {
           "pin": "ckbuf/A",
@@ -403,8 +417,8 @@
           "arrival_ps": 0.0,
           "delay_ps": 0.0,
           "slew_ps": 20.0,
-          "cap_ff": 2.0,
-          "fanout": 1
+          "cap_ff": 4.0,
+          "fanout": 2
         },
         {
           "pin": "ckbuf/A",
@@ -494,8 +508,8 @@
           "arrival_ps": 100.0,
           "delay_ps": 0.0,
           "slew_ps": 20.0,
-          "cap_ff": 2.0,
-          "fanout": 1
+          "cap_ff": 4.0,
+          "fanout": 2
         },
         {
           "pin": "ckbuf/A",
@@ -529,6 +543,224 @@
         {
           "label": "library recovery time",
           "delay_ps": -13.0125
+        }
+      ]
+    },
+    {
+      "analysis": "min",
+      "startpoint": "rn",
+      "endpoint": "ff2/D",
+      "clock": "clk",
+      "slack_ps": 24.38,
+      "arrival_ps": 50.6,
+      "required_ps": 26.22,
+      "points": [
+        {
+          "pin": "rn",
+          "transition": "fall",
+          "arrival_ps": 5.0,
+          "delay_ps": 0.0,
+          "slew_ps": 20.0,
+          "cap_ff": 2.0,
+          "fanout": 1
+        },
+        {
+          "pin": "rnbuf/A",
+          "transition": "fall",
+          "arrival_ps": 5.0,
+          "delay_ps": 0.0,
+          "slew_ps": 20.0,
+          "cap_ff": null,
+          "fanout": null
+        },
+        {
+          "pin": "rnbuf/Z",
+          "transition": "fall",
+          "arrival_ps": 27.4,
+          "delay_ps": 22.4,
+          "slew_ps": 16.0,
+          "cap_ff": 4.0,
+          "fanout": 1
+        },
+        {
+          "pin": "ff1/RN",
+          "transition": "fall",
+          "arrival_ps": 27.4,
+          "delay_ps": 0.0,
+          "slew_ps": 16.0,
+          "cap_ff": null,
+          "fanout": null
+        },
+        {
+          "pin": "ff1/Q",
+          "transition": "fall",
+          "arrival_ps": 50.6,
+          "delay_ps": 23.2,
+          "slew_ps": 15.2,
+          "cap_ff": 4.0,
+          "fanout": 1
+        },
+        {
+          "pin": "ff2/D",
+          "transition": "fall",
+          "arrival_ps": 50.6,
+          "delay_ps": 0.0,
+          "slew_ps": 15.2,
+          "cap_ff": null,
+          "fanout": null
+        }
+      ],
+      "capture_points": [
+        {
+          "pin": "clk",
+          "transition": "rise",
+          "arrival_ps": 0.0,
+          "delay_ps": 0.0,
+          "slew_ps": 20.0,
+          "cap_ff": 4.0,
+          "fanout": 2
+        },
+        {
+          "pin": "ckbuf2/A",
+          "transition": "rise",
+          "arrival_ps": 0.0,
+          "delay_ps": 0.0,
+          "slew_ps": 20.0,
+          "cap_ff": null,
+          "fanout": null
+        },
+        {
+          "pin": "ckbuf2/Z",
+          "transition": "rise",
+          "arrival_ps": 22.7,
+          "delay_ps": 22.7,
+          "slew_ps": 16.25,
+          "cap_ff": 4.5,
+          "fanout": 1
+        },
+        {
+          "pin": "ff2/CK",
+          "transition": "rise",
+          "arrival_ps": 22.7,
+          "delay_ps": 0.0,
+          "slew_ps": 16.25,
+          "cap_ff": null,
+          "fanout": null
+        }
+      ],
+      "adjustments": [
+        {
+          "label": "library hold time",
+          "delay_ps": 3.52
+        }
+      ]
+    },
+    {
+      "analysis": "max",
+      "startpoint": "rn",
+      "endpoint": "ff2/D",
+      "clock": "clk",
+      "slack_ps": -21.95,
+      "arrival_ps": 135.6,
+      "required_ps": 113.65,
+      "points": [
+        {
+          "pin": "rn",
+          "transition": "fall",
+          "arrival_ps": 90.0,
+          "delay_ps": 0.0,
+          "slew_ps": 20.0,
+          "cap_ff": 2.0,
+          "fanout": 1
+        },
+        {
+          "pin": "rnbuf/A",
+          "transition": "fall",
+          "arrival_ps": 90.0,
+          "delay_ps": 0.0,
+          "slew_ps": 20.0,
+          "cap_ff": null,
+          "fanout": null
+        },
+        {
+          "pin": "rnbuf/Z",
+          "transition": "fall",
+          "arrival_ps": 112.4,
+          "delay_ps": 22.4,
+          "slew_ps": 16.0,
+          "cap_ff": 4.0,
+          "fanout": 1
+        },
+        {
+          "pin": "ff1/RN",
+          "transition": "fall",
+          "arrival_ps": 112.4,
+          "delay_ps": 0.0,
+          "slew_ps": 16.0,
+          "cap_ff": null,
+          "fanout": null
+        },
+        {
+          "pin": "ff1/Q",
+          "transition": "fall",
+          "arrival_ps": 135.6,
+          "delay_ps": 23.2,
+          "slew_ps": 15.25,
+          "cap_ff": 4.0,
+          "fanout": 1
+        },
+        {
+          "pin": "ff2/D",
+          "transition": "fall",
+          "arrival_ps": 135.6,
+          "delay_ps": 0.0,
+          "slew_ps": 15.25,
+          "cap_ff": null,
+          "fanout": null
+        }
+      ],
+      "capture_points": [
+        {
+          "pin": "clk",
+          "transition": "rise",
+          "arrival_ps": 100.0,
+          "delay_ps": 0.0,
+          "slew_ps": 20.0,
+          "cap_ff": 4.0,
+          "fanout": 2
+        },
+        {
+          "pin": "ckbuf2/A",
+          "transition": "rise",
+          "arrival_ps": 100.0,
+          "delay_ps": 0.0,
+          "slew_ps": 20.0,
+          "cap_ff": null,
+          "fanout": null
+        },
+        {
+          "pin": "ckbuf2/Z",
+          "transition": "rise",
+          "arrival_ps": 122.7,
+          "delay_ps": 22.7,
+          "slew_ps": 16.25,
+          "cap_ff": 4.5,
+          "fanout": 1
+        },
+        {
+          "pin": "ff2/CK",
+          "transition": "rise",
+          "arrival_ps": 122.7,
+          "delay_ps": 0.0,
+          "slew_ps": 16.25,
+          "cap_ff": null,
+          "fanout": null
+        }
+      ],
+      "adjustments": [
+        {
+          "label": "library setup time",
+          "delay_ps": -9.05
         }
       ]
     }
