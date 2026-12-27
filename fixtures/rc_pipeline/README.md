@@ -166,8 +166,9 @@ slack of 3.615 ps, and `tap` rises at 24.5 + 36.025 = 60.525 ps, a slack of
 `chronos-harness/tests/spef_sta.rs` analyzes the fixture with
 `chronos::sta::analyze_with_spef` and compares the loads, wire delays,
 arrivals, required times and slacks above within 1e-4 ps and 1e-4 fF, and
-once more under the two-moment wire model, under the ramp model and under
-the effective-capacitance model against their derivations below.
+once more under the two-moment wire model, under the ramp model, under the
+effective-capacitance model and under that model behind the fitted ramp
+against their derivations below.
 [`golden.json`](golden.json) is that analysis, serialized by
 
 ```sh
@@ -845,3 +846,201 @@ The largest endpoint arrival difference from the default calculator is
 7.6604 ps at `ff2/D`, compared with 4.2899 ps for Elmore. Elmore remains
 the default. A source with the transition of the driver, as Dartu et al.
 model it, is the next refinement to measure.
+
+## The effective-capacitance model behind the cell's own ramp
+
+`chronos::sta::WireModel::EffectiveCapacitanceRamp` is the
+[effective-capacitance model](#the-effective-capacitance-model) with the
+step of its source replaced by a ramp fitted to the tables of the driver,
+as Dartu, Menezes, Qian and Pillage model it. It is not the default.
+
+```sh
+cargo run -p chronos-harness --example chronos_report -- rc_pipeline --wire-model effective-capacitance-ramp
+```
+
+- The net is the same pi model, `Rd` the same resistance from the load
+  slope of the delay table, the wires the Elmore delays and the reported
+  loads the totals.
+- The source behind `Rd` is a ramp that starts at `t0` and takes `Tr` to
+  complete its swing. `Tr` is the duration whose response into `Rd` and the
+  lumped `Cs` takes the tabulated transition of `Cs` between 20 % and 80 %;
+  where a step into `Cs` already takes as much, no ramp fits and the source
+  is a step. `t0` puts the 50 % crossing into `Rd` and the lumped `Cd` at
+  the tabulated delay of `Cd`. So the fitted source crosses 50 % at its
+  table's delay and switches with its table's transition, and a driver that
+  switches slowly sees more of its net than a step does.
+- Both loads are the fixed point: each round reads the tables at the loads,
+  fits the source, and finds the lumped capacitances behind that source
+  which cross 50 % and take the transition of the pi's root. The solve
+  refits at the candidate loads once both repeat within 1e-9 fF, and checks
+  that the new response reproduces both loads within the same tolerance.
+  The clock buffer takes nine rounds including this check. The solver times
+  the net at its total when the driver resistance or transition is invalid,
+  a crossing or load cannot be resolved, or the loads fail to settle in 32
+  rounds. An ideal clock can traverse an arc without a transition table.
+  Its delay is then annotated behind a step. The model is documented in
+  [`chronos/src/sta/ceff.rs`](../../chronos/src/sta/ceff.rs).
+
+### Fitted sources
+
+The pi models are those of [the step model](#pi-models). The sources fitted
+at the input transitions the analysis gives each driver, in ps, fF and kΩ.
+
+| Net | Driver edge | `Rd` | `Tr` | `t0` | `Cd` | `Cs` |
+|---|---|---|---|---|---|---|
+| `ck` | `ckbuf/Z` | 0.8656 | 27.3765 | 4.9104 | 5.7174 | 9.9234 |
+| `tap` | `ff1/Q` rise | 0.8656 | 25.2406 | 16.5559 | 6.5999 | 12.8063 |
+| `tap` | `ff1/Q` fall | 0.8656 | 25.2406 | 13.5559 | 6.5999 | 12.8063 |
+| `n1` | `u1/ZN` rise | 1.1542 | 25.2589 | 14.1792 | 3.8638 | 6.8010 |
+| `n1` | `u1/ZN` fall | 0.8656 | 27.6823 | 6.1673 | 4.0480 | 8.5152 |
+
+Every ramp is 25 to 28 ps long, against 6.5 to 9.3 ps in the resistance
+of each pi model with its far capacitance: the drivers switch more slowly
+than their nets settle. The delay load rises from 6 to 19 % of the net
+under the step to 69 to 81 % here, and the transition load rises a little,
+still above the total.
+
+### Derivation
+
+The tables below use unrounded values in the calculations.
+
+| Cell | Input slew (ps) | Delay load (fF) | Transition load (fF) | Rise delay (ps) | Fall delay (ps) | Output slew (ps) |
+|---|---|---|---|---|---|---|
+| `ckbuf` | 20 | 5.7174 | 9.9234 | 23.4304 | 23.4304 | 18.9617 |
+| `ff1` | 18.9617 | 6.5999 | 12.8063 | 34.6485 | 31.6485 | 20.1955 |
+| `u1` | 20.1955 | 3.8638 rise, 4.0480 fall | 6.8010 rise, 8.5152 fall | 31.1692 | 23.4874 | 17.4396 rise, 18.2967 fall |
+| `ff2` | 18.9617 | 12.0 (lumped) | 12.0 | 37.8885 | 34.8885 | 19.7923 |
+
+| Pin | Rising arrival (ps) | Falling arrival (ps) |
+|---|---|---|
+| `ff1/CK` | 23.4304 + 6.25 = 29.6804 | |
+| `ff2/CK` | 23.4304 + 9.75 = 33.1804 | |
+| `ff1/Q` | 29.6804 + 34.6485 = 64.3289 | 29.6804 + 31.6485 = 61.3289 |
+| `u1/A` | 64.3289 + 7.75 = 72.0789 | 61.3289 + 7.75 = 69.0789 |
+| `tap` | 64.3289 + 11.75 = 76.0789 | 61.3289 + 11.75 = 73.0789 |
+| `u1/ZN` | 69.0789 + 31.1692 = 100.2481 | 72.0789 + 23.4874 = 95.5663 |
+| `ff2/D` | 100.2481 + 7.5 = 107.7481 | 95.5663 + 7.5 = 103.0663 |
+| `dout` | 33.1804 + 37.8885 = 71.0689 | 33.1804 + 34.8885 = 68.0689 |
+
+| Endpoint | Analysis | Arrival (ps) | Constraint (ps) | Required time (ps) | Slack (ps) |
+|---|---|---|---|---|---|
+| `ff1/D` | max | 40.0 | setup rise 13.0 | 80 + 29.6804 − 13 = 96.6804 | 56.6804 |
+| `ff1/D` | min | 40.0 | hold rise 5.0 | 34.6804 | 5.3196 |
+| `ff2/D` | max | 107.7481 | setup rise 8 + 0.25 × 17.4396 = 12.3599 | 100.8205 | **−6.9276** |
+| `ff2/D` | min | 103.0663 | hold fall 2 + 0.10 × 18.2967 = 3.8297 | 37.0101 | 66.0563 |
+| `dout` | max | 71.0689 | output delay 5 | 75.0 | 3.9311 |
+| `dout` | min | 68.0689 | output delay 2 | −2.0 | 70.0689 |
+| `tap` | max | 76.0789 | output delay 5 | 75.0 | −1.0789 |
+| `tap` | min | 73.0789 | output delay 2 | −2.0 | 75.0789 |
+
+The worst negative slack is −6.9276 ps and the total −8.0065 ps, against
+−0.8643 ps and −0.8643 ps behind the step source: the data reaches `ff2/D`
+8.6 ps later and its capture clock 2.6 ps later. `tap` fails by 1.0789 ps
+where it met by 4.5391 ps.
+
+### Beside both oracle reports
+
+The signed differences below are OpenSTA 3.1.0 minus Chronos, in ps.
+
+| Endpoint | Analysis | `dmp_ceff_elmore`: arrival, required, slack | `lumped_cap`: arrival, required, slack |
+|---|---|---|---|
+| `dout` | min | −0.1221, 0, −0.1221 | −9.0439, 0, −9.0439 |
+| `dout` | max | −0.1221, 0, 0.1221 | −9.0439, 0, 9.0439 |
+| `ff1/D` | min | 0, −0.4845, 0.4845 | 0, −5.1804, 5.1804 |
+| `ff1/D` | max | 0, −0.4845, −0.4845 | 0, −5.1804, −5.1804 |
+| `ff2/D` | min | −1.1534, −1.0552, −0.0982 | −19.0513, −8.8941, −10.1572 |
+| `ff2/D` | max | −0.9620, −1.7935, −0.8315 | −18.9031, −8.3605, 10.5426 |
+| `tap` | min | −1.8438, 0, −1.8438 | −15.5539, 0, −15.5539 |
+| `tap` | max | −1.8438, 0, 1.8438 | −15.5539, 0, 15.5539 |
+
+The clock buffer switches after 23.4304 ps where the oracle has 23.2553
+ps, 0.18 ps apart where the step source was 2.45 ps early, and with a
+18.9617 ps transition where the oracle has 17.7837 ps. Against the default
+calculator every endpoint is within 1.84 ps in arrival, where the step
+source was up to 7.66 ps away and Elmore 4.29 ps. `ff2/D`, behind two
+fitted drivers, is within 1.15 ps and `dout`, behind none, within 0.13 ps;
+`tap`, behind `ff1/Q` alone, is 1.84 ps late, 1.48 ps of it in the Elmore
+delay of its wire where the oracle takes 10.2664 ps. The oracle's worst
+negative slack is −7.7591 ps against −6.9276 ps here, 0.83 ps apart, where
+the step source was 6.89 ps apart and Elmore 0.38 ps.
+
+| Model | Widest arrival difference (ps) | Endpoint and analysis | Worst slack: oracle less model (ps) |
+|---|---:|---|---:|
+| Elmore | 4.2899 | `tap`, min and max | 0.3759 |
+| Two-moment step | 1.1927 | `ff2/D`, min | -0.7161 |
+| Two-moment ramp | 3.6672 | `ff2/D`, max | 1.5050 |
+| Effective capacitance, step source | 7.6604 | `ff2/D`, max | -6.8948 |
+| Effective capacitance, fitted ramp | 1.8438 | `tap`, min and max | -0.8315 |
+
+### In ngspice
+
+Each fitted source was simulated by ngspice-47 as the deck below states it:
+the ramp behind its resistance, driving the tree of its net as
+[the wires in ngspice](#the-wires-in-ngspice) build it, pin capacitances
+included. The solver regression reads the same five stimuli as the deck
+generator. It checks each source's start, duration and resistance against
+the fit at the driver's timed input slew, within 0.00005 ps or kΩ.
+`.meas` records the time of the 50 % crossing at the root, which
+is the driver's own pin, and the time it takes between 20 % and 80 % there.
+The model states the first as the driver's delay and the second as its
+slew. The deck of `ck`, as the test writes it:
+
+```text
+* rc_pipeline, net ck: a ramp of 27.3765 ps from 4.9104 ps behind 0.8656 kΩ
+Vsrc src 0 PWL(0 0 4.9104p 0 32.2869p 1 195.9969p 1)
+Rd src root 0.8656k
+R0 root ck_1 0.5k
+R1 ck_1 ff1_ck 1k
+R2 ck_1 ff2_ck 2k
+C0 ck_1 0 2f
+C1 ff1_ck 0 1f
+C2 ff2_ck 0 1.5f
+C3 ff1_ck 0 1.5f
+C4 ff2_ck 0 1.5f
+.option reltol=1e-6 abstol=1e-20 vntol=1e-10 chgtol=1e-26
+.tran 0.009800p 195.9969p
+.meas tran t_root WHEN v(root) = 0.5 RISE=1
+.meas tran s_root TRIG v(root) VAL=0.2 RISE=1 TARG v(root) VAL=0.8 RISE=1
+.end
+```
+
+```sh
+cargo test --locked -p chronos --lib the_fitted_rc_pipeline_drivers_match_the_ngspice_stimuli
+cargo test --locked -p chronos-harness --test spef_sta ngspice -- --nocapture
+```
+
+| Net | Driven as | Source: `Tr`, `t0`, `Rd` | 50 % crossing: model, ngspice | Transition: model, ngspice |
+|---|---|---|---|---|
+| `ck` | `ckbuf/Z` | 27.3765 ps, 4.9104 ps, 0.8656 kΩ | 23.4304, 23.4428 (−0.05 %) | 18.9617, 19.0307 (−0.36 %) |
+| `tap` | `ff1/Q` rise | 25.2406 ps, 16.5559 ps, 0.8656 kΩ | 34.6485, 34.6702 (−0.06 %) | 20.1955, 20.3143 (−0.58 %) |
+| `tap` | `ff1/Q` fall | 25.2406 ps, 13.5559 ps, 0.8656 kΩ | 31.6485, 31.6702 (−0.07 %) | 20.1955, 20.3143 (−0.58 %) |
+| `n1` | `u1/ZN` rise | 25.2589 ps, 14.1792 ps, 1.1542 kΩ | 31.1692, 31.1705 (−0.00 %) | 17.4396, 17.4393 (+0.00 %) |
+| `n1` | `u1/ZN` fall | 27.6823 ps, 6.1673 ps, 0.8656 kΩ | 23.4874, 23.4881 (−0.00 %) | 18.2967, 18.2915 (+0.03 %) |
+
+The measurements were made with ngspice-47 on an x86-64 Intel Xeon
+Platinum 8488C. The fitted source reproduces its delay at the root of the
+real tree within 0.07 % and its transition within 0.58 %: the pi model
+stands for the tree at its root, and the solve that fitted the source is
+the driver's own switching. The test checks the analysis against the
+derivation above within 1e-4 ps, a fresh simulation against the recorded
+values within a fiftieth, and keeps the crossing within 0.2 % and the
+transition within 1 % of the simulation.
+
+### What this says about the default
+
+Elmore stays the default. Behind the fitted ramp the effective-capacitance
+model is within 1.8438 ps of the default calculator of the oracle at every
+endpoint, against 7.6604 ps behind the step, and its worst slack is
+0.83 ps from the oracle's where the step's was 6.89 ps away. It is still
+not the nearest model in arrival: the step model, which reads the driver's
+tables at the total load and times the wires by their two-moment response,
+is within 1.1927 ps. In slack none is nearer than Elmore, 0.3759 ps, and
+Elmore is the pessimistic side of the oracle where the fitted model is
+0.83 ps optimistic at `ff2/D`. Two things keep the fitted model from the
+oracle: its wires are the Elmore delays, which ngspice puts 4.1 to 7.9 %
+below the model behind these drivers' ramps, where the ramp model's are
+within 2 %; and it passes the slew through a wire unchanged, where the
+oracle's receivers see 0.6 to 5.3 ps more. So the driver is now modelled to
+the oracle's own number, and the wire behind it is what remains. The
+fitted solve also requires iteration and can fall back to the total load
+when a table breakpoint prevents convergence.

@@ -12,9 +12,10 @@
 //! file against the numbers derived by hand in the fixture's `README.md`.
 //!
 //! `--wire-model` is `elmore`, the default, `two-moment`,
-//! `two-moment-ramp` or `effective-capacitance` (`chronos::sta::WireModel`),
-//! and matters to a fixture with parasitics alone. The slews are those of the
-//! fixture library, between its own thresholds.
+//! `two-moment-ramp`, `effective-capacitance` or
+//! `effective-capacitance-ramp` (`chronos::sta::WireModel`), and matters to
+//! a fixture with parasitics alone. The slews are those of the fixture
+//! library, between its own thresholds.
 
 use chronos::sta::{AnalysisOptions, WireModel};
 use chronos_harness::design;
@@ -33,9 +34,10 @@ fn main() -> ExitCode {
                 "two-moment" => WireModel::TwoMoment,
                 "two-moment-ramp" => WireModel::TwoMomentRamp,
                 "effective-capacitance" => WireModel::EffectiveCapacitance,
+                "effective-capacitance-ramp" => WireModel::EffectiveCapacitanceRamp,
                 _ => {
                     eprintln!(
-                        "unknown wire model {model:?}: elmore, two-moment, two-moment-ramp or effective-capacitance"
+                        "unknown wire model {model:?}: elmore, two-moment, two-moment-ramp, effective-capacitance or effective-capacitance-ramp"
                     );
                     return ExitCode::from(2);
                 }

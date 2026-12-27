@@ -62,6 +62,13 @@
 //!     timed at the total. A negative or non-finite output slew also triggers
 //!     this fallback. If the total-load lookup gives an invalid slew, the
 //!     analysis returns [`StaError::InvalidTransition`] for the arc.
+//!   * [`WireModel::EffectiveCapacitanceRamp`] the same, with the step
+//!     replaced by a ramp fitted to the delay and transition tables of the
+//!     arc at the effective loads, so that the driver switches with its own
+//!     transition: the driver sees more of a resistive net than a step does.
+//!     Where the transition table gives no ramp longer than a step, or the
+//!     arc states none, the source is a step. The failure policy is that of
+//!     the step source.
 //! * An ideal clock ignores the wire of its network, its delay and its
 //!   effect on the slew alike, as it ignores the delay of the cells in it. A
 //!   propagated clock is delayed and slowed down by the wires on the way to
@@ -651,13 +658,14 @@ pub fn analyze_with_spef(
 /// arrivals under each analysis, and times the `clear` and `preset` arcs,
 /// which is what [`analyze`] and [`analyze_with_spef`] analyze with. A
 /// library that states other thresholds matters under [`WireModel::TwoMoment`],
-/// [`WireModel::TwoMomentRamp`] and [`WireModel::EffectiveCapacitance`]
-/// alone.
+/// [`WireModel::TwoMomentRamp`], [`WireModel::EffectiveCapacitance`] and
+/// [`WireModel::EffectiveCapacitanceRamp`] alone.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AnalysisOptions {
     /// How the wire of an annotated net bit delays an edge and changes its
-    /// slew, and under [`WireModel::EffectiveCapacitance`] the load its
-    /// driver reads its tables at.
+    /// slew, and under [`WireModel::EffectiveCapacitance`] and
+    /// [`WireModel::EffectiveCapacitanceRamp`] the load its driver reads its
+    /// tables at.
     pub wire_model: WireModel,
     /// Whether the `clear` and `preset` arcs of the library are delay arcs
     /// the analysis propagates through, as the [module
@@ -1351,9 +1359,10 @@ impl MinMax {
 /// input edge that gives the output, and at the load of the net the arc
 /// ends in. Under `Min` the tables are read at the transitions of the `Min`
 /// analysis, under `Max` at those of the `Max` analysis. Under
-/// [`WireModel::EffectiveCapacitance`] the load of a net bit with extracted
-/// parasitics is the effective capacitance the forward sweep timed the arc
-/// at, so the two agree.
+/// [`WireModel::EffectiveCapacitance`] and
+/// [`WireModel::EffectiveCapacitanceRamp`] the load of a net bit with
+/// extracted parasitics is the effective capacitance the forward sweep timed
+/// the arc at, so the two agree.
 ///
 /// * **One input edge per output edge.** A `positive_unate` or
 ///   `negative_unate` arc gives each output edge from one input edge alone,
@@ -1384,10 +1393,12 @@ impl MinMax {
 /// * **An ideal clock network** is stated with the table delays of its cells
 ///   and the wire delays of its nets, although the analysis lets the clock
 ///   through them unchanged. Each pin of such a network keeps the transition
-///   of the clock's source port. Only the delay table is read, at that
-///   transition and, under [`WireModel::EffectiveCapacitance`], at the
-///   effective delay load. An arc of the network without a delay table is
-///   left empty.
+///   of the clock's source port. The delay table is read at that transition
+///   and, under [`WireModel::EffectiveCapacitance`] and
+///   [`WireModel::EffectiveCapacitanceRamp`], at the effective delay load;
+///   under the latter the transition table is read too, where the arc states
+///   one, to fit the source, and without it the source is a step. An arc of
+///   the network without a delay table is left empty.
 ///
 /// # Wires
 ///
@@ -2739,8 +2750,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 // analysis never read it and there is no delay to state.
                 Err(_) => return Ok(None),
             };
+            // The transition table is read where the wire model fits a ramp
+            // to it; an arc without one is annotated behind a step.
+            let transition = self.table(edge.to, arc, to, true).ok();
             let load = self
-                .effective_loads(edge.to, table, source.slew, to)
+                .effective_loads(edge.to, table, transition, source.slew, to)
                 .map_or_else(|| self.load(edge.to), |loads| loads.delay_ff);
             eval(table, source.slew, load)
         } else {
@@ -3489,7 +3503,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     }
                 };
                 if let Some(timing) = self
-                    .effective_loads(edge.to, delay, slew, to)
+                    .effective_loads(edge.to, delay, Some(transition), slew, to)
                     .and_then(|loads| timing_at(loads).ok())
                 {
                     return Ok(timing);
@@ -3508,21 +3522,56 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         }
     }
 
-    /// The loads in fF seen at `v` under [`WireModel::EffectiveCapacitance`].
-    /// The delay table supplies the driver resistance for both loads.
+    /// The loads in fF seen at `v` under the effective-capacitance models,
+    /// `None` under the others. The delay table `delay` supplies the driver
+    /// resistance for both loads, at the input transition `slew` of the edge
+    /// `to`; under [`WireModel::EffectiveCapacitanceRamp`] the transition
+    /// table `transition`, where the arc states one, also fits the ramp of
+    /// the source, and without one the source is a step.
     fn effective_loads(
         &self,
         v: VertexId,
         delay: &Table,
+        transition: Option<&Table>,
         slew: f64,
         to: Transition,
     ) -> Option<ceff::Loads> {
         let net = self.driven[v.0]?;
         let pi = self.pi.get(net.0)?.as_ref()?;
-        Some(ceff::loads(pi, self.slews.levels(to), |load| {
-            // At the 50% delay threshold, dt/dC = Rd ln 2.
-            load_slope(delay, slew, load) / std::f64::consts::LN_2
-        }))
+        match self.wire_model {
+            WireModel::EffectiveCapacitance => {
+                Some(ceff::loads(pi, self.slews.levels(to), |load| {
+                    driver_resistance(delay, slew, load)
+                }))
+            }
+            WireModel::EffectiveCapacitanceRamp => {
+                Some(self.fitted_driver(pi, delay, transition, slew, to).loads)
+            }
+            _ => None,
+        }
+    }
+
+    fn fitted_driver(
+        &self,
+        pi: &PiModel,
+        delay: &Table,
+        transition: Option<&Table>,
+        slew: f64,
+        to: Transition,
+    ) -> ceff::Fit {
+        let transition = transition.map(|table| move |load| eval(table, slew, load));
+        ceff::fitted(
+            pi,
+            self.slews.levels(to),
+            self.slews.derate(),
+            &ceff::Tables {
+                delay: &|load| eval(delay, slew, load),
+                transition: transition
+                    .as_ref()
+                    .map(|table| table as &dyn Fn(f64) -> f64),
+                resistance: &|load| driver_resistance(delay, slew, load),
+            },
+        )
     }
 
     /// Time of the active source edge in the waveform, if the path has one.
@@ -4351,12 +4400,10 @@ fn eval(table: &Table, slew: f64, load: f64) -> f64 {
     }
 }
 
-/// How much `table` rises per fF of load at the input transition `slew` and
-/// the load `load`, in ps per fF: the slope of the interpolated table along
-/// the axis that is not the input transition, which is the load, as for
-/// [`eval`]. Between axis points it is the slope of the interpolated table,
-/// beyond them that of the nearest segment. A slew-only table has zero slope.
-fn load_slope(table: &Table, slew: f64, load: f64) -> f64 {
+/// Driver resistance in kΩ from the local load slope of the delay table:
+/// at the 50% crossing, dt/dC = Rd ln 2. Extrapolation uses the nearest
+/// segment and a delay without a load axis gives no resistance.
+fn driver_resistance(table: &Table, slew: f64, load: f64) -> f64 {
     let axis = match (table.variable_1(), table.axis2()) {
         (Variable::InputNetTransition, Some(axis2))
             if table.variable_2() == Some(Variable::TotalOutputNetCapacitance) =>
@@ -4368,7 +4415,7 @@ fn load_slope(table: &Table, slew: f64, load: f64) -> f64 {
     };
     let (i, _) = crate::nldm::bracket(axis, load);
     let (lo, hi) = (axis[i], axis[i + 1]);
-    (eval(table, slew, hi) - eval(table, slew, lo)) / (hi - lo)
+    (eval(table, slew, hi) - eval(table, slew, lo)) / (hi - lo) / std::f64::consts::LN_2
 }
 
 /// The capacitance in fF an input pin loads its net with: `capacitance`, or
@@ -4393,6 +4440,10 @@ fn finite(value: f64, what: &str) -> Result<f64, StaError> {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/common/rc_pipeline_drivers.rs"]
+mod rc_pipeline_drivers;
 
 #[cfg(test)]
 mod tests {
@@ -7857,6 +7908,419 @@ mod tests {
             error.to_string(),
             "8193 arrivals reach \"g13/ZN\" under min, and a vertex may keep at most 8192"
         );
+        Ok(())
+    }
+    /// A cell `name` with the input `A` of 2 fF, the output `ZN` and one arc
+    /// from `A` to `ZN` of the sense `sense`, whose tables are each
+    /// `a + b s + d c` ps over the template `x`: the buffer of the fixture
+    /// library. A table given as `None` is left out.
+    fn loaded_cell(
+        name: &str,
+        sense: &str,
+        rise: Option<(f64, f64, f64)>,
+        fall: Option<(f64, f64, f64)>,
+        rise_transition: Option<(f64, f64, f64)>,
+        fall_transition: Option<(f64, f64, f64)>,
+    ) -> String {
+        let table = |kind: &str, (a, b, d): (f64, f64, f64)| {
+            let at = |s: f64, c: f64| a + b * s + d * c;
+            format!(
+                "        {kind} (x) {{ values ( \"{}, {}\", \"{}, {}\" ); }}\n",
+                at(5.0, 1.0),
+                at(5.0, 20.0),
+                at(50.0, 1.0),
+                at(50.0, 20.0)
+            )
+        };
+        let mut tables = String::new();
+        for (kind, coefficients) in [
+            ("cell_rise", rise),
+            ("cell_fall", fall),
+            ("rise_transition", rise_transition),
+            ("fall_transition", fall_transition),
+        ] {
+            if let Some(coefficients) = coefficients {
+                tables.push_str(&table(kind, coefficients));
+            }
+        }
+        format!(
+            "  cell ({name}) {{\n    pin (A) {{ direction : input; capacitance : 2.0; }}\n    pin (ZN) {{\n      direction : output;\n      timing () {{\n        related_pin : \"A\";\n        timing_sense : {sense};\n{tables}      }}\n    }}\n  }}\n"
+        )
+    }
+
+    /// The delay tables of the fixture buffer, `14 + 0.3 s + 0.6 c` ps, and
+    /// its transition table, `10 + 0.2 s + 0.5 c` ps.
+    const BUFFER_DELAY: (f64, f64, f64) = (14.0, 0.3, 0.6);
+    const BUFFER_TRANSITION: (f64, f64, f64) = (10.0, 0.2, 0.5);
+
+    /// A clock buffer and a flip-flop, `clk -> ckbuf -> c1 -> ff1`, with
+    /// `c1` carrying 1 kΩ of wire and 1 fF of wire capacitance at each end:
+    /// the net as the `*D_NET` block `clock_buffer_net` states it, with the
+    /// 1.5 fF of the clock pin a load of 2.5 fF at the far end.
+    const CLOCK_BUFFER: &str = "module top (clk, din, dout);\n  input clk, din;\n  output dout;\n  wire c1;\n  BUF ckbuf (.A(clk), .ZN(c1));\n  DFF ff1 (.CK(c1), .D(din), .Q(dout));\nendmodule\n";
+
+    /// The net `c1` of [`CLOCK_BUFFER`] as parsed SPEF.
+    fn clock_buffer_net() -> R<crate::spef::Spef> {
+        Ok(crate::spef::parse(
+            r#"*SPEF "IEEE 1481-1999"
+*DESIGN "top"
+*DIVIDER /
+*DELIMITER :
+*BUS_DELIMITER [ ]
+*T_UNIT 1 PS
+*C_UNIT 1 FF
+*R_UNIT 1 KOHM
+*L_UNIT 1 HENRY
+*D_NET c1 2
+*CONN
+*I ckbuf:ZN O
+*I ff1:CK I
+*CAP
+1 ckbuf:ZN 1
+2 ff1:CK 1
+*RES
+1 ckbuf:ZN ff1:CK 1
+*END
+"#,
+        )?)
+    }
+
+    /// The library of [`CLOCK_BUFFER`]: the buffer with the tables given,
+    /// a `None` one left out, and the flip-flop of the sequential tests.
+    fn clock_buffer_library(
+        rise: Option<(f64, f64, f64)>,
+        transition: Option<(f64, f64, f64)>,
+    ) -> R<Library> {
+        library_with(
+            CONSTRAINT_TEMPLATES,
+            &format!(
+                "{}{}",
+                loaded_cell("BUF", "positive_unate", rise, rise, transition, transition),
+                flipflop("DFF", "rising_edge", "setup_rising", "hold_rising", "c")
+            ),
+        )
+    }
+
+    /// The delay the annotation states for the clock buffer's arc to a
+    /// rising edge at `ZN` under `analysis`.
+    fn buffer_annotation(timing: &TimingResult, netlist: &Netlist<'_>, analysis: Analysis) -> f64 {
+        let index = netlist
+            .instances
+            .iter()
+            .position(|instance| instance.name == "ckbuf")
+            .unwrap();
+        let cell = timing
+            .annotations
+            .cells
+            .iter()
+            .find(|cell| cell.instance == index)
+            .expect("the buffer is annotated");
+        let pin = |name: &str| {
+            netlist.instances[index]
+                .pins
+                .iter()
+                .position(|connected| connected.pin.name == name)
+                .unwrap()
+        };
+        let arc = cell
+            .arcs
+            .iter()
+            .find(|arc| arc.from == pin("A") && arc.to == pin("ZN"))
+            .unwrap();
+        match analysis {
+            Analysis::Min => arc.rise.min,
+            Analysis::Max => arc.rise.max,
+        }
+        .expect("a rising delay is stated")
+    }
+
+    #[test]
+    fn an_ideal_clock_is_annotated_from_its_delay_table_alone_under_the_fitted_model() -> R<()> {
+        // A buffer with delay tables and no transition table, which an ideal
+        // clock may traverse: the clock reaches the register as stated, and
+        // the annotation reads the delay table at the load a step source
+        // sees, which needs no transition table. It is the load of the step
+        // model, under either effective-capacitance model.
+        let library = clock_buffer_library(Some(BUFFER_DELAY), None)?;
+        let netlist = design(CLOCK_BUFFER, &library)?;
+        let wire = clock_buffer_net()?;
+        let constraints = sequential(ClockPropagation::Ideal);
+        let mut stated = Vec::new();
+        for wire_model in [
+            WireModel::EffectiveCapacitance,
+            WireModel::EffectiveCapacitanceRamp,
+        ] {
+            let options = AnalysisOptions {
+                wire_model,
+                ..AnalysisOptions::default()
+            };
+            let timing = analyze_with_options(&netlist, &constraints, Some(&wire), &options)?;
+            // The capture edge of the next period reaches every pin of the
+            // clock network at 100 ps with the 20 ps transition of the port,
+            // whatever the wire and the buffer.
+            for (analysis, edge) in [(Analysis::Min, 0.0), (Analysis::Max, 100.0)] {
+                let capture = capture(path(&timing, "ff1/D", analysis));
+                assert_eq!(
+                    capture,
+                    [
+                        ("clk", edge),
+                        ("ckbuf/A", edge),
+                        ("ckbuf/ZN", edge),
+                        ("ff1/CK", edge)
+                    ]
+                );
+                let slews: Vec<f64> = path(&timing, "ff1/D", analysis)
+                    .capture_points
+                    .iter()
+                    .map(|point| point.slew)
+                    .collect();
+                assert_eq!(slews, [20.0; 4]);
+            }
+            // Against a setup time of 8 + 0.25 × 10 + 0.1 × 20 ps.
+            check(path(&timing, "ff1/D", Analysis::Max), 10.0, 87.5, 77.5);
+            let delay = buffer_annotation(&timing, &netlist, Analysis::Max);
+            // 14 + 0.3 × 20 = 20 ps into no load, 22.1 ps into the 3.5 fF of
+            // the net: the step sees less than the whole net behind 1 kΩ.
+            assert!(delay > 20.0 && delay < 22.1, "{delay}");
+            stated.push(delay);
+        }
+        near(stated[1], stated[0]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_fitted_model_annotates_and_times_the_clock_buffer_behind_its_own_ramp() -> R<()> {
+        // With its transition table the buffer's source is a ramp, and the
+        // driver sees more of its net than a step does: the annotated delay
+        // of the ideal clock is later than under the step model and still
+        // before the whole net as a lump. With the clock propagated the
+        // forward sweep times the arc at the same load, and the annotation
+        // agrees with the reported delay.
+        let library = clock_buffer_library(Some(BUFFER_DELAY), Some(BUFFER_TRANSITION))?;
+        let netlist = design(CLOCK_BUFFER, &library)?;
+        let wire = clock_buffer_net()?;
+        let options = |wire_model| AnalysisOptions {
+            wire_model,
+            ..AnalysisOptions::default()
+        };
+        let constraints = sequential(ClockPropagation::Ideal);
+        let stepped = analyze_with_options(
+            &netlist,
+            &constraints,
+            Some(&wire),
+            &options(WireModel::EffectiveCapacitance),
+        )?;
+        let fitted = analyze_with_options(
+            &netlist,
+            &constraints,
+            Some(&wire),
+            &options(WireModel::EffectiveCapacitanceRamp),
+        )?;
+        let stepped = buffer_annotation(&stepped, &netlist, Analysis::Max);
+        let fitted = buffer_annotation(&fitted, &netlist, Analysis::Max);
+        assert!(fitted > stepped, "{fitted} against {stepped}");
+        assert!(fitted < 22.1, "{fitted}");
+
+        // Propagated: the buffer switches at the fitted delay with the slew
+        // of its transition table at the fitted load, and the wire adds its
+        // Elmore delay, 1 kΩ into the 2.5 fF at its end.
+        let constraints = sequential(ClockPropagation::Propagated);
+        let timing = analyze_with_options(
+            &netlist,
+            &constraints,
+            Some(&wire),
+            &options(WireModel::EffectiveCapacitanceRamp),
+        )?;
+        let setup = path(&timing, "ff1/D", Analysis::Max);
+        assert_eq!(pins(setup), ["din", "ff1/D"]);
+        let network = &setup.capture_points;
+        assert_eq!(pins(setup)[0], "din");
+        assert_eq!(network[3].pin, "ff1/CK");
+        near(network[2].delay, fitted);
+        near(network[3].delay, 2.5);
+        near(network[3].arrival, 100.0 + fitted + 2.5);
+        // The transition is read at a load of its own, which the far
+        // capacitance stretches past the whole net: above the 15.75 ps the
+        // 3.5 fF of the net give as a lump.
+        assert!(network[2].slew > 15.75, "{}", network[2].slew);
+        near(
+            buffer_annotation(&timing, &netlist, Analysis::Max),
+            network[2].delay,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_fitted_rc_pipeline_drivers_match_the_ngspice_stimuli() -> R<()> {
+        let library = Library::from_ast(&parse_library(include_str!(
+            "../../fixtures/chronos_test_stdcells.lib"
+        ))?)?;
+        let netlist = design(
+            include_str!("../../fixtures/rc_pipeline/rc_pipeline.v"),
+            &library,
+        )?;
+        let constraints = TimingConstraints::try_from(&sdc::parse(
+            include_str!("../../fixtures/rc_pipeline/rc_pipeline.sdc"),
+            &netlist,
+            &library,
+        )?)?;
+        let spef = crate::spef::parse(include_str!("../../fixtures/rc_pipeline/rc_pipeline.spef"))?;
+        let options = AnalysisOptions {
+            wire_model: WireModel::EffectiveCapacitanceRamp,
+            slew_thresholds: library.slew_thresholds,
+            ..AnalysisOptions::default()
+        };
+        let graph = build(&netlist)?;
+        let mut analyzer = Analyzer::new(&netlist, &graph, &constraints, Some(&spef), &options)?;
+        let timing = analyzer.run()?;
+
+        for (pin, to, _, _, delay_ff, slew_ff, stimulus) in rc_pipeline_drivers::FITTED {
+            let input = timing
+                .paths
+                .iter()
+                .flat_map(|path| [&path.points, &path.capture_points])
+                .flat_map(|points| points.windows(2))
+                .find(|pair| pair[1].pin == pin && pair[1].transition == to)
+                .map(|pair| &pair[0])
+                .expect("a timed driver edge");
+            let edge = graph
+                .edges
+                .iter()
+                .find(|edge| {
+                    netlist.report_name(analyzer.terminal(edge.to.0)) == pin
+                        && netlist.report_name(analyzer.terminal(edge.from.0)) == input.pin
+                })
+                .expect("the edge that drove this path point");
+            let EdgeKind::Arc { arc, .. } = edge.kind else {
+                panic!("expected a cell arc at {pin}")
+            };
+            let v = edge.to;
+            let net = analyzer.driven[v.0].expect("a driven net");
+            let pi = analyzer.pi[net.0].as_ref().expect("an extracted pi");
+            let fit = analyzer.fitted_driver(
+                pi,
+                analyzer.table(v, arc, to, false)?,
+                Some(analyzer.table(v, arc, to, true)?),
+                input.slew,
+                to,
+            );
+            for (what, solved, recorded) in [
+                ("start (ps)", fit.source.start_ps, stimulus.start),
+                ("duration (ps)", fit.source.ramp_ps, stimulus.ramp),
+                ("resistance (kΩ)", fit.source.rd_kohm, stimulus.rd_kohm),
+                ("delay load (fF)", fit.loads.delay_ff, delay_ff),
+                ("transition load (fF)", fit.loads.slew_ff, slew_ff),
+            ] {
+                assert!(
+                    (solved - recorded).abs() <= 0.00005,
+                    "{pin} {to} {what}: {solved} vs {recorded}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_fitted_driver_is_invariant_to_normalization_of_its_transition_table() -> R<()> {
+        let wire = clock_buffer_net()?;
+        let constraints = sequential(ClockPropagation::Propagated);
+        let at_derate = |derate: f64| -> R<(f64, f64)> {
+            let (a, b, c) = BUFFER_TRANSITION;
+            let library = clock_buffer_library(
+                Some(BUFFER_DELAY),
+                Some((a / derate, b / derate, c / derate)),
+            )?;
+            let netlist = design(CLOCK_BUFFER, &library)?;
+            let options = AnalysisOptions {
+                wire_model: WireModel::EffectiveCapacitanceRamp,
+                slew_thresholds: SlewThresholds {
+                    derate,
+                    ..library.slew_thresholds
+                },
+                ..AnalysisOptions::default()
+            };
+            let timing = analyze_with_options(&netlist, &constraints, Some(&wire), &options)?;
+            let buffer = &path(&timing, "ff1/D", Analysis::Max).capture_points[2];
+            Ok((buffer.delay, buffer.slew * derate))
+        };
+        let (delay, slew) = at_derate(1.0)?;
+        assert!(delay > 20.0 && delay < 22.1, "{delay}");
+        let normalized = at_derate(0.8)?;
+        near(normalized.0, delay);
+        near(normalized.1, slew);
+        Ok(())
+    }
+
+    #[test]
+    fn a_negative_fitted_transition_uses_total_load_for_both_clock_annotations() -> R<()> {
+        // At the total (3.5 fF) the transition is 0.5 ps. The step's
+        // effective slew load lies beyond 4 fF, where the table is negative.
+        let mut library = clock_buffer_library(Some(BUFFER_DELAY), None)?;
+        let transition = Table::One {
+            variable_1: Variable::TotalOutputNetCapacitance,
+            table: crate::nldm::Table1d::new(vec![1.0, 3.5], vec![3.0, 0.5])?,
+        };
+        let arc = &mut library.cells[0].pins[1].timing[0];
+        arc.rise_transition = Some(transition.clone());
+        arc.fall_transition = Some(transition);
+        let netlist = design(CLOCK_BUFFER, &library)?;
+        let wire = clock_buffer_net()?;
+        let options = AnalysisOptions {
+            wire_model: WireModel::EffectiveCapacitanceRamp,
+            ..AnalysisOptions::default()
+        };
+        for propagation in [ClockPropagation::Ideal, ClockPropagation::Propagated] {
+            let constraints = sequential(propagation);
+            let timing = analyze_with_options(&netlist, &constraints, Some(&wire), &options)?;
+            near(buffer_annotation(&timing, &netlist, Analysis::Max), 22.1);
+            if propagation == ClockPropagation::Propagated {
+                let buffer = &path(&timing, "ff1/D", Analysis::Max).capture_points[2];
+                near(buffer.delay, 22.1);
+                near(buffer.slew, 0.5);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_delay_table_without_a_load_axis_times_the_net_at_its_total_under_the_fitted_model() -> R<()>
+    {
+        // The tables of the test cells run over the input transition alone,
+        // so the delay table gives no resistance to stand behind the source:
+        // the fitted solve fails with its typed error and the STA caller
+        // times the net at its total capacitance, as under the Elmore model.
+        let library = library_with(
+            CONSTRAINT_TEMPLATES,
+            &format!(
+                "{}{}",
+                cell(
+                    "BUF",
+                    &input_pin("A", "capacitance : 2.0;"),
+                    &[("A", "positive_unate")],
+                ),
+                flipflop("DFF", "rising_edge", "setup_rising", "hold_rising", "c")
+            ),
+        )?;
+        let netlist = design(CLOCK_BUFFER, &library)?;
+        let wire = clock_buffer_net()?;
+        let constraints = sequential(ClockPropagation::Propagated);
+        let elmore = analyze_with_spef(&netlist, &constraints, &wire)?;
+        let options = AnalysisOptions {
+            wire_model: WireModel::EffectiveCapacitanceRamp,
+            ..AnalysisOptions::default()
+        };
+        let fitted = analyze_with_options(&netlist, &constraints, Some(&wire), &options)?;
+        assert_eq!(fitted.paths, elmore.paths);
+        assert_eq!(fitted.annotations, elmore.annotations);
+        // The buffer reads its table at the 3.5 fF of the net, 20 + 0.4 ×
+        // 20 = 28 ps, as a net without parasitics would have it, and the
+        // clock reaches the register 2.5 ps later.
+        let setup = path(&fitted, "ff1/D", Analysis::Max);
+        let network = &setup.capture_points;
+        assert_eq!(network[3].pin, "ff1/CK");
+        near(network[2].delay, 28.0);
+        near(network[3].delay, 2.5);
+        near(network[3].arrival, 100.0 + 30.5);
         Ok(())
     }
 }

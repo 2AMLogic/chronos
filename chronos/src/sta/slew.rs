@@ -102,6 +102,13 @@ impl SlewScale {
         self.levels[edge.index()]
     }
 
+    /// `slew_derate_from_library`: the time an edge takes between the
+    /// thresholds of the library is the transition its table states times
+    /// this.
+    pub(super) fn derate(self) -> f64 {
+        self.derate
+    }
+
     /// The time in ps the linear edge of the whole swing takes whose slew, as
     /// the library states it, is `slew_ps`: `slew · derate · 100 /
     /// |upper − lower|`. A slew that is not positive gives a step.
