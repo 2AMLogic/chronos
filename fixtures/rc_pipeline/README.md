@@ -693,9 +693,11 @@ cargo run -p chronos-harness --example chronos_report -- rc_pipeline --wire-mode
   circuits”, Proc. DAC, 1994, pp. 576–580).
 - The effective load is a fixed point once its table slope gives the same
   `Rd` used to compute it. The tables here are linear and reach a fixed point
-  after one step response and two slope reads. If the model gives no answer,
-  or a negative transition, the net is timed at its total capacitance. The model, iteration and failure
-  policy are documented in
+  after one step response and two slope reads. If the model gives no load,
+  or the physical output slew is negative or non-finite, both tables are
+  read at total capacitance. An invalid slew at total load gives a timing
+  error naming the arc. An ideal clock's SDF annotation reads only the
+  delay table. The model, iteration and failure policy are documented in
   [`chronos/src/sta/ceff.rs`](../../chronos/src/sta/ceff.rs).
 - The wires delay by their Elmore delays and keep the slew, as under the
   default model. Loads in the report are the totals, and an ideal clock

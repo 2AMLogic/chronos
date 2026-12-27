@@ -76,9 +76,12 @@
 //! when `Rd` is not a positive finite number, a delay table that does not
 //! rise with its load or has no load axis; when a crossing or a slope is not
 //! finite; when [`MAX_ROUNDS`] pass without convergence; and when the
-//! transition table, extrapolated to the effective capacitance for the
-//! transition, gives a negative or non-finite transition. The analysis
-//! states the total capacitance of every net in every case
+//! physical output slew at the effective transition load is negative or
+//! non-finite. If the slew at total load is also unusable, the analysis
+//! returns [`StaError::InvalidTransition`](super::StaError::InvalidTransition)
+//! for the arc. An ideal clock's cell delay annotation uses the delay load
+//! alone and never reads the transition table. A completed analysis
+//! states the total capacitance of every net
 //! ([`TimingResult::loads`](super::TimingResult::loads)), and nothing tells
 //! a fallback apart from a converged load.
 

@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 
-use chronos::liberty::{parse as parse_library, Library, SlewThresholds};
+use chronos::liberty::{parse as parse_library, Library, SlewThresholds, Table, Variable};
 use chronos::netlist::{link, parse as parse_design, Netlist};
 use chronos::sdc;
 use chronos::spef::{self, PiModel, Spef, TreeError};
@@ -1933,18 +1933,16 @@ fn pi_reduction_preserves_a_finite_resistance_at_extreme_capacitances() {
 
 #[test]
 fn a_negative_effective_transition_leaves_the_net_at_its_total() {
-    use chronos::liberty::{Table, Variable};
-    use chronos::nldm::Table1d;
-
     // The inverter's transition table starts at 2 fF. Behind 5 kΩ the root
     // of the 1 kΩ step driver jumps to 5/6 of the swing, so it takes no time
     // from 20% to 80%, and the table extrapolated to no load gives -3 ps.
     let mut library = step_driver(true);
     let arc = &mut library.cells[0].pins[1].timing[0];
-    arc.rise_transition = Some(Table::One {
-        variable_1: Variable::TotalOutputNetCapacitance,
-        table: Table1d::new(vec![2.0, 8.0], vec![1.0, 13.0]).unwrap(),
-    });
+    arc.rise_transition = Some(table_1d(
+        Variable::TotalOutputNetCapacitance,
+        [2.0, 8.0],
+        [1.0, 13.0],
+    ));
     arc.fall_transition = arc.rise_transition.clone();
 
     let netlist = design(
@@ -1976,4 +1974,144 @@ fn a_negative_effective_transition_leaves_the_net_at_its_total() {
     let elmore = analyze_with_options(&netlist, &constraints, Some(&spef), &options).unwrap();
     assert_eq!(shielded.paths, elmore.paths);
     assert_eq!(shielded.annotations, elmore.annotations);
+}
+
+fn table_1d(variable: Variable, axis: [f64; 2], values: [f64; 2]) -> Table {
+    Table::One {
+        variable_1: variable,
+        table: chronos::nldm::Table1d::new(axis.into(), values.into()).unwrap(),
+    }
+}
+
+#[test]
+fn a_transition_still_negative_at_total_load_reports_the_arc() {
+    let mut library = step_driver(true);
+    let inverter = &mut library.cells[0].pins[1].timing[0];
+    inverter.rise_transition = Some(table_1d(
+        Variable::TotalOutputNetCapacitance,
+        [0.0, 10.0],
+        [1.0, 1.0 + 10.0 * 4.0_f64.ln()],
+    ));
+    inverter.fall_transition = inverter.rise_transition.clone();
+
+    // The shielded inverter delivers 1 ps to the middle buffer. Its table
+    // extrapolates to -3 ps at that input slew, regardless of output load.
+    let mut middle = library.cell("BUF").unwrap().clone();
+    middle.name = "MID".into();
+    let arc = &mut middle.pins[1].timing[0];
+    arc.rise_transition = Some(table_1d(
+        Variable::InputNetTransition,
+        [5.0, 20.0],
+        [1.0, 16.0],
+    ));
+    arc.fall_transition = arc.rise_transition.clone();
+    library.cells.push(middle);
+
+    let netlist = design(
+        "module top (a, b);
+           input a; output b; wire n, m;
+           INV u1 (.A(a), .ZN(n));
+           MID u2 (.A(n), .Z(m));
+           BUF u3 (.A(m), .Z(b));
+         endmodule",
+        &library,
+    );
+    let spef = parasitics(
+        "*D_NET n 3\n*CONN\n*I u1:ZN O\n*I u2:A I\n*CAP\n1 u2:A 3\n*RES\n1 u1:ZN u2:A 5\n*END\n\
+         *D_NET m 0.5\n*CONN\n*I u2:Z O\n*I u3:A I\n*CAP\n1 u3:A 0.5\n*RES\n1 u2:Z u3:A 0.2\n*END\n",
+    );
+    let mut constraints = combinational(&["a"], &["b"]);
+    constraints.clocks.get_mut("vclk").unwrap().period = 71.6;
+    let options = AnalysisOptions {
+        wire_model: WireModel::EffectiveCapacitance,
+        slew_thresholds: library.slew_thresholds,
+        ..AnalysisOptions::default()
+    };
+    // Elmore delivers a usable transition to the middle buffer.
+    let elmore = analyze_with_spef(&netlist, &constraints, &spef).unwrap();
+    within(path(&elmore, "b", Analysis::Max).slack, -7.2246, 1e-4);
+
+    let assert_invalid = |constraints: &TimingConstraints| {
+        let error = analyze_with_options(&netlist, constraints, Some(&spef), &options).unwrap_err();
+        let StaError::InvalidTransition {
+            cell,
+            pin,
+            related_pin,
+            value,
+            ..
+        } = error
+        else {
+            panic!("unexpected error: {error}");
+        };
+        assert_eq!(
+            (cell.as_str(), related_pin.as_str(), pin.as_str()),
+            ("MID", "A", "u2.Z")
+        );
+        near(value, -3.0);
+    };
+    assert_invalid(&constraints);
+    // The physical slew sweep also runs from roots with no timed arrival.
+    constraints.inputs.clear();
+    assert_invalid(&constraints);
+}
+
+#[test]
+fn ideal_clock_sdf_delay_is_independent_of_the_transition_table() {
+    // The root jumps past both slew thresholds, so the effective loads are
+    // zero. The delay is 14 + 0.30 * 20 = 20 ps at the clock port's slew.
+    let spef = parasitics(
+        "*D_NET ck 2\n*CONN\n*I ckbuf:Z O\n*I ff1:CK I\n*I ff2:CK I\n*CAP\n1 ff1:CK 2\n*RES\n\
+         1 ckbuf:Z ff1:CK 5\n2 ff1:CK ff2:CK 0\n*END\n",
+    );
+    let constraints = sequential(ClockPropagation::Ideal);
+    let sdf = |transition: Option<Table>| {
+        let mut library = stdcells();
+        let buffer = &mut library.cells[1].pins[1].timing[0];
+        buffer.rise_transition = transition.clone();
+        buffer.fall_transition = transition;
+        let netlist = design(PIPELINE, &library);
+        let result = effective_capacitance(&library, &netlist, &constraints, &spef);
+        let setup = path(&result, "ff2/D", Analysis::Max);
+        let clock = setup
+            .capture_points
+            .iter()
+            .find(|p| p.pin == "ckbuf/Z")
+            .unwrap();
+        near(clock.delay, 0.0);
+        near(clock.slew, 20.0);
+        chronos::sdf::write(&netlist, &result.annotations).unwrap()
+    };
+    let missing = sdf(None);
+    assert!(missing.contains("(IOPATH A Z (20.000000::20.000000) (20.000000::20.000000))"));
+    // At zero load this table would extrapolate to -3 ps if consumed.
+    let present = sdf(Some(table_1d(
+        Variable::TotalOutputNetCapacitance,
+        [2.0, 8.0],
+        [1.0, 13.0],
+    )));
+    assert_eq!(missing, present);
+}
+
+#[test]
+fn a_non_finite_lumped_transition_reports_the_arc() {
+    // The 2 fF receiver is beyond the table. The knots are finite, but
+    // extrapolating the rise slew to that load overflows.
+    let mut library = stdcells();
+    library.cells[0].pins[1].timing[0].rise_transition = Some(table_1d(
+        Variable::TotalOutputNetCapacitance,
+        [0.0, 1.0],
+        [0.0, f64::MAX],
+    ));
+    let netlist = design(CHAIN, &library);
+    let error = analyze(&netlist, &combinational(&["a"], &["b"])).unwrap_err();
+    assert_eq!(
+        error,
+        StaError::InvalidTransition {
+            cell: "INV".into(),
+            pin: "u1.ZN".into(),
+            related_pin: "A".into(),
+            edge: Transition::Rise,
+            value: f64::INFINITY,
+        }
+    );
 }

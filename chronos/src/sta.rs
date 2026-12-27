@@ -59,7 +59,9 @@
 //!     it, found by iteration and below the total for the delay. A net
 //!     without resistance gives the total, exactly. A driver whose table
 //!     gives the model no answer, or an iteration that does not settle, is
-//!     timed at the total.
+//!     timed at the total. A negative or non-finite output slew also triggers
+//!     this fallback. If the total-load lookup gives an invalid slew, the
+//!     analysis returns [`StaError::InvalidTransition`] for the arc.
 //! * An ideal clock ignores the wire of its network, its delay and its
 //!   effect on the slew alike, as it ignores the delay of the cells in it. A
 //!   propagated clock is delayed and slowed down by the wires on the way to
@@ -337,6 +339,8 @@ use exceptions::{Capture, Origin, Requirement, Tag};
 ///
 /// Returns a [`StaError::NegativeCapacitance`] if a wire or a load terminal
 /// contributes a negative capacitance to its net.
+/// Returns a [`StaError::InvalidTransition`] if a cell transition table
+/// gives a negative or non-finite output slew at total load.
 ///
 /// Returns a [`StaError::Graph`] when the netlist has no timing graph, for
 /// one because of a combinational loop; a
@@ -1300,10 +1304,10 @@ impl MinMax {
 /// * **An ideal clock network** is stated with the table delays of its cells
 ///   and the wire delays of its nets, although the analysis lets the clock
 ///   through them unchanged. Each pin of such a network keeps the transition
-///   of the clock's source port, so the tables are read at that transition,
-///   and, under [`WireModel::EffectiveCapacitance`], a cell at the effective
-///   load of its net like any other. An arc of the network without a delay
-///   table is left empty, since the analysis never reads it.
+///   of the clock's source port. Only the delay table is read, at that
+///   transition and, under [`WireModel::EffectiveCapacitance`], at the
+///   effective delay load. An arc of the network without a delay table is
+///   left empty.
 ///
 /// # Wires
 ///
@@ -1706,6 +1710,20 @@ pub enum StaError {
         /// `fall_constraint`, `rise_constraint` or `fall_transition`.
         table: &'static str,
     },
+    /// A cell transition table gave a negative or non-finite output slew
+    /// even at the total capacitance of the driven net.
+    InvalidTransition {
+        /// The name of the cell.
+        cell: String,
+        /// The output pin, as `instance.pin`.
+        pin: String,
+        /// The related pin of the arc, as the library names it.
+        related_pin: String,
+        /// The output edge being timed.
+        edge: Transition,
+        /// The output slew in ps at total load.
+        value: f64,
+    },
     /// A constraint table of a check is indexed by something other than the
     /// transition at the clock pin or at the checked pin.
     ConstraintVariable {
@@ -1810,6 +1828,10 @@ impl fmt::Display for StaError {
             } => write!(
                 f,
                 "the arc from {related_pin:?} to {pin:?} of cell {cell:?} has no {table} table"
+            ),
+            Self::InvalidTransition { cell, pin, related_pin, edge, value } => write!(
+                f,
+                "the arc from {related_pin:?} to {pin:?} of cell {cell:?} gives an invalid {edge} transition of {value} ps at total load"
             ),
             Self::ConstraintVariable {
                 cell,
@@ -2639,8 +2661,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 // analysis never read it and there is no delay to state.
                 Err(_) => return Ok(None),
             };
-            let loads = self.arc_loads(e, arc, table, source.slew, to);
-            eval(table, source.slew, loads.delay_ff)
+            let load = self
+                .effective_loads(edge.to, table, source.slew, to)
+                .map_or_else(|| self.load(edge.to), |loads| loads.delay_ff);
+            eval(table, source.slew, load)
         } else {
             self.physical_timing(e, source.slew, to)?.0
         };
@@ -3139,7 +3163,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 }
             }
             for to in EDGES_BY_INDEX {
-                if let Some(slew) = self.physical_slew(v, to, analysis, &arrivals, &physical) {
+                if let Some(slew) = self.physical_slew(v, to, analysis, &arrivals, &physical)? {
                     physical[v.0][to.index()] = Some(slew);
                 }
             }
@@ -3167,7 +3191,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         analysis: Analysis,
         arrivals: &[Arrivals],
         physical: &[PhysicalSlew],
-    ) -> Option<f64> {
+    ) -> Result<Option<f64>, StaError> {
         let fanin = self.graph.vertices[v.0].fanin.iter().flat_map(|&e| {
             let edge = &self.graph.edges[e.0];
             EDGES_BY_INDEX
@@ -3185,7 +3209,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         };
         // An arc with no table for this transition gives none; a path
         // timed through it reports the missing table.
-        let through = |e, slew| self.physical_timing(e, slew, to).ok().map(|(_, slew)| slew);
+        let through = |e, slew| match self.physical_timing(e, slew, to) {
+            Ok((_, out)) => Ok(Some(out)),
+            Err(StaError::MissingTable { .. }) => Ok(None),
+            Err(error) => Err(error),
+        };
         for (e, edge, from) in fanin {
             // Use the clock waveform for clock-to-output arcs and branches
             // serving only the clock network.
@@ -3200,7 +3228,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     let slew = if self.ideal_edge(tag, edge) {
                         Some(source.slew)
                     } else {
-                        through(e, source.slew)
+                        through(e, source.slew)?
                     };
                     if let Some(slew) = slew {
                         keep(slew);
@@ -3208,14 +3236,15 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 }
             }
             if !waveform {
-                if let Some(slew) =
-                    physical[edge.from.0][from.index()].and_then(|slew| through(e, slew))
-                {
-                    keep(slew);
+                let Some(input) = physical[edge.from.0][from.index()] else {
+                    continue;
+                };
+                if let Some(out) = through(e, input)? {
+                    keep(out);
                 }
             }
         }
-        worst
+        Ok(worst)
     }
 
     /// Merges a candidate into the arrivals of the vertex `v` under
@@ -3362,60 +3391,51 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 Ok((delay, out.unwrap_or(slew)))
             }
             EdgeKind::Arc { arc, .. } => {
-                let table = self.table(edge.to, arc, to, false)?;
-                let loads = self.arc_loads(e, arc, table, slew, to);
-                let delay = eval(table, slew, loads.delay_ff);
-                let slew = eval(self.table(edge.to, arc, to, true)?, slew, loads.slew_ff);
-                Ok((delay, slew))
+                let delay = self.table(edge.to, arc, to, false)?;
+                let transition = self.table(edge.to, arc, to, true)?;
+                let timing_at = |loads: ceff::Loads| {
+                    let out = eval(transition, slew, loads.slew_ff);
+                    if out.is_finite() && out >= 0.0 {
+                        Ok((eval(delay, slew, loads.delay_ff), out))
+                    } else {
+                        Err(out)
+                    }
+                };
+                if let Some(timing) = self
+                    .effective_loads(edge.to, delay, slew, to)
+                    .and_then(|loads| timing_at(loads).ok())
+                {
+                    return Ok(timing);
+                }
+                timing_at(ceff::Loads::lumped(self.load(edge.to))).map_err(|value| {
+                    let (cell, pin, related_pin) = self.site(edge.to, arc);
+                    StaError::InvalidTransition {
+                        cell,
+                        pin,
+                        related_pin,
+                        edge: to,
+                        value,
+                    }
+                })
             }
         }
     }
 
-    /// The loads in fF at which the tables of the delay arc on `e`, whose
-    /// delay table is `table`, are read for its `to` edge behind the input
-    /// slew `slew`: the total capacitance of the net bit it drives, or under
-    /// [`WireModel::EffectiveCapacitance`] the effective capacitances of an
-    /// annotated net bit with a driver, between the thresholds of the library.
-    /// Where the transition table of the arc gives a negative or non-finite
-    /// transition at its effective capacitance, both are the total.
-    fn arc_loads(
+    /// The loads in fF seen at `v` under [`WireModel::EffectiveCapacitance`].
+    /// The delay table supplies the driver resistance for both loads.
+    fn effective_loads(
         &self,
-        e: EdgeId,
-        arc: &'lib TimingArc,
-        table: &'lib Table,
+        v: VertexId,
+        delay: &Table,
         slew: f64,
         to: Transition,
-    ) -> ceff::Loads {
-        let total = self.load(self.graph.edges[e.0].to);
-        let Some(pi) = self.pi_of(self.graph.edges[e.0].to) else {
-            return ceff::Loads::lumped(total);
-        };
-        let loads = ceff::loads(pi, self.slews.levels(to), |load| {
+    ) -> Option<ceff::Loads> {
+        let net = self.driven[v.0]?;
+        let pi = self.pi.get(net.0)?.as_ref()?;
+        Some(ceff::loads(pi, self.slews.levels(to), |load| {
             // At the 50% delay threshold, dt/dC = Rd ln 2.
-            load_slope(table, slew, load) / std::f64::consts::LN_2
-        });
-        // The effective capacitance can lie below the load axis, where the
-        // table is extrapolated, and no arc can be timed behind a negative
-        // transition. An ideal clock may have no transition table to check.
-        let unusable = self
-            .table(self.graph.edges[e.0].to, arc, to, true)
-            .is_ok_and(|transition| {
-                let out = eval(transition, slew, loads.slew_ff);
-                !(out.is_finite() && out >= 0.0)
-            });
-        if unusable {
-            ceff::Loads::lumped(total)
-        } else {
-            loads
-        }
-    }
-
-    /// Under [`WireModel::EffectiveCapacitance`], the pi model of the
-    /// annotated net bit the vertex `v` drives, if it drives one.
-    fn pi_of(&self, v: VertexId) -> Option<&PiModel> {
-        self.driven[v.0]
-            .and_then(|net| self.pi.get(net.0))
-            .and_then(|pi| pi.as_ref())
+            load_slope(delay, slew, load) / std::f64::consts::LN_2
+        }))
     }
 
     /// Time of the active source edge in the waveform, if the path has one.
