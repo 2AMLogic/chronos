@@ -3,9 +3,11 @@
 //! `.global` ones, cannot couple two measurements. Decks go to ngspice on
 //! stdin.
 
-use super::{identifier, Capture, Corner, Error, Measurement, Outcome, Simulator, Stimulus};
+use super::{
+    identifier, other, Capture, Corner, Error, Measurement, Outcome, Reset, Simulator, Stimulus,
+};
 use chronos::liberty::{Cell, Direction};
-use chronos::sta::Transition::{self, Rise};
+use chronos::sta::Transition::{self, Fall, Rise};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -107,10 +109,17 @@ impl<'a> Ngspice<'a> {
         let volts = corner.voltage;
         let [init, returned, measured] = c.clock_at_ps;
         let end = c.horizon_ps + self.settle_ps;
+        // Every ramp that the capture makes bounds the step.
+        let release = c.reset.and_then(|reset| reset.release());
         let step = self
             .step_ps
             .min(c.clock_ramp_ps / 100.0)
-            .min(c.data_ramp_ps / 100.0);
+            .min(if c.data_at_ps.is_some() {
+                c.data_ramp_ps / 100.0
+            } else {
+                f64::INFINITY
+            })
+            .min(release.map_or(f64::INFINITY, |(_, ramp_ps)| ramp_ps / 100.0));
         let (inactive, active) = if c.clock_edge == Rise {
             (0.0, volts)
         } else {
@@ -147,25 +156,57 @@ impl<'a> Ngspice<'a> {
         } else {
             (0.0, volts)
         };
+        // The data holds its level when a capture does not transition it.
         let mut transitions = vec![(0.0, from)];
-        ramp(
-            &mut transitions,
-            c.data_at_ps[0],
-            lead(first),
-            from,
-            to,
-            c.data_ramp_ps,
-        );
-        ramp(
-            &mut transitions,
-            c.data_at_ps[1],
-            lead(other(first)),
-            to,
-            from,
-            c.data_ramp_ps,
-        );
+        if let Some([first_at, second_at]) = c.data_at_ps {
+            ramp(
+                &mut transitions,
+                first_at,
+                lead(first),
+                from,
+                to,
+                c.data_ramp_ps,
+            );
+            ramp(
+                &mut transitions,
+                second_at,
+                lead(other(first)),
+                to,
+                from,
+                c.data_ramp_ps,
+            );
+        }
         writeln!(deck, "V{clock} {clock} 0 PWL({})", pwl(c.clock, &edges)?).unwrap();
         writeln!(deck, "V{data} {data} 0 PWL({})", pwl(c.data, &transitions)?).unwrap();
+        // A clear or preset pin asserts its reset at one rail and releases to
+        // the other over one ramp.
+        let reset = format!("{prefix}rst");
+        if let Some(pin) = c.reset {
+            let (_, active_high) = pin.pin();
+            let asserted = if active_high { volts } else { 0.0 };
+            let inactive = volts - asserted;
+            let waveform = match pin {
+                Reset::Released {
+                    release_at_ps,
+                    ramp_ps,
+                    ..
+                } => {
+                    let mut points = vec![(0.0, asserted)];
+                    ramp(
+                        &mut points,
+                        release_at_ps,
+                        lead(if active_high { Fall } else { Rise }),
+                        asserted,
+                        inactive,
+                        ramp_ps,
+                    );
+                    format!("PWL({})", pwl(&reset, &points)?)
+                }
+                Reset::Asserted { .. } => format!("{asserted}"),
+                Reset::Inactive { .. } => format!("{inactive}"),
+            };
+            writeln!(deck, "V{reset} {reset} 0 {waveform}").unwrap();
+        }
         if c.load_ff > 0.0 {
             writeln!(deck, "C{prefix}load {output} 0 {}f", c.load_ff).unwrap();
         }
@@ -177,6 +218,8 @@ impl<'a> Ngspice<'a> {
                 write!(deck, " {data}").unwrap();
             } else if pin.name == c.output {
                 write!(deck, " {output}").unwrap();
+            } else if c.reset.is_some_and(|r| r.pin().0 == pin.name) {
+                write!(deck, " {reset}").unwrap();
             } else if pin.direction == Direction::Output {
                 write!(deck, " {prefix}unused{j}").unwrap();
             } else {
@@ -203,24 +246,40 @@ impl<'a> Ngspice<'a> {
             )
             .unwrap();
         }
-        // Each charge covers one transition of its source.
-        let clock_from = measured - c.clock_ramp_ps;
-        let clock_to = end
-            .min((measured + c.data_at_ps[1]) / 2.0)
-            .max(clock_from + step);
-        let data_from = c.data_at_ps[0] - c.data_ramp_ps;
-        let data_to =
-            ((c.data_at_ps[0] + c.data_at_ps[1].min(measured)) / 2.0).max(data_from + step);
-        writeln!(
-            deck,
-            ".meas tran q_ck INTEG i(V{clock}) FROM={clock_from}p TO={clock_to}p"
-        )
-        .unwrap();
-        writeln!(
-            deck,
-            ".meas tran q_d INTEG i(V{data}) FROM={data_from}p TO={data_to}p"
-        )
-        .unwrap();
+        // Each charge covers one transition of its source: from the start
+        // of its ramp to halfway to the crossing that follows it, or to the
+        // end of the run when none does, and never less than one step.
+        let window = |at: f64, ramp_ps: f64, following: &[f64]| {
+            let from = at - ramp_ps;
+            let to = following
+                .iter()
+                .copied()
+                .filter(|&next| next > at)
+                .map(|next| (at + next) / 2.0)
+                .min_by(f64::total_cmp)
+                .map_or(end, |to| to.min(end));
+            (from, to.max(from + step))
+        };
+        let data_window = c
+            .data_at_ps
+            .map(|[first_at, second_at]| window(first_at, c.data_ramp_ps, &[second_at, measured]));
+        let release = release.map(|(at, ramp_ps)| window(at, ramp_ps, &[measured]));
+        // The clock's window ends halfway to the data's return, if any.
+        let returning = c.data_at_ps.map(|[_, at]| vec![at]).unwrap_or_default();
+        let (clock_from, clock_to) = window(measured, c.clock_ramp_ps, &returning);
+        for (key, source, bounds) in [
+            ("q_ck", &clock, Some((clock_from, clock_to))),
+            ("q_d", &data, data_window),
+            ("q_r", &reset, release),
+        ] {
+            if let Some((from, to)) = bounds {
+                writeln!(
+                    deck,
+                    ".meas tran {key} INTEG i(V{source}) FROM={from}p TO={to}p"
+                )
+                .unwrap();
+            }
+        }
         // The last solver point can fall just short of the stop time.
         writeln!(deck, ".meas tran final FIND v({output}) AT={}p", end - step).unwrap();
         writeln!(deck, ".tran {step}p {end}p 0 {step}p").unwrap();
@@ -249,13 +308,6 @@ impl<'a> Ngspice<'a> {
         let output = run(&probe).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
         let log = simulator_log(&output)?;
         unused_prefix(&log)
-    }
-}
-
-fn other(edge: Transition) -> Transition {
-    match edge {
-        Rise => Transition::Fall,
-        Transition::Fall => Rise,
     }
 }
 
@@ -367,13 +419,29 @@ impl Simulator for Ngspice<'_> {
                         Error::Measurement(format!("{} {c:?}: missing or invalid {key}", cell.name))
                     })
                 };
+                let charge = |key: &str, present: bool| {
+                    if !present {
+                        // A source that does not switch has no charge.
+                        return Ok(0.0);
+                    }
+                    measurement(&log, key).map_or_else(
+                        || {
+                            Err(Error::Measurement(format!(
+                                "{} {c:?}: missing or invalid {key}",
+                                cell.name
+                            )))
+                        },
+                        |coulombs| Ok(coulombs * 1e15),
+                    )
+                };
                 let (lo, hi) = (interval("lo"), interval("hi"));
                 Ok(Outcome {
                     delay_ps: interval("delay"),
                     slew_ps: lo.zip(hi).map(|(lo, hi)| (hi - lo).abs()),
                     final_v: read("final")?,
                     clock_charge_fc: read("q_ck")? * 1e15,
-                    data_charge_fc: read("q_d")? * 1e15,
+                    data_charge_fc: charge("q_d", c.data_at_ps.is_some())?,
+                    reset_charge_fc: charge("q_r", c.reset.is_some_and(|r| r.release().is_some()))?,
                 })
             })
             .collect()

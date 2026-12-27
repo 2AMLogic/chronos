@@ -31,7 +31,7 @@ pub(super) struct Tables<'a> {
     pub caps: BTreeMap<&'a str, f64>,
     /// The delay and slew arcs, each on the output it sits on.
     pub timings: Vec<Timing<'a>>,
-    /// The setup and hold checks, each on the data pin it sits on.
+    /// The constraint checks, each on the pin it sits on.
     pub constraints: Vec<Constraint<'a>>,
 }
 
@@ -196,12 +196,15 @@ fn constraint(out: &mut String, check: &Constraint, columns: usize) {
         ("rise_constraint", &check.rise),
         ("fall_constraint", &check.fall),
     ] {
-        writeln!(
-            out,
-            "        {name} (constraint) {{\n          values ({});\n        }}",
-            rows(values, columns)
-        )
-        .unwrap();
+        // A recovery or removal check states its release edge alone.
+        if let Some(values) = values {
+            writeln!(
+                out,
+                "        {name} (constraint) {{\n          values ({});\n        }}",
+                rows(values, columns)
+            )
+            .unwrap();
+        }
     }
     out.push_str("      }\n");
 }

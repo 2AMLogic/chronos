@@ -121,8 +121,9 @@ impl Fake {
     /// return; otherwise a setup trial, constrained by its first transition.
     fn trial(c: &Capture) -> (Check, Transition, f64) {
         let measured = c.clock_at_ps[2];
-        let before = measured - c.data_at_ps[0];
-        let after = c.data_at_ps[1] - measured;
+        let [first, second] = c.data_at_ps.expect("the data transitions");
+        let before = measured - first;
+        let after = second - measured;
         if before >= after {
             (Check::Hold, if c.data_high { Rise } else { Fall }, after)
         } else {
@@ -169,8 +170,9 @@ impl Simulator for Fake {
                 let init = endpoints(init, active, c.clock_ramp_ps);
                 let returned = endpoints(returned, !active, c.clock_ramp_ps);
                 let measured = endpoints(measured, active, c.clock_ramp_ps);
-                let first = endpoints(c.data_at_ps[0], !c.data_high, c.data_ramp_ps);
-                let second = endpoints(c.data_at_ps[1], c.data_high, c.data_ramp_ps);
+                let [first_at, second_at] = c.data_at_ps.expect("the data transitions");
+                let first = endpoints(first_at, !c.data_high, c.data_ramp_ps);
+                let second = endpoints(second_at, c.data_high, c.data_ramp_ps);
                 assert!(
                     0.0 < init.0 && init.1 < returned.0 && returned.1 < measured.0,
                     "overlapping clock ramps: {c:?}"
@@ -203,6 +205,7 @@ impl Simulator for Fake {
                     },
                     clock_charge_fc: 2.0 * c.clock_ramp_ps,
                     data_charge_fc: -c.data_ramp_ps,
+                    reset_charge_fc: 0.0,
                 })
             })
             .collect()
@@ -386,6 +389,7 @@ fn tables_timing_types_and_run_report() {
             (Check::Setup, false) => TimingType::SetupFalling,
             (Check::Hold, true) => TimingType::HoldRising,
             (Check::Hold, false) => TimingType::HoldFalling,
+            (Check::Recovery | Check::Removal, _) => panic!("no reset pin to check"),
         };
         let group = check(&lib, &s.cell, kind);
         let table = if s.edge == Rise {
@@ -639,7 +643,8 @@ impl Simulator for Broken {
                 let (_, _, margin) = Fake::trial(c);
                 let measured = c.clock_at_ps[2];
                 // A settled capture has both data edges far from the clock.
-                let settled = (measured - c.data_at_ps[0]) == (c.data_at_ps[1] - measured);
+                let [first, second] = c.data_at_ps.expect("the data transitions");
+                let settled = (measured - first) == (second - measured);
                 let bad = if settled {
                     self.reference_too
                 } else {
@@ -656,6 +661,7 @@ impl Simulator for Broken {
                     final_v: self.final_v.filter(|_| bad).unwrap_or(rail),
                     clock_charge_fc: 1.0,
                     data_charge_fc: 1.0,
+                    reset_charge_fc: 0.0,
                 }
             })
             .collect())
