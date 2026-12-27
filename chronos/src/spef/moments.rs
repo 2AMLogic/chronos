@@ -249,25 +249,15 @@ impl Net {
         driver: &str,
         pin_caps_ff: &[(&str, f64)],
     ) -> Result<PiModel, TreeError> {
-        self.pi_model(Some(driver), pin_caps_ff, self.delimiters)?
-            .ok_or(TreeError::MissingDriver)
-    }
-
-    /// [`Net::driving_point_pi`] for the tree rooted at the connection
-    /// `driver`, whatever direction the file states for it, with the node
-    /// naming rules [`Net::elmore_delays`] describes: `None` with no driver,
-    /// when the network is validated only.
-    pub(crate) fn pi_model<'a>(
-        &'a self,
-        driver: Option<&str>,
-        pin_caps_ff: &[(&'a str, f64)],
-        delimiters: NameDelimiters,
-    ) -> Result<Option<PiModel>, TreeError> {
-        let tree = Tree::rooted(self, driver, pin_caps_ff, delimiters)?;
-        match driver {
-            Some(_) => tree.driving_point_pi().map(Some),
-            None => Ok(None),
-        }
+        self.elmore_delays(
+            Some(driver),
+            pin_caps_ff,
+            self.delimiters,
+            true,
+            std::convert::identity,
+        )?
+        .1
+        .ok_or(TreeError::MissingDriver)
     }
 }
 
