@@ -5,7 +5,9 @@ each cell into one Liberty library for a supply voltage and temperature.
 It measures input capacitance, combinational delay and output transition,
 and for flip-flops clock-to-output delay and slew, setup and hold times and,
 for a flip-flop with an asynchronous clear or preset pin, its recovery and
-removal times.
+removal times. For a latch it measures data-to-output and enable-to-output
+delay and transition and setup and hold times against the closing edge of
+the enable.
 Only this crate starts the simulator. The timing engine consumes the
 result through its existing Liberty reader.
 
@@ -24,7 +26,9 @@ slews in ps, loads in fF, and one or more SPICE files in inclusion order.
 Both axes need at least two finite, strictly increasing points. Slews must
 be positive. Loads can start at zero. For a flip-flop the slews are the
 clock slews of every table, the data slews of the setup and hold tables and
-the release slews of the recovery and removal tables.
+the release slews of the recovery and removal tables; for a latch, the
+enable slews of every table and the data slews of its setup and hold
+tables.
 The library goes to stdout and, for every setup, hold, recovery and removal
 table point, the
 margin found and the number of simulator runs behind it go to stderr, so
@@ -41,7 +45,7 @@ two runs write the same bytes to stdout.
   no analyses, control commands or final `.end`. The simulator reads these
   as SPICE instructions. Ngspice matches names without regard to case.
   The same rules serve flip-flops, whose subcircuits are in
-  [flops.sp](tests/data/flops.sp).
+  [flops.sp](tests/data/flops.sp), and latches, in [latch.sp](tests/data/latch.sp).
   Each Liberty cell must select a distinct subcircuit. If ngspice reports
   an ignored subcircuit redefinition anywhere in the deck, including an
   included file, characterization fails with the ambiguous name.
@@ -112,8 +116,8 @@ The cell may name one asynchronous pin in addition: a `clear` or a `preset`
 attribute naming it, negated when it asserts while low (`RN'` is an
 active-low clear, `P` an active-high preset). A `clear` holds the state at
 0 and a `preset` at 1. A cell with both, `clocked_on_also`,
-`power_down_function`, `latch` groups, further inputs and timing groups in
-the skeleton are refused.
+`power_down_function`, a `latch` group beside the `ff` group, further
+inputs and timing groups in the skeleton are refused.
 
 Every capture deck gives the clock an initializing edge, a return to its
 inactive level, and a measured edge. The data holds one level until the
@@ -198,14 +202,84 @@ check, the data or release edge and both slews, and no library is written. `Setu
 and a settled time of 500 ps.
 
 **The report.** `characterize_with_report` returns the library and a
-`Report` with one entry per setup, hold, recovery and removal table point:
-the margin written and the number of simulator runs behind it, the settled
-reference plus the trials of the search.
+`Report` with one entry per setup, hold, recovery and removal table point,
+a latch's included: the margin written and the number of simulator runs
+behind it, the settled reference plus the trials of the search.
 
-Latches, minimum pulse width, the propagation arcs from a clear or preset
-pin to the outputs, a cell with both, scan cells, power tables, conditional
-timing groups, current-source models and a capsaicin backend are outside
-this implementation.
+## Latches
+
+A cell with a `latch` group is a level-sensitive latch with one enable and
+one data input ([latch.lib](tests/data/latch.lib)). `enable` names the
+enable and holds while the latch is open: `E` for a latch that is open
+while E is high, `E'` or `!E` for one that is open while it is low.
+`data_in` names the data. Every other pin is an output whose `function` is
+the state or its inverse. The latch is open while the enable expression
+holds and closed otherwise: the edge of the enable pin that closes it is
+the closing edge, and the edge that opens it the opening edge. A
+`clear` or `preset` attribute, `enable_also`, `power_down_function`, an
+`ff` group beside the `latch` group, further inputs and timing groups in
+the skeleton are refused: a latch with an asynchronous pin is outside this
+implementation.
+
+- **Data-to-output delay and transition** over data slew and output load:
+  a combinational measurement with the enable held at the level that opens
+  the latch, as for a combinational cell. The arc is `combinational`,
+  `positive_unate` or `negative_unate` by the output's inversion, with the
+  data as its related pin.
+- **Enable-to-output delay and transition** over enable slew and output
+  load: the capture deck of a flip-flop with the enable as its clock and
+  the opening edge as the active edge. The initializing edge opens the
+  latch to the first data level, the data changes to the other level with
+  the enable's slew while the latch is closed, and the measured opening
+  edge lets the new level through. The data then holds its level, since an
+  open latch would follow it back. The arc is `rising_edge` or
+  `falling_edge` by the opening edge, `non_unate`, with the enable as its
+  related pin.
+- **Setup and hold** of each data edge over enable slew and data slew,
+  against the **closing** edge: the same waveforms as a flip-flop's, with
+  the closing edge as the clock's active edge, so the latch rests open at
+  the first data level, the data moves at the margin from the closing edge
+  and the latch stays closed after it. The groups sit on the data pin with
+  the enable as their related pin: `setup_rising` and `hold_rising` when
+  the enable closes the latch on a rising edge, `setup_falling` and
+  `hold_falling` when it closes it on a falling one.
+
+**The criterion.** A latch trial passes when the output ends within 5 % of
+the supply at the rail of the level the data holds at the closing edge.
+It is judged by the level alone, as a recovery or removal trial is: the
+output follows the data while the latch is open, so a delay measured from
+the closing edge says nothing about the capture. Before each search the
+settled reference moves the data a settled margin before the closing edge
+and returns it a settled margin after it, and the output must end at the
+level the edge captured. An output that ends at the level the data
+returned to belongs to a latch that stays transparent after its enable
+closes: characterization fails with `Error::Transparent`, which names the
+cell and the output, and no library is written. The `degradation` setting
+plays no part in a latch's searches; the other `SetupHold` settings govern
+them as they do a flip-flop's. The setup time of a transmission-gate latch
+is the time its storage node needs to take the level of the data before the
+loop closes around it. Its hold time is often negative: the storage node
+lags the data, so the data may return towards its first level some time
+before the closing edge and the node still holds the level the edge
+captures when the loop closes. The
+data's capacitance is its largest charge over the data-to-output grid, the
+enable's the largest charge through its source around the opening edge
+over the enable-to-output grid.
+
+**Timing a design with the library.** `chronos::sta` reads a latch by its
+timing groups alone, as it reads a flip-flop, and does no time borrowing.
+It times the data-to-output arc like any combinational arc, whatever the
+phase of the enable; it launches paths from the opening edge of the
+enable through the enable-to-output arc, as from a clock; and it checks
+setup and hold at the data pin against the closing edge. A path through
+the latch therefore cannot use the time the latch is open, and the engine
+does not model the latch closing: a transition at the data pin is timed
+through to the output whether the latch is open or closed.
+
+Minimum pulse width, the propagation arcs from a clear or preset pin to
+the outputs, a cell with both, latches with clear or preset, scan cells,
+power tables, conditional timing groups, current-source models and a
+capsaicin backend are outside this implementation.
 
 ## Reproduce the comparisons
 
@@ -216,8 +290,8 @@ cargo test -p chronos-char -- --nocapture
 ```
 
 The arc and stand-in simulator tests run without ngspice. The [live
-tests](tests/ngspice.rs) and the live flip-flop tests print a skip message
-if ngspice is absent.
+tests](tests/ngspice.rs) and the live flip-flop and latch tests print a
+skip message if ngspice is absent.
 The following record is for ngspice-47 on an Intel Xeon Platinum 8488C
 (x86-64 Linux), at 1.2 V and 25 °C.
 
@@ -305,6 +379,39 @@ while the reset holds, so its release may follow the clock edge and still
 capture: a negative recovery time with a positive removal time. For cells
 without a clear or preset, the written library is byte for byte what it
 was before these tables were added.
+
+**Latches.** The same parameters and the [latches](tests/data/latch.sp):
+transmission-gate latches built like the master stage of the flip-flops
+with an output inverter, `LATH` open while E is high and `LATL` open while
+E is low and with an inverting output. The grid and settings are those of
+the flip-flops, with 400 ps of settling, since the inverting output of
+`LATL` follows a small inverter. The stand-in tests
+([latch.rs](tests/latch.rs)) run without ngspice: thresholds known to the
+test, both enable polarities, the typed `Transparent` error naming the
+cell, the typed `NoBracket` error naming the point, broken enable-to-output
+readings, refusal of clear, preset, `enable_also`, an SR latch and the
+other skeletons outside the scope, and the STA timing of a design with each
+latch, where the delay of each output stage on the reported paths equals
+the library's table at the 10 ps data or 20 ps enable slew and the 4 fF
+load, and each setup and hold value equals the table at the slews of its
+data and enable. The [live test](tests/latch_ngspice.rs) checks every
+corner of the data-to-output and enable-to-output tables of both outputs of
+both cells against hand-written decks to 0.1 ps, confirms every one of the
+32 setup and hold points with three hand-written decks at one resolution on
+either side of the reported margin by the level alone, refuses a latch
+whose input gate is tied open with `Error::Transparent`, and times a design
+with the library through `chronos::sta`. The record for ngspice-47 on the
+same host:
+
+| Cell | Constraint | Data edge | 8 ps slews | 32 ps slews |
+|---|---|---|---:|---:|
+| LATH | setup | rise / fall | 15 / 16 ps | 20 / 30 ps |
+| LATH | hold | rise / fall | −14 / −15 ps | −19 / −29 ps |
+| LATL | setup | rise / fall | 24 / 11 ps | 36 / 16 ps |
+| LATL | hold | rise / fall | −23 / −10 ps | −35 / −15 ps |
+
+Each point took 8 or 9 simulator runs, one 11. The hold times are
+negative, as above: the storage node lags the data.
 
 **Whole chain.** The [chain deck](tests/data/chain.cir) drives an inverter,
 a NAND2 with B held high, then another inverter with 8 fF on its output.

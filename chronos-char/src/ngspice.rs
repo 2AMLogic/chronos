@@ -156,9 +156,10 @@ impl<'a> Ngspice<'a> {
         } else {
             (0.0, volts)
         };
-        // The data holds its level when a capture does not transition it.
+        // The data holds its level when a capture does not transition it,
+        // and keeps its second level when it does not return.
         let mut transitions = vec![(0.0, from)];
-        if let Some([first_at, second_at]) = c.data_at_ps {
+        if let Some((first_at, second_at)) = c.data_at_ps {
             ramp(
                 &mut transitions,
                 first_at,
@@ -167,14 +168,16 @@ impl<'a> Ngspice<'a> {
                 to,
                 c.data_ramp_ps,
             );
-            ramp(
-                &mut transitions,
-                second_at,
-                lead(other(first)),
-                to,
-                from,
-                c.data_ramp_ps,
-            );
+            if let Some(second_at) = second_at {
+                ramp(
+                    &mut transitions,
+                    second_at,
+                    lead(other(first)),
+                    to,
+                    from,
+                    c.data_ramp_ps,
+                );
+            }
         }
         writeln!(deck, "V{clock} {clock} 0 PWL({})", pwl(c.clock, &edges)?).unwrap();
         writeln!(deck, "V{data} {data} 0 PWL({})", pwl(c.data, &transitions)?).unwrap();
@@ -260,12 +263,16 @@ impl<'a> Ngspice<'a> {
                 .map_or(end, |to| to.min(end));
             (from, to.max(from + step))
         };
-        let data_window = c
-            .data_at_ps
-            .map(|[first_at, second_at]| window(first_at, c.data_ramp_ps, &[second_at, measured]));
+        let data_window = c.data_at_ps.map(|(first_at, second_at)| {
+            window(
+                first_at,
+                c.data_ramp_ps,
+                &[second_at.unwrap_or(f64::INFINITY), measured],
+            )
+        });
         let release = release.map(|(at, ramp_ps)| window(at, ramp_ps, &[measured]));
         // The clock's window ends halfway to the data's return, if any.
-        let returning = c.data_at_ps.map(|[_, at]| vec![at]).unwrap_or_default();
+        let returning: Vec<f64> = c.data_at_ps.and_then(|(_, at)| at).into_iter().collect();
         let (clock_from, clock_to) = window(measured, c.clock_ramp_ps, &returning);
         for (key, source, bounds) in [
             ("q_ck", &clock, Some((clock_from, clock_to))),

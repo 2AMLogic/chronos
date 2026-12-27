@@ -221,8 +221,9 @@ The rest of plan step 5, each with a differential comparison:
 
 ## Later
 
-- **Extend the cell characterizer** (plan step 6) beyond flip-flops to
-  latches, and to leakage and internal power characterization, and to the
+- **Extend the cell characterizer** (plan step 6) beyond combinational
+  cells, flip-flops and latches to leakage and internal power
+  characterization (#174), to latches with clear or preset and to the
   propagation arcs from a clear or preset pin
   ([`README.md` §Why build this](README.md#why-build-this), item 2).
 - **In-process multi-corner STA**: all PVT/RC corners over one compiled timing

@@ -1,0 +1,30 @@
+/* Latch skeletons for the latch tests: LATH is open while E is high, LATL
+ * while E is low and with an inverting output. Terminals of the matching
+ * subcircuits in latch.sp follow this pin order, then VDD and VSS. */
+library (latches) {
+  time_unit : "1ps";
+  capacitive_load_unit (1, ff);
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  pulling_resistance_unit (1, kohm);
+  leakage_power_unit : "1nW";
+  cell (LATH) {
+    latch (IQ, IQN) {
+      enable : "E";
+      data_in : "D";
+    }
+    pin (E) { direction : input; }
+    pin (D) { direction : input; }
+    pin (Q) { direction : output; function : "IQ"; }
+  }
+  cell (LATL) {
+    latch (IQ, IQN) {
+      enable : "E'";
+      data_in : "D";
+    }
+    pin (D) { direction : input; }
+    pin (E) { direction : input; }
+    pin (Q) { direction : output; function : "IQ"; }
+    pin (QN) { direction : output; function : "IQN"; }
+  }
+}
