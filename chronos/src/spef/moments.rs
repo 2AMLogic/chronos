@@ -1,5 +1,5 @@
 //! Delay and slew of an RC tree from the first two moments of its impulse
-//! response.
+//! response, and the pi model of the admittance it presents at its root.
 
 use std::collections::BTreeMap;
 
@@ -8,6 +8,29 @@ use super::{Connection, NameDelimiters, Net};
 
 const LN_2: f64 = std::f64::consts::LN_2;
 const LN_9: f64 = 2.197_224_577_336_219_6;
+
+/// The pi model of the driving-point admittance of an RC tree at its root: a
+/// capacitance at the root, a resistance, and a capacitance at the far end
+/// of it. It is what a driver at the root sees of the tree, and the load
+/// [`crate::sta`](crate::sta) gives the driver's tables under
+/// [`WireModel::EffectiveCapacitance`](crate::sta::WireModel::EffectiveCapacitance).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PiModel {
+    /// The capacitance in fF at the root.
+    pub near_ff: f64,
+    /// The resistance in ohms between the two capacitances.
+    pub ohms: f64,
+    /// The capacitance in fF at the far end of the resistance.
+    pub far_ff: f64,
+}
+
+impl PiModel {
+    /// The capacitance in fF of the whole tree: the near and the far one
+    /// together.
+    pub fn total_ff(&self) -> f64 {
+        self.near_ff + self.far_ff
+    }
+}
 
 /// Delay and slew of the step response at one load of a resistive tree, in ps.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -184,6 +207,67 @@ impl Net {
             return Ok(BTreeMap::new());
         }
         load_delays(&tree, wrap)
+    }
+
+    /// The pi model of the driving-point admittance at the connection
+    /// `driver`, in fF and ohms, over the tree [`Net::elmore_delays_from_ps`]
+    /// assembles: the same driver rule, the same node naming, the capacitance
+    /// of each entry of `pin_caps_ff` at its node, and the couplings grounded
+    /// the same way. The capacitance of the driver's own pin is not added.
+    ///
+    /// # Model
+    ///
+    /// The admittance the tree presents at its root is `Y(s) = Σ s C_k H_k(s)`
+    /// over its capacitors, where `H_k` carries the root to the node of
+    /// `C_k`. With the moments of `H_k` that [`Net::two_moment_delays_ps`]
+    /// describes, `H_k(s) = 1 − s m1_k + s² m2_k − …`,
+    ///
+    /// ```text
+    /// Y(s) = y1 s − y2 s² + y3 s³ − …,   y1 = Σ C_k,   y2 = Σ C_k m1_k,   y3 = Σ C_k m2_k
+    /// ```
+    ///
+    /// A pi of `C1` at the root, `R`, and `C2` at its far end has
+    /// `Y(s) = s C1 + s C2 / (1 + s R C2)`, or `(C1 + C2) s − R C2² s² +
+    /// R² C2³ s³ − …`. Matching the three moments gives `C2 = y2² / y3`,
+    /// `R = y3² / y2³` and `C1 = y1 − C2` (P. R. O'Brien and T. L. Savarino,
+    /// “Modeling the driving-point characteristic of resistive interconnect
+    /// for accurate delay estimation”, Proc. IEEE International Conference on
+    /// Computer-Aided Design, 1989, pp. 512–515, doi:10.1109/ICCAD.1989.77002).
+    /// The match is exact for a tree that is one pi, and for a single RC
+    /// section, whose `C1` is zero. Where it makes `C1` negative the third
+    /// moment is dropped and the first two are matched with `C1 = 0`: `C2 = y1`
+    /// and `R = y2 / y1²`. With no resistance, every capacitance is at the
+    /// root: `C1 = y1`, `R = 0` and `C2 = 0`.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Net::elmore_delays_from_ps`] with `driver` as the
+    /// driver, and [`TreeError::MomentOverflow`] when a moment of the
+    /// admittance or a positive parameter of the model cannot be represented.
+    pub fn driving_point_pi(
+        &self,
+        driver: &str,
+        pin_caps_ff: &[(&str, f64)],
+    ) -> Result<PiModel, TreeError> {
+        self.pi_model(Some(driver), pin_caps_ff, self.delimiters)?
+            .ok_or(TreeError::MissingDriver)
+    }
+
+    /// [`Net::driving_point_pi`] for the tree rooted at the connection
+    /// `driver`, whatever direction the file states for it, with the node
+    /// naming rules [`Net::elmore_delays`] describes: `None` with no driver,
+    /// when the network is validated only.
+    pub(crate) fn pi_model<'a>(
+        &'a self,
+        driver: Option<&str>,
+        pin_caps_ff: &[(&'a str, f64)],
+        delimiters: NameDelimiters,
+    ) -> Result<Option<PiModel>, TreeError> {
+        let tree = Tree::rooted(self, driver, pin_caps_ff, delimiters)?;
+        match driver {
+            Some(_) => tree.driving_point_pi().map(Some),
+            None => Ok(None),
+        }
     }
 }
 

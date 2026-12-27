@@ -87,9 +87,9 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    `dmp_ceff_elmore` report by up to 4.2899 ps. The fixture documents the
    differences and reproducing commands
    ([`fixtures/rc_pipeline/README.md`](fixtures/rc_pipeline/README.md#comparison-with-opensta)).
-   Both wire models load a driver with the total capacitance of its net, and
-   STA takes one SPEF file per corner. By default a slew passes through a wire
-   unchanged.
+   Both wire models load a driver with the total capacitance of its net,
+   and STA takes one SPEF file per corner. By default a slew passes through
+   a wire unchanged.
 
    The SPEF module estimates each load's 50 % delay and 10–90 % slew from two
    moments (#91); its documentation gives the circuits, ngspice version and
@@ -118,6 +118,27 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    arrivals are up to 3.6672 ps from the default OpenSTA report, which loads a
    driver with less than the whole net
    ([`fixtures/rc_pipeline/README.md`](fixtures/rc_pipeline/README.md#the-ramp-model)).
+
+   `WireModel::EffectiveCapacitance` loads a driver with an effective
+   capacitance (#161). Each annotated net is reduced to the pi model of its
+   driving-point admittance from three moments
+   ([`Net::driving_point_pi`](chronos/src/spef/moments.rs), O'Brien and
+   Savarino). A step drives this load through a resistance equal to the
+   50 % delay-table load slope divided by `ln 2`. The delay and transition
+   tables are read at the lumped capacitances that
+   give the response's 50 % crossing and its 20–80 % transition, the latter
+   able to exceed the total (Qian, Pullela and Pillage; Dartu, Menezes, Qian
+   and Pillage)
+   ([`chronos/src/sta/ceff.rs`](chronos/src/sta/ceff.rs)). The slope is read
+   at the effective load, so the load is a fixed point, found in at most 32
+   rounds; where the model gives no answer the net is timed at its total.
+   The wires are the Elmore delays and the reported loads are the totals. A
+   net without resistance is timed exactly as a lump. On `rc_pipeline`
+   `ckbuf/Z` switches after 20.8005 ps against 24.5 at the whole net, where
+   OpenSTA 3.1.0 with `dmp_ceff_elmore` has 23.2553; the model's arrivals are
+   up to 7.6604 ps from that report (4.2899 ps under Elmore), since a step
+   source shields more of a net than a driver switching slowly sees
+   ([`fixtures/rc_pipeline/README.md`](fixtures/rc_pipeline/README.md#the-effective-capacitance-model)).
 
    `chronos::sdf` writes the delays and the checks of an analysis as an SDF 3.0
    file (#104). The analysis returns them as `TimingResult::annotations` in
@@ -176,24 +197,27 @@ Also true on `main`:
   `rc_pipeline` against OpenSTA (#90), two-moment delay and slew against
   ngspice step responses (#91), and the two-moment wire model on
   `rc_pipeline` against OpenSTA and against ngspice driven by the driver's
-  ramp (#103), and the ramp wire model against both and on a trunk-dominated
-  tree (#114). The [characterizer comparisons](chronos-char/README.md#reproduce-the-comparisons)
+  ramp (#103), the ramp wire model against both and on a trunk-dominated
+  tree (#114), and the effective-capacitance model against both captured
+  calculators of `rc_pipeline` (#161). The [characterizer comparisons](chronos-char/README.md#reproduce-the-comparisons)
   cover the circuits and corner recorded there (#116)
   ([`CLAUDE.md`](CLAUDE.md), "No unmeasured performance claims").
 
 ## Now
 
-The four timing exceptions of plan step 4 are implemented. The next
-item in plan order is effective capacitance in step 5.
+The four timing exceptions of plan step 4 are implemented, and so is the
+effective capacitance of plan step 5 (#161). What remains of step 5 is
+to weigh the default wire model again with it.
 
 ## Next
 
 The rest of plan step 5, each with a differential comparison:
 
-- Model the effective capacitance a driver sees. It is what separates the
-  arrivals of the ramp wire model (#114) from the default OpenSTA calculator
-  on `rc_pipeline`, and the choice of the default wire model is worth weighing
-  again with it.
+- Weigh the default wire model again with the effective capacitance in
+  hand (#161). On `rc_pipeline` the effective-capacitance model is farther
+  from the default OpenSTA calculator in arrival than the Elmore model,
+  because its source switches as a step: a driver with the transition of the
+  cell, as Dartu et al. model it, is the refinement to make before the choice.
 
 ## Later
 

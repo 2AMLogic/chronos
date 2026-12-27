@@ -20,8 +20,9 @@
 //! 55–63, 1948). [`Net::two_moment_delays_ps`] adds the 50 % delay and the
 //! 10–90 % slew that the first two moments estimate, which are poor at a load
 //! near the driver. [`TreeDelay::ramp_response`] gives both behind a driver
-//! that switches as a ramp. [`crate::sta::analyze_with_options`] propagates
-//! any of the three along the paths of a design.
+//! that switches as a ramp. [`Net::driving_point_pi`] reduces the admittance
+//! a tree presents at its root to a pi model. [`crate::sta::analyze_with_options`]
+//! propagates any of the three along the paths of a design.
 
 mod elmore;
 mod moments;
@@ -35,7 +36,7 @@ use std::collections::BTreeMap;
 use crate::liberty::Span;
 pub use crate::liberty::{Direction, ParseError, Scale};
 pub use elmore::TreeError;
-pub use moments::{combine_slews_ps, TreeDelay};
+pub use moments::{combine_slews_ps, PiModel, TreeDelay};
 pub use names::NameDelimiters;
 pub use parser::parse;
 pub use ramp::RampResponse;

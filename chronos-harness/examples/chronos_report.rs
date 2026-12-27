@@ -11,10 +11,10 @@
 //! so its report cannot be that golden report. `tests/golden.rs` checks the
 //! file against the numbers derived by hand in the fixture's `README.md`.
 //!
-//! `--wire-model` is `elmore`, the default, `two-moment` or `two-moment-ramp`
-//! (`chronos::sta::WireModel`), and matters to a fixture with parasitics
-//! alone. The slews are those of the fixture library, between its own
-//! thresholds.
+//! `--wire-model` is `elmore`, the default, `two-moment`,
+//! `two-moment-ramp` or `effective-capacitance` (`chronos::sta::WireModel`),
+//! and matters to a fixture with parasitics alone. The slews are those of the
+//! fixture library, between its own thresholds.
 
 use chronos::sta::{AnalysisOptions, WireModel};
 use chronos_harness::design;
@@ -32,9 +32,10 @@ fn main() -> ExitCode {
                 "elmore" => WireModel::Elmore,
                 "two-moment" => WireModel::TwoMoment,
                 "two-moment-ramp" => WireModel::TwoMomentRamp,
+                "effective-capacitance" => WireModel::EffectiveCapacitance,
                 _ => {
                     eprintln!(
-                        "unknown wire model {model:?}: elmore, two-moment or two-moment-ramp"
+                        "unknown wire model {model:?}: elmore, two-moment, two-moment-ramp or effective-capacitance"
                     );
                     return ExitCode::from(2);
                 }

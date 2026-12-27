@@ -2,11 +2,13 @@
 //! “The Transient Response of Damped Linear Networks with Particular Regard
 //! to Wideband Amplifiers”, J. Appl. Phys. 19, 55–63 (1948),
 //! doi:10.1063/1.1697872. The tree assembled here also carries the second
-//! moment behind [`Net::two_moment_delays_ps`].
+//! moment behind [`Net::two_moment_delays_ps`], and gives the moments of
+//! the admittance its root presents behind [`Net::driving_point_pi`].
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
+use super::moments::PiModel;
 use super::{Connection, ConnectionKind, Direction, NameDelimiters, Net};
 
 const OHM_FF_TO_PS: f64 = 1e-3;
@@ -325,6 +327,57 @@ impl<'a> Tree<'a> {
     /// Each load connection with the id of its node.
     pub(super) fn loads(&self) -> impl Iterator<Item = (&'a str, usize)> + '_ {
         self.loads.iter().map(|&(pin, id)| (pin.node.as_str(), id))
+    }
+
+    /// The pi model of the driving-point admittance at the root, from the
+    /// moments of the tree ([`Net::driving_point_pi`] states the model).
+    pub(super) fn driving_point_pi(&self) -> Result<PiModel, TreeError> {
+        let first = self.first_moments_ps()?;
+        let sqrt_second = self.sqrt_second_moments_ps(&first)?;
+        let overflow = || TreeError::MomentOverflow {
+            node: self.names[self.order[0].node].into(),
+        };
+        let total: f64 = self.cap.iter().sum();
+        if !total.is_finite() {
+            return Err(overflow());
+        }
+        // Measure time in units of the largest moment time in ps. For a
+        // single RC section both normalized moments at its far end are 1,
+        // even when multiplying its capacitance by its delay would overflow.
+        let time = first
+            .iter()
+            .chain(&sqrt_second)
+            .copied()
+            .fold(0.0, f64::max);
+        if time == 0.0 {
+            return Ok(PiModel {
+                near_ff: total,
+                ohms: 0.0,
+                far_ff: 0.0,
+            });
+        }
+        let (mut second, mut third) = (0.0, 0.0);
+        for ((&cap, m1), sqrt_m2) in self.cap.iter().zip(first).zip(sqrt_second) {
+            second += cap * (m1 / time);
+            let root = sqrt_m2 / time;
+            third += cap * root * root;
+        }
+        // First fit the time constant y3/y2, then Cfar = y2 / (R Cfar).
+        // Clamp Cfar to the total and recover R from y2 = R Cfar² in
+        // either case, without forming powers of the moments.
+        if second <= 0.0 || third <= 0.0 {
+            return Err(overflow());
+        }
+        let far = (second / (third / second)).min(total);
+        let ohms = (second / far) * (time * 1e3) / far;
+        if !(ohms.is_finite() && ohms > 0.0) {
+            return Err(overflow());
+        }
+        Ok(PiModel {
+            near_ff: total - far,
+            ohms,
+            far_ff: far,
+        })
     }
 }
 

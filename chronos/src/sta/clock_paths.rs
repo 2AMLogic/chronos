@@ -11,9 +11,13 @@ use crate::sdc::Path;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct ClockUses {
+    /// Reachable from a clock port, including edges absent from its waveform.
+    pub(super) clock_branch: bool,
+    /// An edge of a clock waveform can reach this pin and polarity.
+    pub(super) waveform: bool,
     pub(super) network: bool,
     pub(super) data: bool,
-    /// Whether delay calculation needs the physical slew along this branch.
+    /// Data reconvergence needs the physical slew along this branch.
     pub(super) physical: bool,
 }
 
@@ -49,6 +53,7 @@ impl Analyzer<'_, '_> {
             let physical_root = delay_root(&self.graph.vertices[v.0]) && !clock_port;
             for to in EDGES_BY_INDEX {
                 let mut at = ClockUses {
+                    clock_branch: clock_port,
                     physical: physical_root,
                     ..ClockUses::default()
                 };
@@ -56,7 +61,7 @@ impl Analyzer<'_, '_> {
                     start.filter(|s| s.time[to.index()].iter().any(Option::is_some))
                 {
                     match start.source {
-                        StartSource::Clock(_) => at.network = true,
+                        StartSource::Clock(_) => at.waveform = true,
                         StartSource::Input(reference) => {
                             at.data = *reference != InputReference::PathDelayOnly
                         }
@@ -65,10 +70,11 @@ impl Analyzer<'_, '_> {
                 for (edge, from) in self.fanin_transitions(v, to) {
                     let source = uses[edge.from.0][from.index()];
                     if clock_to_output(edge) {
-                        at.data |= source.network;
+                        at.data |= source.waveform;
                         at.physical = true;
                     } else {
-                        at.network |= source.network;
+                        at.clock_branch |= source.clock_branch;
+                        at.waveform |= source.waveform;
                         at.data |= source.data;
                         at.physical |= source.physical;
                     }
@@ -84,7 +90,9 @@ impl Analyzer<'_, '_> {
             for to in EDGES_BY_INDEX {
                 let at = &mut uses[v.0][to.index()];
                 match endpoint.kind {
-                    End::Output(None) if at.network && !at.data => clock_only_outputs.push((v, to)),
+                    End::Output(None) if at.waveform && !at.data => {
+                        clock_only_outputs.push((v, to))
+                    }
                     End::Output(None) => {}
                     _ => at.data = true,
                 }
@@ -94,9 +102,8 @@ impl Analyzer<'_, '_> {
         // clock branch's physical slew, even if only a delay bound times
         // that data path. Timing tags still follow the endpoint rules.
         for at in uses.iter_mut().flatten() {
-            at.data &= at.network;
-            at.physical &= at.network;
-            at.network = false;
+            at.data &= at.waveform;
+            at.physical &= at.clock_branch;
         }
         if !clock_only_outputs.is_empty() {
             for exception in &self.constraints.exceptions {
@@ -107,17 +114,17 @@ impl Analyzer<'_, '_> {
         }
 
         // Walk back from the consumers. A register or an untimed branch
-        // keeps its network waveform; a data consumer needs physical delays.
+        // keeps its network waveform. A data endpoint consumes reachable
+        // waveform edges, while reconvergent data can need either polarity.
         for &v in self.graph.order.iter().rev() {
             for to in EDGES_BY_INDEX {
                 let at = &mut uses[v.0][to.index()];
                 at.network |= self.graph.vertices[v.0].clock || !at.data;
-                at.physical |= at.data;
                 let needed = *at;
                 for (edge, from) in self.fanin_transitions(v, to) {
                     if !clock_to_output(edge) {
                         let source = &mut uses[edge.from.0][from.index()];
-                        source.data |= needed.data;
+                        source.data |= needed.data && source.waveform;
                         source.network |= needed.network;
                         source.physical |= needed.physical;
                     }
