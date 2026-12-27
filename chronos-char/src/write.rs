@@ -1,8 +1,9 @@
-//! Liberty Reference Manual R-2020.09, library, lu_table_template, cell,
-//! ff, pin and timing groups. Only the scalar combinational and flip-flop
+//! Liberty Reference Manual R-2020.09, library, lu_table_template,
+//! power_lut_template, cell, ff, leakage_power, pin, timing and
+//! internal_power groups. Only the scalar combinational and flip-flop
 //! subsets we measure.
 
-use super::{groups, Constraint, Sweep, Thresholds, Timing};
+use super::{groups, Constraint, Leakage, Power, Sweep, Thresholds, Timing};
 use chronos::liberty::{Cell, Direction, Group, Item, TimingSense};
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -33,6 +34,10 @@ pub(super) struct Tables<'a> {
     pub timings: Vec<Timing<'a>>,
     /// The constraint checks, each on the pin it sits on.
     pub constraints: Vec<Constraint<'a>>,
+    /// The leakage over the input states, for a combinational cell.
+    pub leakage: Option<Leakage>,
+    /// The internal energy of each arc, on the output it sits on.
+    pub powers: Vec<Power<'a>>,
 }
 
 pub(super) fn header(name: &str, sweep: &Sweep, t: &Thresholds) -> String {
@@ -72,20 +77,27 @@ pub(super) fn header(name: &str, sweep: &Sweep, t: &Thresholds) -> String {
     index_1 ("{slews}");
     index_2 ("{}");
   }}
+  power_lut_template (power_slew_load) {{
+    variable_1 : input_transition_time;
+    variable_2 : total_output_net_capacitance;
+    index_1 ("{slews}");
+    index_2 ("{}");
+  }}
   lu_table_template (constraint) {{
     variable_1 : related_pin_transition;
     variable_2 : constrained_pin_transition;
     index_1 ("{slews}");
     index_2 ("{slews}");
   }}"#,
+        numbers(sweep.loads_ff.iter().copied()),
         numbers(sweep.loads_ff.iter().copied())
     )
     .unwrap();
     out
 }
 
-/// Write a cell: its `ff` group when it has one, then each pin with its
-/// capacitance, function and timing groups.
+/// Write a cell: its `ff` group when it has one, its leakage groups, then
+/// each pin with its capacitance, function, timing and power groups.
 pub(super) fn cell(
     out: &mut String,
     cell: &Cell,
@@ -96,11 +108,16 @@ pub(super) fn cell(
         caps,
         timings,
         constraints,
+        leakage,
+        powers,
     }: Tables,
 ) {
     writeln!(out, "  cell ({}) {{", cell.name).unwrap();
     if let Some(ff) = ff {
         ff_group(out, ff);
+    }
+    if let Some(leakage) = leakage {
+        leakage_groups(out, &leakage);
     }
     for (pin, source) in cell.pins.iter().zip(groups(&group.items, "pin")) {
         writeln!(out, "    pin ({}) {{", pin.name).unwrap();
@@ -127,6 +144,9 @@ pub(super) fn cell(
             for arc in timings.iter().filter(|a| a.pin == pin.name) {
                 timing(out, arc, sweep.loads_ff.len());
             }
+            for arc in powers.iter().filter(|p| p.pin == pin.name) {
+                internal_power(out, arc, sweep.loads_ff.len());
+            }
         }
         out.push_str("    }\n");
     }
@@ -143,6 +163,44 @@ fn ff_group(out: &mut String, ff: &Group) {
         }
     }
     out.push_str("    }\n");
+}
+
+// The library declares nanowatts. The largest state's leakage stands in
+// when no `when` condition holds.
+fn leakage_groups(out: &mut String, leakage: &Leakage) {
+    writeln!(
+        out,
+        "    cell_leakage_power : {:.16e};",
+        leakage.largest * 1e9
+    )
+    .unwrap();
+    for (when, watts) in &leakage.states {
+        writeln!(
+            out,
+            "    leakage_power () {{\n      when : \"{when}\";\n      value : {:.16e};\n    }}",
+            watts * 1e9
+        )
+        .unwrap();
+    }
+}
+
+fn internal_power(out: &mut String, arc: &Power, columns: usize) {
+    writeln!(
+        out,
+        "      internal_power () {{\n        related_pin : \"{}\";",
+        arc.related
+    )
+    .unwrap();
+    for (name, edge) in [("rise_power", 0), ("fall_power", 1)] {
+        let values: Vec<_> = arc.values.iter().skip(edge).step_by(2).copied().collect();
+        writeln!(
+            out,
+            "        {name} (power_slew_load) {{\n          values ({});\n        }}",
+            rows(&values, columns)
+        )
+        .unwrap();
+    }
+    out.push_str("      }\n");
 }
 
 fn timing(out: &mut String, arc: &Timing, columns: usize) {

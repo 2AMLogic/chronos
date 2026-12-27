@@ -36,14 +36,17 @@ and its leakage and internal power data.
 cells and flip-flops at one supply voltage and temperature. Given a Liberty
 skeleton and SPICE subcircuits, it discovers sensitizing input states, runs
 transient simulations in external ngspice and writes a Liberty library with
-input capacitances and NLDM delay and slew tables. For a cell with an `ff`
+input capacitances and NLDM delay and slew tables, and, for a combinational
+cell, the leakage of every input state and the internal energy of every arc.
+For a cell with an `ff`
 group it also measures clock-to-output delay and finds setup and hold times
 by bisection, each capture judged by the captured level and a stated rise of
 the clock-to-output delay, and, for a flip-flop with an asynchronous clear
 or preset pin, recovery and removal times, judged by the captured level.
 The example includes an inverter, a NAND2, four D flip-flops and a
-comparison of STA with a whole-chain simulation. Latches and power tables
-remain future work.
+comparison of STA with a whole-chain simulation; the tests check the power
+tables against ideal-switch fixtures and read them back with OpenSTA.
+Latches and flip-flop power remain future work.
 
 The `chronos macro-model` command writes a black-box Liberty timing model of a
 block from its linked netlist, SDC constraints and SPEF, with a JSON summary of

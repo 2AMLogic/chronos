@@ -1,4 +1,4 @@
-use chronos::liberty::{parse, Cell, Library, Table};
+use chronos::liberty::{parse, Cell, Library, PowerTable, Table};
 use chronos_char::{
     characterize, Corner, Error, Measurement, Ngspice, SetupHold, Simulator, Stimulus, Sweep,
 };
@@ -92,6 +92,10 @@ fn value(table: &Option<Table>, slew: f64, load: f64) -> f64 {
         panic!("missing 2D table")
     };
     table.eval(slew, load)
+}
+
+fn energy(table: &Option<PowerTable>, slew: f64, load: f64) -> f64 {
+    table.as_ref().expect("a power table").eval(slew, load)
 }
 
 #[test]
@@ -370,6 +374,7 @@ fn compare_chain(lib: &Library) {
 struct Recorded<'a> {
     backend: Ngspice<'a>,
     arcs: RefCell<Vec<Vec<Measurement>>>,
+    leakage: RefCell<Vec<Vec<f64>>>,
 }
 
 impl Simulator for Recorded<'_> {
@@ -387,12 +392,43 @@ impl Simulator for Recorded<'_> {
         self.arcs.borrow_mut().push(values.clone());
         Ok(values)
     }
+
+    fn leakage(&self, cell: &Cell, corner: Corner, states: &[&[&str]]) -> Result<Vec<f64>, Error> {
+        let amperes = self.backend.leakage(cell, corner, states)?;
+        self.leakage.borrow_mut().push(amperes.clone());
+        Ok(amperes)
+    }
 }
 
-fn check_readback(lib: &Library, sweep: &Sweep, measurements: &[Vec<Measurement>]) {
-    let arcs = [("INV", "A"), ("NAND2", "A"), ("NAND2", "B")];
+// The energy a sample consumed inside, in fJ, by the rule the README
+// states: the supply charge times the supply, less the leakage of the two
+// rests, less the load on a rise. `state` masks the inputs that are high
+// before the ramp and `flip` the input that switches; the first input is
+// the low bit.
+fn consumed(sample: &Measurement, amperes: &[f64], state: usize, flip: usize) -> f64 {
+    let volts = GRID.corner.voltage;
+    let [first, second] = sample.rest_ps;
+    sample.supply_fc * volts
+        - 1000.0 * volts * (amperes[state] * first + amperes[state ^ flip] * second)
+}
+
+fn check_readback(
+    lib: &Library,
+    sweep: &Sweep,
+    measurements: &[Vec<Measurement>],
+    leakage: &[Vec<f64>],
+) {
+    let arcs = [
+        ("INV", "A", 0, 1),
+        ("NAND2", "A", 2, 1),
+        ("NAND2", "B", 1, 2),
+    ];
     assert_eq!(measurements.len(), arcs.len());
-    for ((name, input), samples) in arcs.into_iter().zip(measurements) {
+    // INV and NAND2 each asked for their leakage once.
+    let (inv_leak, nand_leak) = (&leakage[0], &leakage[1]);
+    assert_eq!((inv_leak.len(), nand_leak.len()), (2, 4));
+    for ((name, input, high, flip), samples) in arcs.into_iter().zip(measurements) {
+        let amperes = if name == "INV" { inv_leak } else { nand_leak };
         let cell = lib.cell(name).unwrap();
         let arc = cell
             .pin("Y")
@@ -425,6 +461,53 @@ fn check_readback(lib: &Library, sweep: &Sweep, measurements: &[Vec<Measurement>
                 assert_eq!(s.values()[i], pair[edge].slew_ps);
             }
         }
+        // Every input state has its own leakage group, in mask order.
+        let whens: Vec<_> = cell.leakage_power.iter().map(|g| g.when.clone()).collect();
+        assert_eq!(
+            whens,
+            if name == "INV" {
+                vec![Some("!A".into()), Some("A".into())]
+            } else {
+                vec![
+                    Some("!A&!B".into()),
+                    Some("A&!B".into()),
+                    Some("!A&B".into()),
+                    Some("A&B".into()),
+                ]
+            }
+        );
+        for (group, amperes) in cell.leakage_power.iter().zip(amperes) {
+            assert_eq!(group.value, amperes * GRID.corner.voltage);
+        }
+        // One internal_power group per arc, with the energy of each sample.
+        let output = cell.pin("Y").unwrap();
+        assert_eq!(
+            output.internal_power.len(),
+            cell.pin("Y").unwrap().timing.len()
+        );
+        let power = output
+            .internal_power
+            .iter()
+            .find(|p| p.related_pin.as_deref() == Some(input))
+            .unwrap();
+        let volts = GRID.corner.voltage;
+        for (i, pair) in pairs.iter().enumerate() {
+            let load = sweep.loads_ff[i % sweep.loads_ff.len()];
+            // A falling input precedes the rising output.
+            // A falling input precedes the rising output.
+            let (
+                Some(PowerTable::Table(Table::Two { table: rise, .. })),
+                Some(PowerTable::Table(Table::Two { table: fall, .. })),
+            ) = (&power.rise_power, &power.fall_power)
+            else {
+                panic!()
+            };
+            assert_eq!(
+                rise.values()[i],
+                consumed(&pair[0], amperes, high | flip, flip) - load * volts * volts
+            );
+            assert_eq!(fall.values()[i], consumed(&pair[1], amperes, high, flip));
+        }
     }
 }
 
@@ -436,6 +519,7 @@ fn mos_tables_and_chain() {
     let sim = Recorded {
         backend: Ngspice::new(".include tests/data/models.sp\n.include tests/data/cells.sp"),
         arcs: RefCell::default(),
+        leakage: RefCell::default(),
     };
     let grid = Sweep {
         corner: GRID.corner,
@@ -447,7 +531,205 @@ fn mos_tables_and_chain() {
     let text = characterize(skeleton, &grid, &sim).unwrap();
     assert_eq!(text, characterize(skeleton, &grid, &sim.backend).unwrap());
     let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
-    check_readback(&lib, &grid, &sim.arcs.borrow());
+    check_readback(&lib, &grid, &sim.arcs.borrow(), &sim.leakage.borrow());
     compare_points(&lib);
     compare_chain(&lib);
+}
+
+const POWER: &str = include_str!("data/power.lib");
+const POWER_SP: &str = ".include tests/data/power.sp";
+
+const POWER_GRID: Sweep = Sweep {
+    corner: GRID.corner,
+    slews_ps: &[4.0, 16.0],
+    loads_ff: &[0.0, 4.0, 16.0],
+    setup_hold: SetupHold::DEFAULT,
+};
+
+#[test]
+fn internal_energy_of_an_ideal_inverter_matches_its_closed_form() {
+    if !installed() {
+        return;
+    }
+    let lib = Library::from_ast(
+        &parse(&characterize(POWER, &POWER_GRID, &Ngspice::new(POWER_SP)).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let cell = lib.cell("SINV").unwrap();
+    assert!((cell.pin("A").unwrap().capacitance.unwrap() - 2.0).abs() < 0.001);
+    // The 10 fF inside the cell at 1.2 V take 14.4 fJ a cycle, all of it
+    // on the rise; the load's energy is subtracted, so no table point
+    // depends on the load.
+    let inside = 10.0 * 1.2 * 1.2;
+    let power = &cell.pin("Y").unwrap().internal_power[0];
+    assert_eq!(power.related_pin.as_deref(), Some("A"));
+    for &slew in POWER_GRID.slews_ps {
+        for &load in POWER_GRID.loads_ff {
+            let rise = energy(&power.rise_power, slew, load);
+            let fall = energy(&power.fall_power, slew, load);
+            eprintln!("slew {slew} ps, load {load} fF: rise {rise:.6} fJ, fall {fall:.3e} fJ");
+            assert!(
+                (rise + fall - inside).abs() <= 0.02 * inside,
+                "slew {slew}, load {load}: {} fJ",
+                rise + fall
+            );
+            assert!((rise - inside).abs() <= 0.02 * inside, "rise {rise} fJ");
+            assert!(fall.abs() <= 0.02 * inside, "fall {fall} fJ");
+        }
+    }
+    // Either state has one switch off: 1.2 V through 1 G ohm, 1.44 nW.
+    let whens: Vec<_> = cell.leakage_power.iter().map(|g| g.when.clone()).collect();
+    assert_eq!(whens, [Some("!A".into()), Some("A".into())]);
+    for group in &cell.leakage_power {
+        eprintln!(
+            "leakage {}: {} W",
+            group.when.as_deref().unwrap(),
+            group.value
+        );
+        assert!(
+            (group.value - 1.44e-9).abs() <= 0.02 * 1.44e-9,
+            "{}",
+            group.value
+        );
+    }
+}
+
+// What SNAND2 draws from a 1.2 V supply in the state (a, b): three gated
+// resistors, then the output's pull-up and pull-down in series. A switch is
+// 1 ohm when on and 1 G ohm when off; the pull-up is the two 1 k switches
+// of the low inputs in parallel, the pull-down the 1 k switches of the high
+// inputs in series.
+fn leak_watts(a: bool, b: bool) -> f64 {
+    let (volts, on, off) = (1.2, 1.0, 1e9);
+    let ohms = |closed: bool| if closed { on } else { off };
+    let watts = |resistance: f64| volts * volts / resistance;
+    let parallel = |r1: f64, r2: f64| 1.0 / (1.0 / r1 + 1.0 / r2);
+    let pull_up = |high: bool| if high { off } else { 1e3 };
+    watts(10e3 + ohms(a))
+        + watts(20e3 + ohms(b))
+        + watts(40e3 + ohms(a) + ohms(b))
+        + watts(parallel(pull_up(a), pull_up(b)) + ohms(a) + ohms(b))
+}
+
+#[test]
+fn leakage_matches_the_resistive_paths_in_every_state() {
+    if !installed() {
+        return;
+    }
+    let lib = Library::from_ast(
+        &parse(&characterize(POWER, &POWER_GRID, &Ngspice::new(POWER_SP)).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let cell = lib.cell("SNAND2").unwrap();
+    let states = [
+        ("!A&!B", [false, false]),
+        ("A&!B", [true, false]),
+        ("!A&B", [false, true]),
+        ("A&B", [true, true]),
+    ];
+    assert_eq!(cell.leakage_power.len(), states.len());
+    for (group, (when, [a, b])) in cell.leakage_power.iter().zip(states) {
+        assert_eq!(group.when.as_deref(), Some(when));
+        let expected = leak_watts(a, b);
+        eprintln!(
+            "leakage {when}: {} W, closed form {expected} W",
+            group.value
+        );
+        assert!(
+            (group.value - expected).abs() <= 0.02 * expected,
+            "{when}: {} vs {expected} W",
+            group.value
+        );
+    }
+    // The largest is the state with every path on.
+    assert_eq!(cell.cell_leakage_power, Some(cell.leakage_power[3].value));
+}
+
+/// The `sta` executable as an external program: `OPENSTA_BIN`, else `sta`
+/// on the search path.
+fn opensta() -> Option<Command> {
+    if let Some(bin) = std::env::var_os("OPENSTA_BIN").filter(|bin| !bin.is_empty()) {
+        return Some(Command::new(bin));
+    }
+    let on_path = std::env::var_os("PATH").as_deref().and_then(|path| {
+        std::env::split_paths(path)
+            .map(|dir| dir.join("sta"))
+            .find(|candidate| candidate.is_file())
+    });
+    on_path.map(Command::new)
+}
+
+#[test]
+fn opensta_reads_the_power_groups_without_a_warning() {
+    if !installed() {
+        return;
+    }
+    let Some(mut sta) = opensta() else {
+        eprintln!("skipping: no sta executable; set OPENSTA_BIN");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("chronos-char-opensta-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let power = dir.join("power.lib");
+    std::fs::write(
+        &power,
+        characterize(POWER, &POWER_GRID, &Ngspice::new(POWER_SP)).unwrap(),
+    )
+    .unwrap();
+    let demo = dir.join("demo.lib");
+    let mos = Ngspice::new(".include tests/data/models.sp\n.include tests/data/cells.sp");
+    std::fs::write(
+        &demo,
+        characterize(include_str!("data/demo.lib"), &GRID, &mos).unwrap(),
+    )
+    .unwrap();
+    let top = dir.join("top.v");
+    std::fs::write(
+        &top,
+        "module top (a, y);\n  input a;\n  output y;\n  SINV u1 (.A(a), .Y(y));\nendmodule\n",
+    )
+    .unwrap();
+    let tcl = dir.join("power.tcl");
+    std::fs::write(&tcl, format!(
+        "read_liberty {{{}}}\nread_liberty {{{}}}\nread_verilog {{{}}}\nlink_design top\nset_case_analysis 0 a\nreport_power\n",
+        power.display(), demo.display(), top.display()
+    )).unwrap();
+    let output = sta
+        .args(["-no_init", "-no_splash", "-exit"])
+        .arg(&tcl)
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    eprintln!("{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(output.status.success(), "{text}");
+    // The program reports what it cannot read as a line beginning Warning
+    // or Error, in either casing.
+    for line in text.lines() {
+        let line = line.trim_start();
+        assert!(
+            !line.to_ascii_lowercase().starts_with("warning")
+                && !line.to_ascii_lowercase().starts_with("error")
+                && !line.contains("[WARNING")
+                && !line.contains("[ERROR"),
+            "{line}"
+        );
+    }
+    // With A held low it reports the `!A` group of SINV, 1.44 nW, in watts.
+    let total = text
+        .lines()
+        .find(|line| line.starts_with("Total"))
+        .expect("a Total row");
+    let leakage: f64 = total
+        .split_whitespace()
+        .nth(3)
+        .expect("the leakage column")
+        .parse()
+        .unwrap();
+    eprintln!("OpenSTA leakage {leakage} W");
+    assert!((leakage - 1.44e-9).abs() <= 0.02 * 1.44e-9, "{leakage} W");
 }

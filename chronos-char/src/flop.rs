@@ -616,6 +616,8 @@ pub(crate) fn characterize(
                         delay_ps,
                         slew_ps,
                         charge_fc: 0.0,
+                        supply_fc: 0.0,
+                        rest_ps: [0.0; 2],
                     });
                 }
             }
@@ -817,6 +819,8 @@ pub(crate) fn characterize(
             caps,
             timings,
             constraints,
+            leakage: None,
+            powers: Vec::new(),
         },
     );
     Ok(())
