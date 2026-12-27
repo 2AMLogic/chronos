@@ -1482,13 +1482,10 @@ fn the_effective_capacitance_model_reads_a_drivers_tables_at_a_smaller_load() {
     lumped.wire_caps.insert("n".to_owned(), 4.0);
     let lumped = analyze(&netlist, &lumped).unwrap();
 
-    // Into the pi of 1 fF, 1 kilohm and 5 fF, the output of a driver of
-    // 0.8 ps/fF, the slope of a rising `INV` delay, crosses 20 % at
-    // 0.1980 ps, 50 % at 0.9326 ps and 80 % at 8.3767 ps: the effective
-    // capacitance is 1.68185 fF for the delay and 7.37459 fF for the
-    // transition, the latter above the 6 fF of the net. A falling one, of
-    // 0.6 ps/fF, crosses at 0.1445, 0.5879 and 5.9334 ps: 1.41365 fF and
-    // 6.95971 fF.
+    // In this 1 fF / 1 kΩ / 5 fF pi, the rising INV's 0.8 ps/fF
+    // slope gives Rd = 0.8 / ln 2 kΩ. Its 20%, 50% and 80% crossings
+    // are 0.3008, 2.0267 and 12.3186 ps. For the falling INV with slope
+    // 0.6 ps/fF they are 0.2163, 1.0791 and 9.1345 ps.
     for analysis in [Analysis::Min, Analysis::Max] {
         let to_b = path(&shielded, "b", analysis);
         let (driver, receiver, cell) = (
@@ -1501,8 +1498,8 @@ fn the_effective_capacitance_model_reads_a_drivers_tables_at_a_smaller_load() {
             Transition::Rise => (0.40, 0.8, 20.0),
         };
         let (delay_load, slew_load) = match driver.transition {
-            Transition::Fall => (1.4136534093, 6.9597138537),
-            Transition::Rise => (1.6818462272, 7.3745884007),
+            Transition::Fall => (1.7984401064, 7.4318650651),
+            Transition::Rise => (2.5333349096, 7.5111395724),
         };
         // The delay is the table at the effective capacitance for the delay,
         // and below what the whole net gives.
@@ -1599,7 +1596,7 @@ fn kinked(kink: f64) -> Library {
 fn a_table_whose_slope_jumps_with_the_load_leaves_the_net_at_its_total() {
     let constraints = combinational(&["a"], &["b"]);
     // Into the pi of 1 fF, 1 kilohm and 4 fF a driver of 0.2 ps/fF sees
-    // 1.0999 fF and one of 2 ps/fF sees 3.7160 fF.
+    // 1.1529 fF and one of 2 ps/fF sees 4.2263 fF.
     let spef = parasitics("*D_NET n 3\n*CONN\n*I u1:ZN O\n*I u2:A I\n*CAP\n1 u1:ZN 1\n2 u2:A 2\n*RES\n1 u1:ZN u2:A 1\n*END\n");
 
     // With the turn at 3 fF the 0.2 ps/fF a 5 fF load reads sees less than
@@ -1623,14 +1620,14 @@ fn a_table_whose_slope_jumps_with_the_load_leaves_the_net_at_its_total() {
         18.4,
     );
 
-    // With the turn at 3.8 fF both reads fall below it: the iteration
-    // settles where the slope is 2 ps/fF, at 3.7160 fF, and the delay is
-    // 12 + 2 * 3.7160 = 19.4320 ps.
-    let library = kinked(3.8);
+    // With the turn at 4.5 fF both reads fall below it: the iteration
+    // settles where the slope is 2 ps/fF, at 4.2263 fF, and the delay is
+    // 12 + 2 * 4.2263 = 20.4525 ps.
+    let library = kinked(4.5);
     let netlist = design(CHAIN, &library);
     let shielded = effective_capacitance(&library, &netlist, &constraints, &spef);
     let driver = point(path(&shielded, "b", Analysis::Max), "u1/ZN");
-    within(driver.delay, 12.0 + 2.0 * 3.716_023, 1e-5);
+    within(driver.delay, 12.0 + 2.0 * 4.226_274_497, 1e-5);
     assert_ne!(shielded.paths, elmore.paths);
 }
 
@@ -1648,7 +1645,7 @@ fn an_ideal_clock_states_its_cells_at_the_effective_load_and_changes_no_path() {
 
     // The buffer of the clock network is not timed, but its arc is stated:
     // into the pi of 0.9469 fF, 1.2043 kilohms and 5.0531 fF a driver of
-    // 0.6 ps/fF sees 1.2444 fF, so 20 + 0.6 * 1.2444 = 20.7466 ps, where the
+    // 0.6 ps/fF sees 1.4807 fF, so 20 + 0.6 * 1.4807 = 20.8884 ps, where the
     // lumped analysis states 23.6 ps.
     let buffer = &shielded.annotations.cells[0];
     assert_eq!(buffer.instance, 0);
@@ -1658,7 +1655,7 @@ fn an_ideal_clock_states_its_cells_at_the_effective_load_and_changes_no_path() {
     for delays in [&arc.rise, &arc.fall] {
         near(
             delays.max.unwrap(),
-            14.0 + 0.30 * 20.0 + 0.6 * 1.244_413_562_7,
+            14.0 + 0.30 * 20.0 + 0.6 * 1.480_665_280_1,
         );
         near(delays.min.unwrap(), delays.max.unwrap());
     }
@@ -1766,5 +1763,100 @@ fn the_slope_of_a_table_is_read_along_its_load_axis_whichever_axis_that_is() {
         near(point(ours, "u1/ZN").delay, point(theirs, "u1/ZN").delay);
         near(point(ours, "u1/ZN").slew, point(theirs, "u1/ZN").slew);
         near(ours.arrival, theirs.arrival);
+    }
+}
+
+/// A 1 kΩ step driver. Into a lumped C its 50% delay is C ln 2 and
+/// its 20–80% transition is C ln 4. A second axis repeats the load row.
+fn step_driver(load_only: bool) -> Library {
+    use chronos::liberty::{Table, Variable};
+    use chronos::nldm::{Table1d, Table2d};
+
+    let table = |slope: f64| {
+        let loads = vec![0.0, 10.0];
+        let row = vec![0.0, 10.0 * slope];
+        if load_only {
+            Table::One {
+                variable_1: Variable::TotalOutputNetCapacitance,
+                table: Table1d::new(loads, row).unwrap(),
+            }
+        } else {
+            Table::Two {
+                variable_1: Variable::InputNetTransition,
+                variable_2: Variable::TotalOutputNetCapacitance,
+                table: Table2d::new(vec![5.0, 50.0], loads, row.repeat(2)).unwrap(),
+            }
+        }
+    };
+    let mut library = stdcells();
+    let arc = &mut library.cells[0].pins[1].timing[0];
+    arc.cell_rise = Some(table(std::f64::consts::LN_2));
+    arc.cell_fall = arc.cell_rise.clone();
+    arc.rise_transition = Some(table(4.0_f64.ln()));
+    arc.fall_transition = arc.rise_transition.clone();
+    library
+}
+
+#[test]
+fn liberty_step_driver_reproduces_the_root_threshold_crossings() {
+    // The 2 fF pin plus 3 fF of wire are behind 0.8 kΩ, with no near
+    // capacitance. The root jumps to 0.8/1.8, then its remaining swing
+    // decays as exp(-t / 9 ps) / 1.8. The 20% crossing is immediate.
+    let section = parasitics(
+        "*D_NET n 3\n*CONN\n*I u1:ZN O\n*I u2:A I\n*CAP\n1 u2:A 3\n*RES\n1 u1:ZN u2:A 0.8\n*END\n",
+    );
+    let lib = step_driver(false);
+    let result = effective_capacitance(
+        &lib,
+        &design(CHAIN, &lib),
+        &combinational(&["a"], &["b"]),
+        &section,
+    );
+    let driver = point(path(&result, "b", Analysis::Max), "u1/ZN");
+    near(driver.delay, 9.0 * (2.0_f64 / 1.8).ln());
+    near(driver.slew, 9.0 * (5.0_f64 / 1.8).ln());
+}
+
+#[test]
+fn a_load_only_liberty_table_matches_repeated_slew_rows() {
+    let analyze = |load_only| {
+        let lib = step_driver(load_only);
+        effective_capacitance(
+            &lib,
+            &design(CHAIN, &lib),
+            &combinational(&["a"], &["b"]),
+            &parasitics(PI),
+        )
+    };
+    let (one, two) = (analyze(true), analyze(false));
+    for analysis in [Analysis::Min, Analysis::Max] {
+        let a = point(path(&one, "b", analysis), "u1/ZN");
+        let b = point(path(&two, "b", analysis), "u1/ZN");
+        near(a.delay, b.delay);
+        near(a.slew, b.slew);
+    }
+}
+
+#[test]
+fn pi_reduction_preserves_a_finite_resistance_at_extreme_capacitances() {
+    // The first two have a 1 ps time constant, but powers of the
+    // admittance coefficients overflow or underflow. In the last two even
+    // the unscaled third coefficient is outside the f64 range.
+    for (cap, kohms) in [
+        (1e105, 1e-105),
+        (1e-110, 1e110),
+        (1e140, 1e-40),
+        (1e-100, 1e-50),
+    ] {
+        let total = 2.0 * cap;
+        let spef = parasitics(&format!(
+            "*D_NET n {total:e}\n*CONN\n*I u1:ZN O\n*I u2:A I\n\
+             *CAP\n1 u1:ZN {cap:e}\n2 u2:A {cap:e}\n\
+             *RES\n1 u1:ZN u2:A {kohms:e}\n*END\n"
+        ));
+        let pi = spef.nets[0].driving_point_pi("u1:ZN", &[]).unwrap();
+        within(pi.ohms, kohms * 1000.0, 1e-12);
+        within(pi.near_ff, cap, 1e-12);
+        within(pi.far_ff, cap, 1e-12);
     }
 }

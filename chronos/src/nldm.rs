@@ -221,7 +221,7 @@ fn first_non_finite(values: &[f64]) -> Option<usize> {
 /// is still accepted: each term is halved before the subtractions, which keeps
 /// `t` finite for a finite `x` and exact at both endpoints. Segments of
 /// ordinary width use the formula above unchanged.
-fn bracket(axis: &[f64], x: f64) -> (usize, f64) {
+pub(crate) fn bracket(axis: &[f64], x: f64) -> (usize, f64) {
     let last = axis.len() - 2;
     let i = axis.partition_point(|&a| a < x).saturating_sub(1).min(last);
     let (lo, hi) = (axis[i], axis[i + 1]);

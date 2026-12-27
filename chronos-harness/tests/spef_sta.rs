@@ -99,12 +99,6 @@ fn points<'a>(path: &'a PathReport, pin: &'a str) -> impl Iterator<Item = &'a Pa
         .filter(move |point| point.pin == pin)
 }
 
-/// The points of the launch network of `path`, then those of its capture
-/// network.
-fn along(path: &PathReport) -> Vec<&PathPoint> {
-    path.points.iter().chain(&path.capture_points).collect()
-}
-
 /// The load in fF on the driver of each net of `rc_pipeline`, as its
 /// `README.md` derives it: the extracted capacitance, or the wire load of
 /// the `.sdc`, and the pins.
@@ -1447,14 +1441,14 @@ fn annotated(
 /// `README.md` derives them: the delay table at the effective capacitance
 /// for the delay and the transition table at that for the transition.
 const CEFF_DRIVERS: [(&str, Transition, f64, f64); 7] = [
-    ("ckbuf/Z", Transition::Rise, 20.6592, 18.1167),
-    ("ff1/Q", Transition::Rise, 31.2915, 19.01),
-    ("ff1/Q", Transition::Fall, 28.2915, 19.01),
-    ("u1/ZN", Transition::Rise, 27.8244, 16.7802),
-    ("u1/ZN", Transition::Fall, 20.8502, 16.3156),
+    ("ckbuf/Z", Transition::Rise, 20.8005, 18.6354),
+    ("ff1/Q", Transition::Rise, 31.6604, 19.6581),
+    ("ff1/Q", Transition::Fall, 28.6604, 19.6581),
+    ("u1/ZN", Transition::Rise, 28.1648, 17.1565),
+    ("u1/ZN", Transition::Fall, 21.0703, 16.9884),
     // `dout` has no SPEF block: `ff2/Q` reads its tables at the lumped 12 fF.
-    ("ff2/Q", Transition::Rise, 37.635, 19.6233),
-    ("ff2/Q", Transition::Fall, 34.635, 19.6233),
+    ("ff2/Q", Transition::Rise, 37.7906, 19.7271),
+    ("ff2/Q", Transition::Fall, 34.7906, 19.7271),
 ];
 
 #[test]
@@ -1520,12 +1514,12 @@ fn rc_pipeline_under_the_effective_capacitance_model_matches_its_hand_derivation
             assert!((buffer.cap_ff.unwrap() - 7.5).abs() <= TOLERANCE.ff);
             for (pin, transition, arrival) in [
                 ("clk", Transition::Rise, 0.0),
-                ("ckbuf/Z", Transition::Rise, 20.6592),
-                ("ff1/CK", Transition::Rise, 26.9092),
-                ("ff1/Q", Transition::Fall, 55.2008),
-                ("u1/A", Transition::Fall, 62.9508),
-                ("u1/ZN", Transition::Rise, 90.7751),
-                ("ff2/D", Transition::Rise, 98.2751),
+                ("ckbuf/Z", Transition::Rise, 20.8005),
+                ("ff1/CK", Transition::Rise, 27.0505),
+                ("ff1/Q", Transition::Fall, 55.7109),
+                ("u1/A", Transition::Fall, 63.4609),
+                ("u1/ZN", Transition::Rise, 91.6257),
+                ("ff2/D", Transition::Rise, 99.1257),
             ] {
                 let point = setup.points.iter().find(|point| point.pin == pin);
                 let point = point.unwrap_or_else(|| panic!("no point {pin}"));
@@ -1534,27 +1528,27 @@ fn rc_pipeline_under_the_effective_capacitance_model_matches_its_hand_derivation
             }
             let captured = setup.capture_points.last().ok_or("a capture network")?;
             assert_eq!(captured.pin, "ff2/CK");
-            near(captured.arrival_ps, 80.0 + 30.4092, "the capture edge");
+            near(captured.arrival_ps, 80.0 + 30.5505, "the capture edge");
 
             // Arrival, required time and slack of every endpoint.
             for (endpoint, analysis, arrival, required, slack) in [
-                ("dout", Analysis::Max, 68.0442, 75.0, 6.9558),
-                ("dout", Analysis::Min, 65.0442, -2.0, 67.0442),
-                ("tap", Analysis::Max, 69.9508, 75.0, 5.0492),
-                ("tap", Analysis::Min, 66.9508, -2.0, 68.9508),
-                ("ff1/D", Analysis::Max, 40.0, 93.9092, 53.9092),
-                ("ff1/D", Analysis::Min, 40.0, 31.9092, 8.0908),
-                ("ff2/D", Analysis::Max, 98.2751, 98.2142, -0.0609),
-                ("ff2/D", Analysis::Min, 94.301, 34.0408, 60.2602),
+                ("dout", Analysis::Max, 68.3411, 75.0, 6.6589),
+                ("dout", Analysis::Min, 65.3411, -2.0, 67.3411),
+                ("tap", Analysis::Max, 70.4609, 75.0, 4.5391),
+                ("tap", Analysis::Min, 67.4609, -2.0, 69.4609),
+                ("ff1/D", Analysis::Max, 40.0, 94.0505, 54.0505),
+                ("ff1/D", Analysis::Min, 40.0, 32.0505, 7.9495),
+                ("ff2/D", Analysis::Max, 99.1257, 98.2613, -0.8643),
+                ("ff2/D", Analysis::Min, 95.0311, 34.2493, 60.7818),
             ] {
                 let path = path(report, endpoint, analysis);
                 near(path.arrival_ps, arrival, endpoint);
                 near(path.required_ps, required, endpoint);
                 near(path.slack_ps, slack, endpoint);
             }
-            // ff2/D still fails setup, by a hair instead of 8.135 ps.
-            near(report.worst_negative_slack_ps, -0.0609, "WNS");
-            near(report.total_negative_slack_ps, -0.0609, "TNS");
+            // ff2/D is the only endpoint with negative slack.
+            near(report.worst_negative_slack_ps, -0.8643, "WNS");
+            near(report.total_negative_slack_ps, -0.8643, "TNS");
 
             // A back-annotation states the delay the forward sweep gave, for
             // the driver of the clock and for a data driver alike, on every
@@ -1641,77 +1635,52 @@ fn rc_pipeline_under_the_effective_capacitance_model_matches_its_hand_derivation
     Ok(())
 }
 
-/// Oracle `dmp_ceff_elmore`, the calculator the program uses when none is
-/// chosen (OpenSTA 3.1.0), less the effective-capacitance model, in ps.
-///
-/// The oracle switches `ckbuf/Z` after 23.2553 ps where the tables give
-/// 24.5 ps into the whole net; this model, whose source switches as a step,
-/// after 20.6592 ps. So the model is on the other side of the oracle from
-/// the Elmore model at every driver of an annotated net, and the oracle
-/// arrives 2.2867 to 8.511 ps after it. Its wires are the Elmore delays,
-/// 0.31 to 1.48 ps longer than the oracle's, and its slews at the five
-/// receivers are 1.44 to 6.44 ps below the oracle's, where the Elmore
-/// model's were 1.81 to 7.15 ps above them.
+/// OpenSTA 3.1.0 `dmp_ceff_elmore` minus the effective-capacitance model, in ps.
 const CEFF_RECORDED: [Recorded; 8] = [
-    ("dout", Analysis::Min, 2.9026, 0.0, 2.9026),
-    ("dout", Analysis::Max, 2.9026, 0.0, -2.9026),
-    ("ff1/D", Analysis::Min, 0.0, 2.2867, -2.2867),
-    ("ff1/D", Analysis::Max, 0.0, 2.2867, 2.2867),
-    ("ff2/D", Analysis::Min, 7.6119, 1.9141, 5.6978),
-    ("ff2/D", Analysis::Max, 8.511, 0.8128, -7.6982),
-    ("tap", Analysis::Min, 4.2843, 0.0, 4.2843),
-    ("tap", Analysis::Max, 4.2843, 0.0, -4.2843),
+    ("dout", Analysis::Min, 2.6057, 0.0, 2.6057),
+    ("dout", Analysis::Max, 2.6057, 0.0, -2.6057),
+    ("ff1/D", Analysis::Min, 0.0, 2.1454, -2.1454),
+    ("ff1/D", Analysis::Max, 0.0, 2.1454, 2.1454),
+    ("ff2/D", Analysis::Min, 6.8818, 1.7056, 5.1762),
+    ("ff2/D", Analysis::Max, 7.6604, 0.7657, -6.8948),
+    ("tap", Analysis::Min, 3.7742, 0.0, 3.7742),
+    ("tap", Analysis::Max, 3.7742, 0.0, -3.7742),
 ];
 
-/// Oracle `lumped_cap` less the effective-capacitance model, in ps: the
-/// cell delays the shielding takes out, the Elmore wire delays it leaves in,
-/// and nothing else.
+/// OpenSTA 3.1.0 `lumped_cap` minus the effective-capacitance model, in ps.
 const CEFF_AGAINST_LUMPED: [Recorded; 8] = [
-    ("dout", Analysis::Min, -6.0192, 0.0, -6.0192),
-    ("dout", Analysis::Max, -6.0192, 0.0, 6.0192),
-    ("ff1/D", Analysis::Min, 0.0, -2.4092, 2.4092),
-    ("ff1/D", Analysis::Max, 0.0, -2.4092, -2.4092),
-    ("ff2/D", Analysis::Min, -10.286, -5.9248, -4.3612),
-    ("ff2/D", Analysis::Max, -9.4301, -5.7542, 3.6759),
-    ("tap", Analysis::Min, -9.4258, 0.0, -9.4258),
-    ("tap", Analysis::Max, -9.4258, 0.0, 9.4258),
+    ("dout", Analysis::Min, -6.3161, 0.0, -6.3161),
+    ("dout", Analysis::Max, -6.3161, 0.0, 6.3161),
+    ("ff1/D", Analysis::Min, 0.0, -2.5505, 2.5505),
+    ("ff1/D", Analysis::Max, 0.0, -2.5505, -2.5505),
+    ("ff2/D", Analysis::Min, -11.0161, -6.1333, -4.8828),
+    ("ff2/D", Analysis::Max, -10.2807, -5.8013, 4.4793),
+    ("tap", Analysis::Min, -9.9359, 0.0, -9.9359),
+    ("tap", Analysis::Max, -9.9359, 0.0, 9.9359),
 ];
 
-/// Oracle `dmp_ceff_elmore` less the model at each pin of the latest and of
-/// the earliest path to `ff2/D`, launch network first and capture network
-/// last: the pin and its edge, then the differences in arrival, in the delay
-/// that produced the edge, and in the slew.
-type PinRecorded = (&'static str, Transition, f64, f64, f64);
-
-const CEFF_PINS_MAX: [PinRecorded; 12] = [
-    ("clk", Transition::Rise, 0.0, 0.0, 0.0),
-    ("ckbuf/A", Transition::Rise, 0.0, 0.0, 0.0),
-    ("ckbuf/Z", Transition::Rise, 2.5961, 2.5961, -0.333),
-    ("ff1/CK", Transition::Rise, 2.2867, -0.3094, 1.4388),
-    ("ff1/Q", Transition::Fall, 5.7678, 3.4813, -0.5206),
-    ("u1/A", Transition::Fall, 5.2356, -0.5322, 2.7009),
-    ("u1/ZN", Transition::Rise, 9.0556, 3.8199, 0.3913),
-    ("ff2/D", Transition::Rise, 8.511, -0.5447, 3.1532),
-    ("clk", Transition::Rise, 0.0, 0.0, 0.0),
-    ("ckbuf/A", Transition::Rise, 0.0, 0.0, 0.0),
-    ("ckbuf/Z", Transition::Rise, 2.5961, 2.5961, -0.333),
-    ("ff2/CK", Transition::Rise, 1.6011, -0.995, 4.3382),
-];
-
-const CEFF_PINS_MIN: [PinRecorded; 12] = [
-    ("clk", Transition::Rise, 0.0, 0.0, 0.0),
-    ("ckbuf/A", Transition::Rise, 0.0, 0.0, 0.0),
-    ("ckbuf/Z", Transition::Rise, 2.5961, 2.5961, -0.333),
-    ("ff1/CK", Transition::Rise, 2.2867, -0.3094, 1.4388),
-    ("ff1/Q", Transition::Rise, 5.7679, 3.4813, -0.5206),
-    ("u1/A", Transition::Rise, 5.2356, -0.5322, 2.7009),
-    ("u1/ZN", Transition::Fall, 8.1426, 2.9069, 0.675),
-    ("ff2/D", Transition::Fall, 7.6119, -0.5307, 3.1297),
-    ("clk", Transition::Rise, 0.0, 0.0, 0.0),
-    ("ckbuf/A", Transition::Rise, 0.0, 0.0, 0.0),
-    ("ckbuf/Z", Transition::Rise, 2.5961, 2.5961, -0.333),
-    ("ff2/CK", Transition::Rise, 1.6011, -0.995, 4.3382),
-];
+/// Signed arrival, incremental delay and slew differences in ps at a pin.
+/// The first triple is for `dmp_ceff_elmore`, the second for `lumped_cap`.
+/// Shared clock and data pins have the same deltas on each path using them.
+fn ceff_pin_deltas(pin: &str, edge: Transition) -> [[f64; 3]; 2] {
+    match (pin, edge) {
+        ("clk" | "ckbuf/A" | "din" | "ff1/D", Transition::Rise) => [[0.0; 3]; 2],
+        ("ckbuf/Z", Transition::Rise) => [[2.4548, 2.4548, -0.8517], [3.6995, 3.6995, -0.8854]],
+        ("ff1/CK", Transition::Rise) => [[2.1454, -0.3094, 0.9201], [-2.5505, -6.25, -0.8854]],
+        ("ff2/CK", Transition::Rise) => [[1.4598, -0.995, 3.8195], [-6.0505, -9.75, -0.8854]],
+        ("ff1/Q", Transition::Rise) => [[5.2578, 3.1124, -1.1687], [1.8141, 4.3646, -1.3581]],
+        ("ff1/Q", Transition::Fall) => [[5.2577, 3.1124, -1.1687], [1.8141, 4.3646, -1.3581]],
+        ("tap", _) => [[3.7742, -1.4836, 5.7913], [-9.9359, -11.75, -1.3581]],
+        ("u1/A", _) => [[4.7255, -0.5322, 2.0528], [-5.9359, -7.75, -1.3581]],
+        ("u1/ZN", Transition::Rise) => [[8.205, 3.4795, 0.015], [-2.7807, 3.1552, -0.9965]],
+        ("u1/ZN", Transition::Fall) => [[7.4125, 2.6868, 0.0022], [-3.5161, 2.4197, -0.8284]],
+        ("ff2/D", Transition::Rise) => [[7.6604, -0.5447, 2.7769], [-10.2807, -7.5, -0.9965]],
+        ("ff2/D", Transition::Fall) => [[6.8818, -0.5307, 2.4569], [-11.0161, -7.5, -0.8284]],
+        ("ff2/Q", _) => [[2.6057, 1.1459, 0.7639], [-6.3161, -0.2656, -0.1771]],
+        ("dout", _) => [[2.6057, 0.0, 0.7639], [-6.3161, 0.0, -0.1771]],
+        _ => panic!("no recorded differences for {pin} {edge}"),
+    }
+}
 
 #[test]
 fn the_effective_capacitance_model_differs_from_both_oracle_reports_by_the_recorded_amounts(
@@ -1719,10 +1688,13 @@ fn the_effective_capacitance_model_differs_from_both_oracle_reports_by_the_recor
     // Reproduce with `cargo test --locked -p chronos-harness --test spef_sta`.
     let (result, native) = rc_pipeline_with(sta::WireModel::EffectiveCapacitance)?;
     assert!(result.annotations.wires.len() >= 3);
-    for (calculator, recorded) in [
+    for (index, (calculator, recorded)) in [
         ("dmp_ceff_elmore", &CEFF_RECORDED),
         ("lumped_cap", &CEFF_AGAINST_LUMPED),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let oracle = oracle(calculator)?;
         let actual = differences(&native, &oracle);
         assert_eq!(actual.len(), recorded.len(), "{calculator}");
@@ -1735,62 +1707,42 @@ fn the_effective_capacitance_model_differs_from_both_oracle_reports_by_the_recor
             near(*required, r, &what);
             near(*slack, s, &what);
         }
-        // The same pins, on the same edges, with the same loads and fanouts:
-        // nothing keeps a pin-level comparison from being made.
-        for (ours, theirs) in native.paths.iter().zip(&oracle.paths) {
-            assert_eq!(ours.endpoint, theirs.endpoint, "{calculator}");
-            let what = format!("{calculator}: {}", ours.endpoint);
-            assert_eq!(
-                ours.points.len() + ours.capture_points.len(),
-                theirs.points.len() + theirs.capture_points.len(),
-                "{what}"
-            );
-            for (ours, theirs) in ours
-                .points
-                .iter()
-                .chain(&ours.capture_points)
-                .zip(theirs.points.iter().chain(&theirs.capture_points))
-            {
-                assert_eq!(
-                    (&ours.pin, ours.transition, ours.fanout),
-                    (&theirs.pin, theirs.transition, theirs.fanout),
-                    "{what}"
-                );
-                if let (Some(ours), Some(theirs)) = (ours.cap_ff, theirs.cap_ff) {
-                    assert!((ours - theirs).abs() <= TOLERANCE.ff);
+        assert_eq!(native.paths.len(), oracle.paths.len(), "{calculator}");
+        for ours in &native.paths {
+            let theirs = path(&oracle, &ours.endpoint, ours.analysis);
+            for (side, ours_pins, their_pins) in [
+                ("launch", &ours.points, &theirs.points),
+                ("capture", &ours.capture_points, &theirs.capture_points),
+            ] {
+                let what = format!("{calculator} {} {} {side}", ours.endpoint, ours.analysis);
+                assert_eq!(ours_pins.len(), their_pins.len(), "{what}");
+                for (point, reference) in ours_pins.iter().zip(their_pins) {
+                    assert_eq!(
+                        (&point.pin, point.transition, point.fanout),
+                        (&reference.pin, reference.transition, reference.fanout),
+                        "{what}"
+                    );
+                    let what = format!("{what} {} {}", point.pin, point.transition);
+                    match (point.cap_ff, reference.cap_ff) {
+                        (Some(a), Some(b)) => assert!((a - b).abs() <= TOLERANCE.ff, "{what}"),
+                        (a, b) => assert_eq!(a, b, "{what}"),
+                    }
+                    let [arrival, delay, slew] =
+                        ceff_pin_deltas(&point.pin, point.transition)[index];
+                    near(reference.arrival_ps - point.arrival_ps, arrival, &what);
+                    near(reference.delay_ps - point.delay_ps, delay, &what);
+                    near(
+                        reference.slew_ps.unwrap() - point.slew_ps.unwrap(),
+                        slew,
+                        &what,
+                    );
                 }
             }
         }
     }
 
-    // Pin by pin on both paths to the endpoint that fails setup.
-    let oracle = oracle("dmp_ceff_elmore")?;
-    for (analysis, recorded) in [
-        (Analysis::Max, &CEFF_PINS_MAX),
-        (Analysis::Min, &CEFF_PINS_MIN),
-    ] {
-        let ours = path(&native, "ff2/D", analysis);
-        let theirs = path(&oracle, "ff2/D", analysis);
-        let (ours_pins, theirs_pins) = (along(ours), along(theirs));
-        assert_eq!(
-            (ours_pins.len(), theirs_pins.len()),
-            (recorded.len(), recorded.len()),
-            "{analysis}"
-        );
-        for ((ours, theirs), &(pin, edge, arrival, delay, slew)) in
-            ours_pins.into_iter().zip(theirs_pins).zip(recorded.iter())
-        {
-            assert_eq!((ours.pin.as_str(), ours.transition), (pin, edge), "{pin}");
-            let what = format!("{analysis}: {pin} {edge}");
-            near(theirs.arrival_ps - ours.arrival_ps, arrival, &what);
-            near(theirs.delay_ps - ours.delay_ps, delay, &what);
-            near(theirs.slew_ps.unwrap() - ours.slew_ps.unwrap(), slew, &what);
-        }
-    }
-    near(oracle.worst_negative_slack_ps, -7.7591, "the oracle's WNS");
-
     // A data driver behind annotated resistance is timed differently from
-    // the total-load result: ff1/Q falls 4.7335 ps sooner.
+    // the total-load result: ff1/Q falls 4.3646 ps sooner.
     let (_, elmore) = rc_pipeline()?;
     let fall = |report: &TimingReport| {
         points(path(report, "ff2/D", Analysis::Max), "ff1/Q")
@@ -1798,6 +1750,6 @@ fn the_effective_capacitance_model_differs_from_both_oracle_reports_by_the_recor
             .unwrap()
             .delay_ps
     };
-    near(fall(&elmore) - fall(&native), 4.7335, "ff1/Q");
+    near(fall(&elmore) - fall(&native), 4.3646, "ff1/Q");
     Ok(())
 }

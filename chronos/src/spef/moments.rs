@@ -243,7 +243,7 @@ impl Net {
     ///
     /// The errors of [`Net::elmore_delays_from_ps`] with `driver` as the
     /// driver, and [`TreeError::MomentOverflow`] when a moment of the
-    /// admittance or a value of the model is not finite.
+    /// admittance or a positive parameter of the model cannot be represented.
     pub fn driving_point_pi(
         &self,
         driver: &str,

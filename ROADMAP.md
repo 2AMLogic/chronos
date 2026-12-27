@@ -123,8 +123,9 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    capacitance (#161). Each annotated net is reduced to the pi model of its
    driving-point admittance from three moments
    ([`Net::driving_point_pi`](chronos/src/spef/moments.rs), O'Brien and
-   Savarino), the driver is a step behind the slope of its delay table, and
-   the delay and transition tables are read at the lumped capacitances that
+   Savarino). A step drives this load through a resistance equal to the
+   50 % delay-table load slope divided by `ln 2`. The delay and transition
+   tables are read at the lumped capacitances that
    give the response's 50 % crossing and its 20–80 % transition, the latter
    able to exceed the total (Qian, Pullela and Pillage; Dartu, Menezes, Qian
    and Pillage)
@@ -133,9 +134,9 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    rounds; where the model gives no answer the net is timed at its total.
    The wires are the Elmore delays and the reported loads are the totals. A
    net without resistance is timed exactly as a lump. On `rc_pipeline`
-   `ckbuf/Z` switches after 20.6592 ps against 24.5 at the whole net, where
+   `ckbuf/Z` switches after 20.8005 ps against 24.5 at the whole net, where
    OpenSTA 3.1.0 with `dmp_ceff_elmore` has 23.2553; the model's arrivals are
-   up to 8.5110 ps from that report (4.2899 ps under Elmore), since a step
+   up to 7.6604 ps from that report (4.2899 ps under Elmore), since a step
    source shields more of a net than a driver switching slowly sees
    ([`fixtures/rc_pipeline/README.md`](fixtures/rc_pipeline/README.md#the-effective-capacitance-model)).
 

@@ -21,9 +21,9 @@
 //! doi:10.1109/TCAD.1985.1270130. OpenSTA is used as an external reference
 //! only ([`crate::sta`](super)).
 //!
-//! **The source is a step.** `Rd` is the slope of the delay table along its
-//! load axis, in ps per fF, which is kilohms: the resistance a Thévenin driver
-//! must have for its delay to rise with a lumped load as the table does
+//! **The source is a step.** Into one capacitance `C`, the 50 % delay is
+//! `Rd C ln 2`. Dividing the delay table’s local load slope in ps/fF by
+//! `ln 2` gives the Thévenin resistance `Rd` in kΩ that reproduces it
 //! (J. Bhasker and R. Chadha, *Static Timing Analysis for Nanometer Designs: A
 //! Practical Approach*, ch. 5 “Delay Calculation”, Springer, 2009,
 //! doi:10.1007/978-0-387-93820-2_5). Let `v(t)` be the response at the root of
@@ -114,8 +114,8 @@ impl Loads {
 
 /// The loads a driver with the net `pi` behind it is read at, between the
 /// thresholds `levels` of the library as fractions of the completed swing:
-/// the effective capacitances, with `resistance` the slope of the delay
-/// table in ps per fF at a load in fF, or the total capacitance where the
+/// the effective capacitances, with `resistance` the calibrated driver
+/// resistance in kΩ at a load in fF, or the total capacitance where the
 /// model fails.
 pub(super) fn loads(pi: &PiModel, levels: (f64, f64), resistance: impl Fn(f64) -> f64) -> Loads {
     converged(pi, levels, resistance).unwrap_or_else(|| Loads::lumped(pi.total_ff()))
@@ -260,8 +260,7 @@ mod tests {
         );
     }
 
-    /// The loads of a driver of `rd` ps/fF into the pi `c1`, `ohms`, `c2`,
-    /// with a delay table of one slope `rd`.
+    /// The loads of the pi `c1`, `ohms`, `c2` behind a constant `rd` in kΩ.
     fn behind(rd: f64, c1: f64, ohms: f64, c2: f64) -> Loads {
         loads(
             &PiModel {
@@ -376,7 +375,7 @@ mod tests {
         let loads = behind(0.8, 0.0, 500.0, 5.0);
         near(loads.delay_ff, 2.433_927_290_1, 1e-9, "the delay");
         near(loads.slew_ff, 6.587_296_530_5, 1e-9, "the transition");
-        // With a driver no stronger than the wire, the jump clears 50 %.
+        // With a driver resistance no greater than the wire resistance, the jump clears 50 %.
         let loads = behind(0.5, 0.0, 500.0, 5.0);
         assert_eq!(loads.delay_ff, 0.0);
     }
@@ -436,26 +435,27 @@ mod tests {
 
     #[test]
     fn a_table_whose_slope_jumps_with_the_load_is_followed_to_its_fixed_point() {
-        // A delay table of 0.2 ps/fF above 3 fF and 2 ps/fF below: the
-        // 5 fF net starts in the first range, whose weak driver sees little
-        // of the net, and the small load it sees is in the second range,
-        // whose strong driver sees nearly all of it; that load is above
-        // 3 fF again. Neither range holds its own answer.
+        // Above 3 fF the driver resistance is 0.2 kΩ and the step sees
+        // less than 3 fF. Below 3 fF the resistance is 2 kΩ and the step
+        // sees more than 3 fF, so successive reads alternate forever.
         let pi = PiModel {
             near_ff: 1.0,
             ohms: 1000.0,
             far_ff: 4.0,
         };
-        let weak = behind(0.2, 1.0, 1000.0, 4.0).delay_ff;
-        let strong = behind(2.0, 1.0, 1000.0, 4.0).delay_ff;
-        assert!(weak < 3.0 && strong > 3.0, "{weak} and {strong}");
+        let low_rd_load = behind(0.2, 1.0, 1000.0, 4.0).delay_ff;
+        let high_rd_load = behind(2.0, 1.0, 1000.0, 4.0).delay_ff;
+        assert!(
+            low_rd_load < 3.0 && high_rd_load > 3.0,
+            "{low_rd_load} and {high_rd_load}"
+        );
         assert_eq!(
             loads(&pi, LEVELS, |at| if at > 3.0 { 0.2 } else { 2.0 }),
             Loads::lumped(5.0),
             "the iteration does not converge and the net is timed at its total"
         );
         // A kink that does hold a fixed point is followed: below 3 fF the
-        // slope is 0.8 ps/fF, which sees 1.6538 fF, below 3 fF.
+        // driver resistance is 0.8 kΩ, which sees 1.6538 fF, below 3 fF.
         let loads = loads(&pi, LEVELS, |at| if at > 3.0 { 0.2 } else { 0.8 });
         assert_eq!(loads, behind(0.8, 1.0, 1000.0, 4.0));
     }

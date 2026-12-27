@@ -337,45 +337,47 @@ impl<'a> Tree<'a> {
         let overflow = || TreeError::MomentOverflow {
             node: self.names[self.order[0].node].into(),
         };
-        let (mut total, mut second, mut third) = (0.0, 0.0, 0.0);
-        for ((&cap, &m1), &sqrt_m2) in self.cap.iter().zip(&first).zip(&sqrt_second) {
-            total += cap;
-            second += cap * m1;
-            third += cap * sqrt_m2 * sqrt_m2;
-        }
-        if ![total, second, third].iter().all(|value| value.is_finite()) {
+        let total: f64 = self.cap.iter().sum();
+        if !total.is_finite() {
             return Err(overflow());
         }
-        let pi = if second == 0.0 || third == 0.0 {
-            PiModel {
+        // Measure time in units of the largest moment time in ps. For a
+        // single RC section both normalized moments at its far end are 1,
+        // even when multiplying its capacitance by its delay would overflow.
+        let time = first
+            .iter()
+            .chain(&sqrt_second)
+            .copied()
+            .fold(0.0, f64::max);
+        if time == 0.0 {
+            return Ok(PiModel {
                 near_ff: total,
                 ohms: 0.0,
                 far_ff: 0.0,
-            }
-        } else {
-            let far = second * second / third;
-            if far <= total {
-                PiModel {
-                    near_ff: total - far,
-                    ohms: 1e3 * third * third / (second * second * second),
-                    far_ff: far,
-                }
-            } else {
-                PiModel {
-                    near_ff: 0.0,
-                    ohms: 1e3 * second / (total * total),
-                    far_ff: total,
-                }
-            }
-        };
-        if [pi.near_ff, pi.ohms, pi.far_ff]
-            .iter()
-            .all(|value| value.is_finite())
-        {
-            Ok(pi)
-        } else {
-            Err(overflow())
+            });
         }
+        let (mut second, mut third) = (0.0, 0.0);
+        for ((&cap, m1), sqrt_m2) in self.cap.iter().zip(first).zip(sqrt_second) {
+            second += cap * (m1 / time);
+            let root = sqrt_m2 / time;
+            third += cap * root * root;
+        }
+        // First fit the time constant y3/y2, then Cfar = y2 / (R Cfar).
+        // Clamp Cfar to the total and recover R from y2 = R Cfar² in
+        // either case, without forming powers of the moments.
+        if second <= 0.0 || third <= 0.0 {
+            return Err(overflow());
+        }
+        let far = (second / (third / second)).min(total);
+        let ohms = (second / far) * (time * 1e3) / far;
+        if !(ohms.is_finite() && ohms > 0.0) {
+            return Err(overflow());
+        }
+        Ok(PiModel {
+            near_ff: total - far,
+            ohms,
+            far_ff: far,
+        })
     }
 }
 

@@ -55,7 +55,7 @@
 //!     is reduced to the pi model of its driving-point admittance
 //!     ([`Net::driving_point_pi`](crate::spef::Net::driving_point_pi)), and
 //!     the delay and the transition table of each arc are read at the lumped
-//!     capacitance a driver with the slope of the delay table would see of
+//!     capacitance a step driver fitted to the delay table would see of
 //!     it, found by iteration and below the total for the delay. A net
 //!     without resistance gives the total, exactly. A driver whose table
 //!     gives the model no answer, or an iteration that does not settle, is
@@ -2117,7 +2117,7 @@ pub(crate) struct Analyzer<'a, 'lib> {
     wires: Vec<Option<Wire>>,
     /// Under [`WireModel::EffectiveCapacitance`], the pi model of the
     /// admittance each annotated net bit with a driver presents at its
-    /// driver; `None` elsewhere and under the other models. By [`NetId`].
+    /// driver, indexed by [`NetId`]. Empty when there are no pi models.
     pi: Vec<Option<PiModel>>,
     /// Puts the slew of each edge on the 10–90 % thresholds and back.
     slews: SlewScale,
@@ -2272,7 +2272,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 wire[net.0] = cap;
             }
             self.wires = annotation.wires;
-            self.pi = vec![None; self.netlist.nets.len()];
+            if !annotation.pi.is_empty() {
+                self.pi.resize(self.netlist.nets.len(), None);
+            }
             for (net, pi) in annotation.pi {
                 self.pi[net.0] = Some(pi);
             }
@@ -3380,7 +3382,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             return ceff::Loads::lumped(total);
         };
         ceff::loads(pi, self.slews.levels(to), |load| {
-            load_slope(table, slew, load)
+            // At the 50% delay threshold, dt/dC = Rd ln 2.
+            load_slope(table, slew, load) / std::f64::consts::LN_2
         })
     }
 
@@ -4219,47 +4222,20 @@ fn eval(table: &Table, slew: f64, load: f64) -> f64 {
 /// the load `load`, in ps per fF: the slope of the interpolated table along
 /// the axis that is not the input transition, which is the load, as for
 /// [`eval`]. Between axis points it is the slope of the interpolated table,
-/// beyond them that of the nearest segment. A one-dimensional table has no
-/// slope here, whatever its axis holds.
+/// beyond them that of the nearest segment. A slew-only table has zero slope.
 fn load_slope(table: &Table, slew: f64, load: f64) -> f64 {
-    let Some(axis2) = table.axis2() else {
-        return 0.0;
-    };
-    let (axis1, values) = (table.axis1(), table.values());
-    let at = |row: usize, col: usize| values[row * axis2.len() + col];
-    let transition_first = table.variable_1() == Variable::InputNetTransition;
-    let (transition_axis, load_axis) = if transition_first {
-        (axis1, axis2)
-    } else {
-        (axis2, axis1)
-    };
-    let at_load = segment(load_axis, load).0;
-    let (at_transition, across) = segment(transition_axis, slew);
-    let width = load_axis[at_load + 1] - load_axis[at_load];
-    // The slope along the load axis in the two rows, or columns, of the
-    // transition points that bracket the transition, and its value between
-    // them.
-    let slope = |at_transition: usize| {
-        if transition_first {
-            (at(at_transition, at_load + 1) - at(at_transition, at_load)) / width
-        } else {
-            (at(at_load + 1, at_transition) - at(at_load, at_transition)) / width
+    let axis = match (table.variable_1(), table.axis2()) {
+        (Variable::InputNetTransition, Some(axis2))
+            if table.variable_2() == Some(Variable::TotalOutputNetCapacitance) =>
+        {
+            axis2
         }
+        (Variable::TotalOutputNetCapacitance, _) => table.axis1(),
+        _ => return 0.0,
     };
-    let (before, after) = (slope(at_transition), slope(at_transition + 1));
-    before + across * (after - before)
-}
-
-/// The segment of a strictly increasing `axis` that holds `x`: its index and
-/// the fraction of the way through it, beyond the axis as [`Table::eval`]
-/// extrapolates.
-fn segment(axis: &[f64], x: f64) -> (usize, f64) {
-    let last = axis.len() - 2;
-    let at = axis
-        .partition_point(|&point| point < x)
-        .saturating_sub(1)
-        .min(last);
-    (at, (x - axis[at]) / (axis[at + 1] - axis[at]))
+    let (i, _) = crate::nldm::bracket(axis, load);
+    let (lo, hi) = (axis[i], axis[i + 1]);
+    (eval(table, slew, hi) - eval(table, slew, lo)) / (hi - lo)
 }
 
 /// The capacitance in fF an input pin loads its net with: `capacitance`, or
