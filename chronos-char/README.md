@@ -3,7 +3,9 @@
 `chronos_char::characterize` turns a Liberty skeleton and a SPICE model of
 each cell into one Liberty library for a supply voltage and temperature.
 It measures input capacitance, combinational delay and output transition,
-and for flip-flops clock-to-output delay and slew and setup and hold times.
+and for flip-flops clock-to-output delay and slew, setup and hold times and,
+for a flip-flop with an asynchronous clear or preset pin, its recovery and
+removal times.
 Only this crate starts the simulator. The timing engine consumes the
 result through its existing Liberty reader.
 
@@ -21,8 +23,10 @@ The arguments are the skeleton, supply in V, temperature in °C, input
 slews in ps, loads in fF, and one or more SPICE files in inclusion order.
 Both axes need at least two finite, strictly increasing points. Slews must
 be positive. Loads can start at zero. For a flip-flop the slews are the
-clock slews of both tables and the data slews of the setup and hold tables.
-The library goes to stdout and, for every setup and hold table point, the
+clock slews of every table, the data slews of the setup and hold tables and
+the release slews of the recovery and removal tables.
+The library goes to stdout and, for every setup, hold, recovery and removal
+table point, the
 margin found and the number of simulator runs behind it go to stderr, so
 two runs write the same bytes to stdout.
 
@@ -104,8 +108,12 @@ one data input ([flops.lib](tests/data/flops.lib)). `clocked_on` names the
 clock, negated for a falling-edge flop (`CK'` or `!CK`), and `next_state`
 names the data. Every other pin is an output whose `function` is the state
 or its inverse (`IQ`, `IQN`, `!IQ`); each gets its own clock-to-output arc.
-Clear, preset, `clocked_on_also`, `power_down_function`, `latch` groups,
-further inputs and timing groups in the skeleton are refused.
+The cell may name one asynchronous pin in addition: a `clear` or a `preset`
+attribute naming it, negated when it asserts while low (`RN'` is an
+active-low clear, `P` an active-high preset). A `clear` holds the state at
+0 and a `preset` at 1. A cell with both, `clocked_on_also`,
+`power_down_function`, `latch` groups, further inputs and timing groups in
+the skeleton are refused.
 
 Every capture deck gives the clock an initializing edge, a return to its
 inactive level, and a measured edge. The data holds one level until the
@@ -149,6 +157,29 @@ measurement error, while a missing crossing is a failed capture. A setup trial l
 after the edge to satisfy hold. A hold trial has the data settled well
 before the edge to satisfy setup. Neither search reads the other's result.
 
+**Recovery and removal.** A clear or preset pin is held inactive for every
+capture above. Its own captures keep the data at the value opposite to the
+reset state and assert the pin from the start until it releases with the
+release slew: a margin before the measured edge in a recovery trial and
+after it in a removal trial. The reference of recovery releases it a
+settled margin before the edge and must capture; the reference of removal
+asserts it throughout and the output must hold the reset level, or
+characterization fails with a measurement error. Both checks are judged by
+the level alone, since a late capture relaxes towards the settled delay
+with no sharp bound: a recovery trial passes when the output ends within
+5 % of the supply at the rail of the data, so the edge still captured,
+however late, and a removal trial when it ends that close to the rail of
+the reset state, so the edge did not. Where the output resolves to a rail
+on either side of one release time, as in the cells here, the two values
+are opposites. The two groups sit on
+the reset pin with the clock as their related pin, `recovery_rising` or
+`recovery_falling` and `removal_rising` or `removal_falling` by
+`clocked_on`, and each states the table of the release edge alone: a
+`rise_constraint` for an active-low pin and a `fall_constraint` for an
+active-high one, over the clock slews in rows and the release slews in
+columns. The pin's capacitance is the charge of its release in the
+reference of recovery. The same `SetupHold` settings govern the search.
+
 **The search.** [`search::find`](src/search.rs) takes a closure from a
 margin to the verdict of its trial and knows nothing about circuits. It
 starts from a bracket of 0 to 32 ps, tries both ends, moves an end with
@@ -161,19 +192,20 @@ the upper end fails, or a resolution finer than floating-point margins can
 be split, is an error. The limit must stay below
 `settled_ps` so that, in a hold trial, the first data transition precedes
 the second. A bracket with no passing or no failing margin up to the limit
-is `Error::NoBracket`, which names the cell, data pin, check, data edge and
-both slews, and no library is written. `SetupHold::DEFAULT` is a bracket of
+is `Error::NoBracket`, which names the cell, the data or reset pin, the
+check, the data or release edge and both slews, and no library is written. `SetupHold::DEFAULT` is a bracket of
 0 to 32 ps, a limit of 250 ps, a resolution of 0.1 ps, a degradation of 5 %
 and a settled time of 500 ps.
 
 **The report.** `characterize_with_report` returns the library and a
-`Report` with one entry per setup and hold table point: the margin written
-and the number of simulator runs behind it, the settled reference plus the
-trials of the search.
+`Report` with one entry per setup, hold, recovery and removal table point:
+the margin written and the number of simulator runs behind it, the settled
+reference plus the trials of the search.
 
-Latches, recovery and removal, minimum pulse width, clear and preset arcs,
-scan cells, power tables, conditional timing groups, current-source models
-and a capsaicin backend are outside this implementation.
+Latches, minimum pulse width, the propagation arcs from a clear or preset
+pin to the outputs, a cell with both, scan cells, power tables, conditional
+timing groups, current-source models and a capsaicin backend are outside
+this implementation.
 
 ## Reproduce the comparisons
 
@@ -243,6 +275,36 @@ Platinum 8488C (x86-64 Linux):
 | DFFN | hold | rise / fall | 0 / 11 ps | 0 / 24 ps |
 
 Each point took 8 or 9 simulator runs.
+
+**Reset flip-flops.** The same parameters and the [reset
+flip-flops](tests/data/flops_reset.sp): `DFFRN` is `DFF` with an inverter
+and two transistors that clear its master and slave while `RN` is low, and
+`DFFNP` is `DFFN` with two transistors that preset it while `P` is high.
+The grid and settings are those of the flip-flops above. The stand-in tests
+([sequential_reset.rs](tests/sequential_reset.rs)) cover both polarities,
+both attributes and both clock edges without ngspice, with a capture that
+turns on at a known release time and is late for a while after, the search
+alone, the typed error naming the pin, references that do not hold, and
+refusal of both attributes together, of one naming anything but one pin of
+the cell, and of `clocked_on_also`. The [live
+test](tests/sequential_ngspice.rs) confirms every one of the 16 recovery
+and removal points with three hand-written decks at one resolution on
+either side of the reported margin, by the level alone, and reads both
+checks back with `chronos::sta` from a design using the library. The record
+for ngspice-47 on the same host:
+
+| Cell | Constraint | Release edge | 8 ps slews | 32 ps slews |
+|---|---|---|---:|---:|
+| DFFRN | recovery | rise | 46 ps | 58 ps |
+| DFFRN | removal | rise | −45 ps | −57 ps |
+| DFFNP | recovery | fall | −14 ps | −24 ps |
+| DFFNP | removal | fall | 15 ps | 25 ps |
+
+Each point took 8 to 11 simulator runs. `DFFNP` keeps sampling its data
+while the reset holds, so its release may follow the clock edge and still
+capture: a negative recovery time with a positive removal time. For cells
+without a clear or preset, the written library is byte for byte what it
+was before these tables were added.
 
 **Whole chain.** The [chain deck](tests/data/chain.cir) drives an inverter,
 a NAND2 with B held high, then another inverter with 8 fF on its output.

@@ -1,16 +1,18 @@
 //! Flip-flops built from ngspice's built-in MOS models with original
-//! parameters, characterized live. Each reported margin is confirmed by
-//! separate hand-written decks at one resolution on either side of it.
+//! parameters, characterized live, with and without an asynchronous reset.
+//! Each reported margin is confirmed by separate hand-written decks at one
+//! resolution on either side of it.
 
 mod common;
 
 use chronos::liberty::{parse, Library, Table, TimingArc, TimingType};
-use chronos::sta::Transition::{Fall, Rise};
+use chronos::sta::Transition::{self, Fall, Rise};
 use chronos_char::{
     characterize_with_report, Check, Corner, Error, Limits, Ngspice, SetupHold, Sweep,
 };
 use std::io::Write as _;
 use std::process::{Command, Stdio};
+use std::time::Instant;
 
 const SKELETON: &str = include_str!("data/flops.lib");
 const LATE: &str = r#"
@@ -25,6 +27,8 @@ library (late) {
   }
 }"#;
 const SOURCE: &str = ".include tests/data/models.sp\n.include tests/data/flops.sp";
+const RESET_SKELETON: &str = include_str!("data/flops_reset.lib");
+const RESET_SOURCE: &str = ".include tests/data/models.sp\n.include tests/data/flops_reset.sp";
 
 const SETTINGS: SetupHold = SetupHold {
     limits: Limits {
@@ -45,6 +49,43 @@ const SWEEP: Sweep = Sweep {
     loads_ff: &[2.0, 8.0],
     setup_hold: SETTINGS,
 };
+
+/// One flip-flop with an asynchronous reset: its cell, its reset pin and
+/// the rail the pin asserts, the clock edge that captures, the edge the pin
+/// releases on, the level of Q while the reset holds, and its instance in
+/// a hand-written deck.
+struct ResetFlop {
+    cell: &'static str,
+    pin: &'static str,
+    asserted: f64,
+    rising: bool,
+    release: Transition,
+    reset_q_high: bool,
+    instance: &'static str,
+}
+
+const RESET_FLOPS: [ResetFlop; 2] = [
+    // A rising-edge flip-flop with an active-low clear.
+    ResetFlop {
+        cell: "DFFRN",
+        pin: "RN",
+        asserted: 0.0,
+        rising: true,
+        release: Rise,
+        reset_q_high: false,
+        instance: "X ck d rst q v 0 DFFRN",
+    },
+    // A falling-edge flip-flop with an active-high preset.
+    ResetFlop {
+        cell: "DFFNP",
+        pin: "P",
+        asserted: 1.2,
+        rising: false,
+        release: Fall,
+        reset_q_high: true,
+        instance: "X d ck rst q qn v 0 DFFNP",
+    },
+];
 
 fn installed() -> bool {
     match Command::new("ngspice").arg("-v").output() {
@@ -88,10 +129,10 @@ fn value(table: &Option<Table>, x: f64, y: f64) -> f64 {
     table.eval(x, y)
 }
 
-fn check<'a>(lib: &'a Library, cell: &str, kind: TimingType) -> &'a TimingArc {
+fn check<'a>(lib: &'a Library, cell: &str, pin: &str, kind: TimingType) -> &'a TimingArc {
     lib.cell(cell)
         .unwrap()
-        .pin("D")
+        .pin(pin)
         .unwrap()
         .timing
         .iter()
@@ -224,6 +265,75 @@ fn passes(reading: &Reading, q_high: bool, settled_ps: f64) -> bool {
             .is_some_and(|d| d - settled_ps <= 0.05 * settled_ps.abs())
 }
 
+// A hand-written reset check on its own. The clock crosses at 100, 400 and
+// 700 ps as in `deck`; the data sits at the level opposite to the reset
+// state; the reset pin is asserted until it releases, a settled 200 ps
+// before the measured edge in the reference of recovery, a margin before it
+// in a recovery trial and after it in a removal trial.
+fn reset_deck(
+    flop: &ResetFlop,
+    recovery: bool,
+    margin: f64,
+    (clock_ramp, release_ramp): (f64, f64),
+) -> String {
+    let release_at = if recovery {
+        700.0 - margin
+    } else {
+        700.0 + margin
+    };
+    let edge = |at: f64, from: f64, to: f64, ramp: f64| {
+        format!("{}p {} {}p {}", at - ramp / 2.0, from, at + ramp / 2.0, to)
+    };
+    let (inactive, active) = if flop.rising { (0.0, 1.2) } else { (1.2, 0.0) };
+    let clock = [
+        edge(100.0, inactive, active, clock_ramp),
+        edge(400.0, active, inactive, clock_ramp),
+        edge(700.0, inactive, active, clock_ramp),
+    ]
+    .join(" ");
+    // The data at the opposite of the reset state; Q takes the edge to it.
+    let data = if flop.reset_q_high { 0.0 } else { 1.2 };
+    let output_edge = if flop.reset_q_high { "fall" } else { "rise" };
+    let clock_edge = if flop.rising { "rise" } else { "fall" };
+    let released = 1.2 - flop.asserted;
+    let end = 1000.0 + release_ramp + 300.0;
+    format!(
+        "\
+* hand-written reset check: {}, {}, margin {margin} ps
+.include models.sp
+.include flops_reset.sp
+.temp 25
+.options reltol=1e-5
+Vdd v 0 1.2
+Vck ck 0 PWL(0 {inactive} {clock})
+Vd d 0 {data}
+Vrst rst 0 PWL(0 {} {})
+{}
+Cload q 0 2f
+.tran 0.2p {end}p 0 0.2p
+.meas tran t_ck when v(ck)=0.6 {clock_edge}=2
+.meas tran t_q when v(q)=0.6 {output_edge}=1 from=450p
+.meas tran v_end find v(q) at={}p
+.end
+",
+        flop.cell,
+        if recovery { "recovery" } else { "removal" },
+        flop.asserted,
+        edge(release_at, flop.asserted, released, release_ramp),
+        flop.instance,
+        end - 0.1
+    )
+}
+
+// The criterion of the characterizer for the reset checks, restated for
+// the hand-written decks: the output ends at the rail given, within 5 % of
+// the supply. A recovery trial passes at the level of the data, however
+// late the capture, and a removal trial at the level of the reset state.
+fn ends_at(reading: &Reading, q_high: bool) -> bool {
+    let rail = if q_high { 1.2 } else { 0.0 };
+    (reading.final_v - rail).abs() <= 0.05 * 1.2
+}
+
 #[test]
 fn mos_flip_flops_capture_at_the_reported_margins() {
     if !installed() {
@@ -282,7 +392,7 @@ fn mos_flip_flops_capture_at_the_reported_margins() {
         let d = lib.cell(cell).unwrap().pin("D").unwrap();
         assert!(d.capacitance.is_some_and(|c| c > 0.0));
         for (kind, is_setup) in [(setup, true), (hold, false)] {
-            let group = check(&lib, cell, kind);
+            let group = check(&lib, cell, "D", kind);
             for (table, data_rises) in [
                 (&group.rise_constraint, true),
                 (&group.fall_constraint, false),
@@ -340,8 +450,9 @@ fn mos_flip_flops_capture_at_the_reported_margins() {
             (Check::Setup, false) => TimingType::SetupFalling,
             (Check::Hold, true) => TimingType::HoldRising,
             (Check::Hold, false) => TimingType::HoldFalling,
+            (Check::Recovery | Check::Removal, _) => panic!("no reset pin to check"),
         };
-        let group = check(&lib, &s.cell, kind);
+        let group = check(&lib, &s.cell, "D", kind);
         let table = if s.edge == Rise {
             &group.rise_constraint
         } else {
@@ -357,6 +468,172 @@ fn mos_flip_flops_capture_at_the_reported_margins() {
     // The engine reads the library and checks a two-flop pipeline with it.
     common::pipeline(&lib, "DFF", true);
     common::pipeline(&lib, "DFFN", false);
+}
+
+#[test]
+fn mos_flip_flops_recover_and_remove_at_the_reported_margins() {
+    if !installed() {
+        return;
+    }
+    let started = Instant::now();
+    let simulator = Ngspice {
+        step_ps: 0.2,
+        settle_ps: 150.0,
+        ..Ngspice::new(RESET_SOURCE)
+    };
+    let (text, report) = characterize_with_report(RESET_SKELETON, &SWEEP, &simulator).unwrap();
+    eprintln!(
+        "characterized DFFRN and DFFNP in {:.1} s",
+        started.elapsed().as_secs_f64()
+    );
+    let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
+    let resolution = SETTINGS.limits.resolution_ps;
+    for flop in &RESET_FLOPS {
+        let cell = lib.cell(flop.cell).unwrap();
+        let clocked = if flop.rising {
+            TimingType::RisingEdge
+        } else {
+            TimingType::FallingEdge
+        };
+        // Every input states a capacitance, Q its clock-to-output arc, and
+        // D its setup and hold checks, as for a flip-flop without a reset.
+        for pin in ["CK", "D", flop.pin] {
+            assert!(cell.pin(pin).unwrap().capacitance.is_some_and(|c| c > 0.0));
+        }
+        assert_eq!(cell.pin("Q").unwrap().timing[0].timing_type, Some(clocked));
+        let data_checks = match flop.rising {
+            true => [TimingType::SetupRising, TimingType::HoldRising],
+            false => [TimingType::SetupFalling, TimingType::HoldFalling],
+        };
+        for kind in data_checks {
+            let group = check(&lib, flop.cell, "D", kind);
+            assert_eq!(group.related_pin.as_deref(), Some("CK"));
+            for table in [&group.rise_constraint, &group.fall_constraint] {
+                for &clock_slew in SWEEP.slews_ps {
+                    for &data_slew in SWEEP.slews_ps {
+                        assert!(value(table, clock_slew, data_slew).is_finite());
+                    }
+                }
+            }
+        }
+        // The reset pin states a recovery and a removal check against the
+        // clock, each with the table of its release edge alone.
+        let reset_checks = match flop.rising {
+            true => [TimingType::RecoveryRising, TimingType::RemovalRising],
+            false => [TimingType::RecoveryFalling, TimingType::RemovalFalling],
+        };
+        for (kind, recovery) in [(reset_checks[0], true), (reset_checks[1], false)] {
+            let group = check(&lib, flop.cell, flop.pin, kind);
+            assert_eq!(group.related_pin.as_deref(), Some("CK"));
+            assert_eq!(
+                (
+                    group.rise_constraint.is_some(),
+                    group.fall_constraint.is_some()
+                ),
+                (flop.release == Rise, flop.release == Fall),
+                "{kind:?}"
+            );
+            let table = if flop.release == Rise {
+                &group.rise_constraint
+            } else {
+                &group.fall_constraint
+            };
+            for &clock_slew in SWEEP.slews_ps {
+                for &release_slew in SWEEP.slews_ps {
+                    let reported = value(table, clock_slew, release_slew);
+                    let stimulus = |margin: f64| {
+                        run(&reset_deck(
+                            flop,
+                            recovery,
+                            margin,
+                            (ramp(clock_slew), ramp(release_slew)),
+                        ))
+                    };
+                    let above = stimulus(reported + resolution);
+                    let below = stimulus(reported - resolution);
+                    let q_high = !flop.reset_q_high;
+                    let edge = if flop.release == Rise { "rise" } else { "fall" };
+                    if recovery {
+                        let settled = stimulus(200.0)
+                            .delay_ps
+                            .expect("the settled release captures");
+                        eprintln!(
+                            "{} recovery {edge}: {:.3} ps; settled {settled:.3} ps; +res delay {:?} final {:.3}; -res delay {:?} final {:.3}",
+                            flop.cell, reported, above.delay_ps, above.final_v, below.delay_ps, below.final_v
+                        );
+                        assert!(
+                            ends_at(&above, q_high),
+                            "{}: release at {reported} ps + resolution should capture: {:?}",
+                            flop.cell,
+                            above
+                        );
+                        assert!(
+                            !ends_at(&below, q_high),
+                            "{}: release at {reported} ps - resolution should not capture: {:?}",
+                            flop.cell,
+                            below
+                        );
+                    } else {
+                        eprintln!(
+                            "{} removal {edge}: {:.3} ps; +res delay {:?} final {:.3}; -res delay {:?} final {:.3}",
+                            flop.cell, reported, above.delay_ps, above.final_v, below.delay_ps, below.final_v
+                        );
+                        assert!(
+                            ends_at(&above, !q_high),
+                            "{}: release at {reported} ps + resolution should keep the reset: {:?}",
+                            flop.cell,
+                            above
+                        );
+                        assert!(
+                            !ends_at(&below, !q_high),
+                            "{}: release at {reported} ps - resolution should capture: {:?}",
+                            flop.cell,
+                            below
+                        );
+                    }
+                }
+            }
+        }
+        // The engine reads the library and reports both checks on it.
+        common::reset_checks(&lib, flop.cell, flop.pin, flop.rising, flop.release);
+    }
+    // Every table point reports its runs, and its margin is the one written:
+    // per cell, setup and hold over two data edges and recovery and removal
+    // over the one release edge, at every pair of slews.
+    let points = SWEEP.slews_ps.len() * SWEEP.slews_ps.len();
+    assert_eq!(report.searches.len(), RESET_FLOPS.len() * 6 * points);
+    for s in &report.searches {
+        let flop = RESET_FLOPS.iter().find(|f| f.cell == s.cell).unwrap();
+        let kind = match (s.check, flop.rising) {
+            (Check::Setup, true) => TimingType::SetupRising,
+            (Check::Setup, false) => TimingType::SetupFalling,
+            (Check::Hold, true) => TimingType::HoldRising,
+            (Check::Hold, false) => TimingType::HoldFalling,
+            (Check::Recovery, true) => TimingType::RecoveryRising,
+            (Check::Recovery, false) => TimingType::RecoveryFalling,
+            (Check::Removal, true) => TimingType::RemovalRising,
+            (Check::Removal, false) => TimingType::RemovalFalling,
+        };
+        match s.check {
+            Check::Recovery | Check::Removal => {
+                assert_eq!(s.pin, flop.pin, "{s:?}");
+                assert_eq!(s.edge, flop.release, "{s:?}");
+            }
+            Check::Setup | Check::Hold => assert_eq!(s.pin, "D"),
+        }
+        let group = check(&lib, &s.cell, &s.pin, kind);
+        let table = if s.edge == Rise {
+            &group.rise_constraint
+        } else {
+            &group.fall_constraint
+        };
+        assert_eq!(s.margin_ps, value(table, s.clock_slew_ps, s.data_slew_ps));
+        assert!((3..=24).contains(&s.runs), "{s:?}");
+        eprintln!(
+            "{}/{} {} {}: {:.3} ps in {} runs",
+            s.cell, s.pin, s.check, s.edge, s.margin_ps, s.runs
+        );
+    }
 }
 
 // A heavy load leaves the output still climbing when a run ends. A hold trial
