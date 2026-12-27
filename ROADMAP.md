@@ -155,6 +155,21 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    source shields more of a net than a driver switching slowly sees
    ([`fixtures/rc_pipeline/README.md`](fixtures/rc_pipeline/README.md#the-effective-capacitance-model)).
 
+   `WireModel::EffectiveCapacitanceRamp` puts the cell's own transition in
+   place of that step (#171). The source is a ramp behind the same `Rd`,
+   whose start and duration are fitted to the delay and the transition table
+   at the effective loads and solved with them to a bounded fixed point, as
+   Dartu, Menezes, Qian and Pillage model the driver. On `rc_pipeline`
+   `ckbuf/Z` switches after 23.4304 ps, and the model's arrivals are within
+   1.8438 ps of the default report of OpenSTA 3.1.0, the worst slack 0.83 ps
+   from it. ngspice-47 measures each fitted source at the root of the tree
+   it drives within 0.07 % of the model's delay and 0.58 % of its slew.
+   Elmore stays the default: the step model is still nearer in arrival
+   (1.1927 ps), Elmore in slack (0.3759 ps) and on the pessimistic side,
+   and the fitted model keeps Elmore's wires and slews, which are what
+   remains between it and the oracle
+   ([`fixtures/rc_pipeline/README.md`](fixtures/rc_pipeline/README.md#the-effective-capacitance-model-behind-the-cells-own-ramp)).
+
    `chronos::sdf` writes the delays and the checks of an analysis as an SDF 3.0
    file (#104). The analysis returns them as `TimingResult::annotations` in
    [`chronos/src/sta.rs`](chronos/src/sta.rs), which state every arc delay,
@@ -214,28 +229,31 @@ Also true on `main`:
   `rc_pipeline` against OpenSTA and against ngspice driven by the driver's
   ramp (#103), the ramp wire model against both and on a trunk-dominated
   tree (#114), and the effective-capacitance model against both captured
-  calculators of `rc_pipeline` (#161). The [characterizer comparisons](chronos-char/README.md#reproduce-the-comparisons)
+  calculators of `rc_pipeline` (#161), and its fitted source against the
+  same reports and against ngspice at the root of each tree (#171). The
+  [characterizer comparisons](chronos-char/README.md#reproduce-the-comparisons)
   cover the circuits and corner recorded there (#116)
   ([`CLAUDE.md`](CLAUDE.md), "No unmeasured performance claims").
 
 ## Now
 
 The four timing exceptions of plan step 4 are implemented, and so is the
-effective capacitance of plan step 5 (#161). The `clear` and `preset` arcs
-of plan step 3 are timed (#172); what remains there is to characterize them
-(plan step 6) and to let the black-box model extract a register that has
-one. What remains of step 5 is to weigh the default wire model again with
-it.
+effective capacitance of plan step 5 (#161), with the cell's own transition
+in its driver (#171). The default wire model has been weighed against it
+and stays Elmore. The `clear` and `preset` arcs of plan step 3 are timed
+(#172); what remains there is to characterize them (plan step 6) and to
+let the black-box model extract a register that has one.
 
 ## Next
 
 The rest of plan step 5, each with a differential comparison:
 
-- Weigh the default wire model again with the effective capacitance in
-  hand (#161). On `rc_pipeline` the effective-capacitance model is farther
-  from the default OpenSTA calculator in arrival than the Elmore model,
-  because its source switches as a step: a driver with the transition of the
-  cell, as Dartu et al. model it, is the refinement to make before the choice.
+- Time the wire behind the fitted driver with the ramp model. Each is the
+  nearest to the default calculator of OpenSTA in its place on `rc_pipeline`:
+  the fitted source at the driver, the ramp-driven wire at the receivers
+  (#114), where the effective-capacitance model keeps Elmore's wires and
+  slews. A model with both, and the default weighed once more against it
+  (#161, #171), is the refinement to make.
 
 ## Later
 

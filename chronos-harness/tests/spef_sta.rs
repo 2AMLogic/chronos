@@ -6,7 +6,9 @@
 //! derivation is the golden report, once under the two-moment wire model,
 //! which degrades the slew along a wire, and once under the
 //! effective-capacitance model, which loads each driver with less than its
-//! whole net. The fixtures that state `set_load` wire loads are analyzed once
+//! whole net, and once under the effective-capacitance model with the
+//! source of each driver fitted to its own tables, a ramp in place of the
+//! step. The fixtures that state `set_load` wire loads are analyzed once
 //! more with those loads turned into a SPEF file whose resistances are all
 //! zero, which must change nothing.
 //!
@@ -16,7 +18,9 @@
 //! to make them: each test below states how far apart they are and why.
 //! The wires under the two-moment model and under the ramp model are also
 //! simulated by ngspice, each driven by a ramp of the slew its driver has in
-//! that analysis; those tests skip when ngspice is not installed.
+//! that analysis, and so is the fitted source of each driver of the
+//! effective-capacitance model with the ramp, into the tree it drives; those
+//! tests skip when ngspice is not installed.
 
 use std::error::Error;
 use std::fmt::Write as _;
@@ -318,25 +322,30 @@ fn a_spef_of_zero_resistances_equals_the_wire_loads_of_a_lumped_fixture() -> R<(
             let differences = compare(&report, &golden(fixture)?, TOLERANCE);
             assert!(differences.is_empty(), "{}: {differences}", fixture.name);
 
-            // The effective-capacitance model reads its tables at the total
-            // capacitance of a net without resistance, so it changes nothing
+            // The effective-capacitance models read their tables at the total
+            // capacitance of a net without resistance, so they change nothing
             // either, the back-annotation included.
-            let options = sta::AnalysisOptions {
-                wire_model: sta::WireModel::EffectiveCapacitance,
-                slew_thresholds: library.slew_thresholds,
-                ..sta::AnalysisOptions::default()
-            };
-            let shielded =
-                sta::analyze_with_options(netlist, &extracted, Some(&parasitics), &options)?;
-            assert_eq!(shielded.paths, lumped.paths, "{}", fixture.name);
-            assert_eq!(
-                shielded.annotations.cells, lumped.annotations.cells,
-                "{}",
-                fixture.name
-            );
-            let report = TimingReport::from_sta(&netlist.module, &extracted, &shielded);
-            let differences = compare(&report, &golden(fixture)?, TOLERANCE);
-            assert!(differences.is_empty(), "{}: {differences}", fixture.name);
+            for wire_model in [
+                sta::WireModel::EffectiveCapacitance,
+                sta::WireModel::EffectiveCapacitanceRamp,
+            ] {
+                let options = sta::AnalysisOptions {
+                    wire_model,
+                    slew_thresholds: library.slew_thresholds,
+                    ..sta::AnalysisOptions::default()
+                };
+                let shielded =
+                    sta::analyze_with_options(netlist, &extracted, Some(&parasitics), &options)?;
+                assert_eq!(shielded.paths, lumped.paths, "{}", fixture.name);
+                assert_eq!(
+                    shielded.annotations.cells, lumped.annotations.cells,
+                    "{}",
+                    fixture.name
+                );
+                let report = TimingReport::from_sta(&netlist.module, &extracted, &shielded);
+                let differences = compare(&report, &golden(fixture)?, TOLERANCE);
+                assert!(differences.is_empty(), "{}: {differences}", fixture.name);
+            }
             Ok(())
         })?;
     }
@@ -905,24 +914,17 @@ fn node(name: &str) -> String {
         .collect()
 }
 
-/// The net `net` of `rc_pipeline` as an ngspice deck: its resistors in
-/// kilohms and its capacitors in femtofarads, a coupling capacitor grounded
-/// at its full value on whichever terminal belongs to the net, as the
-/// analysis grounds it, and at their nodes the capacitance of each library
-/// pin and the pin load of each port. The driver becomes an ideal source
-/// that ramps from 0 to 1 V in the time a linear edge of `driver_slew` ps
-/// between 20 % and 80 % takes. The simulation runs for the ramp and five
-/// times the sum of the resistances times the sum of the capacitances, in
-/// 20,000 steps. `.meas` records `d_<load>`, the time from the 50 % crossing
-/// at the source to that at the load, and `s_<load>`, the time between the
-/// 20 % and 80 % crossings at the load, for each name in `loads`.
-fn ramp_deck(
+/// The resistors in kilohms, the capacitors in femtofarads and their sums
+/// of the net `net` of `rc_pipeline`: a coupling capacitor grounded at its
+/// full value on whichever terminal belongs to the net, as the analysis
+/// grounds it, and at their nodes the capacitance of each library pin and
+/// the pin load of each port. The driver's node is named `root` in the deck.
+fn elements(
     net: &spef::Net,
     netlist: &Netlist<'_>,
     constraints: &TimingConstraints,
-    driver_slew: f64,
-    loads: &[&str],
-) -> String {
+    root: &str,
+) -> (String, String, f64, f64) {
     let driver = net
         .connections
         .iter()
@@ -951,7 +953,7 @@ fn ramp_deck(
     for (index, resistor) in net.resistors.iter().enumerate() {
         let end = |at: &str| {
             if at == driver {
-                "src".to_owned()
+                root.to_owned()
             } else {
                 node(at)
             }
@@ -1013,7 +1015,26 @@ fn ramp_deck(
         writeln!(capacitors, "C{index} {at} 0 {cap_ff}f").unwrap();
     }
     let capacitance = caps.iter().map(|&(_, cap_ff)| cap_ff).sum::<f64>();
+    (resistors, capacitors, resistance, capacitance)
+}
 
+/// The net `net` of `rc_pipeline` as an ngspice deck: the elements of
+/// [`elements`], with the driver an ideal source that ramps from 0 to 1 V
+/// in the time a linear edge of `driver_slew` ps between 20 % and 80 %
+/// takes. The simulation runs for the ramp and five times the sum of the
+/// resistances times the sum of the capacitances, in 20,000 steps. `.meas`
+/// records `d_<load>`, the time from the 50 % crossing at the source to
+/// that at the load, and `s_<load>`, the time between the 20 % and 80 %
+/// crossings at the load, for each name in `loads`.
+fn ramp_deck(
+    net: &spef::Net,
+    netlist: &Netlist<'_>,
+    constraints: &TimingConstraints,
+    driver_slew: f64,
+    loads: &[&str],
+) -> String {
+    let (resistors, capacitors, resistance, capacitance) =
+        elements(net, netlist, constraints, "src");
     let ramp = (driver_slew / 0.6 * 1e4).round() / 1e4;
     let stop = (ramp + 5.0 * resistance * capacitance)
         .mul_add(1e4, 0.0)
@@ -1034,6 +1055,54 @@ fn ramp_deck(
         )
         .unwrap();
     }
+    deck.push_str(".end\n");
+    deck
+}
+
+/// The fitted source of a driver of `rc_pipeline` behind the net it drives,
+/// as an ngspice deck: the elements of [`elements`] behind their root, and
+/// the source of [`Fitted`] before it, a resistance `ohms` in series with a
+/// ramp from 0 to 1 V that starts at `start` ps and takes `ramp` ps. The
+/// simulation runs for the end of the ramp and five times the sum of the
+/// resistances, the driver's included, times the sum of the capacitances, in
+/// 20,000 steps. `.meas` records `t_root`, the absolute time of the 50 %
+/// crossing at the root, and `s_root`, the time between its 20 % and 80 %
+/// crossings; the first is what the model states as the driver's delay, since
+/// the fit puts that crossing at the tabulated delay from the moment the arc
+/// is launched.
+fn fitted_deck(
+    net: &spef::Net,
+    netlist: &Netlist<'_>,
+    constraints: &TimingConstraints,
+    fitted: Fitted,
+) -> String {
+    let (resistors, capacitors, resistance, capacitance) =
+        elements(net, netlist, constraints, "root");
+    let end = (fitted.start + fitted.ramp).mul_add(1e4, 0.0).round() / 1e4;
+    let stop = (end + 5.0 * (resistance + fitted.ohms) * capacitance)
+        .mul_add(1e4, 0.0)
+        .round()
+        / 1e4;
+    let mut deck = format!(
+        "* rc_pipeline, net {}: a ramp of {:.4} ps from {:.4} ps behind {:.4} kΩ\n\
+         Vsrc src 0 PWL(0 0 {:.4}p 0 {:.4}p 1 {stop}p 1)\n\
+         Rd src root {}k\n{resistors}{capacitors}",
+        net.name,
+        fitted.ramp,
+        fitted.start,
+        fitted.ohms,
+        (fitted.start * 1e4).round() / 1e4,
+        end,
+        (fitted.ohms * 1e4).round() / 1e4,
+    );
+    deck.push_str(".option reltol=1e-6 abstol=1e-20 vntol=1e-10 chgtol=1e-26\n");
+    writeln!(deck, ".tran {:.6}p {stop}p", stop / 20_000.0).unwrap();
+    writeln!(
+        deck,
+        ".meas tran t_root WHEN v(root) = 0.5 RISE=1\n\
+         .meas tran s_root TRIG v(root) VAL=0.2 RISE=1 TARG v(root) VAL=0.8 RISE=1"
+    )
+    .unwrap();
     deck.push_str(".end\n");
     deck
 }
@@ -1728,5 +1797,487 @@ fn the_effective_capacitance_model_differs_from_both_oracle_reports_by_the_recor
             .delay_ps
     };
     near(fall(&elmore) - fall(&native), 4.3646, "ff1/Q");
+    Ok(())
+}
+
+/// The source fitted to a driver of `rc_pipeline` under
+/// [`sta::WireModel::EffectiveCapacitanceRamp`], as its `README.md` derives
+/// it: the ramp's start and duration in ps and the resistance in kΩ it sits
+/// behind.
+#[derive(Debug, Clone, Copy)]
+struct Fitted {
+    start: f64,
+    ramp: f64,
+    ohms: f64,
+}
+
+/// The cell delay and the slew at the output of each driver of an annotated
+/// net of `rc_pipeline` under the effective-capacitance model with the
+/// fitted ramp, in ps, as its `README.md` derives them: the tables read at
+/// the delay load and at the transition load in fF, and the fitted source.
+const FITTED: [(&str, Transition, f64, f64, f64, f64, Fitted); 5] = [
+    (
+        "ckbuf/Z",
+        Transition::Rise,
+        23.4304,
+        18.9617,
+        5.7173,
+        9.9234,
+        Fitted {
+            start: 4.9104,
+            ramp: 27.3765,
+            ohms: 0.8656,
+        },
+    ),
+    (
+        "ff1/Q",
+        Transition::Rise,
+        34.6485,
+        20.1955,
+        6.5999,
+        12.8063,
+        Fitted {
+            start: 16.5559,
+            ramp: 25.2406,
+            ohms: 0.8656,
+        },
+    ),
+    (
+        "ff1/Q",
+        Transition::Fall,
+        31.6485,
+        20.1955,
+        6.5999,
+        12.8063,
+        Fitted {
+            start: 13.5559,
+            ramp: 25.2406,
+            ohms: 0.8656,
+        },
+    ),
+    (
+        "u1/ZN",
+        Transition::Rise,
+        31.1692,
+        17.4396,
+        3.8637,
+        6.8011,
+        Fitted {
+            start: 14.1792,
+            ramp: 25.2589,
+            ohms: 1.1542,
+        },
+    ),
+    (
+        "u1/ZN",
+        Transition::Fall,
+        23.4874,
+        18.2967,
+        4.0480,
+        8.5152,
+        Fitted {
+            start: 6.1673,
+            ramp: 27.6823,
+            ohms: 0.8656,
+        },
+    ),
+];
+
+#[test]
+fn rc_pipeline_under_the_fitted_effective_capacitance_model_matches_its_hand_derivation() -> R<()> {
+    rc_pipeline_netlist(
+        sta::WireModel::EffectiveCapacitanceRamp,
+        |netlist, result, report| -> R<()> {
+            report.validate()?;
+            assert_eq!(result.paths.len(), 8, "one path per endpoint and analysis");
+
+            // The loads are the totals and the wires the Elmore delays, as
+            // under the step source: the fit changes what the tables of a
+            // driver are read at, nothing else.
+            let mut met = std::collections::BTreeSet::new();
+            for path in &report.paths {
+                for (pin, load) in LOADS {
+                    for point in points(path, pin) {
+                        let cap = point.cap_ff.expect("a driver states its load");
+                        assert!((cap - load).abs() <= TOLERANCE.ff, "{pin}: {cap} fF");
+                        met.insert(pin);
+                    }
+                }
+                for (pin, delay) in WIRE_DELAYS {
+                    for point in points(path, pin) {
+                        near(point.delay_ps, delay, pin);
+                        met.insert(pin);
+                    }
+                }
+                for points in [&path.points, &path.capture_points] {
+                    for pair in points.windows(2) {
+                        let (driver, receiver) = (&pair[0], &pair[1]);
+                        if receiver.cap_ff.is_none() {
+                            assert_eq!(receiver.slew_ps, driver.slew_ps, "{}", receiver.pin);
+                        }
+                    }
+                }
+            }
+            assert_eq!(met.len(), LOADS.len() + WIRE_DELAYS.len(), "{met:?}");
+
+            // Every driver behind an annotated net, on every edge a path
+            // times it on, is read at the fitted loads: its delay and slew
+            // are the tables at them, and the fit converged to a ramp.
+            let mut driven = Vec::new();
+            for path in &report.paths {
+                for (pin, edge, delay, slew, _, _, fitted) in FITTED {
+                    for point in points(path, pin) {
+                        if point.transition == edge {
+                            near(point.delay_ps, delay, pin);
+                            near(point.slew_ps.unwrap(), slew, pin);
+                            assert!(fitted.ramp > 20.0, "{pin}: a ramp, not a step");
+                            if !driven.contains(&(pin, edge)) {
+                                driven.push((pin, edge));
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(driven.len(), FITTED.len(), "{driven:?}");
+
+            // The clock buffer switches between the step source and the
+            // whole net as a lump, nearer the table at the total: the
+            // driver's own transition lets it see more of the net than a
+            // step does, and less than a lump.
+            let setup = path(report, "ff2/D", Analysis::Max);
+            let buffer = points(setup, "ckbuf/Z").next().unwrap();
+            assert!(
+                buffer.delay_ps > 20.8005 && buffer.delay_ps < 24.5,
+                "{}",
+                buffer.delay_ps
+            );
+            for (pin, transition, arrival) in [
+                ("clk", Transition::Rise, 0.0),
+                ("ckbuf/Z", Transition::Rise, 23.4304),
+                ("ff1/CK", Transition::Rise, 29.6804),
+                ("ff1/Q", Transition::Fall, 61.3289),
+                ("u1/A", Transition::Fall, 69.0789),
+                ("u1/ZN", Transition::Rise, 100.2481),
+                ("ff2/D", Transition::Rise, 107.7481),
+            ] {
+                let point = setup.points.iter().find(|point| point.pin == pin);
+                let point = point.unwrap_or_else(|| panic!("no point {pin}"));
+                assert_eq!(point.transition, transition, "{pin}");
+                near(point.arrival_ps, arrival, pin);
+            }
+            let captured = setup.capture_points.last().ok_or("a capture network")?;
+            assert_eq!(captured.pin, "ff2/CK");
+            near(captured.arrival_ps, 80.0 + 33.1804, "the capture edge");
+
+            // Arrival, required time and slack of every endpoint.
+            for (endpoint, analysis, arrival, required, slack) in [
+                ("dout", Analysis::Max, 71.0689, 75.0, 3.9311),
+                ("dout", Analysis::Min, 68.0689, -2.0, 70.0689),
+                ("tap", Analysis::Max, 76.0789, 75.0, -1.0789),
+                ("tap", Analysis::Min, 73.0789, -2.0, 75.0789),
+                ("ff1/D", Analysis::Max, 40.0, 96.6804, 56.6804),
+                ("ff1/D", Analysis::Min, 40.0, 34.6804, 5.3196),
+                ("ff2/D", Analysis::Max, 107.7481, 100.8205, -6.9276),
+                ("ff2/D", Analysis::Min, 103.0663, 37.0101, 66.0563),
+            ] {
+                let path = path(report, endpoint, analysis);
+                near(path.arrival_ps, arrival, endpoint);
+                near(path.required_ps, required, endpoint);
+                near(path.slack_ps, slack, endpoint);
+            }
+            near(report.worst_negative_slack_ps, -6.9276, "WNS");
+            near(report.total_negative_slack_ps, -8.0065, "TNS");
+
+            // A back-annotation states the delay the forward sweep gave, on
+            // both edges of the inverter, which fits a source per edge.
+            for (instance, from, to, pin, edge, endpoint) in [
+                ("ckbuf", "A", "Z", "ckbuf/Z", Transition::Rise, "dout"),
+                ("ff1", "CK", "Q", "ff1/Q", Transition::Rise, "tap"),
+                ("ff1", "CK", "Q", "ff1/Q", Transition::Fall, "tap"),
+                ("u1", "A", "ZN", "u1/ZN", Transition::Rise, "ff2/D"),
+                ("u1", "A", "ZN", "u1/ZN", Transition::Fall, "ff2/D"),
+                ("ff2", "CK", "Q", "ff2/Q", Transition::Rise, "dout"),
+            ] {
+                let analysis = if matches!(
+                    (pin, edge),
+                    ("ff1/Q", Transition::Fall) | ("u1/ZN", Transition::Fall)
+                ) {
+                    Analysis::Min
+                } else {
+                    Analysis::Max
+                };
+                let path = path(report, endpoint, analysis);
+                let point = points(path, pin)
+                    .find(|point| point.transition == edge)
+                    .unwrap_or_else(|| panic!("no {edge} at {pin}"));
+                let stated = annotated(netlist, result, instance, from, to, edge, analysis);
+                assert!(
+                    (stated - point.delay_ps).abs() <= 1e-9,
+                    "{instance}: {stated} annotated, {} propagated",
+                    point.delay_ps
+                );
+            }
+            Ok(())
+        },
+    )??;
+    Ok(())
+}
+
+/// OpenSTA 3.1.0 `dmp_ceff_elmore` minus the effective-capacitance model
+/// with the fitted ramp, in ps.
+const FITTED_RECORDED: [Recorded; 8] = [
+    ("dout", Analysis::Min, -0.1221, 0.0, -0.1221),
+    ("dout", Analysis::Max, -0.1221, 0.0, 0.1221),
+    ("ff1/D", Analysis::Min, 0.0, -0.4845, 0.4845),
+    ("ff1/D", Analysis::Max, 0.0, -0.4845, -0.4845),
+    ("ff2/D", Analysis::Min, -1.1534, -1.0552, -0.0982),
+    ("ff2/D", Analysis::Max, -0.962, -1.7935, -0.8315),
+    ("tap", Analysis::Min, -1.8438, 0.0, -1.8438),
+    ("tap", Analysis::Max, -1.8438, 0.0, 1.8438),
+];
+
+/// OpenSTA 3.1.0 `lumped_cap` minus the same model, in ps.
+const FITTED_AGAINST_LUMPED: [Recorded; 8] = [
+    ("dout", Analysis::Min, -9.0439, 0.0, -9.0439),
+    ("dout", Analysis::Max, -9.0439, 0.0, 9.0439),
+    ("ff1/D", Analysis::Min, 0.0, -5.1804, 5.1804),
+    ("ff1/D", Analysis::Max, 0.0, -5.1804, -5.1804),
+    ("ff2/D", Analysis::Min, -19.0513, -8.8941, -10.1572),
+    ("ff2/D", Analysis::Max, -18.9031, -8.3605, 10.5426),
+    ("tap", Analysis::Min, -15.5539, 0.0, -15.5539),
+    ("tap", Analysis::Max, -15.5539, 0.0, 15.5539),
+];
+
+#[test]
+fn the_fitted_effective_capacitance_model_differs_from_both_oracle_reports_by_the_recorded_amounts(
+) -> R<()> {
+    // Reproduce with `cargo test --locked -p chronos-harness --test spef_sta`.
+    let (_, native) = rc_pipeline_with(sta::WireModel::EffectiveCapacitanceRamp)?;
+    for (calculator, recorded) in [
+        ("dmp_ceff_elmore", &FITTED_RECORDED),
+        ("lumped_cap", &FITTED_AGAINST_LUMPED),
+    ] {
+        let oracle = oracle(calculator)?;
+        check_recorded(&native, &oracle, recorded, calculator);
+        // The same pins, on the same edges, with the same loads and fanouts.
+        for ours in &native.paths {
+            let theirs = path(&oracle, &ours.endpoint, ours.analysis);
+            for (side, ours_pins, their_pins) in [
+                ("launch", &ours.points, &theirs.points),
+                ("capture", &ours.capture_points, &theirs.capture_points),
+            ] {
+                let what = format!("{calculator} {} {} {side}", ours.endpoint, ours.analysis);
+                assert_eq!(ours_pins.len(), their_pins.len(), "{what}");
+                for (point, reference) in ours_pins.iter().zip(their_pins) {
+                    assert_eq!(
+                        (&point.pin, point.transition, point.fanout),
+                        (&reference.pin, reference.transition, reference.fanout),
+                        "{what}"
+                    );
+                    if let (Some(a), Some(b)) = (point.cap_ff, reference.cap_ff) {
+                        assert!((a - b).abs() <= TOLERANCE.ff, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    // The driver of the clock is within a quarter of a ps of the oracle in
+    // delay, where the step source was 2.4548 ps early, and within 1.2 ps
+    // in slew, where it was 0.85 ps low. So the arrival at the latest data
+    // path ends is within 1 ps, where it was 7.66 ps early.
+    let oracle = oracle("dmp_ceff_elmore")?;
+    let at = |report: &TimingReport, pin: &str| -> (f64, f64) {
+        let point = report
+            .paths
+            .iter()
+            .flat_map(|path| points(path, pin))
+            .next()
+            .ok_or_else(|| format!("no point {pin}"))
+            .unwrap();
+        (point.delay_ps, point.slew_ps.unwrap())
+    };
+    let (ours, theirs) = (at(&native, "ckbuf/Z"), at(&oracle, "ckbuf/Z"));
+    assert!(
+        (ours.0 - theirs.0).abs() < 0.25,
+        "{ours:?} against {theirs:?}"
+    );
+    assert!(
+        (ours.1 - theirs.1).abs() < 1.2,
+        "{ours:?} against {theirs:?}"
+    );
+    let (ours, theirs) = (at(&native, "ff2/D"), at(&oracle, "ff2/D"));
+    assert!(
+        (ours.0 - theirs.0).abs() < 1.0,
+        "{ours:?} against {theirs:?}"
+    );
+    Ok(())
+}
+
+/// The widest arrival difference from the default calculator of the oracle
+/// over the endpoints of `rc_pipeline`, under each wire model.
+#[test]
+fn the_widest_arrival_difference_of_every_wire_model_is_the_recorded_one() -> R<()> {
+    // Reproduce with `cargo test --locked -p chronos-harness --test spef_sta`.
+    let oracle = oracle("dmp_ceff_elmore")?;
+    let (_, elmore) = rc_pipeline()?;
+    let (_, step) = rc_pipeline_with(sta::WireModel::TwoMoment)?;
+    let (_, ramp) = rc_pipeline_with(sta::WireModel::TwoMomentRamp)?;
+    let (_, ceff) = rc_pipeline_with(sta::WireModel::EffectiveCapacitance)?;
+    let (_, fitted) = rc_pipeline_with(sta::WireModel::EffectiveCapacitanceRamp)?;
+    for (native, recorded, widest, what) in [
+        (&elmore, &RECORDED, 4.2899, "Elmore"),
+        (&step, &TWO_MOMENT_RECORDED, 1.1927, "the step model"),
+        (&ramp, &RAMP_RECORDED, 3.6672, "the ramp model"),
+        (
+            &ceff,
+            &CEFF_RECORDED,
+            7.6604,
+            "the effective capacitance behind a step",
+        ),
+        (
+            &fitted,
+            &FITTED_RECORDED,
+            1.8438,
+            "the effective capacitance behind the fitted ramp",
+        ),
+    ] {
+        near(
+            check_recorded(native, &oracle, recorded, what),
+            widest,
+            what,
+        );
+    }
+    // The fitted driver improves on the step source, and is the nearest of
+    // the two effective-capacitance models at every endpoint.
+    for ours in &fitted.paths {
+        let theirs = path(&oracle, &ours.endpoint, ours.analysis);
+        let before = path(&ceff, &ours.endpoint, ours.analysis).arrival_ps;
+        let now = ours.arrival_ps;
+        assert!(
+            (now - theirs.arrival_ps).abs() <= (before - theirs.arrival_ps).abs(),
+            "{} {}: {now} against {}, was {before}",
+            ours.endpoint,
+            ours.analysis,
+            theirs.arrival_ps
+        );
+    }
+    Ok(())
+}
+
+/// What ngspice-47 measured at the root of each fitted source of
+/// `rc_pipeline`, driven into the tree of its net as the deck of
+/// [`fitted_deck`] states it: the time of the 50 % crossing and the 20–80 %
+/// transition there, in ps, for the drivers of [`FITTED`] in their order.
+/// The model's delay at the driver is within 0.07 % of the crossing and its
+/// slew within 0.58 % of the transition: the pi model stands for the tree
+/// at its root.
+const SIMULATED_ROOTS: [(f64, f64); 5] = [
+    (23.4428, 19.0307),
+    (34.6702, 20.3143),
+    (31.6702, 20.3143),
+    (31.1705, 17.4393),
+    (23.4881, 18.2915),
+];
+
+/// The widest relative error the test allows between the delay and the slew
+/// the fitted model states at a driver and what ngspice measures at the root
+/// of the same source in the real tree, which the pi model approximates.
+const ROOT_DELAY_ERROR: f64 = 0.002;
+const ROOT_SLEW_ERROR: f64 = 0.01;
+
+#[test]
+fn ngspice_measures_the_fitted_sources_at_the_roots_of_their_trees() -> R<()> {
+    // Reproduce with `cargo test -p chronos-harness --test spef_sta ngspice -- --nocapture`.
+    let Some((ngspice, version)) = ngspice() else {
+        eprintln!(
+            "skipping: ngspice is not on PATH, so the fitted sources of rc_pipeline were not simulated"
+        );
+        return Ok(());
+    };
+    eprintln!("simulating with {version}");
+    let (_, native) = rc_pipeline_with(sta::WireModel::EffectiveCapacitanceRamp)?;
+    let scratch = Scratch::new()?;
+    let spef = spef::parse(&std::fs::read_to_string(
+        RC_PIPELINE.spef().ok_or("the fixture has parasitics")?,
+    )?)?;
+    let library = design::library()?;
+    let nets = [("ckbuf/Z", "ck"), ("ff1/Q", "tap"), ("u1/ZN", "n1")];
+    design::with_design(
+        &RC_PIPELINE,
+        &library,
+        RC_PIPELINE.sdc(),
+        |netlist, constraints| {
+            for (index, (pin, _, delay, slew, _, _, fitted)) in FITTED.iter().enumerate() {
+                let net = nets
+                    .iter()
+                    .find(|&&(driver, _)| driver == *pin)
+                    .ok_or("no annotated net is driven by {pin}")?
+                    .1;
+                let block = spef
+                    .nets
+                    .iter()
+                    .find(|block| block.name == net)
+                    .ok_or("the SPEF file has no net {net}")?;
+                let deck = fitted_deck(block, netlist, &constraints, *fitted);
+                eprint!("{deck}");
+                let file = format!("fitted{index}.cir");
+                std::fs::write(scratch.0.join(&file), &deck)?;
+                let output = Command::new(&ngspice)
+                    .arg("-b")
+                    .arg(&file)
+                    .current_dir(&scratch.0)
+                    .output()?;
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(output.status.success(), "ngspice failed on {deck}:\n{text}");
+                let simulated_delay = measurement(&text, "t_root")?;
+                let simulated_slew = measurement(&text, "s_root")?;
+                let (recorded_delay, recorded_slew) = SIMULATED_ROOTS[index];
+                for (measured, recorded, what) in [
+                    (simulated_delay, recorded_delay, "the crossing"),
+                    (simulated_slew, recorded_slew, "the transition"),
+                ] {
+                    assert!(
+                        (measured / recorded - 1.0).abs() < 0.02,
+                        "{pin}: simulated {what} {measured}, recorded {recorded}"
+                    );
+                }
+                // The analysis states at the driver what the tables give at
+                // the fitted loads, and the fitted source reproduces in the
+                // real tree, within the error the pi model makes.
+                let stated = native
+                    .paths
+                    .iter()
+                    .flat_map(|path| points(path, pin))
+                    .find(|point| point.transition == FITTED[index].1)
+                    .ok_or("no point {pin}")?;
+                near(stated.delay_ps, *delay, pin);
+                near(stated.slew_ps.unwrap(), *slew, pin);
+                let delay_error = delay / simulated_delay - 1.0;
+                let slew_error = slew / simulated_slew - 1.0;
+                eprintln!(
+                    "{net} driven as {pin} {}: source {fitted:?}; crossing {delay:.4} against \
+                     {simulated_delay:.4} ps ({:+.2} %); transition {slew:.4} against \
+                     {simulated_slew:.4} ps ({:+.2} %)",
+                    FITTED[index].1,
+                    100.0 * delay_error,
+                    100.0 * slew_error
+                );
+                assert!(
+                    delay_error.abs() <= ROOT_DELAY_ERROR,
+                    "{pin}: crossing error {delay_error:+.4}"
+                );
+                assert!(
+                    slew_error.abs() <= ROOT_SLEW_ERROR,
+                    "{pin}: transition error {slew_error:+.4}"
+                );
+            }
+            Ok(())
+        },
+    )?;
     Ok(())
 }

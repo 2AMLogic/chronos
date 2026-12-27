@@ -55,6 +55,15 @@ pub enum WireModel {
     /// model, the iteration and the failure policy. The reported load of the
     /// net is still its total capacitance. Not the default.
     EffectiveCapacitance,
+    /// As [`WireModel::EffectiveCapacitance`], and the source behind the
+    /// driver resistance is a ramp whose start and duration are fitted to
+    /// the delay and the transition tables of the arc at the effective loads,
+    /// so that the driver switches with its own transition instead of as a
+    /// step (Dartu, Menezes, Qian and Pillage). Where the table gives no
+    /// ramp, or the arc no transition table, the source is a step. The
+    /// `ceff` module of the analysis states the fit, the iteration and the
+    /// failure policy. Not the default.
+    EffectiveCapacitanceRamp,
 }
 
 /// What the wire of an annotated net bit does to an edge along one net edge
@@ -79,7 +88,8 @@ pub(super) struct Annotation {
     /// from its driver to the load the edge ends at; `None` along every
     /// other edge.
     pub wires: Vec<Option<Wire>>,
-    /// Under [`WireModel::EffectiveCapacitance`], the pi model of the
+    /// Under [`WireModel::EffectiveCapacitance`] and
+    /// [`WireModel::EffectiveCapacitanceRamp`], the pi model of the
     /// admittance each annotated net bit with a driver presents at the
     /// driver's node, the capacitance of every load terminal included;
     /// empty under the other models.
@@ -96,14 +106,15 @@ pub(super) struct Annotation {
 /// bit, with the capacitance of every load terminal added at its node. A
 /// block is refused when one of those capacitances is negative or not finite.
 ///
-/// Under [`WireModel::Elmore`] and [`WireModel::EffectiveCapacitance`] the
-/// delay to a load is the first moment of the tree and nothing else; under
-/// [`WireModel::TwoMoment`] it is the two-moment estimate of the 50 % delay
-/// of the step response, with the 10–90 % transition of that response.
-/// [`WireModel::TwoMomentRamp`] keeps the same estimates, since the delay
-/// depends on the slew at the driver, which the analysis does not know yet.
-/// Under [`WireModel::EffectiveCapacitance`] the annotation also holds the
-/// pi model of each driven net bit, for the load its driver is read at.
+/// Under [`WireModel::Elmore`], [`WireModel::EffectiveCapacitance`] and
+/// [`WireModel::EffectiveCapacitanceRamp`] the delay to a load is the first
+/// moment of the tree and nothing else; under [`WireModel::TwoMoment`] it is
+/// the two-moment estimate of the 50 % delay of the step response, with the
+/// 10–90 % transition of that response. [`WireModel::TwoMomentRamp`] keeps
+/// the same estimates, since the delay depends on the slew at the driver,
+/// which the analysis does not know yet. Under the two
+/// effective-capacitance models the annotation also holds the pi model of
+/// each driven net bit, for the load its driver is read at.
 pub(super) fn annotate(
     netlist: &Netlist<'_>,
     graph: &TimingGraph<'_>,
@@ -188,12 +199,14 @@ pub(super) fn annotate(
         let driver = bit.driver.map(node).transpose()?;
         let not_a_tree = |error| AnnotationError::NotATree { net: net(), error };
         let (wires, pi): (BTreeMap<_, Wire>, _) = match model {
-            WireModel::Elmore | WireModel::EffectiveCapacitance => block
+            WireModel::Elmore
+            | WireModel::EffectiveCapacitance
+            | WireModel::EffectiveCapacitanceRamp => block
                 .elmore_delays(
                     driver,
                     &pin_caps,
                     names.delimiters,
-                    model == WireModel::EffectiveCapacitance,
+                    model != WireModel::Elmore,
                     Wire::Elmore,
                 )
                 .map_err(not_a_tree)?,
@@ -348,9 +361,11 @@ pub enum AnnotationError {
     /// valid resistive tree, a load terminal of its net bit would add a
     /// capacitance that is negative or not finite at its node, which is a
     /// [`TreeError::InvalidExtraCap`] naming that node, or a delay derived
-    /// from its moments is not finite; under [`WireModel::EffectiveCapacitance`]
-    /// also when a moment of the admittance at its driver, or a value of
-    /// the pi model made of them, is not finite.
+    /// from its moments is not finite; under
+    /// [`WireModel::EffectiveCapacitance`] and
+    /// [`WireModel::EffectiveCapacitanceRamp`] also when a moment of the
+    /// admittance at its driver, or a value of the pi model made of them, is
+    /// not finite.
     NotATree {
         /// The name of the block.
         net: String,
