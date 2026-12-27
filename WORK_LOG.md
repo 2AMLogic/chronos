@@ -10,6 +10,18 @@ _None yet._
 
 ## Entries
 
+### 2026-12-27
+
+- **PR #170**: Bump Repo Skills 0.29.29 -> 0.31.2
+- **PR #169**: refactor(spef): share one tree between Elmore delays and the pi model
+- **PR #168**: refactor(harness): check the SPEF oracle deltas through one recorded row
+- **PR #163**: feat(sta): load a driver with an effective capacitance behind a resistive net
+- **PR #164**: feat(char): characterize recovery and removal of a clear or preset pin
+- **Issue #167** (closed): Reuse one SPEF tree for effective-capacitance annotation
+- **Issue #166** (closed): Use one endpoint delta check in the SPEF oracle tests
+- **Issue #161** (closed): Compute an effective capacitance for a driver behind an RC net and compare it with OpenSTA
+- **Issue #162** (closed): Characterize recovery and removal times of flip-flops with an asynchronous reset
+
 ### 2026-12-26
 
 - **PR #158**: refactor(wasm): drop the power summary the workbench no longer reads

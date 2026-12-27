@@ -265,13 +265,20 @@ impl Fake {
         }
     }
 
+    /// The crossings of the two data transitions of a capture of a
+    /// flip-flop, which always returns.
+    fn transitions(c: &Capture) -> (f64, f64) {
+        let (first, second) = c.data_at_ps.expect("the data transitions");
+        (first, second.expect("the data returns"))
+    }
+
     /// The trial a capture with two data transitions describes, read back
     /// from its waveform: data that settled before the edge makes a hold
     /// trial, constrained by its return; otherwise a setup trial,
     /// constrained by its first transition.
     fn data_trial(c: &Capture) -> (Check, Transition, f64) {
         let measured = c.clock_at_ps[2];
-        let [first, second] = c.data_at_ps.expect("the data transitions");
+        let (first, second) = Self::transitions(c);
         let before = measured - first;
         let after = second - measured;
         if before >= after {
@@ -335,7 +342,7 @@ impl Simulator for Fake {
                     // The reset inactive: the clock-to-output, setup and
                     // hold captures, as for a flip-flop without a reset.
                     (Some(_), Reset::Inactive { .. }) => {
-                        let [first_at, second_at] = c.data_at_ps.unwrap();
+                        let (first_at, second_at) = Self::transitions(c);
                         let first = endpoints(first_at, !c.data_high, c.data_ramp_ps);
                         let second = endpoints(second_at, c.data_high, c.data_ramp_ps);
                         assert!(

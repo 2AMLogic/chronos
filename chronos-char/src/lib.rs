@@ -17,11 +17,19 @@
 //! slew come from the same search. [`SetupHold`] states when a capture
 //! passes.
 //!
+//! A cell with a `latch` group is a level-sensitive latch with one enable
+//! and one data input and no asynchronous pins. Its data-to-output tables
+//! are combinational measurements with the latch open. Its enable-to-output
+//! tables come from captures on the opening edge of the enable, and its
+//! setup and hold tables against the closing edge from the same search,
+//! judged by the captured level alone.
+//!
 //! The runner is separate from the timing engine. See the crate README for
 //! the SPICE interface, measurement conventions and reproducible comparisons.
 
 mod arcs;
 mod flop;
+mod latch;
 mod ngspice;
 pub mod search;
 mod write;
@@ -52,18 +60,20 @@ pub struct Sweep<'a> {
     /// Input transitions in the library's slew convention, in ps. For a
     /// flip-flop they are the clock slews of every table, the data slews of
     /// the setup and hold tables and the release slews of the recovery and
-    /// removal tables.
+    /// removal tables. For a latch they are the enable slews of every table
+    /// and the data slews of its setup and hold tables.
     pub slews_ps: &'a [f64],
     /// External capacitive loads in fF.
     pub loads_ff: &'a [f64],
     /// How the setup, hold, recovery and removal margins of a flip-flop are
-    /// searched.
+    /// searched, and those of the setup and hold of a latch.
     pub setup_hold: SetupHold,
 }
 
 /// How the setup and hold margins of a flip-flop are searched, and when a
 /// capture passes. The recovery and removal margins of its clear or preset
-/// pin are searched with the same settings.
+/// pin are searched with the same settings, as are the setup and hold
+/// margins of a latch, which are judged by the level alone.
 ///
 /// A trial gives the measured clock edge one constrained data transition at
 /// a margin from it: before the edge for setup, after it for hold. The data
@@ -78,7 +88,9 @@ pub struct Sweep<'a> {
 /// A capture passes when the output ends within 5 % of the supply at the rail
 /// opposite to its start. Its clock-to-output delay may exceed the settled
 /// delay by at most `degradation` times the magnitude of that delay. A
-/// recovery or removal trial is judged by the level alone.
+/// recovery or removal trial is judged by the level alone, and so is a setup
+/// or hold trial of a latch, whose output follows its data while the enable
+/// keeps it open.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SetupHold {
     /// The bracket the search starts from, how far it widens and when it
@@ -164,18 +176,19 @@ pub fn internal_energy(
         - if rising { load_ff * volts * volts } else { 0.0 }
 }
 
-/// One clocked capture attempt of a sequential cell.
+/// One clocked capture attempt of a sequential cell: a flip-flop at its
+/// clock, or a latch at its enable.
 ///
 /// The clock rests at its inactive level, takes its active edge at
 /// `clock_at_ps[0]` and again at `clock_at_ps[2]`, and returns to the
 /// inactive level at `clock_at_ps[1]` in between. The data holds
-/// `data_high` until its first transition, changes at `data_at_ps[0]` and
-/// returns at `data_at_ps[1]`, or holds it throughout when `data_at_ps` is
-/// `None`. An asynchronous clear or preset pin, when `reset` names one, is
-/// driven as that says: inactive, asserted throughout, or asserted until a
-/// release. Every clock ramp takes `clock_ramp_ps` and every data ramp
-/// `data_ramp_ps`. The output is left to settle past `horizon_ps` before
-/// its final level is read.
+/// `data_high` until its first transition, changes at the first crossing of
+/// `data_at_ps` and returns at the second when there is one, or holds it
+/// throughout when `data_at_ps` is `None`. An asynchronous clear or preset
+/// pin, when `reset` names one, is driven as that says: inactive, asserted
+/// throughout, or asserted until a release. Every clock ramp takes
+/// `clock_ramp_ps` and every data ramp `data_ramp_ps`. The output is left to
+/// settle past `horizon_ps` before its final level is read.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Capture<'a> {
     pub clock: &'a str,
@@ -190,9 +203,11 @@ pub struct Capture<'a> {
     pub clock_at_ps: [f64; 3],
     /// The level of the data until its first transition.
     pub data_high: bool,
-    /// The threshold crossings of the two data transitions, in time order,
-    /// or `None` when the data holds `data_high` throughout.
-    pub data_at_ps: Option<[f64; 2]>,
+    /// The threshold crossings of the data transitions, in time order: the
+    /// one that leaves `data_high`, and the return to `data_high` when the
+    /// data makes one, as a latch's does not after the enable opens it.
+    /// `None` when the data holds `data_high` throughout.
+    pub data_at_ps: Option<(f64, Option<f64>)>,
     /// A time by which every ramp has ended. The settled reference and all
     /// trials of a table point share it, whatever margin they try, so that
     /// each gives the output the same time after the measured edge.
@@ -357,6 +372,14 @@ pub enum Error {
         missing: search::Missing,
         limit_ps: f64,
     },
+    /// The settled reference of a latch's setup or hold search ended at the
+    /// level the data returned to after the enable closed: the latch stays
+    /// transparent and holds nothing, so no margin can be found.
+    Transparent {
+        cell: String,
+        /// The output that followed the data.
+        pin: String,
+    },
 }
 
 impl fmt::Display for Error {
@@ -391,6 +414,10 @@ impl fmt::Display for Error {
                 constraint_name(*edge),
                 check.slew()
             ),
+            Self::Transparent { cell, pin } => write!(
+                f,
+                "{cell} stays transparent after its enable closes: {pin} followed the data"
+            ),
         }
     }
 }
@@ -403,8 +430,9 @@ impl From<LibertyError> for Error {
     }
 }
 
-/// A constraint table of a flip-flop: setup or hold on its data pin, or
-/// recovery or removal on its asynchronous clear or preset pin.
+/// A constraint table of a sequential cell: setup or hold on the data pin
+/// of a flip-flop or a latch, or recovery or removal on the asynchronous
+/// clear or preset pin of a flip-flop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Check {
     Setup,
@@ -646,6 +674,19 @@ fn condition(inputs: &[&str], mask: usize) -> String {
 /// release edge alone. Its input capacitance is the charge of its release
 /// in the settled reference of recovery. It gets no power group.
 ///
+/// A cell with a `latch` group is a level-sensitive latch with one enable
+/// and one data input, each output equal to the state or its inverse and
+/// no asynchronous pin. `enable` names the enable, negated when the latch is
+/// open while the pin is low (`E'` or `!E`), and `data_in` the data. The
+/// data-to-output tables are combinational measurements over data slew and
+/// load with the latch open. The enable-to-output tables, over enable slew
+/// and load, come from captures on the opening edge of the enable with the
+/// data changed while the latch was closed, at the enable's slew. The setup
+/// and hold tables over enable slew and data slew are searched as
+/// [`Sweep::setup_hold`] says against the closing edge, on the first output
+/// at the smallest load, and judged by the captured level alone. It gets no
+/// power group.
+///
 /// Returns an error on unsupported cells, bad axes, unused inputs or any
 /// failed simulation or measurement.
 pub fn characterize(
@@ -738,6 +779,8 @@ impl Job<'_> {
     ) -> Result<(), Error> {
         if let Some(ff) = &self.cell.ff {
             flop::characterize(self, group, ff, text, report)
+        } else if let [latch] = self.cell.latches.as_slice() {
+            latch::characterize(self, group, latch, text, report)
         } else {
             self.characterize_combinational(text, group)
         }
@@ -774,33 +817,12 @@ impl Job<'_> {
                     .filter_map(|(i, &pin)| (state.high & (1 << i) != 0).then_some(pin))
                     .collect();
                 let points = self.grid(input, output, &high, state.positive)?;
-                let values = self.simulator.simulate(cell, self.sweep.corner, &points)?;
-                if values.len() != points.len() {
-                    return Err(Error::Measurement(format!(
-                        "{}/{input} -> {output}: expected {} results, got {}",
-                        cell.name,
-                        points.len(),
-                        values.len()
-                    )));
-                }
-                for (i, mut value) in values.into_iter().enumerate() {
+                for (i, value) in self
+                    .simulated(input, output, &points)?
+                    .into_iter()
+                    .enumerate()
+                {
                     let cap = value.charge_fc.abs() / volts;
-                    value.slew_ps /= self.thresholds.slew.derate;
-                    if !cap.is_finite()
-                        || !value.delay_ps.is_finite()
-                        || !value.slew_ps.is_finite()
-                        || value.slew_ps <= 0.0
-                        || !value.supply_fc.is_finite()
-                        || value
-                            .rest_ps
-                            .iter()
-                            .any(|rest| !rest.is_finite() || *rest < 0.0)
-                    {
-                        return Err(Error::Measurement(format!(
-                            "{} {:?}: {value:?}",
-                            cell.name, points[i]
-                        )));
-                    }
                     let max: &mut f64 = caps.entry(input).or_insert(cap);
                     *max = max.max(cap);
                     if let Some(best) = timing.values.get_mut(i) {
@@ -906,6 +928,53 @@ impl Job<'_> {
         Ok(amperes)
     }
 
+    /// Run one grid of a delay arc and return its measurements, in point
+    /// order and with their slews in the library's convention.
+    fn simulated(
+        &self,
+        input: &str,
+        output: &str,
+        points: &[Stimulus],
+    ) -> Result<Vec<Measurement>, Error> {
+        let cell = self.cell;
+        let values = self.simulator.simulate(cell, self.sweep.corner, points)?;
+        if values.len() != points.len() {
+            return Err(Error::Measurement(format!(
+                "{}/{input} -> {output}: expected {} results, got {}",
+                cell.name,
+                points.len(),
+                values.len()
+            )));
+        }
+        values
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut value)| {
+                value.slew_ps /= self.thresholds.slew.derate;
+                if !(value.charge_fc / self.sweep.corner.voltage).is_finite()
+                    || !value.delay_ps.is_finite()
+                    || !value.slew_ps.is_finite()
+                    || value.slew_ps <= 0.0
+                    || !value.supply_fc.is_finite()
+                    || value
+                        .rest_ps
+                        .iter()
+                        .any(|rest| !rest.is_finite() || *rest < 0.0)
+                {
+                    return Err(Error::Measurement(format!(
+                        "{} {:?}: {value:?}",
+                        cell.name, points[i]
+                    )));
+                }
+                Ok(value)
+            })
+            .collect()
+    }
+
+    /// The stimulus grid of a delay arc from `input` to `output` with the
+    /// side inputs in `high` tied to supply: every slew, load and output
+    /// edge in row-major order, the input rising with the output when
+    /// `positive` and falling otherwise.
     fn grid<'a>(
         &self,
         input: &'a str,

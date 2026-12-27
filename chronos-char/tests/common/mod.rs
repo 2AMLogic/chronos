@@ -210,3 +210,237 @@ pub fn reset_checks(lib: &Library, cell: &str, pin: &str, rising: bool, release:
         );
     }
 }
+
+/// The value of a 2D delay or transition table at an input slew and a load.
+pub fn stage(table: &Option<Table>, slew: f64, load: f64) -> f64 {
+    match table {
+        Some(Table::Two { table, .. }) => table.eval(slew, load),
+        _ => panic!("missing 2D delay table"),
+    }
+}
+
+/// Time one `cell`, a latch whose enable is `enable` and its data `data`,
+/// with the data on the input port `din`, the enable on the clock port `en`
+/// and each of its `outputs` on a port of its own. The data arrives 100 ps
+/// into the period, so that the latest path to each output comes through
+/// the data and the earliest through the enable. Check that the delay of
+/// the latch's output stage on each reported path is the value of the arc
+/// it took, at the 10 ps data or 20 ps enable slew and the 4 fF load; that
+/// the annotation states both edges of both arcs from the library's tables
+/// at those slews and that load; and that every setup and hold value
+/// `chronos::sta` reports and annotates at the data pin is the one in the
+/// library at the slews of its data and enable.
+#[allow(dead_code)]
+pub fn latch_stages(lib: &Library, cell: &str, enable: &str, data: &str, outputs: &[&str]) {
+    let ports: Vec<_> = (0..outputs.len()).map(|i| format!("out{i}")).collect();
+    let mut source = format!(
+        "module top (en, din, {});
+         input en, din;
+         output {};
+         {cell} lat (.{enable}(en), .{data}(din)",
+        ports.join(", "),
+        ports.join(", ")
+    );
+    for (pin, port) in outputs.iter().zip(&ports) {
+        source.push_str(&format!(", .{pin}({port})"));
+    }
+    source.push_str(");\n         endmodule");
+    let design = netlist::parse(&source).unwrap();
+    let netlist = netlist::link(&design.modules[0], lib).unwrap();
+    let mut sdc = String::from(
+        "create_clock -name en -period 1000 [get_ports en]
+         set_input_transition 20 [get_ports en]
+         set_input_delay 100 -clock en [get_ports din]
+         set_input_transition 10 [get_ports din]",
+    );
+    for port in &ports {
+        sdc.push_str(&format!(
+            "\n         set_load -pin_load 4 [get_ports {port}]\n         set_output_delay 0 -clock en [get_ports {port}]"
+        ));
+    }
+    let constraints = sdc::parse(&sdc, &netlist, lib).unwrap();
+    let timing = sta::TimingConstraints::try_from(&constraints).unwrap();
+    let result = sta::analyze(&netlist, &timing).unwrap();
+    let pins = lib.cell(cell).expect("the cell");
+    let (data_slew, enable_slew, load) = (10.0, 20.0, 4.0);
+    let annotated = result
+        .annotations
+        .cells
+        .iter()
+        .find(|c| netlist.instances[c.instance].name == "lat")
+        .expect("the annotated latch");
+    let instance = &netlist.instances[annotated.instance];
+    let index = |name: &str| {
+        instance
+            .pins
+            .iter()
+            .position(|p| p.pin.name == name)
+            .unwrap()
+    };
+    let mut taken = [false; 2];
+    for (pin, port) in outputs.iter().zip(&ports) {
+        let output = pins.pin(pin).expect("the output");
+        let through = output
+            .timing
+            .iter()
+            .find(|arc| arc.related_pin.as_deref() == Some(data))
+            .unwrap_or_else(|| panic!("the data arc of {cell}/{pin}"));
+        let opened = output
+            .timing
+            .iter()
+            .find(|arc| arc.related_pin.as_deref() == Some(enable))
+            .unwrap_or_else(|| panic!("the enable arc of {cell}/{pin}"));
+        for analysis in [sta::Analysis::Max, sta::Analysis::Min] {
+            let path = result
+                .paths
+                .iter()
+                .find(|p| p.endpoint == *port && p.analysis == analysis)
+                .unwrap_or_else(|| panic!("no {analysis:?} path to {port}"));
+            // The arc's delay is at the output pin of the latch; the port
+            // beyond adds no wire delay. The pin's slew is the worst over
+            // the arcs that reach it, so only the delay is the arc's own.
+            let stage_pin = path
+                .points
+                .iter()
+                .find(|p| p.pin == format!("lat/{pin}"))
+                .unwrap_or_else(|| panic!("the path through lat/{pin}"));
+            let (arc, slew, through_data) = match path.startpoint.as_str() {
+                "din" => (through, data_slew, true),
+                "lat" => (opened, enable_slew, false),
+                _ => panic!("a path to {port} from {:?}", path.startpoint),
+            };
+            taken[usize::from(through_data)] = true;
+            let edge = stage_pin.transition;
+            let table = if edge == Transition::Rise {
+                &arc.cell_rise
+            } else {
+                &arc.cell_fall
+            };
+            let expected = stage(table, slew, load);
+            assert!(
+                (stage_pin.delay - expected).abs() < 1e-9,
+                "{cell}/{pin} {analysis:?} {edge:?} from {}: {} vs {expected} ps",
+                path.startpoint,
+                stage_pin.delay
+            );
+        }
+        // Both edges of both arcs, as the annotation states them.
+        for (arc, from, slew) in [(through, data, data_slew), (opened, enable, enable_slew)] {
+            let stated = annotated
+                .arcs
+                .iter()
+                .find(|a| a.from == index(from) && a.to == index(pin))
+                .unwrap_or_else(|| panic!("the arc from {from} to {pin}"));
+            for (table, stated) in [
+                (&arc.cell_rise, &stated.rise),
+                (&arc.cell_fall, &stated.fall),
+            ] {
+                let expected = stage(table, slew, load);
+                for found in [stated.min, stated.max] {
+                    assert!(
+                        (found.unwrap() - expected).abs() < 1e-9,
+                        "{cell}/{pin} {from}: {found:?} vs {expected}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(taken.iter().all(|&t| t), "both arcs reported: {taken:?}");
+    // The checks at the data pin, launched from din through the port: the
+    // value on each reported path, and both data edges as annotated.
+    let d = pins.pin(data).expect("the data pin");
+    for (analysis, is_setup) in [(sta::Analysis::Max, true), (sta::Analysis::Min, false)] {
+        let endpoint = format!("lat/{data}");
+        let path = result
+            .paths
+            .iter()
+            .find(|p| p.endpoint == endpoint && p.analysis == analysis && p.startpoint == "din")
+            .unwrap_or_else(|| {
+                panic!(
+                    "no {analysis:?} path from din to {endpoint}: {:?}",
+                    result
+                        .paths
+                        .iter()
+                        .filter(|p| p.analysis == analysis)
+                        .map(|p| (&p.startpoint, &p.endpoint))
+                        .collect::<Vec<_>>()
+                )
+            });
+        let data_edge = path.points.last().unwrap().transition;
+        let slews = (
+            path.points.last().unwrap().slew,
+            path.capture_points.last().unwrap().slew,
+        );
+        assert_eq!(slews, (data_slew, enable_slew));
+        let adjustments: Vec<_> = path
+            .adjustments
+            .iter()
+            .filter_map(|a| match a {
+                sta::Adjustment::Setup(v) if is_setup => Some(*v),
+                sta::Adjustment::Hold(v) if !is_setup => Some(*v),
+                _ => None,
+            })
+            .collect();
+        let [value] = adjustments.as_slice() else {
+            panic!(
+                "{analysis:?} adjustments at {endpoint}: {:?}",
+                path.adjustments
+            )
+        };
+        let checks: Vec<_> = d
+            .timing
+            .iter()
+            .filter(|arc| {
+                arc.related_pin.as_deref() == Some(enable)
+                    && timed_under(arc.timing_type, analysis) == Some(is_setup)
+            })
+            .collect();
+        let [check] = checks.as_slice() else {
+            panic!(
+                "one {} check against {enable} on {cell}/{data}",
+                if is_setup { "setup" } else { "hold" }
+            )
+        };
+        for edge in [Transition::Rise, Transition::Fall] {
+            let table = match edge {
+                Transition::Rise => &check.rise_constraint,
+                Transition::Fall => &check.fall_constraint,
+            };
+            let expected = constraint(table, enable_slew, data_slew);
+            if edge == data_edge {
+                assert!(
+                    (*value - expected).abs() < 1e-9,
+                    "{cell} {:?} at {endpoint}: {value} vs {expected} ps",
+                    check.timing_type
+                );
+            }
+            // The same value for that edge, as annotated.
+            let stated = annotated
+                .checks
+                .iter()
+                .find(|c| c.timing_type == check.timing_type.unwrap())
+                .unwrap();
+            let ends = match edge {
+                Transition::Rise => &stated.rise,
+                Transition::Fall => &stated.fall,
+            };
+            let found = if is_setup { ends.max } else { ends.min };
+            assert!(
+                (found.unwrap() - expected).abs() < 1e-9,
+                "{cell} {:?} {edge:?}: {found:?} vs {expected}",
+                check.timing_type
+            );
+        }
+    }
+}
+
+/// Whether a check of this type is a setup check under `Max` and a hold
+/// check under `Min`, or neither.
+fn timed_under(kind: Option<TimingType>, analysis: sta::Analysis) -> Option<bool> {
+    use TimingType::*;
+    match (kind, analysis) {
+        (Some(SetupRising | SetupFalling), sta::Analysis::Max) => Some(true),
+        (Some(HoldRising | HoldFalling), sta::Analysis::Min) => Some(false),
+        _ => None,
+    }
+}
