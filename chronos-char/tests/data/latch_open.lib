@@ -1,0 +1,19 @@
+/* The skeleton of latch.lib's LATH over the subcircuit in latch_open.sp,
+ * whose enable gates nothing. */
+library (latch_open) {
+  time_unit : "1ps";
+  capacitive_load_unit (1, ff);
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  pulling_resistance_unit (1, kohm);
+  leakage_power_unit : "1nW";
+  cell (LATOPEN) {
+    latch (IQ, IQN) {
+      enable : "E";
+      data_in : "D";
+    }
+    pin (E) { direction : input; }
+    pin (D) { direction : input; }
+    pin (Q) { direction : output; function : "IQ"; }
+  }
+}

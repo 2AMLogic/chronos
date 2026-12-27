@@ -1,6 +1,6 @@
 //! Liberty Reference Manual R-2020.09, library, lu_table_template, cell,
-//! ff, pin and timing groups. Only the scalar combinational and flip-flop
-//! subsets we measure.
+//! ff, latch, pin and timing groups. Only the scalar combinational,
+//! flip-flop and latch subsets we measure.
 
 use super::{groups, Constraint, Sweep, Thresholds, Timing};
 use chronos::liberty::{Cell, Direction, Group, Item, TimingSense};
@@ -84,13 +84,13 @@ pub(super) fn header(name: &str, sweep: &Sweep, t: &Thresholds) -> String {
     out
 }
 
-/// Write a cell: its `ff` group when it has one, then each pin with its
-/// capacitance, function and timing groups.
+/// Write a cell: its `ff` or `latch` group when it has one, then each pin
+/// with its capacitance, function and timing groups.
 pub(super) fn cell(
     out: &mut String,
     cell: &Cell,
     group: &Group,
-    ff: Option<&Group>,
+    state: Option<&Group>,
     sweep: &Sweep,
     Tables {
         caps,
@@ -99,8 +99,8 @@ pub(super) fn cell(
     }: Tables,
 ) {
     writeln!(out, "  cell ({}) {{", cell.name).unwrap();
-    if let Some(ff) = ff {
-        ff_group(out, ff);
+    if let Some(state) = state {
+        state_group(out, state);
     }
     for (pin, source) in cell.pins.iter().zip(groups(&group.items, "pin")) {
         writeln!(out, "    pin ({}) {{", pin.name).unwrap();
@@ -133,11 +133,12 @@ pub(super) fn cell(
     out.push_str("  }\n");
 }
 
-// The ff group as the skeleton wrote it: its state names and attributes.
-fn ff_group(out: &mut String, ff: &Group) {
-    let names: Vec<_> = ff.args.iter().map(|arg| arg.text).collect();
-    writeln!(out, "    ff ({}) {{", names.join(", ")).unwrap();
-    for item in &ff.items {
+// The ff or latch group as the skeleton wrote it: its state names and
+// attributes.
+fn state_group(out: &mut String, state: &Group) {
+    let names: Vec<_> = state.args.iter().map(|arg| arg.text).collect();
+    writeln!(out, "    {} ({}) {{", state.name, names.join(", ")).unwrap();
+    for item in &state.items {
         if let Item::Attr(a) = item {
             writeln!(out, "      {} : {};", a.name, a.value.text).unwrap();
         }

@@ -1,6 +1,10 @@
 //! Characterize an edge-triggered flip-flop with one clock and one data pin,
 //! and at most one asynchronous clear or preset pin.
 //!
+//! The capture bench is shared with [`super::latch`]: the timeline of a
+//! capture, the run of one capture and the search of one table point know
+//! a clock, a data pin and an output, and nothing about the cell between.
+//!
 //! The clock-to-output tables come from captures with the data settled on
 //! both sides of the measured edge. The setup and hold tables come from the
 //! search in [`super::search`], one threshold per data edge and pair of
@@ -30,7 +34,7 @@ use super::{
     constraint_name, groups, identifier, other, Capture, Check, Constraint, Error, Item, Job,
     Measurement, Outcome, Report, Reset, SearchReport, Timing,
 };
-use chronos::liberty::{Cell, Direction, Expr, FlipFlop, Group, TimingSense};
+use chronos::liberty::{Cell, Direction, Expr, FlipFlop, Group, Pin, TimingSense};
 use chronos::sta::Transition::{self, Fall, Rise};
 use std::collections::BTreeMap;
 
@@ -72,17 +76,17 @@ impl ResetPin<'_> {
     }
 }
 
-/// The `timing_type` of the clock-to-output arc of a flip-flop clocked on
-/// `edge`.
-fn arc_type(edge: Transition) -> &'static str {
+/// The `timing_type` of the clock-to-output arc of a cell whose clock takes
+/// its active edge `edge`.
+pub(super) fn arc_type(edge: Transition) -> &'static str {
     match edge {
         Rise => "rising_edge",
         Fall => "falling_edge",
     }
 }
 
-/// The `timing_type` of a check of a flip-flop clocked on `edge`.
-fn check_type(check: Check, edge: Transition) -> &'static str {
+/// The `timing_type` of a check of a cell clocked on `edge`.
+pub(super) fn check_type(check: Check, edge: Transition) -> &'static str {
     match (check, edge) {
         (Check::Setup, Rise) => "setup_rising",
         (Check::Setup, Fall) => "setup_falling",
@@ -96,7 +100,7 @@ fn check_type(check: Check, edge: Transition) -> &'static str {
 }
 
 /// The one pin an attribute names, and whether it is negated.
-fn named_pin(expr: &Expr) -> Option<(&str, bool)> {
+pub(super) fn named_pin(expr: &Expr) -> Option<(&str, bool)> {
     match expr {
         Expr::Var(pin) => Some((pin.as_str(), false)),
         Expr::Not(inner) => match &**inner {
@@ -220,29 +224,7 @@ pub(crate) fn plan<'a>(cell: &'a Cell, group: &Group, ff: &'a FlipFlop) -> Resul
             cell.name
         )));
     }
-    let outputs = outputs
-        .into_iter()
-        .map(|pin| {
-            let inverting = pin
-                .function
-                .as_ref()
-                .filter(|f| {
-                    f.all_variables(&|name: &str| name == ff.variable1 || name == ff.variable2)
-                })
-                .and_then(|f| {
-                    let when_low = f.eval(&|name| Some(name == ff.variable2));
-                    let when_high = f.eval(&|name| Some(name == ff.variable1));
-                    (when_low != when_high).then_some(when_low)
-                })
-                .ok_or_else(|| {
-                    Error::Invalid(format!(
-                        "expected the ff state or its inverse for {}/{}",
-                        cell.name, pin.name
-                    ))
-                })?;
-            Ok((pin.name.as_str(), inverting))
-        })
-        .collect::<Result<_, Error>>()?;
+    let outputs = state_outputs(cell, "ff", &ff.variable1, &ff.variable2, outputs)?;
     Ok(Flop {
         clock,
         edge,
@@ -252,9 +234,42 @@ pub(crate) fn plan<'a>(cell: &'a Cell, group: &Group, ff: &'a FlipFlop) -> Resul
     })
 }
 
+/// Each output pin of a sequential cell with whether its function inverts
+/// the state: the function must be one of the two state variables of its
+/// `ff` or `latch` group `group`, negated or not.
+pub(super) fn state_outputs<'a>(
+    cell: &'a Cell,
+    group: &str,
+    variable1: &str,
+    variable2: &str,
+    outputs: Vec<&'a Pin>,
+) -> Result<Vec<(&'a str, bool)>, Error> {
+    outputs
+        .into_iter()
+        .map(|pin| {
+            let inverting = pin
+                .function
+                .as_ref()
+                .filter(|f| f.all_variables(&|name: &str| name == variable1 || name == variable2))
+                .and_then(|f| {
+                    let when_low = f.eval(&|name| Some(name == variable2));
+                    let when_high = f.eval(&|name| Some(name == variable1));
+                    (when_low != when_high).then_some(when_low)
+                })
+                .ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "expected the {group} state or its inverse for {}/{}",
+                        cell.name, pin.name
+                    ))
+                })?;
+            Ok((pin.name.as_str(), inverting))
+        })
+        .collect()
+}
+
 /// The output edge of a capture whose data starts at `data_high`, seen on an
 /// output that inverts the state when `inverting`.
-fn captured(data_high: bool, inverting: bool) -> Transition {
+pub(super) fn captured(data_high: bool, inverting: bool) -> Transition {
     if !data_high != inverting {
         Rise
     } else {
@@ -264,24 +279,28 @@ fn captured(data_high: bool, inverting: bool) -> Transition {
 
 /// What stays the same across the captures of one table point: the pins, the
 /// clock and the ramps.
-struct Bench<'a> {
-    clock: &'a str,
-    data: &'a str,
-    output: &'a str,
-    clock_edge: Transition,
-    clock_ramp_ps: f64,
-    data_ramp_ps: f64,
-    load_ff: f64,
+pub(super) struct Bench<'a> {
+    pub clock: &'a str,
+    pub data: &'a str,
+    pub output: &'a str,
+    pub clock_edge: Transition,
+    pub clock_ramp_ps: f64,
+    pub data_ramp_ps: f64,
+    pub load_ff: f64,
     /// The reset pin and the full duration of its release ramp, which only
     /// a capture that releases the pin reads.
-    reset: Option<(&'a ResetPin<'a>, f64)>,
+    pub reset: Option<(&'a ResetPin<'a>, f64)>,
 }
 
 /// What a capture tries at its measured clock edge.
 #[derive(Clone, Copy, PartialEq)]
-enum Trial {
+pub(super) enum Trial {
     /// The data settled on both sides of the edge and the reset pin inactive.
     Settled,
+    /// The data changed to the other level one settled margin before the
+    /// edge and holds it: the output follows it through the edge, as a
+    /// latch's does once its enable opens it.
+    Step,
     /// The reset pin released a settled margin before the edge: the
     /// reference of recovery.
     Released,
@@ -294,7 +313,7 @@ enum Trial {
 }
 
 impl Bench<'_> {
-    fn capture(
+    pub(super) fn capture(
         &self,
         job: &Job<'_>,
         output_edge: Transition,
@@ -373,7 +392,8 @@ impl Bench<'_> {
             data_at_ps: if release_at_ps.is_some() || trial == Trial::Asserted {
                 None
             } else {
-                Some([measured - before, measured + after])
+                let returning = (trial != Trial::Step).then_some(measured + after);
+                Some((measured - before, returning))
             },
             // No trial or reference moves a data edge or a release past the
             // settled margin, so all of them are judged at the same time.
@@ -396,7 +416,7 @@ impl Bench<'_> {
 }
 
 /// Run one capture and return its outcome.
-fn run(job: &Job<'_>, capture: &Capture<'_>) -> Result<Outcome, Error> {
+pub(super) fn run(job: &Job<'_>, capture: &Capture<'_>) -> Result<Outcome, Error> {
     let outcomes =
         job.simulator
             .capture(job.cell, job.sweep.corner, std::slice::from_ref(capture))?;
@@ -422,14 +442,16 @@ fn run(job: &Job<'_>, capture: &Capture<'_>) -> Result<Outcome, Error> {
 }
 
 /// Whether a capture took: the output ended at the rail its edge goes to.
-fn captured_ok(outcome: &Outcome, output_edge: Transition, voltage: f64) -> bool {
+pub(super) fn captured_ok(outcome: &Outcome, output_edge: Transition, voltage: f64) -> bool {
     let rail = if output_edge == Rise { voltage } else { 0.0 };
     (outcome.final_v - rail).abs() <= CAPTURE_TOLERANCE * voltage
 }
 
 /// Whether the output stayed where it was, at the rail the capture's edge
-/// leaves: the reset state in a removal trial, whose edge did not capture.
-fn kept(outcome: &Outcome, output_edge: Transition, voltage: f64) -> bool {
+/// leaves: the reset state in a removal trial, whose edge did not capture,
+/// or the first data level in the settled reference of a latch that stayed
+/// open.
+pub(super) fn kept(outcome: &Outcome, output_edge: Transition, voltage: f64) -> bool {
     captured_ok(outcome, other(output_edge), voltage)
 }
 
@@ -449,23 +471,23 @@ fn passes(
 
 /// The searches of one constraint table point: what stays the same across
 /// its captures, and the slews and edges its report names.
-struct Point<'a> {
-    bench: Bench<'a>,
+pub(super) struct Point<'a> {
+    pub bench: Bench<'a>,
     /// The pin whose table holds the point.
-    pin: &'a str,
+    pub pin: &'a str,
     /// The data or release edge whose table holds the point.
-    edge: Transition,
-    clock_slew_ps: f64,
-    data_slew_ps: f64,
+    pub edge: Transition,
+    pub clock_slew_ps: f64,
+    pub data_slew_ps: f64,
     /// The level the data holds or starts at.
-    data_high: bool,
+    pub data_high: bool,
     /// The edge the output takes when the measured edge captures.
-    output_edge: Transition,
+    pub output_edge: Transition,
 }
 
 impl Point<'_> {
     /// Run one capture of the point.
-    fn capture(&self, job: &Job<'_>, trial: Trial) -> Result<Outcome, Error> {
+    pub(super) fn capture(&self, job: &Job<'_>, trial: Trial) -> Result<Outcome, Error> {
         run(
             job,
             &self
@@ -476,7 +498,7 @@ impl Point<'_> {
 
     /// Bisect the margins of `check`, each judged by `verdict`, and record
     /// the margin found and the runs it took with the reference.
-    fn search(
+    pub(super) fn search(
         &self,
         job: &Job<'_>,
         check: Check,

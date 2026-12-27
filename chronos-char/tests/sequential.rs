@@ -116,12 +116,19 @@ impl Fake {
         }
     }
 
+    /// The crossings of the two data transitions of a capture of a
+    /// flip-flop, which always returns.
+    fn transitions(c: &Capture) -> (f64, f64) {
+        let (first, second) = c.data_at_ps.expect("the data transitions");
+        (first, second.expect("the data returns"))
+    }
+
     /// The trial a capture describes, read back from its waveform: data
     /// that settled before the edge makes a hold trial, constrained by its
     /// return; otherwise a setup trial, constrained by its first transition.
     fn trial(c: &Capture) -> (Check, Transition, f64) {
         let measured = c.clock_at_ps[2];
-        let [first, second] = c.data_at_ps.expect("the data transitions");
+        let (first, second) = Self::transitions(c);
         let before = measured - first;
         let after = second - measured;
         if before >= after {
@@ -170,7 +177,7 @@ impl Simulator for Fake {
                 let init = endpoints(init, active, c.clock_ramp_ps);
                 let returned = endpoints(returned, !active, c.clock_ramp_ps);
                 let measured = endpoints(measured, active, c.clock_ramp_ps);
-                let [first_at, second_at] = c.data_at_ps.expect("the data transitions");
+                let (first_at, second_at) = Self::transitions(c);
                 let first = endpoints(first_at, !c.data_high, c.data_ramp_ps);
                 let second = endpoints(second_at, c.data_high, c.data_ramp_ps);
                 assert!(
@@ -556,12 +563,13 @@ fn invalid_settings_and_skeletons_are_refused() {
     }
     for invalid in [
         LIB.replace("clocked_on : \"CK\";", "clocked_on : \"CK & D\";"),
+        // A latch needs an enable and a data pin each naming one pin.
         format!(
             "{}\n{}",
             LIB.replace("cell (DFF) {", "cell (LATCH) {")
                 .replace("ff (IQ, IQN) {", "latch (IQ, IQN) {")
                 .replace("clocked_on :", "enable :")
-                .replace("next_state :", "data_in :"),
+                .replace("next_state : \"D\";", "data_in : \"D & CK\";"),
             ""
         ),
     ] {
@@ -643,7 +651,7 @@ impl Simulator for Broken {
                 let (_, _, margin) = Fake::trial(c);
                 let measured = c.clock_at_ps[2];
                 // A settled capture has both data edges far from the clock.
-                let [first, second] = c.data_at_ps.expect("the data transitions");
+                let (first, second) = Fake::transitions(c);
                 let settled = (measured - first) == (second - measured);
                 let bad = if settled {
                     self.reference_too
