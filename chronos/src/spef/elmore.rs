@@ -97,29 +97,42 @@ impl Net {
             Some(driver),
             pin_caps_ff,
             self.delimiters,
+            false,
             std::convert::identity,
         )
+        .map(|(delays, _)| delays)
     }
 
     /// Match all RC endpoints with the supplied delimiters and keep connection
     /// spellings in the result. `wrap` turns the delay at a load, in ps, into
-    /// the caller's value. With no driver, validate the network only.
+    /// the caller's value. With `pi` set, the second element is the pi model
+    /// of the driving-point admittance, from the same first moments
+    /// ([`Net::driving_point_pi`] states the model); without it no second
+    /// moment is formed. With no driver, validate the network only: there
+    /// are no delays and no pi.
     pub(crate) fn elmore_delays<'a, T>(
         &'a self,
         driver: Option<&str>,
         pin_caps_ff: &[(&'a str, f64)],
         delimiters: NameDelimiters,
+        pi: bool,
         mut wrap: impl FnMut(f64) -> T,
-    ) -> Result<BTreeMap<String, T>, TreeError> {
+    ) -> Result<(BTreeMap<String, T>, Option<PiModel>), TreeError> {
         let tree = Tree::rooted(self, driver, pin_caps_ff, delimiters)?;
         if driver.is_none() {
-            return Ok(BTreeMap::new());
+            return Ok((BTreeMap::new(), None));
         }
         let first = tree.first_moments_ps()?;
-        Ok(tree
+        let delays = tree
             .loads()
             .map(|(name, node)| (name.to_owned(), wrap(first[node])))
-            .collect())
+            .collect();
+        let pi = if pi {
+            Some(tree.driving_point_pi(&first)?)
+        } else {
+            None
+        };
+        Ok((delays, pi))
     }
 
     fn driver(&self) -> Result<&Connection, TreeError> {
@@ -330,10 +343,10 @@ impl<'a> Tree<'a> {
     }
 
     /// The pi model of the driving-point admittance at the root, from the
-    /// moments of the tree ([`Net::driving_point_pi`] states the model).
-    pub(super) fn driving_point_pi(&self) -> Result<PiModel, TreeError> {
-        let first = self.first_moments_ps()?;
-        let sqrt_second = self.sqrt_second_moments_ps(&first)?;
+    /// first moment at every node and the second moment it gives
+    /// ([`Net::driving_point_pi`] states the model).
+    pub(super) fn driving_point_pi(&self, first_ps: &[f64]) -> Result<PiModel, TreeError> {
+        let sqrt_second = self.sqrt_second_moments_ps(first_ps)?;
         let overflow = || TreeError::MomentOverflow {
             node: self.names[self.order[0].node].into(),
         };
@@ -344,7 +357,7 @@ impl<'a> Tree<'a> {
         // Measure time in units of the largest moment time in ps. For a
         // single RC section both normalized moments at its far end are 1,
         // even when multiplying its capacitance by its delay would overflow.
-        let time = first
+        let time = first_ps
             .iter()
             .chain(&sqrt_second)
             .copied()
@@ -357,7 +370,7 @@ impl<'a> Tree<'a> {
             });
         }
         let (mut second, mut third) = (0.0, 0.0);
-        for ((&cap, m1), sqrt_m2) in self.cap.iter().zip(first).zip(sqrt_second) {
+        for ((&cap, m1), sqrt_m2) in self.cap.iter().zip(first_ps).zip(sqrt_second) {
             second += cap * (m1 / time);
             let root = sqrt_m2 / time;
             third += cap * root * root;

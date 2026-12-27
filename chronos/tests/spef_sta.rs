@@ -1154,6 +1154,60 @@ fn a_moment_that_overflows_is_refused_under_the_two_moment_model() {
 }
 
 #[test]
+fn the_effective_capacitance_model_forms_a_second_moment_for_its_pi_alone() {
+    let library = stdcells();
+    let netlist = design(CHAIN, &library);
+    let constraints = combinational(&["a"], &["b"]);
+    let options = AnalysisOptions {
+        wire_model: WireModel::EffectiveCapacitance,
+        ..AnalysisOptions::default()
+    };
+    let refused = |netlist: &Netlist<'_>, spef: &Spef| match analyze_with_options(
+        netlist,
+        &constraints,
+        Some(spef),
+        &options,
+    ) {
+        Err(StaError::Annotation(error)) => error,
+        other => panic!("expected an annotation error, got {other:?}"),
+    };
+    // The pi model needs the second moment of the same first moments the
+    // delays come from, and refuses the net when it is not finite.
+    let mut spef = parasitics(SECTION);
+    spef.nets[0].resistors[0].ohms = 1e100;
+    spef.nets[0].capacitors[0].cap_ff = 1e100;
+    assert_eq!(
+        refused(&netlist, &spef),
+        AnnotationError::NotATree {
+            net: "n".to_owned(),
+            error: TreeError::MomentOverflow {
+                node: "u2:A".to_owned()
+            }
+        }
+    );
+
+    // An undriven net is validated like any other and gives no delays or pi.
+    let netlist = design(&CHAIN.replace("wire n;", "wire n, spare;"), &library);
+    let spare = |extra: &str| {
+        parasitics(&format!(
+            "*D_NET spare 0\n*RES\n1 spare:1 spare:2 1\n{extra}*END\n"
+        ))
+    };
+    assert_eq!(
+        analyze_with_options(&netlist, &constraints, Some(&spare("")), &options).unwrap(),
+        analyze(&netlist, &constraints).unwrap()
+    );
+    assert!(matches!(
+        refused(&netlist, &spare("2 spare:1 spare:2 1\n")),
+        AnnotationError::NotATree { net, error: TreeError::Cycle { .. } } if net == "spare"
+    ));
+    assert!(matches!(
+        refused(&netlist, &spare("2 spare:3 spare:4 1\n")),
+        AnnotationError::NotATree { net, error: TreeError::Disconnected { .. } } if net == "spare"
+    ));
+}
+
+#[test]
 fn thresholds_that_are_not_a_pair_of_percentages_are_refused() {
     let library = stdcells();
     let netlist = design(CHAIN, &library);

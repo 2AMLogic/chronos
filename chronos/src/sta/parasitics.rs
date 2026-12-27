@@ -187,23 +187,26 @@ pub(super) fn annotate(
 
         let driver = bit.driver.map(node).transpose()?;
         let not_a_tree = |error| AnnotationError::NotATree { net: net(), error };
-        if model == WireModel::EffectiveCapacitance {
-            let pi = block
-                .pi_model(driver, &pin_caps, names.delimiters)
-                .map_err(not_a_tree)?;
-            annotation.pi.extend(pi.map(|pi| (id, pi)));
-        }
-        let wires: BTreeMap<_, Wire> = match model {
+        let (wires, pi): (BTreeMap<_, Wire>, _) = match model {
             WireModel::Elmore | WireModel::EffectiveCapacitance => block
-                .elmore_delays(driver, &pin_caps, names.delimiters, Wire::Elmore)
+                .elmore_delays(
+                    driver,
+                    &pin_caps,
+                    names.delimiters,
+                    model == WireModel::EffectiveCapacitance,
+                    Wire::Elmore,
+                )
                 .map_err(not_a_tree)?,
             WireModel::TwoMoment => block
                 .two_moment_delays(driver, &pin_caps, names.delimiters, Wire::Step)
+                .map(|wires| (wires, None))
                 .map_err(not_a_tree)?,
             WireModel::TwoMomentRamp => block
                 .two_moment_delays(driver, &pin_caps, names.delimiters, Wire::Ramp)
+                .map(|wires| (wires, None))
                 .map_err(not_a_tree)?,
         };
+        annotation.pi.extend(pi.map(|pi| (id, pi)));
         for &load in &bit.loads {
             let (Some(&wire), Some(&vertex)) = (wires.get(node(load)?), vertices.get(&load)) else {
                 // An undriven net or the driver itself (an `inout` load).
