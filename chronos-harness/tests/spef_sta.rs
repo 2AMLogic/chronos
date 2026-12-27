@@ -37,6 +37,10 @@ use chronos_harness::fixtures::{self, Fixture};
 use chronos_harness::opensta::{parse_report, OpenSta, StaRun, DELAY_CALCULATOR_LINE};
 use chronos_harness::report::{Analysis, PathPoint, PathReport, TimingReport, Transition};
 
+#[path = "../../chronos/tests/common/rc_pipeline_drivers.rs"]
+mod rc_pipeline_drivers;
+use rc_pipeline_drivers::{Fitted, FITTED};
+
 type R<T> = Result<T, Box<dyn Error>>;
 
 /// The last of the four decimals the oracle prints, in ps and in fF.
@@ -1079,7 +1083,7 @@ fn fitted_deck(
     let (resistors, capacitors, resistance, capacitance) =
         elements(net, netlist, constraints, "root");
     let end = (fitted.start + fitted.ramp).mul_add(1e4, 0.0).round() / 1e4;
-    let stop = (end + 5.0 * (resistance + fitted.ohms) * capacitance)
+    let stop = (end + 5.0 * (resistance + fitted.rd_kohm) * capacitance)
         .mul_add(1e4, 0.0)
         .round()
         / 1e4;
@@ -1090,10 +1094,10 @@ fn fitted_deck(
         net.name,
         fitted.ramp,
         fitted.start,
-        fitted.ohms,
+        fitted.rd_kohm,
         (fitted.start * 1e4).round() / 1e4,
         end,
-        (fitted.ohms * 1e4).round() / 1e4,
+        (fitted.rd_kohm * 1e4).round() / 1e4,
     );
     deck.push_str(".option reltol=1e-6 abstol=1e-20 vntol=1e-10 chgtol=1e-26\n");
     writeln!(deck, ".tran {:.6}p {stop}p", stop / 20_000.0).unwrap();
@@ -1800,89 +1804,6 @@ fn the_effective_capacitance_model_differs_from_both_oracle_reports_by_the_recor
     Ok(())
 }
 
-/// The source fitted to a driver of `rc_pipeline` under
-/// [`sta::WireModel::EffectiveCapacitanceRamp`], as its `README.md` derives
-/// it: the ramp's start and duration in ps and the resistance in kΩ it sits
-/// behind.
-#[derive(Debug, Clone, Copy)]
-struct Fitted {
-    start: f64,
-    ramp: f64,
-    ohms: f64,
-}
-
-/// The cell delay and the slew at the output of each driver of an annotated
-/// net of `rc_pipeline` under the effective-capacitance model with the
-/// fitted ramp, in ps, as its `README.md` derives them: the tables read at
-/// the delay load and at the transition load in fF, and the fitted source.
-const FITTED: [(&str, Transition, f64, f64, f64, f64, Fitted); 5] = [
-    (
-        "ckbuf/Z",
-        Transition::Rise,
-        23.4304,
-        18.9617,
-        5.7173,
-        9.9234,
-        Fitted {
-            start: 4.9104,
-            ramp: 27.3765,
-            ohms: 0.8656,
-        },
-    ),
-    (
-        "ff1/Q",
-        Transition::Rise,
-        34.6485,
-        20.1955,
-        6.5999,
-        12.8063,
-        Fitted {
-            start: 16.5559,
-            ramp: 25.2406,
-            ohms: 0.8656,
-        },
-    ),
-    (
-        "ff1/Q",
-        Transition::Fall,
-        31.6485,
-        20.1955,
-        6.5999,
-        12.8063,
-        Fitted {
-            start: 13.5559,
-            ramp: 25.2406,
-            ohms: 0.8656,
-        },
-    ),
-    (
-        "u1/ZN",
-        Transition::Rise,
-        31.1692,
-        17.4396,
-        3.8637,
-        6.8011,
-        Fitted {
-            start: 14.1792,
-            ramp: 25.2589,
-            ohms: 1.1542,
-        },
-    ),
-    (
-        "u1/ZN",
-        Transition::Fall,
-        23.4874,
-        18.2967,
-        4.0480,
-        8.5152,
-        Fitted {
-            start: 6.1673,
-            ramp: 27.6823,
-            ohms: 0.8656,
-        },
-    ),
-];
-
 #[test]
 fn rc_pipeline_under_the_fitted_effective_capacitance_model_matches_its_hand_derivation() -> R<()> {
     rc_pipeline_netlist(
@@ -1925,12 +1846,11 @@ fn rc_pipeline_under_the_fitted_effective_capacitance_model_matches_its_hand_der
             // are the tables at them, and the fit converged to a ramp.
             let mut driven = Vec::new();
             for path in &report.paths {
-                for (pin, edge, delay, slew, _, _, fitted) in FITTED {
+                for (pin, edge, delay, slew, _, _, _) in FITTED {
                     for point in points(path, pin) {
                         if point.transition == edge {
                             near(point.delay_ps, delay, pin);
                             near(point.slew_ps.unwrap(), slew, pin);
-                            assert!(fitted.ramp > 20.0, "{pin}: a ramp, not a step");
                             if !driven.contains(&(pin, edge)) {
                                 driven.push((pin, edge));
                             }
@@ -2208,18 +2128,18 @@ fn ngspice_measures_the_fitted_sources_at_the_roots_of_their_trees() -> R<()> {
         &library,
         RC_PIPELINE.sdc(),
         |netlist, constraints| {
-            for (index, (pin, _, delay, slew, _, _, fitted)) in FITTED.iter().enumerate() {
+            for (index, (pin, edge, _, _, _, _, fitted)) in FITTED.into_iter().enumerate() {
                 let net = nets
                     .iter()
-                    .find(|&&(driver, _)| driver == *pin)
-                    .ok_or("no annotated net is driven by {pin}")?
+                    .find(|&&(driver, _)| driver == pin)
+                    .ok_or_else(|| format!("no annotated net is driven by {pin}"))?
                     .1;
                 let block = spef
                     .nets
                     .iter()
                     .find(|block| block.name == net)
-                    .ok_or("the SPEF file has no net {net}")?;
-                let deck = fitted_deck(block, netlist, &constraints, *fitted);
+                    .ok_or_else(|| format!("the SPEF file has no net {net}"))?;
+                let deck = fitted_deck(block, netlist, &constraints, fitted);
                 eprint!("{deck}");
                 let file = format!("fitted{index}.cir");
                 std::fs::write(scratch.0.join(&file), &deck)?;
@@ -2253,17 +2173,16 @@ fn ngspice_measures_the_fitted_sources_at_the_roots_of_their_trees() -> R<()> {
                     .paths
                     .iter()
                     .flat_map(|path| points(path, pin))
-                    .find(|point| point.transition == FITTED[index].1)
-                    .ok_or("no point {pin}")?;
-                near(stated.delay_ps, *delay, pin);
-                near(stated.slew_ps.unwrap(), *slew, pin);
+                    .find(|point| point.transition == edge)
+                    .ok_or_else(|| format!("no {edge} at {pin}"))?;
+                let delay = stated.delay_ps;
+                let slew = stated.slew_ps.ok_or("missing driver slew")?;
                 let delay_error = delay / simulated_delay - 1.0;
                 let slew_error = slew / simulated_slew - 1.0;
                 eprintln!(
-                    "{net} driven as {pin} {}: source {fitted:?}; crossing {delay:.4} against \
+                    "{net} driven as {pin} {edge}: source {fitted:?}; crossing {delay:.4} against \
                      {simulated_delay:.4} ps ({:+.2} %); transition {slew:.4} against \
                      {simulated_slew:.4} ps ({:+.2} %)",
-                    FITTED[index].1,
                     100.0 * delay_error,
                     100.0 * slew_error
                 );

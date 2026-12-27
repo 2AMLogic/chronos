@@ -872,12 +872,13 @@ cargo run -p chronos-harness --example chronos_report -- rc_pipeline --wire-mode
 - Both loads are the fixed point: each round reads the tables at the loads,
   fits the source, and finds the lumped capacitances behind that source
   which cross 50 % and take the transition of the pi's root. The solve
-  settles when both loads repeat within 1e-9 fF, in eight rounds for the
-  clock buffer, and fails with a typed error, timing the net at its total,
-  where the resistance is not positive, where the response has no finite
-  crossing, or where the loads do not settle in 32 rounds. An arc without a
-  transition table, which an ideal clock may traverse, is annotated behind
-  a step. The model is documented in
+  refits at the candidate loads once both repeat within 1e-9 fF, and checks
+  that the new response reproduces both loads within the same tolerance.
+  The clock buffer takes nine rounds including this check. The solver times
+  the net at its total when the driver resistance or transition is invalid,
+  a crossing or load cannot be resolved, or the loads fail to settle in 32
+  rounds. An ideal clock can traverse an arc without a transition table.
+  Its delay is then annotated behind a step. The model is documented in
   [`chronos/src/sta/ceff.rs`](../../chronos/src/sta/ceff.rs).
 
 ### Fitted sources
@@ -887,10 +888,10 @@ at the input transitions the analysis gives each driver, in ps, fF and kΩ.
 
 | Net | Driver edge | `Rd` | `Tr` | `t0` | `Cd` | `Cs` |
 |---|---|---|---|---|---|---|
-| `ck` | `ckbuf/Z` | 0.8656 | 27.3765 | 4.9104 | 5.7173 | 9.9234 |
+| `ck` | `ckbuf/Z` | 0.8656 | 27.3765 | 4.9104 | 5.7174 | 9.9234 |
 | `tap` | `ff1/Q` rise | 0.8656 | 25.2406 | 16.5559 | 6.5999 | 12.8063 |
 | `tap` | `ff1/Q` fall | 0.8656 | 25.2406 | 13.5559 | 6.5999 | 12.8063 |
-| `n1` | `u1/ZN` rise | 1.1542 | 25.2589 | 14.1792 | 3.8637 | 6.8011 |
+| `n1` | `u1/ZN` rise | 1.1542 | 25.2589 | 14.1792 | 3.8638 | 6.8010 |
 | `n1` | `u1/ZN` fall | 0.8656 | 27.6823 | 6.1673 | 4.0480 | 8.5152 |
 
 Every ramp is 25 to 28 ps long, against 6.5 to 9.3 ps in the resistance
@@ -905,9 +906,9 @@ The tables below use unrounded values in the calculations.
 
 | Cell | Input slew (ps) | Delay load (fF) | Transition load (fF) | Rise delay (ps) | Fall delay (ps) | Output slew (ps) |
 |---|---|---|---|---|---|---|
-| `ckbuf` | 20 | 5.7173 | 9.9234 | 23.4304 | 23.4304 | 18.9617 |
+| `ckbuf` | 20 | 5.7174 | 9.9234 | 23.4304 | 23.4304 | 18.9617 |
 | `ff1` | 18.9617 | 6.5999 | 12.8063 | 34.6485 | 31.6485 | 20.1955 |
-| `u1` | 20.1955 | 3.8637 rise, 4.0480 fall | 6.8011 rise, 8.5152 fall | 31.1692 | 23.4874 | 17.4396 rise, 18.2967 fall |
+| `u1` | 20.1955 | 3.8638 rise, 4.0480 fall | 6.8010 rise, 8.5152 fall | 31.1692 | 23.4874 | 17.4396 rise, 18.2967 fall |
 | `ff2` | 18.9617 | 12.0 (lumped) | 12.0 | 37.8885 | 34.8885 | 19.7923 |
 
 | Pin | Rising arrival (ps) | Falling arrival (ps) |
@@ -963,20 +964,23 @@ delay of its wire where the oracle takes 10.2664 ps. The oracle's worst
 negative slack is −7.7591 ps against −6.9276 ps here, 0.83 ps apart, where
 the step source was 6.89 ps apart and Elmore 0.38 ps.
 
-| Model | Widest arrival difference (ps) | Worst slack: oracle less model (ps) |
-|---|---|---|
-| Elmore | 4.2899 | 0.3759 |
-| Step | 1.1927 | -0.7161 |
-| Ramp | 3.6672 | 1.5050 |
-| Effective capacitance | 7.6604 | -6.8948 |
-| Effective capacitance behind the fitted ramp | 1.8438 | -0.8315 |
+| Model | Widest arrival difference (ps) | Endpoint and analysis | Worst slack: oracle less model (ps) |
+|---|---:|---|---:|
+| Elmore | 4.2899 | `tap`, min and max | 0.3759 |
+| Two-moment step | 1.1927 | `ff2/D`, min | -0.7161 |
+| Two-moment ramp | 3.6672 | `ff2/D`, max | 1.5050 |
+| Effective capacitance, step source | 7.6604 | `ff2/D`, max | -6.8948 |
+| Effective capacitance, fitted ramp | 1.8438 | `tap`, min and max | -0.8315 |
 
 ### In ngspice
 
 Each fitted source was simulated by ngspice-47 as the deck below states it:
 the ramp behind its resistance, driving the tree of its net as
 [the wires in ngspice](#the-wires-in-ngspice) build it, pin capacitances
-included. `.meas` records the time of the 50 % crossing at the root, which
+included. The solver regression reads the same five stimuli as the deck
+generator. It checks each source's start, duration and resistance against
+the fit at the driver's timed input slew, within 0.00005 ps or kΩ.
+`.meas` records the time of the 50 % crossing at the root, which
 is the driver's own pin, and the time it takes between 20 % and 80 % there.
 The model states the first as the driver's delay and the second as its
 slew. The deck of `ck`, as the test writes it:
@@ -1001,7 +1005,8 @@ C4 ff2_ck 0 1.5f
 ```
 
 ```sh
-cargo test -p chronos-harness --test spef_sta ngspice -- --nocapture
+cargo test --locked -p chronos --lib the_fitted_rc_pipeline_drivers_match_the_ngspice_stimuli
+cargo test --locked -p chronos-harness --test spef_sta ngspice -- --nocapture
 ```
 
 | Net | Driven as | Source: `Tr`, `t0`, `Rd` | 50 % crossing: model, ngspice | Transition: model, ngspice |
@@ -1037,5 +1042,5 @@ below the model behind these drivers' ramps, where the ramp model's are
 within 2 %; and it passes the slew through a wire unchanged, where the
 oracle's receivers see 0.6 to 5.3 ps more. So the driver is now modelled to
 the oracle's own number, and the wire behind it is what remains. The
-fitted solve is also iterative, with a typed failure for a driver whose
-resistance is small against its net's, where Elmore is a closed form.
+fitted solve also requires iteration and can fall back to the total load
+when a table breakpoint prevents convergence.

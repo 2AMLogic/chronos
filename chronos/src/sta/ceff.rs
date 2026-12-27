@@ -100,13 +100,14 @@
 //! fixed point. Each round reads the tables at the loads, fits the source,
 //! finds the response of the pi to it and, behind the same source, the
 //! lumped capacitance whose 50 % crossing is that of the response and the
-//! one whose transition is. The solve has settled when both loads lie within
-//! [`LOAD_TOLERANCE_FF`] of those the source was fitted at; the source
-//! returned is fitted at the loads it returns. On the clock net of
-//! `rc_pipeline` it settles in eight rounds. A driver whose resistance is
-//! small against the resistance of its net can see its transition load grow
-//! with every round, since a longer ramp is a longer transition at its root:
-//! that solve ends in [`SolveError::NoConvergence`].
+//! one whose transition is. The inversion compares the load-dependent
+//! excess over the unloaded ramp's transition, evaluated from the step
+//! response integrals ([`Response::transition_excess`]). Once both loads
+//! repeat within [`LOAD_TOLERANCE_FF`], the next round fits a source at the
+//! candidate and checks that its response reproduces both loads to the same
+//! tolerance. This confirmation is included in the nine rounds on the clock
+//! net of `rc_pipeline`. A change of table segment can invalidate a
+//! candidate or keep the loads oscillating until [`SolveError::NoConvergence`].
 //!
 //! The solver tries at most [`MAX_ROUNDS`] rounds, with the delay load held
 //! between zero and the total capacitance.
@@ -118,7 +119,8 @@
 //! the STA caller takes the fallback for every [`SolveError`] of the fitted
 //! solve, and for the step source when `Rd` is not a positive finite number,
 //! a delay table that does not rise with its load or has no load axis; when
-//! a crossing or a slope is not finite; when [`MAX_ROUNDS`] pass without
+//! a crossing or slope is not finite, or the load-dependent change is too
+//! small to resolve; when [`MAX_ROUNDS`] pass without
 //! convergence; and when the physical output slew at the effective
 //! transition load is negative or non-finite. If the slew at total load is
 //! also unusable, the analysis returns
@@ -161,7 +163,7 @@ impl Loads {
     }
 }
 
-/// The source behind the driver resistance `ohms` in kΩ: a ramp from zero
+/// The source behind the driver resistance `rd_kohm` in kΩ: a ramp from zero
 /// to the full swing that starts at `start_ps` and completes it `ramp_ps`
 /// later. A ramp of no duration is a step.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -171,7 +173,7 @@ pub(super) struct Source {
     /// How long the ramp takes, in ps; zero for a step.
     pub ramp_ps: f64,
     /// The driver resistance in kΩ.
-    pub ohms: f64,
+    pub rd_kohm: f64,
 }
 
 /// A fitted source and the loads its tables are read at.
@@ -190,7 +192,7 @@ impl Fit {
             source: Source {
                 start_ps: 0.0,
                 ramp_ps: 0.0,
-                ohms: 0.0,
+                rd_kohm: 0.0,
             },
             loads: Loads::lumped(total_ff),
         }
@@ -204,8 +206,10 @@ pub(super) enum SolveError {
     /// The driver resistance is not a positive finite number.
     Resistance,
     /// The response to the source has a crossing or a transition that is not
-    /// a finite time, or the delay the start is fitted to is not finite.
+    /// a finite time, or a tabulated delay or transition is unusable.
     Response,
+    /// The load-dependent part of a ramp response is too small to resolve.
+    UnresolvedLoad,
     /// [`MAX_ROUNDS`] passed without the loads settling.
     NoConvergence,
 }
@@ -284,27 +288,22 @@ fn try_fitted_in(
         return Ok(Fit::lumped(total));
     }
     let mut loads = Loads::lumped(total);
-    loop {
-        *rounds += 1;
-        let source = fit_source(resistance(loads, tables)?, loads, levels, derate, tables)?;
+    let mut confirming = false;
+    for round in 1..=MAX_ROUNDS {
+        *rounds = round;
+        let source = fit_source(loads, levels, derate, tables)?;
         let next = response_loads(pi, source, levels)?;
         let settled = (next.delay_ff - loads.delay_ff).abs() <= LOAD_TOLERANCE_FF
             && (next.slew_ff - loads.slew_ff).abs() <= LOAD_TOLERANCE_FF;
+        // Refit at the candidate before accepting it. Even a sub-tolerance
+        // change can cross a table breakpoint and change the resistance.
+        if confirming && settled {
+            return Ok(Fit { source, loads });
+        }
+        confirming = settled;
         loads = next;
-        if settled {
-            // Fitted at the loads it returns, where that is possible.
-            let again = resistance(loads, tables)
-                .and_then(|ohms| fit_source(ohms, loads, levels, derate, tables))
-                .unwrap_or(source);
-            return Ok(Fit {
-                source: again,
-                loads,
-            });
-        }
-        if *rounds == MAX_ROUNDS {
-            return Err(SolveError::NoConvergence);
-        }
     }
+    Err(SolveError::NoConvergence)
 }
 
 /// [`try_fitted`] with the net timed at its total where the solve fails.
@@ -312,31 +311,28 @@ pub(super) fn fitted(pi: &PiModel, levels: (f64, f64), derate: f64, tables: &Tab
     try_fitted(pi, levels, derate, tables).unwrap_or_else(|_| Fit::lumped(pi.total_ff()))
 }
 
-fn resistance(loads: Loads, tables: &Tables<'_>) -> Result<f64, SolveError> {
-    let rd = (tables.resistance)(loads.delay_ff);
-    (rd.is_finite() && rd > 0.0)
-        .then_some(rd)
-        .ok_or(SolveError::Resistance)
-}
-
-/// The ramp behind `ohms` that reproduces the tables at `loads`: its
+/// The source behind the tabulated driver resistance at `loads`: its
 /// duration is the shortest one whose response into the lumped transition
 /// load takes the tabulated transition there, and its start puts the 50 %
 /// crossing into the lumped delay load at the tabulated delay. A tabulated
 /// transition no longer than the step response gives a step.
 fn fit_source(
-    ohms: f64,
     loads: Loads,
     levels: (f64, f64),
     derate: f64,
     tables: &Tables<'_>,
 ) -> Result<Source, SolveError> {
-    let lump = |load: f64| Circuit::lump(ohms, load);
+    let rd_kohm = (tables.resistance)(loads.delay_ff);
+    if !(rd_kohm.is_finite() && rd_kohm > 0.0) {
+        return Err(SolveError::Resistance);
+    }
+    let lump = |load: f64| Circuit::lump(rd_kohm, load);
     let ramp = match tables.transition {
         None => 0.0,
         Some(transition) => {
-            let target = transition(loads.slew_ff) * derate;
-            if !target.is_finite() {
+            let stated = transition(loads.slew_ff);
+            let target = stated * derate;
+            if stated < 0.0 || !target.is_finite() {
                 return Err(SolveError::Response);
             }
             let step = Response::step(lump(loads.slew_ff))
@@ -347,7 +343,7 @@ fn fit_source(
             } else {
                 let circuit = lump(loads.slew_ff);
                 let transition = |ramp: f64| {
-                    Response::ramp(circuit, 0.0, ramp)
+                    Response::ramp(circuit, ramp)
                         .transition(levels)
                         .is_some_and(|taken| taken >= target)
                 };
@@ -365,7 +361,7 @@ fn fit_source(
             }
         }
     };
-    let crossing = Response::ramp(lump(loads.delay_ff), 0.0, ramp)
+    let crossing = Response::ramp(lump(loads.delay_ff), ramp)
         .crossing(0.5)
         .ok_or(SolveError::Response)?;
     let start_ps = (tables.delay)(loads.delay_ff) - crossing;
@@ -373,7 +369,7 @@ fn fit_source(
         .then_some(Source {
             start_ps,
             ramp_ps: ramp,
-            ohms,
+            rd_kohm,
         })
         .ok_or(SolveError::Response)
 }
@@ -382,18 +378,21 @@ fn fit_source(
 /// same source and resistance, cross 50 % where the root of the pi does and
 /// take the time the root takes between `levels`.
 fn response_loads(pi: &PiModel, source: Source, levels: (f64, f64)) -> Result<Loads, SolveError> {
-    let circuit = Circuit::of(source.ohms, pi).ok_or(SolveError::Response)?;
-    let root = Response::ramp(circuit, source.start_ps, source.ramp_ps);
+    let circuit = Circuit::of(source.rd_kohm, pi).ok_or(SolveError::Response)?;
+    // A common start time cancels from both inversions.
+    let root = Response::ramp(circuit, source.ramp_ps);
     let crossing = root.crossing(0.5).ok_or(SolveError::Response)?;
-    let transition = root.transition(levels).ok_or(SolveError::Response)?;
-    let lump = |load: f64| Circuit::lump(source.ohms, load);
-    let delay =
-        |load: f64| Response::ramp(lump(load), source.start_ps, source.ramp_ps).crossing(0.5);
-    let slew =
-        |load: f64| Response::ramp(lump(load), source.start_ps, source.ramp_ps).transition(levels);
+    let excess = root.transition_excess(levels).ok_or(SolveError::Response)?;
+    if source.ramp_ps > 0.0 && (excess < f64::MIN_POSITIVE || crossing <= 0.5 * source.ramp_ps) {
+        // A passive load with nonzero capacitance and a finite resistance
+        // delays and broadens a ramp. An unresolved difference cannot
+        // distinguish a nonzero load from an unloaded ramp.
+        return Err(SolveError::UnresolvedLoad);
+    }
+    let lump = |load| Response::ramp(Circuit::lump(source.rd_kohm, load), source.ramp_ps);
     Ok(Loads {
-        delay_ff: invert_load(delay, crossing)?.clamp(0.0, pi.total_ff()),
-        slew_ff: invert_load(slew, transition)?,
+        delay_ff: invert_load(|load| lump(load).crossing(0.5), crossing)?.clamp(0.0, pi.total_ff()),
+        slew_ff: invert_load(|load| lump(load).transition_excess(levels), excess)?,
     })
 }
 
@@ -509,6 +508,21 @@ impl Circuit {
         }
     }
 
+    /// Integral of the uncompleted part of the step between two crossings.
+    fn tail_area(self, lower: f64, upper: f64) -> f64 {
+        let area = |tau: f64| {
+            if tau == 0.0 {
+                0.0
+            } else {
+                tau * (-lower / tau).exp() * -((lower - upper) / tau).exp_m1()
+            }
+        };
+        match self {
+            Self::Section { tau, rest } => rest * area(tau),
+            Self::Poles { slow, fast, a, b } => -a * area(slow) - b * area(fast),
+        }
+    }
+
     /// The integral of the step response from zero to `t`.
     fn integral(&self, t: f64) -> f64 {
         if t <= 0.0 {
@@ -540,36 +554,26 @@ fn decay(u: f64, ramp: f64, tau: f64) -> f64 {
 }
 
 /// The response at the root of a `circuit` to a [`Source`]: a ramp that
-/// starts at `start` and takes `ramp`, a ramp of no duration being a step.
+/// starts at zero and takes `ramp`, a ramp of no duration being a step.
 /// The response is monotone.
 #[derive(Debug, Clone, Copy)]
 struct Response {
     circuit: Circuit,
-    start: f64,
     ramp: f64,
 }
 
 impl Response {
     /// The response to a step at time zero.
     fn step(circuit: Circuit) -> Self {
-        Self {
-            circuit,
-            start: 0.0,
-            ramp: 0.0,
-        }
+        Self { circuit, ramp: 0.0 }
     }
 
-    /// The response to a source that starts at `start` and takes `ramp`.
-    fn ramp(circuit: Circuit, start: f64, ramp: f64) -> Self {
-        Self {
-            circuit,
-            start,
-            ramp,
-        }
+    /// The response to a source that takes `ramp`, relative to its start.
+    fn ramp(circuit: Circuit, ramp: f64) -> Self {
+        Self { circuit, ramp }
     }
 
-    fn at(&self, t: f64) -> f64 {
-        let since = t - self.start;
+    fn at(&self, since: f64) -> f64 {
         if self.ramp <= 0.0 {
             return self.circuit.step(since);
         }
@@ -595,19 +599,19 @@ impl Response {
     /// The first time the response reaches `level` of the swing, or `None`
     /// when that is not a finite time.
     fn crossing(&self, level: f64) -> Option<f64> {
-        // A step into a bare section jumps past the level at the source.
-        if self.ramp <= 0.0
-            && matches!(self.circuit, Circuit::Section { rest, .. } if rest <= 1.0 - level)
-        {
-            return Some(self.start);
+        if let Circuit::Section { tau, rest } = self.circuit {
+            if tau == 0.0 {
+                return Some(level * self.ramp);
+            }
+            // A step into a bare section can jump past the level.
+            if self.ramp == 0.0 && rest <= 1.0 - level {
+                return Some(0.0);
+            }
         }
         // The response is monotone and tends to one: bracket the crossing
         // from the slow time constant and the ramp, then bisect it to the
         // last bit.
-        let (mut low, mut high) = (self.start, self.start + self.ramp.max(self.circuit.scale()));
-        if high <= low {
-            high = low + 1.0;
-        }
+        let (mut low, mut high) = (0.0, self.ramp.max(self.circuit.scale()));
         for _ in 0..1100 {
             if !high.is_finite() {
                 return None;
@@ -616,7 +620,7 @@ impl Response {
                 return Some(bisect(low, high, |t| self.at(t) >= level));
             }
             low = high;
-            high = self.start + 2.0 * (high - self.start);
+            high *= 2.0;
         }
         None
     }
@@ -625,6 +629,23 @@ impl Response {
     /// crossing is not a finite time.
     fn transition(&self, levels: (f64, f64)) -> Option<f64> {
         Some(self.crossing(levels.1)? - self.crossing(levels.0)?)
+    }
+
+    /// Transition time in excess of the unloaded ramp's. This can be much
+    /// smaller than either crossing time. With `I` the integral of the step
+    /// response, `Tr * v(t) = I(t) - I(t - Tr)`. Between crossings `l` and
+    /// `u`, the excess is the integral of `1 - step(t)` on `[l, u]` plus
+    /// the integral of `step(t)` on `[l - Tr, u - Tr]`. These areas add.
+    fn transition_excess(&self, levels: (f64, f64)) -> Option<f64> {
+        if self.ramp == 0.0 {
+            return self.transition(levels);
+        }
+        let lower = self.crossing(levels.0)?;
+        let upper = self.crossing(levels.1)?;
+        let after_ramp =
+            self.circuit.integral(upper - self.ramp) - self.circuit.integral(lower - self.ramp);
+        let excess = self.circuit.tail_area(lower, upper) + after_ramp;
+        excess.is_finite().then_some(excess)
     }
 }
 
@@ -905,11 +926,7 @@ mod tests {
 
     /// The response into the lumped `load` behind the source `source`.
     fn into_lump(source: Source, load: f64) -> Response {
-        Response::ramp(
-            Circuit::lump(source.ohms, load),
-            source.start_ps,
-            source.ramp_ps,
-        )
+        Response::ramp(Circuit::lump(source.rd_kohm, load), source.ramp_ps)
     }
 
     #[test]
@@ -928,8 +945,8 @@ mod tests {
         let mut rounds = 0;
         let fit = try_fitted_in(&pi, LEVELS, 1.0, &tables, &mut rounds).unwrap();
         // Well within the budget of MAX_ROUNDS.
-        assert_eq!(rounds, 8, "the rounds of the solve");
-        near(fit.source.ohms, 0.6 / LN_2, 1e-12, "the resistance");
+        assert_eq!(rounds, 9, "the rounds of the solve");
+        near(fit.source.rd_kohm, 0.6 / LN_2, 1e-12, "the resistance");
         near(fit.source.ramp_ps, 27.3765, 1e-4, "the ramp");
         near(fit.source.start_ps, 4.9104, 1e-4, "the start");
         near(fit.loads.delay_ff, 5.7173, 1e-4, "the delay load");
@@ -939,7 +956,7 @@ mod tests {
         // delay and takes the tabulated transition, within 1e-9 ps and fF.
         let into_delay = into_lump(fit.source, fit.loads.delay_ff);
         near(
-            into_delay.crossing(0.5).unwrap(),
+            fit.source.start_ps + into_delay.crossing(0.5).unwrap(),
             delay(fit.loads.delay_ff),
             1e-9,
             "the delay",
@@ -1073,6 +1090,89 @@ mod tests {
     }
 
     #[test]
+    fn a_strong_driver_resolves_the_small_broadening_of_its_ramp() {
+        let tables = Tables {
+            delay: &|c| 20.0 + 0.01 * LN_2 * c,
+            transition: Some(&|c| 14.0 + 0.5 * c),
+            resistance: &|_| 0.01,
+        };
+        // Independently solve the crossings l and u on the ramp from
+        // I(l) = 0.2 Tr and I(u) = 0.8 Tr. Match u - l on the lump and
+        // the pi to the table. At both 85 and 110 decimal digits this
+        // gives the following loads for a 10 Ω driver on the two wires.
+        for (ohms, load, slew) in [
+            (10.0, 13.727548, 20.863774),
+            (1175.6, 629.782774, 328.891387),
+        ] {
+            let pi = PiModel {
+                ohms,
+                ..clock_net()
+            };
+            let fit = try_fitted(&pi, LEVELS, 1.0, &tables).unwrap();
+            near(fit.loads.slew_ff, load, 1e-6, "the transition load");
+            near(14.0 + 0.5 * fit.loads.slew_ff, slew, 1e-6, "the slew");
+        }
+    }
+
+    #[test]
+    fn an_unresolvable_transition_falls_back_to_total_load() {
+        // At 0.1 Ω even the exponential tail at the lower crossing
+        // underflows. Inverting it as zero would discard the entire load.
+        let pi = PiModel {
+            ohms: 0.1,
+            ..clock_net()
+        };
+        let tables = Tables {
+            delay: &|c| 20.0 + 0.0001 * LN_2 * c,
+            transition: Some(&|c| 14.0 + 0.5 * c),
+            resistance: &|_| 0.0001,
+        };
+        assert_eq!(
+            try_fitted(&pi, LEVELS, 1.0, &tables),
+            Err(SolveError::UnresolvedLoad)
+        );
+        assert_eq!(
+            fitted(&pi, LEVELS, 1.0, &tables),
+            Fit::lumped(pi.total_ff())
+        );
+    }
+
+    #[test]
+    fn the_transition_excess_agrees_with_resolvable_crossing_differences() {
+        let circuit = Circuit::lump(1.0, 4.0);
+        // Both thresholds after the ramp, straddling its end, and both on it.
+        for ramp in [1.0, 4.0, 32.0] {
+            let response = Response::ramp(circuit, ramp);
+            let unloaded = (LEVELS.1 - LEVELS.0) * ramp;
+            near(
+                response.transition_excess(LEVELS).unwrap(),
+                response.transition(LEVELS).unwrap() - unloaded,
+                1e-12,
+                "the transition excess",
+            );
+        }
+    }
+
+    #[test]
+    fn a_final_refit_on_a_flat_delay_segment_falls_back_to_total_load() {
+        let knee = 4.3655547206;
+        let pi = clock_net();
+        let tables = Tables {
+            delay: &|c| 20.0 + 0.6 * c.max(knee),
+            transition: Some(&|_| 14.0),
+            resistance: &|c| if c > knee { 0.6 / LN_2 } else { 0.0 },
+        };
+        assert_eq!(
+            try_fitted(&pi, LEVELS, 1.0, &tables),
+            Err(SolveError::Resistance)
+        );
+        assert_eq!(
+            fitted(&pi, LEVELS, 1.0, &tables),
+            Fit::lumped(pi.total_ff())
+        );
+    }
+
+    #[test]
     fn a_long_rc_net_gets_a_finite_fit() {
         // A net of 50 kΩ and 50 fF: the capacitance beyond the resistance
         // charges through 2500 ps, a tail far beyond any ramp of these
@@ -1147,22 +1247,28 @@ mod tests {
 
     #[test]
     fn a_solve_that_does_not_settle_is_a_typed_error_and_the_net_its_total() {
-        // A driver of almost no resistance behind the clock net: its root
-        // follows the source, so the transition there grows with the ramp
-        // fitted to it. A longer ramp means a larger transition load, that a
-        // longer ramp again, and the loads never settle: 0.01 kΩ against the
-        // 1.18 kΩ of the net.
-        let pi = clock_net();
-        let (delay, transition, _) = clock_tables();
-        let resistance = |_: f64| 0.01;
-        let tables = Tables {
-            delay: &delay,
-            transition: Some(&transition),
-            resistance: &resistance,
+        // The delay slope below 3 fF drives the load above that breakpoint;
+        // the slope above it drives it back below. A bounded solve must stop.
+        let pi = PiModel {
+            near_ff: 1.0,
+            ohms: 1000.0,
+            far_ff: 4.0,
         };
-        let error = try_fitted(&pi, LEVELS, 1.0, &tables).unwrap_err();
-        assert_eq!(error, SolveError::NoConvergence);
-        assert_eq!(fitted(&pi, LEVELS, 1.0, &tables), Fit::lumped(7.5));
+        let tables = Tables {
+            delay: &|c| 20.0 + LN_2 * (2.0 * c.min(3.0) + 0.2 * (c - 3.0).max(0.0)),
+            transition: Some(&|_| 0.1),
+            resistance: &|c| if c <= 3.0 { 2.0 } else { 0.2 },
+        };
+        let mut rounds = 0;
+        assert_eq!(
+            try_fitted_in(&pi, LEVELS, 1.0, &tables, &mut rounds),
+            Err(SolveError::NoConvergence)
+        );
+        assert_eq!(rounds, MAX_ROUNDS);
+        assert_eq!(
+            fitted(&pi, LEVELS, 1.0, &tables),
+            Fit::lumped(pi.total_ff())
+        );
     }
 
     #[test]
@@ -1203,7 +1309,7 @@ mod tests {
         // step and a very long one is the ramp itself, delayed by Rd C.
         let circuit = Circuit::lump(0.8, 5.0);
         let step = Response::step(circuit);
-        let short = Response::ramp(circuit, 0.0, 1e-9);
+        let short = Response::ramp(circuit, 1e-9);
         for t in [0.1, 1.0, 4.0, 20.0] {
             near(short.at(t), step.at(t), 1e-9, "the short ramp");
         }
@@ -1213,7 +1319,7 @@ mod tests {
             1e-9,
             "the step's crossing",
         );
-        let long = Response::ramp(circuit, 0.0, 400.0);
+        let long = Response::ramp(circuit, 400.0);
         near(
             long.crossing(0.5).unwrap(),
             200.0 + 4.0,
@@ -1236,8 +1342,8 @@ mod tests {
             "no capacitance",
         );
         near(
-            Response::ramp(bare, 2.0, 10.0).crossing(0.5).unwrap(),
-            7.0,
+            Response::ramp(bare, 10.0).crossing(0.5).unwrap(),
+            5.0,
             1e-9,
             "no capacitance",
         );
