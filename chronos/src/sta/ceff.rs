@@ -61,7 +61,10 @@
 //! iteration starts from the total capacitance, reads `Rd` at the current
 //! load, and takes the effective capacitance of the response as the next
 //! load. It stops when the next load is within [`TOLERANCE`] of the current
-//! one, as a fraction of the total, and runs at most [`MAX_ROUNDS`] rounds.
+//! one, as a fraction of the total, and `Rd` there is within [`TOLERANCE`] of
+//! the `Rd` that gave it, relatively: two close loads on two sides of an axis
+//! point of the table read different slopes and do not count. It runs at most
+//! [`MAX_ROUNDS`] rounds.
 //! A table linear in its load has one slope and the iteration ends in its
 //! second round. The slope of an interpolated table is piecewise constant in
 //! the load, so the step from one load to the next is too: the iteration
@@ -88,7 +91,8 @@ const LN_2: f64 = std::f64::consts::LN_2;
 pub(super) const MAX_ROUNDS: usize = 32;
 
 /// The iteration has converged when two loads in a row are this close, as a
-/// fraction of the total capacitance of the net.
+/// fraction of the total capacitance of the net, and their driver resistances
+/// are this close, as a fraction of the resistance.
 const TOLERANCE: f64 = 1e-6;
 
 /// The loads in fF the delay table and the transition table of a driver are
@@ -127,15 +131,20 @@ fn converged(pi: &PiModel, levels: (f64, f64), resistance: impl Fn(f64) -> f64) 
         return Some(Loads::lumped(total));
     }
     let mut load = total;
+    let mut rd = resistance(load);
     for _ in 0..MAX_ROUNDS {
-        let rd = resistance(load);
         if !(rd.is_finite() && rd > 0.0) {
             return None;
         }
         let step = Step::of(rd, pi)?;
         let next = (step.crossing(0.5)? / (rd * LN_2)).clamp(0.0, total);
-        if (next - load).abs() > TOLERANCE * total {
-            load = next;
+        // Loads this close can still lie on two sides of an axis point of
+        // the table, so the accepted load must select the same resistance.
+        let next_rd = if next == load { rd } else { resistance(next) };
+        let settled =
+            (next - load).abs() <= TOLERANCE * total && (next_rd - rd).abs() <= TOLERANCE * rd;
+        if !settled {
+            (load, rd) = (next, next_rd);
             continue;
         }
         let (lower, upper) = levels;

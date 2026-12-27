@@ -1632,6 +1632,52 @@ fn a_table_whose_slope_jumps_with_the_load_leaves_the_net_at_its_total() {
 }
 
 #[test]
+fn loads_within_the_tolerance_but_across_a_table_knot_are_not_converged() {
+    use chronos::liberty::{Table, Variable};
+    use chronos::nldm::Table1d;
+
+    // Delay slopes of ln 2 times 2, 0.799999 and 0.8 ps/fF, so Rd is those
+    // figures in kilohm. From the 5 fF of the net the loads run 1.65383151,
+    // 1.65383003, 3.71602337 and 1.65383151 fF again. The first two are
+    // within the tolerance but on two sides of the knot at 1.653831 fF.
+    let knots = vec![0.0, 1.653831, 3.0, 10.0];
+    let mut delays = vec![0.0];
+    for (span, slope) in knots.windows(2).zip([2.0, 0.799999, 0.8]) {
+        delays.push(delays[delays.len() - 1] + LN_2 * slope * (span[1] - span[0]));
+    }
+    let table = |values: Vec<f64>| {
+        Some(Table::One {
+            variable_1: Variable::TotalOutputNetCapacitance,
+            table: Table1d::new(knots.clone(), values).unwrap(),
+        })
+    };
+    let mut library = stdcells();
+    let arc = &mut library.cells[0].pins[1].timing[0];
+    arc.cell_rise = table(delays.clone());
+    arc.cell_fall = arc.cell_rise.clone();
+    arc.rise_transition = table(knots.iter().map(|c| c * 4.0_f64.ln()).collect());
+    arc.fall_transition = arc.rise_transition.clone();
+
+    let netlist = design(CHAIN, &library);
+    let constraints = combinational(&["a"], &["b"]);
+    let spef = parasitics(
+        "*D_NET n 3\n*CONN\n*I u1:ZN O\n*I u2:A I\n*CAP\n1 u1:ZN 1\n2 u2:A 2\n*RES\n1 u1:ZN u2:A 1\n*END\n",
+    );
+    let shielded = effective_capacitance(&library, &netlist, &constraints, &spef);
+    let options = AnalysisOptions {
+        wire_model: WireModel::Elmore,
+        slew_thresholds: library.slew_thresholds,
+        ..AnalysisOptions::default()
+    };
+    let elmore = analyze_with_options(&netlist, &constraints, Some(&spef), &options).unwrap();
+    assert_eq!(shielded.paths, elmore.paths);
+    assert_eq!(shielded.annotations, elmore.annotations);
+    let driver = point(path(&shielded, "b", Analysis::Max), "u1/ZN");
+    within(driver.delay, 4.148_206, 1e-6);
+    within(driver.slew, 5.0 * 4.0_f64.ln(), 1e-9);
+}
+
+#[test]
 fn an_ideal_clock_states_its_cells_at_the_effective_load_and_changes_no_path() {
     let library = stdcells();
     let netlist = design(PIPELINE, &library);
