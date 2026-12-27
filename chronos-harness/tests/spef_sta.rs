@@ -425,11 +425,55 @@ fn the_oracle_with_lumped_cap_differs_by_the_elmore_wire_delays_alone() -> R<()>
     Ok(())
 }
 
-/// What the oracle reports for one endpoint of `rc_pipeline` with its
-/// default delay calculator, less what `chronos::sta` reports, in ps:
-/// the endpoint and its analysis, then the differences in arrival, in
-/// required time and in slack.
+/// What the oracle reports for one endpoint of `rc_pipeline`, less what
+/// `chronos::sta` reports under a wire model, in ps: the endpoint and its
+/// analysis, then the differences in arrival, in required time and in slack.
 type Recorded = (&'static str, Analysis, f64, f64, f64);
+
+/// Checks the report of `chronos::sta`, `native`, against the oracle's,
+/// made with the delay calculator `what`, row by row: each report holds
+/// exactly one path to the endpoint of every distinct row of `recorded`,
+/// under its analysis, and no other, and the oracle's arrival, required time
+/// and slack differ from the analysis's by the recorded amounts, within
+/// [`TOLERANCE`]. Returns the largest absolute arrival difference measured.
+#[track_caller]
+fn check_recorded(
+    native: &TimingReport,
+    oracle: &TimingReport,
+    recorded: &[Recorded],
+    what: &str,
+) -> f64 {
+    let rows = recorded
+        .iter()
+        .map(|&(endpoint, analysis, _, _, _)| (endpoint, analysis))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        rows.len(),
+        recorded.len(),
+        "{what}: a row is recorded twice"
+    );
+    for (report, whose) in [(native, "chronos::sta"), (oracle, "the oracle")] {
+        assert_eq!(
+            report.paths.len(),
+            rows.len(),
+            "{what}: the paths of {whose}"
+        );
+    }
+    let mut widest = 0.0_f64;
+    for &(endpoint, analysis, arrival, required, slack) in recorded {
+        let (ours, theirs) = (
+            path(native, endpoint, analysis),
+            path(oracle, endpoint, analysis),
+        );
+        let what = format!("{what}: {endpoint} {analysis}");
+        let difference = theirs.arrival_ps - ours.arrival_ps;
+        near(difference, arrival, &what);
+        near(theirs.required_ps - ours.required_ps, required, &what);
+        near(theirs.slack_ps - ours.slack_ps, slack, &what);
+        widest = widest.max(difference.abs());
+    }
+    widest
+}
 
 /// The differences recorded against `dmp_ceff_elmore`, which is the delay
 /// calculator the program uses when none is chosen (OpenSTA 3.1.0).
@@ -467,17 +511,13 @@ const RECORDED: [Recorded; 8] = [
 fn the_oracle_with_its_default_calculator_differs_by_the_recorded_amounts() -> R<()> {
     let (_, native) = rc_pipeline()?;
     let oracle = oracle("dmp_ceff_elmore")?;
-    assert_eq!(oracle.endpoints.len(), RECORDED.len());
+    check_recorded(&native, &oracle, &RECORDED, "dmp_ceff_elmore");
 
-    for (endpoint, analysis, arrival, required, slack) in RECORDED {
+    // The same pins, on the same edges, with the same loads and fanouts.
+    for (endpoint, analysis, ..) in RECORDED {
         let ours = path(&native, endpoint, analysis);
         let theirs = path(&oracle, endpoint, analysis);
         let what = format!("{endpoint} {analysis}");
-        near(theirs.arrival_ps - ours.arrival_ps, arrival, &what);
-        near(theirs.required_ps - ours.required_ps, required, &what);
-        near(theirs.slack_ps - ours.slack_ps, slack, &what);
-
-        // The same pins, on the same edges, with the same loads and fanouts.
         for (ours, theirs) in [
             (&ours.points, &theirs.points),
             (&ours.capture_points, &theirs.capture_points),
@@ -660,11 +700,6 @@ fn rc_pipeline_under_the_two_moment_model_matches_its_hand_derivation() -> R<()>
     Ok(())
 }
 
-/// What the oracle reports for one endpoint of `rc_pipeline`, less what the
-/// two-moment model of `chronos::sta` reports, in ps: the endpoint and its
-/// analysis, then the differences in arrival, in required time and in slack.
-type TwoMomentRecorded = (&'static str, Analysis, f64, f64, f64);
-
 /// The differences of the two-moment model against `dmp_ceff_elmore`, the
 /// delay calculator the program uses when none is chosen (OpenSTA 3.1.0).
 ///
@@ -690,7 +725,7 @@ type TwoMomentRecorded = (&'static str, Analysis, f64, f64, f64);
 /// against 0.3759 ps under the Elmore model: `ff2/D` fails by 7.043 ps here
 /// and by 7.7591 ps in the oracle, and `tap`, which fails by 3.525 ps under
 /// the Elmore model and meets by 0.7649 ps in the oracle, meets by 0.9278 ps.
-const TWO_MOMENT_RECORDED: [TwoMomentRecorded; 8] = [
+const TWO_MOMENT_RECORDED: [Recorded; 8] = [
     ("dout", Analysis::Min, 0.6672, 0.0, 0.6672),
     ("dout", Analysis::Max, 0.6672, 0.0, -0.6672),
     ("ff1/D", Analysis::Min, 0.0, 0.5086, -0.5086),
@@ -704,7 +739,7 @@ const TWO_MOMENT_RECORDED: [TwoMomentRecorded; 8] = [
 /// The differences of the two-moment model against `lumped_cap`, which gives
 /// a wire no delay and no slew: what the wires of `rc_pipeline` take at
 /// every endpoint, the slower edges behind them included.
-const TWO_MOMENT_AGAINST_LUMPED: [TwoMomentRecorded; 8] = [
+const TWO_MOMENT_AGAINST_LUMPED: [Recorded; 8] = [
     ("dout", Analysis::Min, -8.2546, 0.0, -8.2546),
     ("dout", Analysis::Max, -8.2546, 0.0, 8.2546),
     ("ff1/D", Analysis::Min, 0.0, -4.1873, 4.1873),
@@ -715,35 +750,6 @@ const TWO_MOMENT_AGAINST_LUMPED: [TwoMomentRecorded; 8] = [
     ("tap", Analysis::Max, -13.5472, 0.0, 13.5472),
 ];
 
-/// Oracle less native, for every endpoint: what [`TwoMomentRecorded`] holds.
-fn differences(native: &TimingReport, oracle: &TimingReport) -> Vec<TwoMomentRecorded> {
-    let all = [
-        ("dout", Analysis::Min),
-        ("dout", Analysis::Max),
-        ("ff1/D", Analysis::Min),
-        ("ff1/D", Analysis::Max),
-        ("ff2/D", Analysis::Min),
-        ("ff2/D", Analysis::Max),
-        ("tap", Analysis::Min),
-        ("tap", Analysis::Max),
-    ];
-    all.iter()
-        .map(|&(endpoint, analysis)| {
-            let (ours, theirs) = (
-                path(native, endpoint, analysis),
-                path(oracle, endpoint, analysis),
-            );
-            (
-                endpoint,
-                analysis,
-                theirs.arrival_ps - ours.arrival_ps,
-                theirs.required_ps - ours.required_ps,
-                theirs.slack_ps - ours.slack_ps,
-            )
-        })
-        .collect()
-}
-
 #[test]
 fn the_two_moment_model_differs_from_both_oracle_reports_by_the_recorded_amounts() -> R<()> {
     let (_, native) = rc_pipeline_with(sta::WireModel::TwoMoment)?;
@@ -752,17 +758,7 @@ fn the_two_moment_model_differs_from_both_oracle_reports_by_the_recorded_amounts
         ("lumped_cap", &TWO_MOMENT_AGAINST_LUMPED),
     ] {
         let oracle = oracle(calculator)?;
-        let actual = differences(&native, &oracle);
-        assert_eq!(actual.len(), recorded.len(), "{calculator}");
-        for ((endpoint, analysis, arrival, required, slack), &(at, under, a, r, s)) in
-            actual.iter().zip(recorded.iter())
-        {
-            assert_eq!((*endpoint, *analysis), (at, under), "{calculator}");
-            let what = format!("{calculator}: {endpoint} {analysis}");
-            near(*arrival, a, &what);
-            near(*required, r, &what);
-            near(*slack, s, &what);
-        }
+        check_recorded(&native, &oracle, recorded, calculator);
         // The same pins, on the same edges, with the same loads and fanouts.
         for (ours, theirs) in native.paths.iter().zip(&oracle.paths) {
             assert_eq!(ours.endpoint, theirs.endpoint, "{calculator}");
@@ -807,14 +803,16 @@ fn the_two_moment_model_differs_from_both_oracle_reports_by_the_recorded_amounts
             "{pin}: {ours} against {theirs}, was {before}"
         );
     }
-    let widest = |report: &TimingReport| {
-        differences(report, &oracle)
-            .iter()
-            .map(|&(_, _, arrival, _, _)| arrival.abs())
-            .fold(0.0, f64::max)
-    };
-    near(widest(native), 1.1927, "the widest arrival difference");
-    near(widest(&elmore), 4.2899, "under the Elmore model");
+    near(
+        check_recorded(native, &oracle, &TWO_MOMENT_RECORDED, "dmp_ceff_elmore"),
+        1.1927,
+        "the widest arrival difference",
+    );
+    near(
+        check_recorded(&elmore, &oracle, &RECORDED, "dmp_ceff_elmore"),
+        4.2899,
+        "under the Elmore model",
+    );
     Ok(())
 }
 
@@ -1280,7 +1278,7 @@ fn rc_pipeline_under_the_ramp_model_matches_its_hand_derivation() -> R<()> {
 }
 
 /// The differences of the ramp model against `dmp_ceff_elmore` (OpenSTA
-/// 3.1.0), as [`TwoMomentRecorded`] holds them.
+/// 3.1.0), as [`Recorded`] holds them.
 ///
 /// The wires are near: the oracle's delays at the five receivers are within
 /// 0.6 ps of the model's, 0.03 ps at `ff1/CK`. The arrivals are not: the
@@ -1290,7 +1288,7 @@ fn rc_pipeline_under_the_ramp_model_matches_its_hand_derivation() -> R<()> {
 /// with an annotated net is earlier in the oracle, by 0.91 to 3.67 ps, and
 /// the worst slack is 1.505 ps apart, against 0.7161 ps under the step model
 /// and 0.3759 ps under the Elmore model.
-const RAMP_RECORDED: [TwoMomentRecorded; 8] = [
+const RAMP_RECORDED: [Recorded; 8] = [
     ("dout", Analysis::Min, -0.9113, 0.0, -0.9113),
     ("dout", Analysis::Max, -0.9113, 0.0, 0.9113),
     ("ff1/D", Analysis::Min, 0.0, -1.2729, 1.2729),
@@ -1305,17 +1303,7 @@ const RAMP_RECORDED: [TwoMomentRecorded; 8] = [
 fn the_ramp_model_differs_from_the_default_oracle_report_by_the_recorded_amounts() -> R<()> {
     let (_, native) = rc_pipeline_with(sta::WireModel::TwoMomentRamp)?;
     let oracle = oracle("dmp_ceff_elmore")?;
-    let actual = differences(&native, &oracle);
-    assert_eq!(actual.len(), RAMP_RECORDED.len());
-    for ((endpoint, analysis, arrival, required, slack), (at, under, a, r, s)) in
-        actual.into_iter().zip(RAMP_RECORDED)
-    {
-        assert_eq!((endpoint, analysis), (at, under));
-        let what = format!("{endpoint} {analysis}");
-        near(arrival, a, &what);
-        near(required, r, &what);
-        near(slack, s, &what);
-    }
+    check_recorded(&native, &oracle, &RAMP_RECORDED, "dmp_ceff_elmore");
     // The wire delays alone.
     for (pin, delay, _) in RAMP_WIRES {
         let theirs = oracle
@@ -1696,18 +1684,7 @@ fn the_effective_capacitance_model_differs_from_both_oracle_reports_by_the_recor
     .enumerate()
     {
         let oracle = oracle(calculator)?;
-        let actual = differences(&native, &oracle);
-        assert_eq!(actual.len(), recorded.len(), "{calculator}");
-        for ((endpoint, analysis, arrival, required, slack), &(at, under, a, r, s)) in
-            actual.iter().zip(recorded.iter())
-        {
-            assert_eq!((*endpoint, *analysis), (at, under), "{calculator}");
-            let what = format!("{calculator}: {endpoint} {analysis}");
-            near(*arrival, a, &what);
-            near(*required, r, &what);
-            near(*slack, s, &what);
-        }
-        assert_eq!(native.paths.len(), oracle.paths.len(), "{calculator}");
+        check_recorded(&native, &oracle, recorded, calculator);
         for ours in &native.paths {
             let theirs = path(&oracle, &ours.endpoint, ours.analysis);
             for (side, ours_pins, their_pins) in [
