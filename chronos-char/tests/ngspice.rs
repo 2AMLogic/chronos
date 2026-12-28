@@ -484,7 +484,15 @@ fn check_readback(
             }
         );
         for (group, amperes) in cell.leakage_power.iter().zip(amperes) {
-            assert_eq!(group.value, amperes * GRID.corner.voltage);
+            // Sixteen significant digits round-trip the written
+            // value to within an ulp or two.
+            let watts = amperes * GRID.corner.voltage;
+            assert!(
+                (group.value - watts).abs() <= 1e-12 * watts.abs(),
+                "{}: {} vs {watts}",
+                group.when.as_deref().unwrap_or(""),
+                group.value
+            );
         }
         // One internal_power group per arc, with the energy of each sample.
         let output = cell.pin("Y").unwrap();
