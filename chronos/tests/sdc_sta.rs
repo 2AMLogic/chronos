@@ -1385,3 +1385,94 @@ fn an_ideal_clock_pays_its_network_latency_where_a_propagated_one_times_it() {
         108.0
     );
 }
+
+#[test]
+fn ideal_network_latency_is_paid_once_past_a_checked_gate() {
+    // A NAND2 that checks its enable B against its clock input A and passes
+    // the clock on to a flip-flop.
+    let check = |kind: &str, rise: &str, fall: &str| {
+        format!(
+            "timing () {{ related_pin : \"A\"; timing_type : {kind};
+            rise_constraint ( constraint_2x2 ) {{ index_1 ( \"5.0, 50.0\" );
+            index_2 ( \"5.0, 50.0\" ); values ( {rise} ); }}
+            fall_constraint ( constraint_2x2 ) {{ index_1 ( \"5.0, 50.0\" );
+            index_2 ( \"5.0, 50.0\" ); values ( {fall} ); }} }}\n"
+        )
+    };
+    let lib = include_str!("../../fixtures/chronos_test_stdcells.lib");
+    let (before, nand) = lib.split_once("cell ( NAND2 )").unwrap();
+    let (head, tail) = nand.split_once("pin ( B ) {").unwrap();
+    let lib = format!(
+        "{before}cell ( NAND2 ){head}pin ( B ) {{\n{}{}{tail}",
+        check(
+            "setup_rising",
+            "\"9.25, 20.5\", \"9.25, 20.5\"",
+            "\"7, 16\", \"7, 16\""
+        ),
+        check(
+            "hold_rising",
+            "\"3.5, 8\", \"3.5, 8\"",
+            "\"2.5, 7\", \"2.5, 7\""
+        ),
+    );
+    let library = Library::from_ast(&parse_library(&lib).unwrap()).unwrap();
+    let design = parse_design(
+        "module top(input clk, input en, input d, output q); wire g;
+        NAND2 gate(.A(clk), .B(en), .ZN(g)); DFF ff(.CK(g), .D(d), .Q(q)); endmodule",
+    )
+    .unwrap();
+    let netlist = link(&design.modules[0], &library).unwrap();
+    let run = |latency: &str| {
+        let source = format!(
+            "create_clock -name clk -period 100 [get_ports clk]
+            create_clock -name v -period 100
+            set_input_transition 20 [get_ports {{clk en d}}]
+            set_input_delay 42 -clock clk [get_ports d]
+            set_input_delay 0 -clock v [get_ports en]
+            {latency}"
+        );
+        let parsed = sdc::parse(&source, &netlist, &library).unwrap();
+        analyze(&netlist, &TimingConstraints::try_from(&parsed).unwrap()).unwrap()
+    };
+    let plain = run("");
+    let late = run("set_clock_latency 10 [get_clocks clk]");
+    let find = |result: &TimingResult, endpoint: &str, analysis| {
+        result
+            .paths
+            .iter()
+            .find(|path| path.endpoint == endpoint && path.analysis == analysis)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing {analysis} path to {endpoint}"))
+    };
+    for analysis in [Analysis::Max, Analysis::Min] {
+        // Both sides of the register's check count from the clock.
+        let before = find(&plain, "ff/D", analysis);
+        let after = find(&late, "ff/D", analysis);
+        assert!((after.slack - before.slack).abs() < 1e-9, "{analysis}");
+        for pin in ["gate/A", "gate/ZN", "ff/CK"] {
+            let at = |path: &chronos::sta::Path| {
+                path.capture_points
+                    .iter()
+                    .find(|point| point.pin == pin)
+                    .unwrap()
+                    .arrival
+            };
+            assert!((at(&after) - at(&before) - 10.0).abs() < 1e-9, "{pin}");
+        }
+        let paid: f64 = after.capture_points.iter().map(|p| p.clock_latency).sum();
+        assert_eq!(paid, 10.0, "{analysis}");
+        // The gate's own check captures on the delayed clock, while its
+        // data counts from a virtual clock without latency.
+        let before = find(&plain, "gate/B", analysis);
+        let after = find(&late, "gate/B", analysis);
+        let moved = match analysis {
+            Analysis::Max => 10.0,
+            Analysis::Min => -10.0,
+        };
+        assert!(
+            (after.slack - before.slack - moved).abs() < 1e-9,
+            "{analysis}"
+        );
+    }
+    assert!((find(&late, "ff/D", Analysis::Max).slack + 5.0).abs() < 1e-9);
+}

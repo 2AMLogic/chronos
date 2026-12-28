@@ -265,8 +265,9 @@
 //! open launches on arrival and *borrows* from the logic behind the latch
 //! the time since the opening edge. Nothing appears at the output before
 //! the launch from the opening edge. The data must reach the pin before the
-//! closing edge less the setup time, so the most a latch lends is the time
-//! it is open less its setup time; data later than that fails the check,
+//! closing edge less the setup time and the setup uncertainty, so the most
+//! a latch lends is the time it is open less both; data later than that
+//! fails the check,
 //! and a [`LatchBorrow`] on a [`Path`] states what each latch lent and the
 //! limit. Under `Max` a path that ends at the data pin of a latch states the
 //! borrow there last, after the latches it went through; a hold path states
@@ -337,7 +338,7 @@
 //! counts from the clock, under an ideal and a propagated clock alike. The
 //! network latency ([`ClockLatency::network`], without `-source`) is what an
 //! ideal clock pays for its network: the ideal network is crossed without
-//! delay except for its last hop, into the clock pin of a register, which
+//! delay except where it first reaches the clock pin of a register: that hop
 //! carries the latency ([`Analyzer::edge_timing`](Analyzer::edge_timing)),
 //! so the source port does not move by it and the pins within the network
 //! do not either. A propagated clock times its network instead and pays no
@@ -346,7 +347,7 @@
 //! that launches it and under the opposite analysis where it captures, by
 //! [`Clock::reference_latency`]: the source latency, and the network latency
 //! of an ideal clock. So the source latency is counted once on each side of
-//! a check, and an ideal network latency once at each register clock pin
+//! a check, and an ideal network latency once on each path to a clock pin
 //! and once at each I/O delay.
 //!
 //! `set_clock_uncertainty` states the margin a check gives up on account of
@@ -1809,7 +1810,8 @@ pub struct LatchBorrow {
     /// that edge and waited for it.
     pub borrowed: f64,
     /// The most the latch can lend in ps: the time it is open, from the
-    /// opening edge to the closing edge, less the setup time the path reads.
+    /// opening edge to the closing edge, less the setup time the path reads
+    /// and the setup uncertainty of the capturing clock.
     pub limit: f64,
 }
 
@@ -1909,8 +1911,13 @@ pub struct PathPoint {
     pub arrival: f64,
     /// The delay in ps of what produced the edge: of the arc of a cell, or
     /// of the wire of a net bit with extracted parasitics. Zero at the
-    /// startpoint, and at a pin that receives a net bit without parasitics.
+    /// startpoint, and at a pin that receives a net bit without parasitics
+    /// or ideal clock latency.
     pub delay: f64,
+    /// The part of `delay` in ps that no arc or wire produced: the network
+    /// latency of an ideal clock ([`ClockLatency::network`]), at the pin
+    /// where the clock pays it. Zero elsewhere.
+    pub clock_latency: f64,
     /// The slew at the pin in ps.
     pub slew: f64,
     /// The capacitance in fF of the net the pin drives, if it drives one.
@@ -2368,6 +2375,10 @@ struct Arrival {
     slew: f64,
     /// How the arrival reached the vertex; `None` where timing starts.
     via: Option<Via>,
+    /// The ideal network latency in ps already in `time`: a clock waveform
+    /// pays it at the first register clock pin it reaches, and does not pay
+    /// it again at the ones behind that pin.
+    network: f64,
     tag: ArrivalTag,
 }
 
@@ -2385,6 +2396,8 @@ struct Via {
     /// Through the data-to-output arc of a latch, the time the data waited
     /// for the opening edge and the delay of the arc.
     delay: f64,
+    /// The ideal clock network latency in ps within `delay`.
+    latency: f64,
     /// How many periods earlier in ps the edge made the path start, so that
     /// a loop of latches settles: the data leaving a latch counts from the
     /// opening edge it left on, which is a period or more after the one the
@@ -3663,6 +3676,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                             time,
                             slew,
                             via: None,
+                            network: 0.0,
                         },
                     )
                 };
@@ -3766,9 +3780,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                                     (delay, slew, delay, 0.0)
                                 }
                             };
+                            let latency = self.network_latency(e, &source, analysis);
                             candidates.push((
                                 to,
                                 Arrival {
+                                    network: source.network + latency,
                                     tag,
                                     time: source.time + delay,
                                     slew,
@@ -3776,6 +3792,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                                         edge: e,
                                         from,
                                         delay: waited,
+                                        latency,
                                         rebase,
                                         tag: source.tag,
                                     }),
@@ -3805,6 +3822,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                         time: 0.0,
                         slew: 0.0,
                         via: None,
+                        network: 0.0,
                     };
                     candidates.extend(EDGES.map(|edge| (edge, start)));
                 }
@@ -3812,6 +3830,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 for (_, candidate) in &mut candidates {
                     candidate.time = 0.0;
                     candidate.via = None;
+                    candidate.network = 0.0;
                     candidate.tag = tag;
                 }
             }
@@ -4211,6 +4230,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 &opening,
                 &crossing.closing,
             );
+            let margin = crossing
+                .closing
+                .tag
+                .clock()
+                .map_or(0.0, |(launch, _)| self.launches[launch].uncertainty.setup);
             let setup =
                 self.setup_time(latch.data, via.from, &crossing.closing, &source, analysis)?;
             borrows.push(LatchBorrow {
@@ -4218,7 +4242,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     .netlist
                     .report_name(self.graph.vertices[latch.data.0].terminal),
                 borrowed,
-                limit: width - setup,
+                limit: width - setup - margin,
             });
         }
         Ok(borrows)
@@ -4258,9 +4282,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
 
     /// The delay and outgoing slew of a transition admitted by `crossed`.
     /// Both timing passes use the same input slew and electrical model. An
-    /// ideal clock crosses its network without delay, except for its last
-    /// hop, into the clock pin of a register, which carries the network
-    /// latency the clock states in place of the delay of its network.
+    /// ideal clock crosses its network without delay, except where it first
+    /// reaches the clock pin of a register: that hop carries the network
+    /// latency the clock states in place of the delay of its network
+    /// ([`Analyzer::network_latency`]).
     fn edge_timing(
         &self,
         e: EdgeId,
@@ -4270,20 +4295,34 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     ) -> Result<(f64, f64), StaError> {
         let edge = &self.graph.edges[e.0];
         if self.ideal_edge(source.tag, edge) {
-            let latency = match source.tag {
-                ArrivalTag::Clock {
-                    launch,
-                    source_edge,
-                } if self.graph.vertices[edge.to.0].clock => self.launches[launch]
+            return Ok((self.network_latency(e, source, analysis), source.slew));
+        }
+        self.physical_timing(e, source.slew, to)
+    }
+
+    /// The ideal network latency the waveform `source` pays on the edge `e`:
+    /// the clock's, on the first hop into a checked clock pin, and zero on
+    /// every other. A gate that checks its enable against its clock input
+    /// and passes the clock on pays it there, not again at the flip-flop
+    /// behind it.
+    fn network_latency(&self, e: EdgeId, source: &Arrival, analysis: Analysis) -> f64 {
+        let edge = &self.graph.edges[e.0];
+        match source.tag {
+            ArrivalTag::Clock {
+                launch,
+                source_edge,
+            } if self.ideal_edge(source.tag, edge)
+                && self.graph.vertices[edge.to.0].clock
+                && source.network == 0.0 =>
+            {
+                self.launches[launch]
                     .clock
                     .latency
                     .network
-                    .get(analysis, source_edge),
-                _ => 0.0,
-            };
-            return Ok((latency, source.slew));
+                    .get(analysis, source_edge)
+            }
+            _ => 0.0,
         }
-        self.physical_timing(e, source.slew, to)
     }
 
     /// The delay and outgoing slew of the edge `e` for the input slew `slew`.
@@ -4849,7 +4888,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                         times.borrow = capture.opening.and_then(|(opening, _)| {
                             let (borrowed, width) =
                                 self.borrow(data.time, times.capture, &opening, &capture.clock?.0);
-                            Some((borrowed, width - value))
+                            let margin = capture
+                                .clock
+                                .map_or(0.0, |(_, launch, _)| launch.uncertainty.setup);
+                            Some((borrowed, width - value - margin))
                         });
                     }
                     visit(tag, edge, data, capture, times);
@@ -5236,6 +5278,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             transition: edge,
             arrival: arrival.time + shift,
             delay: arrival.via.map_or(0.0, |via| via.delay),
+            clock_latency: arrival.via.map_or(0.0, |via| via.latency),
             slew: arrival.slew,
             cap: net.map(|net| self.caps[net.0]),
             fanout: net.map(|net| self.fanout[net.0]),
