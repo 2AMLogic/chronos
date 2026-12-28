@@ -339,7 +339,18 @@ plan step 5 as the README states it. The next work is the first item of
   Today both JSON schemas live in the harness crate.
 - **Open-PDK regression libraries** fetched by pinned reference, which
   [`CONTRIBUTING.md`](CONTRIBUTING.md) permits; today the tree holds one
-  one-cell IHP sg13g2 excerpt.
+  one-cell IHP sg13g2 excerpt. The first step is taken as an opt-in probe
+  outside CI (#216): `scripts/sky130-probe.sh` fetches the full
+  `sky130_fd_sc_hd__tt_025C_1v80.lib` by pinned reference and SHA-256, and
+  times a 1102-cell block of the repository's own with `chronos::sta` and
+  with OpenSTA 3.1.0 as separate engines
+  ([`chronos-harness/probes/sky130/README.md`](chronos-harness/probes/sky130/README.md)).
+  `chronos::sta` stops at the Liberty model, on `normalized_voltage`, four
+  `timing_type` values and the scalar template the format defines (#218),
+  and the Verilog reader stops on the constant pin connection and the
+  `assign` statements of the netlist (#219);
+  OpenSTA times the 888 endpoints. Comparing the two engines' slacks waits
+  on those; #220 takes the differences.
 
 ## Blocked and waiting
 

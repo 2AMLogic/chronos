@@ -1722,3 +1722,67 @@ fn the_live_oracle_reads_generated_wide_and_error_named_clocks() {
         parse_report(&captured("inv_chain").replace("vclk", "ErrorClk")).unwrap()
     );
 }
+
+#[test]
+fn the_command_file_reads_the_lef_files_before_the_libraries() {
+    let tcl = StaRun::new("block")
+        .lef("tech.lef")
+        .lef("cells lef[1].lef")
+        .liberty("cells.lib")
+        .verilog("block.v")
+        .sdc("block.sdc")
+        .command_file();
+    let lines: Vec<&str> = tcl.lines().collect();
+    let at = |line: &str| {
+        lines
+            .iter()
+            .position(|l| *l == line)
+            .unwrap_or_else(|| panic!("no line {line:?} in\n{tcl}"))
+    };
+    let tech = at(r#"read_lef "tech.lef""#);
+    let cells = at(r#"read_lef "cells lef\[1].lef""#);
+    let liberty = at(r#"read_liberty "cells.lib""#);
+    let verilog = at(r#"read_verilog "block.v""#);
+    assert!(tech < cells && cells < liberty && liberty < verilog);
+    // A run without a LEF file reads none, as the `sta` program cannot.
+    assert!(!StaRun::new("block")
+        .liberty("cells.lib")
+        .command_file()
+        .contains("read_lef"));
+}
+
+#[test]
+fn a_diagnostic_record_is_a_whole_word_and_keeps_its_bracketed_code() {
+    use chronos_harness::opensta::diagnostic_record;
+
+    assert_eq!(diagnostic_record("ErrorClk 100.000000 0.000000"), None);
+    assert_eq!(diagnostic_record("WarningNet 1.0"), None);
+    assert_eq!(
+        diagnostic_record("[WARNING ODB-0176] message"),
+        Some(("warning", "[WARNING ODB-0176]"))
+    );
+    assert_eq!(
+        diagnostic_record("  [ERROR STA-0001] message"),
+        Some(("error", "[ERROR STA-0001]"))
+    );
+    assert_eq!(
+        diagnostic_record("Error: no such file"),
+        Some(("error", "Error: no such file"))
+    );
+}
+
+#[test]
+fn report_rows_that_start_with_a_name_are_not_records() {
+    let text = "\
+Clock                   Period          Waveform
+----------------------------------------------------
+Error                 100.0000      0.0000   50.0000
+Error.bus             100.0000      0.0000   50.0000
+                                                 Error.n (net)
+Error: after the table
+";
+    let records: Vec<_> = chronos_harness::opensta::diagnostic_records(text)
+        .map(|(kind, _, line)| (kind, line))
+        .collect();
+    assert_eq!(records, [("error", "Error: after the table")]);
+}

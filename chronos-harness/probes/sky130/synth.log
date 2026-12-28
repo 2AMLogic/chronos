@@ -1,0 +1,1103 @@
+
+ /----------------------------------------------------------------------------\
+ |  yosys -- Yosys Open SYnthesis Suite                                       |
+ |  Copyright (C) 2012 - 2026  Claire Xenia Wolf <claire@yosyshq.com>         |
+ |  Distributed under an ISC-like license, type "license" to see terms        |
+ \----------------------------------------------------------------------------/
+ Yosys 0.67+post (git sha1 b8e7da6f40ae8f552c116bf6c359b07c6533e159, Release, GNU /usr/bin/c++ 13.3.0)
+
+-- Executing script file `target/sky130-probe/synth.ys' --
+
+1. Executing Verilog-2005 frontend: chronos-harness/probes/sky130/sky130_block.v
+Parsing Verilog input from `chronos-harness/probes/sky130/sky130_block.v' to AST representation.
+Generating RTLIL representation for module `\chronos_sky130_block'.
+Successfully finished Verilog frontend.
+
+2. Executing SYNTH pass.
+
+2.1. Executing HIERARCHY pass (managing design hierarchy).
+
+2.1.1. Analyzing design hierarchy..
+Top module:  \chronos_sky130_block
+
+2.1.2. Analyzing design hierarchy..
+Top module:  \chronos_sky130_block
+Removed 0 unused modules.
+
+2.2. Executing PROC pass (convert processes to netlists).
+
+2.2.1. Executing PROC_CLEAN pass (remove empty switches from decision trees).
+Cleaned up 0 empty switches.
+
+2.2.2. Executing PROC_RMDEAD pass (remove dead branches from decision trees).
+Marked 8 switch rules as full_case in process $proc$chronos-harness/probes/sky130/sky130_block.v:132$91 in module chronos_sky130_block.
+Marked 8 switch rules as full_case in process $proc$chronos-harness/probes/sky130/sky130_block.v:132$67 in module chronos_sky130_block.
+Marked 2 switch rules as full_case in process $proc$chronos-harness/probes/sky130/sky130_block.v:264$64 in module chronos_sky130_block.
+Marked 2 switch rules as full_case in process $proc$chronos-harness/probes/sky130/sky130_block.v:252$60 in module chronos_sky130_block.
+Marked 1 switch rules as full_case in process $proc$chronos-harness/probes/sky130/sky130_block.v:243$57 in module chronos_sky130_block.
+Marked 1 switch rules as full_case in process $proc$chronos-harness/probes/sky130/sky130_block.v:225$53 in module chronos_sky130_block.
+Marked 1 switch rules as full_case in process $proc$chronos-harness/probes/sky130/sky130_block.v:215$51 in module chronos_sky130_block.
+Marked 1 switch rules as full_case in process $proc$chronos-harness/probes/sky130/sky130_block.v:199$49 in module chronos_sky130_block.
+Marked 1 switch rules as full_case in process $proc$chronos-harness/probes/sky130/sky130_block.v:189$47 in module chronos_sky130_block.
+Removed 1 dead cases from process $proc$chronos-harness/probes/sky130/sky130_block.v:167$39 in module chronos_sky130_block.
+Marked 2 switch rules as full_case in process $proc$chronos-harness/probes/sky130/sky130_block.v:167$39 in module chronos_sky130_block.
+Marked 4 switch rules as full_case in process $proc$chronos-harness/probes/sky130/sky130_block.v:107$16 in module chronos_sky130_block.
+Marked 1 switch rules as full_case in process $proc$chronos-harness/probes/sky130/sky130_block.v:59$6 in module chronos_sky130_block.
+Removed a total of 1 dead cases.
+
+2.2.3. Executing PROC_PRUNE pass (remove redundant assignments in processes).
+Removed 17 redundant assignments.
+Promoted 13 assignments to connections.
+
+2.2.4. Executing PROC_INIT pass (extract init attributes).
+
+2.2.5. Executing PROC_ARST pass (detect async resets in processes).
+Found async reset \rst_dist_q in `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:264$64'.
+Found async reset \rst_dist_q in `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:252$60'.
+Found async reset \rst_dist_q in `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:243$57'.
+Found async reset \rst_dist_q in `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:225$53'.
+Found async reset \rst_dist_q in `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:215$51'.
+Found async reset \rst_dist_q in `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:199$49'.
+Found async reset \rst_dist_q in `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:189$47'.
+Found async reset \rst_dist_q in `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:167$39'.
+Found async reset \rst_n in `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:59$6'.
+
+2.2.6. Executing PROC_ROM pass (convert switches to ROMs).
+Converted 0 switches.
+<suppressed ~26 debug messages>
+
+2.2.7. Executing PROC_MUX pass (convert decision trees to multiplexers).
+Creating decoders for process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:132$91'.
+     1/8: $8\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$113
+     2/8: $7\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$111
+     3/8: $6\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$109
+     4/8: $5\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$107
+     5/8: $4\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$105
+     6/8: $3\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$103
+     7/8: $2\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$101
+     8/8: $1\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$99
+Creating decoders for process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:132$67'.
+     1/8: $8\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$89
+     2/8: $7\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$87
+     3/8: $6\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$85
+     4/8: $5\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$83
+     5/8: $4\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$81
+     6/8: $3\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$79
+     7/8: $2\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$77
+     8/8: $1\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$75
+Creating decoders for process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:264$64'.
+     1/2: $0\rf3[15:0]
+     2/2: $0\rf2[15:0]
+Creating decoders for process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:252$60'.
+     1/2: $0\rf1[15:0]
+     2/2: $0\rf0[15:0]
+Creating decoders for process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:243$57'.
+     1/1: $0\crc_out[15:0]
+Creating decoders for process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:225$53'.
+     1/5: $0\status_s3_q[7:0]
+     2/5: $0\valid_s3_q[0:0]
+     3/5: $0\status_out[7:0]
+     4/5: $0\valid_out[0:0]
+     5/5: $0\acc_out[15:0]
+Creating decoders for process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:215$51'.
+     1/2: $0\seed_s2_q[15:0]
+     2/2: $0\prod_s2_q[15:0]
+Creating decoders for process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:199$49'.
+     1/5: $0\addr_s2_q[1:0]
+     2/5: $0\cmd_s2_q[3:0]
+     3/5: $0\seed_s1_q[15:0]
+     4/5: $0\addr_s1_q[1:0]
+     5/5: $0\cmd_s1_q[3:0]
+Creating decoders for process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:189$47'.
+     1/2: $0\b_s1_q[7:0]
+     2/2: $0\a_s1_q[7:0]
+Creating decoders for process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:167$39'.
+     1/2: $0\commits_q[7:0]
+     2/2: $0\state_q[1:0]
+Creating decoders for process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:107$16'.
+     1/4: $4\shifted[15:0]
+     2/4: $3\shifted[15:0]
+     3/4: $2\shifted[15:0]
+     4/4: $1\shifted[15:0]
+Creating decoders for process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:59$6'.
+     1/2: $0\rst_dist_q[0:0]
+     2/2: $0\rst_sync_1_q[0:0]
+
+2.2.8. Executing PROC_DLATCH pass (convert process syncs to latches).
+No latch inferred for signal `\chronos_sky130_block.\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$3.$result' from process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:132$91'.
+No latch inferred for signal `\chronos_sky130_block.\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$2.$result' from process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:132$67'.
+No latch inferred for signal `\chronos_sky130_block.\shifted' from process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:107$16'.
+
+2.2.9. Executing PROC_DFF pass (convert process syncs to FFs).
+Creating register for signal `\chronos_sky130_block.\rf2' using process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:264$64'.
+  created $adff cell `$procdff$210' with positive edge clock and positive level reset.
+Creating register for signal `\chronos_sky130_block.\rf3' using process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:264$64'.
+  created $adff cell `$procdff$215' with positive edge clock and positive level reset.
+Creating register for signal `\chronos_sky130_block.\rf0' using process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:252$60'.
+  created $adff cell `$procdff$220' with positive edge clock and positive level reset.
+Creating register for signal `\chronos_sky130_block.\rf1' using process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:252$60'.
+  created $adff cell `$procdff$225' with positive edge clock and positive level reset.
+Creating register for signal `\chronos_sky130_block.\crc_out' using process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:243$57'.
+  created $adff cell `$procdff$230' with positive edge clock and positive level reset.
+Creating register for signal `\chronos_sky130_block.\acc_out' using process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:225$53'.
+  created $adff cell `$procdff$235' with positive edge clock and positive level reset.
+Creating register for signal `\chronos_sky130_block.\status_out' using process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:225$53'.
+  created $adff cell `$procdff$240' with positive edge clock and positive level reset.
+Creating register for signal `\chronos_sky130_block.\valid_out' using process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:225$53'.
+  created $adff cell `$procdff$245' with positive edge clock and positive level reset.
+Creating register for signal `\chronos_sky130_block.\valid_s3_q' using process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:225$53'.
+  created $adff cell `$procdff$250' with positive edge clock and positive level reset.
+Creating register for signal `\chronos_sky130_block.\status_s3_q' using process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:225$53'.
+  created $adff cell `$procdff$255' with positive edge clock and positive level reset.
+Creating register for signal `\chronos_sky130_block.\prod_s2_q' using process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:215$51'.
+  created $adff cell `$procdff$260' with positive edge clock and positive level reset.
+Creating register for signal `\chronos_sky130_block.\seed_s2_q' using process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:215$51'.
+  created $adff cell `$procdff$265' with positive edge clock and positive level reset.
+Creating register for signal `\chronos_sky130_block.\cmd_s1_q' using process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:199$49'.
+  created $adff cell `$procdff$270' with positive edge clock and positive level reset.
+Creating register for signal `\chronos_sky130_block.\addr_s1_q' using process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:199$49'.
+  created $adff cell `$procdff$275' with positive edge clock and positive level reset.
+Creating register for signal `\chronos_sky130_block.\seed_s1_q' using process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:199$49'.
+  created $adff cell `$procdff$280' with positive edge clock and positive level reset.
+Creating register for signal `\chronos_sky130_block.\cmd_s2_q' using process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:199$49'.
+  created $adff cell `$procdff$285' with positive edge clock and positive level reset.
+Creating register for signal `\chronos_sky130_block.\addr_s2_q' using process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:199$49'.
+  created $adff cell `$procdff$290' with positive edge clock and positive level reset.
+Creating register for signal `\chronos_sky130_block.\a_s1_q' using process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:189$47'.
+  created $adff cell `$procdff$295' with positive edge clock and positive level reset.
+Creating register for signal `\chronos_sky130_block.\b_s1_q' using process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:189$47'.
+  created $adff cell `$procdff$300' with positive edge clock and positive level reset.
+Creating register for signal `\chronos_sky130_block.\state_q' using process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:167$39'.
+  created $adff cell `$procdff$305' with positive edge clock and positive level reset.
+Creating register for signal `\chronos_sky130_block.\commits_q' using process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:167$39'.
+  created $adff cell `$procdff$310' with positive edge clock and positive level reset.
+Creating register for signal `\chronos_sky130_block.\rst_sync_1_q' using process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:59$6'.
+  created $adff cell `$procdff$315' with positive edge clock and positive level reset.
+Creating register for signal `\chronos_sky130_block.\rst_dist_q' using process `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:59$6'.
+  created $adff cell `$procdff$320' with positive edge clock and positive level reset.
+
+2.2.10. Executing PROC_MEMWR pass (convert process memory writes to cells).
+
+2.2.11. Executing PROC_CLEAN pass (remove empty switches from decision trees).
+Found and cleaned up 8 empty switches in `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:132$91'.
+Removing empty process `chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:132$91'.
+Found and cleaned up 8 empty switches in `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:132$67'.
+Removing empty process `chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:132$67'.
+Found and cleaned up 2 empty switches in `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:264$64'.
+Removing empty process `chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:264$64'.
+Found and cleaned up 2 empty switches in `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:252$60'.
+Removing empty process `chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:252$60'.
+Removing empty process `chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:243$57'.
+Removing empty process `chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:225$53'.
+Removing empty process `chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:215$51'.
+Removing empty process `chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:199$49'.
+Removing empty process `chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:189$47'.
+Found and cleaned up 2 empty switches in `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:167$39'.
+Removing empty process `chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:167$39'.
+Found and cleaned up 4 empty switches in `\chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:107$16'.
+Removing empty process `chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:107$16'.
+Removing empty process `chronos_sky130_block.$proc$chronos-harness/probes/sky130/sky130_block.v:59$6'.
+Cleaned up 26 empty switches.
+
+2.2.12. Executing OPT_EXPR pass (perform const folding).
+Optimizing module chronos_sky130_block.
+<suppressed ~71 debug messages>
+
+2.3. Executing CHECK pass (checking for obvious problems).
+Checking module chronos_sky130_block...
+Found and reported 0 problems.
+
+2.4. Executing FLATTEN pass (flatten design).
+
+2.5. Executing OPT_EXPR pass (perform const folding).
+Optimizing module chronos_sky130_block.
+
+2.6. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module \chronos_sky130_block..
+Removed 32 unused cells and 177 unused wires.
+<suppressed ~33 debug messages>
+
+2.7. Executing CHECK pass (checking for obvious problems).
+Checking module chronos_sky130_block...
+Found and reported 0 problems.
+
+2.8. Executing OPT pass (performing simple optimizations).
+
+2.8.1. Executing OPT_EXPR pass (perform const folding).
+Optimizing module chronos_sky130_block.
+
+2.8.2. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `\chronos_sky130_block'.
+Computing hashes of 111 cells of `\chronos_sky130_block'.
+Finding duplicate cells in `\chronos_sky130_block'.
+Computing hashes of 108 cells of `\chronos_sky130_block'.
+Finding duplicate cells in `\chronos_sky130_block'.
+<suppressed ~9 debug messages>
+Removed a total of 3 cells.
+
+2.8.3. Executing OPT_MUXTREE pass (detect dead branches in mux trees).
+Running muxtree optimizer on module \chronos_sky130_block..
+  Creating internal representation of mux trees.
+  Evaluating internal representation of mux trees.
+  Analyzing evaluation results.
+Removed 0 multiplexer ports.
+<suppressed ~151 debug messages>
+
+2.8.4. Executing OPT_REDUCE pass (consolidate $*mux and $reduce_* inputs).
+  Optimizing cells in module \chronos_sky130_block.
+Performed a total of 0 changes.
+
+2.8.5. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `\chronos_sky130_block'.
+Computing hashes of 108 cells of `\chronos_sky130_block'.
+Finding duplicate cells in `\chronos_sky130_block'.
+Removed a total of 0 cells.
+
+2.8.6. Executing OPT_DFF pass (perform DFF optimizations).
+
+2.8.7. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module \chronos_sky130_block..
+Removed 0 unused cells and 3 unused wires.
+<suppressed ~1 debug messages>
+
+2.8.8. Executing OPT_EXPR pass (perform const folding).
+Optimizing module chronos_sky130_block.
+
+2.8.9. Rerunning OPT passes. (Maybe there is more to do..)
+
+2.8.10. Executing OPT_MUXTREE pass (detect dead branches in mux trees).
+Running muxtree optimizer on module \chronos_sky130_block..
+  Creating internal representation of mux trees.
+  Evaluating internal representation of mux trees.
+  Analyzing evaluation results.
+Removed 0 multiplexer ports.
+<suppressed ~151 debug messages>
+
+2.8.11. Executing OPT_REDUCE pass (consolidate $*mux and $reduce_* inputs).
+  Optimizing cells in module \chronos_sky130_block.
+Performed a total of 0 changes.
+
+2.8.12. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `\chronos_sky130_block'.
+Computing hashes of 108 cells of `\chronos_sky130_block'.
+Finding duplicate cells in `\chronos_sky130_block'.
+Removed a total of 0 cells.
+
+2.8.13. Executing OPT_DFF pass (perform DFF optimizations).
+
+2.8.14. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module \chronos_sky130_block..
+
+2.8.15. Executing OPT_EXPR pass (perform const folding).
+Optimizing module chronos_sky130_block.
+
+2.8.16. Finished fast OPT passes. (There is nothing left to do.)
+
+2.9. Executing FSM pass (extract and optimize FSM).
+
+2.9.1. Executing FSM_DETECT pass (finding FSMs in design).
+Not marking chronos_sky130_block.state_q as FSM state register:
+    Users of register don't seem to benefit from recoding.
+
+2.9.2. Executing FSM_EXTRACT pass (extracting FSM from design).
+
+2.9.3. Executing FSM_OPT pass (simple optimizations of FSMs).
+
+2.9.4. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module \chronos_sky130_block..
+
+2.9.5. Executing FSM_OPT pass (simple optimizations of FSMs).
+
+2.9.6. Executing FSM_RECODE pass (re-assigning FSM state encoding).
+
+2.9.7. Executing FSM_INFO pass (dumping all available information on FSM cells).
+
+2.9.8. Executing FSM_MAP pass (mapping FSMs to basic logic).
+
+2.10. Executing OPT pass (performing simple optimizations).
+
+2.10.1. Executing OPT_EXPR pass (perform const folding).
+Optimizing module chronos_sky130_block.
+
+2.10.2. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `\chronos_sky130_block'.
+Computing hashes of 108 cells of `\chronos_sky130_block'.
+Finding duplicate cells in `\chronos_sky130_block'.
+Removed a total of 0 cells.
+
+2.10.3. Executing OPT_MUXTREE pass (detect dead branches in mux trees).
+Running muxtree optimizer on module \chronos_sky130_block..
+  Creating internal representation of mux trees.
+  Evaluating internal representation of mux trees.
+  Analyzing evaluation results.
+Removed 0 multiplexer ports.
+<suppressed ~151 debug messages>
+
+2.10.4. Executing OPT_REDUCE pass (consolidate $*mux and $reduce_* inputs).
+  Optimizing cells in module \chronos_sky130_block.
+Performed a total of 0 changes.
+
+2.10.5. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `\chronos_sky130_block'.
+Computing hashes of 108 cells of `\chronos_sky130_block'.
+Finding duplicate cells in `\chronos_sky130_block'.
+Removed a total of 0 cells.
+
+2.10.6. Executing OPT_DFF pass (perform DFF optimizations).
+Adding EN signal on $procdff$305 ($adff) from module chronos_sky130_block (D = $0\state_q[1:0], Q = \state_q).
+Adding EN signal on $procdff$225 ($adff) from module chronos_sky130_block (D = \prod_s2_q, Q = \rf1).
+Adding EN signal on $procdff$310 ($adff) from module chronos_sky130_block (D = $add$chronos-harness/probes/sky130/sky130_block.v:175$41_Y, Q = \commits_q).
+Adding EN signal on $procdff$220 ($adff) from module chronos_sky130_block (D = \prod_s2_q, Q = \rf0).
+Adding EN signal on $procdff$215 ($adff) from module chronos_sky130_block (D = \prod_s2_q, Q = \rf3).
+Adding EN signal on $procdff$210 ($adff) from module chronos_sky130_block (D = \prod_s2_q, Q = \rf2).
+
+2.10.7. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module \chronos_sky130_block..
+Removed 9 unused cells and 9 unused wires.
+<suppressed ~10 debug messages>
+
+2.10.8. Executing OPT_EXPR pass (perform const folding).
+Optimizing module chronos_sky130_block.
+<suppressed ~1 debug messages>
+
+2.10.9. Rerunning OPT passes. (Maybe there is more to do..)
+
+2.10.10. Executing OPT_MUXTREE pass (detect dead branches in mux trees).
+Running muxtree optimizer on module \chronos_sky130_block..
+  Creating internal representation of mux trees.
+  Evaluating internal representation of mux trees.
+  Analyzing evaluation results.
+Removed 0 multiplexer ports.
+<suppressed ~137 debug messages>
+
+2.10.11. Executing OPT_REDUCE pass (consolidate $*mux and $reduce_* inputs).
+  Optimizing cells in module \chronos_sky130_block.
+Performed a total of 0 changes.
+
+2.10.12. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `\chronos_sky130_block'.
+Computing hashes of 108 cells of `\chronos_sky130_block'.
+Finding duplicate cells in `\chronos_sky130_block'.
+Computing hashes of 107 cells of `\chronos_sky130_block'.
+Finding duplicate cells in `\chronos_sky130_block'.
+<suppressed ~3 debug messages>
+Removed a total of 1 cells.
+
+2.10.13. Executing OPT_DFF pass (perform DFF optimizations).
+
+2.10.14. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module \chronos_sky130_block..
+Removed 0 unused cells and 1 unused wires.
+<suppressed ~1 debug messages>
+
+2.10.15. Executing OPT_EXPR pass (perform const folding).
+Optimizing module chronos_sky130_block.
+
+2.10.16. Rerunning OPT passes. (Maybe there is more to do..)
+
+2.10.17. Executing OPT_MUXTREE pass (detect dead branches in mux trees).
+Running muxtree optimizer on module \chronos_sky130_block..
+  Creating internal representation of mux trees.
+  Evaluating internal representation of mux trees.
+  Analyzing evaluation results.
+Removed 0 multiplexer ports.
+<suppressed ~137 debug messages>
+
+2.10.18. Executing OPT_REDUCE pass (consolidate $*mux and $reduce_* inputs).
+  Optimizing cells in module \chronos_sky130_block.
+Performed a total of 0 changes.
+
+2.10.19. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `\chronos_sky130_block'.
+Computing hashes of 107 cells of `\chronos_sky130_block'.
+Finding duplicate cells in `\chronos_sky130_block'.
+Removed a total of 0 cells.
+
+2.10.20. Executing OPT_DFF pass (perform DFF optimizations).
+
+2.10.21. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module \chronos_sky130_block..
+
+2.10.22. Executing OPT_EXPR pass (perform const folding).
+Optimizing module chronos_sky130_block.
+
+2.10.23. Finished fast OPT passes. (There is nothing left to do.)
+
+2.11. Executing WREDUCE pass (reducing word size of cells).
+Removed top 1 bits (of 2) from port B of cell chronos_sky130_block.$auto$opt_dff.cc:320:make_patterns_logic$357 ($ne).
+Removed top 15 bits (of 16) from port B of cell chronos_sky130_block.$add$chronos-harness/probes/sky130/sky130_block.v:99$10 ($add).
+Removed top 1 bits (of 17) from port A of cell chronos_sky130_block.$add$chronos-harness/probes/sky130/sky130_block.v:100$12 ($add).
+Removed top 1 bits (of 17) from port B of cell chronos_sky130_block.$add$chronos-harness/probes/sky130/sky130_block.v:100$12 ($add).
+Removed top 1 bits (of 2) from port B of cell chronos_sky130_block.$add$chronos-harness/probes/sky130/sky130_block.v:138$29 ($add).
+Removed top 7 bits (of 8) from port B of cell chronos_sky130_block.$add$chronos-harness/probes/sky130/sky130_block.v:175$41 ($add).
+Removed top 3 bits (of 16) from mux cell chronos_sky130_block.$procmux$116 ($mux).
+Removed top 3 bits (of 16) from mux cell chronos_sky130_block.$procmux$119 ($mux).
+Removed top 3 bits (of 16) from mux cell chronos_sky130_block.$procmux$122 ($mux).
+Removed top 3 bits (of 16) from mux cell chronos_sky130_block.$procmux$125 ($mux).
+Removed top 3 bits (of 16) from mux cell chronos_sky130_block.$procmux$128 ($mux).
+Removed top 3 bits (of 16) from mux cell chronos_sky130_block.$procmux$131 ($mux).
+Removed top 3 bits (of 16) from mux cell chronos_sky130_block.$procmux$134 ($mux).
+Removed top 3 bits (of 16) from mux cell chronos_sky130_block.$procmux$137 ($mux).
+Removed top 3 bits (of 16) from mux cell chronos_sky130_block.$procmux$140 ($mux).
+Removed top 3 bits (of 16) from mux cell chronos_sky130_block.$procmux$143 ($mux).
+Removed top 3 bits (of 16) from mux cell chronos_sky130_block.$procmux$146 ($mux).
+Removed top 3 bits (of 16) from mux cell chronos_sky130_block.$procmux$149 ($mux).
+Removed top 3 bits (of 16) from mux cell chronos_sky130_block.$procmux$152 ($mux).
+Removed top 3 bits (of 16) from mux cell chronos_sky130_block.$procmux$155 ($mux).
+Removed top 3 bits (of 16) from mux cell chronos_sky130_block.$procmux$158 ($mux).
+Removed top 3 bits (of 16) from mux cell chronos_sky130_block.$procmux$161 ($mux).
+Removed top 1 bits (of 2) from port B of cell chronos_sky130_block.$procmux$192_CMP0 ($eq).
+
+2.12. Executing PEEPOPT pass (run peephole optimizers).
+
+2.13. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module \chronos_sky130_block..
+
+2.14. Executing ALUMACC pass (create $alu and $macc cells).
+Extracting $alu and $macc cells in module chronos_sky130_block:
+  creating $macc model for $add$chronos-harness/probes/sky130/sky130_block.v:175$41 ($add).
+  creating $macc model for $add$chronos-harness/probes/sky130/sky130_block.v:138$29 ($add).
+  creating $macc model for $add$chronos-harness/probes/sky130/sky130_block.v:100$12 ($add).
+  creating $macc model for $add$chronos-harness/probes/sky130/sky130_block.v:99$10 ($add).
+  creating $macc model for $mul$chronos-harness/probes/sky130/sky130_block.v:78$8 ($mul).
+  creating $alu model for $macc $add$chronos-harness/probes/sky130/sky130_block.v:99$10.
+  creating $alu model for $macc $add$chronos-harness/probes/sky130/sky130_block.v:100$12.
+  creating $alu model for $macc $add$chronos-harness/probes/sky130/sky130_block.v:138$29.
+  creating $alu model for $macc $add$chronos-harness/probes/sky130/sky130_block.v:175$41.
+  creating $macc cell for $mul$chronos-harness/probes/sky130/sky130_block.v:78$8: $auto$alumacc.cc:382:replace_macc$377
+  creating $alu cell for $add$chronos-harness/probes/sky130/sky130_block.v:175$41: $auto$alumacc.cc:512:replace_alu$378
+  creating $alu cell for $add$chronos-harness/probes/sky130/sky130_block.v:138$29: $auto$alumacc.cc:512:replace_alu$381
+  creating $alu cell for $add$chronos-harness/probes/sky130/sky130_block.v:100$12: $auto$alumacc.cc:512:replace_alu$384
+  creating $alu cell for $add$chronos-harness/probes/sky130/sky130_block.v:99$10: $auto$alumacc.cc:512:replace_alu$387
+  created 4 $alu and 1 $macc cells.
+
+2.15. Executing SHARE pass (SAT-based resource sharing).
+
+2.16. Executing OPT pass (performing simple optimizations).
+
+2.16.1. Executing OPT_EXPR pass (perform const folding).
+Optimizing module chronos_sky130_block.
+
+2.16.2. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `\chronos_sky130_block'.
+Computing hashes of 107 cells of `\chronos_sky130_block'.
+Finding duplicate cells in `\chronos_sky130_block'.
+Removed a total of 0 cells.
+
+2.16.3. Executing OPT_MUXTREE pass (detect dead branches in mux trees).
+Running muxtree optimizer on module \chronos_sky130_block..
+  Creating internal representation of mux trees.
+  Evaluating internal representation of mux trees.
+  Analyzing evaluation results.
+Removed 0 multiplexer ports.
+<suppressed ~137 debug messages>
+
+2.16.4. Executing OPT_REDUCE pass (consolidate $*mux and $reduce_* inputs).
+  Optimizing cells in module \chronos_sky130_block.
+Performed a total of 0 changes.
+
+2.16.5. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `\chronos_sky130_block'.
+Computing hashes of 107 cells of `\chronos_sky130_block'.
+Finding duplicate cells in `\chronos_sky130_block'.
+Removed a total of 0 cells.
+
+2.16.6. Executing OPT_DFF pass (perform DFF optimizations).
+
+2.16.7. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module \chronos_sky130_block..
+
+2.16.8. Executing OPT_EXPR pass (perform const folding).
+Optimizing module chronos_sky130_block.
+
+2.16.9. Finished fast OPT passes. (There is nothing left to do.)
+
+2.17. Executing MEMORY pass.
+
+2.17.1. Executing OPT_MEM pass (optimize memories).
+Performed a total of 0 transformations.
+
+2.17.2. Executing OPT_MEM_PRIORITY pass (removing unnecessary memory write priority relations).
+Performed a total of 0 transformations.
+
+2.17.3. Executing OPT_MEM_FEEDBACK pass (finding memory read-to-write feedback paths).
+
+2.17.4. Executing MEMORY_BMUX2ROM pass (converting muxes to ROMs).
+
+2.17.5. Executing MEMORY_DFF pass (merging $dff cells to $memrd).
+
+2.17.6. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module \chronos_sky130_block..
+
+2.17.7. Executing MEMORY_SHARE pass (consolidating $memrd/$memwr cells).
+
+2.17.8. Executing OPT_MEM_WIDEN pass (optimize memories where all ports are wide).
+Performed a total of 0 transformations.
+
+2.17.9. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module \chronos_sky130_block..
+
+2.17.10. Executing MEMORY_COLLECT pass (generating $mem cells).
+
+2.18. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module \chronos_sky130_block..
+
+2.19. Executing OPT pass (performing simple optimizations).
+
+2.19.1. Executing OPT_EXPR pass (perform const folding).
+Optimizing module chronos_sky130_block.
+<suppressed ~108 debug messages>
+
+2.19.2. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `\chronos_sky130_block'.
+Computing hashes of 106 cells of `\chronos_sky130_block'.
+Finding duplicate cells in `\chronos_sky130_block'.
+Removed a total of 0 cells.
+
+2.19.3. Executing OPT_DFF pass (perform DFF optimizations).
+
+2.19.4. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module \chronos_sky130_block..
+Removed 0 unused cells and 39 unused wires.
+<suppressed ~1 debug messages>
+
+2.19.5. Finished fast OPT passes.
+
+2.20. Executing MEMORY_MAP pass (converting memories to logic and flip-flops).
+
+2.21. Executing OPT pass (performing simple optimizations).
+
+2.21.1. Executing OPT_EXPR pass (perform const folding).
+Optimizing module chronos_sky130_block.
+
+2.21.2. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `\chronos_sky130_block'.
+Computing hashes of 106 cells of `\chronos_sky130_block'.
+Finding duplicate cells in `\chronos_sky130_block'.
+Removed a total of 0 cells.
+
+2.21.3. Executing OPT_MUXTREE pass (detect dead branches in mux trees).
+Running muxtree optimizer on module \chronos_sky130_block..
+  Creating internal representation of mux trees.
+  Evaluating internal representation of mux trees.
+  Analyzing evaluation results.
+Removed 0 multiplexer ports.
+<suppressed ~136 debug messages>
+
+2.21.4. Executing OPT_REDUCE pass (consolidate $*mux and $reduce_* inputs).
+  Optimizing cells in module \chronos_sky130_block.
+    Consolidated identical input bits for $mux cell $procmux$161:
+      Old ports: A={ $auto$opt_expr.cc:206:group_cell_inputs$390 [3:0] \crc_out [7:0] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$393 [1] $auto$opt_expr.cc:206:group_cell_inputs$390 [2:0] \crc_out [7:5] $auto$opt_expr.cc:206:group_cell_inputs$393 [0] \crc_out [3:0] 1'1 }, Y=$1\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$75 [12:0]
+      New ports: A={ $auto$opt_expr.cc:206:group_cell_inputs$390 [3] \crc_out [4] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$393 1'1 }, Y={ $1\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$75 [12] $1\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$75 [5] $1\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$75 [0] }
+      New connections: { $1\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$75 [11:6] $1\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$75 [4:1] } = { $auto$opt_expr.cc:206:group_cell_inputs$390 [2:0] \crc_out [7:5] \crc_out [3:0] }
+    Consolidated identical input bits for $mux cell $procmux$158:
+      Old ports: A={ $1\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$75 [11:0] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$397 [1] $1\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$75 [10:5] $auto$opt_expr.cc:206:group_cell_inputs$397 [0] $1\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$75 [3:0] 1'1 }, Y=$2\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$77 [12:0]
+      New ports: A={ $1\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$75 [11] $1\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$75 [4] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$397 1'1 }, Y={ $2\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$77 [12] $2\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$77 [5] $2\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$77 [0] }
+      New connections: { $2\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$77 [11:6] $2\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$77 [4:1] } = { $1\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$75 [10:5] $1\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$75 [3:0] }
+    Consolidated identical input bits for $mux cell $procmux$155:
+      Old ports: A={ $2\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$77 [11:0] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$401 [1] $2\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$77 [10:5] $auto$opt_expr.cc:206:group_cell_inputs$401 [0] $2\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$77 [3:0] 1'1 }, Y=$3\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$79 [12:0]
+      New ports: A={ $2\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$77 [11] $2\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$77 [4] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$401 1'1 }, Y={ $3\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$79 [12] $3\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$79 [5] $3\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$79 [0] }
+      New connections: { $3\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$79 [11:6] $3\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$79 [4:1] } = { $2\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$77 [10:5] $2\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$77 [3:0] }
+    Consolidated identical input bits for $mux cell $procmux$152:
+      Old ports: A={ $3\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$79 [11:0] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$405 [1] $3\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$79 [10:5] $auto$opt_expr.cc:206:group_cell_inputs$405 [0] $3\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$79 [3:0] 1'1 }, Y=$4\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$81 [12:0]
+      New ports: A={ $3\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$79 [11] $3\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$79 [4] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$405 1'1 }, Y={ $4\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$81 [12] $4\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$81 [5] $4\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$81 [0] }
+      New connections: { $4\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$81 [11:6] $4\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$81 [4:1] } = { $3\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$79 [10:5] $3\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$79 [3:0] }
+    Consolidated identical input bits for $mux cell $procmux$149:
+      Old ports: A={ $4\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$81 [11:0] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$409 [1] $4\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$81 [10:5] $auto$opt_expr.cc:206:group_cell_inputs$409 [0] $4\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$81 [3:0] 1'1 }, Y={ \crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$2.$result [15] $5\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$83 [11:0] }
+      New ports: A={ $4\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$81 [11] $4\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$81 [4] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$409 1'1 }, Y={ \crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$2.$result [15] $5\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$83 [5] $5\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$83 [0] }
+      New connections: { $5\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$83 [11:6] $5\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$83 [4:1] } = { $4\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$81 [10:5] $4\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$81 [3:0] }
+    Consolidated identical input bits for $mux cell $procmux$146:
+      Old ports: A={ $5\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$83 [11:0] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$413 [1] $5\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$83 [10:5] $auto$opt_expr.cc:206:group_cell_inputs$413 [0] $5\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$83 [3:0] 1'1 }, Y={ \crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$2.$result [14] $6\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$85 [11:0] }
+      New ports: A={ $5\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$83 [11] $5\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$83 [4] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$413 1'1 }, Y={ \crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$2.$result [14] $6\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$85 [5] $6\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$85 [0] }
+      New connections: { $6\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$85 [11:6] $6\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$85 [4:1] } = { $5\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$83 [10:5] $5\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$83 [3:0] }
+    Consolidated identical input bits for $mux cell $procmux$143:
+      Old ports: A={ $6\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$85 [11:0] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$417 [1] $6\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$85 [10:5] $auto$opt_expr.cc:206:group_cell_inputs$417 [0] $6\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$85 [3:0] 1'1 }, Y={ \crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$2.$result [13] $7\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$87 [11:0] }
+      New ports: A={ $6\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$85 [11] $6\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$85 [4] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$417 1'1 }, Y={ \crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$2.$result [13] $7\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$87 [5] $7\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$87 [0] }
+      New connections: { $7\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$87 [11:6] $7\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$87 [4:1] } = { $6\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$85 [10:5] $6\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$85 [3:0] }
+    Consolidated identical input bits for $mux cell $procmux$140:
+      Old ports: A={ $7\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$87 [11:0] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$421 [1] $7\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$87 [10:5] $auto$opt_expr.cc:206:group_cell_inputs$421 [0] $7\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$87 [3:0] 1'1 }, Y=\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$2.$result [12:0]
+      New ports: A={ $7\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$87 [11] $7\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$87 [4] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$421 1'1 }, Y={ \crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$2.$result [12] \crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$2.$result [5] \crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$2.$result [0] }
+      New connections: { \crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$2.$result [11:6] \crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$2.$result [4:1] } = { $7\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$87 [10:5] $7\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$4.c[15:0]$87 [3:0] }
+    Consolidated identical input bits for $mux cell $procmux$137:
+      Old ports: A={ $auto$opt_expr.cc:206:group_cell_inputs$425 [3:0] \crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$2.$result [7:0] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$428 [1] $auto$opt_expr.cc:206:group_cell_inputs$425 [2:0] \crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$2.$result [7:5] $auto$opt_expr.cc:206:group_cell_inputs$428 [0] \crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$2.$result [3:0] 1'1 }, Y=$1\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$99 [12:0]
+      New ports: A={ $auto$opt_expr.cc:206:group_cell_inputs$425 [3] \crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$2.$result [4] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$428 1'1 }, Y={ $1\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$99 [12] $1\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$99 [5] $1\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$99 [0] }
+      New connections: { $1\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$99 [11:6] $1\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$99 [4:1] } = { $auto$opt_expr.cc:206:group_cell_inputs$425 [2:0] \crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$2.$result [7:5] \crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$2.$result [3:0] }
+    Consolidated identical input bits for $mux cell $procmux$134:
+      Old ports: A={ $1\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$99 [11:0] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$432 [1] $1\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$99 [10:5] $auto$opt_expr.cc:206:group_cell_inputs$432 [0] $1\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$99 [3:0] 1'1 }, Y=$2\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$101 [12:0]
+      New ports: A={ $1\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$99 [11] $1\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$99 [4] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$432 1'1 }, Y={ $2\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$101 [12] $2\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$101 [5] $2\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$101 [0] }
+      New connections: { $2\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$101 [11:6] $2\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$101 [4:1] } = { $1\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$99 [10:5] $1\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$99 [3:0] }
+    Consolidated identical input bits for $mux cell $procmux$131:
+      Old ports: A={ $2\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$101 [11:0] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$436 [1] $2\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$101 [10:5] $auto$opt_expr.cc:206:group_cell_inputs$436 [0] $2\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$101 [3:0] 1'1 }, Y=$3\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$103 [12:0]
+      New ports: A={ $2\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$101 [11] $2\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$101 [4] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$436 1'1 }, Y={ $3\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$103 [12] $3\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$103 [5] $3\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$103 [0] }
+      New connections: { $3\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$103 [11:6] $3\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$103 [4:1] } = { $2\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$101 [10:5] $2\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$101 [3:0] }
+    Consolidated identical input bits for $mux cell $procmux$128:
+      Old ports: A={ $3\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$103 [11:0] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$440 [1] $3\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$103 [10:5] $auto$opt_expr.cc:206:group_cell_inputs$440 [0] $3\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$103 [3:0] 1'1 }, Y=$4\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$105 [12:0]
+      New ports: A={ $3\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$103 [11] $3\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$103 [4] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$440 1'1 }, Y={ $4\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$105 [12] $4\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$105 [5] $4\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$105 [0] }
+      New connections: { $4\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$105 [11:6] $4\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$105 [4:1] } = { $3\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$103 [10:5] $3\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$103 [3:0] }
+    Consolidated identical input bits for $mux cell $procmux$125:
+      Old ports: A={ $4\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$105 [11:0] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$444 [1] $4\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$105 [10:5] $auto$opt_expr.cc:206:group_cell_inputs$444 [0] $4\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$105 [3:0] 1'1 }, Y={ \crc_next [15] $5\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$107 [11:0] }
+      New ports: A={ $4\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$105 [11] $4\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$105 [4] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$444 1'1 }, Y={ \crc_next [15] $5\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$107 [5] $5\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$107 [0] }
+      New connections: { $5\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$107 [11:6] $5\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$107 [4:1] } = { $4\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$105 [10:5] $4\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$105 [3:0] }
+    Consolidated identical input bits for $mux cell $procmux$122:
+      Old ports: A={ $5\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$107 [11:0] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$448 [1] $5\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$107 [10:5] $auto$opt_expr.cc:206:group_cell_inputs$448 [0] $5\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$107 [3:0] 1'1 }, Y={ \crc_next [14] $6\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$109 [11:0] }
+      New ports: A={ $5\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$107 [11] $5\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$107 [4] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$448 1'1 }, Y={ \crc_next [14] $6\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$109 [5] $6\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$109 [0] }
+      New connections: { $6\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$109 [11:6] $6\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$109 [4:1] } = { $5\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$107 [10:5] $5\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$107 [3:0] }
+    Consolidated identical input bits for $mux cell $procmux$119:
+      Old ports: A={ $6\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$109 [11:0] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$452 [1] $6\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$109 [10:5] $auto$opt_expr.cc:206:group_cell_inputs$452 [0] $6\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$109 [3:0] 1'1 }, Y={ \crc_next [13] $7\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$111 [11:0] }
+      New ports: A={ $6\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$109 [11] $6\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$109 [4] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$452 1'1 }, Y={ \crc_next [13] $7\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$111 [5] $7\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$111 [0] }
+      New connections: { $7\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$111 [11:6] $7\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$111 [4:1] } = { $6\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$109 [10:5] $6\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$109 [3:0] }
+    Consolidated identical input bits for $mux cell $procmux$116:
+      Old ports: A={ $7\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$111 [11:0] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$456 [1] $7\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$111 [10:5] $auto$opt_expr.cc:206:group_cell_inputs$456 [0] $7\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$111 [3:0] 1'1 }, Y=\crc_next [12:0]
+      New ports: A={ $7\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$111 [11] $7\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$111 [4] 1'0 }, B={ $auto$opt_expr.cc:206:group_cell_inputs$456 1'1 }, Y={ \crc_next [12] \crc_next [5] \crc_next [0] }
+      New connections: { \crc_next [11:6] \crc_next [4:1] } = { $7\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$111 [10:5] $7\crc16_step8$func$chronos-harness/probes/sky130/sky130_block.v:132$5.c[15:0]$111 [3:0] }
+    Consolidated identical input bits for $mux cell $ternary$chronos-harness/probes/sky130/sky130_block.v:179$43:
+      Old ports: A=2'11, B=2'00, Y=$ternary$chronos-harness/probes/sky130/sky130_block.v:179$43_Y
+      New ports: A=1'1, B=1'0, Y=$ternary$chronos-harness/probes/sky130/sky130_block.v:179$43_Y [0]
+      New connections: $ternary$chronos-harness/probes/sky130/sky130_block.v:179$43_Y [1] = $ternary$chronos-harness/probes/sky130/sky130_block.v:179$43_Y [0]
+  Optimizing cells in module \chronos_sky130_block.
+Performed a total of 17 changes.
+
+2.21.5. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `\chronos_sky130_block'.
+Computing hashes of 106 cells of `\chronos_sky130_block'.
+Finding duplicate cells in `\chronos_sky130_block'.
+Removed a total of 0 cells.
+
+2.21.6. Executing OPT_SHARE pass.
+
+2.21.7. Executing OPT_DFF pass (perform DFF optimizations).
+
+2.21.8. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module \chronos_sky130_block..
+Removed 0 unused cells and 6 unused wires.
+<suppressed ~1 debug messages>
+
+2.21.9. Executing OPT_EXPR pass (perform const folding).
+Optimizing module chronos_sky130_block.
+<suppressed ~1 debug messages>
+
+2.21.10. Rerunning OPT passes. (Maybe there is more to do..)
+
+2.21.11. Executing OPT_MUXTREE pass (detect dead branches in mux trees).
+Running muxtree optimizer on module \chronos_sky130_block..
+  Creating internal representation of mux trees.
+  Evaluating internal representation of mux trees.
+  Analyzing evaluation results.
+Removed 0 multiplexer ports.
+<suppressed ~132 debug messages>
+
+2.21.12. Executing OPT_REDUCE pass (consolidate $*mux and $reduce_* inputs).
+  Optimizing cells in module \chronos_sky130_block.
+Performed a total of 0 changes.
+
+2.21.13. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `\chronos_sky130_block'.
+Computing hashes of 106 cells of `\chronos_sky130_block'.
+Finding duplicate cells in `\chronos_sky130_block'.
+Removed a total of 0 cells.
+
+2.21.14. Executing OPT_SHARE pass.
+
+2.21.15. Executing OPT_DFF pass (perform DFF optimizations).
+
+2.21.16. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module \chronos_sky130_block..
+
+2.21.17. Executing OPT_EXPR pass (perform const folding).
+Optimizing module chronos_sky130_block.
+
+2.21.18. Finished fast OPT passes. (There is nothing left to do.)
+
+2.22. Executing TECHMAP pass (map to technology primitives).
+
+2.22.1. Executing Verilog-2005 frontend: /home/ubuntu/.cache/yosys-0.67/bin/../share/yosys/techmap.v
+Parsing Verilog input from `/home/ubuntu/.cache/yosys-0.67/bin/../share/yosys/techmap.v' to AST representation.
+Generating RTLIL representation for module `\_90_simplemap_bool_ops'.
+Generating RTLIL representation for module `\_90_simplemap_reduce_ops'.
+Generating RTLIL representation for module `\_90_simplemap_logic_ops'.
+Generating RTLIL representation for module `\_90_simplemap_compare_ops'.
+Generating RTLIL representation for module `\_90_simplemap_various'.
+Generating RTLIL representation for module `\_90_simplemap_registers'.
+Generating RTLIL representation for module `\_90_shift_ops_shr_shl_sshl_sshr'.
+Generating RTLIL representation for module `\_90_shift_shiftx'.
+Generating RTLIL representation for module `\_90_fa'.
+Generating RTLIL representation for module `\_90_lcu_brent_kung'.
+Generating RTLIL representation for module `\_90_alu'.
+Generating RTLIL representation for module `\_90_macc'.
+Generating RTLIL representation for module `\_90_alumacc'.
+Generating RTLIL representation for module `$__div_mod_u'.
+Generating RTLIL representation for module `$__div_mod_trunc'.
+Generating RTLIL representation for module `\_90_div'.
+Generating RTLIL representation for module `\_90_mod'.
+Generating RTLIL representation for module `$__div_mod_floor'.
+Generating RTLIL representation for module `\_90_divfloor'.
+Generating RTLIL representation for module `\_90_modfloor'.
+Generating RTLIL representation for module `\_90_pow'.
+Generating RTLIL representation for module `\_90_demux'.
+Generating RTLIL representation for module `\_90_lut'.
+Generating RTLIL representation for module `$connect'.
+Generating RTLIL representation for module `$input_port'.
+Successfully finished Verilog frontend.
+
+2.22.2. Continuing TECHMAP pass.
+Using extmapper simplemap for cells of type $not.
+Using extmapper simplemap for cells of type $xor.
+Using template $paramod$2af30114e9bd4ccb04dad757b3f0a8f6bf0615b0\_90_alu for cells of type $alu.
+Using template $paramod$081ba1a4a7201ecdb44563d3c3bd7013d1ebf4eb\_90_alu for cells of type $alu.
+Using template $paramod$175e67c02b86e96b1288b9dc100122520d7240d8\_90_alu for cells of type $alu.
+Using template $paramod$c3cd1564c35d873179656addd6052d7ea8b6d991\_90_alu for cells of type $alu.
+Using extmapper maccmap for cells of type $macc_v2.
+  add \a_s1_q * \b_s1_q (8x8 bits, unsigned)
+Using extmapper simplemap for cells of type $reduce_and.
+Using extmapper simplemap for cells of type $adffe.
+Using extmapper simplemap for cells of type $ne.
+Using extmapper simplemap for cells of type $reduce_bool.
+Using extmapper simplemap for cells of type $mux.
+Using extmapper simplemap for cells of type $eq.
+Using extmapper simplemap for cells of type $logic_and.
+Using extmapper simplemap for cells of type $logic_or.
+Using extmapper simplemap for cells of type $reduce_or.
+Using extmapper simplemap for cells of type $logic_not.
+Using extmapper simplemap for cells of type $pmux.
+Using extmapper simplemap for cells of type $adff.
+Using template $paramod\_90_fa\WIDTH=32'00000000000000000000000000010000 for cells of type $fa.
+Using template $paramod$6df0329addda9228fcc2546de2aaf14ad26c98e1\_90_alu for cells of type $alu.
+Using extmapper simplemap for cells of type $and.
+Using template $paramod\_90_lcu_brent_kung\WIDTH=32'00000000000000000000000000010000 for cells of type $lcu.
+Using extmapper simplemap for cells of type $pos.
+Using template $paramod\_90_fa\WIDTH=32'00000000000000000000000000010001 for cells of type $fa.
+Using template $paramod\_90_lcu_brent_kung\WIDTH=32'00000000000000000000000000010001 for cells of type $lcu.
+Using template $paramod\_90_fa\WIDTH=32'00000000000000000000000000000010 for cells of type $fa.
+Using template $paramod\_90_lcu_brent_kung\WIDTH=32'00000000000000000000000000000010 for cells of type $lcu.
+Using template $paramod\_90_fa\WIDTH=32'00000000000000000000000000001000 for cells of type $fa.
+Using template $paramod\_90_lcu_brent_kung\WIDTH=32'00000000000000000000000000001000 for cells of type $lcu.
+Using extmapper simplemap for cells of type $or.
+No more expansions possible.
+<suppressed ~1127 debug messages>
+
+2.23. Executing OPT pass (performing simple optimizations).
+
+2.23.1. Executing OPT_EXPR pass (perform const folding).
+Optimizing module chronos_sky130_block.
+<suppressed ~787 debug messages>
+
+2.23.2. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `\chronos_sky130_block'.
+Computing hashes of 1257 cells of `\chronos_sky130_block'.
+Finding duplicate cells in `\chronos_sky130_block'.
+Computing hashes of 1243 cells of `\chronos_sky130_block'.
+Finding duplicate cells in `\chronos_sky130_block'.
+Computing hashes of 1240 cells of `\chronos_sky130_block'.
+Finding duplicate cells in `\chronos_sky130_block'.
+Computing hashes of 1239 cells of `\chronos_sky130_block'.
+Finding duplicate cells in `\chronos_sky130_block'.
+<suppressed ~54 debug messages>
+Removed a total of 18 cells.
+
+2.23.3. Executing OPT_DFF pass (perform DFF optimizations).
+
+2.23.4. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module \chronos_sky130_block..
+Removed 54 unused cells and 379 unused wires.
+<suppressed ~55 debug messages>
+
+2.23.5. Finished fast OPT passes.
+
+2.24. Executing ABC pass (technology mapping using ABC).
+
+2.24.1. Extracting gate netlist of module `\chronos_sky130_block' to `<abc-temp-dir>/input.blif'..
+
+2.24.1.1. Executed ABC.
+Extracted 983 gates and 1145 wires to a netlist network with 160 inputs and 69 outputs.
+Running ABC script: <abc-temp-dir>/abc.script
+ABC: UC Berkeley, ABC 1.01 (compiled Dec 26 2026 02:33:44)
+ABC: abc 01> empty
+ABC: abc 01> source <abc-temp-dir>/abc.script
+ABC: + read_blif <abc-temp-dir>/input.blif 
+ABC: + read_library <abc-temp-dir>/stdcells.genlib 
+ABC: + strash 
+ABC: + &get -n 
+ABC: + &fraig -x 
+ABC: + &put 
+ABC: + scorr 
+ABC: Warning: The network is combinational (run "fraig" or "fraig_sweep").
+ABC: + dc2 
+ABC: + dretime 
+ABC: + strash 
+ABC: + &get -n 
+ABC: + &dch -f 
+ABC: + &nf 
+ABC: + &put 
+ABC: + write_blif <abc-temp-dir>/output.blif 
+ABC: 
+ABC: YOSYS_ABC_DONE 
+
+2.24.1.2. Re-integrating ABC results.
+ABC RESULTS:               AND cells:      254
+ABC RESULTS:            ANDNOT cells:       48
+ABC RESULTS:               MUX cells:       44
+ABC RESULTS:              NAND cells:      440
+ABC RESULTS:               NOR cells:       25
+ABC RESULTS:               NOT cells:        7
+ABC RESULTS:                OR cells:      100
+ABC RESULTS:             ORNOT cells:       42
+ABC RESULTS:              XNOR cells:       88
+ABC RESULTS:               XOR cells:      130
+ABC RESULTS:        internal signals:      916
+ABC RESULTS:           input signals:      160
+ABC RESULTS:          output signals:       69
+Removing temp directory.
+Removing global temp directory.
+
+2.25. Executing OPT pass (performing simple optimizations).
+
+2.25.1. Executing OPT_EXPR pass (perform const folding).
+Optimizing module chronos_sky130_block.
+
+2.25.2. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `\chronos_sky130_block'.
+Computing hashes of 1380 cells of `\chronos_sky130_block'.
+Finding duplicate cells in `\chronos_sky130_block'.
+Removed a total of 0 cells.
+
+2.25.3. Executing OPT_DFF pass (perform DFF optimizations).
+
+2.25.4. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module \chronos_sky130_block..
+Removed 0 unused cells and 433 unused wires.
+<suppressed ~6 debug messages>
+
+2.25.5. Finished fast OPT passes.
+
+2.26. Executing HIERARCHY pass (managing design hierarchy).
+Attribute `top' found on module `chronos_sky130_block'. Setting top module to chronos_sky130_block.
+
+2.26.1. Analyzing design hierarchy..
+Top module:  \chronos_sky130_block
+
+2.26.2. Analyzing design hierarchy..
+Top module:  \chronos_sky130_block
+Removed 0 unused modules.
+
+2.27. Printing statistics.
+
+=== chronos_sky130_block ===
+
+        +----------Local Count, excluding submodules.
+        | 
+     1170 wires
+     1634 wire bits
+       50 public wires
+      477 public wire bits
+       11 ports
+       81 port bits
+     1380 cells
+       48   $_ANDNOT_
+      254   $_AND_
+       74   $_DFFE_PN0P_
+      112   $_DFF_PN0_
+       16   $_DFF_PN1_
+       44   $_MUX_
+      440   $_NAND_
+       25   $_NOR_
+        7   $_NOT_
+       42   $_ORNOT_
+      100   $_OR_
+       88   $_XNOR_
+      130   $_XOR_
+
+2.28. Executing CHECK pass (checking for obvious problems).
+Checking module chronos_sky130_block...
+Found and reported 0 problems.
+
+3. Executing DFFLIBMAP pass (mapping DFF cells to sequential cells from liberty file).
+  cell sky130_fd_sc_hd__dfxtp_1 (noninv, pins=3, area=20.02) is a direct match for cell type $_DFF_P_.
+  cell sky130_fd_sc_hd__dfrtn_1 (noninv, pins=4, area=25.02) is a direct match for cell type $_DFF_NN0_.
+  cell sky130_fd_sc_hd__dfrtp_1 (noninv, pins=4, area=25.02) is a direct match for cell type $_DFF_PN0_.
+  cell sky130_fd_sc_hd__dfstp_2 (noninv, pins=4, area=26.28) is a direct match for cell type $_DFF_PN1_.
+  cell sky130_fd_sc_hd__edfxtp_1 (noninv, pins=4, area=30.03) is a direct match for cell type $_DFFE_PP_.
+  cell sky130_fd_sc_hd__dfbbn_1 (noninv, pins=6, area=32.53) is a direct match for cell type $_DFFSR_NNN_.
+  cell sky130_fd_sc_hd__dfbbp_1 (noninv, pins=6, area=32.53) is a direct match for cell type $_DFFSR_PNN_.
+  final dff cell mappings:
+    unmapped dff cell: $_DFF_N_
+    \sky130_fd_sc_hd__dfxtp_1 _DFF_P_ (.CLK( C), .D( D), .Q( Q));
+    \sky130_fd_sc_hd__dfrtn_1 _DFF_NN0_ (.CLK_N( C), .D( D), .Q( Q), .RESET_B( R));
+    unmapped dff cell: $_DFF_NN1_
+    unmapped dff cell: $_DFF_NP0_
+    unmapped dff cell: $_DFF_NP1_
+    \sky130_fd_sc_hd__dfrtp_1 _DFF_PN0_ (.CLK( C), .D( D), .Q( Q), .RESET_B( R));
+    \sky130_fd_sc_hd__dfstp_2 _DFF_PN1_ (.CLK( C), .D( D), .Q( Q), .SET_B( R));
+    unmapped dff cell: $_DFF_PP0_
+    unmapped dff cell: $_DFF_PP1_
+    unmapped dff cell: $_DFFE_NN_
+    unmapped dff cell: $_DFFE_NP_
+    unmapped dff cell: $_DFFE_PN_
+    \sky130_fd_sc_hd__edfxtp_1 _DFFE_PP_ (.CLK( C), .D( D), .DE( E), .Q( Q));
+    \sky130_fd_sc_hd__dfbbn_1 _DFFSR_NNN_ (.CLK_N( C), .D( D), .Q( Q), .Q_N(~Q), .RESET_B( R), .SET_B( S));
+    unmapped dff cell: $_DFFSR_NNP_
+    unmapped dff cell: $_DFFSR_NPN_
+    unmapped dff cell: $_DFFSR_NPP_
+    \sky130_fd_sc_hd__dfbbp_1 _DFFSR_PNN_ (.CLK( C), .D( D), .Q( Q), .Q_N(~Q), .RESET_B( R), .SET_B( S));
+    unmapped dff cell: $_DFFSR_PNP_
+    unmapped dff cell: $_DFFSR_PPN_
+    unmapped dff cell: $_DFFSR_PPP_
+
+3.1. Executing DFFLEGALIZE pass (convert FFs to types supported by the target).
+<suppressed ~24 debug messages>
+Mapping DFF cells in module `\chronos_sky130_block':
+  mapped 186 $_DFF_PN0_ cells to \sky130_fd_sc_hd__dfrtp_1 cells.
+  mapped 16 $_DFF_PN1_ cells to \sky130_fd_sc_hd__dfstp_2 cells.
+
+4. Executing ABC pass (technology mapping using ABC).
+
+4.1. Extracting gate netlist of module `\chronos_sky130_block' to `<abc-temp-dir>/input.blif'..
+ABC: using cached merged SCL: /tmp/loom-nt/21dd89e25d20445d/yosys-liberty-scl-cache/yosys_merged_6cf10e93.scl (1 files)
+
+4.1.1. Executed ABC.
+Extracted 1252 gates and 1412 wires to a netlist network with 160 inputs and 127 outputs.
+Running ABC script: <abc-temp-dir>/abc.script
+ABC: UC Berkeley, ABC 1.01 (compiled Dec 26 2026 02:33:44)
+ABC: abc 01> empty
+ABC: abc 01> source <abc-temp-dir>/abc.script
+ABC: + read_blif <abc-temp-dir>/input.blif 
+ABC: + read_scl /tmp/loom-nt/21dd89e25d20445d/yosys-liberty-scl-cache/yosys_merged_6cf10e93.scl 
+ABC: Warning: Detected 9 multi-output cells (for example, "sky130_fd_sc_hd__fa_1").
+ABC: + strash 
+ABC: + &get -n 
+ABC: + &fraig -x 
+ABC: + &put 
+ABC: + scorr 
+ABC: Warning: The network is combinational (run "fraig" or "fraig_sweep").
+ABC: + dc2 
+ABC: + dretime 
+ABC: + strash 
+ABC: + &get -n 
+ABC: + &dch -f 
+ABC: + &nf 
+ABC: + &put 
+ABC: + write_blif <abc-temp-dir>/output.blif 
+ABC: 
+ABC: YOSYS_ABC_DONE 
+
+4.1.2. Re-integrating ABC results.
+ABC RESULTS:   sky130_fd_sc_hd__a211oi_1 cells:        1
+ABC RESULTS:   sky130_fd_sc_hd__a21bo_1 cells:        1
+ABC RESULTS:   sky130_fd_sc_hd__a21boi_0 cells:        6
+ABC RESULTS:   sky130_fd_sc_hd__a21o_1 cells:        2
+ABC RESULTS:   sky130_fd_sc_hd__a21oi_1 cells:       33
+ABC RESULTS:   sky130_fd_sc_hd__a221oi_1 cells:        5
+ABC RESULTS:   sky130_fd_sc_hd__a222oi_1 cells:       16
+ABC RESULTS:   sky130_fd_sc_hd__a22o_1 cells:        3
+ABC RESULTS:   sky130_fd_sc_hd__a22oi_1 cells:       10
+ABC RESULTS:   sky130_fd_sc_hd__a31oi_1 cells:        4
+ABC RESULTS:   sky130_fd_sc_hd__and2_0 cells:        9
+ABC RESULTS:   sky130_fd_sc_hd__and3_1 cells:        4
+ABC RESULTS:   sky130_fd_sc_hd__clkinv_1 cells:       18
+ABC RESULTS:   sky130_fd_sc_hd__maj3_1 cells:       42
+ABC RESULTS:   sky130_fd_sc_hd__mux2_1 cells:       49
+ABC RESULTS:   sky130_fd_sc_hd__mux2i_1 cells:        1
+ABC RESULTS:   sky130_fd_sc_hd__nand2_1 cells:      207
+ABC RESULTS:   sky130_fd_sc_hd__nand2b_1 cells:       17
+ABC RESULTS:   sky130_fd_sc_hd__nand3_1 cells:        9
+ABC RESULTS:   sky130_fd_sc_hd__nand3b_1 cells:        1
+ABC RESULTS:   sky130_fd_sc_hd__nand4_1 cells:        4
+ABC RESULTS:   sky130_fd_sc_hd__nand4b_1 cells:        1
+ABC RESULTS:   sky130_fd_sc_hd__nor2_1 cells:       67
+ABC RESULTS:   sky130_fd_sc_hd__nor2b_1 cells:       16
+ABC RESULTS:   sky130_fd_sc_hd__nor3_1 cells:        4
+ABC RESULTS:   sky130_fd_sc_hd__nor4_1 cells:        1
+ABC RESULTS:   sky130_fd_sc_hd__o211ai_1 cells:        9
+ABC RESULTS:   sky130_fd_sc_hd__o21a_1 cells:        5
+ABC RESULTS:   sky130_fd_sc_hd__o21ai_0 cells:       87
+ABC RESULTS:   sky130_fd_sc_hd__o21bai_1 cells:        1
+ABC RESULTS:   sky130_fd_sc_hd__o221ai_1 cells:       10
+ABC RESULTS:   sky130_fd_sc_hd__o22a_1 cells:        6
+ABC RESULTS:   sky130_fd_sc_hd__o22ai_1 cells:       40
+ABC RESULTS:   sky130_fd_sc_hd__o31ai_1 cells:        3
+ABC RESULTS:   sky130_fd_sc_hd__o32ai_1 cells:        5
+ABC RESULTS:   sky130_fd_sc_hd__or2_0 cells:        2
+ABC RESULTS:   sky130_fd_sc_hd__or3_1 cells:        1
+ABC RESULTS:   sky130_fd_sc_hd__xnor2_1 cells:      149
+ABC RESULTS:   sky130_fd_sc_hd__xnor3_1 cells:        1
+ABC RESULTS:   sky130_fd_sc_hd__xor2_1 cells:       50
+ABC RESULTS:        internal signals:     1125
+ABC RESULTS:           input signals:      160
+ABC RESULTS:          output signals:      127
+Removing temp directory.
+Removing global temp directory.
+
+5. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module \chronos_sky130_block..
+Removed 0 unused cells and 1418 unused wires.
+<suppressed ~14 debug messages>
+
+6. Printing statistics.
+
+=== chronos_sky130_block ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+      886        - wires
+     1196        - wire bits
+       37        - public wires
+      325        - public wire bits
+       11        - ports
+       81        - port bits
+     1102 1.09E+04 cells
+        1    7.507   sky130_fd_sc_hd__a211oi_1
+        1    10.01   sky130_fd_sc_hd__a21bo_1
+        6   45.043   sky130_fd_sc_hd__a21boi_0
+        2   15.014   sky130_fd_sc_hd__a21o_1
+       33  165.158   sky130_fd_sc_hd__a21oi_1
+        5   43.792   sky130_fd_sc_hd__a221oi_1
+       16  160.154   sky130_fd_sc_hd__a222oi_1
+        3   26.275   sky130_fd_sc_hd__a22o_1
+       10   75.072   sky130_fd_sc_hd__a22oi_1
+        4   25.024   sky130_fd_sc_hd__a31oi_1
+        9   56.304   sky130_fd_sc_hd__and2_0
+        4   25.024   sky130_fd_sc_hd__and3_1
+       18   67.565   sky130_fd_sc_hd__clkinv_1
+      186 4.65E+03   sky130_fd_sc_hd__dfrtp_1
+       16  420.403   sky130_fd_sc_hd__dfstp_2
+       42  420.403   sky130_fd_sc_hd__maj3_1
+       49  551.779   sky130_fd_sc_hd__mux2_1
+        1    10.01   sky130_fd_sc_hd__mux2i_1
+      207  776.995   sky130_fd_sc_hd__nand2_1
+       17  106.352   sky130_fd_sc_hd__nand2b_1
+        9   45.043   sky130_fd_sc_hd__nand3_1
+        1    7.507   sky130_fd_sc_hd__nand3b_1
+        4   25.024   sky130_fd_sc_hd__nand4_1
+        1    8.758   sky130_fd_sc_hd__nand4b_1
+       67  251.491   sky130_fd_sc_hd__nor2_1
+       16  100.096   sky130_fd_sc_hd__nor2b_1
+        4   20.019   sky130_fd_sc_hd__nor3_1
+        1    6.256   sky130_fd_sc_hd__nor4_1
+        9   67.565   sky130_fd_sc_hd__o211ai_1
+        5   37.536   sky130_fd_sc_hd__o21a_1
+       87  435.418   sky130_fd_sc_hd__o21ai_0
+        1    7.507   sky130_fd_sc_hd__o21bai_1
+       10   87.584   sky130_fd_sc_hd__o221ai_1
+        6    52.55   sky130_fd_sc_hd__o22a_1
+       40   250.24   sky130_fd_sc_hd__o22ai_1
+        3   22.522   sky130_fd_sc_hd__o31ai_1
+        5   43.792   sky130_fd_sc_hd__o32ai_1
+        2   12.512   sky130_fd_sc_hd__or2_0
+        1    6.256   sky130_fd_sc_hd__or3_1
+      149 1.31E+03   sky130_fd_sc_hd__xnor2_1
+        1   22.522   sky130_fd_sc_hd__xnor3_1
+       50   437.92   sky130_fd_sc_hd__xor2_1
+
+   Chip area for module '\chronos_sky130_block': 10915.468800
+     of which used for sequential elements: 5074.867200 (46.49%)
+
+7. Executing Verilog backend.
+
+7.1. Executing BMUXMAP pass.
+
+7.2. Executing DEMUXMAP pass.
+Dumping module `\chronos_sky130_block'.
+
+End of script. Logfile hash: f778ec7862, time: 0.57s, user: 0.26s, system: 0.03s, MEM: 49.91 MB peak
+Yosys 0.67+post (git sha1 b8e7da6f40ae8f552c116bf6c359b07c6533e159, Release, GNU /usr/bin/c++ 13.3.0)
+Time spent: 54% 2x abc (0 sec), 11% 2x stat (0 sec), ...
