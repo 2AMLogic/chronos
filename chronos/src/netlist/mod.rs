@@ -5,18 +5,26 @@
 //! [`parse`] reads `module` / `endmodule`, a port list in either style — plain
 //! port names whose `input`, `output` and `inout` declarations follow in the
 //! module body, or those declarations inside the list — `wire` declarations
-//! with an optional bit range, and instances with named port connections,
-//! `.A(n1)`, where a connection is a net or one bit of a bus. Line and block
-//! comments are skipped. The reader accepts a time scale between modules and
-//! rejects other directives and macro uses with a source span. An escaped
-//! identifier, `\name `, names what its text says. Nothing else
-//! is read: behavioural constructs, `assign`, parameters and positional
-//! connections are reported, never guessed.
+//! with an optional bit range, instances with named port connections, `.A(n1)`,
+//! and continuous assignments, `assign y = a;`. A connection ties its pin to a
+//! net — a scalar, or one bit of a bus, `.A(d[2])` — or to a constant literal,
+//! `.D(1'h1)`. The left side of an assignment is a net: a scalar, one bit of a
+//! bus, a part of one, `[msb:lsb]`, or a whole bus, or a concatenation of
+//! nets, `{ hi, lo }`; its right side is a net written the same way, a
+//! constant, or a concatenation of them, `{ a, b[3:0], 2'b01 }`. A constant
+//! is a plain decimal number, which states 32 bits, or `size'value` in base
+//! `b`, `o`, `d` or `h`, whose digits may be `x`, `z` or `?` and are truncated
+//! to the size. Line and block comments are skipped. The reader accepts a
+//! time scale between modules and rejects other directives and macro uses
+//! with a source span. An escaped identifier, `\name `, names what its text
+//! says. Nothing else is read: behavioural constructs, parameters and
+//! positional connections are reported, never guessed, and so is a
+//! concatenation inside another or on a pin.
 //!
 //! [`link`] is the stage that resolves a [`Module`] against a
 //! [`Library`](crate::liberty::Library): each instance to a cell, each
-//! connection to a library pin and a net bit, and from those the driver and the
-//! loads of every net.
+//! connection to a library pin and a net bit or a constant, each assignment
+//! bit by bit, and from those the driver and the loads of every net.
 
 mod lexer;
 mod link;
@@ -175,6 +183,11 @@ impl Range {
     pub fn contains(self, index: i64) -> bool {
         index >= self.msb.min(self.lsb) && index <= self.msb.max(self.lsb)
     }
+
+    /// The number of bits in the range, whichever way it runs.
+    pub fn width(self) -> u128 {
+        u128::from(self.msb.abs_diff(self.lsb)) + 1
+    }
 }
 
 /// A parsed file: its modules in source order.
@@ -195,7 +208,8 @@ impl<'a> Design<'a> {
     }
 }
 
-/// A module: its ports, its nets and its instances, each in source order.
+/// A module: its ports, its nets, its instances and its assignments, each in
+/// source order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Module<'a> {
     /// The name after `module`.
@@ -208,6 +222,8 @@ pub struct Module<'a> {
     pub nets: Vec<Net<'a>>,
     /// The instances, in source order.
     pub instances: Vec<Instance<'a>>,
+    /// The continuous assignments, in source order.
+    pub assigns: Vec<Assign<'a>>,
     /// From `module` to the end of `endmodule`.
     pub span: Span,
 }
@@ -271,27 +287,152 @@ pub struct Instance<'a> {
     pub span: Span,
 }
 
-/// A named port connection, `.pin ( net )`.
+/// A named port connection, `.pin ( value )`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Connection<'a> {
     /// The pin name after the `.`.
     pub pin: &'a str,
     pub pin_span: Span,
-    /// The net it is tied to, or `None` for a connection left open, `.A ( )`.
-    pub net: Option<BitRef<'a>>,
+    /// What the pin is tied to, or `None` for a connection left open, `.A ( )`.
+    pub value: Option<Value<'a>>,
     /// From `.` to the closing `)`.
     pub span: Span,
 }
 
-/// A net named in a connection: a whole scalar net or one bit of a bus.
+/// A continuous assignment, `assign lhs = rhs;`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BitRef<'a> {
+pub struct Assign<'a> {
+    /// The nets it drives, in the order it writes them: one alone, or the
+    /// parts of a concatenation, `{ hi, lo }`.
+    pub lhs: Vec<NetRef<'a>>,
+    /// What drives them.
+    pub rhs: Value<'a>,
+    /// From `assign` to the `;`.
+    pub span: Span,
+}
+
+/// What a named port connection ties its pin to, or what a continuous
+/// assignment puts on its net: a net, a constant, or a concatenation of
+/// them, `{ a, b[3:0], 2'b01 }`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Value<'a> {
+    /// A net: the whole net, one bit of a bus or a part of one.
+    Net(NetRef<'a>),
+    /// A constant literal.
+    Const(Constant),
+    /// A concatenation of nets and constants, whose bits run from the first
+    /// part to the last.
+    Concat(Vec<Value<'a>>),
+}
+
+/// A constant literal: a plain decimal number, which states 32 bits, or
+/// `size'value` with a base of `b`, `o`, `d` or `h`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Constant {
+    /// The number of bits the literal states.
+    pub width: u32,
+    /// The value of its digits, truncated to `width` bits, with every `x`,
+    /// `z` and `?` digit read as 0.
+    pub value: u128,
+    /// The bits an `x`, `z` or `?` digit states, as a mask: the literal
+    /// states no value for them.
+    pub unknown: u128,
+    /// Whether the literal is signed, `'s`, so that a wider net takes copies
+    /// of its leftmost bit; a plain decimal number is.
+    pub signed: bool,
+    /// The whole literal.
+    pub span: Span,
+}
+
+impl Constant {
+    /// Whether the two constants state the same bits, their spans apart.
+    pub fn same_value(&self, other: &Constant) -> bool {
+        (self.width, self.value, self.unknown) == (other.width, other.value, other.unknown)
+    }
+
+    /// Whether an `x`, `z` or `?` digit states any bit of the constant.
+    pub fn is_unknown(&self) -> bool {
+        self.unknown != 0
+    }
+
+    /// Bit `index` of the constant, counting from the right, as a constant
+    /// of one bit with the same span; `None` outside its width.
+    pub fn bit(&self, index: u32) -> Option<Constant> {
+        if index >= self.width {
+            return None;
+        }
+        Some(Constant {
+            width: 1,
+            value: (self.value >> index) & 1,
+            unknown: (self.unknown >> index) & 1,
+            signed: false,
+            span: self.span,
+        })
+    }
+
+    /// Bit `index`, counting from the right, of the constant extended to a
+    /// wider net: beyond its width, the leftmost bit of a signed literal and
+    /// 0 for an unsigned literal.
+    fn extended_bit(&self, index: usize) -> Constant {
+        let last = self.width - 1;
+        let within = u32::try_from(index)
+            .ok()
+            .filter(|&index| index < self.width);
+        let from = within.or(self.signed.then_some(last));
+        let bit = |mask: u128| from.map_or(0, |index| (mask >> index) & 1);
+        Constant {
+            width: 1,
+            value: bit(self.value),
+            unknown: bit(self.unknown),
+            signed: false,
+            span: self.span,
+        }
+    }
+}
+
+impl std::fmt::Display for Constant {
+    /// The constant in hexadecimal, `1'h1`, or in binary with `x` for each
+    /// bit an `x`, `z` or `?` digit states, `4'b10xx`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.unknown == 0 {
+            return write!(f, "{}'h{:x}", self.width, self.value);
+        }
+        write!(f, "{}'b", self.width)?;
+        for index in (0..self.width).rev() {
+            let bit = if (self.unknown >> index) & 1 == 1 {
+                'x'
+            } else if (self.value >> index) & 1 == 1 {
+                '1'
+            } else {
+                '0'
+            };
+            write!(f, "{bit}")?;
+        }
+        Ok(())
+    }
+}
+
+/// A net named in a connection or an assignment: the whole net, one bit of a
+/// bus or a part of one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetRef<'a> {
     pub name: &'a str,
     pub name_span: Span,
-    /// The bit selected, `[index]`, or `None` for the net as written.
-    pub index: Option<i64>,
+    /// Which bits of the net: all of them, one, or a part of a bus.
+    pub select: Select,
     /// From the name to the `]`, if any.
     pub span: Span,
+}
+
+/// The bits of a net that a [`NetRef`] names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Select {
+    /// The net as declared: a scalar, or the whole of a bus.
+    Whole,
+    /// One bit of a bus, `[index]`.
+    Bit(i64),
+    /// A run of bits of a bus, `[msb:lsb]`, from the left index to the right.
+    Part(Range),
 }
 
 /// Parses a Verilog file into its modules.
@@ -301,22 +442,33 @@ pub struct BitRef<'a> {
 /// Returns a [`ParseError`] carrying the span of the offending token when the
 /// input is not in the subset read here: an unterminated comment or string, a
 /// module without its `endmodule`, a missing `;` or a stray parenthesis, a
-/// construct that is not read, a port without a direction, or a duplicate
-/// module, port, net or instance declaration. The input is never panicked on.
+/// constant that states no bit or digit or has a digit outside its base, a
+/// construct that is not read, a concatenation on the left of an assignment
+/// that is not of nets, a port without a direction, or a duplicate module,
+/// port, net or instance declaration. The input is never panicked on.
 ///
 /// # Examples
 ///
 /// ```
-/// use chronos::netlist::{parse, Direction};
+/// use chronos::netlist::{parse, Select, Value};
 ///
-/// let src = "module top (a, b);\n  input a;\n  output b;\n  wire [1:0] n;\n  INV u1 ( .A(a), .ZN(b) );\nendmodule\n";
+/// let src = "module top (a, b);\n  input a;\n  output b;\n  wire [1:0] n;\n  INV u1 ( .A(a), .ZN(n[0]) );\n  assign b = n[0];\nendmodule\n";
 ///
 /// let design = parse(src)?;
 /// let module = design.module("top").expect("the module");
 /// assert_eq!(module.name, "top");
-/// assert_eq!((module.ports[0].name, module.ports[0].direction), ("a", Direction::Input));
-/// assert_eq!((module.nets[0].name, module.nets[0].range.map(|r| (r.msb, r.lsb))), ("n", Some((1, 0))));
-/// assert_eq!((module.instances[0].cell, module.instances[0].connections[1].pin), ("INV", "ZN"));
+/// assert_eq!(module.ports[0].direction, chronos::liberty::Direction::Input);
+/// assert_eq!(module.nets[0].range.map(|r| (r.msb, r.lsb)), Some((1, 0)));
+/// let connection = &module.instances[0].connections[1];
+/// assert_eq!(connection.pin, "ZN");
+/// let Some(Value::Net(reference)) = &connection.value else {
+///     panic!("ZN is tied to a net")
+/// };
+/// assert_eq!((reference.name, reference.select), ("n", Select::Bit(0)));
+/// let [lhs] = module.assigns[0].lhs.as_slice() else {
+///     panic!("b is assigned on its own")
+/// };
+/// assert_eq!(lhs.name, "b");
 ///
 /// let broken = "module top (a; input a; endmodule";
 /// assert!(parse(broken).is_err());
@@ -355,6 +507,7 @@ struct Builder<'a> {
     ports: Vec<PendingPort<'a>>,
     nets: Vec<Net<'a>>,
     instances: Vec<Instance<'a>>,
+    assigns: Vec<Assign<'a>>,
     port_index: HashMap<&'a str, usize>,
     net_index: HashMap<&'a str, usize>,
     instance_index: HashMap<&'a str, usize>,
@@ -368,6 +521,7 @@ impl<'a> Builder<'a> {
             ports: Vec::new(),
             nets: Vec::new(),
             instances: Vec::new(),
+            assigns: Vec::new(),
             port_index: HashMap::new(),
             net_index: HashMap::new(),
             instance_index: HashMap::new(),
@@ -494,13 +648,12 @@ impl<'a> Builder<'a> {
 
     /// The module, once every port has its direction.
     fn finish(self, span: Span) -> Result<Module<'a>, ParseError> {
-        // A connection may introduce an implicit net before or after the instance
-        // with which it conflicts. All instance names are known here.
-        for instance in &self.instances {
-            for reference in instance.connections.iter().filter_map(|c| c.net.as_ref()) {
-                if self.instance_index.contains_key(reference.name) {
-                    return Err(name_collision(reference.name, reference.name_span));
-                }
+        // A connection or an assignment may introduce an implicit net before or
+        // after the instance with which it conflicts. All instance names are
+        // known here.
+        for reference in self.references() {
+            if self.instance_index.contains_key(reference.name) {
+                return Err(name_collision(reference.name, reference.name_span));
             }
         }
         let ports = self
@@ -529,8 +682,31 @@ impl<'a> Builder<'a> {
             ports,
             nets: self.nets,
             instances: self.instances,
+            assigns: self.assigns,
             span,
         })
+    }
+
+    /// Every net a connection or an assignment names, through concatenations.
+    fn references(&self) -> impl Iterator<Item = &NetRef<'a>> + '_ {
+        fn nets_of<'s, 'a>(value: &'s Value<'a>) -> Vec<&'s NetRef<'a>> {
+            match value {
+                Value::Net(reference) => vec![reference],
+                Value::Const(_) => Vec::new(),
+                Value::Concat(parts) => parts.iter().flat_map(|part| nets_of(part)).collect(),
+            }
+        }
+        let connections = self
+            .instances
+            .iter()
+            .flat_map(|instance| &instance.connections)
+            .filter_map(|connection| connection.value.as_ref())
+            .flat_map(nets_of);
+        let assigned = self
+            .assigns
+            .iter()
+            .flat_map(|assign| assign.lhs.iter().chain(nets_of(&assign.rhs)));
+        connections.chain(assigned)
     }
 }
 
@@ -686,25 +862,185 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Reads a net named in a connection: a name, optionally with a bit select.
-    fn bit_ref(&mut self) -> Result<BitRef<'a>, ParseError> {
-        let name = self.name("a net name")?;
-        let mut index = None;
+    /// Reads a net named in a connection or an assignment: a name with an
+    /// optional bit select, `[index]`, or part select, `[msb:lsb]`.
+    fn net_ref(&mut self, what: &str) -> Result<NetRef<'a>, ParseError> {
+        let name = self.name(what)?;
+        let mut select = Select::Whole;
         let mut end = name.span.end;
         if self.peek().kind == TokenKind::LBracket {
-            self.bump();
-            index = Some(self.index()?);
-            end = self
-                .require(TokenKind::RBracket, "']' after a bit select")?
-                .span
-                .end;
+            let open = self.bump();
+            let msb = self.index()?;
+            if self.peek().kind == TokenKind::Colon {
+                self.bump();
+                let lsb = self.index()?;
+                let close = self.require(TokenKind::RBracket, "']' after a bit range")?;
+                select = Select::Part(Range {
+                    msb,
+                    lsb,
+                    span: Span::new(open.span.start, close.span.end),
+                });
+                end = close.span.end;
+            } else {
+                let close = self.require(TokenKind::RBracket, "']' after a bit select")?;
+                select = Select::Bit(msb);
+                end = close.span.end;
+            }
         }
-        Ok(BitRef {
+        Ok(NetRef {
             name: name.text,
             name_span: name.span,
-            index,
+            select,
             span: Span::new(name.span.start, end),
         })
+    }
+
+    /// Reads a constant literal: a plain decimal number, or `size'value` with
+    /// an optional `s` after the quote and a base of `b`, `o`, `d` or `h`.
+    fn constant(&mut self) -> Result<Constant, ParseError> {
+        let token = self.bump();
+        let text = token.text;
+        let error = |message: String| ParseError::new(token.span, message);
+        let Some((size, rest)) = text.split_once('\'') else {
+            let value = decimal(text)
+                .ok_or_else(|| error(format!("constant {text} is too large")))?
+                & (u128::MAX >> 96);
+            return Ok(Constant {
+                width: 32,
+                value,
+                unknown: 0,
+                signed: true,
+                span: token.span,
+            });
+        };
+        let width = decimal(size)
+            .filter(|&width| (1..=128).contains(&width))
+            .ok_or_else(|| {
+                error(format!(
+                    "constant {text} states {size} bits; between 1 and 128 are read"
+                ))
+            })? as u32;
+        let signed = rest.starts_with(['s', 'S']);
+        let rest = rest.strip_prefix(['s', 'S']).unwrap_or(rest);
+        let (radix, name): (u128, &str) = match rest.as_bytes().first() {
+            Some(b'b' | b'B') => (2, "binary"),
+            Some(b'o' | b'O') => (8, "octal"),
+            Some(b'd' | b'D') => (10, "decimal"),
+            Some(b'h' | b'H') => (16, "hexadecimal"),
+            _ => return Err(error(format!("constant {text} states no base"))),
+        };
+        let mask = if width < 128 {
+            u128::MAX >> (128 - width)
+        } else {
+            u128::MAX
+        };
+        let mut value: u128 = 0;
+        let mut unknown: u128 = 0;
+        let mut digits = 0;
+        let mut leftmost_unknown = false;
+        let mut any_unknown = false;
+        for digit in rest[1..].chars().filter(|&digit| digit != '_') {
+            digits += 1;
+            let states_none = matches!(digit, 'x' | 'X' | 'z' | 'Z' | '?');
+            any_unknown |= states_none;
+            if digits == 1 {
+                leftmost_unknown = states_none;
+            }
+            let (place, unknown_place) = match digit {
+                'x' | 'X' | 'z' | 'Z' | '?' => (0, radix - 1),
+                '0'..='9' | 'a'..='f' | 'A'..='F' => {
+                    let place = u128::from(digit.to_digit(16).unwrap_or(0));
+                    if place >= radix {
+                        return Err(error(format!(
+                            "the digit {digit:?} of constant {text} is not {name}"
+                        )));
+                    }
+                    (place, 0)
+                }
+                _ => {
+                    return Err(error(format!(
+                        "the digit {digit:?} of constant {text} is not {name}"
+                    )))
+                }
+            };
+            // The digits beyond the size are cut off, as the language has it.
+            value = value.wrapping_mul(radix).wrapping_add(place) & mask;
+            unknown = unknown.wrapping_mul(radix).wrapping_add(unknown_place) & mask;
+        }
+        if digits == 0 {
+            return Err(error(format!("constant {text} states no digit")));
+        }
+        if radix == 10 && any_unknown {
+            // A decimal `x` or `z` stands alone and states every bit.
+            if digits > 1 {
+                return Err(error(format!(
+                    "constant {text} mixes an unknown digit with others"
+                )));
+            }
+            unknown = mask;
+        } else if leftmost_unknown {
+            // A leftmost `x` or `z` digit fills the bits the digits leave
+            // unstated.
+            let stated = digits * radix.trailing_zeros();
+            if stated < width {
+                unknown |= mask & (u128::MAX << stated);
+            }
+        }
+        Ok(Constant {
+            width,
+            value,
+            unknown,
+            signed,
+            span: token.span,
+        })
+    }
+
+    /// Reads what a connection ties a pin to, or the right side of an
+    /// assignment: a net, a constant, or a concatenation of them,
+    /// `{ a, b[3:0], 2'b01 }`.
+    fn value(&mut self) -> Result<Value<'a>, ParseError> {
+        if self.peek().kind != TokenKind::Other('{') {
+            return self.part();
+        }
+        self.bump();
+        let mut parts = Vec::new();
+        loop {
+            parts.push(self.part()?);
+            if self.peek().kind != TokenKind::Comma {
+                break;
+            }
+            self.bump();
+        }
+        self.require(TokenKind::Other('}'), "'}' closing a concatenation")?;
+        Ok(Value::Concat(parts))
+    }
+
+    /// Reads one part of a concatenation: a net or a constant, not another
+    /// concatenation.
+    fn part(&mut self) -> Result<Value<'a>, ParseError> {
+        if self.peek().kind == TokenKind::Number {
+            return Ok(Value::Const(self.constant()?));
+        }
+        Ok(Value::Net(self.net_ref("a net name or a constant")?))
+    }
+
+    /// Reads the left side of an assignment: a net, or a concatenation of
+    /// nets, `{ hi, lo }`.
+    fn lvalue(&mut self) -> Result<Vec<NetRef<'a>>, ParseError> {
+        if self.peek().kind != TokenKind::Other('{') {
+            return Ok(vec![self.net_ref("a net name")?]);
+        }
+        self.bump();
+        let mut parts = Vec::new();
+        loop {
+            parts.push(self.net_ref("a net name")?);
+            if self.peek().kind != TokenKind::Comma {
+                break;
+            }
+            self.bump();
+        }
+        self.require(TokenKind::Other('}'), "'}' closing a concatenation")?;
+        Ok(parts)
     }
 
     fn parse_design(&mut self) -> Result<Design<'a>, ParseError> {
@@ -858,14 +1194,44 @@ impl<'a> Parser<'a> {
             let semi = self.require(TokenKind::Semi, "';' after the net declaration")?;
             return builder.declare_nets(range, names, Span::new(start.span.start, semi.span.end));
         }
+        if self.at_keyword("assign") {
+            return self.parse_assign(builder);
+        }
         let token = self.peek();
         if !is_name(token) {
             return Err(expected(
-                "a port or net declaration, an instance or 'endmodule'",
+                "a port or net declaration, an instance, an assignment or 'endmodule'",
                 token,
             ));
         }
         self.parse_instance(builder)
+    }
+
+    /// Reads a continuous assignment, or a comma-separated list of them:
+    /// `assign nets = value;`, where the value is a net, or nets, of the same
+    /// width, or a constant.
+    fn parse_assign(&mut self, builder: &mut Builder<'a>) -> Result<(), ParseError> {
+        let start = self.bump();
+        let first = builder.assigns.len();
+        loop {
+            let lhs = self.lvalue()?;
+            self.require(TokenKind::Other('='), "'=' in an assignment")?;
+            let rhs = self.value()?;
+            builder.assigns.push(Assign {
+                lhs,
+                rhs,
+                span: Span::new(start.span.start, self.tokens[self.next - 1].span.end),
+            });
+            if self.peek().kind != TokenKind::Comma {
+                break;
+            }
+            self.bump();
+        }
+        let semi = self.require(TokenKind::Semi, "';' after the assignment")?;
+        for assign in &mut builder.assigns[first..] {
+            assign.span.end = semi.span.end;
+        }
+        Ok(())
     }
 
     /// Reads an instance with named port connections, once its cell name is
@@ -907,16 +1273,16 @@ impl<'a> Parser<'a> {
             let dot = self.require(TokenKind::Dot, "'.', starting a named port connection")?;
             let pin = self.name("a pin name")?;
             self.require(TokenKind::LParen, "'(' after the pin name")?;
-            let net = if self.peek().kind == TokenKind::RParen {
+            let value = if self.peek().kind == TokenKind::RParen {
                 None
             } else {
-                Some(self.bit_ref()?)
+                Some(self.value()?)
             };
             let close = self.require(TokenKind::RParen, "')' after the connection")?;
             connections.push(Connection {
                 pin: pin.text,
                 pin_span: pin.span,
-                net,
+                value,
                 span: Span::new(dot.span.start, close.span.end),
             });
             if self.peek().kind == TokenKind::RParen {
@@ -930,6 +1296,18 @@ impl<'a> Parser<'a> {
 /// Whether `text` is a reserved word, which cannot name anything.
 fn is_keyword(text: &str) -> bool {
     KEYWORDS.binary_search(&text).is_ok()
+}
+
+/// The value of the decimal digits of `text`, where `_` separates digits;
+/// `None` for any other character, or a value above `u128`.
+fn decimal(text: &str) -> Option<u128> {
+    text.chars()
+        .filter(|&digit| digit != '_')
+        .try_fold(0u128, |value, digit| {
+            digit
+                .to_digit(10)
+                .and_then(|digit| value.checked_mul(10)?.checked_add(u128::from(digit)))
+        })
 }
 
 /// Whether `token` can name a module, a port, a net, a cell, an instance or a pin.

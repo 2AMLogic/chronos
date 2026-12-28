@@ -10,9 +10,12 @@
 //! A net bit is one lumped capacitance: the capacitance of the pins that load
 //! it, the wire capacitance stated for it, and the pin load of an output port
 //! it reaches. Its fanout is its number of load terminals, an output port
-//! included. Without parasitics a net delays nothing: the edge from the driver
-//! of a net bit to one of its loads passes the arrival and the slew on
-//! unchanged.
+//! included. Net bits that continuous assignments join are one wire: each of
+//! them states the capacitance and the fanout of all of them, and the delay
+//! arcs of their driver are read at that load. Constant pin connections and
+//! net bits tied to constants contribute neither arrivals nor transitions.
+//! Without parasitics the edge from a net bit's driver to a
+//! load passes the arrival and the slew on unchanged.
 //!
 //! # Extracted parasitics
 //!
@@ -22,6 +25,9 @@
 //! load of an output port from the constraints, as for any other net bit, and
 //! a block does not restate them. A coupling capacitor counts at its full
 //! value, as if its other terminal were held still.
+//!
+//! Net bits that continuous assignments join are one wire, so one block
+//! annotates it, under any of their names, with the loads of all of them.
 //!
 //! * The load on the driver of an annotated net bit is the sum of its `*CAP`
 //!   records, the capacitance of the pins that load it and the pin load of
@@ -590,6 +596,8 @@ use exceptions::{Capture, Origin, Requirement, Tag};
 ///
 /// Returns a [`StaError::NegativeCapacitance`] if a wire or a load terminal
 /// contributes a negative capacitance to its net.
+/// Returns a [`StaError::ConflictingWireLoads`] if aliases of one wire
+/// specify different wire capacitances in `constraints`.
 /// Returns a [`StaError::InvalidTransition`] if a cell transition table
 /// gives a negative or non-finite output slew at total load.
 ///
@@ -1358,7 +1366,8 @@ pub struct TimingConstraints {
     pub inputs: BTreeMap<String, InputConstraint>,
     /// The output ports that are checked, by port name.
     pub outputs: BTreeMap<String, OutputConstraint>,
-    /// The wire capacitance of a net in fF, by net name.
+    /// The wire capacitance in fF, by any name of the wire. If more than
+    /// one alias is present, their capacitances must agree.
     pub wire_caps: BTreeMap<String, f64>,
     /// The four SDC timing exceptions in command order. Unsupported
     /// selectors return [`StaError::UnsupportedException`].
@@ -1622,16 +1631,16 @@ pub struct TimingResult {
     /// analysis: by pin name, the earliest paths before the latest ones. A
     /// pin no timed path passes is left out.
     pub slacks: Vec<PinSlack>,
-    /// The largest slew at each pin that an arrival reaches, over both
-    /// edges and both analyses, by pin name. A pin nothing reaches is left
-    /// out.
+    /// The largest slew at each pin over physical transitions and timed
+    /// arrivals, on both edges and under both analyses, by pin name.
+    /// Pins with no transition, including constant ties, are omitted.
     pub slews: Vec<PinSlew>,
     /// The load of every net bit, in the order of [`Netlist::nets`]: the
     /// capacitance its driver sees and its number of load terminals.
     pub loads: Vec<NetLoad>,
 }
 
-/// The largest slew at one pin over every arrival that reaches it.
+/// The largest slew at one pin over its physical transitions and timed arrivals.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PinSlew {
     /// The port, or `instance/pin`, as a timing report writes it.
@@ -2191,6 +2200,15 @@ pub enum StaError {
         /// The offending capacitance in fF.
         value: f64,
     },
+    /// Aliases of the same wire specify different wire capacitances.
+    ConflictingWireLoads {
+        /// The first net bit of the wire, by name.
+        wire: String,
+        /// One alias's capacitance in fF.
+        first: f64,
+        /// Another alias's capacitance in fF.
+        second: f64,
+    },
     /// An input constraint names a port that is not an input port of the
     /// module.
     UnknownInputPort {
@@ -2368,6 +2386,14 @@ impl fmt::Display for StaError {
             Self::NoEdges { clock } => write!(f, "clock {clock:?} states no edges"),
             Self::NonFinite { what } => write!(f, "{what} is not a finite number"),
             Self::NegativeCapacitance { what, value } => write!(f, "{what} is negative ({value} fF)"),
+            Self::ConflictingWireLoads {
+                wire,
+                first,
+                second,
+            } => write!(
+                f,
+                "aliases of wire {wire:?} specify different capacitances ({first} and {second} fF)"
+            ),
             Self::UnknownInputPort { port } => {
                 write!(f, "no input port {port:?} for an input constraint")
             }
@@ -3035,7 +3061,6 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 self.graph,
                 spef,
                 wire,
-                |net| self.constraints.wire_caps.contains_key(net),
                 |load| self.terminal_cap(load),
                 self.wire_model,
             )?;
@@ -3792,17 +3817,47 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         Ok(endpoints.into_values().collect())
     }
 
-    /// The wire capacitance of each net bit.
-    fn wire(&self) -> Result<Vec<f64>, StaError> {
-        let mut wire = vec![0.0; self.netlist.nets.len()];
+    /// Whether `terminal` is tied to a constant, on its connection or by an
+    /// assignment to its wire: it then never switches and launches nothing.
+    fn tied_to_constant(&self, terminal: Terminal) -> bool {
+        let net = match terminal {
+            Terminal::Port(net) => Some(net),
+            Terminal::Pin { instance, pin } => {
+                let pin = &self.netlist.instances[instance].pins[pin];
+                if pin.constant.is_some() {
+                    return true;
+                }
+                pin.net
+            }
+        };
+        net.is_some_and(|net| self.netlist.nets[net.0].constant.is_some())
+    }
+
+    /// Floating pins and input ports seed a physical transition even without
+    /// a timing constraint. A terminal tied to a constant never switches.
+    fn delay_root(&self, vertex: &Vertex<'_>) -> bool {
+        (vertex.fanin.is_empty() || (vertex.is_port() && vertex.direction != Direction::Output))
+            && !self.tied_to_constant(vertex.terminal)
+    }
+
+    /// The explicit capacitance of each wire, at its first bit.
+    fn wire(&self) -> Result<Vec<Option<f64>>, StaError> {
+        let mut wire = vec![None; self.netlist.nets.len()];
         for (name, cap) in &self.constraints.wire_caps {
-            let net = self
+            let head = self
                 .netlist
                 .nets
                 .iter()
                 .position(|bit| bit.name == name.as_str())
+                .and_then(|net| self.netlist.wire_head(NetId(net)))
                 .ok_or_else(|| StaError::UnknownNet { net: name.clone() })?;
-            wire[net] = *cap;
+            if let Some(first) = wire[head.0].replace(*cap).filter(|first| first != cap) {
+                return Err(StaError::ConflictingWireLoads {
+                    wire: self.netlist.nets[head.0].name.clone(),
+                    first,
+                    second: *cap,
+                });
+            }
         }
         Ok(wire)
     }
@@ -3827,16 +3882,19 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
 
     /// Finds the capacitance and the fanout of every net bit: the wire
     /// capacitance `wire` of each, and the capacitance of its load terminals.
-    fn find_loads(&mut self, wire: &[f64]) -> Result<(), StaError> {
+    /// Net bits that assignments join are one wire, so each of them then
+    /// states the total of all of them.
+    fn find_loads(&mut self, wire: &[Option<f64>]) -> Result<(), StaError> {
         let netlist = self.netlist;
         for (bit, wire) in netlist.nets.iter().zip(wire) {
-            if *wire < 0.0 {
+            let wire = wire.unwrap_or_default();
+            if wire < 0.0 {
                 return Err(StaError::NegativeCapacitance {
                     what: format!("wire capacitance of net {:?}", bit.name),
-                    value: *wire,
+                    value: wire,
                 });
             }
-            let mut cap = *wire;
+            let mut cap = wire;
             let mut fanout = 0;
             let mut seen = HashSet::new();
             for &load in &bit.loads {
@@ -3855,6 +3913,17 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             }
             self.caps.push(cap);
             self.fanout.push(fanout);
+        }
+        // Net bits that assignments join are one wire: each states the
+        // capacitance and the fanout of all of them, which its driver reads.
+        for aliases in netlist.wires().filter(|aliases| aliases.len() > 1) {
+            let (cap, fanout) = aliases.iter().fold((0.0, 0), |(cap, fanout), net| {
+                (cap + self.caps[net.0], fanout + self.fanout[net.0])
+            });
+            for net in aliases {
+                self.caps[net.0] = cap;
+                self.fanout[net.0] = fanout;
+            }
         }
         Ok(())
     }
@@ -3922,10 +3991,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     ) -> Result<(Vec<Arrivals>, Vec<PhysicalSlew>), StaError> {
         let mut arrivals: Vec<Arrivals> = vec![Arrivals::default(); self.graph.vertices.len()];
         let mut physical = vec![PhysicalSlew::default(); arrivals.len()];
-        // Delay calculation starts at every root. Ports without a transition
-        // constraint and floating pins start with zero slew.
         for (v, vertex) in self.graph.vertices.iter().enumerate() {
-            if delay_root(vertex) {
+            if self.delay_root(vertex) {
                 physical[v] = self.starts[v].map_or([0.0; 2], |s| s.slew).map(Some);
             }
         }
@@ -4069,6 +4136,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             }
             let unclocked_pin = bounds
                 && self.graph.vertices[v.0].clock
+                && !self.tied_to_constant(self.graph.vertices[v.0].terminal)
                 && !candidates
                     .iter()
                     .any(|(_, arrival)| arrival.tag.is_clock_network());
@@ -5700,11 +5768,6 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             fanout: net.map(|net| self.fanout[net.0]),
         }
     }
-}
-
-/// Whether delay calculation starts here even without a timing constraint.
-fn delay_root(vertex: &Vertex<'_>) -> bool {
-    vertex.fanin.is_empty() || (vertex.is_port() && vertex.direction != Direction::Output)
 }
 
 /// Whether a timing graph edge carries this pair of transitions.
