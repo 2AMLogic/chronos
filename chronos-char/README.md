@@ -565,7 +565,9 @@ the same test links a DFF with a 2 ns clock at 8 ps slew, 2 fF output
 load, constant D and zero Q activity. Its sequential internal power
 must be within the measured hold-cycle powers for the two stored
 states, allowing 2 % for table evaluation and report precision.
-OpenSTA 3.2.0 on the same host reported 1.08 × 10⁻⁵ W.
+OpenSTA 3.2.0 on the same host reported 10.84045 µW of internal
+power and zero switching power, against table hold-cycle values of
+10.84000 and 11.17338 µW.
 
 **Power.** The [switch fixture](tests/data/power.sp) is an inverter
 `SINV` of ideal voltage-controlled switches with 10 fF inside at its
