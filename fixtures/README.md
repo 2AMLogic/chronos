@@ -270,9 +270,10 @@ library's sole buffer is included as a repeater candidate.
 
 ## Black-box models
 
-`comb_mux_adder`, `reg_to_reg` and `rc_pipeline` are also modeled as black
-boxes by [`chronos::timing_model`](../chronos/src/timing_model.rs): one
-Liberty cell per analysis, extracted by timing the block itself.
+`comb_mux_adder`, `reg_to_reg`, `rc_pipeline` and `async_reset` are also
+modeled as black boxes by
+[`chronos::timing_model`](../chronos/src/timing_model.rs): one Liberty cell
+per analysis, extracted by timing the block itself.
 `chronos-harness/tests/macro_model.rs` compares a parent of two parallel
 instances of a model, driven from parent ports, with the flat equivalent,
 where the child's loads and SPEF are mapped to the same terminals. These are
@@ -284,14 +285,17 @@ linear in slew and load, and are not claims about other blocks.
 | `comb_mux_adder` | 10, 15, 20, 25, 30, 40 | 2, 4, 6, 8, 10, 12 | 576 comparisons, at most 0.01 ps | 22 ps and 7 fF: at most 0.2 ps, measured 0.0000 ps | `ci` at 25 ps, the rest at 20 ps, `sum` at 8 fF and `cout` at 6 fF: at most 1 ps, measured 0.012 ps under `Min` and 0.550 ps under `Max` |
 | `reg_to_reg` | 10, 20, 30, 40 | 5, 10, 15, 20 | 512 comparisons, at most 0.01 ps | 25 ps and 12 fF: at most 0.2 ps, measured 0.0000 ps | |
 | `rc_pipeline` | 10, 20, 30, 40 | 1, 2, 3, 4, 5, 10 | 2304 comparisons, at most 0.01 ps | 25 ps and `tap` at 2.5 fF: at most 0.2 ps, measured 0.0000 ps | |
+| `async_reset` | 10, 20, 30, 40 | 5, 10, 15, 20 | 768 comparisons, at most 0.01 ps, measured 0.0000 ps | | |
 
 - **On the grid.** Every data input of an instance has one slew, on both
   edges, a point of the slew axis; the clock and the data axes are swept
-  independently for setup and hold; each output is swept over the load axis
-  while the others hold their reference loads, the pin loads of the fixture's
-  SDC file. The comparison covers output arrivals, slews and slacks under
-  both analyses, and the worst setup and hold slack at the parent's data pins
-  against the flat checks at the register pins the paths start from.
+  independently for setup and hold, and for recovery and removal; each
+  output is swept over the load axis while the others hold their reference
+  loads, the pin loads of the fixture's SDC file. The comparison covers
+  output arrivals, slews and slacks under both analyses, and the worst
+  setup and hold slack at the parent's data pins, and the worst late and
+  early slack at its reset pins, against the flat checks at the register
+  pins the paths start from.
 - **Off the grid** is an in-range point between two grid points of each axis.
   The error is zero on these fixtures because their tables are bilinear, so
   the extracted tables are linear within each grid cell.
@@ -300,6 +304,37 @@ linear in slew and load, and are not claims about other blocks.
   carry the change the other inputs see.
 - **Views.** Timing the parent's `Min` paths with the `_max` view fails 72 of
   72 cases of `comb_mux_adder` by more than 0.01 ps.
+- **The reset port of `async_reset`.** `rn` drives `ff1/RN` for its recovery
+  and removal checks and, on its falling edge alone, `ff2/D` through the
+  clear arc. The view states no setup or hold group on `rn`: its late and
+  early checks are a `recovery_rising` group and a `removal_rising` group,
+  each table for the edge it is on. At 20 ps at both ports the recovery
+  table is 13.0125 + 22.4 − 22.7 = 12.7125 ps for the rising edge and
+  9.05 + 45.6 − 22.7 = 31.95 ps for the falling one, and the removal table
+  6.4125 + 22.4 − 22.7 = 6.7125 ps for the falling edge alone, as
+  [`async_reset/README.md`](async_reset/README.md) derives. The worst slack
+  at `rn` is the setup's, so the tables are read on their own. A design of
+  the harness's own with a set pin whose assertion reaches the data pin of a
+  second flip-flop through a `preset` arc, `preset_data`, is checked the
+  same way: its tables are read on their own, and a parent of two instances
+  agrees with the flat netlist on 768 comparisons within 0.01 ps, measured
+  0.0000 ps, the clock and the set swept independently.
+- **A reset reaching an output.** Four designs of the harness's own in
+  `chronos-harness/tests/macro_model.rs`: a flip-flop whose `Q` is the
+  output `dout` and whose reset pin comes from a port through a buffer, with
+  an active-low clear (`DFFRN`), an active-low preset, an active-high clear,
+  and a clear and a preset pin from two ports; the cells the shared library
+  lacks are written in the test to the formulas above. The view states one
+  `clear` or `preset` group from the reset port to `dout` with the tables of
+  the edge the arc drives alone, and the recovery and removal groups of the
+  port on the edges that release and assert the pin. At 10, 20, 30 and
+  40 ps on the clock and the resets alike and 5, 10, 15 and 20 fF: 192
+  comparisons each, 256 for both pins, at most 0.01 ps, measured 0.0000 ps.
+  With the clock and the resets at unequal slews, 10 and 40 ps one way and
+  the other at 20 fF, the arrivals and the slacks stay exact and the
+  transition of the driven edge errs by at most 0.1 ps, measured 0.05 ps:
+  each arc's transition table carries the other arc's contribution at the
+  slew they were sampled at together.
 - **`rc_pipeline`'s `tap`.** The summary is taken at a swept `tap` load from
   1 to 5 fF and its `ff2/D` setup and hold slacks agree with flat STA within
   0.01 ps at each. At 1 fF the internal `ff2/D` setup check fails by
@@ -315,7 +350,10 @@ cargo run -q -p chronos --bin chronos -- macro-model --liberty fixtures/chronos_
 
 The same test has OpenSTA read the `_max` view of `comb_mux_adder` and time
 the parent with it, against `chronos::sta` on the same view within 0.001 ps,
-and skips with a message when the oracle is absent.
+and skips with a message when the oracle is absent. Another has it read both
+views of `async_reset` and of the four reset designs, the latter with their
+clear and preset arcs enabled (`set sta_preset_clear_arcs_enabled 1`), the
+same way, and skips alike.
 
 ## The oracle
 

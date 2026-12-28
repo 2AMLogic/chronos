@@ -79,6 +79,10 @@ const LATCHES: [Latch; 2] = [
     },
 ];
 
+/// Set by CI, which builds the pinned ngspice and puts it on the path, so
+/// that a test reaching for a missing simulator fails instead of skipping.
+const REQUIRE_NGSPICE: &str = "CHRONOS_REQUIRE_NGSPICE";
+
 fn installed() -> bool {
     match Command::new("ngspice").arg("-v").output() {
         Ok(result) => {
@@ -93,6 +97,9 @@ fn installed() -> bool {
             true
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if std::env::var_os(REQUIRE_NGSPICE).is_some_and(|value| !value.is_empty()) {
+                panic!("{REQUIRE_NGSPICE} is set, so this test cannot skip: ngspice is absent from PATH");
+            }
             eprintln!("skipping live latch characterization test: ngspice absent from PATH");
             false
         }

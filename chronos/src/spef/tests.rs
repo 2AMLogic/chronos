@@ -736,6 +736,22 @@ fn ngspice_on_path(caller: &Path, search_path: &OsStr) -> Option<(PathBuf, Outpu
     None
 }
 
+/// Set by CI, which builds the pinned ngspice and puts it on the path, so
+/// that a test reaching for a missing simulator fails instead of skipping.
+const REQUIRE_NGSPICE: &str = "CHRONOS_REQUIRE_NGSPICE";
+
+/// The outcome of a live comparison that found no ngspice: a failure under
+/// `CHRONOS_REQUIRE_NGSPICE`, as in CI, and otherwise a skip that says `why`
+/// it was not simulated.
+fn no_ngspice(why: &str) {
+    if std::env::var_os(REQUIRE_NGSPICE).is_some_and(|value| !value.is_empty()) {
+        panic!(
+            "{REQUIRE_NGSPICE} is set, so this test cannot skip: ngspice is not on PATH, so {why}"
+        );
+    }
+    println!("skipping: ngspice is not on PATH, so {why}");
+}
+
 struct ScratchDir(PathBuf);
 
 impl ScratchDir {
@@ -1073,7 +1089,7 @@ fn ngspice_step_responses_stay_within_the_stated_bounds() {
     let Some((ngspice, version)) =
         std::env::var_os("PATH").and_then(|path| ngspice_on_path(&caller, &path))
     else {
-        println!("skipping: ngspice is not on PATH, so the estimates were not compared with a simulated step response");
+        no_ngspice("the estimates were not compared with a simulated step response");
         return;
     };
     let dir = ScratchDir::new_in(&std::env::temp_dir());
@@ -1324,7 +1340,7 @@ fn ngspice_ramp_responses_of_a_trunk_dominated_tree_stay_within_the_stated_bound
     let Some((ngspice, version)) =
         std::env::var_os("PATH").and_then(|path| ngspice_on_path(&caller, &path))
     else {
-        println!("skipping: ngspice is not on PATH, so the ramp estimates were not compared with a simulation");
+        no_ngspice("the ramp estimates were not compared with a simulation");
         return;
     };
     let dir = ScratchDir::new_in(&std::env::temp_dir());

@@ -5,11 +5,12 @@
 //! held at the level that opens the latch and the asynchronous pins at
 //! their inactive levels.
 //!
-//! The enable-to-output tables come from captures on the opening edge of
-//! the enable, on the bench of a flip-flop with the enable as its clock: the
-//! initializing edge opens the latch to the first data level, the data
-//! changes to the other level while the latch is closed, and the measured
-//! edge opens it again. The data then holds, since an open latch follows it.
+//! The enable-to-output tables come from the delay-table sweep shared with
+//! [`super::flop`], on the opening edge of the enable, on the bench of a
+//! flip-flop with the enable as its clock: the initializing edge opens the
+//! latch to the first data level, the data changes to the other level while
+//! the latch is closed, and the measured edge opens it again. The data then
+//! holds, since an open latch follows it.
 //!
 //! The setup and hold tables come from the sweep shared with
 //! [`super::flop`], against the closing edge, with the closing edge as the
@@ -30,12 +31,12 @@
 //! capture, and recovery and removal are measured against the closing edge.
 
 use super::flop::{
-    arc_type, assertion_tables, both_asserted, captured_ok, kept, named_pin,
-    recovery_removal_tables, resets, run, setup_hold_tables, state_outputs, Bench, Output, Resets,
+    assertion_tables, both_asserted, captured_ok, delay_tables, kept, named_pin,
+    recovery_removal_tables, resets, setup_hold_tables, state_outputs, Data, Output, Pins, Resets,
     Trial,
 };
 use super::write;
-use super::{groups, identifier, other, Error, Item, Job, Measurement, Report, Timing};
+use super::{groups, identifier, other, Error, Item, Job, Report, Timing};
 use chronos::liberty::{Cell, Direction, Expr, Group, Latch as LibertyLatch, TimingSense};
 use chronos::sta::Transition::{self, Fall, Rise};
 use std::collections::BTreeMap;
@@ -181,7 +182,6 @@ pub(crate) fn characterize(
     let latch = plan(cell, group, model)?;
     let sweep = job.sweep;
     let voltage = sweep.corner.voltage;
-    let t = job.thresholds;
     let closing = other(latch.opening);
 
     // Both pins asserted together must give the outputs the levels the
@@ -241,78 +241,17 @@ pub(crate) fn characterize(
     // Enable-to-output tables on the opening edge of the enable. The data
     // changed to the level the output goes to while the latch was closed,
     // with the enable's slew, and holds it.
-    for output in &latch.outputs {
-        let inverting = output.inverting;
-        let mut timing = Timing {
-            pin: output.pin,
-            related: latch.enable,
-            sense: TimingSense::NonUnate,
-            timing_type: arc_type(latch.opening),
-            alone: None,
-            values: Vec::new(),
-        };
-        for &enable_slew in sweep.slews_ps {
-            let enable_ramp_ps = t.ramp_ps(enable_slew, latch.opening)?;
-            for &load_ff in sweep.loads_ff {
-                for output_edge in [Rise, Fall] {
-                    let data_high = (output_edge == Fall) != inverting;
-                    let bench = Bench {
-                        clock: latch.enable,
-                        data: latch.data,
-                        output: output.pin,
-                        clock_edge: latch.opening,
-                        clock_ramp_ps: enable_ramp_ps,
-                        clock_return_ramp_ps: enable_ramp_ps,
-                        data_ramp_ps: t
-                            .ramp_ps(enable_slew, if data_high { Fall } else { Rise })?,
-                        load_ff,
-                        reset: None,
-                    };
-                    let capture = bench.capture(job, output_edge, data_high, Trial::Step)?;
-                    let outcome = run(job, &capture)?;
-                    if !captured_ok(&outcome, output_edge, voltage) {
-                        return Err(Error::Measurement(format!(
-                            "{}/{} {output_edge}: the output did not reach the level of the \
-                             data when the enable opened it",
-                            cell.name, output.pin
-                        )));
-                    }
-                    let (Some(delay_ps), Some(slew_ps)) = (outcome.delay_ps, outcome.slew_ps)
-                    else {
-                        return Err(Error::Measurement(format!(
-                            "{}/{} {output_edge}: the output did not switch when the enable \
-                             opened it",
-                            cell.name, output.pin
-                        )));
-                    };
-                    let slew_ps = slew_ps / t.slew.derate;
-                    if !delay_ps.is_finite() || !slew_ps.is_finite() || slew_ps <= 0.0 {
-                        return Err(Error::Measurement(format!(
-                            "{}/{} {output_edge}: delay {delay_ps} ps, slew {slew_ps} ps",
-                            cell.name, output.pin
-                        )));
-                    }
-                    let cap = outcome.clock_charge_fc.abs() / voltage;
-                    if !cap.is_finite() {
-                        return Err(Error::Measurement(format!(
-                            "{}/{}: input charge {} fC",
-                            cell.name, latch.enable, outcome.clock_charge_fc
-                        )));
-                    }
-                    let max: &mut f64 = caps.entry(latch.enable).or_insert(cap);
-                    *max = max.max(cap);
-                    timing.values.push(Measurement {
-                        delay_ps,
-                        slew_ps,
-                        charge_fc: 0.0,
-                        supply_fc: 0.0,
-                        rest_ps: [0.0; 2],
-                    });
-                }
-            }
-        }
-        timings.push(timing);
-    }
+    timings.extend(delay_tables(
+        job,
+        Pins {
+            clock: latch.enable,
+            data: latch.data,
+            clock_edge: latch.opening,
+        },
+        &latch.outputs,
+        Data::Stepped,
+        &mut caps,
+    )?);
 
     // Tables of each pin's assertion to each output, with the latch closed
     // after the initializing capture.

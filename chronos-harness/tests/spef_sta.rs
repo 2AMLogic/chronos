@@ -20,7 +20,8 @@
 //! simulated by ngspice, each driven by a ramp of the slew its driver has in
 //! that analysis, and so is the fitted source of each driver of the
 //! effective-capacitance model with the ramp, into the tree it drives; those
-//! tests skip when ngspice is not installed.
+//! tests skip when ngspice is not installed, unless `CHRONOS_REQUIRE_NGSPICE`
+//! is set, as in CI, when that is a failure instead.
 
 use std::error::Error;
 use std::fmt::Write as _;
@@ -898,32 +899,43 @@ impl Drop for Scratch {
     }
 }
 
-/// `ngspice` on `PATH`, with the first line of its banner.
+/// Set by CI, which builds the pinned ngspice and puts it on the path, so
+/// that a test reaching for a missing simulator fails instead of skipping.
+const REQUIRE_NGSPICE: &str = "CHRONOS_REQUIRE_NGSPICE";
+
+/// `ngspice` on `PATH`, with the first line of its banner. `None` when there
+/// is none; under `CHRONOS_REQUIRE_NGSPICE`, as in CI, that is a failure
+/// instead.
 fn ngspice() -> Option<(PathBuf, String)> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join("ngspice"))
-        .find(|ngspice| ngspice.is_file())
-        .map(|ngspice| {
-            let version = Command::new(&ngspice)
-                .arg("--version")
-                .output()
-                .ok()
-                .and_then(|output| {
-                    String::from_utf8_lossy(&output.stdout)
-                        .lines()
-                        .find(|line| line.contains("ngspice-"))
-                        .map(|line| {
-                            line.trim_start_matches("* ")
-                                .split(" :")
-                                .next()
-                                .unwrap_or(line)
-                                .to_owned()
-                        })
+    let on_path = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("ngspice"))
+            .find(|ngspice| ngspice.is_file())
+    });
+    let Some(ngspice) = on_path else {
+        if std::env::var_os(REQUIRE_NGSPICE).is_some_and(|value| !value.is_empty()) {
+            panic!("{REQUIRE_NGSPICE} is set, so this test cannot skip: ngspice is not on PATH");
+        }
+        return None;
+    };
+    let version = Command::new(&ngspice)
+        .arg("--version")
+        .output()
+        .ok()
+        .and_then(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .find(|line| line.contains("ngspice-"))
+                .map(|line| {
+                    line.trim_start_matches("* ")
+                        .split(" :")
+                        .next()
+                        .unwrap_or(line)
+                        .to_owned()
                 })
-                .unwrap_or_else(|| "ngspice".to_owned());
-            (ngspice, version)
         })
+        .unwrap_or_else(|| "ngspice".to_owned());
+    Some((ngspice, version))
 }
 
 /// A node of a SPEF block as a name ngspice accepts and reports back.

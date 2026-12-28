@@ -5,6 +5,10 @@ use chronos_char::{
 use std::cell::RefCell;
 use std::process::Command;
 
+/// Set by CI, which builds the pinned ngspice and puts it on the path, so
+/// that a test reaching for a missing simulator fails instead of skipping.
+const REQUIRE_NGSPICE: &str = "CHRONOS_REQUIRE_NGSPICE";
+
 fn installed() -> bool {
     match Command::new("ngspice").arg("-v").output() {
         Ok(result) => {
@@ -19,6 +23,9 @@ fn installed() -> bool {
             true
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if std::env::var_os(REQUIRE_NGSPICE).is_some_and(|value| !value.is_empty()) {
+                panic!("{REQUIRE_NGSPICE} is set, so this test cannot skip: ngspice is absent from PATH");
+            }
             eprintln!("skipping live characterization test: ngspice absent from PATH");
             false
         }
@@ -477,7 +484,15 @@ fn check_readback(
             }
         );
         for (group, amperes) in cell.leakage_power.iter().zip(amperes) {
-            assert_eq!(group.value, amperes * GRID.corner.voltage);
+            // Sixteen significant digits round-trip the written
+            // value to within an ulp or two.
+            let watts = amperes * GRID.corner.voltage;
+            assert!(
+                (group.value - watts).abs() <= 1e-12 * watts.abs(),
+                "{}: {} vs {watts}",
+                group.when.as_deref().unwrap_or(""),
+                group.value
+            );
         }
         // One internal_power group per arc, with the energy of each sample.
         let output = cell.pin("Y").unwrap();
