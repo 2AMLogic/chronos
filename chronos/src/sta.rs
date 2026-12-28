@@ -172,9 +172,14 @@
 //! For clocks of one period, setup and recovery use the first capture edge
 //! strictly after the active launch edge. Hold and removal compare the capture
 //! with the first launch at or after it. These edge pairs depend on waveform
-//! phase, before network latency. A physical capture uses the clock arrival
-//! at the related pin under the opposite analysis. An output uses its clock's
-//! rising edge with zero latency. An explicit input arrival without a named
+//! phase, before network latency, and every edge keeps the place in the cycle
+//! the waveform gives it: a clock of waveform `{50 90}` rises at 50 ps and
+//! falls at 90 ps of every period, so a path launched by a `{0 40}` clock is
+//! captured at 50 ps, not at the time zero of its own clock. A physical
+//! capture uses the clock arrival at the related pin under the opposite
+//! analysis. An output uses the rising edge of its clock where the waveform
+//! puts it, with zero latency, and an input delay counts from the rising edge
+//! of its clock the same way. An explicit input arrival without a named
 //! clock uses cycle zero for hold and cycle one for setup at the endpoint.
 //! The [`Adjustment`]s turn the capture time into the required time: the
 //! external delay, a setup time and a recovery time come off it, a hold time
@@ -242,6 +247,57 @@
 //! a register launches lists the pins of its clock network first, from the
 //! clock's source port, and starts at the register. A check reports the
 //! capture clock network at the time of its selected edge.
+//!
+//! # Latches and time borrowing
+//!
+//! A cell with a `latch` group is a transparent latch, which the graph reads
+//! from its `enable` and `data_in` pins and the edge of the enable that
+//! opens it ([`LatchPins`](crate::graph::LatchPins)). Its data pin is an
+//! endpoint with a setup and a hold check against the *closing* edge of the
+//! enable, as for a flip-flop, and its data-to-output arc is a delay arc
+//! the data crosses when the latch is open: the model of Sakallah, Mudge and
+//! Olukotun (K. A. Sakallah, T. N. Mudge and O. O. Olukotun, "Analysis and
+//! design of latch-controlled synchronous digital circuits", ICCAD 1990).
+//! The enable-to-output arc launches from the opening edge, as a clock.
+//!
+//! Data that reaches the data pin while the latch is shut waits for the
+//! opening edge and launches there; data that reaches it while the latch is
+//! open launches on arrival and *borrows* from the logic behind the latch
+//! the time since the opening edge. Nothing appears at the output before
+//! the launch from the opening edge. The data must reach the pin before the
+//! closing edge less the setup time, so the most a latch lends is the time
+//! it is open less its setup time; data later than that fails the check,
+//! and a [`LatchBorrow`] on a [`Path`] states what each latch lent and the
+//! limit. Under `Max` a path that ends at the data pin of a latch states the
+//! borrow there last, after the latches it went through; a hold path states
+//! none. The path beyond a latch is captured on the edge that follows from
+//! that latch, not from the launch further back: its arrival times count
+//! from the opening edge the data left on, and a reported path shifts the
+//! pins before each latch by the whole periods that puts between them.
+//!
+//! A chain of latches is swept once. A loop of latches has no order to
+//! sweep once, as a loop of flip-flops has none either, since the data a
+//! latch launches may depend on what reached its data pin a turn of the
+//! loop before; the graph levels such a loop with the data-to-output arcs
+//! left out of the ordering, and the analysis sweeps it again until a sweep
+//! changes no arrival (T. G. Szymanski and N. Shenoy, "Verification of clock
+//! schedules", ICCAD 1992), at most [`AnalysisOptions::max_latch_passes`]
+//! times, and returns a [`StaError::UnsettledLatchLoop`] where the arrivals
+//! still change: a loop whose latches borrow from each other with no fixed
+//! schedule has none to be timed against. A loop through delay arcs alone,
+//! with no latch in it, is a [`StaError::Graph`] naming it. A reported path
+//! around a loop starts at the data pin of the first latch it went through,
+//! counting back from its endpoint, so that it is not walked round.
+//!
+//! A latch the graph does not read, a cell whose `latch` group states a
+//! `clear`, a `preset` or an `enable_also`, or an `enable` or `data_in` that
+//! names more than one pin, keeps its arcs as it states them: its
+//! data-to-output arc is a combinational arc, and a loop through it is a
+//! [`StaError::Graph`]. OpenSTA states the required time at the data pin of
+//! a latch as the opening edge plus the time borrowed, where the analysis
+//! states the closing edge less the setup time; the two slacks differ by the
+//! limit less the borrowed time, and `chronos-harness/tests/latches_sta.rs`
+//! checks that relation against the oracle.
 //!
 //! # The slack at a pin
 //!
@@ -356,8 +412,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use crate::graph::{
-    build_with, Edge, EdgeId, EdgeKind, GraphError, GraphOptions, TimingCheck, TimingGraph, Vertex,
-    VertexId,
+    build_with, Edge, EdgeId, EdgeKind, GraphError, GraphOptions, LatchPins, TimingCheck,
+    TimingGraph, Vertex, VertexId,
 };
 use crate::liberty::{
     Direction, Pin, SlewThresholds, Table, TimingArc, TimingSense, TimingType, Variable,
@@ -692,26 +748,40 @@ pub struct AnalysisOptions {
     /// [`StaError::ArrivalBudget`] for a vertex that would keep more. The
     /// error names the vertex; no arrival is dropped without it.
     pub max_arrivals_per_vertex: usize,
+    /// The most times the arrival sweep is repeated over the latches of the
+    /// graph, as the [module documentation](self#latches-and-time-borrowing)
+    /// describes. A chain of latches settles in one sweep; a loop of latches
+    /// needs one more per turn of the loop, and the arrival times of every
+    /// latch are compared from one sweep to the next: the analysis stops at
+    /// the first sweep that changes none, and returns a
+    /// [`StaError::UnsettledLatchLoop`] when `max_latch_passes` sweeps have
+    /// not settled one.
+    pub max_latch_passes: usize,
 }
 
 impl AnalysisOptions {
     /// The most arrivals a vertex keeps under one analysis unless the
     /// options state another limit: 8192, both edges of 4096 states.
     pub const DEFAULT_MAX_ARRIVALS_PER_VERTEX: usize = 8192;
+    /// The most sweeps over the latches unless the options state another
+    /// limit.
+    pub const DEFAULT_MAX_LATCH_PASSES: usize = 64;
 }
 
 impl Default for AnalysisOptions {
     /// The Elmore wire model, the thresholds of a library that states
     /// none: 10 and 90 %, and no derate; a vertex keeps
     /// [`DEFAULT_MAX_ARRIVALS_PER_VERTEX`](Self::DEFAULT_MAX_ARRIVALS_PER_VERTEX)
-    /// arrivals under each analysis; and the `clear` and `preset` arcs are
-    /// timed.
+    /// arrivals under each analysis; the latches get at most
+    /// [`DEFAULT_MAX_LATCH_PASSES`](Self::DEFAULT_MAX_LATCH_PASSES) sweeps;
+    /// and the `clear` and `preset` arcs are timed.
     fn default() -> Self {
         Self {
             wire_model: WireModel::Elmore,
             clear_preset_arcs: true,
             slew_thresholds: SlewThresholds::default(),
             max_arrivals_per_vertex: Self::DEFAULT_MAX_ARRIVALS_PER_VERTEX,
+            max_latch_passes: Self::DEFAULT_MAX_LATCH_PASSES,
         }
     }
 }
@@ -1138,11 +1208,12 @@ impl TimingConstraints {
 pub struct Clock {
     /// The period in ps.
     pub period: f64,
-    /// The edge times of the first period in ps: a rising edge followed by a
-    /// falling edge for a clock with a 50 % duty cycle. A cycle counts from
-    /// the rising edge, wherever the waveform puts it: the falling edge comes
-    /// `waveform[1] - waveform[0]` after it, and the capture time of an
-    /// output port counts from time zero of the clock.
+    /// The edge times of the first period in ps, counted from the time the
+    /// first rising edge of the waveform is at: a rising edge followed by a
+    /// falling edge for a clock with a 50 % duty cycle. The first edge is
+    /// where the cycle of the clock starts, and an edge keeps its place in
+    /// the cycle whatever the waveform states: a `{50 90}` waveform rises at
+    /// 50 ps and falls at 90 ps of every period.
     pub waveform: Vec<f64>,
     /// How the clock reaches the clock pins its network leads to.
     pub propagation: ClockPropagation,
@@ -1152,12 +1223,12 @@ pub struct Clock {
 }
 
 impl Clock {
-    /// The time in ps of the first edge of `edge` in a cycle, counted from
-    /// the rising edge: `None` where the waveform states no falling edge.
+    /// The time in ps of the first edge of `edge` in a cycle, as the
+    /// waveform states it: `None` where the waveform states no falling edge.
     fn edge(&self, edge: Transition) -> Option<f64> {
         match edge {
-            Transition::Rise => self.waveform.first().map(|_| 0.0),
-            Transition::Fall => self.waveform.get(1).map(|fall| fall - self.waveform[0]),
+            Transition::Rise => self.waveform.first().copied(),
+            Transition::Fall => self.waveform.get(1).copied(),
         }
     }
 }
@@ -1554,6 +1625,27 @@ pub struct Path {
     /// the capture pin. For a bounded path the network starts at the bound.
     /// Empty at an output or without a clock.
     pub capture_points: Vec<PathPoint>,
+    /// What the path borrows from each latch it goes through, and from the
+    /// latch it ends at when it ends at the data pin of one, in the order a
+    /// signal travels them. Empty for a path through no latch, and for every
+    /// hold path.
+    pub borrows: Vec<LatchBorrow>,
+}
+
+/// What a path borrows from a latch: the time its data arrived after the
+/// edge that opened the latch, which the path takes from the logic behind
+/// the latch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LatchBorrow {
+    /// The data pin of the latch, as `instance.pin`.
+    pub pin: String,
+    /// The time in ps the data borrowed: how long after the opening edge of
+    /// the latch it reached the data pin, or zero where it arrived before
+    /// that edge and waited for it.
+    pub borrowed: f64,
+    /// The most the latch can lend in ps: the time it is open, from the
+    /// opening edge to the closing edge, less the setup time the path reads.
+    pub limit: f64,
 }
 
 /// A term between the capture time and the required time of a [`Path`].
@@ -1626,6 +1718,13 @@ impl Transition {
         match self {
             Self::Rise => 0,
             Self::Fall => 1,
+        }
+    }
+
+    fn opposite(self) -> Self {
+        match self {
+            Self::Rise => Self::Fall,
+            Self::Fall => Self::Rise,
         }
     }
 }
@@ -1873,6 +1972,22 @@ pub enum StaError {
         /// analysis options is 0`.
         what: String,
     },
+    /// The arrivals around a loop of latches did not settle within
+    /// [`AnalysisOptions::max_latch_passes`] sweeps under one analysis: the
+    /// data goes around the loop through latches that are open when it
+    /// reaches them, and the time each borrows keeps changing from one sweep
+    /// to the next. Such a loop has no fixed schedule to time against. A
+    /// loop through delay arcs alone, with no latch in it, is a
+    /// [`StaError::Graph`] naming it.
+    UnsettledLatchLoop {
+        /// The analysis whose sweep did not settle.
+        analysis: Analysis,
+        /// The sweeps that were made, the limit the options state.
+        limit: usize,
+        /// The outputs of the latches whose arrival time still changed, as
+        /// `instance.pin`.
+        pins: Vec<String>,
+    },
 }
 
 impl fmt::Display for StaError {
@@ -1955,6 +2070,15 @@ impl fmt::Display for StaError {
                 f,
                 "{what}: the thresholds of a transition must differ and lie strictly between \
                  0 and 100 %, and the derate must be a positive number"
+            ),
+            Self::UnsettledLatchLoop {
+                analysis,
+                limit,
+                pins,
+            } => write!(
+                f,
+                "the arrivals at {} under {analysis} still change after {limit} sweeps over the latches",
+                pins.join(", ")
             ),
         }
     }
@@ -2042,7 +2166,14 @@ struct Via {
     /// The edge at the vertex the edge starts from.
     from: Transition,
     /// The delay the edge added: zero for a net bit without parasitics.
+    /// Through the data-to-output arc of a latch, the time the data waited
+    /// for the opening edge and the delay of the arc.
     delay: f64,
+    /// How many periods earlier in ps the edge made the path start, so that
+    /// a loop of latches settles: the data leaving a latch counts from the
+    /// opening edge it left on, which is a period or more after the one the
+    /// data arrived in. Zero along any other edge.
+    rebase: f64,
     /// The state of the exceptions along the path at the vertex it starts
     /// from.
     tag: ArrivalTag,
@@ -2116,6 +2247,25 @@ impl Arrivals {
     fn worst(&self, analysis: Analysis, edge: Transition) -> Option<Arrival> {
         worst_arrival(self.on_edge(edge), analysis)
     }
+
+    /// Whether `other` keeps the same arrivals as this one, state by state
+    /// and edge by edge, by time: whether a sweep changed anything.
+    fn same_times(&self, other: &Arrivals) -> bool {
+        self.kept == other.kept
+            && self.states.len() == other.states.len()
+            && self
+                .states
+                .iter()
+                .zip(&other.states)
+                .all(|((tag, slots), (other_tag, other))| {
+                    tag == other_tag
+                        && slots.iter().zip(other).all(|(a, b)| match (a, b) {
+                            (None, None) => true,
+                            (Some(a), Some(b)) => a.time == b.time,
+                            _ => false,
+                        })
+                })
+    }
 }
 
 fn worst_arrival(arrivals: impl Iterator<Item = Arrival>, analysis: Analysis) -> Option<Arrival> {
@@ -2137,23 +2287,48 @@ struct Endpoint<'a> {
 }
 
 enum End<'a> {
-    /// An output with its external delay and clock period, or neither
-    /// when only a path delay can constrain it.
-    Output(Option<(&'a OutputConstraint, f64)>),
+    /// An output with its external delay and its clock, or neither when only
+    /// a path delay can constrain it.
+    Output(Option<(&'a OutputConstraint, &'a Clock)>),
     /// A pin with timing checks.
     Checks,
 }
 
 /// A capture clock edge a check on a pin is made against: the check, the
 /// edge of the clock, the arrival of the clock at the related pin with its
-/// clock and source edge, and the transition the check's tables read. Only a
-/// delay bound times the check where no clock reaches the pin.
+/// clock and source edge, and the transition the check's tables read. Where
+/// the pin is the data pin of a latch and the check is made against its
+/// closing edge, `opening` is the arrival of the opening edge before it,
+/// under the same analysis. Only a delay bound times the check where no
+/// clock reaches the pin.
 #[derive(Debug, Clone, Copy)]
 struct CaptureEdge<'a, 'lib> {
     check: &'a TimingCheck<'lib>,
     clock_edge: Transition,
     clock: Option<(Arrival, Launch<'a>, Transition)>,
+    opening: Option<(Arrival, Launch<'a>)>,
     slew: f64,
+}
+
+/// How an arrival at the data pin of a latch crosses the latch's
+/// data-to-output arc: what [`Analyzer::latch_crossing`] states of it.
+struct Crossing {
+    /// What the sweep adds to the arrival time: the wait for the opening
+    /// edge and the delay of the arc, less `rebase`.
+    delay: f64,
+    /// The transition at the output.
+    slew: f64,
+    /// The wait for the opening edge and the delay of the arc, as a report
+    /// states the delay through the latch.
+    waited: f64,
+    /// The whole periods in ps between the opening edge of the clock's first
+    /// cycle and the one the data left on.
+    rebase: f64,
+    /// The time of the opening edge in the clock's waveform: the phase of
+    /// the path beyond the latch.
+    phase: f64,
+    /// The arrival of the closing edge at the enable.
+    closing: Arrival,
 }
 
 /// When a path arrives at its endpoint and when it is required there, with
@@ -2173,7 +2348,14 @@ struct Times {
     capture_shift: f64,
     /// What turns the capture time into the required time.
     adjustments: Vec<Adjustment>,
+    /// At the data pin of a latch under `Max`, the time the data borrowed
+    /// from the latch and the most the latch can lend, in ps.
+    borrow: Option<(f64, f64)>,
 }
+
+/// The pins of a path from its start to its endpoint, each with the edge of
+/// the signal there and the arrival it reaches it with.
+type Trace = Vec<(VertexId, Transition, Arrival)>;
 
 /// The required time of every arrival under one analysis: for each vertex,
 /// in the order of the states it keeps there, the required time of each of
@@ -2236,6 +2418,8 @@ pub(crate) struct Analyzer<'a, 'lib> {
     slews: SlewScale,
     /// The most arrivals a vertex keeps under one analysis.
     max_arrivals_per_vertex: usize,
+    /// The most sweeps over the latches of the graph under one analysis.
+    max_latch_passes: usize,
 }
 
 impl<'a, 'lib> Analyzer<'a, 'lib> {
@@ -2270,6 +2454,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             pi: Vec::new(),
             slews: SlewScale::new(&options.slew_thresholds)?,
             max_arrivals_per_vertex: options.max_arrivals_per_vertex,
+            max_latch_passes: options.max_latch_passes,
         })
     }
 
@@ -2395,12 +2580,64 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         self.find_loads(&wire)?;
         self.arrivals = Vec::new();
         self.physical_slews = Vec::new();
+        let latched = self
+            .graph
+            .vertices
+            .iter()
+            .any(|vertex| vertex.latch.is_some());
         for analysis in ANALYSES {
-            let (arrivals, slews) = self.sweep(analysis, starts, source)?;
+            let (arrivals, slews) = self.settled(analysis, starts, source, latched)?;
             self.arrivals.push(arrivals);
             self.physical_slews.push(slews);
         }
         Ok(())
+    }
+
+    /// The arrivals of one analysis, swept once where the graph has no latch
+    /// (`latched`) and otherwise swept again until a sweep changes no
+    /// arrival. A loop of latches has no order to sweep once: the data a
+    /// latch launches depends on what reached its data pin, which may depend
+    /// on what the same latch launched a turn of the loop before (T. G.
+    /// Szymanski and N. Shenoy, "Verification of clock schedules", ICCAD
+    /// 1992). The arrivals behind a latch are stated from its opening edge,
+    /// so a loop that has a schedule reaches a fixed point in a few sweeps.
+    fn settled(
+        &self,
+        analysis: Analysis,
+        starts: &[Option<Start<'a>>],
+        source: Option<DataSource>,
+        latched: bool,
+    ) -> Result<(Vec<Arrivals>, Vec<PhysicalSlew>), StaError> {
+        let swept = self.sweep(analysis, starts, source, None)?;
+        if !latched {
+            return Ok(swept);
+        }
+        let (mut arrivals, _) = swept;
+        for _ in 1..self.max_latch_passes.max(1) {
+            let (next, slews) = self.sweep(analysis, starts, source, Some(&arrivals))?;
+            let settled = next.iter().zip(&arrivals).all(|(a, b)| a.same_times(b));
+            if settled {
+                return Ok((next, slews));
+            }
+            arrivals = next;
+        }
+        // Sweep once more to name the latches whose launch still moves.
+        let (next, _) = self.sweep(analysis, starts, source, Some(&arrivals))?;
+        let pins = self
+            .graph
+            .vertices
+            .iter()
+            .zip(&next)
+            .zip(&arrivals)
+            .filter(|((vertex, _), _)| vertex.latch.is_some())
+            .filter(|((_, a), b)| !a.same_times(b))
+            .map(|((vertex, _), _)| self.netlist.report_name(vertex.terminal))
+            .collect();
+        Err(StaError::UnsettledLatchLoop {
+            analysis,
+            limit: self.max_latch_passes,
+            pins,
+        })
     }
 
     fn run(&mut self) -> Result<TimingResult, StaError> {
@@ -2918,7 +3155,13 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 continue;
             }
             starts[vertex.0] = Some(Start {
-                time: [[Some(input.arrival_min), Some(input.arrival_max)]; 2],
+                // An input delay counts from the rising edge of its clock,
+                // wherever the waveform puts that edge.
+                time: [(); 2].map(|_| {
+                    ANALYSES.map(|analysis| {
+                        Some(input.arrival(analysis) + self.launch_edge(&input.reference, analysis))
+                    })
+                }),
                 slew: [input.transition_rise, input.transition_fall],
                 source: StartSource::Input(&input.reference),
             });
@@ -2937,6 +3180,17 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             }
         }
         Ok(starts)
+    }
+
+    /// The time in ps of the rising edge of the clock an input's reference
+    /// names under `analysis`: where its input delay counts from, and zero
+    /// without a named clock.
+    fn launch_edge(&self, reference: &InputReference, analysis: Analysis) -> f64 {
+        reference
+            .launch_clock(analysis)
+            .and_then(|name| self.constraints.clocks.get(name))
+            .and_then(|clock| clock.edge(Transition::Rise))
+            .unwrap_or(0.0)
     }
 
     /// The endpoints by name: the constrained output ports, and the pins
@@ -2963,7 +3217,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 Endpoint {
                     pin: name.clone(),
                     vertex,
-                    kind: End::Output(Some((constraint, clock.period))),
+                    kind: End::Output(Some((constraint, clock))),
                 },
             );
         }
@@ -3108,11 +3362,13 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// ([`Analyzer::physical_slew`]), whatever constraints time them,
     /// including clock-origin data. Register clock waveforms keep their own
     /// slew. Returns the arrivals and the physical slews.
+    #[allow(clippy::too_many_arguments)]
     fn sweep(
         &self,
         analysis: Analysis,
         starts: &[Option<Start<'a>>],
         selected_source: Option<DataSource>,
+        previous: Option<&[Arrivals]>,
     ) -> Result<(Vec<Arrivals>, Vec<PhysicalSlew>), StaError> {
         let mut arrivals: Vec<Arrivals> = vec![Arrivals::default(); self.graph.vertices.len()];
         let mut physical = vec![PhysicalSlew::default(); arrivals.len()];
@@ -3174,9 +3430,12 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     StartSource::Input(reference) => {
                         let clock = reference.launch_clock(analysis);
                         let origin = Origin::input(terminal, clock, edge);
+                        let phase = clock
+                            .and_then(|name| self.constraints.clocks.get(name))
+                            .and_then(|clock| clock.edge(Transition::Rise));
                         offer(ArrivalTag::Data {
                             selectors: self.exceptions.at_start(self.netlist, v.0, &origin),
-                            phase: clock.map(|_| 0.0),
+                            phase,
                             origin: if *reference == InputReference::PathDelayOnly {
                                 DataOrigin::BoundOnly
                             } else {
@@ -3192,7 +3451,18 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             let mut candidates = Vec::new();
             for &e in &self.graph.vertices[v.0].fanin {
                 let edge = &self.graph.edges[e.0];
-                let inputs = &arrivals[edge.from.0];
+                let latch = self.is_latch_arc(e);
+                // Around a loop of latches the data pin of a latch comes
+                // after its output in the order: the data it reached the pin
+                // with is the one the sweep before found.
+                let behind = latch
+                    && previous.is_some_and(|_| {
+                        self.graph.vertices[edge.from.0].level >= self.graph.vertices[v.0].level
+                    });
+                let inputs = match previous.filter(|_| behind) {
+                    Some(previous) => &previous[edge.from.0],
+                    None => &arrivals[edge.from.0],
+                };
                 let has_clock = clock_to_output(edge) && inputs.has_clock();
                 for &(_, slots) in &inputs.states {
                     for to in EDGES {
@@ -3200,12 +3470,41 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                             let Some(source) = slots[from.index()] else {
                                 continue;
                             };
-                            let Some(tag) =
-                                self.crossed(e, has_clock, source.tag, from, to, selected_source)
-                            else {
+                            // A latch launches the data at its pin from its
+                            // opening edge, or from the data's own arrival
+                            // while it is open; without a clock at its
+                            // enable nothing goes through.
+                            let crossing = match latch {
+                                true => self.latch_crossing(e, &source, to, analysis, &arrivals)?,
+                                false => None,
+                            };
+                            if latch && crossing.is_none() {
+                                continue;
+                            }
+                            let phase = crossing.as_ref().map(|crossing| crossing.phase);
+                            let Some(tag) = self.crossed(
+                                e,
+                                has_clock,
+                                source.tag,
+                                from,
+                                to,
+                                selected_source,
+                                phase,
+                            ) else {
                                 continue;
                             };
-                            let (delay, slew) = self.edge_timing(e, &source, to)?;
+                            let (delay, slew, waited, rebase) = match crossing {
+                                Some(crossing) => (
+                                    crossing.delay,
+                                    crossing.slew,
+                                    crossing.waited,
+                                    crossing.rebase,
+                                ),
+                                None => {
+                                    let (delay, slew) = self.edge_timing(e, &source, to)?;
+                                    (delay, slew, delay, 0.0)
+                                }
+                            };
                             candidates.push((
                                 to,
                                 Arrival {
@@ -3215,7 +3514,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                                     via: Some(Via {
                                         edge: e,
                                         from,
-                                        delay,
+                                        delay: waited,
+                                        rebase,
                                         tag: source.tag,
                                     }),
                                 },
@@ -3409,6 +3709,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// along its edges; the required-time pass ([`Analyzer::required`])
     /// looks the state up backwards, so the two agree on what a path's state
     /// is at every pin.
+    #[allow(clippy::too_many_arguments)]
     fn crossed(
         &self,
         e: EdgeId,
@@ -3417,6 +3718,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         from: Transition,
         to: Transition,
         selected_source: Option<DataSource>,
+        latch_phase: Option<f64>,
     ) -> Option<ArrivalTag> {
         let edge = &self.graph.edges[e.0];
         let launches_data = clock_to_output(edge);
@@ -3448,11 +3750,243 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         } else {
             source_tag
         };
-        if let ArrivalTag::Data { selectors, .. } = &mut tag {
+        if let ArrivalTag::Data {
+            selectors, phase, ..
+        } = &mut tag
+        {
             let v = edge.to.0;
             *selectors = self.exceptions.advance(*selectors, v, to);
+            // Beyond a latch the path counts from the latch's opening edge,
+            // not from the launch that reached its data pin.
+            if latch_phase.is_some() {
+                *phase = latch_phase;
+            }
         }
         Some(tag)
+    }
+
+    /// Whether `e` is the data-to-output arc of a latch the graph reads.
+    fn is_latch_arc(&self, e: EdgeId) -> bool {
+        let edge = &self.graph.edges[e.0];
+        matches!(edge.kind, EdgeKind::Arc { .. })
+            && self.graph.vertices[edge.to.0]
+                .latch
+                .is_some_and(|latch| latch.data == edge.from)
+    }
+
+    /// How the arrival `source` at the data pin of a latch crosses the latch's
+    /// data-to-output arc `e` to its output edge `to`, as the clock reaches
+    /// the latch's enable under `analysis`: `None` where no clock reaches
+    /// the enable on both of its edges, or where `source` is itself a clock
+    /// waveform rather than data.
+    ///
+    /// The data waits for the opening edge of the latch when it arrives
+    /// while the latch is shut, and goes through as it arrives while the
+    /// latch is open, borrowing the time since the opening edge (K. A.
+    /// Sakallah, T. N. Mudge and O. O. Olukotun, "Analysis and design of
+    /// latch-controlled synchronous digital circuits", ICCAD 1990). The path
+    /// behind the latch then counts from that opening edge, so the arrival
+    /// it states is the launch less the whole periods between the opening
+    /// edge of the clock's first cycle and the one the data left on.
+    fn latch_crossing(
+        &self,
+        e: EdgeId,
+        source: &Arrival,
+        to: Transition,
+        analysis: Analysis,
+        arrivals: &[Arrivals],
+    ) -> Result<Option<Crossing>, StaError> {
+        if source.tag.is_clock_network() {
+            return Ok(None);
+        }
+        let edge = &self.graph.edges[e.0];
+        let Some(latch) = self.graph.vertices[edge.to.0].latch else {
+            return Ok(None);
+        };
+        let at_enable = &arrivals[latch.enable.0];
+        let Some(opening) = worst_arrival(
+            at_enable
+                .on_edge(latch.opens)
+                .filter(|arrival| arrival.tag.is_clock_network()),
+            analysis,
+        ) else {
+            return Ok(None);
+        };
+        let Some((launch, _)) = opening.tag.clock() else {
+            return Ok(None);
+        };
+        let Some(closing) = worst_arrival(
+            at_enable
+                .on_edge(latch.opens.opposite())
+                .filter(|arrival| arrival.tag.clock().is_some_and(|(at, _)| at == launch)),
+            analysis,
+        ) else {
+            return Ok(None);
+        };
+        let period = self.launches[launch].clock.period;
+        let width = (closing.time - opening.time).rem_euclid(period);
+        // The opening edge whose open time holds the arrival, or the next
+        // one where the latch is shut: the first whose closing edge, an open
+        // time after it, is after the data.
+        let cycles = ((source.time - opening.time - width) / period).ceil();
+        let opens_at = opening.time + cycles * period;
+        let launch_at = source.time.max(opens_at);
+        let (delay, slew) = self.physical_timing(e, source.slew, to)?;
+        let rebase = cycles * period;
+        Ok(Some(Crossing {
+            delay: launch_at + delay - rebase - source.time,
+            slew,
+            waited: launch_at + delay - source.time,
+            rebase,
+            phase: self.phase(opening.tag).unwrap_or_default(),
+            closing,
+        }))
+    }
+
+    /// What the data arriving at the data pin of a latch at `arrival` borrows
+    /// from it under `Max`, and the latch's open time in ps: the time the
+    /// data came after the opening edge before the closing edge `capture`,
+    /// the one a setup check captures on, and the time from that opening
+    /// edge to this closing one. The data borrows nothing where it arrived
+    /// before the opening edge and waited for it, and more than the latch
+    /// can lend where it arrived after the closing edge: the setup check
+    /// there fails.
+    fn borrow(
+        &self,
+        arrival: f64,
+        capture: f64,
+        opening: &Arrival,
+        closing: &Arrival,
+    ) -> (f64, f64) {
+        let period = self.period_of(closing.tag);
+        let width = (closing.time - opening.time).rem_euclid(period);
+        ((arrival - (capture - width)).max(0.0), width)
+    }
+
+    /// The closing edge a setup check at a latch captures on, in the frame of
+    /// a path launched at `launch`: the first closing edge after the launch
+    /// phase, as [`Analyzer::times`] counts it for a check.
+    fn latch_capture(&self, closing: &Arrival, launch: Option<f64>) -> f64 {
+        let period = self.period_of(closing.tag);
+        let later =
+            launch.is_some_and(|launch| self.phase(closing.tag).unwrap_or_default() > launch);
+        closing.time + if later { 0.0 } else { period }
+    }
+
+    /// The arrival of the `edge` of the clock at the enable of `latch`
+    /// under `analysis`, from the clock whose waveform `launch_of` carries.
+    fn latch_clock(
+        &self,
+        latch: LatchPins,
+        edge: Transition,
+        launch_of: ArrivalTag,
+        analysis: Analysis,
+    ) -> Result<Arrival, StaError> {
+        let launch = launch_of.clock().map(|(launch, _)| launch);
+        worst_arrival(
+            self.arrivals[analysis.index()][latch.enable.0]
+                .on_edge(edge)
+                .filter(|arrival| arrival.tag.is_clock_network())
+                .filter(|arrival| arrival.tag.clock().map(|(at, _)| at) == launch),
+            analysis,
+        )
+        .ok_or_else(|| StaError::NoCaptureClock {
+            pin: self
+                .netlist
+                .report_name(self.graph.vertices[latch.data.0].terminal),
+            clock_pin: self
+                .netlist
+                .report_name(self.graph.vertices[latch.enable.0].terminal),
+        })
+    }
+
+    fn period_of(&self, tag: ArrivalTag) -> f64 {
+        tag.clock()
+            .map_or(0.0, |(launch, _)| self.launches[launch].clock.period)
+    }
+
+    /// What the path `data` borrows from each latch it goes through, in the
+    /// order a signal travels them, under `analysis`: the crossing the sweep
+    /// made at each, and for its limit the setup time the cell states at the
+    /// data pin, zero where it states none against the closing edge.
+    fn crossed_borrows(
+        &self,
+        analysis: Analysis,
+        data: &Trace,
+    ) -> Result<Vec<LatchBorrow>, StaError> {
+        let mut borrows = Vec::new();
+        if analysis != Analysis::Max {
+            return Ok(borrows);
+        }
+        for &(v, to, arrival) in data {
+            let Some(via) = arrival.via else {
+                continue;
+            };
+            if !self.is_latch_arc(via.edge) {
+                continue;
+            }
+            let Some(latch) = self.graph.vertices[v.0].latch else {
+                continue;
+            };
+            let edge = &self.graph.edges[via.edge.0];
+            let Some(source) = self.arrivals[analysis.index()][edge.from.0].get(via.tag, via.from)
+            else {
+                continue;
+            };
+            let Some(crossing) = self.latch_crossing(
+                via.edge,
+                &source,
+                to,
+                analysis,
+                &self.arrivals[analysis.index()],
+            )?
+            else {
+                continue;
+            };
+            let opening = self.latch_clock(latch, latch.opens, crossing.closing.tag, analysis)?;
+            let (borrowed, width) = self.borrow(
+                source.time,
+                self.latch_capture(&crossing.closing, self.phase(source.tag)),
+                &opening,
+                &crossing.closing,
+            );
+            let setup =
+                self.setup_time(latch.data, via.from, &crossing.closing, &source, analysis)?;
+            borrows.push(LatchBorrow {
+                pin: self
+                    .netlist
+                    .report_name(self.graph.vertices[latch.data.0].terminal),
+                borrowed,
+                limit: width - setup,
+            });
+        }
+        Ok(borrows)
+    }
+
+    /// The setup time the cell states at the data pin `data` of a latch
+    /// against the closing edge of its enable, for the data edge `edge` and
+    /// the slews of the data and of the closing edge; zero where the cell
+    /// states no such check.
+    fn setup_time(
+        &self,
+        data: VertexId,
+        edge: Transition,
+        closing: &Arrival,
+        source: &Arrival,
+        analysis: Analysis,
+    ) -> Result<f64, StaError> {
+        let Some(latch) = self.graph.vertices[data.0].latch else {
+            return Ok(0.0);
+        };
+        let Some(check) = self.graph.vertices[data.0].checks.iter().find(|check| {
+            timed_under(check.timing_type, analysis)
+                && clock_edge_of(check.timing_type) == latch.opens.opposite()
+        }) else {
+            return Ok(0.0);
+        };
+        Ok(self
+            .constraint(data, check, edge, closing.slew, source.slew)?
+            .unwrap_or(0.0))
     }
 
     /// Only a waveform on an ideal network bypasses the physical delay.
@@ -3698,7 +4232,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         seen: &mut [bool],
     ) -> Result<Option<Path>, StaError> {
         match endpoint.kind {
-            End::Output(output) => Ok(self.output_path(endpoint, output, analysis, seen)),
+            End::Output(output) => self.output_path(endpoint, output, analysis, seen),
             End::Checks => self.check_path(endpoint, analysis, seen),
         }
     }
@@ -3708,33 +4242,37 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     fn output_path(
         &self,
         endpoint: &Endpoint<'_>,
-        output: Option<(&OutputConstraint, f64)>,
+        output: Option<(&OutputConstraint, &Clock)>,
         analysis: Analysis,
         seen: &mut [bool],
-    ) -> Option<Path> {
-        let mut worst: Option<Path> = None;
+    ) -> Result<Option<Path>, StaError> {
+        let mut worst: Option<(Trace, Times)> = None;
         self.output_times(
             endpoint,
             output,
             analysis,
             seen,
             |_, edge, arrival, times| {
-                let clock = output.map(|(constraint, _)| constraint.clock.as_str());
                 let Some(data) = self.trace(analysis, endpoint.vertex, edge, arrival) else {
                     return;
                 };
-                let Some(path) = self.assemble(endpoint, analysis, clock, data, Vec::new(), times)
-                else {
-                    return;
-                };
+                let slack = analysis.slack(times.arrival, times.required);
                 // The last of equal slacks is kept, so a rising edge wins
                 // over a falling one.
-                if worst.as_ref().is_none_or(|kept| kept.slack >= path.slack) {
-                    worst = Some(path);
+                if worst
+                    .as_ref()
+                    .is_none_or(|kept| analysis.slack(kept.1.arrival, kept.1.required) >= slack)
+                {
+                    worst = Some((data, times));
                 }
             },
         );
-        worst
+        let Some((data, times)) = worst else {
+            return Ok(None);
+        };
+        let clock = output.map(|(constraint, _)| constraint.clock.as_str());
+        let borrows = self.crossed_borrows(analysis, &data)?;
+        Ok(self.assemble(endpoint, analysis, clock, data, Vec::new(), times, borrows))
     }
 
     /// The arrival and the required time of every timed path to the output
@@ -3743,14 +4281,17 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     fn output_times(
         &self,
         endpoint: &Endpoint<'_>,
-        output: Option<(&OutputConstraint, f64)>,
+        output: Option<(&OutputConstraint, &Clock)>,
         analysis: Analysis,
         seen: &mut [bool],
         mut visit: impl FnMut(ArrivalTag, Transition, Arrival, Times),
     ) {
         let terminal = self.graph.vertices[endpoint.vertex.0].terminal;
-        let clock = output.map(|(constraint, period)| (constraint.clock.as_str(), period));
+        let clock = output.map(|(constraint, clock)| (constraint.clock.as_str(), clock));
         let capture_clock = clock.map(|(name, _)| Capture::new(name, Transition::Rise));
+        // An output is captured at the rising edge of its clock, where the
+        // waveform puts it.
+        let rise = clock.and_then(|(_, clock)| clock.edge(Transition::Rise));
         let output_delay = output.map_or(0.0, |(constraint, _)| match analysis {
             Analysis::Min => constraint.delay_min,
             Analysis::Max => constraint.delay_max,
@@ -3768,8 +4309,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 let times = self.times(
                     analysis,
                     arrival,
-                    None,
-                    clock,
+                    rise.map(|time| (time, time)),
+                    clock.map(|(name, clock)| (name, clock.period)),
                     requirement,
                     Adjustment::OutputDelay(output_delay),
                 );
@@ -3826,7 +4367,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         analysis: Analysis,
         seen: &mut [bool],
     ) -> Result<Option<Path>, StaError> {
-        let mut worst: Option<Path> = None;
+        type Kept<'a> = (Trace, Trace, Option<&'a str>, Times);
+        let mut worst: Option<Kept<'_>> = None;
         self.check_times(
             endpoint,
             analysis,
@@ -3850,19 +4392,39 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     None => Vec::new(),
                 };
                 let clock = capture.clock.map(|(_, launch, _)| launch.name);
-                let Some(path) =
-                    self.assemble(endpoint, analysis, clock, data, capture_points, times)
-                else {
-                    return;
-                };
                 // The last of equal slacks is kept, so a rising edge wins
                 // over a falling one.
-                if worst.as_ref().is_none_or(|kept| kept.slack >= path.slack) {
-                    worst = Some(path);
+                let slack = analysis.slack(times.arrival, times.required);
+                if worst
+                    .as_ref()
+                    .is_none_or(|kept| analysis.slack(kept.3.arrival, kept.3.required) >= slack)
+                {
+                    worst = Some((data, capture_points, clock, times));
                 }
             },
         )?;
-        Ok(worst)
+        let Some((data, capture_points, clock, times)) = worst else {
+            return Ok(None);
+        };
+        // The latch the path ends at borrows last, after the ones it goes
+        // through.
+        let mut borrows = self.crossed_borrows(analysis, &data)?;
+        if let Some((borrowed, limit)) = times.borrow {
+            borrows.push(LatchBorrow {
+                pin: endpoint.pin.clone(),
+                borrowed,
+                limit,
+            });
+        }
+        Ok(self.assemble(
+            endpoint,
+            analysis,
+            clock,
+            data,
+            capture_points,
+            times,
+            borrows,
+        ))
     }
 
     /// The capture clock edges the checks on `v` are made against under
@@ -3893,10 +4455,28 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             let before = captures.len();
             for clock in at_pin.on_edge(clock_edge) {
                 if let Some((launch, source_edge)) = clock.tag.clock() {
+                    // The data pin of a latch captures on its closing edge;
+                    // the opening edge before it says how late the data
+                    // came, and how late it may come.
+                    let latch = self.graph.vertices[v.0]
+                        .latch
+                        .filter(|latch| clock_edge == latch.opens.opposite());
+                    let opening = latch.and_then(|latch| {
+                        let opening = worst_arrival(
+                            capture[latch.enable.0]
+                                .on_edge(latch.opens)
+                                .filter(|arrival| {
+                                    arrival.tag.clock().is_some_and(|(at, _)| at == launch)
+                                }),
+                            analysis.opposite(),
+                        )?;
+                        Some((opening, self.launches[launch]))
+                    });
                     captures.push(CaptureEdge {
                         check,
                         clock_edge,
                         clock: Some((clock, self.launches[launch], source_edge)),
+                        opening,
                         slew: clock.slew,
                     });
                 }
@@ -3912,6 +4492,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     check,
                     clock_edge,
                     clock: None,
+                    opening: None,
                     slew,
                 });
             }
@@ -3958,14 +4539,23 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     let clock = capture
                         .clock
                         .map(|(_, launch, _)| (launch.name, launch.clock.period));
-                    let times = self.times(
+                    let mut times = self.times(
                         analysis,
                         data,
-                        capture.clock.map(|(at, _, _)| at),
+                        capture
+                            .clock
+                            .map(|(at, _, _)| (at.time, self.phase(at.tag).unwrap_or_default())),
                         clock,
                         requirement,
                         check_adjustment(capture.check.timing_type, value),
                     );
+                    if analysis == Analysis::Max {
+                        times.borrow = capture.opening.and_then(|(opening, _)| {
+                            let (borrowed, width) =
+                                self.borrow(data.time, times.capture, &opening, &capture.clock?.0);
+                            Some((borrowed, width - value))
+                        });
+                    }
                     visit(tag, edge, data, capture, times);
                 }
             }
@@ -3974,26 +4564,24 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     }
 
     /// When the path that reaches its endpoint with the arrival `data`
-    /// arrives and is required there under `analysis`: against the arrival
-    /// of its capture clock edge, when it has one, the clock's name and
-    /// period, its [`Requirement`] and the [`Adjustment`] of its check or
-    /// output. The pins of the path are reported with the shifts that put
-    /// them on the cycle of its capture edge.
+    /// arrives and is required there under `analysis`: against `capture`,
+    /// the time of its capture clock edge in the cycle it is stated in and
+    /// the time of that edge in the clock's waveform, when it has one, the
+    /// clock's name and period, its [`Requirement`] and the [`Adjustment`] of
+    /// its check or output. The pins of the path are reported with the shifts
+    /// that put them on the cycle of its capture edge.
     fn times(
         &self,
         analysis: Analysis,
         data: Arrival,
-        capture: Option<Arrival>,
+        capture: Option<(f64, f64)>,
         clock: Option<(&str, f64)>,
         requirement: Requirement,
         adjustment: Adjustment,
     ) -> Times {
-        let clock_time = capture.map_or(0.0, |edge| edge.time);
+        let (clock_time, capture_phase) = capture.unwrap_or_default();
         let period = clock.map_or(0.0, |(_, period)| period);
         let launch_phase = self.phase(data.tag);
-        let capture_phase = capture
-            .and_then(|edge| self.phase(edge.tag))
-            .unwrap_or_default();
         let (data_shift, capture, capture_shift, adjustments) = match requirement {
             Requirement::CycleOffset(offset) => {
                 // Setup uses the first capture edge after launch. Hold checks
@@ -4036,6 +4624,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             data_shift,
             capture_shift,
             adjustments,
+            borrow: None,
         }
     }
 
@@ -4114,6 +4703,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 }
                 let launches_data = clock_to_output(arc_edge);
                 let has_clock = launches_data && arrivals[v.0].has_clock();
+                let latch = self.is_latch_arc(g);
                 for (&(tag, slots), at_source) in arrivals[v.0].states.iter().zip(&mut at_source) {
                     for from in EDGES_BY_INDEX {
                         let Some(source) = slots[from.index()] else {
@@ -4126,7 +4716,24 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                             &mut at_source.through
                         };
                         for to in EDGES_BY_INDEX {
-                            let Some(tag) = self.crossed(g, has_clock, tag, from, to, None) else {
+                            // The wait at a latch is read as the sweep read
+                            // it, from the arrival at the data pin.
+                            let crossing = match latch {
+                                true => self.latch_crossing(g, &source, to, analysis, arrivals)?,
+                                false => None,
+                            };
+                            if latch && crossing.is_none() {
+                                continue;
+                            }
+                            let Some(tag) = self.crossed(
+                                g,
+                                has_clock,
+                                tag,
+                                from,
+                                to,
+                                None,
+                                crossing.as_ref().map(|crossing| crossing.phase),
+                            ) else {
                                 continue;
                             };
                             let Some(at) = arrivals[w].index(tag) else {
@@ -4135,7 +4742,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                             let Some(required_w) = required[w][at][to.index()].through else {
                                 continue;
                             };
-                            let (delay, _) = self.edge_timing(g, &source, to)?;
+                            let delay = match crossing {
+                                Some(crossing) => crossing.delay,
+                                None => self.edge_timing(g, &source, to)?.0,
+                            };
                             *slot = Some(tighten(analysis, *slot, required_w - delay));
                         }
                     }
@@ -4181,23 +4791,50 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     }
 
     /// The pins from where the arrival at `v` on `edge` starts down to `v`,
-    /// in the order a signal travels them.
+    /// in the order a signal travels them. Around a loop of latches the
+    /// arrivals cycle, so the path is started at the data pin of the first
+    /// latch it went through, counting back from `v`: a latch is where the
+    /// data is captured and launched anew.
     fn trace(
         &self,
         analysis: Analysis,
         v: VertexId,
         edge: Transition,
         arrival: Arrival,
-    ) -> Option<Vec<(VertexId, Transition, Arrival)>> {
+    ) -> Option<Trace> {
         let arrivals = &self.arrivals[analysis.index()];
-        let mut points = Vec::new();
+        let mut points: Trace = Vec::new();
+        let mut seen = vec![false; self.graph.vertices.len()];
         let mut at = (v, edge, arrival);
         loop {
+            seen[at.0 .0] = true;
             points.push(at);
             let Some(via) = at.2.via else {
                 break;
             };
             let from = self.graph.edges[via.edge.0].from;
+            if seen[from.0] {
+                // The path starts at the data pin of the first latch it went
+                // through: the data pin already on the path, or the one it
+                // came round to.
+                let cut = points
+                    .iter()
+                    .position(|&at| at.2.via.is_some_and(|via| self.is_latch_arc(via.edge)))?;
+                let (data, edge, arrival) = match points.get(cut + 1) {
+                    Some(&(data, edge, arrival)) => (data, edge, arrival),
+                    None => (from, via.from, arrivals[from.0].get(via.tag, via.from)?),
+                };
+                points.truncate(cut + 1);
+                points.push((
+                    data,
+                    edge,
+                    Arrival {
+                        via: None,
+                        ..arrival
+                    },
+                ));
+                break;
+            }
             at = (from, via.from, arrivals[from.0].get(via.tag, via.from)?);
         }
         points.reverse();
@@ -4206,7 +4843,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
 
     /// Where a path starts: the instance that launches it through a
     /// clock-to-output arc, the last one along it, or else its first pin.
-    fn startpoint(&self, data: &[(VertexId, Transition, Arrival)]) -> String {
+    fn startpoint(&self, data: &Trace) -> String {
         let launch = data.iter().rev().find_map(|&(_, _, arrival)| {
             let edge = &self.graph.edges[arrival.via?.edge.0];
             if !clock_to_output(edge) {
@@ -4229,18 +4866,36 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// The reported path to `endpoint` under `analysis` whose pins are
     /// `data` and `capture`, in the order a signal travels them, and whose
     /// endpoint [`times`] states.
+    #[allow(clippy::too_many_arguments)]
     fn assemble(
         &self,
         endpoint: &Endpoint<'_>,
         analysis: Analysis,
         clock: Option<&str>,
-        data: Vec<(VertexId, Transition, Arrival)>,
-        capture: Vec<(VertexId, Transition, Arrival)>,
+        data: Trace,
+        capture: Trace,
         times: Times,
+        borrows: Vec<LatchBorrow>,
     ) -> Option<Path> {
         if data.is_empty() {
             return None;
         }
+        // Behind a latch the path was timed from an earlier cycle than the
+        // one it is reported on: each pin before a latch moves by the whole
+        // periods the latch made the path start earlier.
+        let mut later = 0.0;
+        let points = data
+            .iter()
+            .rev()
+            .map(|&at| {
+                let point = self.point(at, times.data_shift - later);
+                later += at.2.via.map_or(0.0, |via| via.rebase);
+                point
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
         Some(Path {
             analysis,
             startpoint: self.startpoint(&data),
@@ -4251,14 +4906,12 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             slack: analysis.slack(times.arrival, times.required),
             capture: times.capture,
             adjustments: times.adjustments,
-            points: data
-                .iter()
-                .map(|&at| self.point(at, times.data_shift))
-                .collect(),
+            points,
             capture_points: capture
                 .iter()
                 .map(|&at| self.point(at, times.capture_shift))
                 .collect(),
+            borrows,
         })
     }
 
@@ -5255,7 +5908,7 @@ mod tests {
     }
 
     #[test]
-    fn the_required_time_counts_from_time_zero_of_the_clock() -> R<()> {
+    fn a_clock_keeps_its_edges_where_the_waveform_puts_them() -> R<()> {
         let library = library(&inverter())?;
         let src =
             "module top (a, b);\n  input a;\n  output b;\n  INV u1 (.A(a), .ZN(b));\nendmodule\n";
@@ -5264,11 +5917,16 @@ mod tests {
         vclk(&mut constraints).waveform = vec![10.0, 60.0];
         let timing = analyze(&netlist, &constraints)?;
 
+        // The input counts from the rising edge at 10 ps, so it arrives at
+        // 20 ps; the output is captured at the next rising edge at 110 ps
+        // under `Max` and at the one at 10 ps under `Min`.
         let [min, max] = timing.paths.as_slice() else {
             panic!("the earliest and the latest path")
         };
-        near(min.required, -1.0);
-        near(max.required, 95.0);
+        near(min.arrival, 38.0);
+        near(min.required, 9.0);
+        near(max.arrival, 44.0);
+        near(max.required, 105.0);
         Ok(())
     }
 
@@ -8321,6 +8979,501 @@ mod tests {
         near(network[2].delay, 28.0);
         near(network[3].delay, 2.5);
         near(network[3].arrival, 100.0 + 30.5);
+        Ok(())
+    }
+
+    /// A latch `name` that opens on the `opens` edge of its enable `E` and
+    /// closes on the other edge: its data-to-output arc is combinational and
+    /// positive_unate, of 2 ps delay; its enable-to-output arc is on the
+    /// opening edge, of 1 ps delay; both have a 1 ps transition; and its
+    /// setup and hold checks at `D` against the closing edge are zero.
+    fn latch(name: &str, opens: Transition) -> String {
+        let enable = match opens {
+            Transition::Rise => "E",
+            Transition::Fall => "E'",
+        };
+        let (opening, closing) = match opens {
+            Transition::Rise => ("rising", "falling"),
+            Transition::Fall => ("falling", "rising"),
+        };
+        let check = |kind: &str| {
+            format!(
+                "      timing () {{\n        related_pin : \"E\"; timing_type : {kind}_{closing};\n        rise_constraint (c) {{ values ( \"0.0, 0.0\", \"0.0, 0.0\" ); }}\n        fall_constraint (c) {{ values ( \"0.0, 0.0\", \"0.0, 0.0\" ); }}\n      }}\n"
+            )
+        };
+        let arc = |related: &str, tail: &str, delay: f64| {
+            let table = |kind: &str, value: f64| {
+                format!("{kind} (t) {{ values ( \"{value}, {value}\" ); }}")
+            };
+            format!(
+                "      timing () {{\n        related_pin : \"{related}\"; {tail}\n        {}\n        {}\n        {}\n        {}\n      }}\n",
+                table("cell_rise", delay),
+                table("cell_fall", delay),
+                table("rise_transition", 1.0),
+                table("fall_transition", 1.0),
+            )
+        };
+        format!(
+            "  cell ({name}) {{\n    latch (IQ, IQN) {{ enable : \"{enable}\"; data_in : \"D\"; }}\n    pin (E) {{ direction : input; capacitance : 1.0; }}\n    pin (D) {{\n      direction : input; capacitance : 1.0;\n{}{}\n    }}\n    pin (Q) {{\n      direction : output;\n{}{}\n    }}\n  }}\n",
+            check("setup"),
+            check("hold"),
+            arc("D", "timing_sense : positive_unate; timing_type : combinational;", 2.0),
+            arc("E", &format!("timing_sense : non_unate; timing_type : {opening}_edge;"), 1.0),
+        )
+    }
+
+    /// A buffer `name` of a constant `delay` ps and a 1 ps transition.
+    fn buffer(name: &str, delay: f64) -> String {
+        let table =
+            |kind: &str, value: f64| format!("{kind} (t) {{ values ( \"{value}, {value}\" ); }}");
+        format!(
+            "  cell ({name}) {{\n    pin (A) {{ direction : input; capacitance : 1.0; }}\n    pin (Z) {{\n      direction : output;\n      timing () {{\n        related_pin : \"A\"; timing_sense : positive_unate;\n        {}\n        {}\n        {}\n        {}\n      }}\n    }}\n  }}\n",
+            table("cell_rise", delay),
+            table("cell_fall", delay),
+            table("rise_transition", 1.0),
+            table("fall_transition", 1.0),
+        )
+    }
+
+    /// Two clocks of 100 ps, `p1` with the waveform `{0 40}` on `ck1` and
+    /// `p2` with `{50 90}` on `ck2`, each launched with a 10 ps transition;
+    /// `d` arrives `arrival` ps after the rising edge of `p1` with a 10 ps
+    /// transition; `z` is checked against `p1` with no external delay and
+    /// drives 3 fF.
+    fn two_phase(arrival: f64) -> TimingConstraints {
+        let clock = |waveform: &[f64], source: &str| Clock {
+            period: 100.0,
+            waveform: waveform.to_vec(),
+            propagation: ClockPropagation::Ideal,
+            sources: vec![source.to_owned()],
+        };
+        let port = |arrival: f64, reference: InputReference| InputConstraint {
+            arrival_min: arrival,
+            arrival_max: arrival,
+            transition_rise: 10.0,
+            transition_fall: 10.0,
+            reference,
+        };
+        TimingConstraints {
+            clocks: [
+                ("p1".to_owned(), clock(&[0.0, 40.0], "ck1")),
+                ("p2".to_owned(), clock(&[50.0, 90.0], "ck2")),
+            ]
+            .into(),
+            inputs: [
+                ("ck1".to_owned(), port(0.0, InputReference::Unclocked)),
+                ("ck2".to_owned(), port(0.0, InputReference::Unclocked)),
+                ("d".to_owned(), port(arrival, InputReference::clock("p1"))),
+            ]
+            .into(),
+            outputs: [(
+                "z".to_owned(),
+                OutputConstraint {
+                    clock: "p1".to_owned(),
+                    delay_min: 0.0,
+                    delay_max: 0.0,
+                    pin_load: 3.0,
+                },
+            )]
+            .into(),
+            wire_caps: BTreeMap::new(),
+            exceptions: Vec::new(),
+        }
+    }
+
+    /// The two-phase chain `d -> l1 (p1) -> g1 -> l2 (p2) -> g2 -> l3 (p1) -> z`,
+    /// with the buffers `g1` and `g2` of the library.
+    fn chain(g1: &str, g2: &str) -> String {
+        format!(
+            "module top (ck1, ck2, d, z);\n  input ck1, ck2, d;\n  output z;\n  wire q1, n1, q2, n2;\n  LATH l1 (.E(ck1), .D(d), .Q(q1));\n  {g1} g1 (.A(q1), .Z(n1));\n  LATH l2 (.E(ck2), .D(n1), .Q(q2));\n  {g2} g2 (.A(q2), .Z(n2));\n  LATH l3 (.E(ck1), .D(n2), .Q(z));\nendmodule\n"
+        )
+    }
+
+    /// The two-phase loop `l1 (p1) -> g1 -> l2 (p2) -> g2 -> l1`, with `z`
+    /// the output of `l1`.
+    fn flip_flop_loop(g1: &str, g2: &str) -> String {
+        format!(
+            "module top (ck1, ck2, z);\n  input ck1, ck2;\n  output z;\n  wire n1, q2, n2;\n  LATH l1 (.E(ck1), .D(n2), .Q(z));\n  {g1} g1 (.A(z), .Z(n1));\n  LATH l2 (.E(ck2), .D(n1), .Q(q2));\n  {g2} g2 (.A(q2), .Z(n2));\nendmodule\n"
+        )
+    }
+
+    /// The latches a path borrows from with the time and the limit it
+    /// states for each.
+    fn borrows(path: &Path) -> Vec<(&str, (f64, f64))> {
+        path.borrows
+            .iter()
+            .map(|borrow| (borrow.pin.as_str(), (borrow.borrowed, borrow.limit)))
+            .collect()
+    }
+
+    /// The arrival of the worst path through `pin` under `analysis`.
+    fn pin_arrival(timing: &TimingResult, pin: &str, analysis: Analysis) -> f64 {
+        timing
+            .slacks
+            .iter()
+            .find(|slack| slack.pin == pin && slack.analysis == analysis)
+            .unwrap_or_else(|| panic!("no {analysis:?} slack at {pin}"))
+            .arrival
+    }
+
+    #[test]
+    fn a_latch_borrows_while_open_and_launches_from_its_opening_edge_otherwise() -> R<()> {
+        let library = library_with(
+            CONSTRAINT_TEMPLATES,
+            &(latch("LATH", Transition::Rise) + &buffer("G60", 60.0) + &buffer("G20", 20.0)),
+        )?;
+        let netlist = design(&chain("G60", "G20"), &library)?;
+        let timing = analyze(&netlist, &two_phase(0.0))?;
+
+        // `d` arrives as `l1` opens and goes straight through; the gate
+        // brings it to `l2` at 62 ps, 12 ps after `l2` opened at 50 ps, so
+        // `l2` lends it those 12 ps of the 40 ps it is open: the check at
+        // `l2/D` is against the closing edge at 90 ps.
+        let at_l2 = path(&timing, "l2/D", Analysis::Max);
+        check(at_l2, 62.0, 90.0, 28.0);
+        assert_eq!(
+            borrows(at_l2),
+            [("l1/D", (0.0, 40.0)), ("l2/D", (12.0, 40.0))]
+        );
+        adjusted(at_l2, Adjustment::Setup(0.0), 0.0);
+        assert_eq!(at_l2.startpoint, "d");
+        // `l2` launches the data as it arrives, at 64 ps; `l3` is shut then
+        // and opens next at 100 ps, so the data is captured by the closing
+        // edge at 140 ps, not by the one at 40 ps the launch from `p1`
+        // would have named.
+        let at_l3 = path(&timing, "l3/D", Analysis::Max);
+        check(at_l3, 84.0, 140.0, 56.0);
+        assert_eq!(
+            borrows(at_l3),
+            [
+                ("l1/D", (0.0, 40.0)),
+                ("l2/D", (12.0, 40.0)),
+                ("l3/D", (0.0, 40.0))
+            ]
+        );
+        adjusted(at_l3, Adjustment::Setup(0.0), 0.0);
+        let at_l1 = path(&timing, "l1/D", Analysis::Max);
+        check(at_l1, 0.0, 40.0, 40.0);
+        assert_eq!(borrows(at_l1), [("l1/D", (0.0, 40.0))]);
+        // `l3` holds the data for its opening edge at 100 ps and launches
+        // at 102 ps, a cycle later than the data left `d`: the path behind
+        // the latch is reported on the cycle of its own capture, and the
+        // output too.
+        let to_z = path(&timing, "z", Analysis::Max);
+        check(to_z, 2.0, 100.0, 98.0);
+        assert_eq!(
+            pins(to_z),
+            [
+                "d", "l1/D", "l1/Q", "g1/A", "g1/Z", "l2/D", "l2/Q", "g2/A", "g2/Z", "l3/D",
+                "l3/Q", "z"
+            ]
+        );
+        assert_eq!(
+            borrows(to_z),
+            [
+                ("l1/D", (0.0, 40.0)),
+                ("l2/D", (12.0, 40.0)),
+                ("l3/D", (0.0, 40.0))
+            ]
+        );
+        near(to_z.points[0].arrival, -100.0);
+        near(to_z.points[5].arrival, -38.0);
+        near(to_z.points[9].arrival, -16.0);
+        near(to_z.points[10].arrival, 2.0);
+        near(to_z.points[10].delay, 18.0);
+        check_pin_slacks(&timing, to_z, "l3/Q");
+        // The hold checks are against the closing edges, the data a period
+        // on where the launch precedes the closing edge in the cycle.
+        check(path(&timing, "l1/D", Analysis::Min), 100.0, 40.0, 60.0);
+        check(path(&timing, "l2/D", Analysis::Min), 161.0, 90.0, 71.0);
+        check(path(&timing, "l3/D", Analysis::Min), 71.0, 40.0, 31.0);
+        check(path(&timing, "z", Analysis::Min), 1.0, 0.0, 1.0);
+        assert!(timing
+            .paths
+            .iter()
+            .all(|path| path.analysis == Analysis::Max || path.borrows.is_empty()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_latch_lends_nothing_to_data_that_waits_for_its_opening_edge() -> R<()> {
+        let library = library_with(
+            CONSTRAINT_TEMPLATES,
+            &(latch("LATH", Transition::Rise) + &buffer("G20", 20.0)),
+        )?;
+        let netlist = design(&chain("G20", "G20"), &library)?;
+        let timing = analyze(&netlist, &two_phase(0.0))?;
+
+        let at_l2 = path(&timing, "l2/D", Analysis::Max);
+        check(at_l2, 22.0, 90.0, 68.0);
+        assert_eq!(
+            borrows(at_l2),
+            [("l1/D", (0.0, 40.0)), ("l2/D", (0.0, 40.0))]
+        );
+        let at_l3 = path(&timing, "l3/D", Analysis::Max);
+        check(at_l3, 72.0, 140.0, 68.0);
+        assert_eq!(
+            borrows(at_l3),
+            [
+                ("l1/D", (0.0, 40.0)),
+                ("l2/D", (0.0, 40.0)),
+                ("l3/D", (0.0, 40.0))
+            ]
+        );
+        assert_eq!(
+            pins(at_l3),
+            ["d", "l1/D", "l1/Q", "g1/A", "g1/Z", "l2/D", "l2/Q", "g2/A", "g2/Z", "l3/D"]
+        );
+        near(at_l3.points[6].arrival, 52.0);
+        near(at_l3.points[6].delay, 30.0);
+        let to_z = path(&timing, "z", Analysis::Max);
+        check(to_z, 2.0, 100.0, 98.0);
+        Ok(())
+    }
+
+    #[test]
+    fn two_latches_in_turn_borrow_from_the_time_behind_them() -> R<()> {
+        let library = library_with(
+            CONSTRAINT_TEMPLATES,
+            &(latch("LATH", Transition::Rise) + &buffer("G60", 60.0) + &buffer("G45", 45.0)),
+        )?;
+        let netlist = design(&chain("G60", "G45"), &library)?;
+        let timing = analyze(&netlist, &two_phase(0.0))?;
+
+        // `l2` borrows 12 ps and launches at 64 ps; 45 ps later the data
+        // reaches `l3` at 109 ps, 9 ps after `l3` opened at 100 ps, and `l3`
+        // borrows those in turn: both fit within the 40 ps each is open.
+        let at_l3 = path(&timing, "l3/D", Analysis::Max);
+        check(at_l3, 109.0, 140.0, 31.0);
+        assert_eq!(
+            borrows(at_l3),
+            [
+                ("l1/D", (0.0, 40.0)),
+                ("l2/D", (12.0, 40.0)),
+                ("l3/D", (9.0, 40.0))
+            ]
+        );
+        let to_z = path(&timing, "z", Analysis::Max);
+        check(to_z, 11.0, 100.0, 89.0);
+        assert_eq!(
+            borrows(to_z),
+            [
+                ("l1/D", (0.0, 40.0)),
+                ("l2/D", (12.0, 40.0)),
+                ("l3/D", (9.0, 40.0))
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn data_that_reaches_a_latch_after_its_closing_edge_less_setup_fails_there() -> R<()> {
+        let library = library_with(
+            CONSTRAINT_TEMPLATES,
+            &(latch("LATH", Transition::Rise) + &buffer("G95", 95.0) + &buffer("G20", 20.0)),
+        )?;
+        let netlist = design(&chain("G95", "G20"), &library)?;
+        let timing = analyze(&netlist, &two_phase(0.0))?;
+
+        // The data reaches `l2/D` at 97 ps, after `l2` closed at 90 ps: it
+        // needed 47 ps of the 40 ps the latch lends, and the setup check
+        // fails by the 7 ps it came late.
+        let at_l2 = path(&timing, "l2/D", Analysis::Max);
+        check(at_l2, 97.0, 90.0, -7.0);
+        assert_eq!(
+            borrows(at_l2),
+            [("l1/D", (0.0, 40.0)), ("l2/D", (47.0, 40.0))]
+        );
+        // `l2` holds the data for its next opening edge, at 150 ps, and the
+        // path behind it counts from that edge.
+        let at_l3 = path(&timing, "l3/D", Analysis::Max);
+        check(at_l3, 72.0, 140.0, 68.0);
+        assert_eq!(
+            borrows(at_l3),
+            [
+                ("l1/D", (0.0, 40.0)),
+                ("l2/D", (47.0, 40.0)),
+                ("l3/D", (0.0, 40.0))
+            ]
+        );
+        // The path is reported on the cycle of the launch from `l2`.
+        near(at_l3.points[5].arrival, -3.0);
+        near(at_l3.points[6].arrival, 52.0);
+        let to_z = path(&timing, "z", Analysis::Max);
+        check(to_z, 2.0, 100.0, 98.0);
+        near(timing.worst_negative_slack(), -7.0);
+        Ok(())
+    }
+
+    #[test]
+    fn data_arriving_while_a_latch_is_shut_does_not_reach_its_output_before_the_opening_edge(
+    ) -> R<()> {
+        let library = library_with(
+            CONSTRAINT_TEMPLATES,
+            &(latch("LATH", Transition::Rise) + &buffer("G20", 20.0)),
+        )?;
+        let netlist = design(&chain("G20", "G20"), &library)?;
+        let timing = analyze(&netlist, &two_phase(0.0))?;
+
+        // The data is at `l2/D` at 22 ps, while `l2` is shut until 50 ps;
+        // nothing appears at `l2/Q` before the launch from that edge.
+        near(pin_arrival(&timing, "l2/D", Analysis::Max), 22.0);
+        near(pin_arrival(&timing, "l2/Q", Analysis::Max), 52.0);
+        near(pin_arrival(&timing, "l2/Q", Analysis::Min), 51.0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_flip_flop_captured_by_a_clock_of_another_waveform_keeps_its_capture_edge() -> R<()> {
+        let library = library_with(
+            CONSTRAINT_TEMPLATES,
+            &(buffer("G60", 60.0)
+                + &flipflop("DFF", "rising_edge", "setup_rising", "hold_rising", "c")),
+        )?;
+        let src = "module top (ck1, ck2, d, z);\n  input ck1, ck2, d;\n  output z;\n  wire n1;\n  G60 g1 (.A(d), .Z(n1));\n  DFF ff (.CK(ck2), .D(n1), .Q(z));\nendmodule\n";
+        let netlist = design(src, &library)?;
+        let mut constraints = two_phase(0.0);
+        constraints.outputs.clear();
+        constraints.outputs.insert(
+            "z".to_owned(),
+            OutputConstraint {
+                clock: "p2".to_owned(),
+                delay_min: 0.0,
+                delay_max: 0.0,
+                pin_load: 3.0,
+            },
+        );
+        let timing = analyze(&netlist, &constraints)?;
+
+        // `ff` captures on the rising edge of `p2`, at 50 ps into the cycle
+        // of the `p1` launch: the data arrives at 60 ps, 9.25 ps of setup
+        // too late, and the next launch a period on clears the hold.
+        let setup = path(&timing, "ff/D", Analysis::Max);
+        check(setup, 60.0, 40.75, -19.25);
+        assert_eq!(capture(setup), [("ck2", 50.0), ("ff/CK", 50.0)]);
+        let hold = path(&timing, "ff/D", Analysis::Min);
+        check(hold, 160.0, 53.6, 106.4);
+        assert_eq!(capture(hold), [("ck2", 50.0), ("ff/CK", 50.0)]);
+        // The output counts from the same edge: the next rising edge of
+        // `p2` after the launch at 50 ps is a period on, and the latest
+        // arrival is the launch from that edge, 20 + 0.4 × 10 ps after it.
+        let to_z = path(&timing, "z", Analysis::Max);
+        check(to_z, 74.0, 150.0, 76.0);
+        assert_eq!(to_z.startpoint, "ff");
+        check(path(&timing, "z", Analysis::Min), 68.0, 50.0, 18.0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_loop_of_two_latches_is_timed_to_its_fixed_point() -> R<()> {
+        let library = library_with(
+            CONSTRAINT_TEMPLATES,
+            &(latch("LATH", Transition::Rise) + &buffer("G60", 60.0) + &buffer("G10", 10.0)),
+        )?;
+        let src = flip_flop_loop("G60", "G10");
+        let netlist = design(&src, &library)?;
+        // The loop through the two latches has a graph: only a loop through
+        // delay arcs alone has none.
+        let graph = build(&netlist)?;
+        assert_eq!(graph.order.len(), graph.vertices.len());
+        let mut constraints = two_phase(0.0);
+        constraints.inputs.remove("d");
+        let timing = analyze(&netlist, &constraints)?;
+
+        // `l1` launches at 2 ps; `l2` borrows 12 ps and launches at 64 ps;
+        // 10 ps later the data is back at `l1/D` at 74 ps, which `l1` holds
+        // for its next opening edge: the loop launches each latch from its
+        // own opening edge, and the next sweep changes nothing.
+        // A reported path starts at the data pin of the latch that launched
+        // it, so the loop is not walked round.
+        let at_l2 = path(&timing, "l2/D", Analysis::Max);
+        check(at_l2, 62.0, 90.0, 28.0);
+        assert_eq!(
+            borrows(at_l2),
+            [("l1/D", (0.0, 40.0)), ("l2/D", (12.0, 40.0))]
+        );
+        assert_eq!(pins(at_l2), ["l1/D", "l1/Q", "g1/A", "g1/Z", "l2/D"]);
+        assert_eq!(at_l2.startpoint, "l1/D");
+        near(at_l2.points[0].arrival, -26.0);
+        let at_l1 = path(&timing, "l1/D", Analysis::Max);
+        check(at_l1, 74.0, 140.0, 66.0);
+        assert_eq!(
+            borrows(at_l1),
+            [("l2/D", (12.0, 40.0)), ("l1/D", (0.0, 40.0))]
+        );
+        assert_eq!(pins(at_l1), ["l2/D", "l2/Q", "g2/A", "g2/Z", "l1/D"]);
+        // `l2` borrowed, so its data pin is on the cycle of the launch from
+        // it; `l1` did not, so its output is a period ahead of that cycle.
+        near(at_l1.points[0].arrival, 62.0);
+        near(at_l1.points[4].arrival, 74.0);
+        let to_z = path(&timing, "z", Analysis::Max);
+        check(to_z, 2.0, 100.0, 98.0);
+        assert_eq!(borrows(to_z), [("l1/D", (0.0, 40.0))]);
+        assert_eq!(pins(to_z), ["l1/D", "l1/Q", "z"]);
+        near(to_z.points[0].arrival, -26.0);
+        near(to_z.points[1].arrival, 2.0);
+        check(path(&timing, "l1/D", Analysis::Min), 61.0, 40.0, 21.0);
+        check(path(&timing, "l2/D", Analysis::Min), 161.0, 90.0, 71.0);
+        check(path(&timing, "z", Analysis::Min), 1.0, 0.0, 1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_loop_of_latches_whose_borrows_do_not_settle_is_a_named_error() -> R<()> {
+        let library = library_with(
+            CONSTRAINT_TEMPLATES,
+            &(latch("LATH", Transition::Rise) + &buffer("G55", 55.0)),
+        )?;
+        let netlist = design(&flip_flop_loop("G55", "G55"), &library)?;
+        let mut constraints = two_phase(0.0);
+        constraints.inputs.remove("d");
+        // Each turn of the loop takes 55 ps where each latch lends 40: the
+        // borrow of one latch moves the other's launch past its closing
+        // edge, which moves the first one's back, and no sweep repeats the
+        // one before.
+        let pins = match analyze_with_options(
+            &netlist,
+            &constraints,
+            None,
+            &AnalysisOptions {
+                max_latch_passes: 8,
+                ..AnalysisOptions::default()
+            },
+        ) {
+            Err(StaError::UnsettledLatchLoop {
+                analysis,
+                limit,
+                pins,
+            }) => {
+                assert_eq!(analysis, Analysis::Max);
+                assert_eq!(limit, 8);
+                pins
+            }
+            other => panic!(
+                "an unsettled loop, not {:?}",
+                other.map(|timing| timing.paths.len())
+            ),
+        };
+        for output in ["l1/Q", "l2/Q"] {
+            assert!(pins.contains(&output.to_owned()), "{pins:?} names {output}");
+        }
+        // A loop through delay arcs alone is still refused by the graph.
+        let combinational = library_with(
+            CONSTRAINT_TEMPLATES,
+            &(cell(
+                "INV",
+                &input_pin("A", "capacitance : 2.0;"),
+                &[("A", "negative_unate")],
+            )),
+        )?;
+        let netlist = design(
+            "module top (b);\n  output b;\n  INV u1 (.A(n), .ZN(b));\n  INV u2 (.A(b), .ZN(n));\nendmodule\n",
+            &combinational,
+        )?;
+        assert!(matches!(
+            analyze(&netlist, &constrained(&[], &["b"])),
+            Err(StaError::Graph(GraphError::Loop { .. }))
+        ));
         Ok(())
     }
 }

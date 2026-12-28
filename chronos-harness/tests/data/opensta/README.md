@@ -106,6 +106,27 @@ The test runs the program again under both settings whenever it is installed.
 Like the other captures, these files hold only `CHRONOS_*` lines and data the
 program derived from the inputs.
 
+## Latches
+
+`latches/` is a design of the harness's own, a two-phase chain of three
+transparent latches, with its library, netlist, constraints and a `README.md`
+deriving the numbers and the comparison. `tests/latches_sta.rs` loads it,
+analyzes it through `chronos::sta` and compares the report with the capture
+within 0.0001 ps, with the one stated difference: the oracle's required time
+at the data pin of a latch is the opening edge plus the time borrowed, where
+`chronos::sta` states the closing edge less the setup time, so the two
+slacks there differ by the limit less the borrowed time, which both report
+alike. Reproduce the capture with
+
+```sh
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- \
+  --top latches --lib tests/data/opensta/latches/latches.lib \
+  --verilog tests/data/opensta/latches/latches.v \
+  --sdc tests/data/opensta/latches/latches.sdc --raw
+```
+
+The test runs the program again whenever it is installed.
+
 ## Captured guidance reports
 
 `guidance/<fixture>.txt` is what the oracle printed for the guidance queries
