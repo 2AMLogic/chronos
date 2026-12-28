@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
-use crate::graph::{EdgeKind, TimingGraph};
+use crate::graph::TimingGraph;
 use crate::netlist::{bit_name, NetId, Netlist, Terminal};
 use crate::spef::names::unescaped;
 use crate::spef::{
@@ -96,10 +96,9 @@ pub(super) struct Annotation {
     /// of each wire. Each annotated wire counts its `*CAP` records once,
     /// with coupling capacitances counted at their full value.
     pub caps: Vec<Option<f64>>,
-    /// The wire along each edge of the graph that is an annotated net bit,
-    /// from its driver to the load the edge ends at; `None` along every
-    /// other edge.
-    pub wires: Vec<Option<Wire>>,
+    /// The wire response from the driver to each annotated load, indexed by
+    /// receiver vertex even when its net edge is disabled.
+    pub wire_to: Vec<Option<Wire>>,
     /// Under [`WireModel::EffectiveCapacitance`],
     /// [`WireModel::EffectiveCapacitanceRamp`] and
     /// [`WireModel::EffectiveCapacitanceRampWire`], the pi model of the
@@ -150,7 +149,7 @@ pub(super) fn annotate(
         .collect();
     let mut annotation = Annotation {
         caps: wire,
-        wires: vec![None; graph.edges.len()],
+        wire_to: vec![None; graph.vertices.len()],
         pi: Vec::new(),
     };
     let mut annotated = HashSet::new();
@@ -172,9 +171,13 @@ pub(super) fn annotate(
         if annotation.caps[head.0].is_some() {
             return Err(AnnotationError::WireLoad { net: net() });
         }
-        // Each load of the wire, with the net bit it is tied to.
-        let loads: Vec<_> = netlist.wire_loads(id).collect();
-        let load_set: HashSet<Terminal> = loads.iter().map(|&(_, load)| load).collect();
+        // Count each terminal once across the aliases of the wire.
+        let mut load_set = HashSet::new();
+        let loads: Vec<_> = netlist
+            .wire_loads(id)
+            .map(|(_, load)| load)
+            .filter(|load| load_set.insert(*load))
+            .collect();
 
         // The node of each terminal of the net bit, as the block names it.
         let mut nodes: HashMap<Terminal, &str> = HashMap::new();
@@ -209,15 +212,9 @@ pub(super) fn annotate(
                     pin: netlist.name(terminal),
                 })
         };
-        // A terminal the netlist lists twice among the loads charges the
-        // net bit once, as it does in the lumped load.
         let mut pin_caps = Vec::with_capacity(loads.len());
-        let mut counted = HashSet::new();
-        for &(_, load) in &loads {
-            let at = node(load)?;
-            if counted.insert(load) {
-                pin_caps.push((at, terminal_cap(load)));
-            }
+        for &load in &loads {
+            pin_caps.push((node(load)?, terminal_cap(load)));
         }
         annotation.caps[head.0] = Some(block.total_cap_ff());
 
@@ -253,16 +250,12 @@ pub(super) fn annotate(
                 annotation.pi[alias.0] = Some(pi);
             }
         }
-        for &(alias, load) in &loads {
+        for load in loads {
             let (Some(&wire), Some(&vertex)) = (wires.get(node(load)?), vertices.get(&load)) else {
                 // An undriven net or the driver itself (an `inout` load).
                 continue;
             };
-            for &edge in &graph.vertices[vertex].fanin {
-                if graph.edges[edge.0].kind == EdgeKind::Net(alias) {
-                    annotation.wires[edge.0] = Some(wire);
-                }
-            }
+            annotation.wire_to[vertex] = Some(wire);
         }
     }
     Ok(annotation)

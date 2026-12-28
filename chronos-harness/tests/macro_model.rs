@@ -1212,6 +1212,7 @@ fn unsupported_constructs_are_refused() -> R<()> {
         .into(),
         wire_caps: Default::default(),
         exceptions: Vec::new(),
+        disabled: Vec::new(),
     };
     let latched_model = extract(&MacroRequest {
         netlist: &netlist,

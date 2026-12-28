@@ -79,6 +79,10 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    [43 constraint cases](fixtures/README.md#timing-exceptions),
    each compared with OpenSTA 3.1.0 within 1e-4 ps
    ([`chronos-harness/tests/exceptions_sta.rs`](chronos-harness/tests/exceptions_sta.rs)).
+   A `set_disable_timing` removes instances, arcs, pins or ports from the
+   graph before it is levelized (#232), compared with OpenSTA 3.1.0 within
+   1e-4 ps in
+   [`chronos-harness/tests/disable_timing_sta.rs`](chronos-harness/tests/disable_timing_sta.rs).
    The exception budget limits the bits of state along a path. Where paths
    reconverge, the states a vertex keeps double with every `-through`
    exception they branch on, so a vertex also keeps at most 8192 arrivals

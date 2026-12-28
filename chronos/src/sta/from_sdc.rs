@@ -144,6 +144,7 @@ impl TryFrom<&Constraints<'_>> for TimingConstraints {
     fn try_from(sdc: &Constraints<'_>) -> Result<Self, Self::Error> {
         let mut timing = Self {
             exceptions: sdc.exceptions.clone(),
+            disabled: sdc.disabled.clone(),
             ..Self::default()
         };
 

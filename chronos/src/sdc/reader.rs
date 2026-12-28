@@ -33,8 +33,12 @@
 //! with `-late`), a flag twice, and the uncertainty between two clocks
 //! (`-from`, `-to`) are errors at the flag.
 //!
+//! `set_disable_timing` takes one query, for cells, pins or ports, and for
+//! cells the two pins of an arc with `-from` and `-to`.
+//!
 //! Nothing here panics on input.
 
+use crate::graph::DisabledTiming;
 use crate::liberty::{Quantity, Span, Units};
 use crate::netlist::{NetId, Netlist, Terminal};
 
@@ -420,8 +424,120 @@ impl<'a, 'n> Reader<'a, 'n> {
             "set_clock_latency" | "set_clock_uncertainty" => {
                 self.clock_command(sdc, name, args, end)
             }
+            "set_disable_timing" => self.disable_timing(sdc, name, args, end),
             _ => Err(unknown_command(name)),
         }
+    }
+
+    /// Reads `set_disable_timing`: one query for cells, pins or ports, and
+    /// with cells `-from` and `-to`, which name the two pins of an arc.
+    fn disable_timing(
+        &self,
+        sdc: &mut Constraints<'n>,
+        command: Token<'a>,
+        args: Vec<Arg<'a>>,
+        end: Token<'a>,
+    ) -> Result<(), SdcError> {
+        const EXPECTED: &str = "a query for cells, pins or ports, such as [get_cells ...]";
+        let (mut from, mut to) = (None, None);
+        let mut objects: Option<(&PathObjects, Span)> = None;
+        let mut at = 0;
+        while let Some(arg) = args.get(at) {
+            match arg {
+                Arg::Flag(flag) => {
+                    let slot = match flag.text {
+                        "-from" => &mut from,
+                        "-to" => &mut to,
+                        _ => return Err(unknown_flag(command.text, *flag)),
+                    };
+                    if slot.is_some() {
+                        return Err(duplicate_flag(command.text, *flag));
+                    }
+                    let pin = self.value(*flag, "a pin name of the cell", args.get(at + 1), end)?;
+                    *slot = Some((*flag, pin));
+                    at += 1;
+                }
+                Arg::Literal(token) => return Err(unexpected(EXPECTED, *token)),
+                Arg::Query {
+                    objects: found,
+                    span,
+                } => {
+                    if objects.replace((found, *span)).is_some() {
+                        return Err(SdcError::new(
+                            *span,
+                            SdcErrorKind::Unexpected {
+                                expected: "the end of the command, which takes one query"
+                                    .to_owned(),
+                                found: "a second query".to_owned(),
+                            },
+                        ));
+                    }
+                }
+            }
+            at += 1;
+        }
+        let (objects, span) = objects.ok_or_else(|| unexpected(EXPECTED, end))?;
+        let arc = match (from, to) {
+            (Some((_, from)), Some((_, to))) => Some((from, to)),
+            (None, None) => None,
+            (Some((flag, _)), None) => return Err(unexpected("-to with -from", flag)),
+            (None, Some((flag, _))) => return Err(unexpected("-from with -to", flag)),
+        };
+        let selected: Vec<DisabledTiming> = match (objects, arc) {
+            (PathObjects::Cells(cells), None) => cells
+                .iter()
+                .map(|&cell| DisabledTiming::Instance(cell))
+                .collect(),
+            (PathObjects::Cells(cells), Some((from, to))) => cells
+                .iter()
+                .map(|&instance| DisabledTiming::Arc {
+                    instance,
+                    from: from.text.to_owned(),
+                    to: to.text.to_owned(),
+                })
+                .collect(),
+            (PathObjects::Pins(pins), None) => pins
+                .iter()
+                .map(|&pin| DisabledTiming::Terminal(pin))
+                .collect(),
+            (PathObjects::Ports(ports), None) => ports
+                .iter()
+                .map(|&port| DisabledTiming::Terminal(Terminal::Port(port)))
+                .collect(),
+            (objects, arc) => {
+                let expected = if arc.is_some() {
+                    "a query for cells with -from and -to"
+                } else {
+                    EXPECTED
+                };
+                return Err(SdcError::new(
+                    span,
+                    SdcErrorKind::Unexpected {
+                        expected: expected.to_owned(),
+                        found: resolved(objects).to_owned(),
+                    },
+                ));
+            }
+        };
+        for disable in selected {
+            sdc.set_disable_timing(disable).map_err(|kind| {
+                // A pin that the cell does not have is at its name.
+                let at = match (&kind, arc) {
+                    (SdcErrorKind::UnknownPin { name }, Some((from, to))) => {
+                        let is_from = name.ends_with(&format!("/{}", from.text));
+                        if is_from {
+                            from.span
+                        } else {
+                            to.span
+                        }
+                    }
+                    (SdcErrorKind::NoTimingArc { .. }, _) => command.span,
+                    _ => span,
+                };
+                SdcError::new(at, kind)
+            })?;
+        }
+        Ok(())
     }
 
     /// The value of `flag`: the word after it.
