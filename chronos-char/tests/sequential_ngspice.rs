@@ -14,7 +14,7 @@ use chronos::liberty::{
 use chronos::sta::Transition::{self, Fall, Rise};
 use chronos_char::{
     characterize, characterize_with_report, Assertion, Capture, Check, Corner, Error, Limits,
-    Measurement, Ngspice, Outcome, Rest, SetupHold, Simulator, Stimulus, Sweep,
+    Measurement, Ngspice, Outcome, Reset, Rest, SetupHold, Simulator, Stimulus, Sweep,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -555,6 +555,132 @@ fn asserted(
         ramp(slew),
         load_ff,
     ))
+}
+
+// Invalid controls must be caught before even listing the first deck. The
+// empty source cannot simulate the valid first request in each batch.
+#[test]
+fn ngspice_rejects_invalid_assertion_controls_before_simulation() {
+    let lib = Library::from_ast(&parse(BOTH_SKELETON).unwrap()).unwrap();
+    let cell = lib.cell("DFFRP").unwrap();
+    let backend = Ngspice::new("");
+    for (pin, second, diagnostic) in [
+        (
+            "TYPO",
+            Some(("P", true)),
+            "TYPO is not a declared clear or preset pin",
+        ),
+        (
+            "RN",
+            Some(("TYPO", true)),
+            "TYPO is not a declared clear or preset pin",
+        ),
+        ("RN", Some(("RN", false)), "repeated asynchronous pin RN"),
+        ("D", None, "D is not a declared clear or preset pin"),
+        ("RN", Some(("P", false)), "active polarity of P"),
+    ] {
+        let invalid = Assertion {
+            pin,
+            asserted: second,
+            ..CLEAR_ASSERTION
+        };
+        let err = backend
+            .assert(cell, SWEEP.corner, &[CLEAR_ASSERTION, invalid])
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Invalid(detail) if detail.contains("DFFRP") && detail.contains(diagnostic)),
+            "{err}"
+        );
+    }
+    // A caller can also supply a cell assembled in memory. The ff group
+    // names RN, but the pin list has no terminal for the source to drive.
+    let mut missing_input = cell.clone();
+    missing_input.pins.retain(|pin| pin.name != "RN");
+    let err = backend
+        .assert(&missing_input, SWEEP.corner, &[CLEAR_ASSERTION])
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Invalid(detail) if detail.contains("DFFRP") && detail.contains("RN")),
+        "{err}"
+    );
+}
+
+#[test]
+fn ngspice_rejects_invalid_capture_controls_before_simulation() {
+    let lib = Library::from_ast(&parse(BOTH_SKELETON).unwrap()).unwrap();
+    let cell = lib.cell("DFFRP").unwrap();
+    let backend = Ngspice::new("");
+    let capture = Capture {
+        clock: "CK",
+        data: "D",
+        output: "Q",
+        clock_edge: Rise,
+        output_edge: Rise,
+        clock_at_ps: [20.0, 100.0, 200.0],
+        data_high: true,
+        data_at_ps: None,
+        horizon_ps: 260.0,
+        clock_ramp_ps: 10.0,
+        clock_return_ramp_ps: 10.0,
+        data_ramp_ps: 10.0,
+        load_ff: 2.0,
+        load_all_outputs: false,
+        rise_v: 0.6,
+        fall_v: 0.6,
+        output_v: 0.6,
+        slew_from_v: 0.12,
+        slew_to_v: 1.08,
+        reset: None,
+    };
+    let invalid = Capture {
+        reset: Some(Reset::Asserted {
+            pin: "TYPO",
+            active_high: true,
+        }),
+        ..capture
+    };
+    let err = backend
+        .capture(cell, SWEEP.corner, &[capture, invalid])
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Invalid(detail) if detail.contains("DFFRP") && detail.contains("TYPO")),
+        "{err}"
+    );
+}
+
+#[test]
+fn ngspice_rejects_invalid_resting_controls_before_simulation() {
+    let lib = Library::from_ast(&parse(BOTH_SKELETON).unwrap()).unwrap();
+    let cell = lib.cell("DFFRP").unwrap();
+    let backend = Ngspice::new("");
+    let state = Rest {
+        clock: "CK",
+        data: "D",
+        clock_edge: Rise,
+        clock_high: false,
+        data_high: true,
+        state_high: true,
+        clock_ramp_ps: 10.0,
+        data_ramp_ps: 10.0,
+        resets: vec![("RN", true), ("P", false)],
+    };
+    for (resets, culprit) in [
+        (vec![("RN", true), ("TYPO", false)], "TYPO"),
+        (vec![("RN", true), ("RN", false)], "RN"),
+        (vec![("P", false)], "RN"),
+    ] {
+        let invalid = Rest {
+            resets,
+            ..state.clone()
+        };
+        let err = backend
+            .resting(cell, SWEEP.corner, &[state.clone(), invalid])
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Invalid(detail) if detail.contains("DFFRP") && detail.contains(culprit)),
+            "{err}"
+        );
+    }
 }
 
 #[test]

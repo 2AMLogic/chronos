@@ -107,7 +107,7 @@ fn installed() -> bool {
     }
 }
 
-fn simulator(source: &'static str) -> Ngspice<'static> {
+fn simulator(source: &str) -> Ngspice<'_> {
     Ngspice {
         step_ps: STEP,
         settle_ps: SETTLE,
@@ -1126,5 +1126,30 @@ fn mos_latches_with_reset_pins() {
                 if cell == "LATLRP" && clear == "RN" && preset == "P" && output == "Q" && *reading > 1.1
         ),
         "{err:?}"
+    );
+}
+
+#[test]
+fn simultaneous_controls_must_dominate_while_the_latch_is_open() {
+    if !installed() {
+        return;
+    }
+    // RN and the active-low enable together pull b high strongly enough
+    // to override the preset. With the latch closed this path is off.
+    let circuit = include_str!("data/latch_reset.sp").replace(
+        ".ends LATLRP",
+        "Mpx n RN VDD VDD pch W=48u L=0.18u\nMpy b E n VDD pch W=48u L=0.18u\n.ends LATLRP",
+    );
+    let source = format!(".include tests/data/models.sp\n{circuit}");
+    // Only LATLRP is under test.
+    let (header, cells) = RESET_SKELETON.split_once("  cell (LATHR)").unwrap();
+    let (_, latch) = cells.split_once("  cell (LATLRP)").unwrap();
+    let skeleton = format!("{header}  cell (LATLRP){latch}");
+    let err = characterize_with_report(&skeleton, &SWEEP, &simulator(&source)).unwrap_err();
+    eprintln!("open LATLRP: {err}");
+    assert!(
+        matches!(&err, Error::ResetLevels { cell, clear, preset, output, edge: Rise, reading }
+            if cell == "LATLRP" && clear == "RN" && preset == "P" && output == "Q" && reading.abs() <= 0.06),
+        "{err}"
     );
 }

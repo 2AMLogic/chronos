@@ -399,7 +399,9 @@ holds and closed otherwise: the edge of the enable pin that closes it is
 the closing edge, and the edge that opens it the opening edge. The latch
 may name up to two asynchronous pins, a `clear` and a `preset`, under the
 rules for a flip-flop's, `clear_preset_var1` and `clear_preset_var2`
-included ([latch_reset.lib](tests/data/latch_reset.lib)). `enable_also`,
+included ([latch_reset.lib](tests/data/latch_reset.lib)). The simultaneous
+assertion check exercises each output with the latch open and closed,
+at both data levels. `enable_also`,
 `power_down_function`, an `ff` group beside the `latch` group, further
 inputs and timing groups in the skeleton are refused.
 

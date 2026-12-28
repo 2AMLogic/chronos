@@ -616,9 +616,8 @@ impl Simulator for Fake {
             .collect()
     }
 
-    // An assertion deck opens the latch on its initializing edge and closes
-    // it on the return. When both pins assert, a working output reaches
-    // its declared level from either captured data level.
+    // A single pin asserts on the closed latch. With both pins asserted
+    // the declared levels hold for either enable and data level.
     fn assert(
         &self,
         cell: &Cell,
@@ -631,11 +630,6 @@ impl Simulator for Fake {
             .map(|a| {
                 self.calls.set(self.calls.get() + 1);
                 assert_eq!((a.clock, a.data), ("E", "D"));
-                assert_eq!(
-                    a.clock_edge == Rise,
-                    latch(&cell.name).opening == Rise,
-                    "{a:?}"
-                );
                 assert_eq!((a.rise_v, a.fall_v), (0.9, 0.6));
                 let inverting = a.output == "QN";
                 let level = |high: bool| if high { corner.voltage } else { 0.0 };
@@ -684,6 +678,7 @@ impl Simulator for Fake {
                         rest_ps: [0.0; 2],
                     });
                 }
+                assert_eq!(a.clock_edge, latch(&cell.name).opening, "{a:?}");
                 let pin = latch(&cell.name)
                     .pins
                     .iter()
@@ -955,7 +950,7 @@ fn tables_timing_types_and_run_report() {
     // stimuli the stand-in saw besides the searches: per output, a
     // stimulus and a capture at every slew, load and output edge; per reset
     // pin, an assertion per output and grid point; and per cell with both
-    // pins, a deck per output and initial data level for the both-asserted check.
+    // pins, a deck per output, data level and enable level for the joint check.
     let every: Vec<&Latch> = LATCHES.iter().chain(&RESET_LATCHES).collect();
     let grid = SWEEP.slews_ps.len() * SWEEP.loads_ff.len();
     let bench: usize = every.iter().map(|l| l.outputs.len()).sum::<usize>() * grid * 2 * 2
@@ -966,7 +961,7 @@ fn tables_timing_types_and_run_report() {
             * grid
         + every
             .iter()
-            .map(|l| usize::from(l.both.is_some()) * l.outputs.len() * 2)
+            .map(|l| usize::from(l.both.is_some()) * l.outputs.len() * 2 * 2)
             .sum::<usize>();
     assert_eq!(
         report.searches.iter().map(|s| s.runs).sum::<usize>() + bench,

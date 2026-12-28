@@ -296,9 +296,10 @@ impl Reset<'_> {
 /// cell, with the clock at rest: the deck of the delay from the pin to an
 /// output.
 ///
-/// The clock rests at its inactive level, takes its active edge at
-/// `clock_at_ps[0]`, which captures `data_high`, and returns to the
-/// inactive level at `clock_at_ps[1]`, then rests again. The data holds
+/// The clock takes `clock_edge` at `clock_at_ps[0]` and returns to its
+/// starting level at `clock_at_ps[1]`. For a flip-flop the first edge
+/// captures the data. For a latch the return opens or closes the latch
+/// according to which enable level the assertion exercises. The data holds
 /// `data_high` throughout. Once the clock and output have settled, the pin
 /// moves from its inactive level over a ramp of `ramp_ps` ps that crosses
 /// the input threshold at `assert_at_ps`, then holds the asserted level.
@@ -310,12 +311,11 @@ pub struct Assertion<'a> {
     pub clock: &'a str,
     pub data: &'a str,
     pub output: &'a str,
-    /// The clock edge that captures.
+    /// The first clock or enable edge.
     pub clock_edge: Transition,
     /// The edge the output takes when the pin asserts.
     pub output_edge: Transition,
-    /// The crossings of the initializing active clock edge and of the
-    /// inactive edge that follows it.
+    /// The crossings of the initializing edge and the return edge.
     pub clock_at_ps: [f64; 2],
     /// The level of the data throughout.
     pub data_high: bool,
@@ -947,8 +947,8 @@ fn condition(inputs: &[&str], mask: usize) -> String {
 /// at the smallest load, and judged by the captured level alone. A clear or
 /// preset pin gets its assertion tables and its recovery and removal
 /// tables against the closing edge as a flip-flop's do against its clock,
-/// and a latch with both is checked as a flip-flop with both is. It gets no
-/// power group.
+/// and the declared levels under simultaneous clear and preset are checked
+/// with the latch open and closed, at each data level. It gets no power group.
 ///
 /// Returns an error on unsupported cells, bad axes, unused inputs or any
 /// failed simulation or measurement.

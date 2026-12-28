@@ -34,7 +34,10 @@ const ASSERTION_CROSSINGS: [(&str, &str); 3] = [
 /// The ngspice backend. Use only trusted SPICE input, including any files
 /// referenced by `.include`. Subcircuit terminals are in Liberty pin order
 /// followed by supply and ground. Each transient runs separately after a
-/// listing-only invocation for the group of stimuli.
+/// listing-only invocation for the group of stimuli. Before listing a
+/// sequential batch, the backend checks that each requested asynchronous
+/// control names a declared input, with the declared polarity for a
+/// capture or assertion. Invalid control requests return [`Error::Invalid`].
 pub struct Ngspice<'a> {
     /// Model and subcircuit definitions, without a title, analyses or `.end`.
     pub source: &'a str,
@@ -240,7 +243,8 @@ impl<'a> Ngspice<'a> {
         let resets: Vec<_> = r
             .resets
             .iter()
-            .map(|&(name, high)| (name, reset_node(prefix, name, cell), high))
+            .enumerate()
+            .map(|(index, &(name, high))| (name, reset_node(prefix, index), high))
             .collect();
         for (_, node, high) in &resets {
             writeln!(deck, "V{node} {node} 0 {}", level(*high)).unwrap();
@@ -285,6 +289,8 @@ impl<'a> Ngspice<'a> {
         cell: &Cell,
         corner: Corner,
         c: &Capture,
+        controls: &Controls<'_>,
+        reset_index: Option<usize>,
         prefix: &str,
     ) -> Result<String, Error> {
         let volts = corner.voltage;
@@ -364,17 +370,16 @@ impl<'a> Ngspice<'a> {
         // A clear or preset pin asserts its reset at one rail and releases to
         // the other over one ramp; one the capture does not name rests
         // inactive.
-        let resets: Vec<_> = control_pins(cell)
-            .into_iter()
-            .map(|(pin, active_high)| (pin, reset_node(prefix, pin, cell), active_high))
+        let resets: Vec<_> = controls
+            .pins
+            .iter()
+            .enumerate()
+            .map(|(index, &(pin, active_high))| (pin, reset_node(prefix, index), active_high))
             .collect();
         let nodes: Vec<_> = resets
             .iter()
             .map(|(name, node, _)| (*name, node.as_str()))
             .collect();
-        let reset = c
-            .reset
-            .map_or_else(String::new, |reset| reset_node(prefix, reset.pin().0, cell));
         for (name, node, active_high) in &resets {
             let asserted = if *active_high { volts } else { 0.0 };
             let inactive = volts - asserted;
@@ -459,9 +464,13 @@ impl<'a> Ngspice<'a> {
         let returning: Vec<f64> = c.data_at_ps.and_then(|(_, at)| at).into_iter().collect();
         let (clock_from, clock_to) = window(measured, c.clock_ramp_ps, &returning);
         for (key, source, bounds) in [
-            ("q_ck", &clock, Some((clock_from, clock_to))),
-            ("q_d", &data, data_window),
-            ("q_r", &reset, release),
+            ("q_ck", clock.as_str(), Some((clock_from, clock_to))),
+            ("q_d", data.as_str(), data_window),
+            (
+                "q_r",
+                reset_index.map_or("", |i| resets[i].1.as_str()),
+                release,
+            ),
         ] {
             if let Some((from, to)) = bounds {
                 writeln!(
@@ -497,6 +506,8 @@ impl<'a> Ngspice<'a> {
         cell: &Cell,
         corner: Corner,
         a: &Assertion,
+        controls: &Controls<'_>,
+        primary: usize,
         prefix: &str,
     ) -> Result<String, Error> {
         let volts = corner.voltage;
@@ -517,7 +528,6 @@ impl<'a> Ngspice<'a> {
         let clock = format!("{prefix}ck");
         let data = format!("{prefix}d");
         let output = format!("{prefix}q");
-        let reset = reset_node(prefix, a.pin, cell);
         let mut deck = format!(
             "chronos sequential characterization\n{}\n.temp {}\n.options reltol=1e-5\nV{prefix}dd {supply} 0 {volts}\n",
             self.source, corner.temperature
@@ -536,28 +546,13 @@ impl<'a> Ngspice<'a> {
         // ramp. A second asserting pin crosses its own threshold at the
         // same time. Every other asynchronous pin rests inactive.
         let assertion = if a.active_high { Rise } else { Fall };
-        let asserted = if a.active_high { volts } else { 0.0 };
-        let inactive = volts - asserted;
-        let mut points = vec![(0.0, inactive)];
-        ramp(
-            &mut points,
-            a.assert_at_ps,
-            lead(assertion),
-            inactive,
-            asserted,
-            a.ramp_ps,
-        );
-        writeln!(deck, "V{reset} {reset} 0 PWL({})", pwl(&reset, &points)?).unwrap();
-        let assert_start = points[1].0;
-        let mut nodes = vec![(a.pin, reset.clone())];
-        for (pin, active_high) in control_pins(cell)
-            .into_iter()
-            .filter(|(pin, _)| *pin != a.pin)
-        {
-            let node = reset_node(prefix, pin, cell);
+        let assert_start = a.assert_at_ps - lead(assertion) * a.ramp_ps;
+        let mut nodes = Vec::new();
+        for (index, &(pin, active_high)) in controls.pins.iter().enumerate() {
+            let node = reset_node(prefix, index);
             let asserted = if active_high { volts } else { 0.0 };
             let inactive = volts - asserted;
-            let source = if a.asserted.is_some_and(|(name, _)| name == pin) {
+            let source = if index == primary || a.asserted.is_some_and(|(name, _)| name == pin) {
                 let mut points = vec![(0.0, inactive)];
                 ramp(
                     &mut points,
@@ -574,6 +569,7 @@ impl<'a> Ngspice<'a> {
             writeln!(deck, "V{node} {node} 0 {source}").unwrap();
             nodes.push((pin, node));
         }
+        let reset = &nodes[primary].1;
         if a.load_ff > 0.0 {
             writeln!(deck, "C{prefix}load {output} 0 {}f", a.load_ff).unwrap();
         }
@@ -747,14 +743,89 @@ fn instance(
     writeln!(deck, " {prefix}supply 0 {}", cell.name).unwrap();
 }
 
-/// The testbench node of an asynchronous pin of a sequential cell: the
-/// cell's first such pin, by the order its group names them, is `rst`, as
-/// a cell with one pin has always had, and each later one `rst1`, `rst2`…
-fn reset_node(prefix: &str, pin: &str, cell: &Cell) -> String {
-    let index = control_pins(cell)
-        .iter()
-        .position(|(name, _)| *name == pin)
-        .expect("an asynchronous pin of the cell");
+/// Resolve requests to the cell's declared clear and preset before the
+/// backend starts ngspice, including for the listing-only probe.
+struct Controls<'a> {
+    cell: &'a Cell,
+    pins: Vec<(&'a str, bool)>,
+}
+
+impl<'a> Controls<'a> {
+    fn new(cell: &'a Cell) -> Self {
+        Self {
+            cell,
+            pins: control_pins(cell),
+        }
+    }
+
+    fn index(&self, name: &str) -> Result<usize, Error> {
+        self.pins
+            .iter()
+            .position(|&(pin, _)| pin == name)
+            .filter(|_| {
+                self.cell
+                    .pin(name)
+                    .is_some_and(|p| p.direction == Direction::Input)
+            })
+            .ok_or_else(|| {
+                Error::Invalid(format!(
+                    "{}: {name} is not a declared clear or preset pin",
+                    self.cell.name
+                ))
+            })
+    }
+
+    fn active_index(&self, (name, active_high): (&str, bool)) -> Result<usize, Error> {
+        let index = self.index(name)?;
+        if self.pins[index].1 != active_high {
+            return Err(Error::Invalid(format!(
+                "{}: active polarity of {name} disagrees with its declaration",
+                self.cell.name
+            )));
+        }
+        Ok(index)
+    }
+
+    fn assertion_index(&self, a: &Assertion<'_>) -> Result<usize, Error> {
+        let primary = self.active_index((a.pin, a.active_high))?;
+        if let Some(second) = a.asserted {
+            if second.0 == a.pin {
+                return Err(self.repeated(a.pin));
+            }
+            self.active_index(second)?;
+        }
+        Ok(primary)
+    }
+
+    fn repeated(&self, name: &str) -> Error {
+        Error::Invalid(format!(
+            "{}: repeated asynchronous pin {name}",
+            self.cell.name
+        ))
+    }
+
+    fn check_rest(&self, r: &Rest<'_>) -> Result<(), Error> {
+        for (i, &(name, _)) in r.resets.iter().enumerate() {
+            self.index(name)?;
+            if r.resets[..i].iter().any(|&(pin, _)| pin == name) {
+                return Err(self.repeated(name));
+            }
+        }
+        for &(name, _) in &self.pins {
+            if !r.resets.iter().any(|&(pin, _)| pin == name) {
+                return Err(Error::Invalid(format!(
+                    "{}: missing resting level for {name}",
+                    self.cell.name
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+// A distinct source for each asynchronous pin, keeping the existing name
+// for the first (and hence for every single-control deck).
+fn reset_node(prefix: &str, index: usize) -> String {
     if index == 0 {
         format!("{prefix}rst")
     } else {
@@ -858,14 +929,27 @@ impl Simulator for Ngspice<'_> {
     ) -> Result<Vec<Outcome>, Error> {
         identifier(&cell.name)?;
         self.check()?;
-        let Some(first) = captures.first() else {
-            return Ok(Vec::new());
-        };
-        let prefix = self.testbench_prefix(self.capture_body(cell, corner, first, "probe_")?)?;
-        captures
+        let controls = Controls::new(cell);
+        let requests: Vec<_> = captures
             .iter()
             .map(|c| {
-                let mut deck = self.capture_body(cell, corner, c, &prefix)?;
+                let index = c
+                    .reset
+                    .map(|reset| controls.active_index(reset.pin()))
+                    .transpose()?;
+                Ok((c, index))
+            })
+            .collect::<Result<_, Error>>()?;
+        let Some(&(first, index)) = requests.first() else {
+            return Ok(Vec::new());
+        };
+        let prefix = self.testbench_prefix(
+            self.capture_body(cell, corner, first, &controls, index, "probe_")?,
+        )?;
+        requests
+            .into_iter()
+            .map(|(c, index)| {
+                let mut deck = self.capture_body(cell, corner, c, &controls, index, &prefix)?;
                 deck.push_str(".end\n");
                 let output = run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
                 let log = simulator_log(&output)?;
@@ -912,14 +996,21 @@ impl Simulator for Ngspice<'_> {
     ) -> Result<Vec<Outcome>, Error> {
         identifier(&cell.name)?;
         self.check()?;
-        let Some(first) = assertions.first() else {
+        let controls = Controls::new(cell);
+        let requests: Vec<_> = assertions
+            .iter()
+            .map(|a| Ok((a, controls.assertion_index(a)?)))
+            .collect::<Result<_, Error>>()?;
+        let Some(&(first, primary)) = requests.first() else {
             return Ok(Vec::new());
         };
-        let prefix = self.testbench_prefix(self.assertion_body(cell, corner, first, "probe_")?)?;
-        assertions
-            .iter()
-            .map(|a| {
-                let mut deck = self.assertion_body(cell, corner, a, &prefix)?;
+        let prefix = self.testbench_prefix(
+            self.assertion_body(cell, corner, first, &controls, primary, "probe_")?,
+        )?;
+        requests
+            .into_iter()
+            .map(|(a, primary)| {
+                let mut deck = self.assertion_body(cell, corner, a, &controls, primary, &prefix)?;
                 deck.push_str(".end\n");
                 let output = run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
                 let log = simulator_log(&output)?;
@@ -976,23 +1067,13 @@ impl Simulator for Ngspice<'_> {
         // The level each output must show in a resting state: the stored
         // bit, or, with every asynchronous pin asserted, the level the
         // group states for both together.
-        let polarities: Vec<_> = resets
-            .iter()
-            .map(|reset| (reset.pin, reset.active_high))
-            .collect();
+        let controls = Controls::new(cell);
+        for r in states {
+            controls.check_rest(r)?;
+        }
         let levels = |r: &Rest<'_>| {
-            let asserted = |pin: &str| {
-                let active_high = polarities
-                    .iter()
-                    .find(|(name, _)| *name == pin)
-                    .expect("an asynchronous pin")
-                    .1;
-                r.resets
-                    .iter()
-                    .find(|(name, _)| *name == pin)
-                    .is_some_and(|(_, high)| *high == active_high)
-            };
-            let both = resets.both.is_some() && polarities.iter().all(|(pin, _)| asserted(pin));
+            let both =
+                resets.both.is_some() && controls.pins.iter().all(|pin| r.resets.contains(pin));
             outputs
                 .iter()
                 .map(|output| match output.both_high {

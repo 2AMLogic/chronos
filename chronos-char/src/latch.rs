@@ -26,9 +26,10 @@
 //! latch that stays transparent, which is [`Error::Transparent`].
 //!
 //! A clear or preset pin takes the tables a flip-flop gives one, with the
-//! enable in place of the clock and its closing edge in place of the
-//! capturing edge: the assertion decks close the latch on the initializing
-//! capture, and recovery and removal are measured against the closing edge.
+//! enable in place of the clock. Each pin's assertion is measured with the
+//! latch closed. Recovery and removal are measured against the closing
+//! edge. With both pins asserted the declared output levels must hold
+//! with the latch open and closed, for either data level.
 
 use super::flop::{
     assertion_tables, both_asserted, captured_ok, delay_tables, kept, named_pin,
@@ -184,16 +185,19 @@ pub(crate) fn characterize(
     let voltage = sweep.corner.voltage;
     let closing = other(latch.opening);
 
-    // Both pins asserted together must give the outputs the levels the
-    // group states for them.
-    both_asserted(
-        job,
-        latch.enable,
-        latch.opening,
-        latch.data,
-        &latch.resets,
-        &latch.outputs,
-    )?;
+    // The enable takes an edge and returns before the controls assert.
+    // Returning from the opening edge leaves the latch closed, and
+    // returning from the closing edge leaves it transparent to D.
+    for first_edge in [latch.opening, closing] {
+        both_asserted(
+            job,
+            latch.enable,
+            first_edge,
+            latch.data,
+            &latch.resets,
+            &latch.outputs,
+        )?;
+    }
 
     // The enable rests at the level that opens the latch wherever the data
     // switches, and an asynchronous pin at its inactive level.
