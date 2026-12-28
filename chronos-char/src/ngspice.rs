@@ -41,8 +41,9 @@ const ASSERTION_CROSSINGS: [(&str, &str); 3] = [
 /// assertion. Clock, data, observed output and controls must have distinct
 /// terminals of the appropriate direction. When clear and preset are both
 /// asserted, a resting request must specify the forced value of the first
-/// state variable. A latch resting open must request its data as the stored
-/// bit, and with an asynchronous pin asserted, that pin's reset state.
+/// state variable. A latch with an asynchronous pin asserted must request
+/// that pin's reset state at either enable level, and one resting open with
+/// no pin asserted must request its data as the stored bit.
 /// Invalid requests return [`Error::Invalid`] before simulation.
 pub struct Ngspice<'a> {
     /// Model and subcircuit definitions, without a title, analyses or `.end`.
@@ -99,6 +100,17 @@ impl<'a> Ngspice<'a> {
                 }
             }
         }
+        let high_apart = |name: &str| p.high_apart && name != p.input && p.high.contains(&name);
+        for (j, pin) in cell.pins.iter().enumerate() {
+            if high_apart(&pin.name) {
+                writeln!(
+                    deck,
+                    "V{prefix}high{j} {prefix}high{j} 0 {}",
+                    corner.voltage
+                )
+                .unwrap();
+            }
+        }
         write!(deck, "X{prefix}cell").unwrap();
         for (j, pin) in cell.pins.iter().enumerate() {
             if pin.name == p.input {
@@ -107,6 +119,8 @@ impl<'a> Ngspice<'a> {
                 write!(deck, " {output}").unwrap();
             } else if pin.direction == Direction::Output {
                 write!(deck, " {prefix}unused{j}").unwrap();
+            } else if high_apart(&pin.name) {
+                write!(deck, " {prefix}high{j}").unwrap();
             } else if p.high.contains(&pin.name.as_str()) {
                 write!(deck, " {supply}").unwrap();
             } else {
@@ -1164,11 +1178,12 @@ impl Simulator for Ngspice<'_> {
                         cell.name, variable1, r.state_high
                     )));
                 }
-                // An open latch stores its data unless an asserted pin holds
-                // its reset state against the data passing through: a pin
-                // alone forces the bit to its reset state, and both to the
-                // level the group states for the first variable.
-                if opening.is_some_and(|rises| r.clock_high == rises) {
+                // An asserted pin holds a latch at its reset state at either
+                // enable level: a pin alone forces the bit to its reset
+                // state, and both to the level the group states for the
+                // first variable. An open latch with no pin asserted stores
+                // its data.
+                if let Some(rises) = opening {
                     let asserted: Vec<&ResetPin<'_>> = resets
                         .iter()
                         .filter(|reset| {
@@ -1178,20 +1193,20 @@ impl Simulator for Ngspice<'_> {
                         })
                         .collect();
                     let forced = match asserted.as_slice() {
-                        [] if r.data_high != r.state_high => {
-                            return Err(Error::Invalid(format!(
-                                "{}: an open latch stores its data, requested {} {} with D {}",
-                                cell.name, variable1, r.state_high, r.data_high
-                            )));
-                        }
                         [] => None,
                         [one] => Some(one.state_high),
                         _ => resets.both.map(|(first, _)| first),
                     };
+                    if asserted.is_empty() && r.clock_high == rises && r.data_high != r.state_high {
+                        return Err(Error::Invalid(format!(
+                            "{}: an open latch stores its data, requested {} {} with D {}",
+                            cell.name, variable1, r.state_high, r.data_high
+                        )));
+                    }
                     if forced.is_some_and(|forced| forced != r.state_high) {
                         let pins: Vec<&str> = asserted.iter().map(|reset| reset.pin).collect();
                         return Err(Error::Invalid(format!(
-                            "{}: {} asserted while the latch is open holds the state at {}",
+                            "{}: {} asserted holds the latch state at {}",
                             cell.name,
                             pins.join(" and "),
                             forced.expect("a forced state")

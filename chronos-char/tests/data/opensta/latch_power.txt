@@ -1,4 +1,4 @@
-# OpenSTA 3.1.0 reading the latch library: three runs of sta -no_init -no_splash -exit latch_power.tcl on latches.lib, which the characterize example writes from latch.lib at 1.2 V and 25 C, slews 8,32 ps, loads 2,8 fF, with SetupHold::DEFAULT:
+# OpenSTA 3.1.0 reading the latch library: five runs of sta -no_init -no_splash -exit latch_power.tcl on latches.lib, which the characterize example writes from latch.lib at 1.2 V and 25 C, slews 8,32 ps, loads 2,8 fF, with SetupHold::DEFAULT:
 #
 #     cargo run -q -p chronos-char --example characterize -- chronos-char/tests/data/latch.lib 1.2 25 8,32 2,8 chronos-char/tests/data/models.sp chronos-char/tests/data/latch.sp > latches.lib
 #
@@ -51,15 +51,52 @@ Total                6.57023793e-06 0.00000000e+00 1.06849477e-11 6.57024839e-06
 
 ## LATH, Q making one transition per cycle at 50 % duty
 
+    set_power_activity -pins [get_pins u1/Q] -activity 1 -duty 0.5
+    report_power -digits 8
 
 Group                      Internal      Switching        Leakage          Total
                               Power          Power          Power          Power (Watts)
 --------------------------------------------------------------------------------
-Sequential           1.34620132e-05 0.00000000e+00 1.06849477e-11 1.34620241e-05 100.0%
+Sequential           1.34613692e-05 0.00000000e+00 1.06849477e-11 1.34613801e-05 100.0%
 Combinational        0.00000000e+00 0.00000000e+00 0.00000000e+00 0.00000000e+00   0.0%
 Clock                0.00000000e+00 0.00000000e+00 0.00000000e+00 0.00000000e+00   0.0%
 Macro                0.00000000e+00 0.00000000e+00 0.00000000e+00 0.00000000e+00   0.0%
 Pad                  0.00000000e+00 0.00000000e+00 0.00000000e+00 0.00000000e+00   0.0%
 --------------------------------------------------------------------------------
-Total                1.34620132e-05 0.00000000e+00 1.06849477e-11 1.34620241e-05 100.0%
+Total                1.34613692e-05 0.00000000e+00 1.06849477e-11 1.34613801e-05 100.0%
+                             100.0%           0.0%           0.0%
+
+## LATH, D and Q each making one transition per cycle at 50 % duty
+
+    set_power_activity -pins [get_pins u1/D] -activity 1 -duty 0.5
+    set_power_activity -pins [get_pins u1/Q] -activity 1 -duty 0.5
+    report_power -digits 8
+
+Group                      Internal      Switching        Leakage          Total
+                              Power          Power          Power          Power (Watts)
+--------------------------------------------------------------------------------
+Sequential           1.33985450e-05 0.00000000e+00 1.06849477e-11 1.33985559e-05 100.0%
+Combinational        0.00000000e+00 0.00000000e+00 0.00000000e+00 0.00000000e+00   0.0%
+Clock                0.00000000e+00 0.00000000e+00 0.00000000e+00 0.00000000e+00   0.0%
+Macro                0.00000000e+00 0.00000000e+00 0.00000000e+00 0.00000000e+00   0.0%
+Pad                  0.00000000e+00 0.00000000e+00 0.00000000e+00 0.00000000e+00   0.0%
+--------------------------------------------------------------------------------
+Total                1.33985450e-05 0.00000000e+00 1.06849477e-11 1.33985559e-05 100.0%
+                             100.0%           0.0%           0.0%
+
+## LATH, as the Q run, on scaled.lib: latches.lib with the values of LATH Q's internal_power group related to D multiplied by 100
+
+    set_power_activity -pins [get_pins u1/Q] -activity 1 -duty 0.5
+    report_power -digits 8
+
+Group                      Internal      Switching        Leakage          Total
+                              Power          Power          Power          Power (Watts)
+--------------------------------------------------------------------------------
+Sequential           4.49608815e-05 0.00000000e+00 1.06849477e-11 4.49608924e-05 100.0%
+Combinational        0.00000000e+00 0.00000000e+00 0.00000000e+00 0.00000000e+00   0.0%
+Clock                0.00000000e+00 0.00000000e+00 0.00000000e+00 0.00000000e+00   0.0%
+Macro                0.00000000e+00 0.00000000e+00 0.00000000e+00 0.00000000e+00   0.0%
+Pad                  0.00000000e+00 0.00000000e+00 0.00000000e+00 0.00000000e+00   0.0%
+--------------------------------------------------------------------------------
+Total                4.49608815e-05 0.00000000e+00 1.06849477e-11 4.49608924e-05 100.0%
                              100.0%           0.0%           0.0%

@@ -55,10 +55,10 @@ use super::flop::{
 };
 use super::write;
 use super::{
-    groups, identifier, internal_energy, other, Error, Item, Job, Leakage, Measurement, Power,
-    Report, Rest, Stimulus, Timing,
+    groups, internal_energy, other, partition_pins, validate_cell, Error, Job, Leakage,
+    Measurement, Power, Report, Rest, Stimulus, Timing,
 };
-use chronos::liberty::{Cell, Direction, Expr, Group, Latch as LibertyLatch, TimingSense};
+use chronos::liberty::{Cell, Expr, Group, Latch as LibertyLatch, TimingSense};
 use chronos::sta::Transition::{self, Fall, Rise};
 use std::collections::BTreeMap;
 
@@ -83,39 +83,7 @@ pub(crate) fn plan<'a>(
     group: &Group,
     latch: &'a LibertyLatch,
 ) -> Result<Latch<'a>, Error> {
-    for item in &group.items {
-        if let Item::Group(child) = item {
-            if !matches!(child.name, "pin" | "pg_pin" | "latch") {
-                return Err(Error::Invalid(format!(
-                    "unsupported {} group in {}",
-                    child.name, cell.name
-                )));
-            }
-        }
-    }
-    if groups(&group.items, "pin").any(|p| {
-        p.items
-            .iter()
-            .any(|item| matches!(item, Item::Attr(a) if a.name == "three_state"))
-    }) {
-        return Err(Error::Invalid(format!(
-            "three-state output in {}",
-            cell.name
-        )));
-    }
-    identifier(&cell.name)?;
-    // The writer emits no `pg_pin` groups, so a function of the supply pins
-    // would name pins the library does not declare.
-    if groups(&group.items, "latch").any(|g| {
-        g.items
-            .iter()
-            .any(|item| matches!(item, Item::Attr(a) if a.name == "power_down_function"))
-    }) {
-        return Err(Error::Invalid(format!(
-            "unsupported power_down_function in {}",
-            cell.name
-        )));
-    }
+    validate_cell(cell, group, Some("latch"))?;
     if latch.enable_also.is_some() {
         return Err(Error::Invalid(format!(
             "unsupported enable_also in {}",
@@ -144,16 +112,7 @@ pub(crate) fn plan<'a>(
         )));
     };
     let data = data.as_str();
-    let mut inputs = Vec::new();
-    let mut outputs = Vec::new();
-    for pin in &cell.pins {
-        identifier(&pin.name)?;
-        match pin.direction {
-            Direction::Input => inputs.push(pin.name.as_str()),
-            Direction::Output => outputs.push(pin),
-            _ => return Err(Error::Invalid(format!("unsupported pin {}", pin.name))),
-        }
-    }
+    let (inputs, outputs) = partition_pins(cell)?;
     if inputs.len() != 2 + resets.len()
         || !inputs.contains(&enable)
         || !inputs.contains(&data)
@@ -242,7 +201,14 @@ pub(crate) fn characterize(
     // and its charge over the grid is its capacitance. The same runs give
     // the energy of the data through the open latch.
     for output in &latch.outputs {
-        let points = job.grid(latch.data, output.pin, transparent, !output.inverting)?;
+        let mut points = job.grid(latch.data, output.pin, transparent, !output.inverting)?;
+        // The supply charge of these runs is corrected by the leakage of
+        // resting states, which drive the enable and the asynchronous pins
+        // from sources of their own. So do these runs, or the current of a
+        // pin tied high would stay in the energy of the data edge.
+        for point in &mut points {
+            point.high_apart = true;
+        }
         let mut timing = Timing {
             pin: output.pin,
             related: latch.data,

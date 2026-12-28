@@ -1480,11 +1480,10 @@ fn through_charge(latch: &Latch, data_high: bool, slew: f64, load: f64) -> f64 {
             format!("Cload{node} {node} 0 {load}f")
         })
         .collect();
-    // As in a data-to-output run, an enable that is high while the latch is
-    // open is tied to the supply, so its charge counts.
-    let enable = if open > 0.0 { "Ve e v 0" } else { "Ve e 0 0" };
+    // As in a data-to-output run, the enable has a source of its own, so
+    // the supply charge holds none of its current.
     let body = format!(
-        "{enable}\nVd d 0 PWL(0 {from} 100p {from} {}p {to})\n{}\n{}",
+        "Ve e 0 {open}\nVd d 0 PWL(0 {from} 100p {from} {}p {to})\n{}\n{}",
         100.0 + ramp_ps,
         latch.outputs[0].2,
         loads.join("\n")
@@ -1647,6 +1646,15 @@ fn ngspice_rejects_a_latch_resting_open_against_its_data_or_a_pin() {
                 ..state.clone()
             },
             "IQ",
+        ),
+        // Closed, the clear alone holds the bit low all the same.
+        (
+            Rest {
+                clock_high: true,
+                resets: vec![("RN", false), ("P", false)],
+                ..state.clone()
+            },
+            "RN",
         ),
     ] {
         let err = backend
@@ -2037,15 +2045,44 @@ fn check_readme_latch_energies(lib: &Library) {
     }
 }
 
+/// The library with LATH's internal energies related to the data, the first
+/// such group in the file, multiplied by `factor`.
+fn scale_lath_data_group(text: &str, factor: f64) -> String {
+    let group = "internal_power () {\n        related_pin : \"D\";";
+    let start = text.find(group).expect("a data-related group");
+    let end = start
+        + text[start..]
+            .find("\n      }\n")
+            .expect("the group's close");
+    // Every other piece between quotes is a row of values.
+    let scaled: Vec<String> = text[start..end]
+        .split('"')
+        .enumerate()
+        .map(|(i, piece)| {
+            if i < 3 || i % 2 == 0 {
+                // The related pin's name, or text outside quotes.
+                return piece.to_string();
+            }
+            piece
+                .split(", ")
+                .map(|v| format!("{:e}", v.parse::<f64>().expect("a value") * factor))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .collect();
+    format!("{}{}{}", &text[..start], scaled.join("\""), &text[end..])
+}
+
 /// OpenSTA 3.1.0 reads the library and reports the power of a LATH whose
 /// enable cycles: with the output at zero activity, the sequential internal
 /// power must lie between the measured hold-cycle powers for the two stored
 /// bits (it is their mean, the bit being unknown to it); with the output
 /// making one transition per cycle, it adds one output edge per cycle from
 /// the output's enable-related group, within 2 % for table evaluation and
-/// report precision. OpenSTA 3.1.0 attributes a latch output's switching
-/// to that group alone, whatever the data's activity: it does not read the
-/// group related to the data.
+/// report precision. That estimate is close only because the output's two
+/// groups have close means here: the switching output also draws on the
+/// group related to the data, so the data's activity and a scaled copy of
+/// that group each change the report.
 fn check_opensta_latch_power(text: &str, lib: &Library) {
     let executable = std::env::var_os("OPENSTA_BIN")
         .filter(|bin| !bin.is_empty())
@@ -2073,7 +2110,7 @@ fn check_opensta_latch_power(text: &str, lib: &Library) {
     )
     .unwrap();
     // Sequential internal and switching power under the given activities.
-    let report_power = |activity: &str| {
+    let report_power = |liberty: &std::path::Path, activity: &str| {
         std::fs::write(&tcl, format!(
             "read_liberty {{{}}}\nread_verilog {{{}}}\nlink_design top\ncreate_clock -period 2000 [get_ports e]\nset_clock_transition 8 [get_clocks *]\nset_load 2 [get_ports q]\n{activity}\nreport_power -digits 8\n",
             liberty.display(), verilog.display()
@@ -2114,15 +2151,30 @@ fn check_opensta_latch_power(text: &str, lib: &Library) {
             })
     };
     let (held, switching) = report_power(
+        &liberty,
         "set_case_analysis 0 [get_ports d]\nset_power_activity -pins [get_pins u1/Q] -activity 0 -duty 0",
     );
     // A data that toggles every cycle changes nothing while the output is
     // held at zero activity.
     let (data_toggling, _) = report_power(
+        &liberty,
         "set_power_activity -pins [get_pins u1/D] -activity 1 -duty 0.5\nset_power_activity -pins [get_pins u1/Q] -activity 0 -duty 0",
     );
-    let (toggling, _) =
-        report_power("set_power_activity -pins [get_pins u1/Q] -activity 1 -duty 0.5");
+    let q_toggles = "set_power_activity -pins [get_pins u1/Q] -activity 1 -duty 0.5";
+    let (toggling, _) = report_power(&liberty, q_toggles);
+    // With Q switching, tell its two groups apart: give the data's activity,
+    // and scale the group related to the data alone.
+    let (both_toggling, _) = report_power(
+        &liberty,
+        &format!("set_power_activity -pins [get_pins u1/D] -activity 1 -duty 0.5\n{q_toggles}"),
+    );
+    let scaled = dir.join("scaled.lib");
+    std::fs::write(&scaled, scale_lath_data_group(text, 100.0)).unwrap();
+    let (data_scaled, _) = report_power(&scaled, q_toggles);
+    eprintln!(
+        "OpenSTA toggling LATH: {toggling:.8e} W; with D activity {both_toggling:.8e} W; \
+         with Q's D-related tables times 100 {data_scaled:.8e} W"
+    );
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(switching, 0.0, "a held output has no switching power");
     // The enable pin is an input, so its table is evaluated at the first
@@ -2161,4 +2213,56 @@ fn check_opensta_latch_power(text: &str, lib: &Library) {
         (toggling - expected).abs() <= 0.02 * expected,
         "reported {toggling} W for a toggling Q, the tables give {expected} W"
     );
+    assert!(
+        ((both_toggling - toggling) / toggling).abs() > 0.001,
+        "the data's activity changes nothing while Q switches: {both_toggling} W"
+    );
+    assert!(
+        data_scaled > 2.0 * toggling,
+        "a switching Q does not draw on the data-related group: {data_scaled} W"
+    );
+}
+
+// A resistor loads the enable of a LATH, so a high enable draws current for
+// as long as a run lasts. The enable is not fed by the supply in the resting
+// decks, so it must not be in the data runs either: the energy of a data
+// edge is that of the cell without the resistor, at any settling time.
+#[test]
+fn a_tied_high_pin_s_current_stays_out_of_the_data_energy() {
+    if !common::ngspice::installed("latch characterization") {
+        return;
+    }
+    let skeleton = format!(
+        "{}}}\n",
+        &SKELETON[..SKELETON.find("  cell (LATL)").expect("LATL")]
+    );
+    let plain = format!(
+        ".include tests/data/models.sp\n{}",
+        include_str!("data/latch.sp")
+    );
+    let loaded = plain.replacen(".ends LATH\n", "Renable E VSS 100k\n.ends LATH\n", 1);
+    assert_ne!(plain, loaded);
+    let energies = |source: &str, settle_ps: f64| {
+        let backend = Ngspice {
+            step_ps: STEP,
+            settle_ps,
+            ..Ngspice::new(source)
+        };
+        let (text, _) = characterize_with_report(&skeleton, &SWEEP, &backend).unwrap();
+        let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
+        let through = group(&lib, "LATH", "Q", "D", None);
+        [&through.rise_power, &through.fall_power].map(|table| energy(table, 8.0, 2.0))
+    };
+    let reference = energies(&plain, 400.0);
+    for settle_ps in [400.0, 800.0] {
+        let measured = energies(&loaded, settle_ps);
+        eprintln!("settle {settle_ps} ps: {measured:?} fJ, unloaded {reference:?} fJ");
+        for (measured, reference) in measured.into_iter().zip(reference) {
+            // 400 ps of the resistor's 14.4 uW would be 5.76 fJ.
+            assert!(
+                (measured - reference).abs() <= 0.1,
+                "settle {settle_ps} ps: {measured} fJ, unloaded {reference} fJ"
+            );
+        }
+    }
 }

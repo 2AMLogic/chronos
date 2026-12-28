@@ -2,10 +2,12 @@
 
 use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse as parse_design};
+use chronos::pnr_guidance::{guidance, GuidanceOptions};
 use chronos::sdc;
 use chronos::sta::{
-    analyze, Adjustment, Analysis, ClockPropagation, InputConstraint, InputReference,
-    SdcConversionError as Error, StaError, TimingConstraints, TimingResult, Transition,
+    analyze, analyze_with_options, Adjustment, Analysis, AnalysisOptions, ClockPropagation,
+    InputConstraint, InputReference, SdcConversionError as Error, StaError, TimingConstraints,
+    TimingResult, Transition,
 };
 
 const DESIGN: &str = "module top(input a, input clk, output b);
@@ -294,13 +296,19 @@ fn a_bound_alone_times_only_its_analysis_and_matching_path() {
 }
 
 fn time_design(verilog: &str, sdc: &str) -> TimingResult {
+    time_design_with(verilog, sdc, &AnalysisOptions::default())
+}
+
+fn time_design_with(verilog: &str, sdc: &str, options: &AnalysisOptions) -> TimingResult {
     let library = stdcells();
     let design = parse_design(verilog).unwrap();
     let netlist = link(&design.modules[0], &library).unwrap();
     let constraints = sdc::parse(sdc, &netlist, &library).unwrap();
-    analyze(
+    analyze_with_options(
         &netlist,
         &TimingConstraints::try_from(&constraints).unwrap(),
+        None,
+        options,
     )
     .unwrap()
 }
@@ -834,6 +842,60 @@ fn a_clockless_register_starts_at_an_undriven_clock_pin() {
 }
 
 #[test]
+fn a_constant_clock_pin_launches_no_bounded_path() {
+    for verilog in [
+        "module top (input d, output q);
+         DFF ff (.CK(1'b0), .D(d), .Q(q));
+         endmodule",
+        "module top (input d, output q); wire c; assign c = 1'b0;
+         DFF ff (.CK(c), .D(d), .Q(q));
+         endmodule",
+    ] {
+        let result = time_design(
+            verilog,
+            "set_max_delay 1 -from [get_pins ff/CK] -to [get_ports q]",
+        );
+        assert!(result.slacks.is_empty(), "{:?}", result.slacks);
+    }
+}
+
+#[test]
+fn a_net_selector_matches_its_wire_under_every_name() {
+    let verilog = "module top (input a, output y);
+        wire n, middle, sink;
+        INV u (.A(a), .ZN(n));
+        assign middle = n;
+        assign sink = middle;
+        INV v (.A(sink), .ZN(y));
+        endmodule";
+    for name in ["n", "middle", "sink"] {
+        let result = time_design(
+            verilog,
+            &format!(
+                "create_clock -name clk -period 100
+                set_input_delay 0 -clock clk [get_ports a]
+                set_input_transition 0 [get_ports a]
+                set_output_delay 0 -clock clk [get_ports y]
+                set_false_path -through [get_nets {name}]"
+            ),
+        );
+        assert!(result.slacks.is_empty(), "{name}: {:?}", result.slacks);
+        assert!(result.unmatched.is_empty(), "{name}");
+    }
+    // A port that ends a path stays its own endpoint.
+    let result = time_design(
+        "module top (input a, output y, output z); assign y = a, z = a; endmodule",
+        "create_clock -name clk -period 100
+        set_input_delay 0 -clock clk [get_ports a]
+        set_input_transition 0 [get_ports a]
+        set_output_delay 0 -clock clk [get_ports y]
+        set_output_delay 0 -clock clk [get_ports z]
+        set_false_path -to [get_ports y]",
+    );
+    assert_eq!(endpoints(&result), ["z"]);
+}
+
+#[test]
 fn replacing_one_pair_leaves_the_other_pairs_of_two_collections() {
     let verilog = "module top (input a, input b, output y, output z);
         NAND2 u (.A(a), .B(b), .ZN(y));
@@ -1197,10 +1259,16 @@ fn an_uncertainty_on_a_port_reaches_the_checks_its_clock_captures_alone() {
 
 /// The constraints of `reg_to_reg`, propagated, and the commands that follow.
 fn propagated(commands: &str) -> TimingResult {
+    propagated_with(commands, &AnalysisOptions::default())
+}
+
+/// [`propagated`] under `options`.
+fn propagated_with(commands: &str, options: &AnalysisOptions) -> TimingResult {
     let sdc = include_str!("../../fixtures/reg_to_reg/reg_to_reg.sdc");
-    time_design(
+    time_design_with(
         include_str!("../../fixtures/reg_to_reg/reg_to_reg.v"),
         &format!("{sdc}\n{commands}\n"),
+        options,
     )
 }
 
@@ -1288,16 +1356,33 @@ fn source_latency_can_select_both_operating_condition_and_arrival() {
 }
 
 #[test]
+fn a_reversed_source_latency_adds_no_reconvergence_credit() {
+    let timing = propagated("set_clock_latency -source -early 20 [get_clocks clk]");
+    // This ordering already improves both slacks by 20 ps.
+    let setup = slack(&timing, "ff2/D", Analysis::Max, 11.6325 + 20.0);
+    assert_eq!(setup.adjustments, [Adjustment::Setup(11.8775)]);
+    let hold = slack(&timing, "ff2/D", Analysis::Min, 68.614 + 20.0);
+    assert_eq!(hold.adjustments, [Adjustment::Hold(3.551)]);
+}
+
+#[test]
 fn early_and_late_source_latencies_reach_the_launch_and_the_capture_apart() {
     let baseline = propagated("");
-    let latency = propagated(
-        "set_clock_latency -source -min 6 [get_clocks clk]\nset_clock_latency -source -max 9 [get_clocks clk]",
-    );
+    let early_late =
+        "set_clock_latency -source -min 6 [get_clocks clk]\nset_clock_latency -source -max 9 [get_clocks clk]";
     // The late analysis launches 9 ps late and captures 6 ps late; the early
-    // analysis the other way round. Neither gives the difference back.
+    // analysis the other way round. Without the credit nothing is given
+    // back, and every path pays the difference of 3 ps.
+    let uncredited = propagated_with(
+        early_late,
+        &AnalysisOptions {
+            clock_reconvergence: false,
+            ..AnalysisOptions::default()
+        },
+    );
     against_baseline(
         &baseline,
-        &latency,
+        &uncredited,
         |path| match path.analysis {
             Analysis::Max => 9.0,
             Analysis::Min => 6.0,
@@ -1307,16 +1392,43 @@ fn early_and_late_source_latencies_reach_the_launch_and_the_capture_apart() {
             Analysis::Min => 9.0,
         },
     );
-    let to_d = slack(&latency, "ff2/D", Analysis::Max, 11.6325 - 3.0);
+    let to_d = slack(&uncredited, "ff2/D", Analysis::Max, 11.6325 - 3.0);
     near_pair(
         [at_pin(to_d, false, "clk"), at_pin(to_d, true, "clk")],
         [9.0, 106.0],
     );
-    let to_d = slack(&latency, "ff2/D", Analysis::Min, 68.614 - 3.0);
+    let to_d = slack(&uncredited, "ff2/D", Analysis::Min, 68.614 - 3.0);
     near_pair(
         [at_pin(to_d, false, "clk"), at_pin(to_d, true, "clk")],
         [6.0, 9.0],
     );
+    slack(&uncredited, "dout", Analysis::Max, 25.725 - 3.0);
+    slack(&uncredited, "dout", Analysis::Min, 81.275 - 3.0);
+
+    // With the credit the check between the two registers gets the 3 ps
+    // difference of the source port back, as a term of its own before its
+    // check: its slack is that of the baseline again. The input and the
+    // output path have a clock network on one side alone and keep paying it.
+    let latency = propagated(early_late);
+    let to_d = slack(&latency, "ff2/D", Analysis::Max, 11.6325);
+    assert_eq!(
+        to_d.adjustments,
+        [
+            Adjustment::SetupReconvergence(3.0),
+            Adjustment::Setup(11.8775)
+        ]
+    );
+    near_pair(
+        [at_pin(to_d, false, "clk"), at_pin(to_d, true, "clk")],
+        [9.0, 106.0],
+    );
+    let to_d = slack(&latency, "ff2/D", Analysis::Min, 68.614);
+    assert_eq!(
+        to_d.adjustments,
+        [Adjustment::HoldReconvergence(3.0), Adjustment::Hold(3.551)]
+    );
+    slack(&latency, "ff1/D", Analysis::Max, 59.7 - 3.0);
+    slack(&latency, "ff1/D", Analysis::Min, 22.3 - 3.0);
     slack(&latency, "dout", Analysis::Max, 25.725 - 3.0);
     slack(&latency, "dout", Analysis::Min, 81.275 - 3.0);
 
@@ -1548,4 +1660,406 @@ fn an_input_delay_at_a_clock_source_launches_data_beside_the_clock() {
             near_triple([path.arrival, path.slack, launch.latency], expected);
         }
     }
+}
+
+/// The endpoints `result` has a path to, each once, in order.
+fn endpoints(result: &TimingResult) -> Vec<&str> {
+    let mut names: Vec<&str> = result
+        .paths
+        .iter()
+        .map(|path| path.endpoint.as_str())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+#[test]
+fn a_constant_ties_a_pin_to_no_arrival() {
+    // The data pin of each flop is tied to a constant: its setup and hold
+    // checks stay on the pin, but no arrival reaches it, so it has no path,
+    // no slack and no slew. The clock reaches both flops, so nothing is
+    // refused; the reset pin of the first, which is reached, is timed as
+    // before, and the reset pin of the second, tied low like its data pin,
+    // is not. An `x` digit changes nothing.
+    let verilog = "module top (input wire ck, input wire rst_n, output wire q, output wire r);
+        DFFRN ff (.CK(ck), .D(1'h1), .Q(q), .RN(rst_n));
+        DFFRN ff2 (.CK(ck), .D(1'bx), .Q(r), .RN(1'h0));
+        endmodule";
+    let result = time_design(
+        verilog,
+        "create_clock -name clk -period 20 [get_ports ck]
+        set_input_transition 0 [get_ports ck]
+        set_input_transition 0 [get_ports rst_n]
+        set_input_delay 0 -clock clk [get_ports rst_n]
+        set_output_delay 0 -clock clk [get_ports q]
+        set_output_delay 0 -clock clk [get_ports r]",
+    );
+    assert_eq!(
+        endpoints(&result),
+        ["ff/RN", "q", "r"],
+        "ff/D, ff2/D and ff2/RN are reached by nothing"
+    );
+    assert!(result
+        .slacks
+        .iter()
+        .all(|slack| !slack.pin.contains("/D") && slack.pin != "ff2/RN"));
+    for pin in ["ff/D", "ff2/D", "ff2/RN"] {
+        assert!(result.slews.iter().all(|slew| slew.pin != pin), "{pin}");
+    }
+    // The same analysis with the data pins on nets gives both pins their
+    // checks: the constant is what takes them out of the result.
+    let wired = time_design(
+        "module top (input wire ck, input wire d, output wire q);
+        DFF ff (.CK(ck), .D(d), .Q(q));
+        endmodule",
+        "create_clock -name clk -period 20 [get_ports ck]
+        set_input_transition 0 [get_ports ck]
+        set_input_transition 0 [get_ports d]
+        set_input_delay 0 -clock clk [get_ports d]
+        set_output_delay 0 -clock clk [get_ports q]",
+    );
+    assert_eq!(endpoints(&wired), ["ff/D", "q"]);
+}
+
+#[test]
+fn a_tied_input_contributes_no_transition_to_a_data_path() {
+    for (declaration, b) in [("", "1'b1"), ("wire k; assign k = 1'b1;", "k")] {
+        let result = time_design(
+            &format!(
+                "module top(input a, output y);
+                 wire n;
+                 {declaration}
+                 NAND2 g(.A(a), .B({b}), .ZN(n));
+                 INV i(.A(n), .ZN(y));
+                 endmodule"
+            ),
+            "create_clock -name v -period 100
+             set_input_delay 0 -clock v [get_ports a]
+             set_input_transition 50 [get_ports a]
+             set_output_delay 0 -clock v [get_ports y]
+             set_min_delay 48 -from [get_ports a] -to [get_ports y]",
+        );
+        // At 50 ps input slew and 2 fF load, A -> ZN gives 21 ps.
+        let path = slack(&result, "y", Analysis::Min, 1.5);
+        let gate = path.points.iter().find(|p| p.pin == "g/ZN").unwrap();
+        assert_eq!(gate.slew, 21.0, "{b}");
+        assert_eq!(path.arrival, 49.5, "{b}");
+    }
+}
+
+#[test]
+fn a_tied_input_creates_no_data_demand_on_an_ideal_clock() {
+    for (declaration, b) in [
+        ("", "1'b1"),
+        ("wire q; DFF ff(.CK(1'b0), .D(1'b1), .Q(q));", "q"),
+    ] {
+        let result = time_design(
+            &format!(
+                "module top(input clk, output y);
+                 {declaration}
+                 NAND2 g(.A(clk), .B({b}), .ZN(y));
+                 endmodule"
+            ),
+            "create_clock -name ck -period 100 [get_ports clk]
+             set_input_transition 5 [get_ports clk]
+             set_max_delay 10 -through [get_pins g/B] -to [get_ports y]",
+        );
+        // Only the ideal clock waveform reaches the output.
+        assert!(result.paths.is_empty(), "{b}");
+        let output = result.slews.iter().find(|s| s.pin == "y").unwrap();
+        assert_eq!(output.slew, 5.0, "{b}");
+    }
+}
+
+#[test]
+fn a_clock_pin_tied_to_a_constant_has_no_capture_clock() {
+    // No clock reaches the clock pin of the flop, so the checks on its data
+    // pin have no edge to capture on: the analysis names both pins.
+    let library = stdcells();
+    let design = parse_design(
+        "module top (input wire d, output wire q); DFF ff (.CK(1'h0), .D(d), .Q(q)); endmodule",
+    )
+    .unwrap();
+    let netlist = link(&design.modules[0], &library).unwrap();
+    let constraints = sdc::parse(
+        "create_clock -name v -period 10
+        set_input_delay 0 -clock v [get_ports d]
+        set_input_transition 0 [get_ports d]
+        set_output_delay 0 -clock v [get_ports q]",
+        &netlist,
+        &library,
+    )
+    .unwrap();
+    let error = analyze(
+        &netlist,
+        &TimingConstraints::try_from(&constraints).unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        StaError::NoCaptureClock {
+            pin: "ff.D".to_owned(),
+            clock_pin: "ff.CK".to_owned(),
+        }
+    );
+}
+
+#[test]
+fn aliased_ports_are_timed_and_each_output_takes_its_own_delay() {
+    // `assign b = a;` between an input and an output port: the path from a
+    // to b is timed with no cell between, and b is its own endpoint.
+    let result = time_design(
+        "module alias_top (input wire a, output wire b);
+        assign b = a;
+        endmodule",
+        "create_clock -name clk -period 100
+        set_input_delay 10 -clock clk [get_ports a]
+        set_input_transition 5 [get_ports a]
+        set_output_delay 5 -clock clk [get_ports b]
+        set_load -pin_load 2 [get_ports b]",
+    );
+    // The output delay comes off the capture edge, 100 ps for the latest
+    // path and the launch edge itself for the earliest.
+    for (analysis, expected) in [(Analysis::Max, 85.0), (Analysis::Min, 15.0)] {
+        let path = slack(&result, "b", analysis, expected);
+        assert_eq!((path.startpoint.as_str(), path.arrival), ("a", 10.0));
+        assert_eq!(path.points.len(), 2, "a to b, with no pin between");
+    }
+    // The pin load of b is the load of the wire, under either name.
+    for name in ["a", "b"] {
+        let load = result.loads.iter().find(|load| load.name == name).unwrap();
+        assert_eq!((load.cap_ff, load.fanout), (2.0, 1), "{name}");
+    }
+
+    // Two outputs aliased to one driver: each is its own endpoint, with its
+    // own output delay, and the driver's arc is read at the pin load of
+    // both: the inverter drives 1 + 3 fF, so it takes 20 + 0.40 * 5 +
+    // 0.8 * 4 = 25.2 ps, and the rising edge reaches each output at 35.2 ps.
+    let result = time_design(
+        "module top (input wire a, output wire y1, output wire y2);
+        wire n;
+        INV u (.A(a), .ZN(n));
+        assign y1 = n, y2 = n;
+        endmodule",
+        "create_clock -name clk -period 100
+        set_input_delay 10 -clock clk [get_ports a]
+        set_input_transition 5 [get_ports a]
+        set_output_delay 5 -clock clk [get_ports y1]
+        set_output_delay 15 -clock clk [get_ports y2]
+        set_load -pin_load 1 [get_ports y1]
+        set_load -pin_load 3 [get_ports y2]",
+    );
+    let y1 = slack(&result, "y1", Analysis::Max, 95.0 - 35.2);
+    let y2 = slack(&result, "y2", Analysis::Max, 85.0 - 35.2);
+    assert_eq!(y1.points[3].pin, "y1");
+    assert_eq!(y2.points[3].pin, "y2");
+    assert_eq!((y1.points[3].arrival, y2.points[3].arrival), (35.2, 35.2));
+    for name in ["n", "y1", "y2"] {
+        let load = result.loads.iter().find(|load| load.name == name).unwrap();
+        assert_eq!(
+            (load.cap_ff, load.fanout),
+            (4.0, 2),
+            "{name}: one wire, the pin loads of both outputs"
+        );
+    }
+    let zn = &y1.points[2];
+    assert_eq!(
+        (zn.pin.as_str(), zn.cap, zn.fanout),
+        ("u/ZN", Some(4.0), Some(2))
+    );
+    // Without the second output the inverter drives 1 fF and is faster.
+    let alone = time_design(
+        "module top (input wire a, output wire y1);
+        wire n;
+        INV u (.A(a), .ZN(n));
+        assign y1 = n;
+        endmodule",
+        "create_clock -name clk -period 100
+        set_input_delay 10 -clock clk [get_ports a]
+        set_input_transition 5 [get_ports a]
+        set_output_delay 5 -clock clk [get_ports y1]
+        set_load -pin_load 1 [get_ports y1]",
+    );
+    let y1 = slack(&alone, "y1", Analysis::Max, 95.0 - 32.8);
+    assert_eq!(y1.points[2].cap, Some(1.0));
+}
+
+const ALIASED_CHAIN: &str = "module top (input a, output y);
+    wire n, middle, sink;
+    INV u1 (.A(a), .ZN(n));
+    INV u2 (.A(sink), .ZN(y));
+    assign middle = n, sink = middle;
+    endmodule";
+
+const ALIASED_CHAIN_SDC: &str = "create_clock -name v -period 100
+    set_input_delay 0 -clock v [get_ports a]
+    set_input_transition 5 [get_ports a]
+    set_output_delay 0 -clock v [get_ports y]";
+
+#[test]
+fn a_later_delay_bound_replaces_an_earlier_bound_on_an_alias() {
+    let result = time_design(
+        ALIASED_CHAIN,
+        &format!(
+            "{ALIASED_CHAIN_SDC}
+            set_max_delay 1 -through [get_nets {{n middle}}]
+            set_max_delay 100 -through [get_nets sink]
+            set_min_delay 100 -through [get_nets sink]
+            set_min_delay 1 -through [get_nets middle]"
+        ),
+    );
+    assert!(result.unmatched.is_empty());
+    let max = slack(&result, "y", Analysis::Max, 57.5);
+    assert_eq!(max.adjustments[0], Adjustment::MaxDelay(100.0));
+    let min = result
+        .paths
+        .iter()
+        .find(|p| p.analysis == Analysis::Min)
+        .unwrap();
+    assert_eq!(min.adjustments[0], Adjustment::MinDelay(1.0));
+}
+
+#[test]
+fn delay_bound_replacement_keeps_aliased_output_ports_distinct() {
+    let result = time_design(
+        "module top (input a, output y, output z);
+        BUF u (.A(a), .Z(y));
+        assign z = y;
+        endmodule",
+        "set_max_delay 1 -to [get_nets y]
+        set_max_delay 100 -to [get_nets z]",
+    );
+    assert!(result.unmatched.is_empty());
+    let bound = |endpoint| {
+        &result
+            .paths
+            .iter()
+            .find(|p| p.endpoint == endpoint)
+            .unwrap()
+            .adjustments[0]
+    };
+    assert_eq!(bound("y"), &Adjustment::MaxDelay(1.0));
+    assert_eq!(bound("z"), &Adjustment::MaxDelay(100.0));
+}
+
+#[test]
+fn wire_loads_replace_each_other_across_aliases() {
+    let library = stdcells();
+    let design = parse_design(ALIASED_CHAIN).unwrap();
+    let netlist = link(&design.modules[0], &library).unwrap();
+    for commands in [
+        "set_load -wire_load 6 [get_nets {n middle sink}]",
+        "set_load -wire_load 4 [get_nets n]\nset_load -wire_load 6 [get_nets middle]",
+        "set_load -wire_load 4 [get_nets sink]\nset_load -wire_load 6 [get_nets n]",
+    ] {
+        let source = format!("{ALIASED_CHAIN_SDC}\n{commands}");
+        let sdc = sdc::parse(&source, &netlist, &library).unwrap();
+        let constraints = TimingConstraints::try_from(&sdc).unwrap();
+        let result = analyze(&netlist, &constraints).unwrap();
+        for name in ["n", "middle", "sink"] {
+            let load = result.loads.iter().find(|load| load.name == name).unwrap();
+            assert_eq!((load.cap_ff, load.fanout), (8.0, 1), "{commands}: {name}");
+        }
+        assert_eq!(constraints.wire_caps.len(), 1, "{commands}");
+    }
+}
+
+#[test]
+fn direct_wire_loads_on_aliases_must_agree() {
+    let library = stdcells();
+    let design = parse_design(ALIASED_CHAIN).unwrap();
+    let netlist = link(&design.modules[0], &library).unwrap();
+    let mut constraints = TimingConstraints {
+        wire_caps: [("n".into(), 6.0), ("sink".into(), 6.0)].into(),
+        ..TimingConstraints::default()
+    };
+    let timing = analyze(&netlist, &constraints).unwrap();
+    let load = timing.loads.iter().find(|load| load.name == "n").unwrap();
+    assert_eq!(load.cap_ff, 8.0);
+
+    constraints.wire_caps.insert("sink".into(), 10.0);
+    assert_eq!(
+        analyze(&netlist, &constraints),
+        Err(StaError::ConflictingWireLoads {
+            wire: "n".into(),
+            first: 6.0,
+            second: 10.0,
+        })
+    );
+}
+
+#[test]
+fn guidance_reports_the_physical_sinks_of_every_alias() {
+    let library = stdcells();
+    let design = parse_design(ALIASED_CHAIN).unwrap();
+    let netlist = link(&design.modules[0], &library).unwrap();
+    let sdc = sdc::parse(ALIASED_CHAIN_SDC, &netlist, &library).unwrap();
+    let constraints = TimingConstraints::try_from(&sdc).unwrap();
+    let timing = analyze(&netlist, &constraints).unwrap();
+    let guidance = guidance(
+        &netlist,
+        &library,
+        &constraints,
+        &timing,
+        &GuidanceOptions::default(),
+    )
+    .unwrap();
+    for name in ["n", "middle", "sink"] {
+        let net = guidance
+            .nets
+            .iter()
+            .find(|net| net.net_name == name)
+            .unwrap();
+        assert_eq!((net.sink_count, net.total_load_ff), (1, 2.0), "{name}");
+        assert_eq!(net.worst_sink_slew_ps, Some(12.0), "{name}");
+        assert_eq!(net.max_slew_limit_ps, Some(100.0), "{name}");
+        assert_eq!(net.slew_slack_ps, Some(88.0), "{name}");
+    }
+}
+
+#[test]
+fn an_undriven_alias_and_a_tied_net_start_no_arrival() {
+    // A net an assignment ties to a constant, and its aliases, are reached
+    // by nothing: the inverter behind them has no path, and the output it
+    // drives is absent from the result. The other output is timed.
+    let result = time_design(
+        "module top (input wire a, output wire y, output wire z);
+        wire k, l, n;
+        assign k = 1'h0, l = k;
+        INV u (.A(l), .ZN(y));
+        INV v (.A(a), .ZN(n));
+        assign z = n;
+        endmodule",
+        "create_clock -name clk -period 100
+        set_input_delay 10 -clock clk [get_ports a]
+        set_input_transition 5 [get_ports a]
+        set_output_delay 5 -clock clk [get_ports y]
+        set_output_delay 5 -clock clk [get_ports z]
+        set_input_transition 0 [get_ports a]",
+    );
+    assert_eq!(endpoints(&result), ["z"], "y is reached by nothing");
+    assert!(
+        result
+            .slacks
+            .iter()
+            .all(|slack| !slack.pin.starts_with("u/")),
+        "{:?}",
+        result.slacks
+    );
+    // A port bit nothing connects is a start point with nothing behind it.
+    let result = time_design(
+        "module top (input wire [1:0] a, output wire y);
+        INV u (.A(a[0]), .ZN(y));
+        endmodule",
+        "create_clock -name clk -period 100
+        set_input_delay 10 -clock clk [all_inputs]
+        set_input_transition 5 [all_inputs]
+        set_output_delay 5 -clock clk [get_ports y]
+        set_input_transition 0 [get_ports {a[1]}]
+        set_load -pin_load 1 [get_ports y]",
+    );
+    let y = slack(&result, "y", Analysis::Max, 95.0 - 32.8);
+    assert_eq!(y.startpoint, "a[0]");
+    assert_eq!(y.points[0].pin, "a[0]");
 }

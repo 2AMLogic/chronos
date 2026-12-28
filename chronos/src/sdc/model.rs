@@ -424,7 +424,7 @@ pub struct Constraints<'n> {
     /// The constraints of each net bit, by [`NetId`]; `None` for a net bit
     /// that is not a port.
     ports: Vec<Option<PortConstraints>>,
-    /// The loads of each net bit, by [`NetId`].
+    /// Pin loads by net bit and wire loads by the first bit of each wire.
     net_loads: Vec<Loads>,
     /// The timing exceptions, in the order their commands were read. Which
     /// of them applies where they overlap is not decided here.
@@ -464,10 +464,14 @@ impl<'n> Constraints<'n> {
         self.ports.get(net.0)?.as_ref()
     }
 
-    /// The loads set on net bit `net`, or `None` when the netlist has no such
-    /// net bit.
+    /// The pin load of net bit `net` and the wire load shared by its aliases,
+    /// or `None` when the netlist has no such net bit.
     pub fn loads(&self, net: NetId) -> Option<Loads> {
-        self.net_loads.get(net.0).copied()
+        let head = self.netlist.wire_head(net)?;
+        Some(Loads {
+            wire: self.net_loads[head.0].wire,
+            pin: self.net_loads[net.0].pin,
+        })
     }
 
     /// Defines `clock`.
@@ -711,7 +715,8 @@ impl<'n> Constraints<'n> {
     }
 
     /// Sets the `kind` load of net bit `net` to `cap` femtofarads, leaving a
-    /// load of the other kind as it was.
+    /// load of the other kind as it was. A wire load replaces any wire load
+    /// set on the same wire, under any alias. Pin loads belong to each bit.
     ///
     /// # Errors
     ///
@@ -720,15 +725,15 @@ impl<'n> Constraints<'n> {
     /// finite.
     pub fn set_load(&mut self, net: NetId, kind: LoadKind, cap: f64) -> Result<(), SdcErrorKind> {
         let cap = finite(cap)?;
-        let loads = self
-            .net_loads
-            .get_mut(net.0)
+        let head = self
+            .netlist
+            .wire_head(net)
             .ok_or_else(|| SdcErrorKind::UnknownNet {
                 name: format!("net bit #{}", net.0),
             })?;
         match kind {
-            LoadKind::Wire => loads.wire = Some(cap),
-            LoadKind::Pin => loads.pin = Some(cap),
+            LoadKind::Wire => self.net_loads[head.0].wire = Some(cap),
+            LoadKind::Pin => self.net_loads[net.0].pin = Some(cap),
         }
         Ok(())
     }

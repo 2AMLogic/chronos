@@ -533,18 +533,19 @@ every energy.
   output loaded, less the leakage energy of the open rests and C·V² for
   each output that rises, so the outputs' tables add up to it once. A latch
   with one output reads it from the runs of the data-to-output tables; one with
-  several takes further runs, as those load one output. As for a
-  combinational arc, a pin tied high for the run (the enable of a latch that
-  opens high) is tied to the supply, and its charge counts. A consumer that
+  several takes further runs, as those load one output. A pin held high for
+  the run (the enable of a latch that opens high, an inactive active-low
+  reset) has a source of its own, as in the resting decks, so neither the
+  supply energy nor the leakage taken from it holds that pin's current. A consumer that
   knows when the latch is transparent adds, per data transition while it is
   open, the table of each output's edge.
 - **What OpenSTA 3.1.0 counts.** With the bit unknown, `report_power`
-  gives a holding cycle the mean of the two stored bits' groups, and
-  attributes each switching of a latch output to the output's
-  enable-related group alone: a Q making one transition per cycle adds one
-  edge per cycle to that mean, within 0.1 % of the tables. It does not
-  read the data-related group, whatever the data's activity; the record is
-  in [tests/data/opensta/latch_power.txt](tests/data/opensta/latch_power.txt).
+  gives a holding cycle the mean of the two stored bits' groups. For a
+  switching latch output it reads both the enable-related and the
+  data-related group, in a proportion that depends on the data's activity;
+  these runs do not establish the weighting rule. With `Q` at zero activity
+  the data's activity changes nothing. The record is in
+  [tests/data/opensta/latch_power.txt](tests/data/opensta/latch_power.txt).
 - **Without resting states.** A `Simulator` that does not implement
   `resting` gets a latch's timing tables with no leakage or power groups. A
   resting measurement that is implemented and fails is an error.
@@ -924,7 +925,7 @@ The energies written at 8 ps and 2 fF on every output, in fJ:
 | LATH | E, `!IQ` | 0.2482 (opening) | 14.4570 (closing) |
 | LATH | E, `IQ` | −3.5478 (opening) | 15.1231 (closing) |
 | LATH | Q, related to E | 3.2032 | 24.4033 |
-| LATH | Q, related to D | 2.1286 | 24.4241 |
+| LATH | Q, related to D | 7.0975 | 19.4050 |
 | LATL | E, `!IQ` | −5.4696 (closing) | 20.2681 (opening) |
 | LATL | E, `IQ` | −3.1249 (closing) | 17.8242 (opening) |
 | LATL | Q, related to E | 2.4908 | 11.7562 |
@@ -944,8 +945,10 @@ at 8 ps slew and 2 fF on Q and checks `report_power`. The
 `characterize` example writes, reads 6.57023793e-6 W with D held and Q at
 zero activity, within 0.002 % of the mean of the two holding cycles the
 test's tables give, 7.35260453e-6 and 5.78766013e-6 W; with D making one
-transition per cycle, the same; with Q making one, 1.34620132e-5 W against
-the tables' 1.34717364e-5 W, within 0.1 %.
+transition per cycle, the same. With Q making one, it reads 1.34613692e-5 W,
+within 0.1 % of the 1.34717364e-5 W that the enable-related groups alone
+give; with D making one as well, 1.33985450e-5 W; and with Q's energies
+related to D multiplied by 100 (D at no stated activity), 4.49608815e-5 W.
 
 **Latches with a reset pin.** The [latch_reset.sp](tests/data/latch_reset.sp)
 cells take the reset transistors of the reset flip-flops on their storage

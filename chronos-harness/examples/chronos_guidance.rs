@@ -3,6 +3,7 @@
 //! ```text
 //! cargo run -p chronos-harness --example chronos_guidance -- <fixture>
 //!     [--max-nets <n>] [--cell-groups] [--reference-slack <ps>] [--exponent <a>]
+//!     [--no-clock-reconvergence]
 //! ```
 //!
 //! The JSON timing guidance of the fixture under its SDC constraints, with
@@ -20,7 +21,8 @@
 //! for byte. `--max-nets` keeps the `n` most critical nets, `--cell-groups`
 //! adds sizing groups and buffer candidates for repeater insertion,
 //! `--reference-slack` sets `T_ref` of the criticality in ps, and
-//! `--exponent` its `α`.
+//! `--exponent` its `α`. `--no-clock-reconvergence` times the design without
+//! giving the clock reconvergence pessimism back, as `chronos_report` does.
 
 use chronos::pnr_guidance::GuidanceOptions;
 use chronos::sta::AnalysisOptions;
@@ -30,6 +32,7 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let mut options = GuidanceOptions::default();
+    let mut clock_reconvergence = true;
     let mut names = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -47,6 +50,7 @@ fn main() -> ExitCode {
                 Err(error) => return usage(&error),
             },
             "--cell-groups" => options.cell_groups = true,
+            "--no-clock-reconvergence" => clock_reconvergence = false,
             "--reference-slack" => match number::<f64>(&mut args, "--reference-slack") {
                 Ok(ps) => options.reference_slack_ps = Some(ps),
                 Err(error) => return usage(&error),
@@ -65,7 +69,7 @@ fn main() -> ExitCode {
         eprintln!("{}", fixtures::unknown_fixture());
         return ExitCode::from(2);
     };
-    match report(fixture, &options) {
+    match report(fixture, &options, clock_reconvergence) {
         Ok(report) => {
             println!("{}", report.to_json().unwrap());
             ExitCode::SUCCESS
@@ -81,7 +85,7 @@ fn usage(error: &str) -> ExitCode {
     eprintln!("{error}");
     eprintln!(
         "usage: chronos_guidance <fixture> [--max-nets <n>] [--cell-groups] \
-         [--reference-slack <ps>] [--exponent <a>]"
+         [--reference-slack <ps>] [--exponent <a>] [--no-clock-reconvergence]"
     );
     ExitCode::from(2)
 }
@@ -92,10 +96,12 @@ fn usage(error: &str) -> ExitCode {
 fn report(
     fixture: &fixtures::Fixture,
     options: &GuidanceOptions,
+    clock_reconvergence: bool,
 ) -> Result<GuidanceReport, Box<dyn Error>> {
     let library = design::library()?;
     let analysis = AnalysisOptions {
         slew_thresholds: library.slew_thresholds,
+        clock_reconvergence,
         ..AnalysisOptions::default()
     };
     let mut report =

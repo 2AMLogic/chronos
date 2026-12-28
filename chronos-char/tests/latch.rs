@@ -815,6 +815,8 @@ impl Simulator for Fake {
                 // A run that loads further outputs loads all of them, and
                 // the supply charges every loaded output that rises.
                 let data_rises = p.input_edge == Rise;
+                // The pins held high stay out of the supply charge.
+                assert!(p.high_apart);
                 let inverts = |name: &str| {
                     model
                         .outputs
