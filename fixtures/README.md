@@ -20,6 +20,54 @@ them, so a change to these files changes the live page as well.
 | [`rc_pipeline/`](rc_pipeline/README.md) | A two-flop pipeline whose clock and data nets carry extracted RC trees from a SPEF file, with two branched nets and a coupling capacitor: net load and Elmore wire delay on a propagated clock and on data, and the two-moment wire model that degrades the slew along a wire |
 | [`false_reconverge/`](false_reconverge/README.md) | A register path and an input path reconverging on one pin, where a `set_false_path` hides the input path and leaves the register path: timing exceptions |
 
+## Corners
+
+Every fixture is also timed at three corners over one timing topology, by
+`chronos::sta::analyze_corners` through
+`chronos_harness::design::with_corners`
+([`chronos-harness/tests/corners_sta.rs`](../chronos-harness/tests/corners_sta.rs)).
+The `typical` corner is the shared library
+[`chronos_test_stdcells.lib`](chronos_test_stdcells.lib) and the fixture's
+own SPEF file. The `slow` and the `fast` corner state the same cells, the
+same pins and the same arcs with other numbers, derived from the shared files
+by `chronos_harness::corners::scale_library` and `scale_spef` and committed
+under [`corners/`](corners/):
+
+| Corner | Delay and transition tables | Constraint tables | Pin capacitance | SPEF resistance | SPEF capacitance |
+|---|---|---|---|---|---|
+| `typical` | as written | as written | as written | as written | as written |
+| `slow` | × 1.25 | × 1.2 | × 1.1 | × 1.2 | × 1.1 |
+| `fast` | × 0.8 | × 0.8 | × 0.9 | × 0.8 | × 0.9 |
+
+`corners/chronos_test_stdcells.slow.lib` and `.fast.lib` are the shared
+library with every value of a `cell_rise`, `cell_fall`, `rise_transition`
+and `fall_transition` table, every value of a `rise_constraint` and
+`fall_constraint` table and every `capacitance`, `rise_capacitance` and
+`fall_capacitance` of a pin multiplied by those factors, written with at
+most six decimals; the indices of the tables, the limits and the units are as
+written. `corners/rc_pipeline.slow.spef` and `.fast.spef` are
+`rc_pipeline.spef` with every `*RES` value and every `*CAP` value, the total
+on the `*D_NET` line included, multiplied likewise: the parasitics of the two
+derived corners of `rc_pipeline`, the one fixture with a SPEF file. A test
+derives each file again and checks the committed text, so the two cannot
+drift apart.
+
+The corners share the pins and the arcs of their cells, so they give one
+timing graph, built and levelized once from the `typical` library and given
+to the others by `chronos::graph::rebind`; a library that disagreed on a pin
+or an arc would be refused by name. Each corner is analyzed exactly as
+`chronos::sta::analyze_with_options` analyzes it, and the merged view states,
+for every endpoint, kind of check and analysis, the least slack over the
+corners and the corner that gives it. Setup, hold, recovery and removal
+checks are kept apart, and an output states its early and its late path
+apart. At `ff1/D` of `reg_to_reg` and of `async_reset` the `fast` corner has
+the least setup slack, 57.688 ps against 59.7 ps at `typical`, because its
+setup time shrinks more than its clock tree, and the `slow` corner the least
+hold slack, 15.5125 ps against 22.3 ps. The merged view of `async_reset` is
+compared with three OpenSTA 3.1.0 reports of its corner libraries within
+0.0001 ps, winner included
+([`chronos-harness/tests/data/opensta/README.md`](../chronos-harness/tests/data/opensta/README.md#corners)).
+
 ## Timing exceptions
 
 Three fixtures carry one more directory, `exceptions/`, with one constraint

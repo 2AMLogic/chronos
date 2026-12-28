@@ -19,8 +19,8 @@
 
 use crate::fixtures::{self, Fixture};
 use crate::report::{
-    Adjustment, Analysis, BorrowReport, Clock, PathPoint, PathReference, PathReport, TimingReport,
-    Transition, DEFAULT_TIME_DIGITS,
+    Adjustment, Analysis, BorrowReport, CheckKind, Clock, PathPoint, PathReference, PathReport,
+    TimingReport, Transition, DEFAULT_TIME_DIGITS,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -1025,6 +1025,106 @@ pub fn parse_report(text: &str) -> Result<TimingReport, ParseError> {
         report.time_digits = digits;
     }
     Ok(report)
+}
+
+/// One check as a `report_checks` text states it: the least slack of the
+/// paths to an endpoint under one kind of check and one analysis.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OracleCheck {
+    /// The endpoint, as the `Endpoint:` line names it.
+    pub endpoint: String,
+    /// The kind of the check, read from the description of the endpoint.
+    pub check: CheckKind,
+    /// The `Path Type` of the path.
+    pub analysis: Analysis,
+    /// The slack of the path in ps.
+    pub slack_ps: f64,
+}
+
+/// Parses the checks of the text of a `report_checks` run: for every path,
+/// the endpoint, the kind of its check and its analysis, and the least
+/// slack over the paths of each. The kind is `recovery` or `removal` where
+/// the description of the endpoint says so, `output` at an output port, and
+/// otherwise `setup` under `max` and `hold` under `min`. The program reports
+/// the setup and the recovery check of one pin in two path groups, where
+/// [`parse_report`] keeps the worse of the two alone; this keeps them
+/// apart. The checks come sorted by endpoint, then by check, then by
+/// analysis, as a merged report lists its rows.
+pub fn parse_checks(text: &str) -> Result<Vec<OracleCheck>, ParseError> {
+    let mut checks: Vec<OracleCheck> = Vec::new();
+    let mut current: Option<(String, String, Option<Analysis>)> = None;
+    for (index, raw) in text.lines().enumerate() {
+        let line_number = index + 1;
+        let line = raw.trim();
+        if let Some(endpoint) = line.strip_prefix("Endpoint:") {
+            let endpoint = endpoint.trim();
+            let (name, description) = endpoint.split_once(" (").unwrap_or((endpoint, ""));
+            current = Some((
+                name.trim_end().to_owned(),
+                description.trim_end_matches(')').to_owned(),
+                None,
+            ));
+        } else if let Some(kind) = line.strip_prefix("Path Type:") {
+            if let Some((_, _, analysis)) = current.as_mut() {
+                *analysis = match kind.trim() {
+                    kind if kind.starts_with("min") => Some(Analysis::Min),
+                    kind if kind.starts_with("max") => Some(Analysis::Max),
+                    _ => None,
+                };
+            }
+        } else if let Some((endpoint, description, analysis)) = current.as_ref() {
+            let mut words = line.split_whitespace();
+            if !matches!((words.next(), words.next()), (Some(_), Some("slack"))) {
+                continue;
+            }
+            let slack = line
+                .split_whitespace()
+                .next()
+                .and_then(|value| value.parse::<f64>().ok())
+                .ok_or_else(|| malformed(line_number, line))?;
+            let check = match analysis {
+                Some(analysis)
+                    if description.contains("recovery") && *analysis == Analysis::Max =>
+                {
+                    CheckKind::Recovery
+                }
+                Some(analysis) if description.contains("removal") && *analysis == Analysis::Min => {
+                    CheckKind::Removal
+                }
+                Some(analysis) if description.contains("output port") => CheckKind::Output,
+                Some(Analysis::Max) if !description.contains("check") => CheckKind::Setup,
+                Some(Analysis::Min) if !description.contains("check") => CheckKind::Hold,
+                _ => return Err(malformed(line_number, line)),
+            };
+            let analysis = analysis.ok_or_else(|| malformed(line_number, line))?;
+            checks.push(OracleCheck {
+                endpoint: endpoint.clone(),
+                check,
+                analysis,
+                slack_ps: slack,
+            });
+            current = None;
+        }
+    }
+    let mut merged: Vec<OracleCheck> = Vec::new();
+    for check in checks {
+        let kept = merged.iter_mut().find(|kept| {
+            kept.endpoint == check.endpoint
+                && kept.check == check.check
+                && kept.analysis == check.analysis
+        });
+        match kept {
+            Some(kept) => kept.slack_ps = kept.slack_ps.min(check.slack_ps),
+            None => merged.push(check),
+        }
+    }
+    merged.sort_by(|a, b| {
+        a.endpoint
+            .cmp(&b.endpoint)
+            .then(a.check.cmp(&b.check))
+            .then(a.analysis.cmp(&b.analysis))
+    });
+    Ok(merged)
 }
 
 /// The terms between the capture clock edge and the required time: the

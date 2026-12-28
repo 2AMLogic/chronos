@@ -214,6 +214,145 @@ impl PathReport {
     }
 }
 
+/// The kind of a check at an endpoint, in the order reports list them:
+/// setup, hold, recovery, removal, then the external delay of an output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckKind {
+    /// A setup check, under `max`.
+    Setup,
+    /// A hold check, under `min`.
+    Hold,
+    /// A recovery check, under `max`.
+    Recovery,
+    /// A removal check, under `min`.
+    Removal,
+    /// The external delay of an output port, under `min` and under `max`.
+    Output,
+}
+
+impl From<sta::CheckKind> for CheckKind {
+    fn from(kind: sta::CheckKind) -> Self {
+        match kind {
+            sta::CheckKind::Setup => Self::Setup,
+            sta::CheckKind::Hold => Self::Hold,
+            sta::CheckKind::Recovery => Self::Recovery,
+            sta::CheckKind::Removal => Self::Removal,
+            sta::CheckKind::Output => Self::Output,
+        }
+    }
+}
+
+impl fmt::Display for CheckKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Setup => "setup",
+            Self::Hold => "hold",
+            Self::Recovery => "recovery",
+            Self::Removal => "removal",
+            Self::Output => "output",
+        })
+    }
+}
+
+/// One row of the merged view over the corners: the least slack at one
+/// endpoint under one kind of check and one analysis, and the corner that
+/// gives it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MergedRow {
+    /// Pin checked: an output port, or the data or the reset pin of a
+    /// flip-flop.
+    pub endpoint: String,
+    /// The kind of the check.
+    pub check: CheckKind,
+    /// The analysis the check is timed under.
+    pub analysis: Analysis,
+    /// The least slack in ps over the corners; negative when the corner
+    /// that gives it fails the check.
+    pub slack_ps: f64,
+    /// Name of the corner that gives the slack.
+    pub corner: String,
+}
+
+/// The merged timing report of one design over its corners.
+///
+/// `rows` holds one row per endpoint, kind of check and analysis that a
+/// corner times, sorted by endpoint, then by check, then by analysis.
+/// `limit` keeps the first `limit` distinct endpoints of that order with
+/// every row of each; `truncated` says whether any was left out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MergedReport {
+    /// Name of the top-level module.
+    pub design: String,
+    /// The names of the corners, sorted.
+    pub corners: Vec<String>,
+    /// The distinct endpoints of the whole view, the omitted ones included.
+    pub endpoint_count: usize,
+    /// The rows kept, in the order of the view.
+    pub rows: Vec<MergedRow>,
+    /// Whether the limit left an endpoint out.
+    pub truncated: bool,
+}
+
+impl MergedReport {
+    /// The merged view of a multi-corner analysis of `chronos::sta`, keeping
+    /// the rows of the first `limit` distinct endpoints in the order of the
+    /// view and setting `truncated` exactly when that leaves one out. The
+    /// order of the corners does not change the report.
+    pub fn from_sta(
+        design: impl Into<String>,
+        timing: &sta::MultiCornerResult,
+        limit: usize,
+    ) -> Self {
+        let mut endpoints: Vec<&str> = Vec::new();
+        for row in &timing.merged.rows {
+            if !endpoints.contains(&row.endpoint.as_str()) {
+                endpoints.push(&row.endpoint);
+            }
+        }
+        let kept = &endpoints[..limit.min(endpoints.len())];
+        let rows = timing
+            .merged
+            .rows
+            .iter()
+            .filter(|row| kept.contains(&row.endpoint.as_str()))
+            .map(|row| MergedRow {
+                endpoint: row.endpoint.clone(),
+                check: row.check.into(),
+                analysis: match row.analysis {
+                    sta::Analysis::Min => Analysis::Min,
+                    sta::Analysis::Max => Analysis::Max,
+                },
+                slack_ps: row.slack,
+                corner: row.corner.clone(),
+            })
+            .collect();
+        let mut corners: Vec<String> = timing
+            .corners
+            .iter()
+            .map(|corner| corner.name.clone())
+            .collect();
+        corners.sort();
+        Self {
+            design: design.into(),
+            corners,
+            endpoint_count: endpoints.len(),
+            rows,
+            truncated: kept.len() < endpoints.len(),
+        }
+    }
+
+    /// Serializes to pretty JSON with a deterministic field order.
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    /// Reads a report from JSON.
+    pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(text)
+    }
+}
+
 /// The result of one check: the worst path to a pin under one analysis.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Endpoint {

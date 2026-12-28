@@ -40,13 +40,22 @@
 //! holds, so the data pin launches through the data-to-output arc when the
 //! enable rises for `enable : "E"`, and when it falls for `enable : "E'"`.
 //!
+//! The shape of the graph — its vertices, its edges, its checks, its levels
+//! and its order — comes from the netlist and from what the cells state of
+//! their pins and their timing groups, never from a table or a
+//! capacitance. So one netlist linked against the libraries of several
+//! corners gives the same graph at each, and [`rebind`] gives the graph of
+//! the second library from the one built for the first without building or
+//! levelizing it again, after checking that the cells agree.
+//!
 //! Nothing here panics on input. A netlist that cannot give a graph is a
-//! [`GraphError`].
+//! [`GraphError`], and a library that cannot give the graph of another is a
+//! [`TopologyError`].
 
 use std::collections::VecDeque;
 use std::fmt;
 
-use crate::liberty::{Direction, Expr, TimingArc, TimingSense, TimingType};
+use crate::liberty::{Direction, Expr, Pin, TimingArc, TimingSense, TimingType};
 use crate::netlist::{NetId, Netlist, Terminal};
 use crate::sta::Transition;
 
@@ -600,10 +609,7 @@ impl<'net, 'lib> Builder<'net, 'lib> {
     }
 
     fn run(mut self) -> Result<TimingGraph<'lib>, GraphError> {
-        self.add_vertices();
-        self.add_net_edges();
-        self.add_arcs()?;
-        self.add_latches();
+        self.assemble()?;
         if let Some(cycle) = self.graph.levelize() {
             let cycle = cycle
                 .into_iter()
@@ -612,6 +618,17 @@ impl<'net, 'lib> Builder<'net, 'lib> {
             return Err(GraphError::Loop { cycle });
         }
         Ok(self.graph)
+    }
+
+    /// The vertices, the net edges, the arcs and the latches of the graph,
+    /// before any level is given: what does not depend on the order of the
+    /// vertices.
+    fn assemble(&mut self) -> Result<(), GraphError> {
+        self.add_vertices();
+        self.add_net_edges();
+        self.add_arcs()?;
+        self.add_latches();
+        Ok(())
     }
 
     fn add_vertices(&mut self) {
@@ -797,10 +814,361 @@ impl<'net, 'lib> Builder<'net, 'lib> {
     }
 }
 
+/// Gives the timing graph of `netlist` with the topology of `reference`, the
+/// graph of the same module linked against another library. The vertices,
+/// the edges, the checks, the levels and the order are those of
+/// `reference`; every delay arc and every check is the one the library of
+/// `netlist` states at the place the library of `reference_netlist` states
+/// it. Nothing is built or levelized again: a caller that times one netlist
+/// at several corners, each with a library of its own, builds the graph
+/// once with [`build_with`] and rebinds it to each library, as
+/// [`analyze_corners`](crate::sta::analyze_corners) does.
+///
+/// The cells the two netlists instantiate must agree on what gives the
+/// graph its shape: on their pins, by name, direction and order; on the
+/// delay arcs and the checks of each pin, by their number, their order,
+/// their related pin, their `timing_sense` and their `timing_type`, read
+/// as `options` reads them; and on their `latch` groups. Their tables and
+/// their capacitances may differ, since those are what a corner changes.
+///
+/// # Errors
+///
+/// Returns a [`TopologyError`] naming the cell at fault when a cell of the
+/// library of `netlist` differs from the one of `reference_netlist`, and a
+/// [`TopologyError::OtherNetlist`] when `netlist` is not the module
+/// `reference` was built from.
+///
+/// # Examples
+///
+/// ```
+/// use chronos::graph::{build, rebind, EdgeKind, GraphOptions};
+/// use chronos::liberty::{parse as parse_library, Library};
+/// use chronos::netlist::{link, parse};
+///
+/// let library_src = |delay: f64| format!(r#"
+///   library (demo) {{
+///     time_unit : "1ps"; capacitive_load_unit (1, ff); voltage_unit : "1V";
+///     current_unit : "1mA"; pulling_resistance_unit (1, kohm); leakage_power_unit : "1nW";
+///     lu_table_template (t) {{ variable_1 : input_net_transition; index_1 ( "5.0, 50.0" ); }}
+///     cell (INV) {{
+///       pin (A) {{ direction : input; capacitance : 2.0; }}
+///       pin (ZN) {{ direction : output; timing () {{
+///         related_pin : "A"; timing_sense : negative_unate;
+///         cell_rise (t) {{ values ( "{delay}, {delay}" ); }}
+///       }} }}
+///     }}
+///   }}
+/// "#);
+/// let typical = Library::from_ast(&parse_library(&library_src(22.0))?)?;
+/// let slow = Library::from_ast(&parse_library(&library_src(27.5))?)?;
+/// let src = "module top (a, b);\n  input a;\n  output b;\n  INV u1 (.A(a), .ZN(b));\nendmodule\n";
+/// let module = &parse(src)?.modules[0];
+///
+/// let first = link(module, &typical)?;
+/// let graph = build(&first)?;
+/// let second = link(module, &slow)?;
+/// let rebound = rebind(&first, &graph, &second, &GraphOptions::default())?;
+///
+/// // The topology is the one built once: the same vertices in the same order.
+/// assert_eq!(rebound.order, graph.order);
+/// assert_eq!(rebound.edges.len(), graph.edges.len());
+/// // The arc is the one the slow library states.
+/// let EdgeKind::Arc { arc, .. } = &rebound.edges[2].kind else {
+///     panic!("the last edge is the cell's arc")
+/// };
+/// let slow_arc = &slow.cell("INV").unwrap().pin("ZN").unwrap().timing[0];
+/// assert!(std::ptr::eq(*arc, slow_arc));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn rebind<'lib>(
+    reference_netlist: &Netlist<'_>,
+    reference: &TimingGraph<'_>,
+    netlist: &Netlist<'lib>,
+    options: &GraphOptions,
+) -> Result<TimingGraph<'lib>, TopologyError> {
+    if !same_module(reference_netlist, netlist) {
+        return Err(TopologyError::OtherNetlist);
+    }
+    check_cells(reference_netlist, netlist, options)?;
+    let mut builder = Builder::new(netlist, *options);
+    builder.assemble().map_err(|_| TopologyError::Shape)?;
+    let mut graph = builder.graph;
+    for (vertex, before) in graph.vertices.iter_mut().zip(&reference.vertices) {
+        vertex.level = before.level;
+    }
+    graph.order = reference.order.clone();
+    if !same_topology(reference, &graph) {
+        return Err(TopologyError::Shape);
+    }
+    Ok(graph)
+}
+
+/// Why a netlist cannot take the topology of a [`TimingGraph`] built from
+/// the same module linked against another library.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopologyError {
+    /// The netlist is not the module the graph was built from: it has
+    /// other nets or other instances.
+    OtherNetlist,
+    /// A cell states other pins than the cell of the library the graph was
+    /// built from, by name, by direction or in their order. `pin` is the
+    /// first where the two differ: the one the cell states there, or the
+    /// one the other library states there when the cell states none.
+    Pins {
+        /// The name of the cell.
+        cell: String,
+        /// The first pin where the two cells differ.
+        pin: String,
+    },
+    /// A cell states no delay arc and no check where the library the graph
+    /// was built from states one.
+    MissingArc {
+        /// The name of the cell.
+        cell: String,
+        /// The pin the timing group sits on.
+        pin: String,
+        /// Where the timing group is among the pin's `timing` groups, from
+        /// zero, in the library the graph was built from.
+        arc: usize,
+    },
+    /// A cell states a delay arc or a check where the library the graph was
+    /// built from states none.
+    ExtraArc {
+        /// The name of the cell.
+        cell: String,
+        /// The pin the timing group sits on.
+        pin: String,
+        /// Where the timing group is among the pin's `timing` groups, from
+        /// zero, in the library of the cell.
+        arc: usize,
+    },
+    /// A delay arc or a check differs from the one at its place in the
+    /// library the graph was built from: in its related pin, in its
+    /// `timing_sense` or in its `timing_type`.
+    Arc {
+        /// The name of the cell.
+        cell: String,
+        /// The pin the timing group sits on.
+        pin: String,
+        /// Where the timing group is among the pin's `timing` groups, from
+        /// zero, in the library of the cell.
+        arc: usize,
+    },
+    /// The `latch` groups of a cell differ from those the library the graph
+    /// was built from states.
+    Latch {
+        /// The name of the cell.
+        cell: String,
+    },
+    /// The cells agree and yet the graph is another: the netlist gives
+    /// edges or checks the comparison of the cells did not account for.
+    Shape,
+}
+
+impl fmt::Display for TopologyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OtherNetlist => {
+                f.write_str("the netlist is not the one the graph was built from")
+            }
+            Self::Pins { cell, pin } => write!(
+                f,
+                "cell {cell:?} states pin {pin:?} where the library of the graph states another, \
+                 by name, by direction or in its order"
+            ),
+            Self::MissingArc { cell, pin, arc } => write!(
+                f,
+                "cell {cell:?} states no delay arc or check {arc} on pin {pin:?}, which the \
+                 library of the graph states"
+            ),
+            Self::ExtraArc { cell, pin, arc } => write!(
+                f,
+                "cell {cell:?} states a delay arc or check {arc} on pin {pin:?}, which the \
+                 library of the graph does not"
+            ),
+            Self::Arc { cell, pin, arc } => write!(
+                f,
+                "the delay arc or check {arc} on pin {pin:?} of cell {cell:?} differs from the \
+                 one the library of the graph states: in its related pin, its timing sense or \
+                 its timing type"
+            ),
+            Self::Latch { cell } => write!(
+                f,
+                "the latch groups of cell {cell:?} differ from those the library of the graph \
+                 states"
+            ),
+            Self::Shape => f.write_str(
+                "the cells agree with the library of the graph, yet the netlist gives another \
+                 timing graph",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TopologyError {}
+
+/// Whether the two netlists are the same module linked against two
+/// libraries: the same ports and nets, and the same instances with the same
+/// connections. What the library adds, the direction of a pin and the
+/// driver and the loads of a net, is not looked at: [`check_cells`] is to
+/// say where that differs.
+fn same_module(a: &Netlist<'_>, b: &Netlist<'_>) -> bool {
+    a.module == b.module
+        && a.nets.len() == b.nets.len()
+        && a.nets
+            .iter()
+            .zip(&b.nets)
+            .all(|(x, y)| x.name == y.name && x.port == y.port)
+        && a.instances.len() == b.instances.len()
+        && a.instances.iter().zip(&b.instances).all(|(x, y)| {
+            x.name == y.name
+                && x.pins.len() == y.pins.len()
+                && x.pins
+                    .iter()
+                    .zip(&y.pins)
+                    .all(|(p, q)| p.pin.name == q.pin.name && p.net == q.net)
+        })
+}
+
+/// Whether every instantiated cell of `netlist` gives the graph the shape
+/// the cell of `reference` gives it: the checks of [`rebind`].
+fn check_cells(
+    reference: &Netlist<'_>,
+    netlist: &Netlist<'_>,
+    options: &GraphOptions,
+) -> Result<(), TopologyError> {
+    for (before, instance) in reference.instances.iter().zip(&netlist.instances) {
+        let (before, cell) = (&before.cell, &instance.cell);
+        for at in 0..before.pins.len().max(cell.pins.len()) {
+            let differs = match (before.pins.get(at), cell.pins.get(at)) {
+                (Some(a), Some(b)) => a.name != b.name || a.direction != b.direction,
+                _ => true,
+            };
+            if differs {
+                let pin = cell
+                    .pins
+                    .get(at)
+                    .or_else(|| before.pins.get(at))
+                    .map_or_default(|pin| pin.name.clone());
+                return Err(TopologyError::Pins {
+                    cell: cell.name.clone(),
+                    pin,
+                });
+            }
+        }
+        for (a, b) in before.pins.iter().zip(&cell.pins) {
+            check_arcs(a, b, options, &cell.name)?;
+        }
+        if before.latches != cell.latches {
+            return Err(TopologyError::Latch {
+                cell: cell.name.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Whether the pin `pin` states the delay arcs and the checks that `before`
+/// states, as `options` reads them, in the same order and with the same
+/// identity.
+fn check_arcs(
+    before: &Pin,
+    pin: &Pin,
+    options: &GraphOptions,
+    cell: &str,
+) -> Result<(), TopologyError> {
+    let mut before_arcs = read_arcs(before, options.clear_preset_arcs);
+    let mut arcs = read_arcs(pin, options.clear_preset_arcs);
+    loop {
+        match (before_arcs.next(), arcs.next()) {
+            (Some((_, a)), Some((_, b))) if same_arc(a, b) => {}
+            (Some(_), Some((at, _))) => {
+                return Err(TopologyError::Arc {
+                    cell: cell.to_owned(),
+                    pin: pin.name.clone(),
+                    arc: at,
+                });
+            }
+            (Some((at, _)), None) => {
+                return Err(TopologyError::MissingArc {
+                    cell: cell.to_owned(),
+                    pin: pin.name.clone(),
+                    arc: at,
+                });
+            }
+            (None, Some((at, _))) => {
+                return Err(TopologyError::ExtraArc {
+                    cell: cell.to_owned(),
+                    pin: pin.name.clone(),
+                    arc: at,
+                });
+            }
+            (None, None) => return Ok(()),
+        }
+    }
+}
+
+/// The timing groups of `pin` the graph reads under `clear_preset_arcs`,
+/// each with its place among the pin's `timing` groups.
+fn read_arcs<'a>(
+    pin: &'a Pin,
+    clear_preset_arcs: bool,
+) -> impl Iterator<Item = (usize, &'a TimingArc)> + 'a {
+    pin.timing
+        .iter()
+        .enumerate()
+        .filter(move |(_, arc)| Role::of(arc.timing_type, clear_preset_arcs).is_some())
+}
+
+/// Whether two timing groups are the same arc in two libraries: whether
+/// they state the same related pin, `timing_sense` and `timing_type`.
+fn same_arc(a: &TimingArc, b: &TimingArc) -> bool {
+    a.related_pin == b.related_pin
+        && a.timing_sense == b.timing_sense
+        && a.timing_type == b.timing_type
+}
+
+/// Whether two graphs have the same topology: the same vertices with the
+/// same directions, clock pins and latches, the same checks against the same
+/// pins, and the same edges between the same vertices, by what makes them.
+/// The arcs the edges and the checks carry are compared by what they state
+/// of themselves, never by their tables.
+fn same_topology(a: &TimingGraph<'_>, b: &TimingGraph<'_>) -> bool {
+    let same_checks = |a: &[TimingCheck<'_>], b: &[TimingCheck<'_>]| {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(x, y)| x.related == y.related && x.timing_type == y.timing_type)
+    };
+    let same_kind = |a: &EdgeKind<'_>, b: &EdgeKind<'_>| match (a, b) {
+        (EdgeKind::Net(x), EdgeKind::Net(y)) => x == y,
+        (EdgeKind::Arc { sense: x, arc: p }, EdgeKind::Arc { sense: y, arc: q }) => {
+            x == y && p.timing_type == q.timing_type
+        }
+        _ => false,
+    };
+    a.vertices.len() == b.vertices.len()
+        && a.edges.len() == b.edges.len()
+        && a.vertices.iter().zip(&b.vertices).all(|(x, y)| {
+            x.terminal == y.terminal
+                && x.direction == y.direction
+                && x.clock == y.clock
+                && x.latch == y.latch
+                && same_checks(&x.checks, &y.checks)
+        })
+        && a.edges
+            .iter()
+            .zip(&b.edges)
+            .all(|(x, y)| x.from == y.from && x.to == y.to && same_kind(&x.kind, &y.kind))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{build, build_with, EdgeKind, GraphOptions, Role, TimingType, VertexId};
-    use crate::liberty::{parse as parse_library, Library, TimingSense};
+    use super::{
+        build, build_with, rebind, same_topology, EdgeKind, GraphOptions, Role, TimingType,
+        TopologyError, VertexId,
+    };
+    use crate::liberty::{parse as parse_library, Library, Table, TimingSense};
     use crate::netlist::{link, parse, Terminal};
 
     type R<T> = Result<T, Box<dyn std::error::Error>>;
@@ -922,6 +1290,288 @@ mod tests {
                 .iter()
                 .all(|edge| matches!(edge.kind, EdgeKind::Net(_))));
         }
+        Ok(())
+    }
+
+    /// `with_arc` with the clear arc's tables and the capacitance of `D`
+    /// scaled by `scale`.
+    fn scaled(scale: f64) -> String {
+        with_arc("clear", "positive_unate")
+            .replace(
+                "pin (D) { direction : input; }",
+                &format!(
+                    "pin (D) {{ direction : input; capacitance : {:.3}; }}",
+                    2.0 * scale
+                ),
+            )
+            .replace(
+                "20.0, 35.0",
+                &format!("{:.3}, {:.3}", 20.0 * scale, 35.0 * scale),
+            )
+    }
+
+    fn levels(graph: &super::TimingGraph<'_>) -> Vec<usize> {
+        graph.vertices.iter().map(|vertex| vertex.level).collect()
+    }
+
+    #[test]
+    fn a_rebound_graph_shares_the_topology_and_reads_the_other_library() -> R<()> {
+        let first = Library::from_ast(&parse_library(&with_arc("clear", "positive_unate"))?)?;
+        let second = Library::from_ast(&parse_library(&scaled(1.25))?)?;
+        let module = &parse(NETLIST)?.modules[0];
+        let reference_netlist = link(module, &first)?;
+        let reference = build_with(&reference_netlist, &GraphOptions::default())?;
+        let netlist = link(module, &second)?;
+
+        let graph = rebind(
+            &reference_netlist,
+            &reference,
+            &netlist,
+            &GraphOptions::default(),
+        )?;
+
+        // The levels and the order are the reference's, not levelized again.
+        assert!(same_topology(&reference, &graph));
+        assert_eq!(graph.order, reference.order);
+        assert_eq!(levels(&graph), levels(&reference));
+        // Every arc is the one the second library states at its place.
+        for (edge, before) in graph.edges.iter().zip(&reference.edges) {
+            if let (EdgeKind::Arc { arc, .. }, EdgeKind::Arc { arc: other, .. }) =
+                (&edge.kind, &before.kind)
+            {
+                let pin = netlist.instances[0]
+                    .pins
+                    .iter()
+                    .find(|connection| connection.pin.timing.iter().any(|a| std::ptr::eq(a, *arc)))
+                    .expect("the pin stating the arc");
+                assert!(std::ptr::eq(*arc, &pin.pin.timing[0]));
+                assert!(!std::ptr::eq(*arc, *other));
+            }
+        }
+        let EdgeKind::Arc { arc, .. } = &graph.edges[4].kind else {
+            panic!("the last edge is the cell's arc")
+        };
+        let Table::One { table, .. } = arc.cell_fall.as_ref().expect("a cell_fall table") else {
+            panic!("the template has one axis")
+        };
+        assert_eq!(table.eval(5.0), 25.0);
+        // The pin capacitance the analysis reads is the second library's.
+        assert_eq!(netlist.instances[0].pins[1].pin.capacitance, Some(2.5));
+        Ok(())
+    }
+
+    #[test]
+    fn another_netlist_is_refused_before_its_cells() -> R<()> {
+        let library = Library::from_ast(&parse_library(&with_arc("clear", "positive_unate"))?)?;
+        let reference_netlist = link(&parse(NETLIST)?.modules[0], &library)?;
+        let reference = build(&reference_netlist)?;
+        let options = GraphOptions::default();
+        for src in [
+            "module top (ck, d, rn, q);\n  input ck, d, rn;\n  output q;\n  DFFRN ff1 (.CK(ck), .D(rn), .RN(d), .Q(q));\nendmodule\n",
+            "module other (ck, d, rn, q);\n  input ck, d, rn;\n  output q;\n  DFFRN ff1 (.CK(ck), .D(d), .RN(rn), .Q(q));\nendmodule\n",
+        ] {
+            let netlist = link(&parse(src)?.modules[0], &library)?;
+            assert_eq!(
+                rebind(&reference_netlist, &reference, &netlist, &options),
+                Err(TopologyError::OtherNetlist)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_cell_with_other_pins_is_refused_by_the_first_pin_that_differs() -> R<()> {
+        let library = Library::from_ast(&parse_library(&with_arc("clear", "positive_unate"))?)?;
+        let module = &parse(NETLIST)?.modules[0];
+        let reference_netlist = link(module, &library)?;
+        let reference = build(&reference_netlist)?;
+        let options = GraphOptions::default();
+        let src = with_arc("clear", "positive_unate");
+        // An extra pin, a pin with another direction, and the pins in
+        // another order.
+        for (src, pin) in [
+            (
+                src.replace(
+                    "      pin (RN) { direction : input; }",
+                    "      pin (RN) { direction : input; }\n      pin (X) { direction : input; }",
+                ),
+                "X",
+            ),
+            (
+                src.replace("direction : output;", "direction : inout;"),
+                "Q",
+            ),
+            (
+                src.replace(
+                    "      pin (D) { direction : input; }\n      pin (RN) { direction : input; }",
+                    "      pin (RN) { direction : input; }\n      pin (D) { direction : input; }",
+                ),
+                "RN",
+            ),
+        ] {
+            let other = Library::from_ast(&parse_library(&src)?)?;
+            let netlist = link(module, &other)?;
+            assert_eq!(
+                rebind(&reference_netlist, &reference, &netlist, &options),
+                Err(TopologyError::Pins {
+                    cell: "DFFRN".to_owned(),
+                    pin: pin.to_owned(),
+                }),
+                "{src}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The timing group of the clear arc of `with_arc`.
+    fn clear_group() -> String {
+        "        timing () {\n          related_pin : \"RN\"; timing_sense : positive_unate; timing_type : clear;\n          cell_rise (t) { values ( \"20.0, 35.0\" ); }\n          cell_fall (t) { values ( \"20.0, 35.0\" ); }\n          rise_transition (t) { values ( \"10.0, 20.0\" ); }\n          fall_transition (t) { values ( \"10.0, 20.0\" ); }\n        }\n".to_owned()
+    }
+
+    #[test]
+    fn the_arcs_the_graph_reads_must_agree_in_number_order_and_identity() -> R<()> {
+        let src = with_arc("clear", "positive_unate");
+        let library = Library::from_ast(&parse_library(&src)?)?;
+        let module = &parse(NETLIST)?.modules[0];
+        let reference_netlist = link(module, &library)?;
+        let options = GraphOptions::default();
+        let reference = build_with(&reference_netlist, &options)?;
+        let q = |kind: fn(usize) -> TopologyError, at: usize| kind(at);
+        let missing_arc = |arc: usize| TopologyError::MissingArc {
+            cell: "DFFRN".to_owned(),
+            pin: "Q".to_owned(),
+            arc,
+        };
+        let extra_arc = |arc: usize| TopologyError::ExtraArc {
+            cell: "DFFRN".to_owned(),
+            pin: "Q".to_owned(),
+            arc,
+        };
+        let other_arc = |arc: usize| TopologyError::Arc {
+            cell: "DFFRN".to_owned(),
+            pin: "Q".to_owned(),
+            arc,
+        };
+        let extra = "        timing () {\n          related_pin : \"D\"; timing_sense : negative_unate;\n          cell_rise (t) { values ( \"20.0, 35.0\" ); }\n          cell_fall (t) { values ( \"20.0, 35.0\" ); }\n          rise_transition (t) { values ( \"10.0, 20.0\" ); }\n          fall_transition (t) { values ( \"10.0, 20.0\" ); }\n        }\n";
+        for (src, expected) in [
+            // No clear arc at all.
+            (src.replace(&clear_group(), ""), q(missing_arc, 0)),
+            // A combinational arc after it, at the place the first library
+            // states none.
+            (
+                src.replace(&clear_group(), &format!("{}{extra}", clear_group())),
+                q(extra_arc, 1),
+            ),
+            // Another sense, another type, another related pin.
+            (
+                src.replace(
+                    "positive_unate; timing_type : clear",
+                    "negative_unate; timing_type : clear",
+                ),
+                q(other_arc, 0),
+            ),
+            (
+                src.replace("timing_type : clear", "timing_type : preset"),
+                q(other_arc, 0),
+            ),
+            (
+                src.replace(
+                    "related_pin : \"RN\"; timing_sense",
+                    "related_pin : \"D\"; timing_sense",
+                ),
+                q(other_arc, 0),
+            ),
+        ] {
+            let other = Library::from_ast(&parse_library(&src)?)?;
+            let netlist = link(module, &other)?;
+            assert_eq!(
+                rebind(&reference_netlist, &reference, &netlist, &options),
+                Err(expected.clone()),
+                "{src}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn groups_the_graph_does_not_read_are_not_compared() -> R<()> {
+        let src = with_arc("clear", "positive_unate");
+        let library = Library::from_ast(&parse_library(&src)?)?;
+        let module = &parse(NETLIST)?.modules[0];
+        let reference_netlist = link(module, &library)?;
+        // A group the graph passes over is stated by the other library alone.
+        let passed = "        timing () {\n          related_pin : \"CK\"; timing_type : minimum_period;\n        }\n";
+        let other = Library::from_ast(&parse_library(
+            &src.replace(&clear_group(), &format!("{passed}{}", clear_group())),
+        )?)?;
+        let netlist = link(module, &other)?;
+        let options = GraphOptions::default();
+        let reference = build_with(&reference_netlist, &options)?;
+        let graph = rebind(&reference_netlist, &reference, &netlist, &options)?;
+        assert!(same_topology(&reference, &graph));
+
+        // Left out by the options, the clear arc is not read either: a
+        // library without it gives the same topology.
+        let off = GraphOptions {
+            clear_preset_arcs: false,
+        };
+        let reference = build_with(&reference_netlist, &off)?;
+        let bare = Library::from_ast(&parse_library(&src.replace(&clear_group(), ""))?)?;
+        let netlist = link(module, &bare)?;
+        let graph = rebind(&reference_netlist, &reference, &netlist, &off)?;
+        assert_eq!(graph.edges.len(), 4);
+        assert!(same_topology(&reference, &graph));
+
+        // The options must be those the reference was built with: under
+        // the default ones the reference has the arc's edge, which the
+        // graph made under `off` lacks.
+        let reference = build_with(&reference_netlist, &GraphOptions::default())?;
+        assert_eq!(
+            rebind(&reference_netlist, &reference, &netlist, &off),
+            Err(TopologyError::Shape)
+        );
+        Ok(())
+    }
+
+    /// A library of a transparent latch `DLATCH`: the data pin launches
+    /// `Q` through its data-to-output arc, which the graph reads as a latch
+    /// arc when the cell has exactly one `latch` group of the form it reads.
+    fn latch_library(latch_groups: &str) -> String {
+        format!(
+            "library (demo) {{\n    time_unit : \"1ps\"; capacitive_load_unit (1, ff); voltage_unit : \"1V\";\n    current_unit : \"1mA\"; pulling_resistance_unit (1, kohm); leakage_power_unit : \"1nW\";\n    lu_table_template (t) {{\n      variable_1 : input_net_transition;\n      index_1 ( \"5.0, 50.0\" );\n    }}\n    cell (DLATCH) {{\n{latch_groups}      pin (E) {{ direction : input; }}\n      pin (D) {{ direction : input; }}\n      pin (Q) {{\n        direction : output;\n        timing () {{\n          related_pin : \"D\"; timing_sense : non_unate;\n          cell_rise (t) {{ values ( \"20.0, 35.0\" ); }}\n          cell_fall (t) {{ values ( \"20.0, 35.0\" ); }}\n          rise_transition (t) {{ values ( \"10.0, 20.0\" ); }}\n          fall_transition (t) {{ values ( \"10.0, 20.0\" ); }}\n        }}\n      }}\n    }}\n  }}\n"
+        )
+    }
+
+    const LATCH_NETLIST: &str = "module top (e, d, q);\n  input e, d;\n  output q;\n  DLATCH l1 (.E(e), .D(d), .Q(q));\nendmodule\n";
+
+    #[test]
+    fn the_latch_groups_of_a_cell_must_agree() -> R<()> {
+        let one = "      latch (IQ, IQN) { enable : \"E\"; data_in : \"D\"; }\n";
+        let library = Library::from_ast(&parse_library(&latch_library(one))?)?;
+        let module = &parse(LATCH_NETLIST)?.modules[0];
+        let reference_netlist = link(module, &library)?;
+        let options = GraphOptions::default();
+        let reference = build(&reference_netlist)?;
+        assert!(reference
+            .vertices
+            .iter()
+            .any(|vertex| vertex.latch.is_some()));
+
+        // The same latch in another library gives the same topology.
+        let netlist = link(module, &library)?;
+        let graph = rebind(&reference_netlist, &reference, &netlist, &options)?;
+        assert!(same_topology(&reference, &graph));
+
+        // Two `latch` groups are none the graph reads: the data-to-output
+        // arc is a combinational arc, and the latch pins differ.
+        let two = Library::from_ast(&parse_library(&latch_library(&format!("{one}{one}")))?)?;
+        let netlist = link(module, &two)?;
+        assert_eq!(
+            rebind(&reference_netlist, &reference, &netlist, &options),
+            Err(TopologyError::Latch {
+                cell: "DLATCH".to_owned()
+            })
+        );
         Ok(())
     }
 }

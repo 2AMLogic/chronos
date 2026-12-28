@@ -65,6 +65,19 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    arc with the oracle under both settings of the option. An arc without the
    table of the edge it drives is a typed error once a path needs it, and a
    reset fed from the register's own output is a loop.
+   The analysis runs at several corners over one timing topology
+   (#196): `chronos::sta::analyze_corners` links the netlist against each
+   corner's library, builds and levelizes the graph once and gives its
+   topology to the other corners (`chronos::graph::rebind`), refusing a
+   library whose cells disagree on a pin or an arc by the corner and the
+   cell; each corner's result is that of a standalone run, and a merged view
+   states the least slack and the winning corner per endpoint, kind of check
+   and analysis, setup, hold, recovery and removal apart. Every fixture is
+   timed at three corners, two of them derived from the shared files by
+   scaling their numbers ([`fixtures/README.md` §Corners](fixtures/README.md#corners)),
+   and the merged view of `async_reset` agrees with three OpenSTA reports
+   of its corner libraries within 0.0001 ps. On-chip variation, derating,
+   common-path pessimism removal and parallel corners are not done.
 4. **SDC drives fixture timing, with timing exceptions.** The fixtures use
    `TimingConstraints::try_from` to analyze the clocks, I/O delays, transitions
    and loads in their committed `.sdc` files (#39, #56, #84). A vertex keeps
@@ -283,8 +296,6 @@ The rest of plan step 5, each with a differential comparison:
   preset and to registers with both a clear and a preset, whose arcs to the
   outputs a flip-flop with one of them has (#188)
   ([`README.md` §Why build this](README.md#why-build-this), item 2).
-- **In-process multi-corner STA**: all PVT/RC corners over one compiled timing
-  graph (README §Why build this, item 1). The plan has no step for it.
 - **Structured JSON timing diagnostics from the engine**: slack histograms
   and critical-path breakdowns (README §Why build this, item 3). The
   per-net guidance a timing-driven flow needs is there (#148):

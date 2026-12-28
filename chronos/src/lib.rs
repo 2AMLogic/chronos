@@ -16,7 +16,11 @@
 //! with `set_false_path`, `set_multicycle_path`, `set_max_delay` and
 //! `set_min_delay` timing exceptions. The
 //! analysis matches the five fixtures without parasitics (`inv_chain`,
-//! `comb_mux_adder`, `reg_to_reg`, `async_reset`, `false_reconverge`).
+//! `comb_mux_adder`, `reg_to_reg`, `async_reset`, `false_reconverge`), and
+//! [`sta::analyze_corners`] times one netlist at several corners, each with
+//! a library and a SPEF file of its own, over one timing graph built once,
+//! with a merged view of the least slack and the winning corner per
+//! endpoint and kind of check.
 //! With a SPEF file it takes the net load and, by default, the Elmore wire
 //! delay from the extracted RC trees and matches the hand derivation of a
 //! sixth fixture, `rc_pipeline`, where a transition does not degrade along a

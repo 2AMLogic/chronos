@@ -29,7 +29,14 @@ between the thresholds of the library and those of the wire; a third meets the
 two moments with the ramp of the driver.
 The analysis returns the delay of every cell arc and wire and the value of
 every check that an arrival reaches, and `chronos::sdf` writes them as an
-SDF 3.0 file for back-annotation.
+SDF 3.0 file for back-annotation. `chronos::sta::analyze_corners` times one
+netlist at several corners, each with a library and a SPEF file of its own,
+over one timing graph built once: each corner's analysis is a standalone
+one, and a merged view gives the least slack and the winning corner at every
+endpoint for each kind of check, setup, hold, recovery and removal apart. The
+six fixtures run at three corners, two derived by scaling the shared library
+([`fixtures/README.md` §Corners](fixtures/README.md#corners)), and the
+merged view of `async_reset` agrees with OpenSTA on all three.
 The Liberty model reads the slew thresholds and the slew derate of a library,
 and its leakage and internal power data.
 

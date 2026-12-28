@@ -131,3 +131,20 @@ for the max analysis and 0 - 20 = -20 ps for the min analysis.
 
 The worst negative slack is -106.2 ps and the total negative slack
 -106.2 - 90.05 = -196.25 ps, since two endpoints violate.
+
+## Corners
+
+Timed at the three corners of [`../README.md`](../README.md#corners) over one
+timing graph: `typical`, this library; and `slow` and `fast`,
+`../corners/chronos_test_stdcells.slow.lib` and `.fast.lib`, the delay and
+transition tables of this library at 125 % and 80 %, its constraint tables
+at 120 % and 80 % and its pin capacitances at 110 % and 90 %. The cells, pins
+and arcs are the same, so `chronos::sta::analyze_corners` builds the graph
+once and analyzes each corner with its own tables;
+`chronos-harness/tests/corners_sta.rs` compares each corner's analysis with a
+standalone run linked to the same library, every field by its bit pattern.
+
+Both outputs fail latest at `slow` and earliest at `fast`: the late path to
+`sum` has -140.5383 ps at `slow` against -106.2 ps at `typical` and -81.0689
+ps at `fast`, the one to `cout` -118.4184 ps, and the early paths 57.8143 ps
+and 59.6069 ps at `fast` against 65.8 ps and 68.7 ps.
