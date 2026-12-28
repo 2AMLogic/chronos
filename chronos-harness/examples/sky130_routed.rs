@@ -433,6 +433,18 @@ fn compare(args: &Args) -> Result<String, String> {
         }
     };
 
+    // Evidence that both engines annotated a wire. Without it the comparison
+    // is incomplete, and its statistics are still stated.
+    let evidence = oracle.as_ref().and_then(|oracle| {
+        let found = runs
+            .first()
+            .and_then(|run| common_wire(&netlist, run, &oracle.report));
+        if found.is_none() {
+            failures.push("no routed signal net with a nonzero wire delay in both engines".into());
+        }
+        found
+    });
+
     let mut text = String::new();
     if failures.is_empty() {
         text.push_str("**Comparison: complete.**\n\n");
@@ -481,9 +493,7 @@ fn compare(args: &Args) -> Result<String, String> {
         "OpenSTA warnings and errors: {}.\n",
         list(&oracle.diagnostics)
     );
-    if let Some(run) = runs.first() {
-        let evidence = common_wire(&netlist, run, &oracle.report)
-            .ok_or("no routed signal net with a nonzero wire delay in both engines")?;
+    if let Some(evidence) = evidence {
         let _ = writeln!(text, "Wire delay on a common net: {evidence}.\n");
     }
 
