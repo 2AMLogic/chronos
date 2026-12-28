@@ -51,7 +51,7 @@ and finds setup and hold times against the closing edge of the enable, judged
 by the captured level alone. The example includes an inverter, a NAND2, four
 D flip-flops, two D latches and a comparison of STA with a whole-chain
 simulation; the tests check the power tables against ideal-switch fixtures
-and read them back with OpenSTA. Latch power and power from a flip-flop’s
+and read them back with OpenSTA. Latch power and power from a flip-flop's
 data or asynchronous pin transitions remain future work.
 
 The `chronos macro-model` command writes a black-box Liberty timing model of a

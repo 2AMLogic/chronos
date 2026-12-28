@@ -31,8 +31,8 @@
 //! settled margin before the edge must capture, or characterization fails.
 //!
 //! The power comes from decks with the data stable. The leakage of every
-//! resting state, by the level of the clock and data pins and the stored
-//! bit, is read after an initializing capture and a long rest. The energy of
+//! resting state, by clock, data and reset pin levels and the stored bit,
+//! is read after an initializing capture and a long rest. The energy of
 //! each clock edge is the supply charge around it, less the leakage of the
 //! rest that follows it ([`internal_energy`]). Four decks per grid point
 //! measure the cell with every output loaded equally: two holds and two
@@ -927,7 +927,7 @@ pub(crate) fn characterize(
 struct Edges {
     hold: [f64; 2],
     ret: [f64; 2],
-    /// The total additional energy of a capture, shared by the outputs.
+    /// Each output's share of the additional energy of a capture.
     capture: [f64; 2],
 }
 

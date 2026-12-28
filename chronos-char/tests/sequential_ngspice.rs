@@ -1261,8 +1261,7 @@ fn mos_flip_flop_power_reads_back_and_a_cycle_matches_an_independent_deck() {
                         tables - independent
                     );
                     assert!(
-                        (tables - independent).abs()
-                            <= (if rising { 0.005 } else { 0.015 }) * independent.abs(),
+                        (tables - independent).abs() <= 0.005 * independent.abs(),
                         "{cell} cycle: tables {tables} vs independent {independent} fJ"
                     );
                 }
