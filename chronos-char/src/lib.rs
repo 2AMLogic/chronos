@@ -54,7 +54,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use chronos::liberty::{
-    parse, Cell, Group, Item, LibertyError, Library, SlewThresholds, TimingSense,
+    parse, Cell, Direction, Group, Item, LibertyError, Library, Pin, SlewThresholds, TimingSense,
 };
 use chronos::sta::Transition::{self, Fall, Rise};
 
@@ -1024,6 +1024,65 @@ fn groups<'a>(items: &'a [Item<'a>], name: &'static str) -> impl Iterator<Item =
         Item::Group(group) if group.name == name => Some(group),
         _ => None,
     })
+}
+
+/// Reject the raw cell constructs that the scalar writer cannot represent.
+/// `state` names the state group a sequential planner accepts.
+fn validate_cell(cell: &Cell, group: &Group, state: Option<&'static str>) -> Result<(), Error> {
+    // Some groups (e.g. statetable and bus) are absent from the typed
+    // model. Do not turn those into unconditional scalar timing arcs.
+    for item in &group.items {
+        if let Item::Group(child) = item {
+            if !matches!(child.name, "pin" | "pg_pin") && Some(child.name) != state {
+                return Err(Error::Invalid(format!(
+                    "unsupported {} group in {}",
+                    child.name, cell.name
+                )));
+            }
+        }
+    }
+    if groups(&group.items, "pin").any(|p| {
+        p.items
+            .iter()
+            .any(|item| matches!(item, Item::Attr(a) if a.name == "three_state"))
+    }) {
+        return Err(Error::Invalid(format!(
+            "three-state output in {}",
+            cell.name
+        )));
+    }
+    identifier(&cell.name)?;
+    // The writer emits no `pg_pin` groups, so a function of the supply pins
+    // would name pins the library does not declare.
+    let mut states = state
+        .into_iter()
+        .flat_map(|name| groups(&group.items, name));
+    if states.any(|g| {
+        g.items
+            .iter()
+            .any(|item| matches!(item, Item::Attr(a) if a.name == "power_down_function"))
+    }) {
+        return Err(Error::Invalid(format!(
+            "unsupported power_down_function in {}",
+            cell.name
+        )));
+    }
+    Ok(())
+}
+
+/// The input pin names and the output pins of a cell, in declaration order.
+fn partition_pins(cell: &Cell) -> Result<(Vec<&str>, Vec<&Pin>), Error> {
+    let mut inputs = Vec::new();
+    let mut outputs = Vec::new();
+    for pin in &cell.pins {
+        identifier(&pin.name)?;
+        match pin.direction {
+            Direction::Input => inputs.push(pin.name.as_str()),
+            Direction::Output => outputs.push(pin),
+            _ => return Err(Error::Invalid(format!("unsupported pin {}", pin.name))),
+        }
+    }
+    Ok((inputs, outputs))
 }
 
 struct Job<'a> {
