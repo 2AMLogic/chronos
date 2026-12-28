@@ -13,7 +13,7 @@ use chronos::sta::Transition::{self, Fall, Rise};
 use chronos_char::search;
 use chronos_char::{
     characterize, characterize_with_report, Capture, Check, Corner, Error, Limits, Measurement,
-    Outcome, Reset, SetupHold, Simulator, Stimulus, Sweep,
+    Outcome, Reset, Rest, SetupHold, Simulator, Stimulus, Sweep,
 };
 use std::cell::{Cell as Count, RefCell};
 use std::collections::BTreeMap;
@@ -289,9 +289,44 @@ impl Fake {
     }
 }
 
+// The stand-in's clock energies in fJ: the active edge while the output
+// holds and the return edge, by stored bit, and a capture beyond the hold.
+const HOLD: [f64; 2] = [5.0, 8.0];
+const RETURN: [f64; 2] = [7.0, 18.0];
+const BEYOND: [f64; 2] = [4.0, 5.0];
+
+/// The output edge of a toggle whose data starts at `data_high`, seen on
+/// an output that inverts the state when `inverting`.
+fn captured(data_high: bool, inverting: bool) -> Transition {
+    if !data_high != inverting {
+        Rise
+    } else {
+        Fall
+    }
+}
+
 impl Simulator for Fake {
     fn simulate(&self, _: &Cell, _: Corner, _: &[Stimulus]) -> Result<Vec<Measurement>, Error> {
         panic!("a flip-flop has no combinational stimuli")
+    }
+
+    // The leakage of a resting state grows with its levels and bit.
+    fn resting(&self, cell: &Cell, corner: Corner, states: &[Rest<'_>]) -> Result<Vec<f64>, Error> {
+        assert_eq!(corner, SWEEP.corner);
+        let flop = Flop::get(&cell.name);
+        Ok(states
+            .iter()
+            .map(|r| {
+                let reset = r.reset.expect("the reset pin is driven");
+                assert_eq!((reset.0, reset.1), (flop.pin, flop.active_high));
+                assert_eq!((r.clock, r.data), ("CK", "D"));
+                assert_eq!(r.clock_edge == Rise, flop.rising);
+                1e-9 * (1.0
+                    + 2.0 * u8::from(r.clock_high) as f64
+                    + 3.0 * u8::from(r.data_high) as f64
+                    + 4.0 * u8::from(r.state_high) as f64)
+            })
+            .collect())
     }
 
     fn capture(
@@ -339,9 +374,52 @@ impl Simulator for Fake {
                     cell.name, c.output, c.clock_ramp_ps, c.data_ramp_ps, c.load_ff
                 );
                 let outcome = match (c.data_at_ps, reset) {
+                    // The reset inactive and the data at the stored bit
+                    // from the start: the output holds through the edge.
+                    // The clock energies follow the stand-in's rule, as in
+                    // the sequential tests, through the inactive pin.
+                    (None, Reset::Inactive { .. }) => {
+                        assert_eq!(c.output_edge, captured(!c.data_high, c.output == "QN"));
+                        Outcome {
+                            delay_ps: None,
+                            slew_ps: None,
+                            final_v: if c.output_edge == Rise { 1.0 } else { 0.0 },
+                            clock_charge_fc: 2.0 * c.clock_ramp_ps,
+                            data_charge_fc: 0.0,
+                            reset_charge_fc: 0.0,
+                            supply_fc: [HOLD[c.data_high as usize], RETURN[c.data_high as usize]],
+                            rest_ps: [0.0; 2],
+                        }
+                    }
+                    // The reset inactive and the data a settled margin
+                    // before the edge: the edge captures the other bit.
+                    (Some((_, None)), Reset::Inactive { .. }) => {
+                        assert_eq!(c.output_edge, captured(c.data_high, c.output == "QN"));
+                        Outcome {
+                            delay_ps: Some(settled_delay(
+                                c.clock_ramp_ps,
+                                c.data_ramp_ps,
+                                c.load_ff,
+                            )),
+                            slew_ps: Some(settled_delay(
+                                c.clock_ramp_ps,
+                                c.data_ramp_ps,
+                                c.load_ff,
+                            )),
+                            final_v: if c.output_edge == Rise { 1.0 } else { 0.0 },
+                            clock_charge_fc: 2.0 * c.clock_ramp_ps,
+                            data_charge_fc: -c.data_ramp_ps,
+                            reset_charge_fc: 0.0,
+                            supply_fc: [
+                                HOLD[c.data_high as usize],
+                                HOLD[c.data_high as usize] + BEYOND[c.data_high as usize],
+                            ],
+                            rest_ps: [0.0; 2],
+                        }
+                    }
                     // The reset inactive: the clock-to-output, setup and
                     // hold captures, as for a flip-flop without a reset.
-                    (Some(_), Reset::Inactive { .. }) => {
+                    (Some((_, Some(_))), Reset::Inactive { .. }) => {
                         let (first_at, second_at) = Self::transitions(c);
                         let first = endpoints(first_at, !c.data_high, c.data_ramp_ps);
                         let second = endpoints(second_at, c.data_high, c.data_ramp_ps);
@@ -364,6 +442,8 @@ impl Simulator for Fake {
                             clock_charge_fc: 2.0 * c.clock_ramp_ps,
                             data_charge_fc: -c.data_ramp_ps,
                             reset_charge_fc: 0.0,
+                            supply_fc: [0.0; 2],
+                            rest_ps: [0.0; 2],
                         }
                     }
                     // The reset asserted throughout, or until it releases:
@@ -417,6 +497,8 @@ impl Simulator for Fake {
                             reset_charge_fc: reset
                                 .release()
                                 .map_or(0.0, |(_, ramp_ps)| RESET_CHARGE * ramp_ps),
+                            supply_fc: [0.0; 2],
+                            rest_ps: [0.0; 2],
                         }
                     }
                     (Some(_), _) => panic!("data transitions in a reset trial: {c:?}"),
@@ -631,13 +713,13 @@ fn reset_tables_timing_types_and_run_report() {
         common::reset_checks(&lib, flop.cell, flop.pin, flop.rising, release);
     }
     // The runs reported per table point add up to the captures the stand-in
-    // saw, besides the settled captures of the clock-to-output grid.
-    let settled: usize = FLOPS.iter().map(|f| f.outputs).sum::<usize>()
-        * SWEEP.slews_ps.len()
-        * SWEEP.loads_ff.len()
-        * 2;
+    // saw, besides the settled captures of the clock-to-output grid and,
+    // per grid point, the two holds and the two toggles of each output.
+    let points = SWEEP.slews_ps.len() * SWEEP.loads_ff.len();
+    let settled: usize = FLOPS.iter().map(|f| f.outputs).sum::<usize>() * points * 2;
+    let power: usize = FLOPS.iter().map(|f| 2 + 2 * f.outputs).sum::<usize>() * points;
     assert_eq!(
-        report.searches.iter().map(|s| s.runs).sum::<usize>() + settled,
+        report.searches.iter().map(|s| s.runs).sum::<usize>() + settled + power,
         fake.calls.get()
     );
     // Per cell: setup and hold over two data edges, recovery and removal

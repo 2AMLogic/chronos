@@ -43,7 +43,9 @@ of every arc. For a cell with an `ff` group it also measures clock-to-output
 delay and finds setup and hold times by bisection, each capture judged by the
 captured level and a stated rise of the clock-to-output delay, and, for a
 flip-flop with an asynchronous clear or preset pin, recovery and removal
-times, judged by the captured level. For a cell with a `latch` group it
+times, judged by the captured level, and the leakage of every resting
+state and the energy of the clock edges of a flip-flop, in power groups
+conditional on the stored bit. For a cell with a `latch` group it
 measures data-to-output and enable-to-output delay against hand-written decks
 and finds setup and hold times against the closing edge of the enable, judged
 by the captured level alone. The example includes an inverter, a NAND2, four

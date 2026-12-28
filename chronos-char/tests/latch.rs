@@ -340,6 +340,8 @@ impl Fake {
             clock_charge_fc: 2.0 * c.clock_ramp_ps,
             data_charge_fc: -c.data_ramp_ps,
             reset_charge_fc: 0.0,
+            supply_fc: [0.0; 2],
+            rest_ps: [0.0; 2],
         }
     }
 }

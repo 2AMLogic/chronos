@@ -4,7 +4,8 @@
 //! stdin.
 
 use super::{
-    identifier, other, Capture, Corner, Error, Measurement, Outcome, Reset, Simulator, Stimulus,
+    identifier, other, Capture, Corner, Error, Measurement, Outcome, Reset, Rest, Simulator,
+    Stimulus,
 };
 use chronos::liberty::{Cell, Direction};
 use chronos::sta::Transition::{self, Fall, Rise};
@@ -32,6 +33,11 @@ pub struct Ngspice<'a> {
     pub step_ps: f64,
     /// Time to wait after the last ramp for the output to settle, in ps.
     pub settle_ps: f64,
+    /// Time a sequential cell rests before the supply current of its state
+    /// is read, in ps, beyond `settle_ps`. The current is averaged over
+    /// the latter half of it: the current a cell draws after an edge takes
+    /// long to settle to its resting value.
+    pub rest_ps: f64,
 }
 
 impl<'a> Ngspice<'a> {
@@ -40,6 +46,7 @@ impl<'a> Ngspice<'a> {
             source,
             step_ps: 0.1,
             settle_ps: 500.0,
+            rest_ps: 2000.0,
         }
     }
 
@@ -140,6 +147,117 @@ impl<'a> Ngspice<'a> {
         deck
     }
 
+    // One resting state of a sequential cell. The cell starts at its
+    // operating point and an initializing capture stores `state_high`, as in
+    // the capture decks. The clock then returns and, when the state rests
+    // at the active level, captures the same bit again, so that the stored
+    // bit is set wherever the clock rests. Last, the data takes its level:
+    // the cell holds the stored bit against it. After the settling time the
+    // cell rests `rest_ps`, and the supply current is averaged over the
+    // latter half of that rest, by which time the charge an edge left on the
+    // cell's nodes has returned to the supply.
+    fn resting_body(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        r: &Rest<'_>,
+        prefix: &str,
+    ) -> Result<String, Error> {
+        let volts = corner.voltage;
+        // No ramp starts before the one before it ends.
+        let spacing = self
+            .settle_ps
+            .max(r.clock_ramp_ps)
+            .max(if r.data_high == r.state_high {
+                0.0
+            } else {
+                r.data_ramp_ps
+            });
+        let (inactive, active) = if r.clock_edge == Rise {
+            (0.0, volts)
+        } else {
+            (volts, 0.0)
+        };
+        let level = |high| if high { volts } else { 0.0 };
+        let (data_from, data_to) = (level(r.state_high), level(r.data_high));
+        let init = LEAD_IN_PS + r.clock_ramp_ps / 2.0;
+        let returned = init + spacing;
+        let rest_active = r.clock_high;
+        let again = returned + spacing;
+        let mut edges = vec![(0.0, inactive)];
+        ramp(&mut edges, init, 0.5, inactive, active, r.clock_ramp_ps);
+        ramp(&mut edges, returned, 0.5, active, inactive, r.clock_ramp_ps);
+        if rest_active {
+            ramp(&mut edges, again, 0.5, inactive, active, r.clock_ramp_ps);
+        }
+        let steps = data_from != data_to;
+        let data_at = (if rest_active { again } else { returned }) + spacing;
+        let mut transitions = vec![(0.0, data_from)];
+        if steps {
+            ramp(
+                &mut transitions,
+                data_at,
+                0.5,
+                data_from,
+                data_to,
+                r.data_ramp_ps,
+            );
+        }
+        let last = if steps {
+            data_at + r.data_ramp_ps / 2.0
+        } else if rest_active {
+            again + r.clock_ramp_ps / 2.0
+        } else {
+            returned + r.clock_ramp_ps / 2.0
+        };
+        let until = last + self.settle_ps + self.rest_ps;
+        let mut step = self.step_ps.min(r.clock_ramp_ps / 100.0);
+        if steps {
+            step = step.min(r.data_ramp_ps / 100.0);
+        }
+        let supply = format!("{prefix}supply");
+        let clock = format!("{prefix}ck");
+        let data = format!("{prefix}d");
+        let reset = format!("{prefix}rst");
+        let mut deck = format!(
+            "chronos resting-state characterization\n{}\n.temp {}\nV{prefix}dd {supply} 0 {volts}\n",
+            self.source, corner.temperature
+        );
+        writeln!(
+            deck,
+            "V{clock} {clock} 0 PWL({})\nV{data} {data} 0 PWL({})",
+            pwl(&clock, &edges)?,
+            pwl(&data, &transitions)?
+        )
+        .unwrap();
+        if let Some((_, active_high)) = r.reset {
+            let inactive = if active_high { 0.0 } else { volts };
+            writeln!(deck, "V{reset} {reset} 0 {inactive}").unwrap();
+        }
+        write!(deck, "X{prefix}cell").unwrap();
+        for (j, pin) in cell.pins.iter().enumerate() {
+            if pin.name == r.clock {
+                write!(deck, " {clock}").unwrap();
+            } else if pin.name == r.data {
+                write!(deck, " {data}").unwrap();
+            } else if r.reset.is_some_and(|(name, _)| name == pin.name) {
+                write!(deck, " {reset}").unwrap();
+            } else if pin.direction == Direction::Output {
+                write!(deck, " {prefix}unused{j}").unwrap();
+            } else {
+                deck.push_str(" 0");
+            }
+        }
+        writeln!(deck, " {supply} 0 {}", cell.name).unwrap();
+        writeln!(
+            deck,
+            ".meas tran resting AVG i(V{prefix}dd) FROM={}p TO={until}p\n.tran {step}p {until}p 0 {step}p",
+            until - self.rest_ps / 2.0
+        )
+        .unwrap();
+        Ok(deck)
+    }
+
     fn capture_body(
         &self,
         cell: &Cell,
@@ -166,15 +284,7 @@ impl<'a> Ngspice<'a> {
         } else {
             (volts, 0.0)
         };
-        // The fraction of a ramp before its crossing: the input threshold on
-        // a rise, its complement on a fall.
-        let lead = |edge: Transition| {
-            if edge == Rise {
-                c.rise_v / volts
-            } else {
-                1.0 - c.fall_v / volts
-            }
-        };
+        let lead = |edge: Transition| lead(edge, c.rise_v, c.fall_v, volts);
         let supply = format!("{prefix}supply");
         let clock = format!("{prefix}ck");
         let data = format!("{prefix}d");
@@ -328,6 +438,18 @@ impl<'a> Ngspice<'a> {
                 .unwrap();
             }
         }
+        // The supply charge around the two clock edges whose energy a table
+        // holds, over the windows `supply_windows` states.
+        let supply = supply_windows(c, volts, end);
+        for (key, window) in [("e_ret", supply.returned), ("e_ck", Some(supply.measured))] {
+            if let Some((from, to)) = window {
+                writeln!(
+                    deck,
+                    ".meas tran {key} INTEG i(V{prefix}dd) FROM={from}p TO={to}p"
+                )
+                .unwrap();
+            }
+        }
         // The last solver point can fall just short of the stop time.
         writeln!(deck, ".meas tran final FIND v({output}) AT={}p", end - step).unwrap();
         writeln!(deck, ".tran {step}p {end}p 0 {step}p").unwrap();
@@ -339,6 +461,8 @@ impl<'a> Ngspice<'a> {
             || self.step_ps <= 0.0
             || !self.settle_ps.is_finite()
             || self.settle_ps <= 0.0
+            || !self.rest_ps.is_finite()
+            || self.rest_ps <= 0.0
         {
             return Err(Error::Invalid(
                 "ngspice transient step or settling time".into(),
@@ -356,6 +480,59 @@ impl<'a> Ngspice<'a> {
         let output = run(&probe).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
         let log = simulator_log(&output)?;
         unused_prefix(&log)
+    }
+}
+
+/// The fraction of a ramp before its crossing: the input threshold on a
+/// rise, its complement on a fall.
+fn lead(edge: Transition, rise_v: f64, fall_v: f64, volts: f64) -> f64 {
+    if edge == Rise {
+        rise_v / volts
+    } else {
+        1.0 - fall_v / volts
+    }
+}
+
+/// The supply windows of a capture, in ps, around the inactive edge that
+/// returns the clock and around the measured edge, with the rests that end
+/// them. A window runs from the start of its edge's ramp to the start of the
+/// ramp that follows it, or to `end` for the measured edge; its rest runs
+/// from the end of the ramp to the end of the window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SupplyWindows {
+    /// `None` when another ramp has started before the return ramp does.
+    returned: Option<(f64, f64)>,
+    returned_rest: f64,
+    measured: (f64, f64),
+    measured_rest: f64,
+}
+
+fn supply_windows(c: &Capture<'_>, volts: f64, end: f64) -> SupplyWindows {
+    let [_, returned, measured] = c.clock_at_ps;
+    let lead = |edge: Transition| lead(edge, c.rise_v, c.fall_v, volts);
+    let returned_from = returned - lead(other(c.clock_edge)) * c.clock_ramp_ps;
+    let measured_from = measured - lead(c.clock_edge) * c.clock_ramp_ps;
+    let next = c
+        .data_at_ps
+        .map(|(first_at, _)| {
+            first_at - lead(if c.data_high { Fall } else { Rise }) * c.data_ramp_ps
+        })
+        .into_iter()
+        .chain(c.reset.and_then(|r| {
+            let (at, ramp_ps) = r.release()?;
+            let (_, active_high) = r.pin();
+            Some(at - lead(if active_high { Fall } else { Rise }) * ramp_ps)
+        }))
+        .chain([measured_from])
+        .filter(|&at| at > returned_from)
+        .map(|at| at.min(end))
+        .min_by(f64::total_cmp);
+    let returned_end = returned + (1.0 - lead(other(c.clock_edge))) * c.clock_ramp_ps;
+    SupplyWindows {
+        returned: next.map(|next| (returned_from, next)),
+        returned_rest: next.map_or(0.0, |next| next - returned_end),
+        measured: (measured_from, end),
+        measured_rest: end - (measured + (1.0 - lead(c.clock_edge)) * c.clock_ramp_ps),
     }
 }
 
@@ -513,6 +690,11 @@ impl Simulator for Ngspice<'_> {
                     )
                 };
                 let (lo, hi) = (interval("lo"), interval("hi"));
+                let supply = supply_windows(c, corner.voltage, c.horizon_ps + self.settle_ps);
+                let (return_fc, return_rest) = match supply.returned {
+                    Some(_) => (read("e_ret")?, supply.returned_rest),
+                    None => (0.0, 0.0),
+                };
                 Ok(Outcome {
                     delay_ps: interval("delay"),
                     slew_ps: lo.zip(hi).map(|(lo, hi)| (hi - lo).abs()),
@@ -520,7 +702,38 @@ impl Simulator for Ngspice<'_> {
                     clock_charge_fc: read("q_ck")? * 1e15,
                     data_charge_fc: charge("q_d", c.data_at_ps.is_some())?,
                     reset_charge_fc: charge("q_r", c.reset.is_some_and(|r| r.release().is_some()))?,
+                    // The supply current is negative while the source delivers.
+                    supply_fc: [-return_fc * 1e15, -read("e_ck")? * 1e15],
+                    rest_ps: [return_rest, supply.measured_rest],
                 })
+            })
+            .collect()
+    }
+
+    fn resting(&self, cell: &Cell, corner: Corner, states: &[Rest<'_>]) -> Result<Vec<f64>, Error> {
+        identifier(&cell.name)?;
+        self.check()?;
+        let Some(first) = states.first() else {
+            return Ok(Vec::new());
+        };
+        let prefix = self.testbench_prefix(self.resting_body(cell, corner, first, "probe_")?)?;
+        states
+            .iter()
+            .map(|r| {
+                let mut deck = self.resting_body(cell, corner, r, &prefix)?;
+                deck.push_str(".end\n");
+                let output = run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
+                let log = simulator_log(&output)?;
+                measurement(&log, "resting").map_or_else(
+                    || {
+                        Err(Error::Measurement(format!(
+                            "{} {r:?}: missing or invalid resting current",
+                            cell.name
+                        )))
+                    },
+                    // The supply current is negative while the source delivers.
+                    |amperes| Ok(-amperes),
+                )
             })
             .collect()
     }
