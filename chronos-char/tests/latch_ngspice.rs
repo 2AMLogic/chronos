@@ -7,16 +7,24 @@
 //! and removal margin is confirmed by separate decks at one resolution on
 //! either side of it, by the level alone; each assertion delay and
 //! transition against a deck of its own. A latch whose enable gates nothing
-//! is refused with the typed error.
+//! is refused with the typed error. The power of the latches is read back
+//! against a recording of every deck, each written value against the rule
+//! applied to that recording, a full enable cycle against a hand-written
+//! deck of its own, and `report_power` of OpenSTA against the tables.
 
 mod common;
 
-use chronos::liberty::{parse, Library, Table, TimingArc, TimingSense, TimingType};
+use chronos::liberty::{
+    parse, Cell, Expr, InternalPower, Library, PowerTable, Table, TimingArc, TimingSense,
+    TimingType,
+};
 use chronos::sta::Transition::{self, Fall, Rise};
 use chronos_char::{
-    characterize_with_report, Assertion, Check, Corner, Error, Limits, Ngspice, SetupHold,
-    Simulator, Sweep,
+    characterize_with_report, Assertion, Capture, Check, Corner, Error, Limits, Measurement,
+    Ngspice, Outcome, Rest, SetupHold, Simulator, Stimulus, Sweep,
 };
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 const SKELETON: &str = include_str!("data/latch.lib");
@@ -975,6 +983,135 @@ fn mos_latches_with_reset_pins() {
             }
         }
     }
+    // The power of the reset latches: nine leakage groups for LATHR and
+    // fifteen for LATLRP, each realizable state of the enable, the data,
+    // the pins and the bit selecting exactly one, and an open latch whose
+    // data fights an asserted pin or differs from its bit selecting none.
+    // The enable states its energies only with every pin inactive, and
+    // each output has a group related to the data and one related to the
+    // enable.
+    for latch in &RESET_LATCHES {
+        let cell = lib.cell(latch.cell).unwrap();
+        let open = latch.opening == Rise;
+        let count = 6 + 3 * latch.pins.len() + 3 * usize::from(latch.pins.len() == 2);
+        assert_eq!(cell.leakage_power.len(), count, "{}", latch.cell);
+        let mut largest = 0.0_f64;
+        for e in [false, true] {
+            for d in [false, true] {
+                for levels in 0..1 << latch.pins.len() {
+                    for iq in [false, true] {
+                        // Bit i of `levels` is pin i high.
+                        let level = |i: usize| levels & (1 << i) != 0;
+                        let asserted = |i: usize| level(i) == (latch.pins[i].1 > 0.0);
+                        // A pin alone forces its reset state, and both the
+                        // first variable's level, H in this skeleton.
+                        let forced = if latch.pins.len() == 2 && asserted(0) && asserted(1) {
+                            Some(true)
+                        } else {
+                            (0..latch.pins.len())
+                                .filter(|&i| asserted(i))
+                                .map(|i| latch.pins[i].2)
+                                .reduce(|a, b| a == b)
+                        };
+                        let unrealizable = (e == open && d != iq)
+                            || forced.is_some_and(|f| iq != f || (e == open && d != f));
+                        let selected: Vec<_> = cell
+                            .leakage_power
+                            .iter()
+                            .filter(|g| {
+                                Expr::parse(g.when.as_deref().unwrap()).unwrap().eval(
+                                    &|name: &str| {
+                                        Some(match name {
+                                            "E" => e,
+                                            "D" => d,
+                                            "IQ" => iq,
+                                            other => level(
+                                                latch
+                                                    .pins
+                                                    .iter()
+                                                    .position(|pin| pin.0 == other)
+                                                    .unwrap_or_else(|| {
+                                                        panic!("unexpected {other}")
+                                                    }),
+                                            ),
+                                        })
+                                    },
+                                )
+                            })
+                            .collect();
+                        if unrealizable {
+                            assert!(
+                                selected.is_empty(),
+                                "unrealizable {} E={e} D={d} levels={levels} IQ={iq}",
+                                latch.cell
+                            );
+                        } else {
+                            assert_eq!(
+                                selected.len(),
+                                1,
+                                "{} E={e} D={d} levels={levels} IQ={iq}",
+                                latch.cell
+                            );
+                            // With both pins asserted the preset of
+                            // LATLRP fights the inverter of its loop, a
+                            // direct path from the supply; the other states
+                            // leak through gmin alone.
+                            assert!(selected[0].value.is_finite() && selected[0].value > 0.0);
+                            eprintln!(
+                                "{} {}: {:.6e} W",
+                                latch.cell,
+                                selected[0].when.as_deref().unwrap(),
+                                selected[0].value
+                            );
+                            largest = largest.max(selected[0].value);
+                        }
+                    }
+                }
+            }
+        }
+        assert!((cell.cell_leakage_power.unwrap() - largest).abs() <= 1e-12 * largest);
+        let inactive: Vec<String> = latch
+            .inactive
+            .iter()
+            .map(|(name, level)| {
+                if *level > 0.0 {
+                    (*name).to_owned()
+                } else {
+                    format!("!{name}")
+                }
+            })
+            .collect();
+        let enable = &cell.pin("E").unwrap().internal_power;
+        let whens: Vec<_> = enable.iter().map(|g| g.when.clone().unwrap()).collect();
+        assert_eq!(whens.len(), 2, "{}", latch.cell);
+        for (g, stored) in enable.iter().zip(["!IQ", "IQ"]) {
+            assert_eq!(g.related_pin.as_deref(), Some("E"));
+            let expected: Vec<String> = inactive
+                .iter()
+                .cloned()
+                .chain([stored.to_owned()])
+                .collect();
+            assert_eq!(
+                g.when.as_deref(),
+                Some(expected.join("&").as_str()),
+                "{}",
+                latch.cell
+            );
+            assert!(g.rise_power.is_some() && g.fall_power.is_some());
+        }
+        for (output, _) in latch.outputs {
+            let groups = &cell.pin(output).unwrap().internal_power;
+            let related: Vec<_> = groups
+                .iter()
+                .map(|g| g.related_pin.as_deref().unwrap())
+                .collect();
+            assert_eq!(related, ["D", "E"], "{}/{output}", latch.cell);
+            assert!(groups.iter().all(|g| g.when.is_none()));
+            assert!(groups
+                .iter()
+                .all(|g| g.rise_power.is_some() && g.fall_power.is_some()));
+        }
+    }
     // Every table point reports its runs, and its margin is the one
     // written: setup and hold over two data edges and, per pin, recovery
     // and removal over its one release edge.
@@ -1101,5 +1238,809 @@ fn simultaneous_controls_must_dominate_while_the_latch_is_open() {
         matches!(&err, Error::ResetLevels { cell, clear, preset, output, edge: Rise, reading }
             if cell == "LATLRP" && clear == "RN" && preset == "P" && output == "Q" && reading.abs() <= 0.06),
         "{err}"
+    );
+}
+
+// The power of the latches. Record what every data-to-output reading,
+// power deck and resting state read, to check each written value against
+// the arithmetic of the rule independently of the writer.
+
+/// One reading of the data-to-output sweep of an output.
+#[derive(Clone, Debug)]
+struct ThroughReading {
+    cell: String,
+    output: String,
+    slew_ps: f64,
+    load_ff: f64,
+    input_edge: Transition,
+    supply_fc: f64,
+    rest_ps: [f64; 2],
+}
+
+/// One hold or step deck of an output at a grid point.
+#[derive(Clone, Debug)]
+struct EdgeDeck {
+    cell: String,
+    /// Whether the data steps to the other bit; a hold's sits at its bit.
+    step: bool,
+    slew_ps: f64,
+    load_ff: f64,
+    /// The stored bit before the measured opening edge.
+    stored: bool,
+    supply_fc: [f64; 2],
+    rest_ps: [f64; 2],
+}
+
+#[derive(Clone, Debug)]
+struct Resting {
+    cell: String,
+    enable_high: bool,
+    data_high: bool,
+    state_high: bool,
+    amperes: f64,
+}
+
+struct PowerRecorded<'a> {
+    backend: Ngspice<'a>,
+    through: RefCell<Vec<ThroughReading>>,
+    decks: RefCell<Vec<EdgeDeck>>,
+    resting: RefCell<Vec<Resting>>,
+}
+
+impl Simulator for PowerRecorded<'_> {
+    fn validate_cells(&self, cells: &[Cell]) -> Result<(), Error> {
+        self.backend.validate_cells(cells)
+    }
+
+    fn simulate(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        points: &[Stimulus<'_>],
+    ) -> Result<Vec<Measurement>, Error> {
+        let values = self.backend.simulate(cell, corner, points)?;
+        let mut through = self.through.borrow_mut();
+        for (p, value) in points.iter().zip(&values) {
+            through.push(ThroughReading {
+                cell: cell.name.clone(),
+                output: p.output.to_owned(),
+                // The skeleton states 10-90 % slews without a derate.
+                slew_ps: p.ramp_ps * 0.8,
+                load_ff: p.load_ff,
+                input_edge: p.input_edge,
+                supply_fc: value.supply_fc,
+                rest_ps: value.rest_ps,
+            });
+        }
+        Ok(values)
+    }
+
+    fn resting(&self, cell: &Cell, corner: Corner, states: &[Rest<'_>]) -> Result<Vec<f64>, Error> {
+        let amperes = self.backend.resting(cell, corner, states)?;
+        let mut resting = self.resting.borrow_mut();
+        for (r, a) in states.iter().zip(&amperes) {
+            resting.push(Resting {
+                cell: cell.name.clone(),
+                enable_high: r.clock_high,
+                data_high: r.data_high,
+                state_high: r.state_high,
+                amperes: *a,
+            });
+        }
+        Ok(amperes)
+    }
+
+    fn capture(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        captures: &[Capture<'_>],
+    ) -> Result<Vec<Outcome>, Error> {
+        let outcomes = self.backend.capture(cell, corner, captures)?;
+        for (c, o) in captures.iter().zip(&outcomes) {
+            if !c.load_all_outputs {
+                continue;
+            }
+            let step = matches!(c.data_at_ps, Some((_, None)));
+            assert!(step || c.data_at_ps.is_none(), "{c:?}");
+            self.decks.borrow_mut().push(EdgeDeck {
+                cell: cell.name.clone(),
+                step,
+                slew_ps: c.clock_ramp_ps * 0.8,
+                load_ff: c.load_ff,
+                stored: c.data_high,
+                supply_fc: o.supply_fc,
+                rest_ps: o.rest_ps,
+            });
+        }
+        Ok(outcomes)
+    }
+
+    fn assert(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        assertions: &[Assertion<'_>],
+    ) -> Result<Vec<Outcome>, Error> {
+        self.backend.assert(cell, corner, assertions)
+    }
+}
+
+impl PowerRecorded<'_> {
+    /// The one hold or step deck of `cell` from the stored bit `stored` at
+    /// a grid point.
+    fn deck(&self, cell: &str, step: bool, stored: bool, slew_ps: f64, load_ff: f64) -> EdgeDeck {
+        let decks = self.decks.borrow();
+        let found: Vec<_> = decks
+            .iter()
+            .filter(|d| {
+                d.cell == cell
+                    && d.step == step
+                    && d.stored == stored
+                    && d.slew_ps == slew_ps
+                    && d.load_ff == load_ff
+            })
+            .cloned()
+            .collect();
+        assert_eq!(found.len(), 1, "one deck of {cell} in {:?}", decks);
+        found[0].clone()
+    }
+
+    /// The current of a resting state of `cell` with the pins inactive, in
+    /// amperes.
+    fn amperes(&self, cell: &str, enable_high: bool, data_high: bool, state_high: bool) -> f64 {
+        let resting = self.resting.borrow();
+        let found: Vec<_> = resting
+            .iter()
+            .filter(|r| {
+                r.cell == cell
+                    && r.enable_high == enable_high
+                    && r.data_high == data_high
+                    && r.state_high == state_high
+            })
+            .map(|r| r.amperes)
+            .collect();
+        assert_eq!(found.len(), 1, "one resting state of {cell}");
+        found[0]
+    }
+
+    /// The energy of an edge by the rule the README states, in fJ: the
+    /// supply charge times the supply, less the leakage of the physical
+    /// state over the rest after the edge, less C·V² for each loaded output
+    /// that rises. `opening` selects the measured opening edge, or the
+    /// closing edge before it; `rising` is the number of outputs that rise.
+    fn energy(&self, deck: &EdgeDeck, opening: bool, rising: usize) -> f64 {
+        let volts = SWEEP.corner.voltage;
+        let rises = LATCHES
+            .iter()
+            .find(|l| l.cell == deck.cell)
+            .unwrap()
+            .opening
+            == Rise;
+        let (enable_high, bit) = if opening {
+            (rises, if deck.step { !deck.stored } else { deck.stored })
+        } else {
+            (!rises, deck.stored)
+        };
+        let amperes = self.amperes(&deck.cell, enable_high, bit, bit);
+        let index = usize::from(opening);
+        deck.supply_fc[index] * volts
+            - 1000.0 * volts * amperes * deck.rest_ps[index]
+            - rising as f64 * deck.load_ff * volts * volts
+    }
+}
+
+/// The energy of an `internal_power` group of a pin related to `related`,
+/// selected by its condition, `None` for the group without one.
+fn group<'a>(
+    lib: &'a Library,
+    cell: &str,
+    pin: &str,
+    related: &str,
+    when: Option<&str>,
+) -> &'a InternalPower {
+    let found: Vec<_> = lib
+        .cell(cell)
+        .unwrap()
+        .pin(pin)
+        .unwrap()
+        .internal_power
+        .iter()
+        .filter(|g| g.related_pin.as_deref() == Some(related) && g.when.as_deref() == when)
+        .collect();
+    assert_eq!(
+        found.len(),
+        1,
+        "one group of {cell}/{pin} related to {related} with when {when:?}"
+    );
+    found[0]
+}
+
+fn energy(table: &Option<PowerTable>, slew: f64, load: f64) -> f64 {
+    table.as_ref().expect("a power table").eval(slew, load)
+}
+
+/// A hand-written enable cycle of a latch holding its stored bit, on its
+/// own timeline: the enable opens the latch at 100 ps to the stored bit,
+/// closes it at 1000 ps, opens it again at 1000 ps plus the first rest and
+/// a ramp, and closes it once more after the second rest and a ramp, with
+/// every output loaded. It measures the supply charge over the closing
+/// window, from the start of the closing ramp to the start of the next,
+/// and over the opening window likewise.
+fn hold_cycle_deck(
+    latch: &Latch,
+    instance: &str,
+    loads: &str,
+    stored: bool,
+    slew: f64,
+    load_ff: f64,
+    rests: [f64; 2],
+) -> String {
+    let (closed, open) = levels(latch);
+    let ramp_ps = ramp(slew);
+    let q = if stored { 1.2 } else { 0.0 };
+    let first_close = 1000.0;
+    let reopen = first_close + ramp_ps + rests[0];
+    let close_again = reopen + ramp_ps + rests[1];
+    let edge = |at: f64, from: f64, to: f64| {
+        format!(
+            "{}p {} {}p {}",
+            at - ramp_ps / 2.0,
+            from,
+            at + ramp_ps / 2.0,
+            to
+        )
+    };
+    let step = STEP.min(ramp_ps / 100.0);
+    format!(
+        "\
+* hand-written hold cycle: {cell}, stored {stored}, {slew} ps, {load_ff} fF
+.include models.sp
+.include latch.sp
+.temp 25
+.options reltol=1e-5
+Vdd v 0 1.2
+Ve e 0 PWL(0 {closed} {} {} {} {})
+Vd d 0 {q}
+{instance}
+{loads}
+.meas tran closing INTEG i(Vdd) FROM={}p TO={}p
+.meas tran opening INTEG i(Vdd) FROM={}p TO={}p
+.tran {step}p {}p 0 {step}p
+.end
+",
+        edge(100.0, closed, open),
+        edge(first_close, open, closed),
+        edge(reopen, closed, open),
+        edge(close_again, open, closed),
+        first_close - ramp_ps / 2.0,
+        reopen - ramp_ps / 2.0,
+        reopen - ramp_ps / 2.0,
+        close_again - ramp_ps / 2.0,
+        close_again + ramp_ps / 2.0 + SETTLE,
+        cell = latch.cell,
+    )
+}
+
+/// Run a hand-written cycle deck and return its supply charges over the
+/// closing and the opening window, in fC, positive when consumed.
+fn cycle_charge(deck: &str) -> [f64; 2] {
+    let log = common::ngspice::run(deck);
+    ["closing", "opening"].map(|name| {
+        let reading = log.lines().find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key.trim() == name).then(|| {
+                value
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse::<f64>()
+                    .unwrap()
+            })
+        });
+        // The supply current is negative while the source delivers.
+        -reading.expect("the supply integral") * 1e15
+    })
+}
+
+#[test]
+fn ngspice_rejects_a_latch_resting_open_against_its_data_or_a_pin() {
+    let lib = Library::from_ast(&parse(RESET_SKELETON).unwrap()).unwrap();
+    let cell = lib.cell("LATLRP").unwrap();
+    let backend = Ngspice::new("");
+    // LATLRP opens while E is low: the preset forces IQ high, the clear
+    // low and both together high.
+    let state = Rest {
+        clock: "E",
+        clock_edge: Fall,
+        data: "D",
+        clock_high: false,
+        data_high: true,
+        state_high: true,
+        clock_ramp_ps: 10.0,
+        data_ramp_ps: 10.0,
+        resets: vec![("RN", true), ("P", true)],
+    };
+    for (rest, culprit) in [
+        // Open with the data against the bit.
+        (
+            Rest {
+                data_high: false,
+                ..state.clone()
+            },
+            "stores its data",
+        ),
+        // Open with the clear alone against the bit.
+        (
+            Rest {
+                resets: vec![("RN", false), ("P", false)],
+                ..state.clone()
+            },
+            "RN",
+        ),
+        // Open with the preset alone against a low bit.
+        (
+            Rest {
+                state_high: false,
+                data_high: false,
+                resets: vec![("RN", true), ("P", true)],
+                ..state.clone()
+            },
+            "P",
+        ),
+        // Open with both asserted at a bit the group does not state.
+        (
+            Rest {
+                state_high: false,
+                data_high: false,
+                resets: vec![("RN", false), ("P", true)],
+                ..state.clone()
+            },
+            "IQ",
+        ),
+    ] {
+        let err = backend
+            .resting(cell, SWEEP.corner, &[state.clone(), rest])
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Invalid(detail) if detail.contains("LATLRP") && detail.contains(culprit)),
+            "{err}"
+        );
+    }
+}
+
+// The power of LATH and LATL: six leakage groups each, the enable groups of
+// both edges for each stored bit, the share of an opening edge that
+// changes each output, and the data through the open latch; each table
+// entry the rule applied to the recorded decks; a holding cycle against a
+// hand-written deck of its own; the load of a rising output deducted once;
+// and OpenSTA's report_power within tolerance of the tables. Reproduce
+// with ngspice on `PATH`, from the workspace root:
+//
+// ```sh
+// cargo test -p chronos-char --test latch_ngspice mos_latch_power_reads_back -- --nocapture
+// ```
+#[test]
+fn mos_latch_power_reads_back_and_a_cycle_matches_an_independent_deck() {
+    if !common::ngspice::installed("latch characterization") {
+        return;
+    }
+    let started = Instant::now();
+    let recorded = PowerRecorded {
+        backend: simulator(SOURCE),
+        through: RefCell::default(),
+        decks: RefCell::default(),
+        resting: RefCell::default(),
+    };
+    let text = characterize_with_report(SKELETON, &SWEEP, &recorded)
+        .unwrap()
+        .0;
+    eprintln!(
+        "characterized LATH and LATL with power in {:.1} s",
+        started.elapsed().as_secs_f64()
+    );
+    let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
+    let volts = SWEEP.corner.voltage;
+    let close = |found: f64, expected: f64, what: String| {
+        assert!(
+            (found - expected).abs() < 1e-9,
+            "{what}: {found} vs {expected} fJ"
+        );
+    };
+
+    // Six resting states per cell, each selected by exactly one condition
+    // and holding the recorded current times the supply; an open latch
+    // with the bit unequal to its data selects none. The MOS cells leak
+    // through gmin alone: picowatts.
+    let mut amperes = BTreeMap::new();
+    for latch in &LATCHES {
+        let pins = lib.cell(latch.cell).unwrap();
+        assert_eq!(pins.leakage_power.len(), 6);
+        let open = latch.opening == Rise;
+        let mut largest = 0.0_f64;
+        for e in [false, true] {
+            for d in [false, true] {
+                for iq in [false, true] {
+                    let selected: Vec<_> = pins
+                        .leakage_power
+                        .iter()
+                        .filter(|g| {
+                            Expr::parse(g.when.as_deref().unwrap())
+                                .unwrap()
+                                .eval(&|name: &str| {
+                                    Some(match name {
+                                        "E" => e,
+                                        "D" => d,
+                                        "IQ" => iq,
+                                        other => panic!("unexpected {other}"),
+                                    })
+                                })
+                        })
+                        .collect();
+                    if e == open && d != iq {
+                        assert!(selected.is_empty(), "{:?} E={e} D={d} IQ={iq}", latch.cell);
+                        continue;
+                    }
+                    let current = recorded.amperes(latch.cell, e, d, iq);
+                    assert_eq!(selected.len(), 1, "{} E={e} D={d} IQ={iq}", latch.cell);
+                    assert!(
+                        (selected[0].value - current * volts).abs()
+                            <= 1e-12 * (current * volts).abs(),
+                        "{} E={e} D={d} IQ={iq}: {} vs {}",
+                        latch.cell,
+                        selected[0].value,
+                        current * volts
+                    );
+                    assert!(
+                        (1e-13..1e-10).contains(&(current * volts)),
+                        "{}: {} W",
+                        latch.cell,
+                        current * volts
+                    );
+                    amperes.insert((latch.cell, e, d, iq), current);
+                    largest = largest.max(current * volts);
+                }
+            }
+        }
+        assert!((pins.cell_leakage_power.unwrap() - largest).abs() <= 1e-12 * largest);
+    }
+
+    // Every table entry is the rule applied to the recorded decks: each
+    // enable edge while holding, each output's share of the opening edge
+    // that changes it, and the data through the open latch.
+    for latch in &LATCHES {
+        let open = latch.opening == Rise;
+        for &slew in SWEEP.slews_ps {
+            for &load in SWEEP.loads_ff {
+                for stored in [false, true] {
+                    let when = if stored { "IQ" } else { "!IQ" };
+                    let hold = recorded.deck(latch.cell, false, stored, slew, load);
+                    let opened = recorded.energy(&hold, true, 0);
+                    let shut = recorded.energy(&hold, false, 0);
+                    let g = group(&lib, latch.cell, "E", "E", Some(when));
+                    let (rise, fall) = if open { (opened, shut) } else { (shut, opened) };
+                    close(
+                        energy(&g.rise_power, slew, load),
+                        rise,
+                        format!("{}/E {when} rise", latch.cell),
+                    );
+                    close(
+                        energy(&g.fall_power, slew, load),
+                        fall,
+                        format!("{}/E {when} fall", latch.cell),
+                    );
+
+                    let step = recorded.deck(latch.cell, true, stored, slew, load);
+                    // An output rises when the new bit differs from its
+                    // inversion of the state.
+                    let rising = |inverting: bool| !stored != inverting;
+                    let rises = latch
+                        .outputs
+                        .iter()
+                        .filter(|(_, inverting, _)| rising(*inverting))
+                        .count();
+                    let changed = recorded.energy(&step, true, rises);
+                    let mut sum = opened;
+                    for &(output, inverting, _) in latch.outputs {
+                        let g = group(&lib, latch.cell, output, "E", None);
+                        let table = if rising(inverting) {
+                            &g.rise_power
+                        } else {
+                            &g.fall_power
+                        };
+                        close(
+                            energy(table, slew, load),
+                            (changed - opened) / latch.outputs.len() as f64,
+                            format!("{}/{output} {when}", latch.cell),
+                        );
+                        sum += energy(table, slew, load);
+                    }
+                    close(sum, changed, format!("{} all outputs {when}", latch.cell));
+
+                    let through = recorded.through.borrow();
+                    for &(output, inverting, _) in latch.outputs {
+                        let g = group(&lib, latch.cell, output, "D", None);
+                        for output_edge in [Rise, Fall] {
+                            let input_edge = if inverting {
+                                other(output_edge)
+                            } else {
+                                output_edge
+                            };
+                            let found: Vec<ThroughReading> = through
+                                .iter()
+                                .filter(|r| {
+                                    r.cell == latch.cell
+                                        && r.output == output
+                                        && r.slew_ps == slew
+                                        && r.load_ff == load
+                                        && r.input_edge == input_edge
+                                })
+                                .cloned()
+                                .collect();
+                            assert_eq!(found.len(), 1, "one reading of {}/{}", latch.cell, output);
+                            let reading = &found[0];
+                            // The data rests low before a rise and high
+                            // before a fall.
+                            let before = input_edge == Fall;
+                            let expected = reading.supply_fc * volts
+                                - 1000.0
+                                    * volts
+                                    * (amperes[&(latch.cell, open, before, before)]
+                                        * reading.rest_ps[0]
+                                        + amperes[&(latch.cell, open, !before, !before)]
+                                            * reading.rest_ps[1])
+                                - if output_edge == Rise {
+                                    load * volts * volts
+                                } else {
+                                    0.0
+                                };
+                            let table = if output_edge == Rise {
+                                &g.rise_power
+                            } else {
+                                &g.fall_power
+                            };
+                            close(
+                                energy(table, slew, load),
+                                expected,
+                                format!("{}/{output} data {input_edge:?}", latch.cell),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // The load's share at two loads: a rising opening edge at 8 ps draws
+    // 6 fF times V more charge from the supply at 8 fF than at 2 fF, within
+    // 8 % (the output inverter's short-circuit current grows with its
+    // load), and the correction leaves the internal energy within 20 %: the
+    // additional energy of an opening edge is a few femtojoules, so the
+    // load-dependent part of it weighs more than in a flip-flop's capture.
+    // Both cells have a non-inverting Q, which rises from IQ = 0.
+    for latch in &LATCHES {
+        let rising_from = false;
+        let low = recorded.deck(latch.cell, true, rising_from, 8.0, 2.0);
+        let high = recorded.deck(latch.cell, true, rising_from, 8.0, 8.0);
+        let raw = |d: &EdgeDeck| d.supply_fc[1] * volts;
+        let expected = (8.0 - 2.0) * volts * volts;
+        let (inside_low, inside_high) = (
+            recorded.energy(&low, true, 1),
+            recorded.energy(&high, true, 1),
+        );
+        eprintln!(
+            "{}/Q rising opening at 8 ps: raw {:.4} fJ at 2 fF and {:.4} fJ at 8 fF, \
+             difference {:.4} fJ against C·V² {:.4} fJ; internal {:.4} and {:.4} fJ",
+            latch.cell,
+            raw(&low),
+            raw(&high),
+            raw(&high) - raw(&low),
+            expected,
+            inside_low,
+            inside_high
+        );
+        assert!(
+            ((raw(&high) - raw(&low) - expected) / expected).abs() < 0.08,
+            "{}: {} vs {expected} fJ",
+            latch.cell,
+            raw(&high) - raw(&low)
+        );
+        assert!(
+            ((inside_high - inside_low) / inside_low).abs() < 0.20,
+            "{}: {inside_low} vs {inside_high} fJ",
+            latch.cell
+        );
+    }
+
+    // Compare a holding cycle to the raw supply integral of a hand-written
+    // deck with its own timeline, for both enable polarities: the closing
+    // and the opening edge of each stored bit. Restore the two post-ramp
+    // leakage corrections.
+    for latch in &LATCHES {
+        let open = latch.opening == Rise;
+        let instance = latch.outputs[0].2;
+        let loads = match latch.outputs.len() {
+            1 => "Cload q 0 {load}f".to_owned(),
+            _ => "Cload q 0 {load}f\nCloadqn qn 0 {load}f".to_owned(),
+        };
+        for &slew in SWEEP.slews_ps {
+            for &load in SWEEP.loads_ff {
+                for stored in [false, true] {
+                    let hold = recorded.deck(latch.cell, false, stored, slew, load);
+                    let rests = hold.rest_ps;
+                    let deck = hold_cycle_deck(latch, instance, &loads, stored, slew, load, rests)
+                        .replace("{load}", &format!("{load}"));
+                    let [closing, opening] = cycle_charge(&deck).map(|fc| fc * volts);
+                    let when = if stored { "IQ" } else { "!IQ" };
+                    let g = group(&lib, latch.cell, "E", "E", Some(when));
+                    let (opened, shut) = if open {
+                        (
+                            energy(&g.rise_power, slew, load),
+                            energy(&g.fall_power, slew, load),
+                        )
+                    } else {
+                        (
+                            energy(&g.fall_power, slew, load),
+                            energy(&g.rise_power, slew, load),
+                        )
+                    };
+                    let leak = |enable_high: bool| {
+                        1000.0 * volts * amperes[&(latch.cell, enable_high, stored, stored)]
+                    };
+                    let tables = shut + leak(!open) * rests[0];
+                    eprintln!(
+                        "{} closing edge holding {stored} at {slew} ps and {load} fF: restored table {tables:.4} fJ, \
+                         supply integral {closing:.4} fJ, difference {:+.4} fJ",
+                        latch.cell,
+                        tables - closing
+                    );
+                    assert!(
+                        (tables - closing).abs() <= 0.005 * closing.abs(),
+                        "{} closing: tables {tables} vs independent {closing} fJ",
+                        latch.cell
+                    );
+                    let tables = opened + leak(open) * rests[1];
+                    eprintln!(
+                        "{} opening edge holding {stored} at {slew} ps and {load} fF: restored table {tables:.4} fJ, \
+                         supply integral {opening:.4} fJ, difference {:+.4} fJ",
+                        latch.cell,
+                        tables - opening
+                    );
+                    assert!(
+                        (tables - opening).abs() <= 0.005 * opening.abs(),
+                        "{} opening: tables {tables} vs independent {opening} fJ",
+                        latch.cell
+                    );
+                }
+            }
+        }
+    }
+
+    check_opensta_latch_power(&text, &lib);
+}
+
+/// OpenSTA 3.1.0 reads the library and reports the power of a LATH whose
+/// enable cycles: with the output at zero activity, the sequential internal
+/// power must lie between the measured hold-cycle powers for the two stored
+/// bits (it is their mean, the bit being unknown to it); with the output
+/// making one transition per cycle, it adds one output edge per cycle from
+/// the output's enable-related group, within 2 % for table evaluation and
+/// report precision. OpenSTA 3.1.0 attributes a latch output's switching
+/// to that group alone, whatever the data's activity: it does not read the
+/// group related to the data.
+fn check_opensta_latch_power(text: &str, lib: &Library) {
+    let executable = std::env::var_os("OPENSTA_BIN")
+        .filter(|bin| !bin.is_empty())
+        .or_else(|| {
+            std::env::var_os("PATH").and_then(|path| {
+                std::env::split_paths(&path)
+                    .map(|dir| dir.join("sta"))
+                    .find(|candidate| candidate.is_file())
+                    .map(|path| path.into_os_string())
+            })
+        });
+    let Some(executable) = executable else {
+        eprintln!("skipping latch report_power: no sta executable; set OPENSTA_BIN");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("chronos-latch-power-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let liberty = dir.join("latches.lib");
+    let verilog = dir.join("top.v");
+    let tcl = dir.join("power.tcl");
+    std::fs::write(&liberty, text).unwrap();
+    std::fs::write(
+        &verilog,
+        "module top (e, d, q); input e, d; output q; LATH u1 (.E(e), .D(d), .Q(q)); endmodule\n",
+    )
+    .unwrap();
+    // Sequential internal and switching power under the given activities.
+    let report_power = |activity: &str| {
+        std::fs::write(&tcl, format!(
+            "read_liberty {{{}}}\nread_verilog {{{}}}\nlink_design top\ncreate_clock -period 2000 [get_ports e]\nset_clock_transition 8 [get_clocks *]\nset_load 2 [get_ports q]\n{activity}\nreport_power -digits 8\n",
+            liberty.display(), verilog.display()
+        )).unwrap();
+        let output = std::process::Command::new(&executable)
+            .args(["-no_init", "-no_splash", "-exit"])
+            .arg(&tcl)
+            .output()
+            .unwrap();
+        let report = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        eprintln!("{report}");
+        assert!(output.status.success(), "{report}");
+        assert!(
+            !report.lines().any(|line| {
+                let line = line.to_ascii_lowercase();
+                line.trim_start().starts_with("error")
+                    || line.contains("[error")
+                    || line.trim_start().starts_with("warning")
+            }),
+            "{report}"
+        );
+        report
+            .lines()
+            .find_map(|line| {
+                let mut columns = line.split_whitespace();
+                (columns.next()? == "Sequential").then(|| {
+                    let internal = columns.next().unwrap().parse::<f64>().unwrap();
+                    let switching = columns.next().unwrap().parse::<f64>().unwrap();
+                    (internal, switching)
+                })
+            })
+            .unwrap_or_else(|| {
+                panic!("sequential internal and switching power in watts:\n{report}")
+            })
+    };
+    let (held, switching) = report_power(
+        "set_case_analysis 0 [get_ports d]\nset_power_activity -pins [get_pins u1/Q] -activity 0 -duty 0",
+    );
+    // A data that toggles every cycle changes nothing while the output is
+    // held at zero activity.
+    let (data_toggling, _) = report_power(
+        "set_power_activity -pins [get_pins u1/D] -activity 1 -duty 0.5\nset_power_activity -pins [get_pins u1/Q] -activity 0 -duty 0",
+    );
+    let (toggling, _) =
+        report_power("set_power_activity -pins [get_pins u1/Q] -activity 1 -duty 0.5");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(switching, 0.0, "a held output has no switching power");
+    // The enable pin is an input, so its table is evaluated at the first
+    // load point; one cycle of 2 ns.
+    let watts = |femtojoules: f64| femtojoules * 1e-15 / 2e-9;
+    let cycle = |when: &str| {
+        let g = group(lib, "LATH", "E", "E", Some(when));
+        energy(&g.rise_power, 8.0, 2.0) + energy(&g.fall_power, 8.0, 2.0)
+    };
+    let (low, high) = (cycle("!IQ"), cycle("IQ"));
+    eprintln!(
+        "OpenSTA held LATH: {held:.8e} W; table cycle powers {:.8e}, {:.8e} W, mean {:.8e} W",
+        watts(low),
+        watts(high),
+        watts((low + high) / 2.0)
+    );
+    assert!(
+        held >= watts(low.min(high)) * 0.98 && held <= watts(low.max(high)) * 1.02,
+        "reported {held} W, one hold cycle must be between {} and {} W",
+        watts(low),
+        watts(high)
+    );
+    assert!(
+        ((data_toggling - held) / held).abs() <= 0.001,
+        "a toggling data alone changes the report: {data_toggling} vs {held} W"
+    );
+    // A Q that toggles every cycle adds one output edge per cycle, rise
+    // and fall in turn, to the enable's mean over both stored bits.
+    let q = group(lib, "LATH", "Q", "E", None);
+    let edge = (energy(&q.rise_power, 8.0, 2.0) + energy(&q.fall_power, 8.0, 2.0)) / 2.0;
+    let expected = watts((low + high) / 2.0 + edge);
+    eprintln!(
+        "OpenSTA toggling LATH: {toggling:.8e} W; tables {expected:.8e} W (enable mean + one Q edge per cycle)"
+    );
+    assert!(
+        (toggling - expected).abs() <= 0.02 * expected,
+        "reported {toggling} W for a toggling Q, the tables give {expected} W"
     );
 }

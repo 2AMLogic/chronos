@@ -32,7 +32,14 @@
 //! of the enable, and its setup and hold tables against the closing edge
 //! from the same search, judged by the captured level alone. A clear or
 //! preset pin gets the assertion, recovery and removal tables of a
-//! flip-flop's, against the closing edge.
+//! flip-flop's, against the closing edge. A latch's power is the leakage of
+//! every realizable resting state, by the levels of the enable, data and
+//! asynchronous pins and the stored bit, which an open latch takes from its
+//! data; the energy of both enable edges with the output unchanged, as a
+//! conditional `internal_power` group per stored bit on the enable pin and
+//! a share of an opening edge that changes the output on each output; and
+//! the energy of the data through the open latch, from the runs of the
+//! data-to-output tables, on each output related to the data.
 //!
 //! Every asynchronous pin of a cell rests at its inactive level in a deck
 //! that does not name it.
@@ -384,7 +391,10 @@ pub struct Outcome {
 }
 
 /// A resting state of a sequential cell: the level its clock and data pins
-/// hold and the bit it stores.
+/// hold and the bit it stores. For a latch, `clock` is its enable,
+/// `clock_edge` the edge that opens it, and an open latch stores its data,
+/// so a state with the enable at the level that opens the latch must have
+/// `data_high` equal to `state_high`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rest<'a> {
     /// The clock pin.
@@ -444,6 +454,10 @@ pub trait Simulator {
     /// they show the state each one requests throughout the current
     /// measurement and return a measurement error if the cell did not hold
     /// it: the stored bit, or the state its asynchronous pins hold it in.
+    /// For a latch the clock of a state is its enable and its edge the one
+    /// that opens the latch; a state with the enable at that level must
+    /// have the bit equal to the data, and with a pin asserted, to the
+    /// state the pin forces.
     fn resting(
         &self,
         _cell: &Cell,
@@ -802,8 +816,9 @@ struct Timing<'a> {
 /// One `internal_power` group: on the output of an arc, with its input as
 /// the related pin. The internal energy in femtojoules of the rising and
 /// the falling output edge at each grid point, in the order of
-/// [`Timing::values`]. A flip-flop's clock-pin groups name the stored bit,
-/// and the released reset when there is one, in `when`.
+/// [`Timing::values`]. A flip-flop's clock-pin groups and a latch's
+/// enable-pin groups name the stored bit, and the released reset when
+/// there is one, in `when`.
 struct Power<'a> {
     pin: &'a str,
     related: &'a str,
@@ -948,7 +963,26 @@ fn condition(inputs: &[&str], mask: usize) -> String {
 /// preset pin gets its assertion tables and its recovery and removal
 /// tables against the closing edge as a flip-flop's do against its clock,
 /// and the declared levels under simultaneous clear and preset are checked
-/// with the latch open and closed, at each data level. It gets no power group.
+/// with the latch open and closed, at each data level.
+///
+/// Leakage is measured for every realizable resting state by the enable,
+/// data and asynchronous pin levels and the stored bit. An open latch
+/// stores its data, so with the enable at its open level there is one
+/// state per data level: six without a reset. A pin asserted alone holds
+/// the bit at its reset state and both the first state variable at its
+/// `clear_preset_var1` level, as for a flip-flop, and an open latch states
+/// such a state only where the data agrees with the bit. A
+/// `leakage_power` group holds each resting state. Enable energy is
+/// measured with the data at the stored bit and the pins inactive, as for
+/// a flip-flop's clock: the hold decks open and close the latch on the bit
+/// and the step decks open it onto the other bit. The enable pin gets one
+/// `internal_power` group per stored bit with the energy of each edge,
+/// under a `when` that also requires every asynchronous pin inactive, and
+/// each output gets one unconditional group with its share of the opening
+/// edge beyond the hold. The runs of the data-to-output tables give each
+/// output one group related to the data: the internal energy of the data
+/// through the open latch, as a combinational arc's. Every energy follows
+/// [`internal_energy`].
 ///
 /// Returns an error on unsupported cells, bad axes, unused inputs or any
 /// failed simulation or measurement.

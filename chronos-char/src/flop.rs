@@ -1573,7 +1573,7 @@ struct Edges {
 }
 
 /// A pin in a `when` condition, or its inversion.
-fn term(pin: &str, high: bool) -> String {
+pub(super) fn term(pin: &str, high: bool) -> String {
     if high {
         pin.to_owned()
     } else {
@@ -1582,7 +1582,7 @@ fn term(pin: &str, high: bool) -> String {
 }
 
 /// The condition of a resting state, in input pin order, then the stored bit.
-fn rest_condition(cell: &Cell, state: &str, rest: &Rest<'_>) -> String {
+pub(super) fn rest_condition(cell: &Cell, state: &str, rest: &Rest<'_>) -> String {
     cell.pins
         .iter()
         .filter(|pin| pin.direction == Direction::Input)
@@ -1603,6 +1603,53 @@ fn rest_condition(cell: &Cell, state: &str, rest: &Rest<'_>) -> String {
         .chain([term(state, rest.state_high)])
         .collect::<Vec<_>>()
         .join("&")
+}
+
+/// Run the two power decks of the stored bit `q` at one grid point of slew
+/// `slew` on `output`, which inverts the state when `inverting`: the hold,
+/// whose data sits at the stored bit from the start while the output keeps
+/// its level, and the step, whose data moves to the other bit a settled
+/// margin before the measured edge and whose output takes it. `bench` gives
+/// the bench of a data ramp. The hold's data does not move, so its ramp is
+/// the clock's, of `clock_ramp_ps`; the step's ramps with the slew.
+pub(super) fn hold_and_step<'a>(
+    job: &Job<'_>,
+    output: &str,
+    inverting: bool,
+    q: bool,
+    bench: impl Fn(f64) -> Bench<'a>,
+    (slew, clock_ramp_ps): (f64, f64),
+) -> Result<[Outcome; 2], Error> {
+    let cell = job.cell;
+    let volts = job.sweep.corner.voltage;
+    let edge = captured(!q, inverting);
+    let hold = run(
+        job,
+        &bench(clock_ramp_ps).capture(job, edge, q, Trial::Hold)?,
+    )?;
+    if !captured_ok(&hold, edge, volts) {
+        return Err(Error::Measurement(format!(
+            "{cell}/{output} {edge}: the output did not hold the stored bit with the data settled",
+            cell = cell.name
+        )));
+    }
+    let edge = captured(q, inverting);
+    let step = run(
+        job,
+        &bench(job.thresholds.ramp_ps(slew, if q { Fall } else { Rise })?).capture(
+            job,
+            edge,
+            q,
+            Trial::PowerStep,
+        )?,
+    )?;
+    if !captured_ok(&step, edge, volts) {
+        return Err(Error::Measurement(format!(
+            "{cell}/{output} {edge}: the output did not take the captured level with the data settled",
+            cell = cell.name
+        )));
+    }
+    Ok([hold, step])
 }
 
 /// Measure the leakage of each realizable state and the energy of the
@@ -1759,41 +1806,27 @@ fn power<'a>(
             };
             for q in [false, true] {
                 let i = usize::from(q);
-                let edge = captured(!q, inverting);
-                let outcome = run(
+                let [hold, toggle] = hold_and_step(
                     job,
-                    &bench(clock_ramp_ps).capture(job, edge, q, Trial::Hold)?,
+                    observed.pin,
+                    inverting,
+                    q,
+                    bench,
+                    (clock_slew, clock_ramp_ps),
                 )?;
-                if !captured_ok(&outcome, edge, volts) {
-                    return Err(Error::Measurement(format!(
-                        "{cell}/{} {edge}: the output did not hold the stored bit with the data settled",
-                        observed.pin,
-                        cell = cell.name
-                    )));
-                }
                 point.hold[i] = energy(
-                    outcome.supply_fc[1],
-                    outcome.rest_ps[1],
+                    hold.supply_fc[1],
+                    hold.rest_ps[1],
                     current[active_clock][i][i],
                     0.0,
                 )?;
                 point.ret[i] = energy(
-                    outcome.supply_fc[0],
-                    outcome.rest_ps[0],
+                    hold.supply_fc[0],
+                    hold.rest_ps[0],
                     current[1 - active_clock][i][i],
                     0.0,
                 )?;
 
-                let edge = captured(q, inverting);
-                let toggle = bench(t.ramp_ps(clock_slew, if q { Fall } else { Rise })?);
-                let outcome = run(job, &toggle.capture(job, edge, q, Trial::PowerStep)?)?;
-                if !captured_ok(&outcome, edge, volts) {
-                    return Err(Error::Measurement(format!(
-                        "{cell}/{} {edge}: the output did not take the captured level with the data settled",
-                        observed.pin,
-                        cell = cell.name
-                    )));
-                }
                 // Every output switches with the state. The supply integral
                 // belongs to the entire cell, even if several pins switch.
                 let rising_outputs = flop
@@ -1802,16 +1835,17 @@ fn power<'a>(
                     .filter(|output| captured(q, output.inverting) == Rise)
                     .count();
                 let capture = energy(
-                    outcome.supply_fc[1],
-                    outcome.rest_ps[1],
+                    toggle.supply_fc[1],
+                    toggle.rest_ps[1],
                     current[active_clock][1 - i][1 - i],
                     load_ff * rising_outputs as f64,
                 )?;
                 point.capture[i] = (capture - point.hold[i]) / flop.outputs.len() as f64;
                 if !point.capture[i].is_finite() {
                     return Err(Error::Measurement(format!(
-                        "{cell}/{} {edge}: invalid additional capture energy",
+                        "{cell}/{} {}: invalid additional capture energy",
                         observed.pin,
+                        captured(q, inverting),
                         cell = cell.name
                     )));
                 }

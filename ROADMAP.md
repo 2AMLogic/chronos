@@ -299,7 +299,9 @@ wire model has been weighed against each and stays Elmore. The engine times
 `clear` and `preset` arcs on flip-flops (#172) and extracts them in a block's
 black-box model (#198). The characterizer measures those arcs for flip-flops
 with one asynchronous pin (#188), flip-flops with both a clear and a preset,
-and latches with a clear, a preset, or both (#199).
+and latches with a clear, a preset, or both (#199), and writes the leakage
+and internal power of combinational cells (#174), flip-flops (#182) and
+latches (#217).
 
 ## Next
 
@@ -309,10 +311,11 @@ plan step 5 as the README states it. The next work is the first item of
 
 ## Later
 
-- **Extend the cell characterizer** (plan step 6) beyond combinational
-  cells, flip-flops and latches to the leakage and internal power of
-  latches, which depend on the stored state (combinational cells have
-  theirs, #174, and flip-flops theirs, #182)
+- **Extend the cell characterizer** (plan step 6) to the energy it leaves
+  out: the data pin of a flip-flop, and the data and asynchronous pin
+  transitions of a register or latch that change no output (combinational
+  cells, flip-flops and latches have their leakage and the energy of the
+  edges that change their outputs, #174, #182, #217)
   ([`README.md` §Why build this](README.md#why-build-this), item 2).
 - **In-process multi-corner STA**: all PVT/RC corners over one compiled timing
   graph (README §Why build this, item 1). The plan has no step for it.

@@ -3,7 +3,7 @@
 //! `.global` ones, cannot couple two measurements. Decks go to ngspice on
 //! stdin.
 
-use super::flop::{at_rail, control_pins, resets, state_outputs};
+use super::flop::{at_rail, control_pins, named_pin, resets, state_outputs, ResetPin};
 use super::{
     flop, identifier, other, ramp_lead, Assertion, Capture, Corner, Error, Measurement, Outcome,
     Reset, Rest, Simulator, Stimulus,
@@ -41,7 +41,9 @@ const ASSERTION_CROSSINGS: [(&str, &str); 3] = [
 /// assertion. Clock, data, observed output and controls must have distinct
 /// terminals of the appropriate direction. When clear and preset are both
 /// asserted, a resting request must specify the forced value of the first
-/// state variable. Invalid requests return [`Error::Invalid`] before simulation.
+/// state variable. A latch resting open must request its data as the stored
+/// bit, and with an asynchronous pin asserted, that pin's reset state.
+/// Invalid requests return [`Error::Invalid`] before simulation.
 pub struct Ngspice<'a> {
     /// Model and subcircuit definitions, without a title, analyses or `.end`.
     pub source: &'a str,
@@ -168,7 +170,11 @@ impl<'a> Ngspice<'a> {
     // the capture decks. The clock then returns and, when the state rests
     // at the active level, captures the same bit again, so that the stored
     // bit is set wherever the clock rests. Last, the data takes its level:
-    // the cell holds the stored bit against it. After the settling time the
+    // the cell holds the stored bit against it. For a latch the clock is
+    // the enable and its active edge the opening one: the initializing edge
+    // opens the latch to `state_high`, the return closes it on that bit,
+    // and an open rest opens it again with the data already at the bit.
+    // After the settling time the
     // cell rests `rest_ps`, and the supply current is averaged over the
     // latter half of that rest, by which time the charge an edge left on the
     // cell's nodes has returned to the supply.
@@ -1074,30 +1080,66 @@ impl Simulator for Ngspice<'_> {
         let Some(first) = states.first() else {
             return Ok(Vec::new());
         };
-        let ff = cell.ff.as_ref().ok_or_else(|| {
-            Error::Invalid(format!(
-                "{}: expected a flip-flop for resting leakage",
-                cell.name
-            ))
-        })?;
+        // A flip-flop, or a latch with the enable as the clock of its
+        // resting decks and its opening edge as the active one.
+        let (group, variable1, variable2, clear, preset, var1, var2) = match cell.ff.as_ref() {
+            Some(ff) => (
+                "ff",
+                &ff.variable1,
+                &ff.variable2,
+                &ff.clear,
+                &ff.preset,
+                ff.clear_preset_var1,
+                ff.clear_preset_var2,
+            ),
+            None => match cell.latches.as_slice() {
+                [latch] => (
+                    "latch",
+                    &latch.variable1,
+                    &latch.variable2,
+                    &latch.clear,
+                    &latch.preset,
+                    latch.clear_preset_var1,
+                    latch.clear_preset_var2,
+                ),
+                _ => {
+                    return Err(Error::Invalid(format!(
+                        "{}: expected a flip-flop or a latch for resting leakage",
+                        cell.name
+                    )))
+                }
+            },
+        };
         let pins = cell
             .pins
             .iter()
             .filter(|pin| pin.direction == Direction::Output);
-        let resets = resets(
-            cell,
-            ff.clear.as_ref(),
-            ff.preset.as_ref(),
-            ff.clear_preset_var1,
-            ff.clear_preset_var2,
-        )?;
-        let outputs = state_outputs(cell, "ff", &ff.variable1, &ff.variable2, resets.both, pins)?;
+        let resets = resets(cell, clear.as_ref(), preset.as_ref(), var1, var2)?;
+        let outputs = state_outputs(cell, group, variable1, variable2, resets.both, pins)?;
         if outputs.is_empty() {
             return Err(Error::Invalid(format!(
                 "{}: no output shows the stored bit",
                 cell.name
             )));
         }
+        // The edge that opens a latch, whose open rest stores its data.
+        let opening = cell
+            .latches
+            .first()
+            .map(|latch| {
+                latch
+                    .enable
+                    .as_ref()
+                    .and_then(named_pin)
+                    .map(|(_, inverted)| !inverted)
+                    .ok_or_else(|| {
+                        Error::Invalid(format!(
+                            "{}: expected enable to name one enable pin",
+                            cell.name
+                        ))
+                    })
+            })
+            .transpose()?;
         // The level each output must show in a resting state: the stored
         // bit, or, with every asynchronous pin asserted, the level the
         // group states for both together.
@@ -1112,8 +1154,42 @@ impl Simulator for Ngspice<'_> {
                 if let Some((forced, _)) = both.filter(|&(first, _)| first != r.state_high) {
                     return Err(Error::Invalid(format!(
                         "{}: asserted clear and preset force {} to {forced}, requested {}",
-                        cell.name, ff.variable1, r.state_high
+                        cell.name, variable1, r.state_high
                     )));
+                }
+                // An open latch stores its data, and an asserted pin holds
+                // its reset state against the data passing through: a pin
+                // alone forces the bit to its reset state, and both to the
+                // level the group states for the first variable.
+                if opening.is_some_and(|rises| r.clock_high == rises) {
+                    if r.data_high != r.state_high {
+                        return Err(Error::Invalid(format!(
+                            "{}: an open latch stores its data, requested {} {} with D {}",
+                            cell.name, variable1, r.state_high, r.data_high
+                        )));
+                    }
+                    let asserted: Vec<&ResetPin<'_>> = resets
+                        .iter()
+                        .filter(|reset| {
+                            r.resets
+                                .iter()
+                                .any(|&(pin, high)| pin == reset.pin && high == reset.active_high)
+                        })
+                        .collect();
+                    let forced = match asserted.as_slice() {
+                        [] => None,
+                        [one] => Some(one.state_high),
+                        _ => resets.both.map(|(first, _)| first),
+                    };
+                    if forced.is_some_and(|forced| forced != r.state_high) {
+                        let pins: Vec<&str> = asserted.iter().map(|reset| reset.pin).collect();
+                        return Err(Error::Invalid(format!(
+                            "{}: {} asserted while the latch is open holds the state at {}",
+                            cell.name,
+                            pins.join(" and "),
+                            forced.expect("a forced state")
+                        )));
+                    }
                 }
                 Ok((r, both.is_some()))
             })

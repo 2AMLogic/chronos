@@ -74,3 +74,46 @@ the leakage of the twenty groups of `DFFRP`. The run prints no line
 beginning `Warning` or `Error`. The program ran as a black box, from the
 same image as above, with `OPENSTA_BIN` naming a script that started the
 container; nothing here comes from the tool's source or repository.
+
+## The power of a latch
+
+[latch_power.txt](latch_power.txt) is what the same `sta` 3.1.0 printed
+for the library `chronos-char` writes from
+[latch.lib](../latch.lib) with the `characterize` example at 1.2 V and
+25 °C, slews of 8 and 32 ps and loads of 2 and 8 fF, whose cells now
+carry their leakage and internal power groups:
+
+```sh
+cargo run -q -p chronos-char --example characterize --   chronos-char/tests/data/latch.lib 1.2 25 8,32 2,8   chronos-char/tests/data/models.sp chronos-char/tests/data/latch.sp > latches.lib
+```
+
+One `LATH` with a 2 ns clock at 8 ps slew and a 2 fF load on `Q` is
+linked, and `report_power` is called three times: with `D` held low and
+`Q` at zero activity, with `D` making one transition per cycle and `Q`
+still at zero, and with `Q` making one transition per cycle. The live test
+`mos_latch_power_reads_back_and_a_cycle_matches_an_independent_deck`
+repeats this whenever `OPENSTA_BIN` names a `sta` executable, and skips
+with a message otherwise:
+
+```sh
+cargo test -p chronos-char --test latch_ngspice mos_latch_power_reads_back -- --nocapture
+```
+
+No run prints a line beginning `Warning` or `Error`, so the library's
+leakage and internal power groups, the data-related ones included, are
+read without complaint.
+
+## What the latch reports showed
+
+- A holding cycle reads 6.57023793e-06 W: the mean of the two stored
+  bits' enable groups, each the sum of its opening and its closing edge
+  over the 2 ns period (the tables give 7.35260453e-06 and
+  5.78766013e-06 W). The bit is unknown to the program, so it weighs both
+  groups equally, as it does a flip-flop's.
+- A `D` making one transition per cycle changes nothing: the same
+  6.57023793e-06 W. The program attributes a latch output's switching to
+  the output's group related to the enable alone and does not read the
+  group related to the data, whatever the data's activity.
+- A `Q` making one transition per cycle reads 1.34620132e-05 W: the
+  holding mean plus one `Q` edge per cycle from the enable-related group
+  of `Q`, the tables' 1.34717364e-05 W within 0.1 %.

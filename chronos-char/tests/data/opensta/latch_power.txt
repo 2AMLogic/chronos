@@ -1,0 +1,65 @@
+# OpenSTA 3.1.0 reading the latch library: three runs of sta -no_init -no_splash -exit latch_power.tcl on latches.lib, which the characterize example writes from latch.lib at 1.2 V and 25 C, slews 8,32 ps, loads 2,8 fF, with SetupHold::DEFAULT:
+#
+#     cargo run -q -p chronos-char --example characterize -- chronos-char/tests/data/latch.lib 1.2 25 8,32 2,8 chronos-char/tests/data/models.sp chronos-char/tests/data/latch.sp > latches.lib
+#
+# One LATH with a 2 ns clock at 8 ps slew and a 2 fF load on Q. Each run's command file is the prelude below, the two activity lines of its heading and report_power -digits 8. No line is a warning or an error. The program ran as a black box in the openroad/orfs image the other records here name, with OPENSTA_BIN naming a script that started the container; nothing here comes from the tool's source or repository.
+
+## The prelude, latch_power.tcl without the activity lines
+
+    read_liberty latches.lib
+    read_verilog lath.v
+    link_design top
+    create_clock -period 2000 [get_ports e]
+    set_clock_transition 8 [get_clocks *]
+    set_load 2 [get_ports q]
+
+## lath.v
+
+    module top (e, d, q); input e, d; output q; LATH u1 (.E(e), .D(d), .Q(q)); endmodule
+
+## LATH, D held low, Q at zero activity: one holding enable cycle
+
+    report_power -digits 8
+
+Group                      Internal      Switching        Leakage          Total
+                              Power          Power          Power          Power (Watts)
+--------------------------------------------------------------------------------
+Sequential           6.57023793e-06 0.00000000e+00 1.06849477e-11 6.57024839e-06 100.0%
+Combinational        0.00000000e+00 0.00000000e+00 0.00000000e+00 0.00000000e+00   0.0%
+Clock                0.00000000e+00 0.00000000e+00 0.00000000e+00 0.00000000e+00   0.0%
+Macro                0.00000000e+00 0.00000000e+00 0.00000000e+00 0.00000000e+00   0.0%
+Pad                  0.00000000e+00 0.00000000e+00 0.00000000e+00 0.00000000e+00   0.0%
+--------------------------------------------------------------------------------
+Total                6.57023793e-06 0.00000000e+00 1.06849477e-11 6.57024839e-06 100.0%
+                             100.0%           0.0%           0.0%
+
+## LATH, D making one transition per cycle, Q at zero activity
+
+    report_power -digits 8
+
+Group                      Internal      Switching        Leakage          Total
+                              Power          Power          Power          Power (Watts)
+--------------------------------------------------------------------------------
+Sequential           6.57023793e-06 0.00000000e+00 1.06849477e-11 6.57024839e-06 100.0%
+Combinational        0.00000000e+00 0.00000000e+00 0.00000000e+00 0.00000000e+00   0.0%
+Clock                0.00000000e+00 0.00000000e+00 0.00000000e+00 0.00000000e+00   0.0%
+Macro                0.00000000e+00 0.00000000e+00 0.00000000e+00 0.00000000e+00   0.0%
+Pad                  0.00000000e+00 0.00000000e+00 0.00000000e+00 0.00000000e+00   0.0%
+--------------------------------------------------------------------------------
+Total                6.57023793e-06 0.00000000e+00 1.06849477e-11 6.57024839e-06 100.0%
+                             100.0%           0.0%           0.0%
+
+## LATH, Q making one transition per cycle at 50 % duty
+
+
+Group                      Internal      Switching        Leakage          Total
+                              Power          Power          Power          Power (Watts)
+--------------------------------------------------------------------------------
+Sequential           1.34620132e-05 0.00000000e+00 1.06849477e-11 1.34620241e-05 100.0%
+Combinational        0.00000000e+00 0.00000000e+00 0.00000000e+00 0.00000000e+00   0.0%
+Clock                0.00000000e+00 0.00000000e+00 0.00000000e+00 0.00000000e+00   0.0%
+Macro                0.00000000e+00 0.00000000e+00 0.00000000e+00 0.00000000e+00   0.0%
+Pad                  0.00000000e+00 0.00000000e+00 0.00000000e+00 0.00000000e+00   0.0%
+--------------------------------------------------------------------------------
+Total                1.34620132e-05 0.00000000e+00 1.06849477e-11 1.34620241e-05 100.0%
+                             100.0%           0.0%           0.0%
