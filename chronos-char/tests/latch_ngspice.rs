@@ -17,8 +17,6 @@ use chronos_char::{
     characterize_with_report, Assertion, Check, Corner, Error, Limits, Ngspice, SetupHold,
     Simulator, Sweep,
 };
-use std::io::Write as _;
-use std::process::{Command, Stdio};
 use std::time::Instant;
 
 const SKELETON: &str = include_str!("data/latch.lib");
@@ -78,34 +76,6 @@ const LATCHES: [Latch; 2] = [
         ],
     },
 ];
-
-/// Set by CI, which builds the pinned ngspice and puts it on the path, so
-/// that a test reaching for a missing simulator fails instead of skipping.
-const REQUIRE_NGSPICE: &str = "CHRONOS_REQUIRE_NGSPICE";
-
-fn installed() -> bool {
-    match Command::new("ngspice").arg("-v").output() {
-        Ok(result) => {
-            assert!(result.status.success());
-            eprintln!(
-                "{}",
-                String::from_utf8_lossy(&result.stdout)
-                    .lines()
-                    .find(|s| s.contains("ngspice-"))
-                    .unwrap_or("ngspice")
-            );
-            true
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if std::env::var_os(REQUIRE_NGSPICE).is_some_and(|value| !value.is_empty()) {
-                panic!("{REQUIRE_NGSPICE} is set, so this test cannot skip: ngspice is absent from PATH");
-            }
-            eprintln!("skipping live latch characterization test: ngspice absent from PATH");
-            false
-        }
-        Err(e) => panic!("ngspice -v: {e}"),
-    }
-}
 
 fn simulator(source: &str) -> Ngspice<'_> {
     Ngspice {
@@ -201,27 +171,7 @@ Vdd v 0 1.2
 /// seconds for times and volts for `v_end`. A trig-targ measurement states its target first, before the crossings it
 /// was measured between.
 fn run(deck: &str) -> Vec<f64> {
-    let mut child = Command::new("ngspice")
-        .args(["-n", "-b"])
-        .current_dir("tests/data")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(deck.as_bytes())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "{deck}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let log = String::from_utf8(output.stdout).unwrap();
+    let log = common::ngspice::run(deck);
     let readings: Vec<_> = log
         .lines()
         .filter_map(|line| {
@@ -404,7 +354,7 @@ fn ends_at(final_v: f64, q_high: bool) -> bool {
 
 #[test]
 fn mos_latches_time_as_characterized() {
-    if !installed() {
+    if !common::ngspice::installed("latch characterization") {
         return;
     }
     let started = Instant::now();
@@ -613,7 +563,7 @@ fn mos_latches_time_as_characterized() {
 
 #[test]
 fn a_latch_whose_enable_gates_nothing_is_refused() {
-    if !installed() {
+    if !common::ngspice::installed("latch characterization") {
         return;
     }
     let err = characterize_with_report(OPEN_SKELETON, &SWEEP, &simulator(OPEN_SOURCE)).unwrap_err();
@@ -867,7 +817,7 @@ fn check_on<'a>(lib: &'a Library, cell: &str, pin: &str, kind: TimingType) -> &'
 // ```
 #[test]
 fn mos_latches_with_reset_pins() {
-    if !installed() {
+    if !common::ngspice::installed("latch characterization") {
         return;
     }
     let started = Instant::now();
@@ -1131,7 +1081,7 @@ fn mos_latches_with_reset_pins() {
 
 #[test]
 fn simultaneous_controls_must_dominate_while_the_latch_is_open() {
-    if !installed() {
+    if !common::ngspice::installed("latch characterization") {
         return;
     }
     // RN and the active-low enable together pull b high strongly enough

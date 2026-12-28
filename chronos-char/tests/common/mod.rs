@@ -2,7 +2,11 @@
 //! characterized library and read its checks back with `chronos::sta`, and
 //! time a flip-flop with an asynchronous reset pin the same way, through its
 //! recovery and removal checks and through the arcs its assertion drives.
-//! Each test binary compiles the module and calls the helpers it needs.
+//! Each test binary compiles the module and calls the helpers it needs. The
+//! `ngspice` submodule holds the external simulator's availability probe and
+//! its runner for hand-written decks, shared by the live targets.
+
+pub mod ngspice;
 
 use chronos::liberty::{Expr, Library, Table, TimingType};
 use chronos::sta::{self, Adjustment, Analysis, Transition};
