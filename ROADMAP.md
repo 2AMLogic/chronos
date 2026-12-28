@@ -332,7 +332,7 @@ plan step 5 as the README states it. The next work is the first item of
   times a 1102-cell block of the repository's own with `chronos::sta` and
   with OpenSTA 3.1.0 as separate engines
   ([`chronos-harness/probes/sky130/README.md`](chronos-harness/probes/sky130/README.md)).
-  `chronos::sta` stops at the Liberty model, on `normalized_voltage`, five
+  `chronos::sta` stops at the Liberty model, on `normalized_voltage`, four
   `timing_type` values and the scalar template the format defines (#218),
   and the Verilog reader stops on the constant pin connection and the
   `assign` statements of the netlist (#219);

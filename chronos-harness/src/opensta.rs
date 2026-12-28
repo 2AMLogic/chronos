@@ -920,6 +920,31 @@ fn is_diagnostic(line: &str, kind: &str) -> bool {
         .is_some_and(|rest| rest.starts_with(|c: char| !c.is_alphanumeric() && c != '_'))
 }
 
+/// Recognizes an error or warning record in a line the program printed, and
+/// returns its kind, `"error"` or `"warning"`, with its code. The code of a
+/// bracketed record is the whole bracket, such as `[WARNING ODB-0176]`; a
+/// record without one is its own code. The kind is a word of its own, so a
+/// report row that starts with a name such as `ErrorClk` is not a record.
+pub fn diagnostic_record(line: &str) -> Option<(&'static str, &str)> {
+    let line = line.trim();
+    let (word, bracketed) = match line.strip_prefix('[') {
+        Some(rest) => (rest, true),
+        None => (line, false),
+    };
+    let kind = if is_diagnostic(word, if bracketed { "ERROR" } else { "Error" }) {
+        "error"
+    } else if is_diagnostic(word, if bracketed { "WARNING" } else { "Warning" }) {
+        "warning"
+    } else {
+        return None;
+    };
+    let code = match line.find(']') {
+        Some(end) if bracketed => &line[..=end],
+        _ => line,
+    };
+    Some((kind, code))
+}
+
 /// The marker a run prints before the name of the delay calculator it was
 /// told to use.
 pub const DELAY_CALCULATOR_LINE: &str = "CHRONOS_DELAY_CALCULATOR";

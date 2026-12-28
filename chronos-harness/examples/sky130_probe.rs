@@ -20,7 +20,10 @@
 //! and the stage; the other engine still runs. When both engines time the
 //! block, [`slack_statistics`] matches their endpoints by pin and
 //! analysis, at a threshold of 0.01 ps. The result is written to
-//! `<out>/probe.json`, with the report of each engine beside it, and
+//! `<out>/probe.json`, with the report of each engine beside it. The files
+//! an earlier run left under those names are removed first, and the
+//! statistics come from the reports of this run alone. An oracle that
+//! cannot start is recorded like any other blocker. The result is also
 //! summarised on stdout. Times are wall-clock; the peak resident size is
 //! `VmHWM` of `/proc/self/status`, on Linux alone.
 //!
@@ -31,7 +34,7 @@ use chronos::netlist::{link, parse as parse_verilog};
 use chronos::sdc;
 use chronos::sta::{self, AnalysisOptions, TimingConstraints};
 use chronos_harness::compare::{slack_statistics, SlackStatistics};
-use chronos_harness::opensta::{parse_report, OpenSta, StaRun};
+use chronos_harness::opensta::{diagnostic_record, parse_report, OpenSta, StaRun};
 use chronos_harness::report::TimingReport;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -46,6 +49,15 @@ const TOP: &str = "chronos_sky130_block";
 const LIBRARY: &str = "target/pdk/sky130_fd_sc_hd__tt_025C_1v80.lib";
 /// A slack difference above this, in ps, is listed.
 const THRESHOLD_PS: f64 = 0.01;
+/// The files a run writes to the output directory.
+const ARTIFACTS: [&str; 6] = [
+    "probe.json",
+    "chronos_report.json",
+    "oracle.tcl",
+    "oracle_report.txt",
+    "oracle_stderr.txt",
+    "oracle_report.json",
+];
 
 /// What the probe read and what it found.
 #[derive(Serialize)]
@@ -186,38 +198,62 @@ fn main() -> ExitCode {
             }
         }
     }
+    let inputs = Inputs {
+        top,
+        liberty: lib,
+        lef: lefs,
+        verilog: netlist,
+        sdc,
+    };
+    println!("{}", summary(&run_probe(inputs, &out, oracle)));
+    ExitCode::SUCCESS
+}
+
+/// Runs both engines on the inputs, and writes the result and the reports
+/// of this run to `out`.
+fn run_probe(inputs: Inputs, out: &Path, oracle: Choice) -> Probe {
+    std::fs::create_dir_all(out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    for artifact in ARTIFACTS {
+        let file = out.join(artifact);
+        match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                panic!("{}: {e}", file.display())
+            }
+            _ => {}
+        }
+    }
     let absolute = |path: &Path| {
         std::fs::canonicalize(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
     };
     let inputs = Inputs {
-        top: top.clone(),
-        liberty: absolute(&lib),
-        lef: lefs.iter().map(|lef| absolute(lef)).collect(),
-        verilog: absolute(&netlist),
-        sdc: absolute(&sdc),
+        top: inputs.top,
+        liberty: absolute(&inputs.liberty),
+        lef: inputs.lef.iter().map(|lef| absolute(lef)).collect(),
+        verilog: absolute(&inputs.verilog),
+        sdc: absolute(&inputs.sdc),
     };
-    std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
-    let out = absolute(&out);
+    let out = absolute(out);
 
-    let chronos = time_chronos(&inputs, &out);
+    let (chronos, chronos_report) = time_chronos(&inputs, &out);
     let oracle = match oracle {
         Choice::None => None,
         Choice::At(path) => Some(time_oracle(&OpenSta::from_path(path), &inputs, &out)),
-        Choice::Discover => OpenSta::discover()
-            .unwrap_or_else(|e| panic!("{e}"))
-            .map(|sta| time_oracle(&sta, &inputs, &out)),
-    };
-    let report = |file: &str| std::fs::read_to_string(out.join(file)).ok();
-    let statistics = match (report("chronos_report.json"), report("oracle_report.json")) {
-        (Some(chronos), Some(oracle)) => match (
-            serde_json::from_str::<TimingReport>(&chronos),
-            serde_json::from_str::<TimingReport>(&oracle),
-        ) {
-            (Ok(chronos), Ok(oracle)) => Some(slack_statistics(&chronos, &oracle, THRESHOLD_PS)),
-            _ => None,
+        Choice::Discover => match OpenSta::discover() {
+            Ok(found) => found.map(|sta| time_oracle(&sta, &inputs, &out)),
+            Err(error) => {
+                let executable = std::env::var("OPENSTA_BIN").unwrap_or_default();
+                let oracle = Oracle::not_started(executable, String::new(), error.to_string());
+                Some((oracle, None))
+            }
         },
-        _ => None,
     };
+    let (oracle, oracle_report) = match oracle {
+        Some((oracle, report)) => (Some(oracle), report),
+        None => (None, None),
+    };
+    let statistics = chronos_report
+        .zip(oracle_report)
+        .map(|(chronos, oracle)| slack_statistics(&chronos, &oracle, THRESHOLD_PS));
     let probe = Probe {
         inputs,
         chronos,
@@ -226,8 +262,27 @@ fn main() -> ExitCode {
     };
     let json = serde_json::to_string_pretty(&probe).unwrap();
     std::fs::write(out.join("probe.json"), &json).unwrap_or_else(|e| panic!("{e}"));
-    println!("{}", summary(&probe));
-    ExitCode::SUCCESS
+    probe
+}
+
+impl Oracle {
+    /// An oracle that did not run, for the reason given.
+    fn not_started(executable: String, command: String, diagnostic: String) -> Self {
+        Oracle {
+            executable,
+            command,
+            version: None,
+            exit: None,
+            blocker: Some(Blocker {
+                stage: "launch".to_owned(),
+                diagnostic,
+            }),
+            diagnostics: Vec::new(),
+            result: None,
+            elapsed_ms: 0.0,
+            peak_rss_kb: None,
+        }
+    }
 }
 
 /// The lines that follow the adapter's command file, which have the
@@ -245,8 +300,9 @@ if {![catch {open /proc/self/status r} status]} {
 }
 ";
 
-/// Times the block with `chronos::sta`, stage by stage.
-fn time_chronos(inputs: &Inputs, out: &Path) -> Chronos {
+/// Times the block with `chronos::sta`, stage by stage, and returns the
+/// report when the analysis ran.
+fn time_chronos(inputs: &Inputs, out: &Path) -> (Chronos, Option<TimingReport>) {
     let mut chronos = Chronos {
         stages: Vec::new(),
         blocker: None,
@@ -317,7 +373,7 @@ fn time_chronos(inputs: &Inputs, out: &Path) -> Chronos {
     })();
     chronos.elapsed_ms = started.elapsed().as_secs_f64() * 1e3;
     chronos.peak_rss_kb = peak_rss_kb();
-    match stages {
+    let report = match stages {
         Ok(report) => {
             chronos.result = Some(Summary {
                 endpoints: report.endpoints.len(),
@@ -326,20 +382,22 @@ fn time_chronos(inputs: &Inputs, out: &Path) -> Chronos {
             });
             let json = report.to_json().expect("serialize the chronos report");
             std::fs::write(out.join("chronos_report.json"), json).expect("write the report");
+            Some(report)
         }
         Err((stage, diagnostic)) => {
             chronos.blocker = Some(Blocker {
                 stage: stage.to_owned(),
                 diagnostic,
             });
+            None
         }
-    }
-    chronos
+    };
+    (chronos, report)
 }
 
 /// Times the block with OpenSTA as a child program, through the adapter's
-/// command file.
-fn time_oracle(sta: &OpenSta, inputs: &Inputs, out: &Path) -> Oracle {
+/// command file, and returns the report when the program timed the block.
+fn time_oracle(sta: &OpenSta, inputs: &Inputs, out: &Path) -> (Oracle, Option<TimingReport>) {
     // The library states clear and preset arcs, which `chronos::sta` times
     // by default; the oracle searches them only when asked, as the run of
     // the async_reset fixture asks it.
@@ -360,10 +418,13 @@ fn time_oracle(sta: &OpenSta, inputs: &Inputs, out: &Path) -> Oracle {
     let args = ["-no_init", "-no_splash", "-exit", &file.to_string_lossy()];
     let command = format!("{} {}", executable, args.join(" "));
     let started = Instant::now();
-    let output = Command::new(sta.path())
-        .args(args)
-        .output()
-        .expect("start the oracle");
+    let output = match Command::new(sta.path()).args(args).output() {
+        Ok(output) => output,
+        Err(error) => {
+            let diagnostic = format!("cannot start {executable}: {error}");
+            return (Oracle::not_started(executable, command, diagnostic), None);
+        }
+    };
     let elapsed_ms = started.elapsed().as_secs_f64() * 1e3;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -390,6 +451,7 @@ fn time_oracle(sta: &OpenSta, inputs: &Inputs, out: &Path) -> Oracle {
         elapsed_ms,
         peak_rss_kb,
     };
+    let mut timed = None;
     let errors = oracle
         .diagnostics
         .iter()
@@ -420,6 +482,7 @@ fn time_oracle(sta: &OpenSta, inputs: &Inputs, out: &Path) -> Oracle {
                 });
                 let json = report.to_json().expect("serialize the oracle report");
                 std::fs::write(out.join("oracle_report.json"), json).expect("write the report");
+                timed = Some(report);
             }
             Err(error) => {
                 oracle.blocker = Some(Blocker {
@@ -429,34 +492,22 @@ fn time_oracle(sta: &OpenSta, inputs: &Inputs, out: &Path) -> Oracle {
             }
         }
     }
-    oracle
+    (oracle, timed)
 }
 
 /// The error and warning records of a run, counted by code.
 fn diagnostics<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<Diagnostic> {
     let mut found: Vec<Diagnostic> = Vec::new();
     for line in lines {
-        let line = line.trim_start();
-        let (kind, rest) = if let Some(rest) = line.strip_prefix("[ERROR") {
-            ("error", rest)
-        } else if let Some(rest) = line.strip_prefix("Error") {
-            ("error", rest)
-        } else if let Some(rest) = line.strip_prefix("[WARNING") {
-            ("warning", rest)
-        } else if let Some(rest) = line.strip_prefix("Warning") {
-            ("warning", rest)
-        } else {
+        let line = line.trim();
+        let Some((kind, code)) = diagnostic_record(line) else {
             continue;
-        };
-        let code = match (line.starts_with('['), rest.find(']')) {
-            (true, Some(end)) => line[..end + 1].to_owned(),
-            _ => line.to_owned(),
         };
         match found.iter_mut().find(|d| d.kind == kind && d.code == code) {
             Some(seen) => seen.count += 1,
             None => found.push(Diagnostic {
                 kind,
-                code,
+                code: code.to_owned(),
                 count: 1,
                 first: line.to_owned(),
             }),
@@ -540,4 +591,81 @@ fn size(kb: Option<u64>) -> String {
     kb.map_or("unavailable".to_owned(), |kb| {
         format!("{:.1} MiB", kb as f64 / 1024.0)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chronos_harness::fixtures;
+
+    fn inv_chain() -> Inputs {
+        let fixture = &fixtures::ALL[0];
+        Inputs {
+            top: fixture.name.to_owned(),
+            liberty: fixtures::cells(),
+            lef: Vec::new(),
+            verilog: fixture.verilog(),
+            sdc: fixture.sdc(),
+        }
+    }
+
+    /// An empty directory of this test's own.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sky130-probe-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// An oracle that prints the recorded report of `inv_chain`.
+    #[cfg(unix)]
+    fn recorded_oracle(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let report = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/opensta/inv_chain.txt");
+        let script = dir.join("sta");
+        std::fs::write(&script, format!("#!/bin/sh\ncat '{}'\n", report.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn statistics_come_from_the_reports_of_this_run_alone() {
+        let dir = scratch("stale");
+        let out = dir.join("out");
+        let oracle = recorded_oracle(&dir);
+
+        let first = run_probe(inv_chain(), &out, Choice::At(oracle.clone()));
+        assert!(first.slack_statistics.is_some());
+        assert!(out.join("oracle_report.json").is_file());
+
+        let skipped = run_probe(inv_chain(), &out, Choice::None);
+        assert!(skipped.slack_statistics.is_none());
+        assert!(!out.join("oracle_report.json").exists());
+
+        run_probe(inv_chain(), &out, Choice::At(oracle.clone()));
+        let mut blocked = inv_chain();
+        blocked.top = "absent".to_owned();
+        let blocked = run_probe(blocked, &out, Choice::At(oracle));
+        assert!(blocked.chronos.blocker.is_some());
+        assert!(blocked.slack_statistics.is_none());
+        assert!(!out.join("chronos_report.json").exists());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_oracle_that_cannot_start_leaves_the_chronos_result() {
+        let dir = scratch("launch");
+        let out = dir.join("out");
+
+        let probe = run_probe(inv_chain(), &out, Choice::At(dir.join("missing")));
+        assert!(probe.chronos.result.is_some());
+        let oracle = probe.oracle.expect("the oracle is recorded");
+        assert_eq!(oracle.blocker.expect("a blocker").stage, "launch");
+        assert!(probe.slack_statistics.is_none());
+        assert!(out.join("probe.json").is_file());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

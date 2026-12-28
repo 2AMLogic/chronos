@@ -1691,3 +1691,23 @@ fn the_command_file_reads_the_lef_files_before_the_libraries() {
         .command_file()
         .contains("read_lef"));
 }
+
+#[test]
+fn a_diagnostic_record_is_a_whole_word_and_keeps_its_bracketed_code() {
+    use chronos_harness::opensta::diagnostic_record;
+
+    assert_eq!(diagnostic_record("ErrorClk 100.000000 0.000000"), None);
+    assert_eq!(diagnostic_record("WarningNet 1.0"), None);
+    assert_eq!(
+        diagnostic_record("[WARNING ODB-0176] message"),
+        Some(("warning", "[WARNING ODB-0176]"))
+    );
+    assert_eq!(
+        diagnostic_record("  [ERROR STA-0001] message"),
+        Some(("error", "[ERROR STA-0001]"))
+    );
+    assert_eq!(
+        diagnostic_record("Error: no such file"),
+        Some(("error", "Error: no such file"))
+    );
+}

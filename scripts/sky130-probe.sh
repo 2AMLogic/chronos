@@ -31,6 +31,10 @@ TLEF_SHA256="fc5585b2618123f0f660082307f1be920491d2d0d35c50e90459db09d145c1c1"
 MLEF="sky130_fd_sc_hd_merged.lef"
 MLEF_SHA256="31fb89ed453fc41c4a5f95c1cbdc59ae2605e7971d6c2f7796029554d0eb2c72"
 
+# The download in progress, removed however the script ends.
+part=""
+trap '[[ -z "$part" ]] || rm -f "$part"' EXIT
+
 # fetch <file> <sha256> <url>: downloads the file when absent, then checks
 # its hash; a mismatch fails before either engine reads the file.
 fetch() {
@@ -38,8 +42,18 @@ fetch() {
     mkdir -p "$PDK_DIR"
     if [[ ! -f "$PDK_DIR/$file" ]]; then
         echo "fetch $file"
-        curl -fsSL --max-time 600 -o "$PDK_DIR/$file.part" "$url"
-        mv "$PDK_DIR/$file.part" "$PDK_DIR/$file"
+        # A file of this run's own, published only when its hash is right,
+        # so that runs sharing the cache do not write over each other.
+        part="$(mktemp "$PDK_DIR/$file.part.XXXXXX")"
+        curl -fsSL --max-time 600 -o "$part" "$url"
+        got="$(sha256sum "$part" | cut -d' ' -f1)"
+        if [[ "$got" != "$sha" ]]; then
+            echo "sha256 mismatch for $file: expected $sha, got $got" >&2
+            exit 1
+        fi
+        chmod 644 "$part"
+        mv -f "$part" "$PDK_DIR/$file"
+        part=""
     fi
     got="$(sha256sum "$PDK_DIR/$file" | cut -d' ' -f1)"
     if [[ "$got" != "$sha" ]]; then

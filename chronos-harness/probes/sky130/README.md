@@ -4,7 +4,7 @@ The first comparison of `chronos::sta` with OpenSTA on a block mapped to a
 real open-PDK library, against the full
 `sky130_fd_sc_hd__tt_025C_1v80.lib` (SKY130 HD, typical corner, 25 °C,
 1.80 V). Everything here is outside CI: the PDK files are fetched by pinned
-reference and kept outside git, as [`CONTRIBUTING.md`](../../CONTRIBUTING.md)
+reference and kept outside git, as [`CONTRIBUTING.md`](../../../CONTRIBUTING.md)
 permits, and the oracle runs only where it is installed. The block, its
 constraints and the probe are written for this repository and MIT licensed
 like the rest of it.
@@ -74,7 +74,7 @@ units of the library, nanoseconds and picofarads. There is no SPEF.
 
 The oracle is run as a separate program on the same unmodified Liberty
 bytes, top module, netlist and SDC; nothing of it is linked, embedded or
-vendored ([`chronos-harness/src/opensta.rs`](../src/opensta.rs)). The probe
+vendored ([`chronos-harness/src/opensta.rs`](../../src/opensta.rs)). The probe
 writes the command file to `target/sky130-probe/oracle.tcl`; it asks the
 oracle for every endpoint's worst early and late path with six decimals,
 and to search the `clear` and `preset` arcs of the library, which
@@ -99,7 +99,7 @@ times it. The slack statistics are unavailable.
 Every one of the nine setup checks starts at the `rst_n` port and takes
 the `clear` arc of the reset synchroniser onto `rst_dist_q`, whose 200
 pins give the net a 3.3 ns transition, then the carry chain of the adder
-the reset clears: the worst, through 28 `maj3_1` cells, arrives at
+the reset clears: the worst, through 14 `maj3_1` cells, arrives at
 `_1780_/D` at 11.775 ns against a required time of 9.796 ns. It is the
 unbuffered reset net of the Yosys netlist, not the multiplier, that
 sets the worst negative slack.
@@ -129,7 +129,7 @@ repository, and the follow-up issues below are where the fixes belong.
 | # | Stage | Diagnostic | Where | Reproducer |
 |---|---|---|---|---|
 | 1 | `liberty_model` | `115:22: unknown template variable "normalized_voltage"` | the `lu_table_template ("driver_waveform_template")` group of the library, lines 115 to 117: `variable_1 : "input_net_transition"; variable_2 : "normalized_voltage";`, the template of the `normalized_driver_waveform` group, which an NLDM delay calculation does not read | a library whose `lu_table_template` states `variable_2 : "normalized_voltage"`, as in `chronos/tests/liberty_model.rs`'s style |
-| 2 | `liberty_model` | `49122:31: "min_pulse_width" is not a timing_type`; then `49654:31: "non_seq_setup_rising"`, `49667:31: "non_seq_hold_rising"` and `67002:34: "three_state_enable"` likewise | `timing` groups of the library: 113 `min_pulse_width` groups on the `CLK`, `CLK_N`, `GATE` and `GATE_N` pins, 12 each of `non_seq_setup_rising` and `non_seq_hold_rising` on the `RESET_B` and `SET_B` pins of six flip-flop cells, 13 `three_state_enable` groups on the `Z` pins of the tri-state `ebufn`, `einvn` and `einvp` cells; `three_state_disable` is accepted | a `timing` group with `timing_type : "min_pulse_width"` (and each of the other four) |
+| 2 | `liberty_model` | `49122:31: "min_pulse_width" is not a timing_type`; then `49654:31: "non_seq_setup_rising"`, `49667:31: "non_seq_hold_rising"` and `67002:34: "three_state_enable"` likewise | `timing` groups of the library: 113 `min_pulse_width` groups on the `CLK`, `CLK_N`, `GATE` and `GATE_N` pins, 12 each of `non_seq_setup_rising` and `non_seq_hold_rising` on the `RESET_B` and `SET_B` pins of six flip-flop cells, 13 `three_state_enable` groups on the `Z` pins of the tri-state `ebufn`, `einvn` and `einvp` cells; `three_state_disable` is accepted | a `timing` group with `timing_type : "min_pulse_width"` (and each of the other three) |
 | 3 | `liberty_model` | `67027:34: no lu_table_template named "scalar", referenced by fall_transition` | the `three_state_disable` arcs of the tri-state cells, the first in `sky130_fd_sc_hd__ebufn_1`: `fall_transition ("scalar") { values("0.0000000000"); }`, 26 transition tables in all; the format defines a scalar template with no axis beforehand, as it does for `power_lut_template`, which the model reads | a library whose `rise_transition ("scalar") { values("0.0"); }` sits in a `timing` group |
 | 4 | `netlist_parse` | `6676:8: expected a net name, found the number 1'h1` | `.D(1'h1)` of the first synchroniser flip-flop `_1875_`, line 6676 of the netlist: a constant tied to a pin. With the literal replaced, the next is `assign … = 1'h0;` in a netlist with a constant output bit, which is what an earlier revision of the block had | a module with `sky130_fd_sc_hd__dfrtp_1 ff (.CLK(clk), .D(1'h1), .Q(q), .RESET_B(rst_n));` |
 | 5 | `netlist_parse` | `7130:3: expected a port or net declaration, an instance or 'endmodule', found 'assign'` | lines 7130 to 7132 of the netlist: three `assign` statements with which Yosys names a wire that is an alias of others, `assign sum_ext[15:0] = sum;` among them | a module with `assign b = a;` |
@@ -157,7 +157,7 @@ issues below take the blockers one by one and then the differences.
 
 ### The oracle command
 
-The command file is [`StaRun::command_file`](../src/opensta.rs) of the
+The command file is [`StaRun::command_file`](../../src/opensta.rs) of the
 harness adapter for the run with the Liberty, the netlist and the SDC, six
 decimals and the `clear` and `preset` arcs enabled, followed by:
 
