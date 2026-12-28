@@ -1647,21 +1647,9 @@ fn a_constant_ties_a_pin_to_no_arrival() {
         .slacks
         .iter()
         .all(|slack| !slack.pin.contains("/D") && slack.pin != "ff2/RN"));
-    // Like any pin no edge leads to, a tied pin is where the delay
-    // calculation starts, with no slew: the clock-to-output arcs behind the
-    // flops state a delay for back-annotation from the clock alone, and no
-    // path passes through the pin.
-    let slew = |pin: &str| {
-        result
-            .slews
-            .iter()
-            .find(|slew| slew.pin == pin)
-            .map(|slew| slew.slew)
-    };
-    assert_eq!(
-        (slew("ff/D"), slew("ff2/D"), slew("ff2/RN")),
-        (Some(0.0), Some(0.0), Some(0.0))
-    );
+    for pin in ["ff/D", "ff2/D", "ff2/RN"] {
+        assert!(result.slews.iter().all(|slew| slew.pin != pin), "{pin}");
+    }
     // The same analysis with the data pins on nets gives both pins their
     // checks: the constant is what takes them out of the result.
     let wired = time_design(
@@ -1675,6 +1663,56 @@ fn a_constant_ties_a_pin_to_no_arrival() {
         set_output_delay 0 -clock clk [get_ports q]",
     );
     assert_eq!(endpoints(&wired), ["ff/D", "q"]);
+}
+
+#[test]
+fn a_tied_input_contributes_no_transition_to_a_data_path() {
+    for (declaration, b) in [("", "1'b1"), ("wire k; assign k = 1'b1;", "k")] {
+        let result = time_design(
+            &format!(
+                "module top(input a, output y);
+                 wire n;
+                 {declaration}
+                 NAND2 g(.A(a), .B({b}), .ZN(n));
+                 INV i(.A(n), .ZN(y));
+                 endmodule"
+            ),
+            "create_clock -name v -period 100
+             set_input_delay 0 -clock v [get_ports a]
+             set_input_transition 50 [get_ports a]
+             set_output_delay 0 -clock v [get_ports y]
+             set_min_delay 48 -from [get_ports a] -to [get_ports y]",
+        );
+        // At 50 ps input slew and 2 fF load, A -> ZN gives 21 ps.
+        let path = slack(&result, "y", Analysis::Min, 1.5);
+        let gate = path.points.iter().find(|p| p.pin == "g/ZN").unwrap();
+        assert_eq!(gate.slew, 21.0, "{b}");
+        assert_eq!(path.arrival, 49.5, "{b}");
+    }
+}
+
+#[test]
+fn a_tied_input_creates_no_data_demand_on_an_ideal_clock() {
+    for (declaration, b) in [
+        ("", "1'b1"),
+        ("wire q; DFF ff(.CK(1'b0), .D(1'b1), .Q(q));", "q"),
+    ] {
+        let result = time_design(
+            &format!(
+                "module top(input clk, output y);
+                 {declaration}
+                 NAND2 g(.A(clk), .B({b}), .ZN(y));
+                 endmodule"
+            ),
+            "create_clock -name ck -period 100 [get_ports clk]
+             set_input_transition 5 [get_ports clk]
+             set_max_delay 10 -through [get_pins g/B] -to [get_ports y]",
+        );
+        // Only the ideal clock waveform reaches the output.
+        assert!(result.paths.is_empty(), "{b}");
+        let output = result.slews.iter().find(|s| s.pin == "y").unwrap();
+        assert_eq!(output.slew, 5.0, "{b}");
+    }
 }
 
 #[test]

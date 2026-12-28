@@ -12,10 +12,10 @@
 //! it reaches. Its fanout is its number of load terminals, an output port
 //! included. Net bits that continuous assignments join are one wire: each of
 //! them states the capacitance and the fanout of all of them, and the delay
-//! arcs of their driver are read at that load. A pin tied to a constant, and
-//! a net bit an assignment ties to one, is reached by no arrival and starts
-//! none. Without parasitics a net delays nothing: the edge from the driver of
-//! a net bit to one of its loads passes the arrival and the slew on unchanged.
+//! arcs of their driver are read at that load. Constant pin connections and
+//! net bits tied to constants contribute neither arrivals nor transitions.
+//! Without parasitics the edge from a net bit's driver to a
+//! load passes the arrival and the slew on unchanged.
 //!
 //! # Extracted parasitics
 //!
@@ -1532,16 +1532,16 @@ pub struct TimingResult {
     /// analysis: by pin name, the earliest paths before the latest ones. A
     /// pin no timed path passes is left out.
     pub slacks: Vec<PinSlack>,
-    /// The largest slew at each pin that an arrival reaches, over both
-    /// edges and both analyses, by pin name. A pin nothing reaches is left
-    /// out.
+    /// The largest slew at each pin over physical transitions and timed
+    /// arrivals, on both edges and under both analyses, by pin name.
+    /// Pins with no transition, including constant ties, are omitted.
     pub slews: Vec<PinSlew>,
     /// The load of every net bit, in the order of [`Netlist::nets`]: the
     /// capacitance its driver sees and its number of load terminals.
     pub loads: Vec<NetLoad>,
 }
 
-/// The largest slew at one pin over every arrival that reaches it.
+/// The largest slew at one pin over its physical transitions and timed arrivals.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PinSlew {
     /// The port, or `instance/pin`, as a timing report writes it.
@@ -3647,6 +3647,13 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         net.is_some_and(|net| self.netlist.nets[net.0].constant.is_some())
     }
 
+    /// Floating pins and input ports seed a physical transition even without
+    /// a timing constraint. A terminal tied to a constant never switches.
+    fn delay_root(&self, vertex: &Vertex<'_>) -> bool {
+        (vertex.fanin.is_empty() || (vertex.is_port() && vertex.direction != Direction::Output))
+            && !self.tied_to_constant(vertex.terminal)
+    }
+
     /// The explicit capacitance of each wire, at its first bit.
     fn wire(&self) -> Result<Vec<Option<f64>>, StaError> {
         let mut wire = vec![None; self.netlist.nets.len()];
@@ -3798,10 +3805,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     ) -> Result<(Vec<Arrivals>, Vec<PhysicalSlew>), StaError> {
         let mut arrivals: Vec<Arrivals> = vec![Arrivals::default(); self.graph.vertices.len()];
         let mut physical = vec![PhysicalSlew::default(); arrivals.len()];
-        // Delay calculation starts at every root. Ports without a transition
-        // constraint and floating pins start with zero slew.
         for (v, vertex) in self.graph.vertices.iter().enumerate() {
-            if delay_root(vertex) {
+            if self.delay_root(vertex) {
                 physical[v] = self.starts[v].map_or([0.0; 2], |s| s.slew).map(Some);
             }
         }
@@ -5435,11 +5440,6 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             fanout: net.map(|net| self.fanout[net.0]),
         }
     }
-}
-
-/// Whether delay calculation starts here even without a timing constraint.
-fn delay_root(vertex: &Vertex<'_>) -> bool {
-    vertex.fanin.is_empty() || (vertex.is_port() && vertex.direction != Direction::Output)
 }
 
 /// Whether a timing graph edge carries this pair of transitions.
