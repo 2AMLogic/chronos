@@ -300,17 +300,24 @@ fn time_design(verilog: &str, sdc: &str) -> TimingResult {
 }
 
 fn time_design_with(verilog: &str, sdc: &str, options: &AnalysisOptions) -> TimingResult {
-    let library = stdcells();
+    analyze_design(&stdcells(), verilog, sdc, options).unwrap()
+}
+
+fn analyze_design(
+    library: &Library,
+    verilog: &str,
+    sdc: &str,
+    options: &AnalysisOptions,
+) -> Result<TimingResult, StaError> {
     let design = parse_design(verilog).unwrap();
-    let netlist = link(&design.modules[0], &library).unwrap();
-    let constraints = sdc::parse(sdc, &netlist, &library).unwrap();
+    let netlist = link(&design.modules[0], library).unwrap();
+    let constraints = sdc::parse(sdc, &netlist, library).unwrap();
     analyze_with_options(
         &netlist,
         &TimingConstraints::try_from(&constraints).unwrap(),
         None,
         options,
     )
-    .unwrap()
 }
 
 #[track_caller]
@@ -1356,13 +1363,144 @@ fn source_latency_can_select_both_operating_condition_and_arrival() {
 }
 
 #[test]
-fn a_reversed_source_latency_adds_no_reconvergence_credit() {
+fn a_reversed_source_latency_uses_the_magnitude_of_the_shared_spread() {
     let timing = propagated("set_clock_latency -source -early 20 [get_clocks clk]");
-    // This ordering already improves both slacks by 20 ps.
-    let setup = slack(&timing, "ff2/D", Analysis::Max, 11.6325 + 20.0);
-    assert_eq!(setup.adjustments, [Adjustment::Setup(11.8775)]);
-    let hold = slack(&timing, "ff2/D", Analysis::Min, 68.614 + 20.0);
-    assert_eq!(hold.adjustments, [Adjustment::Hold(3.551)]);
+    // Launch and capture gain 20 ps of slack from the reversed ordering.
+    // OpenSTA 3.1.0 also credits their 20 ps shared source spread.
+    let setup = slack(&timing, "ff2/D", Analysis::Max, 11.6325 + 40.0);
+    assert_eq!(
+        setup.adjustments,
+        [
+            Adjustment::SetupReconvergence(20.0),
+            Adjustment::Setup(11.8775)
+        ]
+    );
+    let hold = slack(&timing, "ff2/D", Analysis::Min, 68.614 + 40.0);
+    assert_eq!(
+        hold.adjustments,
+        [Adjustment::HoldReconvergence(20.0), Adjustment::Hold(3.551)]
+    );
+}
+
+#[test]
+fn a_clock_waveform_at_a_data_pin_uses_clock_derates_and_its_shared_clock_path() {
+    let design = "module top (input clk, output q);
+        wire branch, ck, d;
+        BUF shared (.A(clk), .Z(branch));
+        BUF launch (.A(branch), .Z(d));
+        BUF capture (.A(branch), .Z(ck));
+        DFF ff (.CK(ck), .D(d), .Q(q));
+        endmodule";
+    let sdc = "create_clock -name clk -period 30 -waveform {0 15} [get_ports clk]
+        set_propagated_clock [get_clocks clk]
+        set_input_transition 20 [get_ports clk]";
+    slack(&time_design(design, sdc), "ff/D", Analysis::Max, 5.86);
+    let derated = format!("{sdc}\nset_timing_derate -late -clock -cell_delay 1.5");
+
+    // OpenSTA 3.1.0, with sta_crpr_enabled off and on. The worst setup
+    // launches on the falling edge of clk, the worst hold on its rising edge.
+    for (credit, setup_slack, hold_slack) in [(false, -15.34, -25.17), (true, -4.14, -13.97)] {
+        let timing = time_design_with(
+            design,
+            &derated,
+            &AnalysisOptions {
+                clock_reconvergence: credit,
+                ..Default::default()
+            },
+        );
+        let setup = slack(&timing, "ff/D", Analysis::Max, setup_slack);
+        let hold = slack(&timing, "ff/D", Analysis::Min, hold_slack);
+        near_pair([setup.arrival, hold.arrival], [78.60, 42.40]);
+        for path in [setup, hold] {
+            assert_eq!(path.startpoint, "clk");
+            for (points, late) in [
+                (&path.points, path.analysis == Analysis::Max),
+                (&path.capture_points, path.analysis == Analysis::Min),
+            ] {
+                for point in points {
+                    let scaled = late && point.pin.ends_with("/Z");
+                    assert_eq!(point.derate, scaled.then_some(1.5), "{}", point.pin);
+                }
+            }
+            let shared = path.adjustments.iter().find_map(|a| match a {
+                Adjustment::SetupReconvergence(v) | Adjustment::HoldReconvergence(v) => Some(*v),
+                _ => None,
+            });
+            assert_eq!(shared.is_some(), credit);
+            if let Some(value) = shared {
+                assert!((value - 11.2).abs() < 1e-9);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_shared_buffer_earns_its_spread_when_the_late_delay_is_smaller() {
+    let design =
+        include_str!("../../fixtures/reg_to_reg/reg_to_reg.v").replace(".CK(clk2)", ".CK(clk1)");
+    let cells = include_str!("../../fixtures/chronos_test_stdcells.lib");
+    // Replace both delay tables of BUF with -10 ps and retain its slew tables.
+    let negative = cells.replace(r#""16.1, 27.5", "29.6, 41.0""#, r#""-10, -10", "-10, -10""#);
+    for (lib, early, late, arrivals, setup_ps, hold_ps, credit) in [
+        (cells, 1.0, 0.95, [22.42, 123.60], 10.097, 74.8524, 1.18),
+        (
+            negative.as_str(),
+            0.9,
+            1.1,
+            [-11.0, 91.0],
+            43.261,
+            44.9684,
+            2.0,
+        ),
+    ] {
+        let library = Library::from_ast(&parse_library(lib).unwrap()).unwrap();
+        let sdc = format!("{}\nset_timing_derate -early -clock -cell_delay {early}\nset_timing_derate -late -clock -cell_delay {late}",
+            include_str!("../../fixtures/reg_to_reg/reg_to_reg.sdc"));
+        let timing = analyze_design(&library, &design, &sdc, &AnalysisOptions::default()).unwrap();
+        let setup = slack(&timing, "ff2/D", Analysis::Max, setup_ps);
+        let hold = slack(&timing, "ff2/D", Analysis::Min, hold_ps);
+        near_pair(
+            [
+                at_pin(setup, false, "ckbuf1/Z"),
+                at_pin(setup, true, "ckbuf1/Z"),
+            ],
+            arrivals,
+        );
+        assert!(
+            matches!(setup.adjustments[0], Adjustment::SetupReconvergence(v) if (v - credit).abs() < 1e-9)
+        );
+        assert!(
+            matches!(hold.adjustments[0], Adjustment::HoldReconvergence(v) if (v - credit).abs() < 1e-9)
+        );
+    }
+}
+
+#[test]
+fn derate_overflow_is_a_timing_error_for_a_stage_and_for_a_sum_of_finite_stages() {
+    let library = stdcells();
+    let design = include_str!("../../fixtures/reg_to_reg/reg_to_reg.v");
+    for (factor, quantity) in [("1e308", "scaled delay"), ("3e306", "arrival")] {
+        let sdc = format!(
+            "{}\nset_timing_derate -late -data -cell_delay {factor}",
+            include_str!("../../fixtures/reg_to_reg/reg_to_reg.sdc")
+        );
+        let result = analyze_design(&library, design, &sdc, &AnalysisOptions::default());
+        assert!(matches!(result, Err(StaError::NonFinite { what }) if what.starts_with(quantity)));
+    }
+}
+
+#[test]
+fn a_finite_derated_arrival_must_give_a_finite_slack() {
+    let design = "module top (input a, output z); BUF u (.A(a), .Z(z)); endmodule";
+    let sdc = "create_clock -name v -period 100
+        set_input_transition 20 [get_ports a]
+        set_input_delay 0 -clock v [get_ports a]
+        set_load -pin_load 2 [get_ports z]
+        set_output_delay 1.2e308 -clock v [get_ports z]
+        set_timing_derate -late -data -cell_delay 4e306";
+    // 21.2 * 4e306 still fits. Subtracting it from the setup requirement overflows.
+    let result = analyze_design(&stdcells(), design, sdc, &AnalysisOptions::default());
+    assert!(matches!(result, Err(StaError::NonFinite { what }) if what == "endpoint slack"));
 }
 
 #[test]

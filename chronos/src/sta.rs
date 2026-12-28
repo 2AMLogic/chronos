@@ -469,8 +469,8 @@
 //! ports. Only paths from the same source port share its latency, even if
 //! independent clocks pass through the same mux. The last common pin,
 //! counting from that source, determines the credit. The credit is the
-//! lesser of two differences at that pin: the late clock arrival less the
-//! early one on the edge the launch path has there, and the same on the
+//! lesser of two absolute differences at that pin: the spread between early
+//! and late clock arrival on the edge the launch path has there, and on the
 //! edge the capture path has. Where both pass the pin on one edge the two
 //! are the same; where an inversion between the pin and one of the registers
 //! makes the edges differ, the lesser one is given back, never more than
@@ -487,10 +487,9 @@
 //!
 //! A port delay or an ideal clock contributes no shared network latency.
 //! A branch derived through inversion still has the same source. Generated
-//! clocks are outside the analysis. When an early latency exceeds the late
-//! latency, the shared segment already improves slack. Chronos clamps the
-//! credit at zero for a negative late-minus-early spread at the common pin. On a direct two-flop path with 20 ps early and 0 ps late
-//! source latency, OpenSTA 3.1.0 adds another 20 ps to setup slack and hold slack.
+//! clocks are outside the analysis. As in OpenSTA 3.1.0, a shared segment
+//! whose late arrival precedes its early arrival also earns the magnitude
+//! of the spread.
 //!
 //! At a latch the departure depends on both the data and the opening edge.
 //! For setup, data passing an open latch starts the downstream path at D.
@@ -537,13 +536,16 @@
 //! the worst path is found among the derated ones: the late factors scale
 //! the launch clock and the data stages of a setup check and the early
 //! factors its capture clock, and a hold check exchanges early and late. A
-//! clock-to-output arc is a data stage: `-clock` scales the clock network
-//! alone, `-data` the register outputs and the logic behind them. The
+//! clock waveform reaching a data pin through combinational logic retains
+//! its clock factors and can share a propagated clock segment with capture.
+//! A register launches data at its output, with the data factor on the
+//! clock-to-output arc and the logic behind it. The
 //! edges of the clock waveform, the source latency, the network latency of
 //! an ideal clock, the I/O delays, the uncertainty, the slews and the values
 //! of the checks keep their own semantics and are not scaled, as in OpenSTA
 //! 3.1.0. A net without extracted parasitics has no wire delay to scale. A
 //! factor that is not a positive number is a [`StaError::InvalidDerate`].
+//! An unrepresentable delay or arrival is a [`StaError::NonFinite`].
 //!
 //! A reported path states at each pin the factor that scaled its stage
 //! ([`PathPoint::derate`]) beside the scaled increment
@@ -700,7 +702,7 @@ use exceptions::{Capture, Origin, Requirement, Tag};
 /// [`StaError::NoCaptureClock`] when the clock pin of a check is reached by
 /// no clock when there are no delay bounds, a
 /// [`StaError::NoEdges`], a [`StaError::NonPositivePeriod`] or a
-/// [`StaError::NonFinite`] when a constraint states no usable number, and a
+/// [`StaError::NonFinite`] when a constraint or a computed time is nonfinite, and a
 /// [`StaError::InvalidDerate`] for a timing derate that is not positive; a
 /// [`StaError::UnknownInputPort`], a
 /// [`StaError::UnknownOutputPort`], a [`StaError::UnknownNet`] or a
@@ -2306,7 +2308,7 @@ pub enum StaError {
         /// The name of the clock.
         clock: String,
     },
-    /// A number of the constraints is NaN or infinite.
+    /// A constraint or computed timing value is NaN or infinite.
     NonFinite {
         /// What the number is, for example `period of clock "vclk"`.
         what: String,
@@ -2927,6 +2929,8 @@ struct Times {
     arrival: f64,
     /// The required time at the endpoint in ps.
     required: f64,
+    /// The checked setup or hold slack used to select this path, in ps.
+    slack: f64,
     /// The capture time in ps, before the adjustments.
     capture: f64,
     /// How much later in ps the pins of the data path are reported.
@@ -3335,7 +3339,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let mut slacks = Vec::new();
         for analysis in ANALYSES {
             let required = self.required(analysis, &endpoints)?;
-            slacks.extend(self.pin_slacks(analysis, &required));
+            slacks.extend(self.pin_slacks(analysis, &required)?);
         }
         slacks.sort_by(|a, b| a.pin.cmp(&b.pin).then(a.analysis.cmp(&b.analysis)));
         let slews = self.pin_slews();
@@ -3613,16 +3617,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     // Different clock slews can reverse the arrival order
                     // across this arc. Compare at the output, as in the sweep.
                     for source in self.annotation_sources(edge, from, to, analysis) {
-                        let Some((delay, mut time)) = self.carried(e, source, to)? else {
+                        let Some(candidate) = self.carried(e, source, to, analysis)? else {
                             continue;
                         };
-                        // The annotation states the delay as the cell gives
-                        // it, but the arrival kept is the derated one of the
-                        // sweep.
-                        if !self.ideal_edge(source.tag, edge) {
-                            time += delay * (self.derate(e, &source, analysis) - 1.0);
-                        }
-                        let candidate = (delay, time);
                         if kept.is_none_or(|(_, time)| !analysis.is_worse(time, candidate.1)) {
                             kept = Some(candidate);
                         }
@@ -3652,6 +3649,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         e: EdgeId,
         source: Arrival,
         to: Transition,
+        analysis: Analysis,
     ) -> Result<Option<(f64, f64)>, StaError> {
         let edge = &self.graph.edges[e.0];
         let EdgeKind::Arc { arc, .. } = &edge.kind else {
@@ -3677,7 +3675,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let time = if ideal {
             source.time
         } else {
-            source.time + delay
+            // Select by the same derated increment as the forward sweep.
+            // The annotation itself carries the nominal delay.
+            let scaled = self.scaled_delay(e, &source, analysis, delay)?;
+            self.finite_at(edge.to, "arrival", source.time + scaled)?
         };
         Ok(Some((delay, time)))
     }
@@ -4214,7 +4215,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                                 selectors: self.exceptions.at_start(self.netlist, v.0, &origin),
                                 phase: waveform.clock.edge(edge),
                                 selected: false,
-                                launch: None,
+                                launch: self.launch_event(network, v, edge, None),
                             })?;
                         }
                     }
@@ -4443,6 +4444,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         edge: Transition,
         candidate: Arrival,
     ) -> Result<(), StaError> {
+        self.finite_at(v, "arrival", candidate.time)?;
         let tag = candidate.tag;
         let at = arrivals.states.iter().position(|&(state, _)| state == tag);
         // The candidate adds an arrival where its state keeps none for its
@@ -4621,7 +4623,13 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let rebase = cycles * period;
         let step = |launch, delay| Step {
             tag: ArrivalTag::Data {
-                origin,
+                // The latch launches a new data path even if its D pin
+                // was driven directly by the clock waveform.
+                origin: if origin == DataOrigin::ClockPort {
+                    DataOrigin::Constrained
+                } else {
+                    origin
+                },
                 selectors,
                 selected,
                 phase,
@@ -4796,16 +4804,40 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             return Ok((self.network_latency(e, source, analysis), source.slew));
         }
         let (delay, slew) = self.physical_timing(e, source.slew, to)?;
-        Ok((delay * self.derate(e, source, analysis), slew))
+        Ok((self.scaled_delay(e, source, analysis, delay)?, slew))
     }
 
-    /// The factor `set_timing_derate` scales the delay of the edge `e` by
-    /// where it carries `source` to the edge `to` under `analysis`: of the
-    /// analysis itself, of the clock network where `source` is a clock
-    /// waveform and the edge is no clock-to-output arc, else of the data
-    /// paths, and of the net where `e` is a net edge with an extracted
-    /// wire, else of the cell. A net without parasitics and an ideal clock
-    /// crossing its network have no wire delay to scale: 1.0.
+    fn scaled_delay(
+        &self,
+        e: EdgeId,
+        source: &Arrival,
+        analysis: Analysis,
+        delay: f64,
+    ) -> Result<f64, StaError> {
+        self.finite_at(
+            self.graph.edges[e.0].to,
+            "scaled delay",
+            delay * self.derate(e, source, analysis),
+        )
+    }
+
+    fn finite_at(&self, pin: VertexId, quantity: &str, value: f64) -> Result<f64, StaError> {
+        if value.is_finite() {
+            Ok(value)
+        } else {
+            let pin = self
+                .netlist
+                .report_name(self.graph.vertices[pin.0].terminal);
+            Err(StaError::NonFinite {
+                what: format!("{quantity} at {pin:?}"),
+            })
+        }
+    }
+
+    /// Both a clock network arrival and its copy timed at a data endpoint
+    /// carry the clock waveform up to a register or latch launch. A net
+    /// without extracted parasitics and an ideal clock crossing its network
+    /// have no physical delay to scale.
     fn derate(&self, e: EdgeId, source: &Arrival, analysis: Analysis) -> f64 {
         let edge = &self.graph.edges[e.0];
         if self.ideal_edge(source.tag, edge) {
@@ -4816,7 +4848,15 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             Analysis::Min => &derate.early,
             Analysis::Max => &derate.late,
         };
-        let paths = if source.tag.is_clock_network() && !clock_to_output(edge) {
+        let waveform = matches!(
+            source.tag,
+            ArrivalTag::Clock { .. }
+                | ArrivalTag::Data {
+                    origin: DataOrigin::ClockPort,
+                    ..
+                }
+        );
+        let paths = if waveform && !clock_to_output(edge) && self.graph.latch_arc(edge).is_none() {
             &paths.clock
         } else {
             &paths.data
@@ -5137,17 +5177,16 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 let Some(data) = self.trace(analysis, endpoint.vertex, edge, arrival) else {
                     return;
                 };
-                let slack = analysis.slack(times.arrival, times.required);
                 // The last of equal slacks is kept, so a rising edge wins
                 // over a falling one.
                 if worst
                     .as_ref()
-                    .is_none_or(|kept| analysis.slack(kept.1.arrival, kept.1.required) >= slack)
+                    .is_none_or(|kept| kept.1.slack >= times.slack)
                 {
                     worst = Some((data, times));
                 }
             },
-        );
+        )?;
         let Some((data, times)) = worst else {
             return Ok(None);
         };
@@ -5166,7 +5205,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         analysis: Analysis,
         seen: &mut [bool],
         mut visit: impl FnMut(ArrivalTag, Transition, Arrival, Times),
-    ) {
+    ) -> Result<(), StaError> {
         let terminal = self.graph.vertices[endpoint.vertex.0].terminal;
         let clock = output.map(|(constraint, clock)| (constraint.clock.as_str(), clock));
         let capture_clock = clock.map(|(name, _)| Capture::new(name, Transition::Rise));
@@ -5213,10 +5252,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                         reconvergence: 0.0,
                         check: Adjustment::OutputDelay(output_delay),
                     },
-                );
+                )?;
                 visit(tag, edge, arrival, times);
             }
         }
+        Ok(())
     }
 
     /// What the exceptions do to the path that ends at `terminal` with the
@@ -5294,10 +5334,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 let clock = capture.clock.map(|(_, launch, _)| launch.name);
                 // The last of equal slacks is kept, so a rising edge wins
                 // over a falling one.
-                let slack = analysis.slack(times.arrival, times.required);
                 if worst
                     .as_ref()
-                    .is_none_or(|kept| analysis.slack(kept.3.arrival, kept.3.required) >= slack)
+                    .is_none_or(|kept| kept.3.slack >= times.slack)
                 {
                     worst = Some((data, capture_points, clock, times));
                 }
@@ -5411,7 +5450,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 let Some(data) = slots[edge.index()] else {
                     continue;
                 };
-                let launch = self.launch_clock(analysis, tag);
+                let launch = self.launch_clock(analysis, endpoint.vertex, edge, data);
                 for &capture in &captures {
                     let Some(value) = self.constraint(
                         endpoint.vertex,
@@ -5453,7 +5492,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                             reconvergence: self.reconvergence(launch.as_ref(), &capture, analysis),
                             check: check_adjustment(capture.check.timing_type, value),
                         },
-                    );
+                    )?;
                     times.borrow = capture
                         .window
                         .map(|window| window.borrow(data.time, times.capture, value));
@@ -5482,7 +5521,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             reconvergence,
             check,
         }: Terms,
-    ) -> Times {
+    ) -> Result<Times, StaError> {
         let (clock_time, capture_phase) = capture.unwrap_or_default();
         let period = clock.map_or(0.0, |(_, period)| period);
         let launch_phase = self.phase(data.tag);
@@ -5532,15 +5571,20 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 .iter()
                 .map(|adjustment| adjustment.signed())
                 .sum::<f64>();
-        Times {
+        // Even finite propagated times can overflow when shifted onto the
+        // capture cycle or combined with a large requirement. Check before
+        // comparing endpoints in either the forward or the backward pass.
+        let slack = finite(analysis.slack(arrival, required), "endpoint slack")?;
+        Ok(Times {
             arrival,
             required,
+            slack,
             capture,
             data_shift,
             capture_shift,
             adjustments,
             borrow: None,
-        }
+        })
     }
 
     /// The pins of the clock network from the clock's source port to `pin`,
@@ -5576,23 +5620,34 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
 
     /// Look up the clock path directly from the launch event retained by
     /// the data sweep. No retained event means no credit.
-    fn launch_clock(&self, analysis: Analysis, tag: ArrivalTag) -> Option<(LaunchEvent, Trace)> {
+    fn launch_clock(
+        &self,
+        analysis: Analysis,
+        pin: VertexId,
+        edge: Transition,
+        data: Arrival,
+    ) -> Option<(LaunchEvent, Trace)> {
         let ArrivalTag::Data {
             launch: Some(event),
+            origin,
             ..
-        } = tag
+        } = data.tag
         else {
             return None;
         };
-        let tag = ArrivalTag::Clock {
-            launch: event.source,
-            source_edge: event.source_edge,
+        let end = if origin == DataOrigin::ClockPort {
+            // The data path itself carries the waveform up to this pin.
+            // Follow its predecessors, including any exception selectors.
+            (pin, edge, data)
+        } else {
+            let tag = ArrivalTag::Clock {
+                launch: event.source,
+                source_edge: event.source_edge,
+            };
+            let clock = self.arrivals[analysis.index()][event.pin.0].get(tag, event.edge)?;
+            (event.pin, event.edge, clock)
         };
-        let clock = self.arrivals[analysis.index()][event.pin.0].get(tag, event.edge)?;
-        Some((
-            event,
-            self.clock_chain(analysis, (event.pin, event.edge, clock))?,
-        ))
+        Some((event, self.clock_chain(analysis, end)?))
     }
 
     /// The credit in ps at the last pin shared by launch and capture. Each
@@ -5633,7 +5688,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let difference = |at: &(VertexId, Transition, Arrival)| -> Option<f64> {
             let late = self.arrivals[Analysis::Max.index()][at.0 .0].get(at.2.tag, at.1)?;
             let early = self.arrivals[Analysis::Min.index()][at.0 .0].get(at.2.tag, at.1)?;
-            Some(late.time - early.time)
+            Some((late.time - early.time).abs())
         };
         let Some((launch_at, capture_at)) = capture_path.iter().rev().find_map(|capture_at| {
             launch_path
@@ -5706,7 +5761,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     analysis,
                     &mut seen,
                     |tag, edge, _, times| keep(tag, edge, &times),
-                ),
+                )?,
                 End::Checks => {
                     self.check_times(endpoint, analysis, &mut seen, |tag, edge, _, _, times| {
                         keep(tag, edge, &times)
@@ -5752,11 +5807,12 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                                 let Some(required_w) = required[w][at][to.index()].through else {
                                     continue;
                                 };
-                                *slot = Some(tighten(
-                                    analysis,
-                                    *slot,
+                                let required = self.finite_at(
+                                    v,
+                                    "required time",
                                     required_w - (step.delay - step.rebase),
-                                ));
+                                )?;
+                                *slot = Some(tighten(analysis, *slot, required));
                             }
                         }
                     }
@@ -5771,7 +5827,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// it keeps, with the arrival and the required time that give it, in the
     /// order of the graph's vertices. A vertex no timed path passes is left
     /// out.
-    fn pin_slacks(&self, analysis: Analysis, required: &Required) -> Vec<PinSlack> {
+    fn pin_slacks(
+        &self,
+        analysis: Analysis,
+        required: &Required,
+    ) -> Result<Vec<PinSlack>, StaError> {
         let mut slacks = Vec::new();
         for (v, arrivals) in self.arrivals[analysis.index()].iter().enumerate() {
             let mut worst: Option<PinSlack> = None;
@@ -5784,7 +5844,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     let (Some(source), Some(required)) = (source, required) else {
                         continue;
                     };
-                    let slack = analysis.slack(source.time, required);
+                    let slack = self.finite_at(
+                        VertexId(v),
+                        "slack",
+                        analysis.slack(source.time, required),
+                    )?;
                     if worst.as_ref().is_none_or(|kept| slack < kept.slack) {
                         worst = Some(PinSlack {
                             pin: self.netlist.report_name(self.graph.vertices[v].terminal),
@@ -5798,7 +5862,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             }
             slacks.extend(worst);
         }
-        slacks
+        Ok(slacks)
     }
 
     /// The pins from where the arrival at `v` on `edge` starts down to `v`,
@@ -5940,7 +6004,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             clock: clock.unwrap_or_default().to_owned(),
             arrival: times.arrival,
             required: times.required,
-            slack: analysis.slack(times.arrival, times.required),
+            slack: times.slack,
             capture: times.capture,
             adjustments: times.adjustments,
             launch_reference,

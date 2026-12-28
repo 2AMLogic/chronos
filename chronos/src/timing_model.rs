@@ -74,6 +74,14 @@
 //! contribute to the sequential tables. Hidden checks use the original
 //! timing constraints.
 //!
+//! Liberty delay tables carry nominal increments. A parent applies its
+//! design-wide timing derate once to each macro arc. For a combinational
+//! block this reproduces flat timing when all increments collapsed into
+//! that arc use the same factor. With extracted wires, cell and net factors
+//! must therefore agree for each path type and analysis. A sequential
+//! block's tables also fold in clock latency and check values. Flat timing
+//! for those blocks requires unit factors in extraction and in the parent.
+//!
 //! * **Combinational arcs** are indexed by the slew at `A` and the load at
 //!   `O`. At a sample every data input of the block has the slew of the row,
 //!   on both edges, and the output `O` loads the capacitance of the column;
@@ -137,6 +145,8 @@
 //!
 //! * a timing exception (`set_false_path`, `set_multicycle_path`,
 //!   `set_max_delay`, `set_min_delay`) in the constraints;
+//! * a design-wide timing derate that cannot be applied to a macro arc
+//!   as a single factor ([`ModelError::TimingDerate`]);
 //! * no clock, or more than one; a generated clock is outside the SDC reader,
 //!   which refuses the file;
 //! * a latch;
@@ -613,6 +623,9 @@ pub enum ModelError {
         /// `set_multicycle_path`, `set_max_delay` or `set_min_delay`.
         command: &'static str,
     },
+    /// Non-unit timing derates on a sequential block, or distinct cell and
+    /// net factors on a block with extracted wires.
+    TimingDerate,
     /// The block has no clock, or more than one.
     Clocks {
         /// The clocks the constraints define.
@@ -730,6 +743,9 @@ impl fmt::Display for ModelError {
             Self::TimingException { command } => {
                 write!(f, "the constraints state a timing exception, {command}")
             }
+            Self::TimingDerate => f.write_str(
+                "non-unit timing derates require a combinational block with a common cell and net factor wherever the block has extracted wires",
+            ),
             Self::Clocks { found } => write!(
                 f,
                 "the block needs one clock and its constraints define {}: {}",
@@ -1092,6 +1108,14 @@ impl<'a, 'lib> Block<'a, 'lib> {
             .sources
             .first()
             .and_then(|source| inputs.iter().position(|input| &input.name == source));
+        let derate = constraints.derate;
+        let has_wires = request.spef.is_some_and(|spef| !spef.nets.is_empty());
+        let split_factors = [derate.early, derate.late]
+            .iter()
+            .any(|paths| paths.clock.cell != paths.clock.net || paths.data.cell != paths.data.net);
+        if (!registers.is_empty() && derate != Default::default()) || (has_wires && split_factors) {
+            return Err(ModelError::TimingDerate);
+        }
         let mut block = Self {
             netlist,
             library: request.library,
@@ -1383,6 +1407,8 @@ impl<'a, 'lib> Block<'a, 'lib> {
         loads: impl Fn(&str) -> f64,
     ) -> TimingConstraints {
         let mut constraints = reference.clone();
+        // The parent applies its design-wide factor to the whole macro arc.
+        constraints.derate = Default::default();
         // Measure from the block port. The parent supplies the ideal network
         // estimate, while a propagated clock still times the internal tree.
         for clock in constraints.clocks.values_mut() {

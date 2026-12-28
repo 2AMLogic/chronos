@@ -311,6 +311,12 @@ where the child's loads and SPEF are mapped to the same terminals. These are
 fixture-specific comparisons; their bounds hold for these tables, which are
 linear in slew and load, and are not claims about other blocks.
 
+The Liberty tables contain nominal delays. For a combinational block, apply
+the design-wide derates in the parent. If the block has extracted wires,
+use the same factor for cell and net delays within each clock/data and
+early/late category. Extraction returns `ModelError::TimingDerate` for
+split factors on extracted wires or non-unit factors on a sequential block.
+
 | Fixture | Slews (ps) | Loads (fF) | On the grid | Off the grid | Unequal slews |
 |---|---|---|---|---|---|
 | `comb_mux_adder` | 10, 15, 20, 25, 30, 40 | 2, 4, 6, 8, 10, 12 | 576 comparisons, at most 0.01 ps | 22 ps and 7 fF: at most 0.2 ps, measured 0.0000 ps | `ci` at 25 ps, the rest at 20 ps, `sum` at 8 fF and `cout` at 6 fF: at most 1 ps, measured 0.012 ps under `Min` and 0.550 ps under `Max` |
