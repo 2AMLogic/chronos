@@ -242,10 +242,13 @@ Also true on `main`:
 - The licence gate (cargo-deny, copyleft-notice scan, spec-route path check)
   runs in CI (#1, #11). No specification has been written under the spec
   route: [`docs/specs/`](docs/specs/README.md) holds only its README.
-- CI does not install OpenSTA or ngspice. The live-oracle test and the
-  ngspice tests of step responses, ramp-driven wires and cell characterization
-  skip there. CI runs the characterizer's arc discovery and stand-in simulator
-  tests and compares timing against the captured reports
+- CI builds ngspice-47 from its release tarball, checked by its hash and
+  cached per runner architecture (#200), and requires it, so the ngspice
+  tests of step responses, ramp-driven wires and cell characterization run
+  there and the log shows what each measured. CI does not install OpenSTA,
+  so the live-oracle test still skips there. CI runs the characterizer's
+  arc discovery and stand-in simulator tests and compares timing against the
+  captured reports
   ([`chronos-harness/tests/data/opensta/`](chronos-harness/tests/data/opensta/README.md)).
 - No speed claim has been made. The accuracy comparisons above cover
   `rc_pipeline` against OpenSTA (#90), two-moment delay and slew against
