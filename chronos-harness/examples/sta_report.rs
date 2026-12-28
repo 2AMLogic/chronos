@@ -6,7 +6,7 @@
 //! cargo run -p chronos-harness --example sta_report -- <path/to/file.sdc> [--raw]
 //! cargo run -p chronos-harness --example sta_report -- --top <module>
 //!     --lib <file.lib> --verilog <file.v> --sdc <file.sdc>
-//!     [--preset-clear-arcs] [--raw] [--write-sdf <file>]
+//!     [--preset-clear-arcs] [--raw] [--write-sdf <file>] [--clock-limits] [--no-crpr]
 //! ```
 //!
 //! Without `--raw` the JSON timing report parsed out of the oracle's text is
@@ -24,7 +24,10 @@
 //! harness's own instead of a fixture, as `tests/data/opensta/clear_preset/`
 //! is; `--preset-clear-arcs` then has the oracle search the `clear` and
 //! `preset` arcs of the library, which the run of a fixture does when the
-//! fixture says it has some. The executable is taken from `OPENSTA_BIN`, else
+//! fixture says it has some. `--clock-limits` prints the minimum pulse width
+//! and minimum period violations of the oracle instead of paths, as
+//! `tests/data/opensta/clock_limits/` holds them. `--no-crpr` turns off the
+//! oracle's clock reconvergence pessimism removal. The executable is taken from `OPENSTA_BIN`, else
 //! `sta` on `PATH`.
 
 use chronos_harness::fixtures;
@@ -37,6 +40,8 @@ fn main() -> ExitCode {
     let mut delay_calculator = None;
     let mut write_sdf = None;
     let mut preset_clear_arcs = false;
+    let mut clock_limits = false;
+    let mut no_crpr = false;
     let mut own: Option<(String, StaRun)> = None;
     let mut top = None;
     let mut lib = Vec::new();
@@ -49,6 +54,10 @@ fn main() -> ExitCode {
             raw = true;
         } else if arg == "--preset-clear-arcs" {
             preset_clear_arcs = true;
+        } else if arg == "--clock-limits" {
+            clock_limits = true;
+        } else if arg == "--no-crpr" {
+            no_crpr = true;
         } else if arg == "--top" {
             top = args.next();
         } else if arg == "--lib" {
@@ -128,11 +137,17 @@ fn main() -> ExitCode {
         if let Some(calculator) = &delay_calculator {
             run = run.delay_calculator(calculator);
         }
+        if clock_limits {
+            run = run.clock_limits();
+        }
+        if no_crpr {
+            run = run.without_crpr();
+        }
         if let Some(path) = &write_sdf {
             // The oracle writes its file; what it prints is not captured.
             run = run.write_sdf(path).digits(6);
         }
-        if raw || write_sdf.is_some() {
+        if raw || clock_limits || write_sdf.is_some() {
             let status = sta.run_raw(&run).unwrap_or_else(|e| {
                 eprintln!("{name}: {e}");
                 std::process::exit(1);

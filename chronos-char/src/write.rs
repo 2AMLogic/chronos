@@ -36,9 +36,10 @@ pub(super) struct Tables<'a> {
     pub timings: Vec<Timing<'a>>,
     /// The constraint checks, each on the pin it sits on.
     pub constraints: Vec<Constraint<'a>>,
-    /// The leakage over the input states, for a combinational cell.
+    /// The leakage over the input states of a combinational cell, or the
+    /// resting states of a sequential one.
     pub leakage: Option<Leakage>,
-    /// The internal energy of each arc, on the output it sits on.
+    /// The internal energy of each arc, on the pin it sits on.
     pub powers: Vec<Power<'a>>,
 }
 
@@ -148,7 +149,8 @@ pub(super) fn cell(
                 timing(out, arc, sweep.loads_ff.len());
             }
         }
-        // A flip-flop's clock pin carries the energy of its own edges.
+        // A flip-flop's clock pin or a latch's enable pin carries the
+        // energy of its own edges.
         for arc in powers.iter().filter(|p| p.pin == pin.name) {
             internal_power(out, arc, sweep.loads_ff.len());
         }

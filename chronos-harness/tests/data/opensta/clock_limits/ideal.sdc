@@ -1,0 +1,5 @@
+create_clock -name clk -period 100 -waveform {0 40} [get_ports clk]
+set_input_transition 25 [get_ports clk]
+set_input_transition 5 [get_ports d]
+set_input_delay -clock clk 1 [get_ports d]
+set_output_delay -clock clk 1 [get_ports q]

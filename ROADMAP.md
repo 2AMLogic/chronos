@@ -104,6 +104,18 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    directories of `reg_to_reg`, `inv_chain` and `async_reset` agree with
    OpenSTA 3.1.0 within 1e-4 ps
    ([`chronos-harness/tests/clocks_sta.rs`](chronos-harness/tests/clocks_sta.rs)).
+   A check between clocks of two periods pairs their edges over the common
+   period of the two: setup and recovery the closest launch and capture
+   edges, hold and removal the matching pair, as OpenSTA 3.1.0 does; a data
+   arrival keeps the period of its launch clock, so paths launched by
+   clocks that share a phase but not a period never merge. Two clocks with
+   no common period within 1000 cycles of either are a
+   `StaError::NoCommonPeriod`, and a latch is timed within one period, a
+   `StaError::LatchClockPeriod` otherwise. A design of the harness's own
+   with the ratios 1:2, 2:1 and 2:3, I/O delays against virtual clocks of
+   other periods and four multicycle paths agrees with the oracle within
+   1e-4 ps
+   ([`chronos-harness/tests/multi_period_sta.rs`](chronos-harness/tests/multi_period_sta.rs)).
    A check between two registers on a propagated clock is given the clock
    reconvergence pessimism of its launch and capture clock paths back: the
    lesser of the differences of the late and the early clock arrival at
@@ -316,7 +328,9 @@ wire model has been weighed against each and stays Elmore. The engine times
 `clear` and `preset` arcs on flip-flops (#172) and extracts them in a block's
 black-box model (#198). The characterizer measures those arcs for flip-flops
 with one asynchronous pin (#188), flip-flops with both a clear and a preset,
-and latches with a clear, a preset, or both (#199).
+and latches with a clear, a preset, or both (#199), and writes the leakage
+and internal power of combinational cells (#174), flip-flops (#182) and
+latches (#217).
 
 ## Next
 
@@ -326,10 +340,11 @@ plan step 5 as the README states it. The next work is the first item of
 
 ## Later
 
-- **Extend the cell characterizer** (plan step 6) beyond combinational
-  cells, flip-flops and latches to the leakage and internal power of
-  latches, which depend on the stored state (combinational cells have
-  theirs, #174, and flip-flops theirs, #182)
+- **Extend the cell characterizer** (plan step 6) to the energy it leaves
+  out: the data pin of a flip-flop, and the data and asynchronous pin
+  transitions of a register or latch that change no output (combinational
+  cells, flip-flops and latches have their leakage and the energy of the
+  edges that change their outputs, #174, #182, #217)
   ([`README.md` §Why build this](README.md#why-build-this), item 2).
 - **In-process multi-corner STA**: all PVT/RC corners over one compiled timing
   graph (README §Why build this, item 1). The plan has no step for it.
