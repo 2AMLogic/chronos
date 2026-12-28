@@ -240,13 +240,33 @@ with the oracle's `clk'` read as `clk`. The source latency of `clk'` is
 that of the falling edge of `clk`, as the captures show, which is what
 the rule of the lesser credit above reads at `c0`.
 
-**Two clocks by name.** The credit from `ff_b` to `ff_c` is, in the
-captures, between `clk'` and `clk`: the program gives it where the two
-clock paths share the network, whatever the names of the clocks, and
-gives nothing where they share no pin, as the zero row of the path from
-`ff_d` on `clk2` to `ff_e` on `clk` shows. A generated clock is credited
-against the clock it is generated from in the same way: a run with
-`create_generated_clock` on `cA`, propagated, gives the path from `ff_a`
-to `ff_r` the same 4 ps, outside these captures, since `chronos::sta`
-has no generated clocks. `chronos::sta` goes by the pins as well, so the
-two agree on a check between two clocks on two ports, which share none.
+**Clock origin.** The path from `ff_b` to `ff_c` shares the source of
+`clk'` and `clk`. The path from `ff_d` on `clk2` to `ff_e` on `clk`
+has independent sources and zero credit. An OpenSTA probe with a propagated
+`create_generated_clock` on `cA` gave the path from `ff_a` to `ff_r`
+the same 4 ps. Chronos supports inversion on a propagated clock.
+
+## Mux and latch regressions
+
+Each row is the worst path to `capture/D` in OpenSTA 3.1.0. The tests
+check these slacks in ps at the endpoint and its driving pin. When the
+oracle is installed, they also compare its arrival and required times.
+
+| Netlist and SDC | Setup slack | Hold slack | Controlling setup event |
+|---|---:|---:|---|
+| `mux_launch` | −7.1625 | 39.2800 | B reaches the same launch CK as A. B has the worse slack after A receives its 20 ps credit. |
+| `mux_shared` | −2.3750 | 4.4400 | A launches and B captures through the same mux output. Both source latencies are independent. |
+| `open_latch` | −4.2500 | 57.9000 | Input data arrives at 35 ps. The open latch and buffer add 61 ps, against a 91.75 ps requirement. |
+| `open_latch.v`, `latch_opening.sdc` | 25.7500 | 57.9000 | Input data arrives at 5 ps between the 0 ps and 20 ps openings. Once the opening receives its credit, data controls setup. |
+
+In the latch design a second path starts at a flip-flop. The data passes
+through `latch2/D` while the latch is open. At `reg_capture/D` OpenSTA
+reports 109.60 ps arrival, 91.75 ps required and −17.85 ps slack. The
+upstream flip-flop and the capture flip-flop share a clock. The intervening
+latch starts a new setup path on its data arrival.
+
+Run the comparison from the repository root with the pinned oracle.
+
+```sh
+OPENSTA_BIN=/path/to/sta cargo test -p chronos-harness --test clock_tree_sta
+```

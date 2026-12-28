@@ -173,9 +173,10 @@ of the clock tree `clk'`, a derived clock of its own, where `chronos::sta`
 times that branch on the falling edge of `clk` and names `clk`: the test
 reads the captures with `clk'` as `clk`, the difference between the two's
 reports of the design, as the `README.md` of the design sets out. The
-credit is given by the pins the two clock paths share and not by the names
-of the clocks in either: the captures credit `clk'` against `clk`, and a
-check from `clk2` to `clk`, whose paths share nothing, gets a zero row.
+captures credit the inverted branch against its source. The mux cases in
+the same directory compare independent sources that meet on a common net.
+The launch and capture waveforms must trace to the same source for credit.
+The latch cases compare data-controlled and enable-controlled departures.
 The test runs the program again whenever it is installed.
 
 ## The clear and preset arcs

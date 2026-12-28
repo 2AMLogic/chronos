@@ -453,3 +453,112 @@ fn the_cases_match_the_live_oracle() -> R<()> {
     }
     Ok(())
 }
+
+/// Compare the worst capture and the backward slack at its driving pin.
+struct LaunchCase {
+    native: TimingResult,
+    oracle: Option<TimingReport>,
+}
+
+impl LaunchCase {
+    fn run(netlist: &str, constraints: &str) -> R<Self> {
+        let verilog = data_dir().join(format!("{netlist}.v"));
+        let sdc = data_dir().join(format!("{constraints}.sdc"));
+        let mut library = design::library()?;
+        let mut run = StaRun::new("top")
+            .liberty(fixtures::cells())
+            .verilog(&verilog)
+            .sdc(&sdc);
+        if netlist == "open_latch" {
+            let latch_lib = data_dir().join("../latches/latches.lib");
+            let source = std::fs::read_to_string(&latch_lib)?;
+            library
+                .cells
+                .extend(Library::from_ast(&chronos::liberty::parse(&source)?)?.cells);
+            run = run.liberty(latch_lib);
+        }
+        let verilog = std::fs::read_to_string(verilog)?;
+        let design = parse(&verilog)?;
+        let netlist = link(design.module("top").ok_or("missing top")?, &library)?;
+        let source = std::fs::read_to_string(sdc)?;
+        let constraints = TimingConstraints::try_from(&sdc::parse(&source, &netlist, &library)?)?;
+        let native = sta::analyze(&netlist, &constraints)?;
+        let oracle = if let Some(sta) = OpenSta::discover()? {
+            let oracle = sta.report(&run)?;
+            assert!(oracle.errors.is_empty(), "{:?}", oracle.errors);
+            Some(oracle.report)
+        } else {
+            None
+        };
+        Ok(Self { native, oracle })
+    }
+
+    /// Check the OpenSTA 3.1.0 measurements even when CI has no oracle.
+    #[track_caller]
+    fn check(
+        &self,
+        analysis: Analysis,
+        endpoint: &str,
+        driver: &str,
+        slack: f64,
+        expected_credit: f64,
+    ) {
+        let path = path(&self.native, endpoint, analysis);
+        near(path.slack, slack, endpoint);
+        near(credit(path), expected_credit, endpoint);
+        for pin in [endpoint, driver] {
+            let at_pin = self
+                .native
+                .slacks
+                .iter()
+                .find(|s| s.pin == pin && s.analysis == analysis)
+                .unwrap();
+            near(at_pin.slack, slack, pin);
+        }
+        if let Some(oracle) = &self.oracle {
+            let analysis = match analysis {
+                Analysis::Min => ReportAnalysis::Min,
+                Analysis::Max => ReportAnalysis::Max,
+            };
+            let expected = reported(oracle, endpoint, analysis);
+            near(path.arrival, expected.arrival_ps, endpoint);
+            near(path.required, expected.required_ps, endpoint);
+        }
+    }
+}
+
+#[test]
+fn two_clocks_can_launch_from_the_same_register_pin() -> R<()> {
+    let case = LaunchCase::run("mux_launch", "mux_launch")?;
+    let setup = path(&case.native, "capture/D", Analysis::Max);
+    assert_eq!(setup.points[0].pin, "b");
+    case.check(Analysis::Max, "capture/D", "launch/Q", -7.1625, 0.0);
+    case.check(Analysis::Min, "capture/D", "launch/Q", 39.2800, 0.0);
+    Ok(())
+}
+
+#[test]
+fn independent_clocks_share_no_source_latency_after_a_mux() -> R<()> {
+    let case = LaunchCase::run("mux_shared", "mux_shared")?;
+    case.check(Analysis::Max, "capture/D", "launch/Q", -2.3750, 0.0);
+    case.check(Analysis::Min, "capture/D", "launch/Q", 4.4400, 0.0);
+    Ok(())
+}
+
+#[test]
+fn a_transparent_latch_only_credits_a_path_launched_by_the_enable() -> R<()> {
+    let case = LaunchCase::run("open_latch", "open_latch")?;
+    case.check(Analysis::Max, "capture/D", "latch1/Q", -4.2500, 0.0);
+    case.check(Analysis::Max, "reg_capture/D", "latch2/Q", -17.8500, 0.0);
+    case.check(Analysis::Min, "capture/D", "latch1/Q", 57.9000, 20.0);
+    Ok(())
+}
+
+#[test]
+fn the_credit_can_change_which_event_controls_a_latch_departure() -> R<()> {
+    // Data arrives at 5 ps, between the 0 ps early and 20 ps late openings.
+    let case = LaunchCase::run("open_latch", "latch_opening")?;
+    case.check(Analysis::Max, "capture/D", "latch1/Q", 25.7500, 0.0);
+    case.check(Analysis::Min, "capture/D", "latch1/Q", 57.9000, 20.0);
+    Ok(())
+}

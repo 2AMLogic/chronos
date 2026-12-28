@@ -107,8 +107,10 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    after the uncertainty ([`Adjustment`](chronos/src/sta.rs)), with the
    worst path to an endpoint chosen once it is paid
    (`AnalysisOptions::clock_reconvergence`). Nothing is given back under an
-   ideal clock, where the launch and capture clock paths share no pin, or
-   on a path with a clock network on one side alone. Seven cases under the
+   ideal clock, between independent clock sources, or on a path with a
+   clock network on one side alone. Multiple waveforms at one launch pin
+   retain their own credit. Data passing an open latch starts a new setup
+   path at its D pin. Seven cases under the
    `clocks/` directories and the branching clock of
    [`chronos-harness/tests/clock_tree_sta.rs`](chronos-harness/tests/clock_tree_sta.rs)
    agree with OpenSTA 3.1.0 within 1e-4 ps. The uncertainty between two

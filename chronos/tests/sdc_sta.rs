@@ -1301,6 +1301,16 @@ fn source_latency_can_select_both_operating_condition_and_arrival() {
 }
 
 #[test]
+fn a_reversed_source_latency_adds_no_reconvergence_credit() {
+    let timing = propagated("set_clock_latency -source -early 20 [get_clocks clk]");
+    // This ordering already improves both slacks by 20 ps.
+    let setup = slack(&timing, "ff2/D", Analysis::Max, 11.6325 + 20.0);
+    assert_eq!(setup.adjustments, [Adjustment::Setup(11.8775)]);
+    let hold = slack(&timing, "ff2/D", Analysis::Min, 68.614 + 20.0);
+    assert_eq!(hold.adjustments, [Adjustment::Hold(3.551)]);
+}
+
+#[test]
 fn early_and_late_source_latencies_reach_the_launch_and_the_capture_apart() {
     let baseline = propagated("");
     let early_late =
