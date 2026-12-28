@@ -4,8 +4,8 @@
 //! only the other input to the gate matches the timing exception.
 
 use super::{
-    carries, clock_to_output, delay_root, exceptions, Analyzer, Edge, End, Endpoint, Exception,
-    InputReference, StartSource, Transition, VertexId, EDGES_BY_INDEX,
+    carries, clock_to_output, exceptions, Analyzer, Edge, End, Endpoint, Exception, InputReference,
+    StartSource, Transition, VertexId, EDGES_BY_INDEX,
 };
 use crate::sdc::Path;
 
@@ -46,7 +46,7 @@ impl Analyzer<'_, '_> {
         for &v in &self.graph.order {
             let start = self.starts[v.0];
             let clock_port = start.is_some_and(|s| matches!(s.source, StartSource::Clock(_)));
-            let physical_root = delay_root(&self.graph.vertices[v.0]) && !clock_port;
+            let physical_root = !clock_port && self.delay_root(&self.graph.vertices[v.0]);
             for to in EDGES_BY_INDEX {
                 let mut at = ClockUses {
                     clock_branch: clock_port,
@@ -67,7 +67,8 @@ impl Analyzer<'_, '_> {
                     let source = uses[edge.from.0][from.index()];
                     if clock_to_output(edge) {
                         at.data |= source.waveform;
-                        at.physical = true;
+                        // Q supplies a physical slew only if its clock pin can switch.
+                        at.physical |= source.waveform || source.physical;
                     } else {
                         at.clock_branch |= source.clock_branch;
                         at.waveform |= source.waveform;
@@ -104,7 +105,8 @@ impl Analyzer<'_, '_> {
         if !clock_only_outputs.is_empty() {
             for exception in &self.constraints.exceptions {
                 if let Exception::MaxDelay(bound) | Exception::MinDelay(bound) = exception {
-                    self.mark_bounded_outputs(&bound.path, &clock_only_outputs, &mut uses);
+                    let path = exceptions::wire_selectors(self.netlist, &bound.path);
+                    self.mark_bounded_outputs(&path, &clock_only_outputs, &mut uses);
                 }
             }
         }
@@ -112,10 +114,12 @@ impl Analyzer<'_, '_> {
         // Walk back from the consumers. A register or an untimed branch
         // keeps its network waveform. A data endpoint consumes reachable
         // waveform edges, while reconvergent data can need either polarity.
+        // A pin with a pulse width or period limit consumes the waveform.
+        let limited = self.limited_vertices();
         for &v in self.graph.order.iter().rev() {
             for to in EDGES_BY_INDEX {
                 let at = &mut uses[v.0][to.index()];
-                at.network |= self.graph.vertices[v.0].clock || !at.data;
+                at.network |= self.graph.vertices[v.0].clock || limited[v.0] || !at.data;
                 let needed = *at;
                 for (edge, from) in self.fanin_transitions(v, to) {
                     if !clock_to_output(edge) {

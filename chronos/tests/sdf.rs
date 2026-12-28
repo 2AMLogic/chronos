@@ -1109,11 +1109,12 @@ fn names_are_escaped_by_the_sdf_rules() {
     // Each wire delays its load by 1 kΩ times the capacitance beyond it:
     // the 2 fF of u3/A and 1 fF of wire at n, and 1.5 fF of wire with the
     // 3 fF pin load of each port. The net bits come in the order of the
-    // netlist: the escaped port, n, then the bus bit a connection names.
+    // netlist: the port bits in port order, connected or not, then n, then
+    // the bits a connection names.
     let wires = delay(&[
+        &format!("(INTERCONNECT u2/ZN y[1] {})", both(4.5)),
         &format!("(INTERCONNECT u4/ZN \"\\\\z[0] \" {})", both(4.5)),
         &format!("(INTERCONNECT \"\\\\u1\\/x /ZN\" u3/A {})", both(3.0)),
-        &format!("(INTERCONNECT u2/ZN y[1] {})", both(4.5)),
     ]);
     // The inverter behind the escaped instance loads n with 3 fF, u2 loads
     // y[1] with 4.5 fF, and u3 and u4 take the transition of the one before.

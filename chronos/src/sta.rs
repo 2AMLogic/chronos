@@ -10,9 +10,12 @@
 //! A net bit is one lumped capacitance: the capacitance of the pins that load
 //! it, the wire capacitance stated for it, and the pin load of an output port
 //! it reaches. Its fanout is its number of load terminals, an output port
-//! included. Without parasitics a net delays nothing: the edge from the driver
-//! of a net bit to one of its loads passes the arrival and the slew on
-//! unchanged.
+//! included. Net bits that continuous assignments join are one wire: each of
+//! them states the capacitance and the fanout of all of them, and the delay
+//! arcs of their driver are read at that load. Constant pin connections and
+//! net bits tied to constants contribute neither arrivals nor transitions.
+//! Without parasitics the edge from a net bit's driver to a
+//! load passes the arrival and the slew on unchanged.
 //!
 //! # Extracted parasitics
 //!
@@ -22,6 +25,9 @@
 //! load of an output port from the constraints, as for any other net bit, and
 //! a block does not restate them. A coupling capacitor counts at its full
 //! value, as if its other terminal were held still.
+//!
+//! Net bits that continuous assignments join are one wire, so one block
+//! annotates it, under any of their names, with the loads of all of them.
 //!
 //! * The load on the driver of an annotated net bit is the sum of its `*CAP`
 //!   records, the capacitance of the pins that load it and the pin load of
@@ -279,6 +285,54 @@
 //! a register launches lists the pins of its clock network first, from the
 //! clock's source port, and starts at the register. A check reports the
 //! capture clock network at the time of its selected edge.
+//!
+//! # Minimum pulse width and minimum period
+//!
+//! A pin of an instance may state the least time it has to stay high or low
+//! and the least clock period it works at. [`TimingResult::clock_limits`]
+//! checks them at every such pin a clock reaches, whatever else the pin is:
+//! a register clock, a latch enable or a pin of a combinational cell.
+//!
+//! The limits are read from these forms (Liberty Reference Manual):
+//!
+//! | Form | Limit |
+//! |---|---|
+//! | pin attributes `min_pulse_width_high`, `min_pulse_width_low` | high, low pulse |
+//! | pin attribute `min_period` | period |
+//! | pin group `min_pulse_width`: `constraint_high`, `constraint_low` | high, low pulse |
+//! | pin group `minimum_period`: `constraint` | period |
+//! | timing group `min_pulse_width`: `rise_constraint`, `fall_constraint` | high, low pulse |
+//! | timing group `minimum_period`: `rise_constraint`, `fall_constraint` | period |
+//!
+//! Where a pin states a limit in several forms, the largest applies, except
+//! that a `minimum_period` group supersedes the `min_period` attribute, as
+//! the manual says. A `when` condition is not evaluated: a conditional limit
+//! applies always, so the largest over all conditions does. A table of a
+//! timing group is read at the slew of the edge that opens the pulse, along
+//! `related_pin_transition` or `constrained_pin_transition`, which both name
+//! the pin itself; a `minimum_period` table at the late slew of each edge
+//! from each edge of the clock's source, the largest requirement applying.
+//! These are not supported, and the first two are listed as unchecked: a
+//! table along any other variable; a timing group whose `related_pin` is
+//! another pin; the `k_factor` scaling of the limits; and library-wide or
+//! `operating_conditions` scaling of them.
+//!
+//! The width of a high pulse runs from the latest rising edge at the pin to
+//! the earliest falling edge that the next edge of the clock's source gives,
+//! a low pulse the other way round, from the arrivals of the clock at the
+//! pin: the delays of its network, its source latency and, for an ideal
+//! clock, its network latency in place of the network's delays. A network
+//! that inverts the clock gives the high pulse at the pin the low phase of
+//! the waveform. The minimum period is compared with the period of the clock.
+//! A waveform whose two edges fall at the same point of the period has no
+//! pulse to measure: its width limits are listed as unchecked.
+//! Clock uncertainty and timing exceptions do not apply. Under
+//! [`AnalysisOptions::clock_reconvergence`] the [clock reconvergence
+//! pessimism](#clock-reconvergence-pessimism) of a propagated clock is added
+//! to a width: the two edges' paths share the pin itself, so the credit is
+//! the lesser of what the late and the early arrival of either edge differ
+//! by there. A limit that no clock can be checked against is in
+//! [`ClockLimits::unchecked`], never among the checks.
 //!
 //! # Latches and time borrowing
 //!
@@ -601,9 +655,13 @@ mod clock_paths;
 mod edges;
 mod exceptions;
 mod from_sdc;
+mod limits;
 mod parasitics;
 mod slew;
 pub use from_sdc::SdcConversionError;
+pub use limits::{
+    ClockLimits, LimitCheck, LimitKind, LimitStatus, UncheckedLimit, UncheckedReason,
+};
 use parasitics::Wire;
 pub use parasitics::{AnnotationError, WireModel};
 use slew::SlewScale;
@@ -621,6 +679,8 @@ use exceptions::{Capture, Origin, Requirement, Tag};
 ///
 /// Returns a [`StaError::NegativeCapacitance`] if a wire or a load terminal
 /// contributes a negative capacitance to its net.
+/// Returns a [`StaError::ConflictingWireLoads`] if aliases of one wire
+/// specify different wire capacitances in `constraints`.
 /// Returns a [`StaError::InvalidTransition`] if a cell transition table
 /// gives a negative or non-finite output slew at total load.
 ///
@@ -629,8 +689,8 @@ use exceptions::{Capture, Origin, Requirement, Tag};
 /// `preset` arc; a
 /// [`StaError::NoCaptureClock`] when the clock pin of a check is reached by
 /// no clock when there are no delay bounds, a
-/// [`StaError::NoEdges`] or a [`StaError::NonFinite`] when a constraint states
-/// no usable number; a [`StaError::UnknownInputPort`], a
+/// [`StaError::NoEdges`], a [`StaError::NonPositivePeriod`] or a
+/// [`StaError::NonFinite`] when a constraint states no usable number; a [`StaError::UnknownInputPort`], a
 /// [`StaError::UnknownOutputPort`], a [`StaError::UnknownNet`] or a
 /// [`StaError::UnknownClock`] when a constraint names what the design does not
 /// have; a [`StaError::UnknownClockSource`], a
@@ -1389,7 +1449,8 @@ pub struct TimingConstraints {
     pub inputs: BTreeMap<String, InputConstraint>,
     /// The output ports that are checked, by port name.
     pub outputs: BTreeMap<String, OutputConstraint>,
-    /// The wire capacitance of a net in fF, by net name.
+    /// The wire capacitance in fF, by any name of the wire. If more than
+    /// one alias is present, their capacitances must agree.
     pub wire_caps: BTreeMap<String, f64>,
     /// The four SDC timing exceptions in command order. Unsupported
     /// selectors return [`StaError::UnsupportedException`].
@@ -1653,16 +1714,21 @@ pub struct TimingResult {
     /// analysis: by pin name, the earliest paths before the latest ones. A
     /// pin no timed path passes is left out.
     pub slacks: Vec<PinSlack>,
-    /// The largest slew at each pin that an arrival reaches, over both
-    /// edges and both analyses, by pin name. A pin nothing reaches is left
-    /// out.
+    /// The largest slew at each pin over physical transitions and timed
+    /// arrivals, on both edges and under both analyses, by pin name.
+    /// Pins with no transition, including constant ties, are omitted.
     pub slews: Vec<PinSlew>,
     /// The load of every net bit, in the order of [`Netlist::nets`]: the
     /// capacitance its driver sees and its number of load terminals.
     pub loads: Vec<NetLoad>,
+    /// The minimum pulse width and minimum period checks of the pins of the
+    /// design that have such a limit, as the [module
+    /// documentation](self#minimum-pulse-width-and-minimum-period)
+    /// describes. Their slacks are not part of the slacks of the paths.
+    pub clock_limits: ClockLimits,
 }
 
-/// The largest slew at one pin over every arrival that reaches it.
+/// The largest slew at one pin over its physical transitions and timed arrivals.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PinSlew {
     /// The port, or `instance/pin`, as a timing report writes it.
@@ -2236,12 +2302,10 @@ pub enum StaError {
         /// The name of the clock.
         clock: String,
     },
-    /// The period of a clock is not a positive number.
+    /// The period of a clock is zero or negative.
     NonPositivePeriod {
         /// The name of the clock.
         clock: String,
-        /// The period in ps.
-        period: f64,
     },
     /// A path counts from an edge of a clock whose period has no common
     /// period with that of its capture clock within the limit: the edges
@@ -2295,6 +2359,15 @@ pub enum StaError {
         what: String,
         /// The offending capacitance in fF.
         value: f64,
+    },
+    /// Aliases of the same wire specify different wire capacitances.
+    ConflictingWireLoads {
+        /// The first net bit of the wire, by name.
+        wire: String,
+        /// One alias's capacitance in fF.
+        first: f64,
+        /// Another alias's capacitance in fF.
+        second: f64,
     },
     /// An input constraint names a port that is not an input port of the
     /// module.
@@ -2471,8 +2544,8 @@ impl fmt::Display for StaError {
                 "no clock reaches {clock_pin:?}, the clock pin of the check at {pin:?}"
             ),
             Self::NoEdges { clock } => write!(f, "clock {clock:?} states no edges"),
-            Self::NonPositivePeriod { clock, period } => {
-                write!(f, "period {period} of clock {clock:?} is not positive")
+            Self::NonPositivePeriod { clock } => {
+                write!(f, "the period of clock {clock:?} is not positive")
             }
             Self::NoCommonPeriod {
                 pin,
@@ -2504,6 +2577,14 @@ impl fmt::Display for StaError {
             ),
             Self::NonFinite { what } => write!(f, "{what} is not a finite number"),
             Self::NegativeCapacitance { what, value } => write!(f, "{what} is negative ({value} fF)"),
+            Self::ConflictingWireLoads {
+                wire,
+                first,
+                second,
+            } => write!(
+                f,
+                "aliases of wire {wire:?} specify different capacitances ({first} and {second} fF)"
+            ),
             Self::UnknownInputPort { port } => {
                 write!(f, "no input port {port:?} for an input constraint")
             }
@@ -3203,7 +3284,6 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 self.graph,
                 spef,
                 wire,
-                |net| self.constraints.wire_caps.contains_key(net),
                 |load| self.terminal_cap(load),
                 self.wire_model,
             )?;
@@ -3360,7 +3440,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 fanout,
             })
             .collect();
+        let clock_limits = self.clock_limits();
         Ok(TimingResult {
+            clock_limits,
             paths,
             unmatched,
             annotations,
@@ -3726,11 +3808,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// every number of the constraints is finite.
     fn check_numbers(&self) -> Result<(), StaError> {
         for (name, clock) in &self.constraints.clocks {
-            finite(clock.period, &format!("period of clock {name:?}"))?;
-            if clock.period <= 0.0 {
+            if finite(clock.period, &format!("period of clock {name:?}"))? <= 0.0 {
                 return Err(StaError::NonPositivePeriod {
                     clock: name.clone(),
-                    period: clock.period,
                 });
             }
             if clock.waveform.is_empty() {
@@ -3966,17 +4046,47 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         Ok(endpoints.into_values().collect())
     }
 
-    /// The wire capacitance of each net bit.
-    fn wire(&self) -> Result<Vec<f64>, StaError> {
-        let mut wire = vec![0.0; self.netlist.nets.len()];
+    /// Whether `terminal` is tied to a constant, on its connection or by an
+    /// assignment to its wire: it then never switches and launches nothing.
+    fn tied_to_constant(&self, terminal: Terminal) -> bool {
+        let net = match terminal {
+            Terminal::Port(net) => Some(net),
+            Terminal::Pin { instance, pin } => {
+                let pin = &self.netlist.instances[instance].pins[pin];
+                if pin.constant.is_some() {
+                    return true;
+                }
+                pin.net
+            }
+        };
+        net.is_some_and(|net| self.netlist.nets[net.0].constant.is_some())
+    }
+
+    /// Floating pins and input ports seed a physical transition even without
+    /// a timing constraint. A terminal tied to a constant never switches.
+    fn delay_root(&self, vertex: &Vertex<'_>) -> bool {
+        (vertex.fanin.is_empty() || (vertex.is_port() && vertex.direction != Direction::Output))
+            && !self.tied_to_constant(vertex.terminal)
+    }
+
+    /// The explicit capacitance of each wire, at its first bit.
+    fn wire(&self) -> Result<Vec<Option<f64>>, StaError> {
+        let mut wire = vec![None; self.netlist.nets.len()];
         for (name, cap) in &self.constraints.wire_caps {
-            let net = self
+            let head = self
                 .netlist
                 .nets
                 .iter()
                 .position(|bit| bit.name == name.as_str())
+                .and_then(|net| self.netlist.wire_head(NetId(net)))
                 .ok_or_else(|| StaError::UnknownNet { net: name.clone() })?;
-            wire[net] = *cap;
+            if let Some(first) = wire[head.0].replace(*cap).filter(|first| first != cap) {
+                return Err(StaError::ConflictingWireLoads {
+                    wire: self.netlist.nets[head.0].name.clone(),
+                    first,
+                    second: *cap,
+                });
+            }
         }
         Ok(wire)
     }
@@ -4001,16 +4111,19 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
 
     /// Finds the capacitance and the fanout of every net bit: the wire
     /// capacitance `wire` of each, and the capacitance of its load terminals.
-    fn find_loads(&mut self, wire: &[f64]) -> Result<(), StaError> {
+    /// Net bits that assignments join are one wire, so each of them then
+    /// states the total of all of them.
+    fn find_loads(&mut self, wire: &[Option<f64>]) -> Result<(), StaError> {
         let netlist = self.netlist;
         for (bit, wire) in netlist.nets.iter().zip(wire) {
-            if *wire < 0.0 {
+            let wire = wire.unwrap_or_default();
+            if wire < 0.0 {
                 return Err(StaError::NegativeCapacitance {
                     what: format!("wire capacitance of net {:?}", bit.name),
-                    value: *wire,
+                    value: wire,
                 });
             }
-            let mut cap = *wire;
+            let mut cap = wire;
             let mut fanout = 0;
             let mut seen = HashSet::new();
             for &load in &bit.loads {
@@ -4029,6 +4142,17 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             }
             self.caps.push(cap);
             self.fanout.push(fanout);
+        }
+        // Net bits that assignments join are one wire: each states the
+        // capacitance and the fanout of all of them, which its driver reads.
+        for aliases in netlist.wires().filter(|aliases| aliases.len() > 1) {
+            let (cap, fanout) = aliases.iter().fold((0.0, 0), |(cap, fanout), net| {
+                (cap + self.caps[net.0], fanout + self.fanout[net.0])
+            });
+            for net in aliases {
+                self.caps[net.0] = cap;
+                self.fanout[net.0] = fanout;
+            }
         }
         Ok(())
     }
@@ -4096,10 +4220,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     ) -> Result<(Vec<Arrivals>, Vec<PhysicalSlew>), StaError> {
         let mut arrivals: Vec<Arrivals> = vec![Arrivals::default(); self.graph.vertices.len()];
         let mut physical = vec![PhysicalSlew::default(); arrivals.len()];
-        // Delay calculation starts at every root. Ports without a transition
-        // constraint and floating pins start with zero slew.
         for (v, vertex) in self.graph.vertices.iter().enumerate() {
-            if delay_root(vertex) {
+            if self.delay_root(vertex) {
                 physical[v] = self.starts[v].map_or([0.0; 2], |s| s.slew).map(Some);
             }
         }
@@ -4252,6 +4374,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             }
             let unclocked_pin = bounds
                 && self.graph.vertices[v.0].clock
+                && !self.tied_to_constant(self.graph.vertices[v.0].terminal)
                 && !candidates
                     .iter()
                     .any(|(_, arrival)| arrival.tag.is_clock_network());
@@ -4420,6 +4543,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 if !analysis.is_worse(kept.time, candidate.time) {
                     kept.time = candidate.time;
                     kept.via = candidate.via;
+                    // It states what `time` already holds, so goes with it.
+                    kept.network = candidate.network;
                 }
                 kept.slew = analysis.worst(kept.slew, candidate.slew);
             }
@@ -6011,11 +6136,6 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             fanout: net.map(|net| self.fanout[net.0]),
         }
     }
-}
-
-/// Whether delay calculation starts here even without a timing constraint.
-fn delay_root(vertex: &Vertex<'_>) -> bool {
-    vertex.fanin.is_empty() || (vertex.is_port() && vertex.direction != Direction::Output)
 }
 
 /// Whether a timing graph edge carries this pair of transitions.
@@ -12476,8 +12596,7 @@ mod tests {
             assert_eq!(
                 analyze(&netlist, &constraints),
                 Err(StaError::NonPositivePeriod {
-                    clock: "slow".to_owned(),
-                    period
+                    clock: "slow".to_owned()
                 })
             );
         }
