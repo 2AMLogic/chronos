@@ -25,7 +25,20 @@
 //! among its fan-in. [`TimingGraph::order`] lists the vertices by level and,
 //! within a level, by index, so every edge leads forward in it. A cycle leaves
 //! vertices unplaced: no graph is returned, and the error names the vertices
-//! around a cycle. No loop is broken here.
+//! around a cycle. No loop is broken here, but one through the data-to-output
+//! arc of a latch is not a combinational loop: the latch captures at its data
+//! pin and launches from its enable, so [`LatchPins`] names the pins of each
+//! latch the graph reads, and a cycle that passes through such an arc is
+//! levelized with the arc left out of the ordering, for the analysis to
+//! iterate over ([`crate::sta`]). A cycle through delay arcs alone, with no
+//! latch arc in it, is still a [`GraphError::Loop`].
+//!
+//! A latch is read from its cell's `latch` group (Liberty Reference Manual
+//! R-2020.09, ch. 2, "latch Group"): a cell with one group whose `enable`
+//! and `data_in` each name one pin, the enable possibly inverted, and no
+//! `clear`, `preset` or `enable_also`. The latch is open while the enable
+//! holds, so the data pin launches through the data-to-output arc when the
+//! enable rises for `enable : "E"`, and when it falls for `enable : "E'"`.
 //!
 //! Nothing here panics on input. A netlist that cannot give a graph is a
 //! [`GraphError`].
@@ -33,8 +46,9 @@
 use std::collections::VecDeque;
 use std::fmt;
 
-use crate::liberty::{Direction, TimingArc, TimingSense, TimingType};
+use crate::liberty::{Direction, Expr, TimingArc, TimingSense, TimingType};
 use crate::netlist::{NetId, Netlist, Terminal};
+use crate::sta::Transition;
 
 /// Builds the timing graph of a netlist that [`link`](crate::netlist::link)
 /// resolved against a library, with every delay arc the library states: what
@@ -204,31 +218,18 @@ impl TimingGraph<'_> {
     /// vertex, and the queue is walked in nondecreasing level: that vertex sits
     /// at the highest level among the fan-in, so the level is known when the
     /// vertex joins, one above it. A vertex that no edge leads to starts at 0.
+    ///
+    /// A cycle is levelized again with the data-to-output arcs of latches left
+    /// out, since the analysis iterates over those; a cycle that remains is
+    /// combinational and is returned.
     fn levelize(&mut self) -> Option<Vec<VertexId>> {
-        let count = self.vertices.len();
-        let mut unplaced_fanin: Vec<usize> = self
-            .vertices
-            .iter()
-            .map(|vertex| vertex.fanin.len())
-            .collect();
-        let mut queue: VecDeque<(VertexId, usize)> = (0..count)
-            .filter(|&v| unplaced_fanin[v] == 0)
-            .map(|v| (VertexId(v), 0))
-            .collect();
-        let mut placed = 0;
-        while let Some((v, level)) = queue.pop_front() {
-            self.vertices[v.0].level = level;
-            placed += 1;
-            for &e in &self.vertices[v.0].fanout {
-                let to = self.edges[e.0].to.0;
-                unplaced_fanin[to] -= 1;
-                if unplaced_fanin[to] == 0 {
-                    queue.push_back((VertexId(to), level + 1));
-                }
+        if let Some(cycle) = self.place(false) {
+            if !self.edges.iter().any(|e| self.is_latch_arc(e)) {
+                return Some(cycle);
             }
-        }
-        if placed != count {
-            return Some(self.cycle(&unplaced_fanin));
+            if let Some(cycle) = self.place(true) {
+                return Some(cycle);
+            }
         }
 
         let deepest = self
@@ -245,13 +246,59 @@ impl TimingGraph<'_> {
         None
     }
 
-    /// A cycle among the vertices that `pending` leaves unplaced.
+    /// Kahn's algorithm over the fan-in edges, leaving the data-to-output
+    /// arcs of latches out when `skip_latch_arcs`. Returns the vertices of a
+    /// cycle where any stay unplaced.
+    fn place(&mut self, skip_latch_arcs: bool) -> Option<Vec<VertexId>> {
+        let mut unplaced_fanin: Vec<usize> = (0..self.vertices.len())
+            .map(|v| {
+                self.vertices[v]
+                    .fanin
+                    .iter()
+                    .filter(|&&e| !(skip_latch_arcs && self.is_latch_arc(&self.edges[e.0])))
+                    .count()
+            })
+            .collect();
+        let mut queue: VecDeque<(VertexId, usize)> = unplaced_fanin
+            .iter()
+            .enumerate()
+            .filter(|(_, &fanin)| fanin == 0)
+            .map(|(v, _)| (VertexId(v), 0))
+            .collect();
+        let mut placed = 0;
+        while let Some((v, level)) = queue.pop_front() {
+            self.vertices[v.0].level = level;
+            placed += 1;
+            for &e in &self.vertices[v.0].fanout {
+                if skip_latch_arcs && self.is_latch_arc(&self.edges[e.0]) {
+                    continue;
+                }
+                let to = self.edges[e.0].to.0;
+                unplaced_fanin[to] -= 1;
+                if unplaced_fanin[to] == 0 {
+                    queue.push_back((VertexId(to), level + 1));
+                }
+            }
+        }
+        (placed != self.vertices.len()).then(|| self.cycle(&unplaced_fanin, skip_latch_arcs))
+    }
+
+    /// Whether `edge` is the data-to-output arc of a latch the graph reads.
+    fn is_latch_arc(&self, edge: &Edge<'_>) -> bool {
+        matches!(edge.kind, EdgeKind::Arc { .. })
+            && self.vertices[edge.to.0]
+                .latch
+                .is_some_and(|latch| latch.data == edge.from)
+    }
+
+    /// A cycle among the vertices that `pending` leaves unplaced, not
+    /// following the data-to-output arcs of latches when `skip_latch_arcs`.
     ///
     /// The walk starts at the first unplaced vertex and follows fan-in edges
     /// among unplaced vertices. An unplaced vertex keeps an unplaced fan-in
     /// vertex, so the walk meets its own path; the path from there on is the
     /// cycle, backwards.
-    fn cycle(&self, pending: &[usize]) -> Vec<VertexId> {
+    fn cycle(&self, pending: &[usize], skip_latch_arcs: bool) -> Vec<VertexId> {
         let unplaced = |&v: &VertexId| pending[v.0] > 0;
         let mut at = vec![usize::MAX; self.vertices.len()];
         let mut path: Vec<VertexId> = Vec::new();
@@ -270,7 +317,9 @@ impl TimingGraph<'_> {
             let from = self.vertices[v.0]
                 .fanin
                 .iter()
-                .map(|&e| self.edges[e.0].from)
+                .map(|&e| &self.edges[e.0])
+                .filter(|edge| !(skip_latch_arcs && self.is_latch_arc(edge)))
+                .map(|edge| edge.from)
                 .find(unplaced);
             let Some(from) = from else { break };
             v = from;
@@ -287,8 +336,13 @@ pub struct Vertex<'lib> {
     /// The direction of the port or of the pin.
     pub direction: Direction,
     /// Whether the pin is the clock of a sequential cell: the related pin of a
-    /// clock-to-output arc or of a check of its cell. A port is never one.
+    /// clock-to-output arc or of a check of its cell. The enable of a latch
+    /// is one. A port is never one.
     pub clock: bool,
+    /// The latch of the cell this pin belongs to, on its data pin and on each
+    /// output the latch's data-to-output arc sits on; `None` on any other
+    /// pin, and on every pin of a cell whose latch the graph does not read.
+    pub latch: Option<LatchPins>,
     /// The checks on the pin, in the order the cell states them.
     pub checks: Vec<TimingCheck<'lib>>,
     /// 0 for a vertex that no edge leads to, else one above the highest level
@@ -300,12 +354,27 @@ pub struct Vertex<'lib> {
     pub fanout: Vec<EdgeId>,
 }
 
+/// The pins of a latch the graph reads: the ones its cell's `latch` group
+/// names, and the edge of the enable that opens it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LatchPins {
+    /// The data pin, `data_in` of the `latch` group.
+    pub data: VertexId,
+    /// The enable pin, `enable` of the `latch` group.
+    pub enable: VertexId,
+    /// The edge of the enable that opens the latch: the rising edge where
+    /// the latch is open while the enable is high, the falling edge where it
+    /// is open while the enable is low. The other edge closes it.
+    pub opens: Transition,
+}
+
 impl Vertex<'_> {
     fn new(terminal: Terminal, direction: Direction) -> Self {
         Self {
             terminal,
             direction,
             clock: false,
+            latch: None,
             checks: Vec::new(),
             level: 0,
             fanin: Vec::new(),
@@ -437,6 +506,20 @@ fn turned(mut cycle: Vec<VertexId>) -> Vec<VertexId> {
     cycle
 }
 
+/// The pin an `enable` expression names, and whether it is inverted: `E`
+/// opens the latch while high, `E'` or `!E` while low. `None` for any other
+/// expression.
+fn enable_pin(expr: &Expr) -> Option<(&str, bool)> {
+    match expr {
+        Expr::Var(name) => Some((name, false)),
+        Expr::Not(inner) => match inner.as_ref() {
+            Expr::Var(name) => Some((name, true)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// What a timing group of a cell is in the graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -520,6 +603,7 @@ impl<'net, 'lib> Builder<'net, 'lib> {
         self.add_vertices();
         self.add_net_edges();
         self.add_arcs()?;
+        self.add_latches();
         if let Some(cycle) = self.graph.levelize() {
             let cycle = cycle
                 .into_iter()
@@ -583,6 +667,57 @@ impl<'net, 'lib> Builder<'net, 'lib> {
             }
         }
         Ok(())
+    }
+
+    /// Marks the data pin and the outputs of each latch the graph reads, as
+    /// the [module documentation](self) states the conditions. A cell whose
+    /// `latch` group fails one of them keeps its arcs as it states them: its
+    /// data-to-output arc is a combinational arc, and a loop through it is a
+    /// [`GraphError::Loop`].
+    fn add_latches(&mut self) {
+        for (index, instance) in self.netlist.instances.iter().enumerate() {
+            let [latch] = instance.cell.latches.as_slice() else {
+                continue;
+            };
+            if latch.clear.is_some() || latch.preset.is_some() || latch.enable_also.is_some() {
+                continue;
+            }
+            let Some(enable) = latch.enable.as_ref().and_then(enable_pin) else {
+                continue;
+            };
+            let Some(Expr::Var(data)) = latch.data_in.as_ref() else {
+                continue;
+            };
+            let first_pin = self.first_pin[index];
+            let connected = |name: &str| {
+                instance
+                    .pins
+                    .iter()
+                    .position(|connection| connection.pin.name == name)
+                    .map(|pin| VertexId(first_pin.0 + pin))
+            };
+            let (Some(enable_pin), Some(data_pin)) =
+                (connected(enable.0), connected(data.as_str()))
+            else {
+                continue;
+            };
+            let pins = LatchPins {
+                data: data_pin,
+                enable: enable_pin,
+                opens: if enable.1 {
+                    Transition::Fall
+                } else {
+                    Transition::Rise
+                },
+            };
+            self.graph.vertices[data_pin.0].latch = Some(pins);
+            for edge in self.graph.vertices[data_pin.0].fanout.clone() {
+                let to = self.graph.edges[edge.0].to;
+                if matches!(self.graph.edges[edge.0].kind, EdgeKind::Arc { .. }) {
+                    self.graph.vertices[to.0].latch = Some(pins);
+                }
+            }
+        }
     }
 
     /// Joins the pins of the instance at `index` along `arc`, the timing group
