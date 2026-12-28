@@ -136,6 +136,15 @@ repository, and the follow-up issues below are where the fixes belong.
 | 5 | `netlist_parse` | `7130:3: expected a port or net declaration, an instance or 'endmodule', found 'assign'` | lines 7130 to 7132 of the netlist: three `assign` statements with which Yosys names a wire that is an alias of others, `assign sum_ext[15:0] = sum;` among them | a module with `assign b = a;` |
 | 6 | `netlist_link` | `22:59: no port "cmd_in[1]" in the netlist` (`sdc_parse`) | reached by an earlier revision of the block, which left an input bit unused: the linker makes a net for a bus bit only when an instance connects it, so a declared port bit that nothing connects has no net for a constraint to name. The block as checked in connects every port bit | a module with `input [1:0] a;` whose bit `a[1]` no instance connects, and an SDC with `[get_ports {a[1]}]` |
 
+Blockers 4 to 6 are fixed by the netlist reader (#219). Checked on the
+inputs above with the library loaded from an AST pruned of the constructs of
+blockers 1 to 3, a throwaway like the patches above: the netlist and the SDC
+as checked in then pass `netlist_parse`, `netlist_link` and `sdc_parse`
+unmodified. The link gives 1102 instances, 1181 net bits, one pin tied to a
+constant (`.D(1'h1)` of `_1875_`) and 47 net bits in the groups the three
+assignments join. The probe itself still stops at blocker 1, before those
+stages.
+
 ### The oracle command
 
 The command file is [`StaRun::command_file`](../../src/opensta.rs) of the
@@ -162,7 +171,7 @@ LEF files, so the command file then has no `read_lef` line.
 ## Follow-ups
 
 - #218 reads the Liberty constructs of blockers 1 to 3.
-- #219 reads the netlist constructs of blockers 4 to 6.
+- #219 reads the netlist constructs of blockers 4 to 6 (fixed).
 - #220 takes any differences between the engines' slacks once both time
   the block.
 

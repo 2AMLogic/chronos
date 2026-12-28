@@ -10,9 +10,12 @@
 //! A net bit is one lumped capacitance: the capacitance of the pins that load
 //! it, the wire capacitance stated for it, and the pin load of an output port
 //! it reaches. Its fanout is its number of load terminals, an output port
-//! included. Without parasitics a net delays nothing: the edge from the driver
-//! of a net bit to one of its loads passes the arrival and the slew on
-//! unchanged.
+//! included. Net bits that continuous assignments join are one wire: each of
+//! them states the capacitance and the fanout of all of them, and the delay
+//! arcs of their driver are read at that load. A pin tied to a constant, and
+//! a net bit an assignment ties to one, is reached by no arrival and starts
+//! none. Without parasitics a net delays nothing: the edge from the driver of
+//! a net bit to one of its loads passes the arrival and the slew on unchanged.
 //!
 //! # Extracted parasitics
 //!
@@ -473,7 +476,7 @@
 //!
 //! Nothing here panics on input. What cannot be analyzed is a [`StaError`].
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 use crate::graph::{
@@ -3622,6 +3625,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
 
     /// Finds the capacitance and the fanout of every net bit: the wire
     /// capacitance `wire` of each, and the capacitance of its load terminals.
+    /// Net bits that assignments join are one wire, so each of them then
+    /// states the total of all of them.
     fn find_loads(&mut self, wire: &[f64]) -> Result<(), StaError> {
         let netlist = self.netlist;
         for (bit, wire) in netlist.nets.iter().zip(wire) {
@@ -3650,6 +3655,23 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             }
             self.caps.push(cap);
             self.fanout.push(fanout);
+        }
+        // Net bits that assignments join are one wire: each states the
+        // capacitance and the fanout of all of them, which its driver reads.
+        let mut totals: HashMap<NetId, (f64, u32)> = HashMap::new();
+        for net in 0..netlist.nets.len() {
+            let head = netlist.aliases(NetId(net))[0];
+            let total = totals.entry(head).or_default();
+            total.0 += self.caps[net];
+            total.1 += self.fanout[net];
+        }
+        for net in 0..netlist.nets.len() {
+            let aliases = netlist.aliases(NetId(net));
+            if aliases.len() > 1 {
+                let total = totals[&aliases[0]];
+                self.caps[net] = total.0;
+                self.fanout[net] = total.1;
+            }
         }
         Ok(())
     }
