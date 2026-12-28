@@ -24,7 +24,7 @@
 
 use std::error::Error;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use chronos::liberty::Direction;
@@ -868,6 +868,28 @@ impl Scratch {
         std::fs::create_dir(&dir)?;
         Ok(Self(dir))
     }
+
+    /// Prints `deck`, writes it to `file` in the scratch directory and runs
+    /// `ngspice -b` on it there, so that whatever ngspice writes beside the
+    /// deck is removed with the directory. Returns the standard output of the
+    /// run followed by its standard error, and fails the test with both when
+    /// ngspice does not succeed.
+    fn run(&self, ngspice: &Path, file: &str, deck: &str) -> R<String> {
+        eprint!("{deck}");
+        std::fs::write(self.0.join(file), deck)?;
+        let output = Command::new(ngspice)
+            .arg("-b")
+            .arg(file)
+            .current_dir(&self.0)
+            .output()?;
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "ngspice failed on {deck}:\n{text}");
+        Ok(text)
+    }
 }
 
 impl Drop for Scratch {
@@ -1022,6 +1044,14 @@ fn elements(
     (resistors, capacitors, resistance, capacitance)
 }
 
+/// Appends to `deck` the controls every deck of this file shares: the
+/// tolerances of the solver, and a transient analysis that stops at `stop` ps
+/// in 20,000 steps.
+fn controls(deck: &mut String, stop: f64) {
+    deck.push_str(".option reltol=1e-6 abstol=1e-20 vntol=1e-10 chgtol=1e-26\n");
+    writeln!(deck, ".tran {:.6}p {stop}p", stop / 20_000.0).unwrap();
+}
+
 /// The net `net` of `rc_pipeline` as an ngspice deck: the elements of
 /// [`elements`], with the driver an ideal source that ramps from 0 to 1 V
 /// in the time a linear edge of `driver_slew` ps between 20 % and 80 %
@@ -1048,8 +1078,7 @@ fn ramp_deck(
         "* rc_pipeline, net {}: a ramp of {driver_slew:.4} ps between 20 % and 80 %\nVsrc src 0 PWL(0 0 {ramp}p 1 {stop}p 1)\n{resistors}{capacitors}",
         net.name
     );
-    deck.push_str(".option reltol=1e-6 abstol=1e-20 vntol=1e-10 chgtol=1e-26\n");
-    writeln!(deck, ".tran {:.6}p {stop}p", stop / 20_000.0).unwrap();
+    controls(&mut deck, stop);
     for load in loads {
         let load = node(load);
         writeln!(
@@ -1099,8 +1128,7 @@ fn fitted_deck(
         end,
         (fitted.rd_kohm * 1e4).round() / 1e4,
     );
-    deck.push_str(".option reltol=1e-6 abstol=1e-20 vntol=1e-10 chgtol=1e-26\n");
-    writeln!(deck, ".tran {:.6}p {stop}p", stop / 20_000.0).unwrap();
+    controls(&mut deck, stop);
     writeln!(
         deck,
         ".meas tran t_root WHEN v(root) = 0.5 RISE=1\n\
@@ -1185,20 +1213,7 @@ fn simulate(report: &TimingReport, recorded: &[Simulated; 5]) -> R<Option<Vec<Wi
                 let loads: Vec<&str> = of_net().map(|(_, load, _, _)| *load).collect();
                 let (driver_slew, _, _) = wire_of(report, loads[0]);
                 let deck = ramp_deck(block, netlist, &constraints, driver_slew, &loads);
-                eprint!("{deck}");
-                let file = format!("ramp{index}.cir");
-                std::fs::write(scratch.0.join(&file), &deck)?;
-                let output = Command::new(&ngspice)
-                    .arg("-b")
-                    .arg(&file)
-                    .current_dir(&scratch.0)
-                    .output()?;
-                let text = format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                assert!(output.status.success(), "ngspice failed on {deck}:\n{text}");
+                let text = scratch.run(&ngspice, &format!("ramp{index}.cir"), &deck)?;
                 for &(name, load, recorded_delay, recorded_slew) in of_net() {
                     let (driver, delay, slew) = wire_of(report, load);
                     near(driver, driver_slew, "the slew at the driver");
@@ -2140,20 +2155,7 @@ fn ngspice_measures_the_fitted_sources_at_the_roots_of_their_trees() -> R<()> {
                     .find(|block| block.name == net)
                     .ok_or_else(|| format!("the SPEF file has no net {net}"))?;
                 let deck = fitted_deck(block, netlist, &constraints, fitted);
-                eprint!("{deck}");
-                let file = format!("fitted{index}.cir");
-                std::fs::write(scratch.0.join(&file), &deck)?;
-                let output = Command::new(&ngspice)
-                    .arg("-b")
-                    .arg(&file)
-                    .current_dir(&scratch.0)
-                    .output()?;
-                let text = format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                assert!(output.status.success(), "ngspice failed on {deck}:\n{text}");
+                let text = scratch.run(&ngspice, &format!("fitted{index}.cir"), &deck)?;
                 let simulated_delay = measurement(&text, "t_root")?;
                 let simulated_slew = measurement(&text, "s_root")?;
                 let (recorded_delay, recorded_slew) = SIMULATED_ROOTS[index];
