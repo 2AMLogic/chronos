@@ -17,7 +17,8 @@ fetches the inputs, checks their SHA-256, and times the block with the two
 engines; the result is in `target/sky130-probe/probe.json` and summarised on
 stdout. The oracle is the executable `OPENSTA_BIN` names, else `sta` on
 `PATH`, else `openroad`; with none of the three the probe times `chronos`
-alone and says so. `scripts/sky130-probe.sh synth` maps the block with
+alone and says so. A run locks its output directory, so a second run on
+the same one waits for it. `scripts/sky130-probe.sh synth` maps the block with
 Yosys again first. The sections below are the first result, of 2026-12-28.
 
 ## Inputs
@@ -135,26 +136,6 @@ repository, and the follow-up issues below are where the fixes belong.
 | 5 | `netlist_parse` | `7130:3: expected a port or net declaration, an instance or 'endmodule', found 'assign'` | lines 7130 to 7132 of the netlist: three `assign` statements with which Yosys names a wire that is an alias of others, `assign sum_ext[15:0] = sum;` among them | a module with `assign b = a;` |
 | 6 | `netlist_link` | `22:59: no port "cmd_in[1]" in the netlist` (`sdc_parse`) | reached by an earlier revision of the block, which left an input bit unused: the linker makes a net for a bus bit only when an instance connects it, so a declared port bit that nothing connects has no net for a constraint to name. The block as checked in connects every port bit | a module with `input [1:0] a;` whose bit `a[1]` no instance connects, and an SDC with `[get_ports {a[1]}]` |
 
-With all six patched over, `chronos::sta` times the block: 890 paths, the
-stages taking `liberty_parse` 85 to 98 ms, `liberty_model` 74 to 79 ms,
-`netlist_parse` 4 ms, `netlist_link` 2 ms, `sdc` 0.5 ms and `sta` 28 to
-32 ms, 232 to 265 ms together, peak 95.5 MiB, against 0.58 to 0.64 s and
-120 MiB for the oracle inside its container. That run is a preview, not a
-result: the engine was patched and the netlist stripped of its constant
-and its `assign` statements by hand. All 890 endpoints matched, none on
-one side alone, and the least slacks were within 56.81 ps under `min`
-(median 44.80 ps) and 130.24 ps under `max` (median 36.45 ps), every one
-above 0.01 ps: `chronos` had −2019.589901 ps of worst negative slack and
-−12971.622552 ps of total negative slack, the oracle −1978.548828 ps and
-−12575.771852 ps, the totals of the unstripped netlist above, as the
-constant and the `assign` statements lie on no path that is negative. The
-differences are systematic, not scattered: every `RESET_B` removal check
-on the net the reset synchroniser drives is 44.797 ps lower in `chronos`,
-the 16 `SET_B` checks on it 56.810 ps, and at `_1875_/RESET_B`, where the
-pin's transition is the 150 ps of the port, the library removal time is
-377.703 ps in `chronos` against 336.893 ps in the oracle. The follow-up
-issues below take the blockers one by one and then the differences.
-
 ### The oracle command
 
 The command file is [`StaRun::command_file`](../../src/opensta.rs) of the
@@ -182,8 +163,8 @@ LEF files, so the command file then has no `read_lef` line.
 
 - #218 reads the Liberty constructs of blockers 1 to 3.
 - #219 reads the netlist constructs of blockers 4 to 6.
-- #220 takes the systematic differences of the preview once both engines
-  time the block.
+- #220 takes any differences between the engines' slacks once both time
+  the block.
 
 Until the first two are fixed the probe reports `slack statistics:
 unavailable`, and this file holds the first result. Each fix moves the

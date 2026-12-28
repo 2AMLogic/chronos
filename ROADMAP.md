@@ -336,9 +336,8 @@ plan step 5 as the README states it. The next work is the first item of
   `timing_type` values and the scalar template the format defines (#218),
   and the Verilog reader stops on the constant pin connection and the
   `assign` statements of the netlist (#219);
-  OpenSTA times the 888 endpoints. With those patched over in a throwaway
-  build the engines agree within 130.24 ps on every endpoint and within
-  0.01 ps on none, for #220 to explain.
+  OpenSTA times the 888 endpoints. Comparing the two engines' slacks waits
+  on those; #220 takes the differences.
 
 ## Blocked and waiting
 

@@ -1711,3 +1711,19 @@ fn a_diagnostic_record_is_a_whole_word_and_keeps_its_bracketed_code() {
         Some(("error", "Error: no such file"))
     );
 }
+
+#[test]
+fn report_rows_that_start_with_a_name_are_not_records() {
+    let text = "\
+Clock                   Period          Waveform
+----------------------------------------------------
+Error                 100.0000      0.0000   50.0000
+Error.bus             100.0000      0.0000   50.0000
+                                                 Error.n (net)
+Error: after the table
+";
+    let records: Vec<_> = chronos_harness::opensta::diagnostic_records(text)
+        .map(|(kind, _, line)| (kind, line))
+        .collect();
+    assert_eq!(records, [("error", "Error: after the table")]);
+}

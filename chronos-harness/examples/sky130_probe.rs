@@ -22,7 +22,8 @@
 //! analysis, at a threshold of 0.01 ps. The result is written to
 //! `<out>/probe.json`, with the report of each engine beside it. The files
 //! an earlier run left under those names are removed first, and the
-//! statistics come from the reports of this run alone. An oracle that
+//! statistics come from the reports of this run alone. A run locks the
+//! output directory, so another on the same one waits for it. An oracle that
 //! cannot start is recorded like any other blocker. The result is also
 //! summarised on stdout. Times are wall-clock; the peak resident size is
 //! `VmHWM` of `/proc/self/status`, on Linux alone.
@@ -34,7 +35,7 @@ use chronos::netlist::{link, parse as parse_verilog};
 use chronos::sdc;
 use chronos::sta::{self, AnalysisOptions, TimingConstraints};
 use chronos_harness::compare::{slack_statistics, SlackStatistics};
-use chronos_harness::opensta::{diagnostic_record, parse_report, OpenSta, StaRun};
+use chronos_harness::opensta::{diagnostic_records, parse_report, OpenSta, StaRun};
 use chronos_harness::report::TimingReport;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -49,6 +50,8 @@ const TOP: &str = "chronos_sky130_block";
 const LIBRARY: &str = "target/pdk/sky130_fd_sc_hd__tt_025C_1v80.lib";
 /// A slack difference above this, in ps, is listed.
 const THRESHOLD_PS: f64 = 0.01;
+/// The file in the output directory that a run locks.
+const LOCK: &str = ".lock";
 /// The files a run writes to the output directory.
 const ARTIFACTS: [&str; 6] = [
     "probe.json",
@@ -210,9 +213,15 @@ fn main() -> ExitCode {
 }
 
 /// Runs both engines on the inputs, and writes the result and the reports
-/// of this run to `out`.
+/// of this run to `out`. The run holds a lock on `out` until it returns, so
+/// a second run on the same directory waits instead of replacing the command
+/// file or the reports of this one.
 fn run_probe(inputs: Inputs, out: &Path, oracle: Choice) -> Probe {
     std::fs::create_dir_all(out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    let lock_path = out.join(LOCK);
+    let lock = std::fs::File::create(&lock_path)
+        .and_then(|file| file.lock().map(|()| file))
+        .unwrap_or_else(|e| panic!("{}: {e}", lock_path.display()));
     for artifact in ARTIFACTS {
         let file = out.join(artifact);
         match std::fs::remove_file(&file) {
@@ -262,6 +271,7 @@ fn run_probe(inputs: Inputs, out: &Path, oracle: Choice) -> Probe {
     };
     let json = serde_json::to_string_pretty(&probe).unwrap();
     std::fs::write(out.join("probe.json"), &json).unwrap_or_else(|e| panic!("{e}"));
+    drop(lock);
     probe
 }
 
@@ -439,7 +449,7 @@ fn time_oracle(sta: &OpenSta, inputs: &Inputs, out: &Path) -> (Oracle, Option<Ti
     let version = marker("CHRONOS_ORACLE_VERSION\t");
     let peak_rss_kb = marker("CHRONOS_ORACLE_MAXRSS\t")
         .and_then(|text| text.split_whitespace().next()?.parse().ok());
-    let diagnostics = diagnostics(stdout.lines().chain(stderr.lines()));
+    let diagnostics = diagnostics(&stdout, &stderr);
     let mut oracle = Oracle {
         executable,
         command,
@@ -496,13 +506,9 @@ fn time_oracle(sta: &OpenSta, inputs: &Inputs, out: &Path) -> (Oracle, Option<Ti
 }
 
 /// The error and warning records of a run, counted by code.
-fn diagnostics<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<Diagnostic> {
+fn diagnostics(stdout: &str, stderr: &str) -> Vec<Diagnostic> {
     let mut found: Vec<Diagnostic> = Vec::new();
-    for line in lines {
-        let line = line.trim();
-        let Some((kind, code)) = diagnostic_record(line) else {
-            continue;
-        };
+    for (kind, code, line) in diagnostic_records(stdout).chain(diagnostic_records(stderr)) {
         match found.iter_mut().find(|d| d.kind == kind && d.code == code) {
             Some(seen) => seen.count += 1,
             None => found.push(Diagnostic {
@@ -665,6 +671,100 @@ mod tests {
         assert_eq!(oracle.blocker.expect("a blocker").stage, "launch");
         assert!(probe.slack_statistics.is_none());
         assert!(out.join("probe.json").is_file());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An executable shell script named `sta` in `dir`.
+    #[cfg(unix)]
+    fn script(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("sta");
+        std::fs::write(&script, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_clock_row_is_not_an_error_of_the_oracle() {
+        let dir = scratch("clock-row");
+        let report = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/opensta/inv_chain.txt");
+        let report = std::fs::read_to_string(report)
+            .unwrap()
+            .replace("vclk", "Error.bus");
+        std::fs::write(dir.join("report.txt"), report).unwrap();
+        let cat = format!("cat '{}'\n", dir.join("report.txt").display());
+
+        let oracle = script(&dir, &cat);
+        let timed = run_probe(inv_chain(), &dir.join("out"), Choice::At(oracle));
+        let timed = timed.oracle.expect("the oracle ran");
+        assert!(timed.blocker.is_none());
+        assert!(timed.diagnostics.is_empty());
+        assert!(timed.result.is_some());
+
+        let oracle = script(&dir, &format!("{cat}echo 'Error: no clocks'\n"));
+        let failed = run_probe(inv_chain(), &dir.join("out"), Choice::At(oracle));
+        let failed = failed.oracle.expect("the oracle ran");
+        assert_eq!(
+            failed.blocker.expect("a blocker").diagnostic,
+            "Error: no clocks"
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overlapping_runs_on_one_directory_each_keep_their_own_inputs() {
+        let dir = scratch("overlap");
+        let out = dir.join("out");
+        let report = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/opensta/inv_chain.txt");
+        // The first oracle waits before it reads its command file; each
+        // keeps a copy of what it read.
+        let oracle = script(
+            &dir,
+            &format!(
+                "cd '{}'\n\
+                 if mkdir first 2>/dev/null; then\n\
+                 n=first; while [ ! -e release ]; do sleep 0.05; done\n\
+                 else n=second; fi\n\
+                 cp \"$4\" seen.$n\n\
+                 cat '{}'\n",
+                dir.display(),
+                report.display()
+            ),
+        );
+        let run = |name: &str| {
+            let mut inputs = inv_chain();
+            let sdc = dir.join(name);
+            std::fs::copy(&inputs.sdc, &sdc).unwrap();
+            inputs.sdc = sdc;
+            let (out, oracle) = (out.clone(), oracle.clone());
+            std::thread::spawn(move || run_probe(inputs, &out, Choice::At(oracle)))
+        };
+
+        let first = run("first.sdc");
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        while !dir.join("first").exists() {
+            assert!(Instant::now() < deadline, "the first oracle did not start");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let second = run("second.sdc");
+        // Long enough for a run that does not wait to replace the file.
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        std::fs::write(dir.join("release"), "").unwrap();
+
+        for (handle, seen, sdc) in [
+            (first, "seen.first", "first.sdc"),
+            (second, "seen.second", "second.sdc"),
+        ] {
+            let probe = handle.join().unwrap();
+            assert!(probe.slack_statistics.is_some());
+            assert!(probe.inputs.sdc.ends_with(sdc));
+            let read = std::fs::read_to_string(dir.join(seen)).unwrap();
+            assert!(read.contains(sdc), "{seen}: {read}");
+        }
 
         std::fs::remove_dir_all(dir).unwrap();
     }
