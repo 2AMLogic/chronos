@@ -159,6 +159,32 @@ which have the program state its version and its own peak resident size.
 The script takes `sta` on `PATH` over `openroad` and passes it without the
 LEF files, so the command file then has no `read_lef` line.
 
+## With the Liberty constructs of #218 read
+
+The sections above are the first result. At revision `9443f60` (the branch
+of #222, which reads the constructs of blockers 1 to 3), on the same inputs,
+`liberty_parse` and `liberty_model` complete and `chronos::sta` stops at
+stage `netlist_parse`, blocker 4, which #219 tracks:
+
+```text
+6676:8: expected a net name, found the number 1'h1
+```
+
+It still does not time the block, so the slack statistics are unavailable.
+The oracle was not run. Measured with rustc 1.100.0 (0ef1bc386 2026-11-09),
+release profile, on Linux 7.0.0-1018-aws x86_64, Intel Xeon Platinum 8488C,
+16 CPUs visible, after `scripts/sky130-probe.sh` or an equivalent fetch had
+placed the pinned library at the path given to `--lib`:
+
+```sh
+cargo build --release -p chronos-harness --example sky130_probe
+target/release/examples/sky130_probe \
+    --lib target/pdk/sky130_fd_sc_hd__tt_025C_1v80.lib \
+    --netlist chronos-harness/probes/sky130/sky130_block_netlist.v \
+    --sdc chronos-harness/probes/sky130/sky130_block.sdc \
+    --top chronos_sky130_block --out target/sky130-probe --no-oracle
+```
+
 ## Follow-ups
 
 - #218 reads the Liberty constructs of blockers 1 to 3.
