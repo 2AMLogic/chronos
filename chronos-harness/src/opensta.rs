@@ -76,6 +76,7 @@ impl std::error::Error for ParseError {}
 #[derive(Debug, Clone)]
 pub struct StaRun {
     top: String,
+    lef: Vec<PathBuf>,
     liberty: Vec<PathBuf>,
     verilog: Vec<PathBuf>,
     sdc: Option<PathBuf>,
@@ -92,6 +93,7 @@ impl StaRun {
     pub fn new(top: impl Into<String>) -> Self {
         Self {
             top: top.into(),
+            lef: Vec::new(),
             liberty: Vec::new(),
             verilog: Vec::new(),
             sdc: None,
@@ -124,6 +126,14 @@ impl StaRun {
     /// Name of the top-level module.
     pub fn top(&self) -> &str {
         &self.top
+    }
+
+    /// Adds a LEF file to read before the Liberty libraries, as OpenROAD
+    /// needs a technology and its cells to link a design. The `sta`
+    /// program reads no LEF file, so a run with one is for OpenROAD alone.
+    pub fn lef(mut self, path: impl Into<PathBuf>) -> Self {
+        self.lef.push(path.into());
+        self
     }
 
     /// Adds a Liberty library to read before linking.
@@ -198,11 +208,11 @@ impl StaRun {
         self
     }
 
-    /// The Tcl commands the run consists of: read, link, constrain, read
-    /// the parasitics, choose the delay calculator, search the `clear` and
-    /// `preset` arcs and read an SDF file if the run has them, then report
-    /// every endpoint's worst early and late path in ps and fF, or write
-    /// the run's SDF file.
+    /// The Tcl commands the run consists of: read the LEF files, read,
+    /// link, constrain, read the parasitics, choose the delay calculator,
+    /// search the `clear` and `preset` arcs and read an SDF file if the
+    /// run has them, then report every endpoint's worst early and late
+    /// path in ps and fF, or write the run's SDF file.
     pub fn command_file(&self) -> String {
         self.command_file_from(Path::new(""))
     }
@@ -221,15 +231,21 @@ impl StaRun {
         tcl
     }
 
-    /// The commands a run starts with: read, link, constrain, read the
-    /// parasitics, choose the delay calculator, search the `clear` and
-    /// `preset` arcs and read an SDF file if the run has them, then write
-    /// its SDF file if it has one.
+    /// The commands a run starts with: read the LEF files, read, link,
+    /// constrain, read the parasitics, choose the delay calculator, search
+    /// the `clear` and `preset` arcs and read an SDF file if the run has
+    /// them, then write its SDF file if it has one.
     fn setup_tcl(&self, base: &Path) -> String {
         let mut tcl = format!(
             "set top {}\nputs \"CHRONOS_DESIGN\\t$top\"\n",
             tcl_word(&self.top)
         );
+        for lef in &self.lef {
+            tcl.push_str(&format!(
+                "read_lef {}\n",
+                tcl_word(&base.join(lef).to_string_lossy())
+            ));
+        }
         for lib in &self.liberty {
             tcl.push_str(&format!(
                 "read_liberty {}\n",

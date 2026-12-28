@@ -1663,3 +1663,31 @@ fn the_live_oracle_reads_generated_wide_and_error_named_clocks() {
         parse_report(&captured("inv_chain").replace("vclk", "ErrorClk")).unwrap()
     );
 }
+
+#[test]
+fn the_command_file_reads_the_lef_files_before_the_libraries() {
+    let tcl = StaRun::new("block")
+        .lef("tech.lef")
+        .lef("cells lef[1].lef")
+        .liberty("cells.lib")
+        .verilog("block.v")
+        .sdc("block.sdc")
+        .command_file();
+    let lines: Vec<&str> = tcl.lines().collect();
+    let at = |line: &str| {
+        lines
+            .iter()
+            .position(|l| *l == line)
+            .unwrap_or_else(|| panic!("no line {line:?} in\n{tcl}"))
+    };
+    let tech = at(r#"read_lef "tech.lef""#);
+    let cells = at(r#"read_lef "cells lef\[1].lef""#);
+    let liberty = at(r#"read_liberty "cells.lib""#);
+    let verilog = at(r#"read_verilog "block.v""#);
+    assert!(tech < cells && cells < liberty && liberty < verilog);
+    // A run without a LEF file reads none, as the `sta` program cannot.
+    assert!(!StaRun::new("block")
+        .liberty("cells.lib")
+        .command_file()
+        .contains("read_lef"));
+}
