@@ -18,8 +18,7 @@ use chronos_char::{
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::io::Write as _;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Instant;
 
 const SKELETON: &str = include_str!("data/flops.lib");
@@ -194,34 +193,6 @@ const BOTH_PINS: [ResetFlop; 2] = [
     },
 ];
 
-/// Set by CI, which builds the pinned ngspice and puts it on the path, so
-/// that a test reaching for a missing simulator fails instead of skipping.
-const REQUIRE_NGSPICE: &str = "CHRONOS_REQUIRE_NGSPICE";
-
-fn installed() -> bool {
-    match Command::new("ngspice").arg("-v").output() {
-        Ok(result) => {
-            assert!(result.status.success());
-            eprintln!(
-                "{}",
-                String::from_utf8_lossy(&result.stdout)
-                    .lines()
-                    .find(|s| s.contains("ngspice-"))
-                    .unwrap_or("ngspice")
-            );
-            true
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if std::env::var_os(REQUIRE_NGSPICE).is_some_and(|value| !value.is_empty()) {
-                panic!("{REQUIRE_NGSPICE} is set, so this test cannot skip: ngspice is absent from PATH");
-            }
-            eprintln!("skipping live flip-flop characterization test: ngspice absent from PATH");
-            false
-        }
-        Err(e) => panic!("ngspice -v: {e}"),
-    }
-}
-
 fn simulator() -> Ngspice<'static> {
     Ngspice {
         step_ps: 0.2,
@@ -336,27 +307,7 @@ Cload q 0 {load_ff}f
 }
 
 fn run(deck: &str) -> Reading {
-    let mut child = Command::new("ngspice")
-        .args(["-n", "-b"])
-        .current_dir("tests/data")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(deck.as_bytes())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "{deck}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let log = String::from_utf8(output.stdout).unwrap();
+    let log = common::ngspice::run(deck);
     let reading = |name: &str| {
         log.lines().find_map(|line| {
             let (key, value) = line.split_once('=')?;
@@ -807,7 +758,7 @@ fn ngspice_rejects_invalid_resting_controls_before_simulation() {
 
 #[test]
 fn resting_with_both_controls_requires_the_declared_bit_and_output_levels() {
-    if !installed() {
+    if !common::ngspice::installed("flip-flop characterization") {
         return;
     }
     let lib = Library::from_ast(&parse(BOTH_SKELETON).unwrap()).unwrap();
@@ -855,7 +806,7 @@ fn resting_with_both_controls_requires_the_declared_bit_and_output_levels() {
 
 #[test]
 fn mos_flip_flops_capture_at_the_reported_margins() {
-    if !installed() {
+    if !common::ngspice::installed("flip-flop characterization") {
         return;
     }
     let started = std::time::Instant::now();
@@ -991,7 +942,7 @@ fn mos_flip_flops_capture_at_the_reported_margins() {
 
 #[test]
 fn mos_flip_flops_recover_and_remove_at_the_reported_margins() {
-    if !installed() {
+    if !common::ngspice::installed("flip-flop characterization") {
         return;
     }
     let started = Instant::now();
@@ -1168,7 +1119,7 @@ fn mos_flip_flops_recover_and_remove_at_the_reported_margins() {
 // must be judged as late as its reference, however small its margin.
 #[test]
 fn loaded_output_hold_does_not_depend_on_the_margin() {
-    if !installed() {
+    if !common::ngspice::installed("flip-flop characterization") {
         return;
     }
     let sweep = Sweep {
@@ -1231,7 +1182,7 @@ fn loaded_output_hold_does_not_depend_on_the_margin() {
 
 #[test]
 fn thresholds_outside_the_limit_are_errors_without_values() {
-    if !installed() {
+    if !common::ngspice::installed("flip-flop characterization") {
         return;
     }
     let skeleton = include_str!("data/flops_edges.lib");
@@ -1274,7 +1225,7 @@ fn thresholds_outside_the_limit_are_errors_without_values() {
 // corners is 0.028 ps.
 #[test]
 fn mos_reset_flip_flops_assert_at_the_reported_delays() {
-    if !installed() {
+    if !common::ngspice::installed("flip-flop characterization") {
         return;
     }
     let started = Instant::now();
@@ -1409,7 +1360,7 @@ fn mos_reset_flip_flops_assert_at_the_reported_delays() {
 // ```
 #[test]
 fn mos_flip_flop_with_clear_and_preset() {
-    if !installed() {
+    if !common::ngspice::installed("flip-flop characterization") {
         return;
     }
     let started = Instant::now();
@@ -1707,7 +1658,7 @@ fn mos_flip_flop_with_clear_and_preset() {
 
 #[test]
 fn reset_assertion_measures_the_edge_after_reset_feedthrough() {
-    if !installed() {
+    if !common::ngspice::installed("flip-flop characterization") {
         return;
     }
     let lib = Library::from_ast(&parse(RESET_SKELETON).unwrap()).unwrap();
@@ -1747,7 +1698,7 @@ fn reset_assertion_measures_the_edge_after_reset_feedthrough() {
 
 #[test]
 fn reset_assertion_measures_after_the_clock_feedthrough() {
-    if !installed() {
+    if !common::ngspice::installed("flip-flop characterization") {
         return;
     }
     // The falling clock couples into Q through Cfeed. At 2 fF the glitch
@@ -1810,7 +1761,7 @@ fn reset_assertion_measures_after_the_clock_feedthrough() {
 // with the measurement named, so no library is written.
 #[test]
 fn a_reversed_clear_polarity_gives_no_library() {
-    if !installed() {
+    if !common::ngspice::installed("flip-flop characterization") {
         return;
     }
     let simulator = Ngspice {
@@ -2071,27 +2022,7 @@ Cload q 0 {load_ff}f
 /// Run a hand-written deck and return the supply charge over the full
 /// cycle and over the capture edge alone, in fC, positive when consumed.
 fn cycle_charge(deck: &str) -> [f64; 2] {
-    let mut child = Command::new("ngspice")
-        .args(["-n", "-b"])
-        .current_dir("tests/data")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(deck.as_bytes())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "{deck}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let log = String::from_utf8(output.stdout).unwrap();
+    let log = common::ngspice::run(deck);
     ["cycle", "capture"].map(|name| {
         let reading = log.lines().find_map(|line| {
             let (key, value) = line.split_once('=')?;
@@ -2131,7 +2062,7 @@ fn group<'a>(lib: &'a Library, cell: &str, pin: &str, when: Option<&str>) -> &'a
 
 #[test]
 fn mos_flip_flop_power_reads_back_and_a_cycle_matches_an_independent_deck() {
-    if !installed() {
+    if !common::ngspice::installed("flip-flop characterization") {
         return;
     }
     let started = Instant::now();
@@ -2457,7 +2388,7 @@ fn check_opensta_hold_power(text: &str, lib: &Library) {
 
 #[test]
 fn resting_leakage_requires_the_requested_bit_on_a_delayed_clock() {
-    if !installed() {
+    if !common::ngspice::installed("flip-flop characterization") {
         return;
     }
     // A high Q draws an extra 1 uA per volt, so the current independently
@@ -2534,7 +2465,7 @@ fn resting_leakage_requires_the_requested_bit_on_a_delayed_clock() {
 
 #[test]
 fn resting_decks_drive_physical_clock_and_reset_levels() {
-    if !installed() {
+    if !common::ngspice::installed("flip-flop characterization") {
         return;
     }
     // Independent current probes inside the real reset flip-flops' wrappers
@@ -2613,7 +2544,7 @@ fn resting_decks_drive_physical_clock_and_reset_levels() {
 
 #[test]
 fn asymmetric_clock_ramps_measure_their_own_supply_windows() {
-    if !installed() {
+    if !common::ngspice::installed("flip-flop characterization") {
         return;
     }
     // A clock-dependent supply current is zero on both rails and integrates
