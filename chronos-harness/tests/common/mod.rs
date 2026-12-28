@@ -44,6 +44,8 @@ pub fn sample() -> TimingReport {
         slack_ps: -17.0,
         arrival_ps: 167.0,
         required_ps: 150.0,
+        launch_reference: None,
+        capture_reference: None,
         points: vec![
             point("in1", Transition::Rise, 50.0, 0.0, 20.0, 2.0, 1),
             point("u1/ZN", Transition::Fall, 74.6, 24.6, 17.0, 6.0, 1),

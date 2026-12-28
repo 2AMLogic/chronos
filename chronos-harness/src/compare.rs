@@ -303,6 +303,22 @@ fn compare_paths(a: &PathReport, b: &PathReport, tolerance: Tolerance, out: &mut
         &b.startpoint,
     );
     note_name(out, format!("{item} clock"), &a.clock, &b.clock);
+    // Older JSON reports may only have pin times. Compare the reference
+    // breakdown wherever both reports provide it.
+    for (side, left, right) in [
+        ("launch", a.launch_reference, b.launch_reference),
+        ("capture", a.capture_reference, b.capture_reference),
+    ] {
+        if let (Some(x), Some(y)) = (left, right) {
+            for (field, x, y) in [
+                ("edge_ps", x.edge_ps, y.edge_ps),
+                ("latency_ps", x.latency_ps, y.latency_ps),
+                ("input_delay_ps", x.input_delay_ps, y.input_delay_ps),
+            ] {
+                note_number(out, format!("{item} {side} {field}"), x, y, tolerance.ps);
+            }
+        }
+    }
     note_number(
         out,
         format!("{item} slack_ps"),

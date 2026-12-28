@@ -1,10 +1,10 @@
 //! Conversion at the boundary between the SDC reader and timing analysis.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use crate::liberty::Direction;
-use crate::netlist::{NetId, Netlist};
+use crate::netlist::NetId;
 use crate::sdc::{self, Constraints, Delay, MinMax, PortConstraints, RiseFall};
 
 use super::{
@@ -110,7 +110,7 @@ impl TryFrom<&Constraints<'_>> for TimingConstraints {
         let nets = &sdc.netlist().nets;
         let mut sources = HashSet::new();
         for clock in &sdc.clocks {
-            let converted = convert_clock(clock, sdc.netlist(), &mut sources)?;
+            let converted = convert_clock(clock, sdc, &mut sources)?;
             if timing
                 .clocks
                 .insert(clock.name.clone(), converted)
@@ -120,28 +120,6 @@ impl TryFrom<&Constraints<'_>> for TimingConstraints {
                     clock: clock.name.clone(),
                 });
             }
-        }
-
-        // An uncertainty stated on a port is paid by the checks of the
-        // clock the port sources.
-        for (i, bit) in nets.iter().enumerate() {
-            let id = NetId(i);
-            let Some(port) = sdc
-                .port(id)
-                .filter(|port| port.clock_uncertainty != MinMax::default())
-            else {
-                continue;
-            };
-            let Some(clock) = sdc.clocks_from(id).next() else {
-                return Err(SdcConversionError::PortWithoutClock {
-                    port: bit.name.clone(),
-                });
-            };
-            let clock = timing
-                .clocks
-                .get_mut(&clock.name)
-                .expect("every clock is converted");
-            clock.port_uncertainty = uncertainty(port.clock_uncertainty);
         }
 
         for (i, bit) in nets.iter().enumerate() {
@@ -174,6 +152,11 @@ impl TryFrom<&Constraints<'_>> for TimingConstraints {
         for (i, bit) in nets.iter().enumerate() {
             let id = NetId(i);
             let Some(port) = sdc.port(id) else { continue };
+            if port.clock_uncertainty != MinMax::default() && !sources.contains(&id) {
+                return Err(SdcConversionError::PortWithoutClock {
+                    port: bit.name.clone(),
+                });
+            }
             if let Some(input) = input(
                 sdc,
                 &bit.name,
@@ -191,12 +174,13 @@ impl TryFrom<&Constraints<'_>> for TimingConstraints {
 
 fn convert_clock(
     clock: &sdc::Clock,
-    netlist: &Netlist<'_>,
+    sdc: &Constraints<'_>,
     sources: &mut HashSet<NetId>,
 ) -> Result<Clock, SdcConversionError> {
     let mut ports = Vec::new();
+    let mut port_uncertainty = BTreeMap::new();
     for &id in &clock.sources {
-        let bit = netlist.nets.get(id.0);
+        let bit = sdc.netlist().nets.get(id.0);
         let Some(bit) = bit.filter(|b| matches!(b.port, Some(Direction::Input | Direction::Inout)))
         else {
             return Err(SdcConversionError::InvalidClockSource {
@@ -211,6 +195,12 @@ fn convert_clock(
             });
         }
         ports.push(bit.name.clone());
+        if let Some(port) = sdc
+            .port(id)
+            .filter(|p| p.clock_uncertainty != MinMax::default())
+        {
+            port_uncertainty.insert(bit.name.clone(), uncertainty(port.clock_uncertainty));
+        }
     }
     Ok(Clock {
         period: clock.period,
@@ -226,7 +216,7 @@ fn convert_clock(
             network: latency(clock.latency.network),
         },
         uncertainty: uncertainty(clock.uncertainty),
-        port_uncertainty: Uncertainty::default(),
+        port_uncertainty,
     })
 }
 

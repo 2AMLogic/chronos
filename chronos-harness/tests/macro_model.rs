@@ -1224,6 +1224,57 @@ fn unsupported_constructs_are_refused() -> R<()> {
 }
 
 #[test]
+fn external_clock_latency_is_excluded_from_liberty_and_retained_in_hidden_checks() -> R<()> {
+    let library = library()?;
+    let grid = axes(&[10.0, 20.0], &[2.0, 4.0]);
+    for fixture in [&fixtures::ALL[0], &fixtures::ALL[2]] {
+        let mut block = block(fixture, &library)?;
+        let baseline = extract_block(&block, grid.clone(), Default::default())?;
+        // Unequal source latencies also exercise the opposite analysis at
+        // a capture. The virtual clock's ideal network latency is external
+        // to every combinational arc.
+        let clock = block
+            .constraints
+            .clocks
+            .values_mut()
+            .next()
+            .ok_or("clock")?;
+        clock.latency.source.min.rise = 6.0;
+        clock.latency.source.max.rise = 8.0;
+        clock.latency.network.max.rise = 3.0;
+        let model = extract_block(&block, grid.clone(), Default::default())?;
+        for analysis in [Analysis::Min, Analysis::Max] {
+            assert_eq!(
+                model.view(analysis).liberty,
+                baseline.view(analysis).liberty
+            );
+        }
+        assert_eq!(
+            model.summary.hidden_checks.len(),
+            baseline.summary.hidden_checks.len()
+        );
+        if fixture.top() == "reg_to_reg" {
+            assert!(!model.summary.hidden_checks.is_empty());
+        }
+        for (check, before) in model
+            .summary
+            .hidden_checks
+            .iter()
+            .zip(&baseline.summary.hidden_checks)
+        {
+            let (launch, capture) = match check.analysis {
+                Analysis::Max => (8.0, 6.0),
+                Analysis::Min => (6.0, 8.0),
+            };
+            assert_eq!(check.endpoint, before.endpoint);
+            assert!((check.arrival_ps - before.arrival_ps - launch).abs() < 1e-9);
+            assert!((check.required_ps - before.required_ps - capture).abs() < 1e-9);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn repeated_runs_are_byte_identical() -> R<()> {
     let library = library()?;
     for fixture in [&fixtures::ALL[1], &fixtures::ALL[2], &fixtures::RC_PIPELINE] {

@@ -2907,7 +2907,7 @@ fn a_latency_command_sets_the_analyses_and_edges_it_names() -> R<()> {
         }
     );
     assert_eq!(
-        clock("set_clock_latency -source -late -fall 10 [get_clocks clk]")??,
+        clock("set_clock_latency [get_clocks clk] -source -late -fall 10")??,
         ClockLatency {
             source: latency(None, Some([None, Some(10.0)])),
             network: unset,
@@ -2994,7 +2994,7 @@ fn an_uncertainty_command_sets_the_checks_it_names() -> R<()> {
         both(9.0)
     );
     assert_eq!(
-        clock("set_clock_uncertainty -setup -hold 9 [get_clocks clk]")??,
+        clock("set_clock_uncertainty -setup [get_clocks clk] 9 -hold")??,
         both(9.0)
     );
     // A later command replaces what an earlier one set on the checks it
@@ -3208,6 +3208,12 @@ fn latency_and_uncertainty_flags_are_errors_at_the_token_at_fault() -> R<()> {
         ),
         // The uncertainty between two clocks is refused by name.
         (
+            "set_clock_latency -from clk 5",
+            flag("set_clock_latency", "-from"),
+            "-from",
+            0,
+        ),
+        (
             "set_clock_uncertainty -from clk -to clk 5",
             interclock(),
             "-from",
@@ -3262,8 +3268,8 @@ fn latency_and_uncertainty_flags_are_errors_at_the_token_at_fault() -> R<()> {
         ),
         (
             "set_clock_latency [get_clocks clk]",
-            unexpected("a number, before the query", "a query"),
-            "[get_clocks clk]",
+            unexpected("a number", "end of command"),
+            "",
             0,
         ),
         (

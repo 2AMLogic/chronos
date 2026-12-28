@@ -47,6 +47,9 @@
 //! the axes of the entry. The analysis keeps arrival times from the source
 //! being characterized separate from competing paths. All paths still
 //! contribute to the same slew extrema as in flat STA.
+//! Each sample starts at the block ports, with zero external input delay
+//! and source latency. Clock network delay inside the block contributes to
+//! the sequential tables. Hidden checks use the original timing constraints.
 //!
 //! * **Combinational arcs** are indexed by the slew at `A` and the load at
 //!   `O`. At a sample every data input of the block has the slew of the row,
@@ -1178,6 +1181,11 @@ impl<'a, 'lib> Block<'a, 'lib> {
         loads: impl Fn(&str) -> f64,
     ) -> TimingConstraints {
         let mut constraints = reference.clone();
+        // Measure from the clock edge at the block port. The clock network
+        // inside the block still contributes its ideal or propagated delay.
+        for clock in constraints.clocks.values_mut() {
+            clock.latency.source = Default::default();
+        }
         for (ai, input) in self.inputs.iter().enumerate() {
             let slew = if Some(ai) == self.clock_input {
                 clock_slew
@@ -1189,6 +1197,7 @@ impl<'a, 'lib> Block<'a, 'lib> {
                 .get_mut(&input.name)
                 .expect("checked by new");
             (constraint.arrival_min, constraint.arrival_max) = (0.0, 0.0);
+            constraint.reference = sta::InputReference::Unclocked;
             (constraint.transition_rise, constraint.transition_fall) = (slew, slew);
         }
         for output in &self.outputs {

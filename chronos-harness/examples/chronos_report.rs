@@ -89,6 +89,15 @@ fn report(fixture: &Fixture, wire_model: WireModel) -> Result<TimingReport, Box<
             path.slack_ps = rounded(path.slack_ps);
             path.arrival_ps = rounded(path.arrival_ps);
             path.required_ps = rounded(path.required_ps);
+            for reference in path
+                .launch_reference
+                .iter_mut()
+                .chain(&mut path.capture_reference)
+            {
+                reference.edge_ps = rounded(reference.edge_ps);
+                reference.latency_ps = rounded(reference.latency_ps);
+                reference.input_delay_ps = rounded(reference.input_delay_ps);
+            }
             for point in path.points.iter_mut().chain(&mut path.capture_points) {
                 round_point(point);
             }

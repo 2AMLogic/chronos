@@ -45,8 +45,9 @@ pub struct Clock {
     pub latency: ClockLatency,
     /// `set_clock_uncertainty` on the clock itself: the setup uncertainty in
     /// `max` and the hold uncertainty in `min`. The checks it captures pay
-    /// it, and so do the input and output delays that reference it, unless a
-    /// source port of the clock states one ([`Constraints::set_port_clock_uncertainty`]).
+    /// it unless their capture source port has an override
+    /// ([`Constraints::set_port_clock_uncertainty`]). I/O references always
+    /// use the clock's margins.
     pub uncertainty: MinMax<f64>,
 }
 
@@ -210,7 +211,7 @@ pub struct PortConstraints {
     pub input_transition: RiseFall<MinMax<f64>>,
     /// `set_clock_uncertainty` on the port, which has to be the source of a
     /// clock: the setup uncertainty in `max` and the hold uncertainty in
-    /// `min`. The checks that clock captures pay it in place of the clock's
+    /// `min`. Checks captured from this port pay it in place of the clock's
     /// own uncertainty; the input and output delays referencing the clock
     /// do not.
     pub clock_uncertainty: MinMax<f64>,
@@ -600,7 +601,7 @@ impl<'n> Constraints<'n> {
 
     /// Sets the uncertainty of the port of net bit `port` on the checks
     /// `bound` names, or on both. The port has to be the source of a clock:
-    /// the checks that clock captures pay the uncertainty.
+    /// checks whose capture clock arrives from this port pay the uncertainty.
     ///
     /// # Errors
     ///

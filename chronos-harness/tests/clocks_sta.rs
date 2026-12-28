@@ -91,7 +91,7 @@ fn differential(
     case: &str,
     sdc: &std::path::Path,
     oracle: Result<TimingReport, ParseError>,
-) -> R<TimingResult> {
+) -> R<(TimingResult, TimingReport)> {
     let (constraints, result) = analyze(fixture, sdc)?;
     let native = TimingReport::from_sta(fixture.top(), &constraints, &result);
     let name = format!("{}.{}", fixture.name, case);
@@ -107,7 +107,7 @@ fn differential(
         differences.is_empty(),
         "{name}: chronos::sta against the oracle, in that order: {differences}"
     );
-    Ok(result)
+    Ok((result, native))
 }
 
 #[track_caller]
@@ -182,7 +182,7 @@ fn latency_moves_both_references_and_uncertainty_the_required_time() -> R<()> {
     let fixture = &fixtures::ALL[2];
     let sdc = case(fixture, "latency_uncertainty")?;
     let text = captured(fixture, "latency_uncertainty")?;
-    let result = differential(fixture, "latency_uncertainty", &sdc, parse_report(&text))?;
+    let (result, _) = differential(fixture, "latency_uncertainty", &sdc, parse_report(&text))?;
     let (latency, setup, hold) = (8.0, 5.0, 7.0);
 
     // The register path: the launch and the capture each pay the source
@@ -308,7 +308,7 @@ fn a_virtual_clock_pays_its_network_latency_at_its_io_delays() -> R<()> {
     let fixture = &fixtures::ALL[0];
     let sdc = case(fixture, "latency_uncertainty")?;
     let text = captured(fixture, "latency_uncertainty")?;
-    let result = differential(fixture, "latency_uncertainty", &sdc, parse_report(&text))?;
+    let (result, native) = differential(fixture, "latency_uncertainty", &sdc, parse_report(&text))?;
     let (early, late, setup, hold) = (6.0 + 3.0, 9.0 + 3.0, 5.0, 7.0);
     // in1 arrives 167.432 ps after its input delay; out1 is due 50 ps before
     // the capture, or 30 ps after it, in the baseline.
@@ -336,6 +336,40 @@ fn a_virtual_clock_pays_its_network_latency_at_its_io_delays() -> R<()> {
     );
     near(min.required, late + hold - 30.0, "early required");
     near(min.slack, 196.144 - 10.0, "early slack");
+    // Read the native JSON as a client does. Both reference times can be
+    // reconstructed without consulting the SDC or an oracle report.
+    let report = TimingReport::from_json(&native.to_json()?)?;
+    for path in &report.paths {
+        let (timed, edge, launch, capture) = match path.analysis {
+            chronos_harness::report::Analysis::Max => (max, 100.0, late, early),
+            chronos_harness::report::Analysis::Min => (min, 0.0, early, late),
+        };
+        let start = path.launch_reference.ok_or("missing launch reference")?;
+        let end = path.capture_reference.ok_or("missing capture reference")?;
+        assert_eq!(timed.launch_reference.map(Into::into), Some(start));
+        assert_eq!(timed.capture_reference.map(Into::into), Some(end));
+        assert_eq!(
+            (start.edge_ps, start.latency_ps, start.input_delay_ps),
+            (0.0, launch, 50.0)
+        );
+        assert_eq!(
+            (end.edge_ps, end.latency_ps, end.input_delay_ps),
+            (edge, capture, 0.0)
+        );
+        near(
+            start.edge_ps
+                + start.latency_ps
+                + start.input_delay_ps
+                + path.points.iter().map(|p| p.delay_ps).sum::<f64>(),
+            path.arrival_ps,
+            "JSON arrival",
+        );
+        near(
+            end.edge_ps + end.latency_ps + path.adjustments.iter().map(|a| a.delay_ps).sum::<f64>(),
+            path.required_ps,
+            "JSON required time",
+        );
+    }
     assert_eq!(
         clock_rows(&text, "in1", "min"),
         [
@@ -354,7 +388,7 @@ fn recovery_pays_the_setup_uncertainty_and_removal_the_hold_uncertainty() -> R<(
     let fixture = &fixtures::ALL[3];
     let sdc = case(fixture, "uncertainty")?;
     let text = captured(fixture, "uncertainty")?;
-    let result = differential(fixture, "uncertainty", &sdc, parse_report(&text))?;
+    let (result, _) = differential(fixture, "uncertainty", &sdc, parse_report(&text))?;
     let (latency, setup, hold) = (4.0, 5.0, 7.0);
     // In the baseline the recovery check has 2.7125 ps of negative slack and
     // the removal check 1.7125 ps, with rn at 90 and 5 ps past its edge, 22.4
@@ -429,7 +463,7 @@ fn an_uncertainty_on_the_port_reaches_the_checks_and_not_the_output() -> R<()> {
     let fixture = &fixtures::ALL[3];
     let sdc = case(fixture, "port_uncertainty")?;
     let text = captured(fixture, "port_uncertainty")?;
-    let result = differential(fixture, "port_uncertainty", &sdc, parse_report(&text))?;
+    let (result, _) = differential(fixture, "port_uncertainty", &sdc, parse_report(&text))?;
     let (latency, setup, hold) = (4.0, 5.0, 7.0);
     for (endpoint, analysis, uncertainty) in [
         ("ff1/D", Analysis::Max, -setup),

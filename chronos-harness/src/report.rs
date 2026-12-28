@@ -130,6 +130,27 @@ pub struct Adjustment {
     pub delay_ps: f64,
 }
 
+/// The terms leading up to the first pin of a trace or an output capture.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct PathReference {
+    /// Waveform edge on the reported cycle, including the bound on a bounded capture trace.
+    pub edge_ps: f64,
+    /// Clock latency before the first reported pin, or at an output capture.
+    pub latency_ps: f64,
+    /// External input delay before the first pin.
+    pub input_delay_ps: f64,
+}
+
+impl From<sta::PathReference> for PathReference {
+    fn from(reference: sta::PathReference) -> Self {
+        Self {
+            edge_ps: reference.edge,
+            latency_ps: reference.latency,
+            input_delay_ps: reference.input_delay,
+        }
+    }
+}
+
 /// The worst path to one endpoint under one analysis.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PathReport {
@@ -149,6 +170,12 @@ pub struct PathReport {
     pub arrival_ps: f64,
     /// Data required time in ps.
     pub required_ps: f64,
+    /// Terms at the start of the data trace, when available in the report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_reference: Option<PathReference>,
+    /// Terms at the start of the capture trace or at an output reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_reference: Option<PathReference>,
     /// Pins from the startpoint to the endpoint. For a path launched by a
     /// flip-flop, the clock network pins leading to its clock pin come first.
     pub points: Vec<PathPoint>,
@@ -370,6 +397,8 @@ fn sta_path(path: &sta::Path) -> PathReport {
         slack_ps: path.slack,
         arrival_ps: path.arrival,
         required_ps: path.required,
+        launch_reference: path.launch_reference.map(Into::into),
+        capture_reference: path.capture_reference.map(Into::into),
         points: path.points.iter().map(sta_point).collect(),
         capture_points: path.capture_points.iter().map(sta_point).collect(),
         adjustments: path

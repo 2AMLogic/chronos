@@ -735,6 +735,19 @@ fn format_response(
         j.field_f64("arrival_ps", p.arrival);
         j.field_f64("required_ps", p.required);
         j.field_f64("capture_ps", p.capture);
+        for (key, reference) in [
+            ("launch_reference", p.launch_reference),
+            ("capture_reference", p.capture_reference),
+        ] {
+            if let Some(reference) = reference {
+                j.key(key);
+                j.begin_obj();
+                j.field_f64("edge_ps", reference.edge);
+                j.field_f64("latency_ps", reference.latency);
+                j.field_f64("input_delay_ps", reference.input_delay);
+                j.end_obj();
+            }
+        }
         j.field_f64("data_delay_ps", p.arrival - launch_time);
         j.field_f64("total_wire_delay_ps", *total_wire);
         j.field_f64("total_cell_delay_ps", *total_cell);
@@ -1145,6 +1158,31 @@ mod tests {
         serde_json::from_str::<serde_json::Value>(&met_json).expect("valid RFC 8259 JSON");
         assert!(met_json.contains("\"status\":\"MET\""), "{met_json}");
         assert!(met_json.contains("\"wns_ps\":0"), "{met_json}");
+    }
+
+    #[test]
+    fn io_path_json_separates_latency_from_the_clock_edge_and_port_delay() {
+        let request = build_payload(
+            None,
+            include_str!("../../fixtures/inv_chain/inv_chain.v"),
+            include_str!("../../fixtures/inv_chain/clocks/latency_uncertainty.sdc"),
+            "",
+        );
+        let report: serde_json::Value =
+            serde_json::from_str(&run_sta_json(&request).unwrap()).unwrap();
+        let path = report["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["analysis"] == "max")
+            .unwrap();
+        let launch = &path["launch_reference"];
+        let capture = &path["capture_reference"];
+        assert_eq!(launch["edge_ps"].as_f64(), Some(0.0));
+        assert_eq!(launch["latency_ps"].as_f64(), Some(12.0));
+        assert_eq!(launch["input_delay_ps"].as_f64(), Some(50.0));
+        assert_eq!(capture["edge_ps"].as_f64(), Some(100.0));
+        assert_eq!(capture["latency_ps"].as_f64(), Some(9.0));
     }
 
     #[test]

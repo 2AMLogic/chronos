@@ -5,7 +5,7 @@
 
 use super::{
     carries, clock_to_output, delay_root, exceptions, Analyzer, Edge, End, Endpoint, Exception,
-    InputReference, Start, StartSource, Transition, VertexId, EDGES_BY_INDEX,
+    InputReference, StartSource, Transition, VertexId, EDGES_BY_INDEX,
 };
 use crate::sdc::Path;
 
@@ -39,16 +39,12 @@ impl Analyzer<'_, '_> {
             })
     }
 
-    pub(super) fn clock_uses(
-        &self,
-        starts: &[Option<Start<'_>>],
-        endpoints: &[Endpoint<'_>],
-    ) -> Vec<[ClockUses; 2]> {
+    pub(super) fn clock_uses(&self, endpoints: &[Endpoint<'_>]) -> Vec<[ClockUses; 2]> {
         // In graph order find where ordinary data and a clock meet. A
         // clock-to-Q edge takes a waveform as input and produces data.
-        let mut uses = vec![[ClockUses::default(); 2]; starts.len()];
+        let mut uses = vec![[ClockUses::default(); 2]; self.starts.len()];
         for &v in &self.graph.order {
-            let start = starts[v.0];
+            let start = self.starts[v.0];
             let clock_port = start.is_some_and(|s| matches!(s.source, StartSource::Clock(_)));
             let physical_root = delay_root(&self.graph.vertices[v.0]) && !clock_port;
             for to in EDGES_BY_INDEX {
@@ -57,11 +53,11 @@ impl Analyzer<'_, '_> {
                     physical: physical_root,
                     ..ClockUses::default()
                 };
-                if let Some(start) =
-                    start.filter(|s| s.time[to.index()].iter().any(Option::is_some))
-                {
+                if let Some(start) = start {
                     match start.source {
-                        StartSource::Clock(_) => at.waveform = true,
+                        StartSource::Clock(launch) => {
+                            at.waveform = self.launches[launch].clock.edge(to).is_some()
+                        }
                         StartSource::Input(reference) => {
                             at.data = *reference != InputReference::PathDelayOnly
                         }

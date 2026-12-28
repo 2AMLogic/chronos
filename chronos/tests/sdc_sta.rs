@@ -1048,6 +1048,42 @@ const TWO_CLOCKS: &str = "module top(input clk1, input clk2, input din, output d
     wire q; DFF ff1(.CK(clk1), .D(din), .Q(q)); DFF ff2(.CK(clk2), .D(q), .Q(dout)); endmodule";
 
 #[test]
+fn captures_follow_their_source_port_when_one_clock_has_two_sources() {
+    let constraints = "create_clock -name clk -period 100 [get_ports {clk1 clk2}]
+        set_input_transition 20 [all_inputs]
+        set_input_delay 50 -clock clk [get_ports din]
+        set_output_delay 10 -clock clk [get_ports dout]";
+    let baseline = time_design(TWO_CLOCKS, constraints);
+    let setup = "set_clock_uncertainty -setup 13 [get_ports clk1]";
+    let hold = "set_clock_uncertainty -hold 7 [get_ports clk2]";
+    for commands in [format!("{setup}\n{hold}"), format!("{hold}\n{setup}")] {
+        let result = time_design(TWO_CLOCKS, &format!("{constraints}\n{commands}"));
+        against_baseline(&baseline, &result, none, |path| {
+            match (path.endpoint.as_str(), path.analysis) {
+                ("ff1/D", Analysis::Max) => -13.0,
+                ("ff2/D", Analysis::Min) => 7.0,
+                _ => 0.0,
+            }
+        });
+    }
+}
+
+#[test]
+fn a_zero_port_margin_overrides_the_clock_on_register_checks() {
+    let result = propagated(
+        "set_clock_uncertainty 5 [get_clocks clk]\nset_clock_uncertainty 0 [get_ports clk]",
+    );
+    against_baseline(&propagated(""), &result, none, |path| {
+        match (path.endpoint.as_str(), path.analysis) {
+            ("dout", Analysis::Min) => 5.0,
+            ("dout", Analysis::Max) => -5.0,
+            _ => 0.0,
+        }
+    });
+    slack(&result, "ff2/D", Analysis::Max, 11.6325);
+}
+
+#[test]
 fn an_uncertainty_on_a_port_reaches_the_checks_its_clock_captures_alone() {
     let sdc = "create_clock -name c1 -period 100 [get_ports clk1]
         create_clock -name c2 -period 100 [get_ports clk2]

@@ -676,11 +676,16 @@ impl<'a, 'n> Reader<'a, 'n> {
                     }
                     _ => return Err(unknown_flag(command.text, *flag)),
                 },
-                Arg::Literal(_) | Arg::Query { .. } => {
-                    number_or_query(&args, at, &mut number, &mut objects)?;
-                    at += 1;
-                    continue;
+                Arg::Query { span, .. } if number.is_none() => {
+                    return Err(SdcError::new(
+                        *span,
+                        SdcErrorKind::Unexpected {
+                            expected: "a number, before the query".to_owned(),
+                            found: "a query".to_owned(),
+                        },
+                    ));
                 }
+                arg => number_or_query(arg, &mut number, &mut objects)?,
             }
             at += 1;
         }
@@ -755,14 +760,15 @@ impl<'a, 'n> Reader<'a, 'n> {
         let mut source: Option<Token<'a>> = None;
         let mut number: Option<Token<'a>> = None;
         let mut objects: Option<(&PathObjects, Span)> = None;
-        let mut at = 0;
-        while at < args.len() {
-            match &args[at] {
+        for arg in &args {
+            match arg {
                 Arg::Flag(flag) => {
-                    if matches!(
-                        flag.text,
-                        "-from" | "-rise_from" | "-fall_from" | "-to" | "-rise_to" | "-fall_to"
-                    ) {
+                    if !latency
+                        && matches!(
+                            flag.text,
+                            "-from" | "-rise_from" | "-fall_from" | "-to" | "-rise_to" | "-fall_to"
+                        )
+                    {
                         return Err(SdcError::new(
                             flag.span,
                             SdcErrorKind::InterclockUncertainty {
@@ -789,11 +795,8 @@ impl<'a, 'n> Reader<'a, 'n> {
                         _ => return Err(unknown_flag(command.text, *flag)),
                     }
                 }
-                Arg::Literal(_) | Arg::Query { .. } => {
-                    number_or_query(&args, at, &mut number, &mut objects)?;
-                }
+                arg => number_or_query(arg, &mut number, &mut objects)?,
             }
-            at += 1;
         }
         let number = number.ok_or_else(|| unexpected("a number", end))?;
         let (objects, objects_span) = objects.ok_or_else(|| {
@@ -1021,12 +1024,11 @@ impl<'a, 'n> Reader<'a, 'n> {
 /// and its query, in either order. A number or a query beyond the two is
 /// an error at its token.
 fn number_or_query<'a, 'p>(
-    args: &'p [Arg<'a>],
-    at: usize,
+    arg: &'p Arg<'a>,
     number: &mut Option<Token<'a>>,
     objects: &mut Option<(&'p PathObjects, Span)>,
 ) -> Result<(), SdcError> {
-    match &args[at] {
+    match arg {
         Arg::Literal(token) => {
             if number.is_none() {
                 *number = Some(*token);
@@ -1043,23 +1045,20 @@ fn number_or_query<'a, 'p>(
             objects: found,
             span,
         } => {
-            if number.is_some() && objects.is_none() {
+            if objects.is_none() {
                 *objects = Some((found, *span));
                 return Ok(());
             }
-            let (expected, found) = if number.is_none() {
-                ("a number, before the query", "a query")
-            } else {
-                (
-                    "the end of the command, which takes one number and one query",
-                    "a second query",
-                )
-            };
             Err(SdcError::new(
                 *span,
                 SdcErrorKind::Unexpected {
-                    expected: expected.to_owned(),
-                    found: found.to_owned(),
+                    expected: if number.is_none() {
+                        "a number"
+                    } else {
+                        "the end of the command, which takes one number and one query"
+                    }
+                    .to_owned(),
+                    found: "a second query".to_owned(),
                 },
             ))
         }

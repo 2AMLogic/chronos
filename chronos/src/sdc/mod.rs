@@ -54,9 +54,10 @@
 //! without `-setup` or `-hold` is both: `max` is the setup uncertainty,
 //! which the setup and recovery checks pay, and `min` the hold uncertainty,
 //! which the hold and removal checks pay. On a port, the uncertainty is
-//! paid by the checks the clock of the port captures, in place of the
-//! clock's own; the input and output delays that reference the clock pay
-//! the clock's uncertainty alone. The uncertainty between two clocks,
+//! paid by checks whose capture clock reaches them from that port. The
+//! port replaces both clock margins, with zero for an omitted margin.
+//! Other source ports and I/O delays keep their own applicable margins.
+//! The uncertainty between two clocks,
 //! written with `-from` or `-to`, is not read.
 //!
 //! Nothing here panics on input. What cannot be read is an [`SdcError`] with

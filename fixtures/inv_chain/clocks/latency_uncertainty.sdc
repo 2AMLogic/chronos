@@ -6,8 +6,8 @@
 # A virtual clock has no network to time: its source latency and its network
 # latency both reach every input and output delay that counts from it. The
 # rising edge of the clock arrives 6 + 3 = 9 ps early and 9 + 3 = 12 ps late.
-# The late analysis launches in1 at 50 ps past the early edge and captures
-# out1 against the late edge one period later; the early analysis does the
+# The late analysis launches in1 at 50 ps past the late edge and captures
+# out1 against the early edge one period later; the early analysis does the
 # reverse. The late analysis gives up 5 ps of setup uncertainty and the early
 # analysis 7 ps of hold uncertainty.
 
