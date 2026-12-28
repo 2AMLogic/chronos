@@ -56,7 +56,7 @@ use super::flop::{
 use super::write;
 use super::{
     groups, identifier, internal_energy, other, Error, Item, Job, Leakage, Measurement, Power,
-    Report, Rest, Stimulus, Timing, NO_RESTING,
+    Report, Rest, Stimulus, Timing,
 };
 use chronos::liberty::{Cell, Direction, Expr, Group, Latch as LibertyLatch, TimingSense};
 use chronos::sta::Transition::{self, Fall, Rise};
@@ -352,12 +352,7 @@ pub(crate) fn characterize(
     report.searches[first_search..].sort_by_key(|s| cell.pins.iter().position(|p| p.name == s.pin));
 
     let through = through.expect("a latch has an output");
-    // A simulator that measures no resting state still times the latch.
-    let (leakage, powers) = match power(job, &latch, model, &through) {
-        Ok((leakage, powers)) => (Some(leakage), powers),
-        Err(Error::Simulation(reason)) if reason == NO_RESTING => (None, Vec::new()),
-        Err(error) => return Err(error),
-    };
+    let (leakage, powers) = power(job, &latch, model, &through)?;
     write::cell(
         text,
         cell,
@@ -408,7 +403,7 @@ fn power<'a>(
     latch: &Latch<'a>,
     model: &LibertyLatch,
     through: &Through<'_>,
-) -> Result<(Leakage, Vec<Power<'a>>), Error> {
+) -> Result<(Option<Leakage>, Vec<Power<'a>>), Error> {
     let cell = job.cell;
     let sweep = job.sweep;
     let t = job.thresholds;
@@ -492,7 +487,12 @@ fn power<'a>(
             }
         }
     }
-    let amperes = job.resting(&states)?;
+    let amperes = match job.resting(&states) {
+        Ok(amperes) => amperes,
+        // A simulator that measures no resting state still times the latch.
+        Err(Error::RestingUnsupported) => return Ok((None, Vec::new())),
+        Err(error) => return Err(error),
+    };
     let mut current: Current = [[[0.0; 2]; 2]; 2];
     let mut leakage = Leakage {
         largest: amperes
@@ -718,5 +718,5 @@ fn power<'a>(
             fall: Some(fall),
         });
     }
-    Ok((leakage, powers))
+    Ok((Some(leakage), powers))
 }

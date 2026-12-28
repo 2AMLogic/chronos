@@ -1989,7 +1989,52 @@ fn mos_latch_power_reads_back_and_a_cycle_matches_an_independent_deck() {
         }
     }
 
+    check_readme_latch_energies(&lib);
     check_opensta_latch_power(&text, &lib);
+}
+
+/// Compare the README's sample power entries with the generated library at
+/// 8 ps and 2 fF. Allow 0.01 fJ for rounding and simulator build differences.
+fn check_readme_latch_energies(lib: &Library) {
+    let readme = include_str!("../README.md");
+    for latch in &LATCHES {
+        for pin in &lib.cell(latch.cell).unwrap().pins {
+            for group in &pin.internal_power {
+                let name = match &group.when {
+                    Some(when) => format!("{}, `{when}`", pin.name),
+                    None => format!(
+                        "{}, related to {}",
+                        pin.name,
+                        group.related_pin.as_deref().unwrap()
+                    ),
+                };
+                let prefix = format!("| {} | {name} | ", latch.cell);
+                let rise = energy(&group.rise_power, 8.0, 2.0);
+                let fall = energy(&group.fall_power, 8.0, 2.0);
+                eprintln!("{prefix}{rise:.4} | {fall:.4} |");
+                let row = readme
+                    .lines()
+                    .find_map(|line| line.strip_prefix(&prefix))
+                    .unwrap_or_else(|| panic!("missing README row {prefix}"));
+                for ((edge, measured), field) in [("rise", rise), ("fall", fall)]
+                    .into_iter()
+                    .zip(row.split('|'))
+                {
+                    let recorded: f64 = field
+                        .split_whitespace()
+                        .next()
+                        .unwrap()
+                        .replace('−', "-")
+                        .parse()
+                        .unwrap();
+                    assert!(
+                        (recorded - measured).abs() <= 0.01,
+                        "README {prefix}{edge}: {recorded} fJ, measured {measured:.4} fJ"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// OpenSTA 3.1.0 reads the library and reports the power of a LATH whose

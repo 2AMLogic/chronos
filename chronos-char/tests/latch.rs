@@ -2038,7 +2038,10 @@ fn power_without_a_resting_leakage_or_with_broken_readings_is_an_error() {
     }
     characterize(&alone("LATH"), &SWEEP, &Broken(2)).unwrap();
 
-    // A resting measurement that fails is an error, whatever its variant.
+    // An implemented resting measurement can fail with the same diagnostic
+    // as the default method. That failure must reach the caller.
+    const RESTING_FAILURE: &str =
+        "power tables need a simulator that measures the leakage of a resting state";
     struct Failing;
     impl Simulator for Failing {
         fn simulate(
@@ -2058,12 +2061,12 @@ fn power_without_a_resting_leakage_or_with_broken_readings_is_an_error() {
             Fake::new(Behaviour::Model).capture(cell, corner, captures)
         }
         fn resting(&self, _: &Cell, _: Corner, _: &[Rest<'_>]) -> Result<Vec<f64>, Error> {
-            Err(Error::Simulation("resting deck failed".into()))
+            Err(Error::Simulation(RESTING_FAILURE.into()))
         }
     }
     let err = characterize(&alone("LATH"), &SWEEP, &Failing).unwrap_err();
     assert!(
-        matches!(&err, Error::Simulation(s) if s == "resting deck failed"),
+        matches!(&err, Error::Simulation(s) if s == RESTING_FAILURE),
         "{err}"
     );
 }

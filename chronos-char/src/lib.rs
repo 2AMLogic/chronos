@@ -422,11 +422,6 @@ pub struct Rest<'a> {
     pub resets: Vec<(&'a str, bool)>,
 }
 
-/// The error of a simulator that does not implement [`Simulator::resting`].
-/// A latch then gets its timing tables alone.
-const NO_RESTING: &str =
-    "power tables need a simulator that measures the leakage of a resting state";
-
 /// Simulate independent transitions. Return one measurement per stimulus,
 /// in request order, or an error if any measurement cannot be made.
 pub trait Simulator {
@@ -469,16 +464,16 @@ pub trait Simulator {
     /// pin asserted the bit must be the state the pin forces, whatever the
     /// data.
     ///
-    /// The default measures nothing. A flip-flop then fails, and a latch is
-    /// written with its timing tables and no leakage or power groups. An
-    /// error from an implementation fails either cell.
+    /// The default returns [`Error::RestingUnsupported`]. A flip-flop then
+    /// fails, and a latch is written with its timing tables alone. Any other
+    /// error fails either cell.
     fn resting(
         &self,
         _cell: &Cell,
         _corner: Corner,
         _states: &[Rest<'_>],
     ) -> Result<Vec<f64>, Error> {
-        Err(Error::Simulation(NO_RESTING.into()))
+        Err(Error::RestingUnsupported)
     }
 
     /// Simulate clocked captures of a sequential cell. Return one outcome
@@ -526,6 +521,8 @@ pub enum Error {
     },
     AmbiguousSubcircuit(String),
     Simulation(String),
+    /// The simulator does not measure the leakage of sequential resting states.
+    RestingUnsupported,
     Measurement(String),
     /// A setup, hold, recovery or removal search found no margin with one
     /// verdict up to its limit, so the table point has no value.
@@ -596,6 +593,10 @@ impl fmt::Display for Error {
                 )
             }
             Self::Simulation(s) => write!(f, "simulation failed: {s}"),
+            Self::RestingUnsupported => write!(
+                f,
+                "simulation failed: power tables need a simulator that measures the leakage of a resting state"
+            ),
             Self::Measurement(s) => write!(f, "measurement failed: {s}"),
             Self::NoBracket {
                 cell,

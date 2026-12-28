@@ -488,23 +488,18 @@ opening edge as the active one; the asynchronous pins are inactive for
 every energy.
 
 - **Leakage.** Every realizable resting state has its own deck, as a
-  flip-flop's has. The enable can rest at either level. Closed, the data
-  and the bit are free: four states with the pins inactive, four with a
-  pin asserted alone, two with each data level and the bit at the pin's
-  reset state, and two with both asserted and the bit at the
-  `clear_preset_var1` level. Open with the pins inactive, the latch stores
-  its data, so the bit is the data: two states. Open with a pin asserted,
-  the pin holds its state against the data, so both data levels are states:
-  two per pin, and two with both. That is six states without a reset, ten
-  with one pin and eighteen with both. An open latch with its pins inactive
-  and the bit unequal to the data is not a resting state, and neither is a
-  bit other than the one an asserted pin forces; the backend refuses both
-  before simulation when asked directly. The
-  `when` condition of each `leakage_power` group names each input in pin
-  order and the bit, e.g. `!E&!D&!IQ` and `E&D&IQ` for LATH, and
-  `!D&RN&E&P&IQ` for LATLRP with both pins asserted. Each realizable
-  combination selects exactly one group, and the largest value is the
-  cell's `cell_leakage_power`.
+  flip-flop's has. With the reset pins inactive, the closed latch can
+  store either bit at either data level (four states), and the open
+  latch stores its data (two states). At either enable level, a single
+  asserted pin forces its reset bit at both data levels. When both pins
+  are asserted, `clear_preset_var1` gives the bit at both data levels.
+  That is six states without a reset, ten with one pin and eighteen
+  with both. The backend checks these rules before simulating a resting
+  state. The `when` condition of each `leakage_power` group names each
+  input in pin order and the bit, e.g. `!E&!D&!IQ` and `E&D&IQ` for
+  LATH, and `!D&!RN&E&P&IQ` for LATLRP with both pins asserted. Each
+  realizable combination selects exactly one group, and the largest value
+  is the cell's `cell_leakage_power`.
 - **Enable energy.** At every grid point a hold and a step run for each
   stored bit, as for a flip-flop, with every output loaded. The hold's
   data sits at the stored bit from the start: the initializing edge opens
@@ -534,10 +529,10 @@ every energy.
 - **The data through the open latch.** Each output has one more group,
   related to the data pin and without a `when`, over data slew and load:
   its equal share of the internal energy of a data transition through the
-  open latch. That energy is the supply charge of the whole cell with every
-  output loaded, less the leakage of the open rests and C·V² for each output
-  that rises, so the outputs' tables add up to it once. A latch with one
-  output reads it from the runs of the data-to-output tables; one with
+  open latch. That energy is the supply energy of the whole cell with every
+  output loaded, less the leakage energy of the open rests and C·V² for
+  each output that rises, so the outputs' tables add up to it once. A latch
+  with one output reads it from the runs of the data-to-output tables; one with
   several takes further runs, as those load one output. As for a
   combinational arc, a pin tied high for the run (the enable of a latch that
   opens high) is tied to the supply, and its charge counts. A consumer that
@@ -896,8 +891,8 @@ Each point took 8 or 9 simulator runs, one 11. The hold times are
 negative, as above: the storage node lags the data.
 
 **Latch power.** The same fixtures, voltage, temperature, slew and load
-grid, with `rest_ps` at 2 ns. The stand-in tests check the six, nine and
-fifteen leakage conditions against the rule, each realizable state
+grid, with `rest_ps` at 2 ns. The stand-in tests check the six, ten and
+eighteen leakage conditions against the rule, each realizable state
 selecting exactly one group and each unrealizable one none, both enable
 edges for each stored bit with the inactive reset levels in their
 conditions, the share of an opening edge that changes the output, the
@@ -906,9 +901,11 @@ deducted, and every cycle summed once; a latch with two rising outputs
 shows the loads deducted once each before the division. The live test
 `mos_latch_power_reads_back_and_a_cycle_matches_an_independent_deck`
 records every deck and checks each written value against the arithmetic
-of the rule, each holding edge against a hand-written cycle deck of its
-own (the largest difference over the thirty-two holding edges is 0.0001 fJ), and the
-load correction: a rising opening edge of LATH at 8 ps draws 9.0725 fJ
+of the rule and each holding edge against a hand-written cycle deck of its
+own (the largest difference over the thirty-two holding edges is 0.0001 fJ).
+It also compares the sum of the data-related entries for each data edge
+against a hand-written deck with every output loaded. For the load
+correction, a rising opening edge of LATH at 8 ps draws 9.0725 fJ
 more at 8 fF than at 2 fF, against 6 fF × 1.2² = 8.64 fJ, and one of
 LATL 8.9873 fJ; the internal energies are 3.4514 and 3.8839 fJ for LATH
 and 25.2497 and 25.5969 fJ for LATL. The additional energy of an opening
@@ -924,22 +921,23 @@ The energies written at 8 ps and 2 fF on every output, in fJ:
 
 | Cell | Group | Rise | Fall |
 |---|---|---:|---:|
-| LATH | E, `!IQ` | 0.2483 (opening) | 14.4570 (closing) |
+| LATH | E, `!IQ` | 0.2482 (opening) | 14.4570 (closing) |
 | LATH | E, `IQ` | −3.5478 (opening) | 15.1231 (closing) |
-| LATH | Q, related to E | 3.2032 | 24.4032 |
+| LATH | Q, related to E | 3.2032 | 24.4033 |
 | LATH | Q, related to D | 2.1286 | 24.4241 |
 | LATL | E, `!IQ` | −5.4696 (closing) | 20.2681 (opening) |
 | LATL | E, `IQ` | −3.1249 (closing) | 17.8242 (opening) |
 | LATL | Q, related to E | 2.4908 | 11.7562 |
-| LATL | Q, related to D | 5.3355 | 27.9037 |
+| LATL | Q, related to D | 2.7809 | 14.0445 |
 | LATL | QN, related to E | 11.7562 | 2.4908 |
-| LATL | QN, related to D | 27.8862 | 5.4583 |
+| LATL | QN, related to D | 14.0445 | 2.7809 |
 
 A closing edge of LATL, which opens while E is low, returns charge to the
 supply through the enable inverter and the feedback gate, and so does the
 opening edge of LATH onto a high bit; the values are negative and written
-as measured. The two outputs of LATL share each event: a falling data
-costs 27.90 fJ through Q and 27.89 fJ through QN. With `OPENSTA_BIN`
+as measured. At 8 ps and 2 fF, a falling D on LATL costs 28.0890 fJ,
+split equally between Q falling and QN rising. The independent deck gives
+28.0897 fJ. With `OPENSTA_BIN`
 naming a `sta` executable, the same test links a LATH with a 2 ns clock
 at 8 ps slew and 2 fF on Q and checks `report_power`. The
 [recorded run](tests/data/opensta/latch_power.txt), on the library the
@@ -976,19 +974,22 @@ stating the clear dominates. The record for ngspice-47 on the same host:
 | LATLRP | P | removal | fall | 13 ps | 30 ps |
 
 The `RN` of `LATLRP` reads as the `RN` of `DFFRN`: the latch is that
-flip-flop's master stage with the same clear transistors. Their power
-comes with the timing: the live test checks the nine leakage groups of
-LATHR and the fifteen of LATLRP, each realizable state of the enable, the
-data, the pins and the bit selecting exactly one and an open latch whose
-data fights an asserted pin none, the enable energies stated under the
-inactive levels of each pin (`RN&!IQ` for LATHR, `RN&!P&!IQ` for LATLRP),
-and on each output a group related to the data and one related to the
-enable. Every state of LATHR leaks through gmin alone, 8.7 to 14.5 pW.
-With both pins of LATLRP asserted its preset fights the inverter of the
-loop, a direct path from the supply: 545.7 µW with the latch closed and
-254.1 µW with it open at D high, against 10.1 to 15.9 pW elsewhere, and
-the closed state is the cell's `cell_leakage_power`. To reproduce, with
-ngspice on `PATH`:
+flip-flop's master stage with the same clear transistors. The live test
+checks ten leakage groups for LATHR and eighteen for LATLRP. Each
+realizable combination of enable, data, reset pins and stored bit
+selects one group, including an open latch held at the bit forced by an
+asserted pin at either data level. It also checks that the enable groups
+specify the inactive reset levels (`RN&!IQ` for LATHR, `RN&!P&!IQ` for
+LATLRP), and that each output has a group related to data and one related
+to enable.
+
+Every state of LATHR leaks through gmin alone, 8.7 to 14.5 pW. With both
+pins of LATLRP asserted, its preset fights the inverter of the loop,
+drawing 545.7 µW with the latch closed, 254.1 µW with it open at D high,
+and 428.8 µW with it open at D low. The open, D-low state also draws
+428.8 µW with only preset asserted. The other states draw 10.1 to 15.9 pW.
+The largest reading, 545.7 µW, is the cell's `cell_leakage_power`.
+To reproduce, with ngspice on `PATH`:
 
 ```sh
 cargo test -p chronos-char --test latch_ngspice mos_latches_with_reset_pins -- --nocapture

@@ -93,10 +93,10 @@ impl<'a> Ngspice<'a> {
         .unwrap();
         if p.load_ff > 0.0 {
             writeln!(deck, "C{prefix}load {output} 0 {}f", p.load_ff).unwrap();
-        }
-        for (j, pin) in cell.pins.iter().enumerate() {
-            if p.load_ff > 0.0 && p.also_loaded.contains(&pin.name.as_str()) {
-                writeln!(deck, "C{prefix}load{j} {prefix}unused{j} 0 {}f", p.load_ff).unwrap();
+            for (j, pin) in cell.pins.iter().enumerate() {
+                if p.also_loaded.contains(&pin.name.as_str()) {
+                    writeln!(deck, "C{prefix}load{j} {prefix}unused{j} 0 {}f", p.load_ff).unwrap();
+                }
             }
         }
         write!(deck, "X{prefix}cell").unwrap();
