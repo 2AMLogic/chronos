@@ -1852,6 +1852,11 @@ pub struct TimingResult {
     /// An endpoint is a pin with a check or an output with an output delay
     /// or path delay bound. An endpoint with no timed path is omitted.
     pub paths: Vec<Path>,
+    /// Each endpoint and analysis with no entry in [`paths`](Self::paths),
+    /// by pin name, `Min` before `Max`. Here an endpoint is a pin with a
+    /// timing check, or an output or bidirectional port, whether or not the
+    /// constraints give it an output delay.
+    pub untimed: Vec<UntimedEndpoint>,
     /// The delay of every arc and wire and the value of every check that an
     /// arrival reaches, under both analyses: what a back-annotation states.
     pub annotations: Annotations,
@@ -1876,6 +1881,15 @@ pub struct TimingResult {
     /// documentation](self#minimum-pulse-width-and-minimum-period)
     /// describes. Their slacks are not part of the slacks of the paths.
     pub clock_limits: ClockLimits,
+}
+
+/// An endpoint that no path is timed to under one analysis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UntimedEndpoint {
+    /// The port, or `instance/pin`.
+    pub pin: String,
+    /// The analysis without a path.
+    pub analysis: Analysis,
 }
 
 /// The largest slew at one pin over its physical transitions and timed arrivals.
@@ -2293,6 +2307,11 @@ pub struct PathPoint {
     /// latency of an ideal clock ([`ClockLatency::network`]), at the pin
     /// where the clock pays it. Zero elsewhere.
     pub clock_latency: f64,
+    /// What the signal took to reach the pin from the point before it.
+    pub source: PointSource,
+    /// The part of `delay` in ps that data waited at a latch for its
+    /// opening edge. Zero except across the data-to-output arc of a latch.
+    pub latch_wait: f64,
     /// The factor `set_timing_derate` scaled the arc or wire delay of this
     /// stage by, where a factor other than 1.0 did; `None` elsewhere. `delay`
     /// is the scaled increment.
@@ -2305,6 +2324,20 @@ pub struct PathPoint {
     /// The number of load terminals of the net the pin drives, if it drives
     /// one.
     pub fanout: Option<u32>,
+}
+
+/// How a signal reaches a [`PathPoint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointSource {
+    /// The first point of the trace.
+    Start,
+    /// Along a net, from the point before.
+    Wire,
+    /// Through a delay arc of the cell, from the point before.
+    Arc {
+        /// Whether the arc launches data from a clock (or latch enable) pin.
+        clock_to_output: bool,
+    },
 }
 
 /// The edge of a signal at a pin.
@@ -2969,6 +3002,8 @@ struct Via {
     delay: f64,
     /// The ideal clock network latency in ps within `delay`.
     latency: f64,
+    /// The time within `delay` that data waited at a latch.
+    wait: f64,
     /// The factor [`TimingConstraints::derate`] states for the delay the
     /// edge added: 1.0 where none scaled it.
     derate: f64,
@@ -3197,6 +3232,8 @@ struct Step {
     slew: f64,
     delay: f64,
     rebase: f64,
+    /// The time within `delay` that data waited at a latch.
+    wait: f64,
 }
 
 /// When a path arrives at its endpoint and when it is required there, with
@@ -3609,13 +3646,33 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         self.source_paths = self.source_paths()?;
         let mut paths = Vec::new();
         let mut seen = vec![false; self.constraints.exceptions.len()];
+        let mut untimed = Vec::new();
         for endpoint in &endpoints {
             for analysis in ANALYSES {
-                if let Some(path) = self.path(endpoint, analysis, &mut seen)? {
-                    paths.push(path);
+                match self.path(endpoint, analysis, &mut seen)? {
+                    Some(path) => paths.push(path),
+                    None => untimed.push(UntimedEndpoint {
+                        pin: endpoint.pin.clone(),
+                        analysis,
+                    }),
                 }
             }
         }
+        // An output port without an output delay or a delay bound is not in
+        // `endpoints`; it is an endpoint all the same, and nothing times it.
+        for vertex in &self.graph.vertices {
+            if !vertex.is_port() || vertex.direction == Direction::Input {
+                continue;
+            }
+            let pin = self.netlist.report_name(vertex.terminal);
+            if endpoints.iter().all(|endpoint| endpoint.pin != pin) {
+                untimed.extend(ANALYSES.map(|analysis| UntimedEndpoint {
+                    pin: pin.clone(),
+                    analysis,
+                }));
+            }
+        }
+        untimed.sort_by(|a, b| a.pin.cmp(&b.pin).then(a.analysis.cmp(&b.analysis)));
         let unmatched = self
             .constraints
             .exceptions
@@ -3651,6 +3708,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         Ok(TimingResult {
             clock_limits,
             paths,
+            untimed,
             unmatched,
             annotations,
             slacks,
@@ -4598,6 +4656,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                                             from,
                                             delay: step.delay,
                                             latency,
+                                            wait: step.wait,
                                             derate,
                                             rebase: step.rebase,
                                             tag: source.tag,
@@ -5001,6 +5060,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 tag,
                 slew,
                 delay,
+                wait: 0.0,
                 rebase: 0.0,
             }),
             None,
@@ -5078,7 +5138,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         // starts at the data arrival, which has no outgoing clock path.
         let counts_from = self.launch_edge(opening.tag);
         let rebase = cycles * period;
-        let step = |launch, delay| Step {
+        let step = |launch, wait: f64| Step {
             tag: ArrivalTag::Data {
                 // The latch launches a new data path even if its D pin
                 // was driven directly by the clock waveform.
@@ -5093,10 +5153,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 launch,
             },
             slew,
-            delay,
+            delay: delay + wait,
+            wait,
             rebase,
         };
-        let data = step(None, delay);
+        let data = step(None, 0.0);
         let borrow = (source.time - opens_at).max(0.0);
         if analysis == Analysis::Max && borrow > 0.0 {
             return Ok([Some(data), None]);
@@ -5105,7 +5166,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         // On hold, the data cannot leave before the correlated opening.
         // Elapsed borrow already covers part or all of that lower bound.
         let event = self.launch_event(opening.tag, latch.enable, latch.opens, Some(borrow));
-        let gated = step(event, delay + (opens_at - source.time).max(0.0));
+        let gated = step(event, (opens_at - source.time).max(0.0));
         // When data arrives between the early and late openings, a setup
         // check may give back enough clock delay for the data to determine
         // the departure. Keep both causes until the capture is known.
@@ -6610,6 +6671,16 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             arrival: arrival.time + shift,
             delay: arrival.via.map_or(0.0, |via| via.delay),
             clock_latency: arrival.via.map_or(0.0, |via| via.latency),
+            source: arrival.via.map_or(PointSource::Start, |via| {
+                let edge = &self.graph.edges[via.edge.0];
+                match edge.kind {
+                    EdgeKind::Net(_) => PointSource::Wire,
+                    EdgeKind::Arc { .. } => PointSource::Arc {
+                        clock_to_output: clock_to_output(edge),
+                    },
+                }
+            }),
+            latch_wait: arrival.via.map_or(0.0, |via| via.wait),
             derate: arrival
                 .via
                 .and_then(|via| (via.derate != 1.0).then_some(via.derate)),
