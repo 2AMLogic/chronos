@@ -252,11 +252,17 @@ Also true on `main`:
   output loads and writes one NLDM library per analysis, with the block's
   ports, their capacitances, combinational and clock-to-output arcs and
   setup and hold constraints that carry the internal clock latency, plus a
-  JSON summary of the checks the model hides. The `chronos macro-model`
-  command writes the two views and the summary. A parent of two parallel
-  instances agrees with the flat netlist within 0.01 ps on every grid point
-  of the three fixtures it is tested on; the bounds off the grid and under
-  unequal slews are in [`fixtures/README.md`](fixtures/README.md#black-box-models).
+  JSON summary of the checks the model hides. A register with an
+  asynchronous clear or preset pin is modelled (#198): its reset port
+  states recovery and removal groups per data edge, which carry as well the
+  setup and hold of the data pins the reset reaches through the arc, and
+  a one-edge `clear` or `preset` arc to each output the reset reaches. The
+  `chronos macro-model` command writes the two views and the summary. A
+  parent of two parallel instances agrees with the flat netlist within
+  0.01 ps on every grid point of the four fixtures it is tested on, and of
+  designs of the harness's own whose reset reaches an output through the
+  arc; the bounds off the grid and under unequal slews are in
+  [`fixtures/README.md`](fixtures/README.md#black-box-models).
   The binary and the JSON are narrow to this feature: open question 3 stands.
 - The licence gate (cargo-deny, copyleft-notice scan, spec-route path check)
   runs in CI (#1, #11). No specification has been written under the spec
@@ -287,9 +293,9 @@ The four timing exceptions of plan step 4 are implemented, and so is the
 effective capacitance of plan step 5 (#161), with the cell's own transition
 in its driver (#171) and the ramp-driven wire behind it (#197). The default
 wire model has been weighed against each and stays Elmore. The `clear` and
-`preset` arcs of plan step 3 are timed (#172) and characterized for a
-flip-flop with one asynchronous pin (#188); what remains there is to let the
-black-box model extract a register that has one.
+`preset` arcs of plan step 3 are timed (#172), characterized for a flip-flop
+with one asynchronous pin (#188), and extracted by the black-box model of a
+block (#198).
 
 ## Next
 

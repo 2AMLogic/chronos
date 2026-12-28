@@ -2658,6 +2658,18 @@ struct RequiredTime {
     launch: Option<f64>,
 }
 
+/// The graph edges that carry the delay arcs from one pin of an instance to
+/// another, as [`Analyzer::annotations`] groups them.
+#[derive(Debug, Clone)]
+struct ArcEdges {
+    /// The pin the arcs start from, as an index into the instance's `pins`.
+    from: usize,
+    /// The pin they end at, likewise.
+    to: usize,
+    /// The edges, in the order of the graph's edges.
+    edges: Vec<EdgeId>,
+}
+
 fn tighten(analysis: Analysis, kept: Option<f64>, value: f64) -> f64 {
     kept.map_or(value, |kept| analysis.opposite().worst(kept, value))
 }
@@ -2858,20 +2870,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 self.netlist,
                 self.graph,
                 spef,
+                wire,
                 |net| self.constraints.wire_caps.contains_key(net),
                 |load| self.terminal_cap(load),
                 self.wire_model,
             )?;
-            for (net, cap) in annotation.caps {
-                wire[net.0] = cap;
-            }
+            wire = annotation.caps;
             self.wires = annotation.wires;
-            if !annotation.pi.is_empty() {
-                self.pi.resize(self.netlist.nets.len(), None);
-            }
-            for (net, pi) in annotation.pi {
-                self.pi[net.0] = Some(pi);
-            }
+            self.pi = annotation.pi;
         }
         self.find_loads(&wire)?;
         self.arrivals = Vec::new();
@@ -3073,11 +3079,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// arrivals of both analyses are known: [`Annotations`].
     fn annotations(&self) -> Result<Annotations, StaError> {
         let instances = self.netlist.instances.len();
-        // The arcs from one pin to another of each instance, and the edges
-        // of the graph that carry them, in the order the cell first states
-        // each pair of pins.
-        let mut arcs: Vec<Vec<ArcDelays>> = vec![Vec::new(); instances];
-        let mut edges_of: Vec<Vec<Vec<EdgeId>>> = vec![Vec::new(); instances];
+        // The graph edges that carry the arcs from one pin to another of each
+        // instance, in the order the cell first states each pair of pins.
+        let mut groups: Vec<Vec<ArcEdges>> = vec![Vec::new(); instances];
         for (e, edge) in self.graph.edges.iter().enumerate() {
             let EdgeKind::Arc { .. } = &edge.kind else {
                 continue;
@@ -3090,38 +3094,43 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 // A delay arc joins two pins of one instance.
                 _ => continue,
             };
-            let at = arcs[instance]
+            let at = groups[instance]
                 .iter()
-                .position(|arc| arc.from == from && arc.to == to)
+                .position(|group| group.from == from && group.to == to)
                 .unwrap_or_else(|| {
-                    arcs[instance].push(ArcDelays {
+                    groups[instance].push(ArcEdges {
                         from,
                         to,
-                        rise: MinMax::default(),
-                        fall: MinMax::default(),
+                        edges: Vec::new(),
                     });
-                    edges_of[instance].push(Vec::new());
-                    arcs[instance].len() - 1
+                    groups[instance].len() - 1
                 });
-            edges_of[instance][at].push(EdgeId(e));
+            groups[instance][at].edges.push(EdgeId(e));
         }
-        for (instance, pairs) in arcs.iter_mut().enumerate() {
-            for (pair, edges) in pairs.iter_mut().zip(&edges_of[instance]) {
-                pair.rise = self.arc_delays(edges, Transition::Rise)?;
-                pair.fall = self.arc_delays(edges, Transition::Fall)?;
+        let mut cells: Vec<CellAnnotations> = Vec::with_capacity(instances);
+        for (instance, groups) in groups.into_iter().enumerate() {
+            let mut arcs = Vec::new();
+            for group in groups {
+                let rise = self.arc_delays(&group.edges, Transition::Rise)?;
+                let fall = self.arc_delays(&group.edges, Transition::Fall)?;
+                // An arc that no arrival reaches on either output edge is left
+                // out.
+                if rise.is_stated() || fall.is_stated() {
+                    arcs.push(ArcDelays {
+                        from: group.from,
+                        to: group.to,
+                        rise,
+                        fall,
+                    });
+                }
             }
-        }
-        // An arc that no arrival reaches on either output edge is left out.
-        let stated = |arc: &ArcDelays| arc.rise.is_stated() || arc.fall.is_stated();
-        let mut cells: Vec<CellAnnotations> = arcs
-            .into_iter()
-            .enumerate()
-            .map(|(instance, arcs)| CellAnnotations {
+            cells.push(CellAnnotations {
                 instance,
-                arcs: arcs.into_iter().filter(stated).collect(),
+                arcs,
                 checks: Vec::new(),
-            })
-            .collect();
+            });
+        }
+
         for (v, vertex) in self.graph.vertices.iter().enumerate() {
             let Terminal::Pin { instance, pin } = vertex.terminal else {
                 continue;
