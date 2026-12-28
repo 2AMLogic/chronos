@@ -236,6 +236,92 @@ pub struct Endpoint {
     pub required_ps: f64,
 }
 
+/// One minimum pulse width or minimum period check.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LimitRow {
+    /// The pin, as `instance/pin`.
+    pub pin: String,
+    /// The clock.
+    pub clock: String,
+    /// `high_pulse`, `low_pulse` or `period`.
+    pub kind: String,
+    /// The least width or period the pin takes, in ps.
+    pub required_ps: f64,
+    /// The width of the pulse or the period of the clock at the pin, in ps.
+    pub actual_ps: f64,
+    /// `actual_ps - required_ps`; negative when the check fails.
+    pub slack_ps: f64,
+}
+
+/// A pulse width or period limit that was not checked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UncheckedRow {
+    /// The pin, as `instance/pin`.
+    pub pin: String,
+    /// The clock it could not be checked against, where one reaches the pin.
+    pub clock: Option<String>,
+    /// `high_pulse`, `low_pulse` or `period`.
+    pub kind: String,
+    /// Why, in words.
+    pub reason: String,
+}
+
+/// The pulse width and period checks of a design.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LimitReport {
+    /// `no_limits` when no pin of the design states one, else `violated`,
+    /// `unchecked` (nothing fails, but not everything was checked) or `met`.
+    pub status: String,
+    /// The limits checked.
+    pub checks: Vec<LimitRow>,
+    /// The limits not checked.
+    pub unchecked: Vec<UncheckedRow>,
+}
+
+impl From<&sta::ClockLimits> for LimitReport {
+    fn from(limits: &sta::ClockLimits) -> Self {
+        let kind = |kind| {
+            match kind {
+                sta::LimitKind::HighPulse => "high_pulse",
+                sta::LimitKind::LowPulse => "low_pulse",
+                sta::LimitKind::Period => "period",
+            }
+            .to_owned()
+        };
+        Self {
+            status: match limits.status() {
+                sta::LimitStatus::NoLimits => "no_limits",
+                sta::LimitStatus::Violated => "violated",
+                sta::LimitStatus::Unchecked => "unchecked",
+                sta::LimitStatus::Met => "met",
+            }
+            .to_owned(),
+            checks: limits
+                .checks
+                .iter()
+                .map(|check| LimitRow {
+                    pin: check.pin.clone(),
+                    clock: check.clock.clone(),
+                    kind: kind(check.kind),
+                    required_ps: check.required,
+                    actual_ps: check.actual,
+                    slack_ps: check.slack,
+                })
+                .collect(),
+            unchecked: limits
+                .unchecked
+                .iter()
+                .map(|limit| UncheckedRow {
+                    pin: limit.pin.clone(),
+                    clock: limit.clock.clone(),
+                    kind: kind(limit.kind),
+                    reason: limit.reason.to_string(),
+                })
+                .collect(),
+        }
+    }
+}
+
 /// The timing report of one design at one corner.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimingReport {
@@ -259,6 +345,10 @@ pub struct TimingReport {
         skip_serializing_if = "has_default_time_digits"
     )]
     pub time_digits: u32,
+    /// The pulse width and period checks. `None` for a report that does not
+    /// state them, such as one parsed from the oracle's path report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_limits: Option<LimitReport>,
 }
 
 impl TimingReport {
@@ -302,6 +392,7 @@ impl TimingReport {
             total_negative_slack_ps,
             paths,
             time_digits: DEFAULT_TIME_DIGITS,
+            clock_limits: None,
         }
     }
 
@@ -325,7 +416,9 @@ impl TimingReport {
             })
             .collect();
         let paths = result.paths.iter().map(sta_path).collect();
-        Self::from_paths(design, clocks, paths)
+        let mut report = Self::from_paths(design, clocks, paths);
+        report.clock_limits = Some(LimitReport::from(&result.clock_limits));
+        report
     }
 
     /// Checks that the report agrees with itself: one path per endpoint, the

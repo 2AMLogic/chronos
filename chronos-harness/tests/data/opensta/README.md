@@ -286,6 +286,14 @@ OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- \
 
 The test runs the program again whenever it is installed.
 
+## Minimum pulse width and minimum period
+
+`clock_limits/` holds designs of the harness's own, their libraries and
+constraints, and the violation tables of `report_check_types
+-min_pulse_width -min_period`. Its [`README.md`](clock_limits/README.md)
+derives the numbers, states where the oracle and `chronos::sta` differ and how
+to reproduce the captures.
+
 ## Captured guidance reports
 
 `guidance/<fixture>.txt` is what the oracle printed for the guidance queries
