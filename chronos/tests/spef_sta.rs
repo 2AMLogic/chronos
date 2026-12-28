@@ -18,12 +18,12 @@ use std::collections::BTreeMap;
 
 use chronos::liberty::{parse as parse_library, Library, SlewThresholds, Table, Variable};
 use chronos::netlist::{link, parse as parse_design, Netlist};
-use chronos::sdc;
+use chronos::sdc::{self, RiseFall};
 use chronos::spef::{self, PiModel, Spef, TreeError};
 use chronos::sta::{
     analyze, analyze_with_options, analyze_with_spef, Analysis, AnalysisOptions, AnnotationError,
-    Clock, ClockPropagation, InputConstraint, InputReference, MinMax, OutputConstraint, Path,
-    PathPoint, StaError, TimingConstraints, TimingResult, Transition, WireDelay, WireModel,
+    Clock, ClockPropagation, InputConstraint, InputReference, Latency, MinMax, OutputConstraint,
+    Path, PathPoint, StaError, TimingConstraints, TimingResult, Transition, WireDelay, WireModel,
 };
 
 const TOL: f64 = 1e-9;
@@ -46,7 +46,15 @@ fn parasitics(nets: &str) -> Spef {
 
 #[test]
 fn a_disabled_driver_still_supplies_the_extracted_slew_to_its_receiver() {
-    let library = stdcells();
+    let mut library = stdcells();
+    let nand = library
+        .cells
+        .iter_mut()
+        .find(|cell| cell.name == "NAND2")
+        .unwrap();
+    let input = nand.pins.iter_mut().find(|pin| pin.name == "A").unwrap();
+    input.rise_capacitance = Some(3.0);
+    input.fall_capacitance = Some(1.0);
     let netlist = design(
         "module top(input d, input x, output y);
          wire n, m; BUF u(.A(d), .Z(n)); NAND2 g(.A(n), .B(x), .ZN(m));
@@ -91,9 +99,16 @@ fn a_disabled_driver_still_supplies_the_extracted_slew_to_its_receiver() {
             // electrical transition may cross the disabled net edge.
             let delay = "set_input_delay 200 -clock v [get_ports d]
                          set_input_transition 0 [get_ports d]";
-            assert_eq!(
-                path(&timed(model, delay), "y", Analysis::Max).startpoint,
-                "d"
+            let active = timed(model, delay);
+            assert_eq!(path(&active, "y", Analysis::Max).startpoint, "d");
+            let wire = &active.annotations.wires[0];
+            // The 25 kilohm line sees 5 fF rising and 3 fF falling at g/A.
+            near(wire.rise.max.unwrap(), 125.0 * 2.0_f64.ln());
+            near(wire.fall.max.unwrap(), 75.0 * 2.0_f64.ln());
+            // The rise sets the worst 10–90 % slew, including across the cut edge.
+            near(
+                slew(&cut, "g/A"),
+                slew(&cut, "u/Z").hypot(125.0 * 9.0_f64.ln()),
             );
             assert_eq!(
                 timed(model, &format!("{delay}\n{disable}")).paths,
@@ -310,6 +325,17 @@ fn sequential(propagation: ClockPropagation) -> TimingConstraints {
                 waveform: vec![0.0, 50.0],
                 propagation,
                 sources: vec!["clk".to_owned()],
+                // The transition at the clock pins of an ideal network.
+                transition: Latency {
+                    min: RiseFall {
+                        rise: 20.0,
+                        fall: 20.0,
+                    },
+                    max: RiseFall {
+                        rise: 20.0,
+                        fall: 20.0,
+                    },
+                },
                 ..Default::default()
             },
         )]
@@ -752,7 +778,11 @@ fn a_pin_capacitance_that_is_negative_or_not_finite_is_refused() {
         let mut library = stdcells();
         let inv = library.cells.iter_mut().find(|cell| cell.name == "INV");
         let pin = inv.unwrap().pins.iter_mut().find(|pin| pin.name == "A");
-        pin.unwrap().capacitance = Some(capacitance);
+        let pin = pin.unwrap();
+        // The load of each edge, and the nominal one.
+        pin.capacitance = Some(capacitance);
+        pin.rise_capacitance = Some(capacitance);
+        pin.fall_capacitance = Some(capacitance);
         let netlist = design(CHAIN, &library);
         let constraints = combinational(&["a"], &["b"]);
         let spef = parasitics(&chain_net("*I u1:ZN O\n*I u\\2:A I\n"));

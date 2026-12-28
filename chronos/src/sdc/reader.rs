@@ -419,7 +419,7 @@ impl<'a, 'n> Reader<'a, 'n> {
             "set_false_path" | "set_multicycle_path" | "set_max_delay" | "set_min_delay" => {
                 self.exception(sdc, name, args, end)
             }
-            "set_clock_latency" | "set_clock_uncertainty" => {
+            "set_clock_latency" | "set_clock_uncertainty" | "set_clock_transition" => {
                 self.clock_command(sdc, name, args, end)
             }
             "set_disable_timing" => self.disable_timing(sdc, name, args, end),
@@ -663,6 +663,7 @@ impl<'a, 'n> Reader<'a, 'n> {
             sources: sources.iter().map(|&(net, _)| net).collect(),
             propagated: false,
             latency: ClockLatency::default(),
+            transition: Default::default(),
             uncertainty: MinMax::default(),
         };
         let span_of = |kind: &SdcErrorKind| match kind {
@@ -856,11 +857,8 @@ impl<'a, 'n> Reader<'a, 'n> {
         Ok(())
     }
 
-    /// Reads `set_clock_latency` and `set_clock_uncertainty`, which share one
-    /// shape: flags without values, one number and one query for the clocks,
-    /// or for the ports the clocks are defined on, that the command applies
-    /// to. The uncertainty between two clocks, which `-from` or `-to`
-    /// writes, is not read.
+    /// Reads a clock command with flags, one number and a clock query.
+    /// Latency and uncertainty commands can also query clock source ports.
     fn clock_command(
         &self,
         sdc: &mut Constraints<'n>,
@@ -869,6 +867,8 @@ impl<'a, 'n> Reader<'a, 'n> {
         end: Token<'a>,
     ) -> Result<(), SdcError> {
         let latency = command.text == "set_clock_latency";
+        let transition = command.text == "set_clock_transition";
+        let uncertainty = !latency && !transition;
         const CONDITIONS: &str = "-min and -max";
         const VARIATIONS: &str = "-early and -late";
         let mut condition = None;
@@ -881,7 +881,7 @@ impl<'a, 'n> Reader<'a, 'n> {
         for arg in &args {
             match arg {
                 Arg::Flag(flag) => {
-                    if !latency
+                    if uncertainty
                         && matches!(
                             flag.text,
                             "-from" | "-rise_from" | "-fall_from" | "-to" | "-rise_to" | "-fall_to"
@@ -894,28 +894,30 @@ impl<'a, 'n> Reader<'a, 'n> {
                             },
                         ));
                     }
-                    match (latency, flag.text) {
-                        (true, "-source") => {
+                    match flag.text {
+                        "-source" if latency => {
                             if source.replace(*flag).is_some() {
                                 return Err(duplicate_flag(command.text, *flag));
                             }
                         }
-                        (true, "-min") => {
+                        "-min" if !uncertainty => {
                             one_of(&mut condition, *flag, command.text, CONDITIONS, Bound::Min)?
                         }
-                        (true, "-max") => {
+                        "-max" if !uncertainty => {
                             one_of(&mut condition, *flag, command.text, CONDITIONS, Bound::Max)?
                         }
-                        (true, "-early") => {
+                        "-early" if latency => {
                             one_of(&mut variation, *flag, command.text, VARIATIONS, Bound::Min)?
                         }
-                        (true, "-late") => {
+                        "-late" if latency => {
                             one_of(&mut variation, *flag, command.text, VARIATIONS, Bound::Max)?
                         }
-                        (true, "-rise") => once(&mut edges, Edge::Rise, command, *flag)?,
-                        (true, "-fall") => once(&mut edges, Edge::Fall, command, *flag)?,
-                        (false, "-setup") => once(&mut checks, Checks::Setup, command, *flag)?,
-                        (false, "-hold") => once(&mut checks, Checks::Hold, command, *flag)?,
+                        "-rise" if !uncertainty => once(&mut edges, Edge::Rise, command, *flag)?,
+                        "-fall" if !uncertainty => once(&mut edges, Edge::Fall, command, *flag)?,
+                        "-setup" if uncertainty => {
+                            once(&mut checks, Checks::Setup, command, *flag)?
+                        }
+                        "-hold" if uncertainty => once(&mut checks, Checks::Hold, command, *flag)?,
                         _ => return Err(unknown_flag(command.text, *flag)),
                     }
                 }
@@ -923,13 +925,17 @@ impl<'a, 'n> Reader<'a, 'n> {
             }
         }
         let number = number.ok_or_else(|| unexpected("a number", end))?;
-        let (objects, objects_span) = objects.ok_or_else(|| {
-            unexpected("a query for clocks or ports, such as [get_clocks ...]", end)
-        })?;
+        let expected_query = if transition {
+            "a query for clocks, such as [get_clocks ...]"
+        } else {
+            "a query for clocks or ports, such as [get_clocks ...]"
+        };
+        let (objects, objects_span) = objects.ok_or_else(|| unexpected(expected_query, end))?;
         let value = self.number(number.text, Quantity::Time, number.span)?;
         // A setup uncertainty is the late one and a hold uncertainty the
         // early one; a latency names its analyses itself.
         let bound = match (latency, checks.as_slice()) {
+            _ if transition => condition.map(|(_, bound)| bound),
             (true, _) => latency_bound(source.is_some(), condition, variation)?,
             (false, [Checks::Setup]) => Some(Bound::Max),
             (false, [Checks::Hold]) => Some(Bound::Min),
@@ -943,11 +949,13 @@ impl<'a, 'n> Reader<'a, 'n> {
             PathObjects::Clocks(clocks) => clocks.iter().try_for_each(|clock| {
                 if latency {
                     sdc.set_clock_latency(clock, source.is_some(), bound, edge, value)
+                } else if transition {
+                    sdc.set_clock_transition(clock, bound, edge, value)
                 } else {
                     sdc.set_clock_uncertainty(clock, bound, value)
                 }
             }),
-            PathObjects::Ports(ports) => ports.iter().try_for_each(|&port| {
+            PathObjects::Ports(ports) if !transition => ports.iter().try_for_each(|&port| {
                 if latency {
                     // The port stands for the clocks defined on it.
                     let clocks: Vec<String> = sdc
@@ -967,7 +975,7 @@ impl<'a, 'n> Reader<'a, 'n> {
                 }
             }),
             objects => Err(SdcErrorKind::Unexpected {
-                expected: "a query for clocks or ports, such as [get_clocks ...]".to_owned(),
+                expected: expected_query.to_owned(),
                 found: resolved(objects).to_owned(),
             }),
         };

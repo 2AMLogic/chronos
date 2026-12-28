@@ -44,6 +44,9 @@ pub struct Clock {
     pub propagated: bool,
     /// What `set_clock_latency` states for the clock.
     pub latency: ClockLatency,
+    /// What `set_clock_transition` states: the transition of the clock while
+    /// it is ideal, in picoseconds.
+    pub transition: Latency,
     /// `set_clock_uncertainty` on the clock itself: the setup uncertainty in
     /// `max` and the hold uncertainty in `min`. The checks it captures pay
     /// it unless their capture source port has an override
@@ -63,6 +66,7 @@ impl Clock {
             sources: Vec::new(),
             propagated: false,
             latency: ClockLatency::default(),
+            transition: Latency::default(),
             uncertainty: MinMax::default(),
         }
     }
@@ -578,6 +582,32 @@ impl<'n> Constraints<'n> {
             &mut clock.latency.network
         };
         latency.set(bound, edge, value);
+        Ok(())
+    }
+
+    /// Sets the ideal transition of the clock called `name`, on the analyses
+    /// `bound` names and the edges `edge` names, or on all of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::UnknownClock`] when no clock has the name and
+    /// [`SdcErrorKind::NotANumber`] for a transition that is not finite.
+    pub fn set_clock_transition(
+        &mut self,
+        name: &str,
+        bound: Option<Bound>,
+        edge: Option<Edge>,
+        value: f64,
+    ) -> Result<(), SdcErrorKind> {
+        let value = finite(value)?;
+        let clock = self
+            .clocks
+            .iter_mut()
+            .find(|clock| clock.name == name)
+            .ok_or_else(|| SdcErrorKind::UnknownClock {
+                name: name.to_owned(),
+            })?;
+        clock.transition.set(bound, edge, value);
         Ok(())
     }
 

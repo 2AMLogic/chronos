@@ -188,13 +188,11 @@ fn an_ideal_clock_differs_behind_the_network_alone() -> R<()> {
     let (oracle_same, oracle_other) = split(&oracle);
     agree(native_same, oracle_same, "ideal");
     // The inverter gives the low pulse the high phase, 40 ps, which fails a
-    // limit of 45 ps: an attribute of FFA, and at FFT 20 ps over the 25 ps
-    // transition of the source.
+    // limit of 45 ps, an attribute of FFA. FFT's limit is 20 ps over the
+    // transition of the ideal clock, 0 ps here whatever the source port
+    // states, and passes.
     let row = |pin: &str, required, actual| (pin.to_owned(), required, actual);
-    assert_eq!(
-        native_other,
-        [row("fa_n/CK", 45.0, 40.0), row("ft_n/CK", 45.0, 40.0)]
-    );
+    assert_eq!(native_other, [row("fa_n/CK", 45.0, 40.0)]);
     assert_eq!(
         oracle_other,
         [

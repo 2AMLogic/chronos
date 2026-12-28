@@ -391,7 +391,10 @@ fn an_ideal_clock_inverter_adds_no_latency_to_either_side_of_a_bound() {
     let verilog = include_str!("../../fixtures/reg_to_reg/reg_to_reg.v");
     // OpenSTA 3.1.0 gives the same slack with set_clock_transition 20.
     let sdc = include_str!("../../fixtures/reg_to_reg/exceptions/delay_register.sdc")
-        .replace("set_propagated_clock [get_clocks clk]", "")
+        .replace(
+            "set_propagated_clock [get_clocks clk]",
+            "set_clock_transition 20 [get_clocks clk]",
+        )
         .replace("-waveform {0 50}", "-waveform {0 37}");
     for (buffer, inverter, launch_inverted) in [
         (
@@ -444,7 +447,10 @@ fn opposite_clock_edges_select_the_capture_cycle_before_multicycle_shifts() {
         .split_once("set_max_delay")
         .unwrap()
         .0
-        .replace("set_propagated_clock [get_clocks clk]", "")
+        .replace(
+            "set_propagated_clock [get_clocks clk]",
+            "set_clock_transition 20 [get_clocks clk]",
+        )
         .replace(
             "-period 100 -waveform {0 50}",
             "-period 80 -waveform {0 40}",
@@ -977,7 +983,7 @@ fn reg_to_reg(commands: &str) -> TimingResult {
     let sdc = include_str!("../../fixtures/reg_to_reg/reg_to_reg.sdc")
         .replace("set_propagated_clock [get_clocks clk]\n", "")
         .replace("# reg_to_reg.sdc", "# reg_to_reg.sdc, ideal clock");
-    let sdc = format!("{sdc}\n{commands}\n");
+    let sdc = format!("{sdc}\nset_clock_transition 20 [get_clocks clk]\n{commands}\n");
     time_design(include_str!("../../fixtures/reg_to_reg/reg_to_reg.v"), &sdc)
 }
 
@@ -1281,6 +1287,7 @@ fn a_zero_port_margin_overrides_the_clock_on_register_checks() {
 fn an_uncertainty_on_a_port_reaches_the_checks_its_clock_captures_alone() {
     let sdc = "create_clock -name c1 -period 100 [get_ports clk1]
         create_clock -name c2 -period 100 [get_ports clk2]
+        set_clock_transition 20 [get_clocks {c1 c2}]
         set_input_transition 20 [get_ports clk1]
         set_input_transition 20 [get_ports clk2]
         set_input_transition 20 [get_ports din]
@@ -1953,6 +1960,7 @@ fn a_tied_input_creates_no_data_demand_on_an_ideal_clock() {
             ),
             "create_clock -name ck -period 100 [get_ports clk]
              set_input_transition 5 [get_ports clk]
+             set_clock_transition 5 [get_clocks ck]
              set_max_delay 10 -through [get_pins g/B] -to [get_ports y]",
         );
         // Only the ideal clock waveform reaches the output.
@@ -2390,7 +2398,8 @@ fn a_disabled_input_port_creates_no_data_demand_on_an_ideal_clock() {
     let result = time_design(
         "module top(input clk, input d, output y); NAND2 g(.A(clk), .B(d), .ZN(y)); endmodule",
         "create_clock -name ck -period 100 [get_ports clk]
-         set_input_transition 5 [get_ports clk]
+         set_input_transition 50 [get_ports clk]
+         set_clock_transition 5 [get_clocks ck]
          set_max_delay 10 -through [get_pins g/B] -to [get_ports y]
          set_disable_timing [get_ports d]",
     );
