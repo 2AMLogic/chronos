@@ -19,7 +19,17 @@ stdout. The oracle is the executable `OPENSTA_BIN` names, else `sta` on
 `PATH`, else `openroad`; with none of the three the probe times `chronos`
 alone and says so. A run locks its output directory, so a second run on
 the same one waits for it. `scripts/sky130-probe.sh synth` maps the block with
-Yosys again first. The sections below are the first result, of 2026-12-28.
+Yosys again first.
+
+## Result
+
+On 2026-12-28 at `11e65a5`, with the Liberty and netlist fixes for #218
+and #219, Chronos timed **888 endpoints** (444 each under min and max) on
+the checked-in netlist and SDC with the unmodified Liberty file. The worst
+negative slack was −2019.589901 ps and the total negative slack was
+−12971.622552 ps. `RUSTUP_TOOLCHAIN=1.99.0 bash scripts/sky130-probe.sh`
+verified all three PDK hashes. OpenSTA was unavailable on this host, so
+the run produced no per-endpoint slack comparison.
 
 ## Inputs
 
@@ -68,6 +78,8 @@ units of the library, nanoseconds and picofarads. There is no SPEF.
 
 ## The engines
 
+The initial run on 2026-12-28 used these versions.
+
 | Engine | Identity | Command |
 |---|---|---|
 | `chronos::sta` | this repository at the revision of this probe, release profile, rustc 1.101.0 (4fe83d837 2026-12-22) | `target/release/examples/sky130_probe --lib … --netlist … --sdc … --top chronos_sky130_block --oracle … --lef … --lef …`, which `scripts/sky130-probe.sh` runs |
@@ -87,10 +99,9 @@ Host: one AWS dispatch worker, Linux 6.17.0-1019-aws x86_64, Intel Xeon
 Platinum 8488C, 16 CPUs visible, 61 GiB of memory; the oracle ran in its
 container with the same CPU model visible.
 
-## Result
+## Initial result (2026-12-28, before #218 and #219)
 
-`chronos` stops at the Liberty model and does not time the block; OpenSTA
-times it. The slack statistics are unavailable.
+`chronos` stopped at the Liberty model. OpenSTA timed the block.
 
 | Engine | Outcome | Elapsed | Peak resident |
 |---|---|---|---|
@@ -110,8 +121,8 @@ The 202 flip-flops give 201 setup and 201 hold checks on their `D` pins,
 flip-flops and 16 of each on the `SET_B` pins of the `dfstp` flip-flops;
 the one `D` pin without a check belongs to the first synchroniser flop,
 whose `D` is tied to `1'h1`, which no path reaches. The 41 ports give 41
-late and 41 early checks. Both slack totals are the oracle's alone; the
-comparison of the two engines has to wait for the blockers below.
+late and 41 early checks. Both slack totals in the table are from that
+OpenSTA run.
 
 The stages of `chronos::sta` that ran: the Liberty syntax parse, 54 to
 63 ms. The model load did not complete. The result of the probe run, with
@@ -121,11 +132,9 @@ the report of the oracle is 2 MB and the PDK inputs are not in git.
 
 ### Blockers
 
-Each blocker is the first diagnostic of its stage on the inputs above,
-with the location in the input and a minimal reproducer. The stages after
-the first blocker were reached with a throwaway build in which the engine
-was patched to accept each construct in turn; the patches are not in this
-repository, and the follow-up issues below are where the fixes belong.
+The table records the first diagnostic of each stage, its location and a
+minimal reproducer. A throwaway build accepted each construct in turn to
+reach the later stages.
 
 | # | Stage | Diagnostic | Where | Reproducer |
 |---|---|---|---|---|
@@ -136,14 +145,11 @@ repository, and the follow-up issues below are where the fixes belong.
 | 5 | `netlist_parse` | `7130:3: expected a port or net declaration, an instance or 'endmodule', found 'assign'` | lines 7130 to 7132 of the netlist: three `assign` statements with which Yosys names a wire that is an alias of others, `assign sum_ext[15:0] = sum;` among them | a module with `assign b = a;` |
 | 6 | `netlist_link` | `22:59: no port "cmd_in[1]" in the netlist` (`sdc_parse`) | reached by an earlier revision of the block, which left an input bit unused: the linker makes a net for a bus bit only when an instance connects it, so a declared port bit that nothing connects has no net for a constraint to name. The block as checked in connects every port bit | a module with `input [1:0] a;` whose bit `a[1]` no instance connects, and an SDC with `[get_ports {a[1]}]` |
 
-Blockers 4 to 6 are fixed by the netlist reader (#219). Checked on the
-inputs above with the library loaded from an AST pruned of the constructs of
-blockers 1 to 3, a throwaway like the patches above: the netlist and the SDC
-as checked in then pass `netlist_parse`, `netlist_link` and `sdc_parse`
-unmodified. The link gives 1102 instances, 1181 net bits, one pin tied to a
-constant (`.D(1'h1)` of `_1875_`) and 47 net bits in the groups the three
-assignments join. The probe itself still stops at blocker 1, before those
-stages.
+An early check of the netlist reader (#219) used a Liberty AST pruned of
+the constructs behind blockers 1 to 3. The checked-in netlist and SDC
+passed `netlist_parse`, `netlist_link` and `sdc_parse` with 1102
+instances, 1181 net bits, one pin tied to a constant (`.D(1'h1)` of
+`_1875_`) and 47 net bits in the groups the three assignments join.
 
 ### The oracle command
 
@@ -170,20 +176,18 @@ LEF files, so the command file then has no `read_lef` line.
 
 ## With the Liberty constructs of #218 read
 
-The sections above are the first result. At revision `9443f60` (the branch
-of #222, which reads the constructs of blockers 1 to 3), on the same inputs,
-`liberty_parse` and `liberty_model` complete and `chronos::sta` stops at
-stage `netlist_parse`, blocker 4, which #219 tracks:
+In an intermediate run on 2026-12-28 at `9443f60` (the branch of #222),
+`liberty_parse` and `liberty_model` completed on the same inputs. The probe
+then stopped at `netlist_parse` on the constant pin connection (blocker 4).
 
 ```text
 6676:8: expected a net name, found the number 1'h1
 ```
 
-It still does not time the block, so the slack statistics are unavailable.
-The oracle was not run. Measured with rustc 1.100.0 (0ef1bc386 2026-11-09),
-release profile, on Linux 7.0.0-1018-aws x86_64, Intel Xeon Platinum 8488C,
-16 CPUs visible, after `scripts/sky130-probe.sh` or an equivalent fetch had
-placed the pinned library at the path given to `--lib`:
+The following command reproduced the diagnostic with rustc 1.100.0
+(0ef1bc386 2026-11-09), release profile, on Linux 7.0.0-1018-aws x86_64,
+Intel Xeon Platinum 8488C, 16 CPUs visible, after the probe script had
+fetched the pinned library.
 
 ```sh
 cargo build --release -p chronos-harness --example sky130_probe
@@ -196,13 +200,5 @@ target/release/examples/sky130_probe \
 
 ## Follow-ups
 
-- #218 reads the Liberty constructs of blockers 1 to 3.
-- #219 reads the netlist constructs of blockers 4 to 6 (fixed).
-- #220 takes any differences between the engines' slacks once both time
-  the block.
-
-Until the first two are fixed the probe reports `slack statistics:
-unavailable`, and this file holds the first result. Each fix moves the
-probe to the next stage it reaches; this file is to be updated with the
-stage and the diagnostic then, and with the slack statistics once both
-engines time the block as checked in.
+#220 tracks comparing the per-endpoint slacks with both engines on the
+checked-in block.
