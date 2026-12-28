@@ -2373,8 +2373,9 @@ fn the_readmes_quote_the_recorded_latch_power_readings() {
             internal.parse::<f64>().unwrap().to_bits()
         })
         .collect();
-    // Held and data-toggling runs agree; the toggling output differs.
-    assert_eq!(readings.len(), 2);
+    // The two runs with a held output agree; the three with a switching
+    // output (plain, with data activity, with scaled data tables) differ.
+    assert_eq!(readings.len(), 4);
     for readme in [
         include_str!("../README.md"),
         include_str!("data/opensta/README.md"),
