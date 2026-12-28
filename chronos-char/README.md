@@ -538,11 +538,10 @@ restores the leakage of each physical rest and the C·V² of each rising
 load to the sum of the selected groups. It checks the capture alone
 within 0.1 % and the cycle within 0.5 % of the raw integral. The latter
 allows solver and residual history differences between a return after
-a hold and after a change of state. The shorter original power windows
-left up to about 0.89 fJ of history dependence on the DFFN return edge;
-the 2 ns settled margin allows that charge to relax.
+a hold and after a change of state; the 2 ns settled margin lets that
+delayed charge relax.
 
-The following record is for ngspice-47 on an AMD RYZEN AI MAX+ 395
+The following record is for ngspice-47 on an Intel Xeon Platinum 8488C
 (x86-64 Linux), at 1.2 V and 25 °C, from
 
 ```sh
@@ -573,9 +572,6 @@ the same test links a DFF with a 2 ns clock at 8 ps slew, 2 fF output
 load, constant D and zero Q activity. Its sequential internal power
 must be within the measured hold-cycle powers for the two stored
 states, allowing 2 % for table evaluation and report precision.
-OpenSTA 3.2.0 on the same host reported 10.84045 µW of internal
-power and zero switching power, against table hold-cycle values of
-10.84000 and 11.17338 µW.
 
 The test also reports the same DFF with D and Q each making one
 transition per clock at 50 % duty, and requires the clock groups' mean
