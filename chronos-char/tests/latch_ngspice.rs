@@ -983,17 +983,17 @@ fn mos_latches_with_reset_pins() {
             }
         }
     }
-    // The power of the reset latches: nine leakage groups for LATHR and
-    // fifteen for LATLRP, each realizable state of the enable, the data,
-    // the pins and the bit selecting exactly one, and an open latch whose
-    // data fights an asserted pin or differs from its bit selecting none.
+    // The power of the reset latches: ten leakage groups for LATHR and
+    // eighteen for LATLRP, each realizable state of the enable, the data,
+    // the pins and the bit selecting exactly one, an asserted pin holding
+    // its state at either data level.
     // The enable states its energies only with every pin inactive, and
     // each output has a group related to the data and one related to the
     // enable.
     for latch in &RESET_LATCHES {
         let cell = lib.cell(latch.cell).unwrap();
         let open = latch.opening == Rise;
-        let count = 6 + 3 * latch.pins.len() + 3 * usize::from(latch.pins.len() == 2);
+        let count = 6 + 4 * latch.pins.len() + 4 * usize::from(latch.pins.len() == 2);
         assert_eq!(cell.leakage_power.len(), count, "{}", latch.cell);
         let mut largest = 0.0_f64;
         for e in [false, true] {
@@ -1013,8 +1013,10 @@ fn mos_latches_with_reset_pins() {
                                 .map(|i| latch.pins[i].2)
                                 .reduce(|a, b| a == b)
                         };
-                        let unrealizable = (e == open && d != iq)
-                            || forced.is_some_and(|f| iq != f || (e == open && d != f));
+                        let unrealizable = match forced {
+                            Some(f) => iq != f,
+                            None => e == open && d != iq,
+                        };
                         let selected: Vec<_> = cell
                             .leakage_power
                             .iter()
@@ -1253,6 +1255,8 @@ struct ThroughReading {
     slew_ps: f64,
     load_ff: f64,
     input_edge: Transition,
+    /// Whether the run loaded every output, not the measured one alone.
+    all_loaded: bool,
     supply_fc: f64,
     rest_ps: [f64; 2],
 }
@@ -1308,6 +1312,7 @@ impl Simulator for PowerRecorded<'_> {
                 slew_ps: p.ramp_ps * 0.8,
                 load_ff: p.load_ff,
                 input_edge: p.input_edge,
+                all_loaded: !p.also_loaded.is_empty(),
                 supply_fc: value.supply_fc,
                 rest_ps: value.rest_ps,
             });
@@ -1460,6 +1465,50 @@ fn energy(table: &Option<PowerTable>, slew: f64, load: f64) -> f64 {
     table.as_ref().expect("a power table").eval(slew, load)
 }
 
+/// The supply charge, in femtocoulombs, of one data edge through the open
+/// latch with every output loaded, on a hand-written deck: the data ramps
+/// from 100 ps.
+fn through_charge(latch: &Latch, data_high: bool, slew: f64, load: f64) -> f64 {
+    let (_, open) = levels(latch);
+    let ramp_ps = ramp(slew);
+    let (from, to) = if data_high { (0.0, 1.2) } else { (1.2, 0.0) };
+    let loads: Vec<String> = latch
+        .outputs
+        .iter()
+        .map(|(pin, _, _)| {
+            let node = pin.to_lowercase();
+            format!("Cload{node} {node} 0 {load}f")
+        })
+        .collect();
+    // As in a data-to-output run, an enable that is high while the latch is
+    // open is tied to the supply, so its charge counts.
+    let enable = if open > 0.0 { "Ve e v 0" } else { "Ve e 0 0" };
+    let body = format!(
+        "{enable}\nVd d 0 PWL(0 {from} 100p {from} {}p {to})\n{}\n{}",
+        100.0 + ramp_ps,
+        latch.outputs[0].2,
+        loads.join("\n")
+    );
+    let end = 100.0 + ramp_ps + SETTLE;
+    let text = deck(
+        format!("{}, data through, {slew} ps, {load} fF", latch.cell),
+        body,
+        end,
+        &[format!(".meas tran through INTEG i(Vdd) FROM=0p TO={end}p")],
+    );
+    let log = common::ngspice::run(&text);
+    let charge = log
+        .lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key.trim() == "through")
+                .then(|| value.split_whitespace().next()?.parse::<f64>().ok())?
+        })
+        .unwrap_or_else(|| panic!("no through in {log}"));
+    // The source current is negative while it delivers; fC from C.
+    -charge * 1e15
+}
+
 /// A hand-written enable cycle of a latch holding its stored bit, on its
 /// own timeline: the enable opens the latch at 100 ps to the stored bit,
 /// closes it at 1000 ps, opens it again at 1000 ps plus the first rest and
@@ -1562,10 +1611,11 @@ fn ngspice_rejects_a_latch_resting_open_against_its_data_or_a_pin() {
         resets: vec![("RN", true), ("P", true)],
     };
     for (rest, culprit) in [
-        // Open with the data against the bit.
+        // Open with the pins inactive and the data against the bit.
         (
             Rest {
                 data_high: false,
+                resets: vec![("RN", true), ("P", false)],
                 ..state.clone()
             },
             "stores its data",
@@ -1756,56 +1806,79 @@ fn mos_latch_power_reads_back_and_a_cycle_matches_an_independent_deck() {
                         sum += energy(table, slew, load);
                     }
                     close(sum, changed, format!("{} all outputs {when}", latch.cell));
+                }
+            }
+        }
+    }
 
+    // The data through the open latch: the whole cell's energy of a data
+    // edge with every output loaded, from the data-to-output runs of a latch
+    // with one output and from runs of their own with two, shared equally.
+    // Each sum is also compared with a hand-written deck.
+    for latch in &LATCHES {
+        let open = latch.opening == Rise;
+        let count = latch.outputs.len();
+        let (first, _, _) = latch.outputs[0];
+        for &slew in SWEEP.slews_ps {
+            for &load in SWEEP.loads_ff {
+                for data_high in [false, true] {
+                    let input_edge = if data_high { Rise } else { Fall };
                     let through = recorded.through.borrow();
+                    let found: Vec<&ThroughReading> = through
+                        .iter()
+                        .filter(|r| {
+                            r.cell == latch.cell
+                                && r.output == first
+                                && r.all_loaded == (count > 1)
+                                && r.slew_ps == slew
+                                && r.load_ff == load
+                                && r.input_edge == input_edge
+                        })
+                        .collect();
+                    assert_eq!(found.len(), 1, "one reading of {}", latch.cell);
+                    let reading = found[0];
+                    let rises = latch
+                        .outputs
+                        .iter()
+                        .filter(|(_, inverting, _)| data_high != *inverting)
+                        .count() as f64;
+                    // The data rests low before a rise and high before a
+                    // fall.
+                    let before = !data_high;
+                    let leak = 1000.0
+                        * volts
+                        * (amperes[&(latch.cell, open, before, before)] * reading.rest_ps[0]
+                            + amperes[&(latch.cell, open, data_high, data_high)]
+                                * reading.rest_ps[1]);
+                    let cell_fj = reading.supply_fc * volts - leak - rises * load * volts * volts;
+                    let mut sum = 0.0;
                     for &(output, inverting, _) in latch.outputs {
                         let g = group(&lib, latch.cell, output, "D", None);
-                        for output_edge in [Rise, Fall] {
-                            let input_edge = if inverting {
-                                other(output_edge)
-                            } else {
-                                output_edge
-                            };
-                            let found: Vec<ThroughReading> = through
-                                .iter()
-                                .filter(|r| {
-                                    r.cell == latch.cell
-                                        && r.output == output
-                                        && r.slew_ps == slew
-                                        && r.load_ff == load
-                                        && r.input_edge == input_edge
-                                })
-                                .cloned()
-                                .collect();
-                            assert_eq!(found.len(), 1, "one reading of {}/{}", latch.cell, output);
-                            let reading = &found[0];
-                            // The data rests low before a rise and high
-                            // before a fall.
-                            let before = input_edge == Fall;
-                            let expected = reading.supply_fc * volts
-                                - 1000.0
-                                    * volts
-                                    * (amperes[&(latch.cell, open, before, before)]
-                                        * reading.rest_ps[0]
-                                        + amperes[&(latch.cell, open, !before, !before)]
-                                            * reading.rest_ps[1])
-                                - if output_edge == Rise {
-                                    load * volts * volts
-                                } else {
-                                    0.0
-                                };
-                            let table = if output_edge == Rise {
-                                &g.rise_power
-                            } else {
-                                &g.fall_power
-                            };
-                            close(
-                                energy(table, slew, load),
-                                expected,
-                                format!("{}/{output} data {input_edge:?}", latch.cell),
-                            );
-                        }
+                        let table = if data_high != inverting {
+                            &g.rise_power
+                        } else {
+                            &g.fall_power
+                        };
+                        close(
+                            energy(table, slew, load),
+                            cell_fj / count as f64,
+                            format!("{}/{output} data {input_edge:?}", latch.cell),
+                        );
+                        sum += energy(table, slew, load);
                     }
+                    let raw = through_charge(latch, data_high, slew, load) * volts;
+                    let independent = raw - leak - rises * load * volts * volts;
+                    eprintln!(
+                        "{} data {input_edge:?} at {slew} ps and {load} fF: \
+                         tables {sum:.4} fJ, independent deck \
+                         {independent:.4} fJ",
+                        latch.cell
+                    );
+                    assert!(
+                        (sum - independent).abs() <= 0.005 * raw.abs(),
+                        "{}: tables {sum} vs independent {independent} fJ",
+                        latch.cell
+                    );
                 }
             }
         }

@@ -492,12 +492,14 @@ every energy.
   and the bit are free: four states with the pins inactive, four with a
   pin asserted alone, two with each data level and the bit at the pin's
   reset state, and two with both asserted and the bit at the
-  `clear_preset_var1` level. Open, the latch stores its data, so the bit
-  is the data: two states with the pins inactive, and one per pin, and one
-  with both, where the data agrees with the state the pin forces. That is
-  six states without a reset, nine with one pin and fifteen with both. An
-  open latch with the data against an asserted pin is not a resting state
-  and is refused before simulation when asked of the backend directly. The
+  `clear_preset_var1` level. Open with the pins inactive, the latch stores
+  its data, so the bit is the data: two states. Open with a pin asserted,
+  the pin holds its state against the data, so both data levels are states:
+  two per pin, and two with both. That is six states without a reset, ten
+  with one pin and eighteen with both. An open latch with its pins inactive
+  and the bit unequal to the data is not a resting state, and neither is a
+  bit other than the one an asserted pin forces; the backend refuses both
+  before simulation when asked directly. The
   `when` condition of each `leakage_power` group names each input in pin
   order and the bit, e.g. `!E&!D&!IQ` and `E&D&IQ` for LATH, and
   `!D&RN&E&P&IQ` for LATLRP with both pins asserted. Each realizable
@@ -529,13 +531,18 @@ every energy.
   outputs have. A holding cycle uses both edges of the stored bit's
   group; a cycle that captures uses the old bit's opening edge, the
   output groups, and the new bit's closing edge.
-- **The data through the open latch.** The runs of the data-to-output
-  tables give each output one more group, related to the data pin and
-  without a `when`: the internal energy of a data transition through the
-  open latch, over data slew and load, computed as a combinational arc's
-  from the same readings, less the leakage of the open rests and C·V² on
-  a rise. A consumer that knows when the latch is transparent adds the
-  table of the output's edge per data transition while it is open.
+- **The data through the open latch.** Each output has one more group,
+  related to the data pin and without a `when`, over data slew and load:
+  its equal share of the internal energy of a data transition through the
+  open latch. That energy is the supply charge of the whole cell with every
+  output loaded, less the leakage of the open rests and C·V² for each output
+  that rises, so the outputs' tables add up to it once. A latch with one
+  output reads it from the runs of the data-to-output tables; one with
+  several takes further runs, as those load one output. As for a
+  combinational arc, a pin tied high for the run (the enable of a latch that
+  opens high) is tied to the supply, and its charge counts. A consumer that
+  knows when the latch is transparent adds, per data transition while it is
+  open, the table of each output's edge.
 - **What OpenSTA 3.1.0 counts.** With the bit unknown, `report_power`
   gives a holding cycle the mean of the two stored bits' groups, and
   attributes each switching of a latch output to the output's
@@ -543,6 +550,9 @@ every energy.
   edge per cycle to that mean, within 0.1 % of the tables. It does not
   read the data-related group, whatever the data's activity; the record is
   in [tests/data/opensta/latch_power.txt](tests/data/opensta/latch_power.txt).
+- **Without resting states.** A `Simulator` that does not implement
+  `resting` gets a latch's timing tables with no leakage or power groups. A
+  resting measurement that is implemented and fails is an error.
 - **Scope.** The data and enable energies are measured with the
   asynchronous pins inactive. No energy is stated for the data or an
   asynchronous pin transitioning while the output does not change, which

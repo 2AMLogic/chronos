@@ -302,7 +302,11 @@ fn amperes(
     state_high: bool,
     resets: &[(&str, bool)],
 ) -> f64 {
-    if enable_high == open {
+    let inactive = resets
+        .iter()
+        .zip(latch.pins)
+        .all(|(&(_, high), pin)| high != pin.active_high);
+    if enable_high == open && inactive {
         assert_eq!(data_high, state_high, "an open latch stores its data");
     }
     1e-9 * (1.0
@@ -808,17 +812,33 @@ impl Simulator for Fake {
                     (true, false)
                 };
                 let rising = p.output_edge == Rise;
+                // A run that loads further outputs loads all of them, and
+                // the supply charges every loaded output that rises.
+                let data_rises = p.input_edge == Rise;
+                let inverts = |name: &str| {
+                    model
+                        .outputs
+                        .iter()
+                        .find(|o| o.0 == name)
+                        .expect("an output of the latch")
+                        .1
+                };
+                if !p.also_loaded.is_empty() {
+                    let others: Vec<&str> = model.outputs[1..].iter().map(|o| o.0).collect();
+                    assert_eq!(p.output, model.outputs[0].0);
+                    assert_eq!(p.also_loaded, others);
+                }
+                let rising_loads = std::iter::once(&p.output)
+                    .chain(p.also_loaded)
+                    .filter(|name| data_rises != inverts(name))
+                    .count() as f64;
                 Ok(Measurement {
                     delay_ps,
                     // The library's convention undoes the derate.
                     slew_ps: 0.8 * transition,
                     charge_fc: -p.ramp_ps,
                     supply_fc: (THROUGH[usize::from(rising)]
-                        + if rising {
-                            p.load_ff * corner.voltage * corner.voltage
-                        } else {
-                            0.0
-                        }
+                        + rising_loads * p.load_ff * corner.voltage * corner.voltage
                         + 1000.0
                             * corner.voltage
                             * (amperes(
@@ -860,10 +880,9 @@ impl Simulator for Fake {
             for enable_high in [false, true] {
                 for data_high in [false, true] {
                     for state_high in [false, true] {
-                        if enable_high == open && data_high != state_high {
-                            continue;
+                        if enable_high != open || data_high == state_high {
+                            all.push((enable_high, data_high, state_high, inactive.clone()));
                         }
-                        all.push((enable_high, data_high, state_high, inactive.clone()));
                         for pin in latch.pins.iter().filter(|p| p.state_high == state_high) {
                             let levels: Vec<(&str, bool)> = latch
                                 .pins
@@ -1277,12 +1296,15 @@ fn tables_timing_types_and_run_report() {
     // stimulus and a capture at every slew, load and output edge; per reset
     // pin, an assertion per output and grid point; and per cell with both
     // pins, a deck per output, data level and enable level for the joint check.
+    // A latch with several outputs repeats one data-to-output grid with all
+    // of them loaded.
     let every: Vec<&Latch> = LATCHES.iter().chain(&RESET_LATCHES).collect();
     let grid = SWEEP.slews_ps.len() * SWEEP.loads_ff.len();
     // ...and per cell, a hold and a step for each stored bit at every
     // grid point, for the power of the enable edges.
     let bench: usize = every.iter().map(|l| l.outputs.len()).sum::<usize>() * grid * 2 * 2
         + every.len() * grid * 4
+        + every.iter().filter(|l| l.outputs.len() > 1).count() * grid * 2
         + every
             .iter()
             .map(|l| l.outputs.len() * l.pins.len())
@@ -1496,9 +1518,9 @@ fn resting_states(latch: &Latch) -> usize {
     // Closed: the data and the bit free, a pin alone at its reset state for
     // either data, both at the first variable's level for either data.
     let closed = 4 + 2 * latch.pins.len() + 2 * usize::from(latch.both.is_some());
-    // Open: the bit at the data, a pin asserted only at the one data level
-    // that agrees with the state it forces.
-    let open = 2 + latch.pins.len() + usize::from(latch.both.is_some());
+    // Open: the bit at the data with the pins inactive, and asserted pins
+    // hold their state at either data level.
+    let open = 2 + 2 * latch.pins.len() + 2 * usize::from(latch.both.is_some());
     closed + open
 }
 
@@ -1576,15 +1598,16 @@ fn leakage_groups_select_one_measured_value_per_resting_state() {
                         let asserted = |i: usize| level(i) == latch.pins[i].active_high;
                         // Closed, a pin asserted forces the bit to its reset
                         // state and both to the both-asserted level; open,
-                        // the bit is the data, so the data must agree with
-                        // every forced state too.
+                        // the bit is the data unless a pin holds it.
                         let forced = (0..latch.pins.len())
                             .filter(|&i| asserted(i))
                             .map(|i| latch.pins[i].state_high)
                             .reduce(|a, b| a == b && latch.both.unwrap().0 == a);
                         let open = e == (latch.opening == Rise);
-                        let unrealizable = (open && d != iq)
-                            || forced.is_some_and(|state| iq != state || (open && d != state));
+                        let unrealizable = match forced {
+                            Some(state) => iq != state,
+                            None => open && d != iq,
+                        };
                         let selected: Vec<_> = cell
                             .leakage_power
                             .iter()
@@ -1759,14 +1782,21 @@ fn enable_and_output_power_groups_follow_the_energies_and_split_each_edge_once()
                 vec![None]
             );
             let group = through[0].1;
+            // The cell's energy of one data edge, which the stand-in keys on
+            // the edge of the first output, split over the outputs.
+            let first = latch.outputs[0].1;
+            let share = |output_rises: bool| {
+                let data_rises = output_rises != inverting;
+                THROUGH[usize::from(data_rises != first)] / latch.outputs.len() as f64
+            };
             constant_table(
                 &group.rise_power,
-                THROUGH[1],
+                share(true),
                 format!("{}/{pin} data rise", latch.cell),
             );
             constant_table(
                 &group.fall_power,
-                THROUGH[0],
+                share(false),
                 format!("{}/{pin} data fall", latch.cell),
             );
             // Every group of the output names the data or the enable.
@@ -1865,13 +1895,20 @@ fn enable_and_output_power_groups_follow_the_energies_and_split_each_edge_once()
                 OPENING[q] + SWITCH[q] + CLOSING[1 - q],
                 format!("{}: a cycle capturing onto the stored bit {q}", latch.cell),
             );
-            // The data through the open latch is a cost of its own, once
-            // per output edge whatever the stored bit.
-            for &(pin, _) in latch.outputs {
+            // The data through the open latch is a cost of its own: the
+            // outputs' groups add up to the cell's energy of each data edge
+            // once, whatever the stored bit.
+            let first = latch.outputs[0].1;
+            for data_rises in [false, true] {
+                let total: f64 = latch
+                    .outputs
+                    .iter()
+                    .map(|&(pin, inverting)| table(pin, "D", None, data_rises != inverting))
+                    .sum();
                 near(
-                    table(pin, "D", None, true) + table(pin, "D", None, false),
-                    THROUGH[0] + THROUGH[1],
-                    format!("{}/{pin}: the data through the open latch", latch.cell),
+                    total,
+                    THROUGH[usize::from(data_rises != first)],
+                    format!("{}: the data through the open latch", latch.cell),
                 );
             }
         }
@@ -2001,8 +2038,38 @@ fn power_without_a_resting_leakage_or_with_broken_readings_is_an_error() {
     }
     characterize(&alone("LATH"), &SWEEP, &Broken(2)).unwrap();
 
-    // A simulator that captures but measures no resting state cannot write
-    // the power tables.
+    // A resting measurement that fails is an error, whatever its variant.
+    struct Failing;
+    impl Simulator for Failing {
+        fn simulate(
+            &self,
+            cell: &Cell,
+            corner: Corner,
+            points: &[Stimulus],
+        ) -> Result<Vec<Measurement>, Error> {
+            Fake::new(Behaviour::Model).simulate(cell, corner, points)
+        }
+        fn capture(
+            &self,
+            cell: &Cell,
+            corner: Corner,
+            captures: &[Capture],
+        ) -> Result<Vec<Outcome>, Error> {
+            Fake::new(Behaviour::Model).capture(cell, corner, captures)
+        }
+        fn resting(&self, _: &Cell, _: Corner, _: &[Rest<'_>]) -> Result<Vec<f64>, Error> {
+            Err(Error::Simulation("resting deck failed".into()))
+        }
+    }
+    let err = characterize(&alone("LATH"), &SWEEP, &Failing).unwrap_err();
+    assert!(
+        matches!(&err, Error::Simulation(s) if s == "resting deck failed"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_simulator_without_resting_states_still_times_a_latch() {
     struct Without;
     impl Simulator for Without {
         fn simulate(
@@ -2021,12 +2088,38 @@ fn power_without_a_resting_leakage_or_with_broken_readings_is_an_error() {
         ) -> Result<Vec<Outcome>, Error> {
             Fake::new(Behaviour::Model).capture(cell, corner, captures)
         }
+        fn assert(
+            &self,
+            cell: &Cell,
+            corner: Corner,
+            assertions: &[Assertion],
+        ) -> Result<Vec<Outcome>, Error> {
+            Fake::new(Behaviour::Model).assert(cell, corner, assertions)
+        }
     }
-    let err = characterize(&alone("LATH"), &SWEEP, &Without).unwrap_err();
-    assert!(
-        matches!(&err, Error::Simulation(s) if s.contains("resting")),
-        "{err}"
-    );
+    for latch in LATCHES.iter().chain(&RESET_LATCHES) {
+        let read = |text: String| Library::from_ast(&parse(&text).unwrap()).unwrap();
+        let skeleton = alone(latch.cell);
+        let full = read(characterize(&skeleton, &SWEEP, &Fake::new(Behaviour::Model)).unwrap());
+        let timed = read(characterize(&skeleton, &SWEEP, &Without).unwrap());
+        let (full, timed) = (
+            full.cell(latch.cell).unwrap(),
+            timed.cell(latch.cell).unwrap(),
+        );
+        assert!(timed.leakage_power.is_empty() && timed.cell_leakage_power.is_none());
+        assert_eq!(timed.pins.len(), full.pins.len());
+        for (timed, full) in timed.pins.iter().zip(&full.pins) {
+            assert!(timed.internal_power.is_empty(), "{}", timed.name);
+            assert_eq!(timed.capacitance, full.capacitance, "{}", timed.name);
+            assert_eq!(
+                format!("{:?}", timed.timing),
+                format!("{:?}", full.timing),
+                "{}/{}",
+                latch.cell,
+                timed.name
+            );
+        }
+    }
 }
 
 #[test]

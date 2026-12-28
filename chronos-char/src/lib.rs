@@ -152,6 +152,9 @@ pub struct Stimulus<'a> {
     /// Full rail-to-rail duration, in ps.
     pub ramp_ps: f64,
     pub load_ff: f64,
+    /// Further output pins that each carry `load_ff` as well, for a reading
+    /// of the whole cell's supply charge with all its outputs loaded.
+    pub also_loaded: &'a [&'a str],
     pub input_v: f64,
     pub output_v: f64,
     /// The first and last slew crossings in time order.
@@ -392,8 +395,9 @@ pub struct Outcome {
 
 /// A resting state of a sequential cell: the level its clock and data pins
 /// hold and the bit it stores. For a latch, `clock` is its enable,
-/// `clock_edge` the edge that opens it, and an open latch stores its data,
-/// so a state with the enable at the level that opens the latch must have
+/// `clock_edge` the edge that opens it, and an open latch stores its data
+/// unless an asynchronous pin is asserted, so a state with the enable at
+/// the level that opens the latch and the pins inactive must have
 /// `data_high` equal to `state_high`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rest<'a> {
@@ -417,6 +421,11 @@ pub struct Rest<'a> {
     /// the cell declares its pins; empty when the cell has none.
     pub resets: Vec<(&'a str, bool)>,
 }
+
+/// The error of a simulator that does not implement [`Simulator::resting`].
+/// A latch then gets its timing tables alone.
+const NO_RESTING: &str =
+    "power tables need a simulator that measures the leakage of a resting state";
 
 /// Simulate independent transitions. Return one measurement per stimulus,
 /// in request order, or an error if any measurement cannot be made.
@@ -456,19 +465,20 @@ pub trait Simulator {
     /// it: the stored bit, or the state its asynchronous pins hold it in.
     /// For a latch the clock of a state is its enable and its edge the one
     /// that opens the latch; a state with the enable at that level must
-    /// have the bit equal to the data, and with a pin asserted, to the
-    /// state the pin forces.
+    /// have the bit equal to the data unless a pin is asserted, and with a
+    /// pin asserted the bit must be the state the pin forces, whatever the
+    /// data.
+    ///
+    /// The default measures nothing. A flip-flop then fails, and a latch is
+    /// written with its timing tables and no leakage or power groups. An
+    /// error from an implementation fails either cell.
     fn resting(
         &self,
         _cell: &Cell,
         _corner: Corner,
         _states: &[Rest<'_>],
     ) -> Result<Vec<f64>, Error> {
-        Err(Error::Simulation(
-            "power tables need a simulator that measures the leakage of a resting \
-             state"
-                .into(),
-        ))
+        Err(Error::Simulation(NO_RESTING.into()))
     }
 
     /// Simulate clocked captures of a sequential cell. Return one outcome
@@ -967,11 +977,11 @@ fn condition(inputs: &[&str], mask: usize) -> String {
 ///
 /// Leakage is measured for every realizable resting state by the enable,
 /// data and asynchronous pin levels and the stored bit. An open latch
-/// stores its data, so with the enable at its open level there is one
-/// state per data level: six without a reset. A pin asserted alone holds
-/// the bit at its reset state and both the first state variable at its
-/// `clear_preset_var1` level, as for a flip-flop, and an open latch states
-/// such a state only where the data agrees with the bit. A
+/// stores its data, so with the enable at its open level and the pins
+/// inactive there is one state per data level: six states without a reset.
+/// A pin asserted alone holds the bit at its reset state and both the first
+/// state variable at its `clear_preset_var1` level, as for a flip-flop,
+/// whether the latch is open or closed and at either data level. A
 /// `leakage_power` group holds each resting state. Enable energy is
 /// measured with the data at the stored bit and the pins inactive, as for
 /// a flip-flop's clock: the hold decks open and close the latch on the bit
@@ -979,10 +989,11 @@ fn condition(inputs: &[&str], mask: usize) -> String {
 /// `internal_power` group per stored bit with the energy of each edge,
 /// under a `when` that also requires every asynchronous pin inactive, and
 /// each output gets one unconditional group with its share of the opening
-/// edge beyond the hold. The runs of the data-to-output tables give each
-/// output one group related to the data: the internal energy of the data
-/// through the open latch, as a combinational arc's. Every energy follows
-/// [`internal_energy`].
+/// edge beyond the hold. Each output also gets one group related to the
+/// data: its equal share of the internal energy of the data through the
+/// open latch, the whole cell's with every output loaded. Every energy
+/// follows [`internal_energy`]. A simulator that does not implement
+/// [`Simulator::resting`] gets a latch's timing tables alone.
 ///
 /// Returns an error on unsupported cells, bad axes, unused inputs or any
 /// failed simulation or measurement.
@@ -1323,6 +1334,7 @@ impl Job<'_> {
                         output_edge,
                         ramp_ps,
                         load_ff,
+                        also_loaded: &[],
                         input_v: volts(if input_edge == Rise {
                             t.input_rise
                         } else {

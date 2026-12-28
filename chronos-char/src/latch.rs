@@ -34,16 +34,19 @@
 //! The power comes from the same decks as a flip-flop's, with the enable
 //! as their clock and its opening edge as the active one. An open latch
 //! stores its data, so a resting state with the enable at its open level
-//! has the bit equal to the data, and a resting state with an asynchronous
-//! pin asserted has the bit at the reset state: six resting states without
-//! a pin, and with one, the closed states of each asserted level and the
-//! open ones whose data agrees with the pin. The hold deck opens and
+//! and the asynchronous pins inactive has the bit equal to the data, and a
+//! resting state with a pin asserted has the bit at the reset state at
+//! either data level, open or closed: six resting states without a pin, ten
+//! with one and eighteen with both. The hold deck opens and
 //! closes the latch on the stored bit, and the step deck opens it onto the
 //! other bit, as the enable-to-output sweep does. The enable pin's groups
 //! hold the energy of the opening and the closing edge of each stored bit,
 //! the output groups the share of an opening edge that changes the output,
-//! and a group related to the data pin the energy of the data through the
-//! open latch, from the runs of the data-to-output tables.
+//! and a group related to the data pin an output's equal share of the
+//! energy of the data through the open latch. That energy is the whole
+//! cell's with every output loaded: the runs of the data-to-output tables
+//! serve a latch with one output, and further runs one with several.
+//! A simulator that measures no resting state gets the timing tables alone.
 
 use super::flop::{
     assertion_tables, both_asserted, captured, captured_ok, delay_tables, hold_and_step, kept,
@@ -53,7 +56,7 @@ use super::flop::{
 use super::write;
 use super::{
     groups, identifier, internal_energy, other, Error, Item, Job, Leakage, Measurement, Power,
-    Report, Rest, Stimulus, Timing,
+    Report, Rest, Stimulus, Timing, NO_RESTING,
 };
 use chronos::liberty::{Cell, Direction, Expr, Group, Latch as LibertyLatch, TimingSense};
 use chronos::sta::Transition::{self, Fall, Rise};
@@ -233,7 +236,7 @@ pub(crate) fn characterize(
     let transparent: &[&str] = &transparent;
     let mut caps = BTreeMap::new();
     let mut timings = Vec::new();
-    let mut through = Vec::new();
+    let mut through = None;
 
     // Data-to-output tables with the latch open: the data switches alone,
     // and its charge over the grid is its capacitance. The same runs give
@@ -260,11 +263,7 @@ pub(crate) fn characterize(
         }
         timing.values.extend(values.iter().copied());
         timings.push(timing);
-        through.push(Through {
-            pin: output.pin,
-            points,
-            values,
-        });
+        through.get_or_insert(Through { points, values });
     }
 
     // Enable-to-output tables on the opening edge of the enable. The data
@@ -352,7 +351,13 @@ pub(crate) fn characterize(
     // The file writes constraints by pin, in skeleton order.
     report.searches[first_search..].sort_by_key(|s| cell.pins.iter().position(|p| p.name == s.pin));
 
-    let (leakage, powers) = power(job, &latch, model, &through)?;
+    let through = through.expect("a latch has an output");
+    // A simulator that measures no resting state still times the latch.
+    let (leakage, powers) = match power(job, &latch, model, &through) {
+        Ok((leakage, powers)) => (Some(leakage), powers),
+        Err(Error::Simulation(reason)) if reason == NO_RESTING => (None, Vec::new()),
+        Err(error) => return Err(error),
+    };
     write::cell(
         text,
         cell,
@@ -363,18 +368,16 @@ pub(crate) fn characterize(
             caps,
             timings,
             constraints,
-            leakage: Some(leakage),
+            leakage,
             powers,
         },
     );
     Ok(())
 }
 
-/// The data-to-output sweep of one output with its readings, for the
+/// The data-to-output sweep of the first output with its readings, for the
 /// energy of the data through the open latch.
-struct Through<'a, 'b> {
-    /// The output pin.
-    pin: &'a str,
+struct Through<'b> {
     points: Vec<Stimulus<'b>>,
     values: Vec<Measurement>,
 }
@@ -398,13 +401,13 @@ struct Edges {
 
 /// Measure the leakage of each realizable resting state and the energy of
 /// the enable edges at every grid point, and state the power groups: on
-/// the data's related groups the energy of the readings of the
-/// data-to-output sweeps in `through`.
+/// the data's related groups each output's share of the energy of a data
+/// transition, over the sweep in `through`.
 fn power<'a>(
     job: &Job<'_>,
     latch: &Latch<'a>,
     model: &LibertyLatch,
-    through: &[Through<'a, '_>],
+    through: &Through<'_>,
 ) -> Result<(Leakage, Vec<Power<'a>>), Error> {
     let cell = job.cell;
     let sweep = job.sweep;
@@ -453,16 +456,12 @@ fn power<'a>(
     // Every realizable resting state: closed, the data and the bit are
     // free, and each pin asserted alone forces the bit to its reset state
     // and both to the level the group states for the first; open, the bit
-    // is the data, so a pin is asserted only where the data agrees with
-    // the state it forces.
+    // is the data unless an asserted pin holds it against the data.
     let mut states = Vec::new();
     for enable_high in [false, true] {
         let is_open = usize::from(enable_high) == open;
         for data_high in [false, true] {
             for state_high in [false, true] {
-                if is_open && data_high != state_high {
-                    continue;
-                }
                 let mut rest = Rest {
                     clock: latch.enable,
                     clock_edge: opening,
@@ -474,7 +473,9 @@ fn power<'a>(
                     data_ramp_ps,
                     resets: inactive.clone(),
                 };
-                states.push(rest.clone());
+                if !is_open || data_high == state_high {
+                    states.push(rest.clone());
+                }
                 for reset in pins.iter().filter(|reset| reset.state_high == state_high) {
                     rest.resets = asserted(&[reset.pin]);
                     states.push(rest.clone());
@@ -612,40 +613,69 @@ fn power<'a>(
 
     let by = |f: &dyn Fn(&Edges) -> f64| points.iter().map(f).collect::<Vec<f64>>();
     let mut powers = Vec::new();
-    // Each output's group related to the data holds the energy of the data
-    // through the open latch, less the leakage of the open rests and the
-    // load of a rising output, over the data slews and loads.
-    for reading in through {
-        let mut power = Power {
-            pin: reading.pin,
+    // Each output's group related to the data holds its equal share of the
+    // energy of the data through the open latch, over the data slews and
+    // loads. One run's supply charge is the whole cell's, so with several
+    // outputs it is measured with all of them loaded; the data-to-output
+    // runs load one.
+    let others: Vec<&str> = latch.outputs[1..].iter().map(|o| o.pin).collect();
+    let loaded_values;
+    let values = if others.is_empty() {
+        &through.values
+    } else {
+        let loaded: Vec<Stimulus<'_>> = through
+            .points
+            .iter()
+            .map(|p| Stimulus {
+                also_loaded: &others,
+                ..*p
+            })
+            .collect();
+        loaded_values = job.simulated(latch.data, observed.pin, &loaded)?;
+        &loaded_values
+    };
+    let mut shares: Vec<Power<'a>> = latch
+        .outputs
+        .iter()
+        .map(|output| Power {
+            pin: output.pin,
             related: latch.data,
             when: None,
             rise: None,
             fall: None,
-        };
-        for (i, (p, value)) in reading.points.iter().zip(&reading.values).enumerate() {
-            // The data rests low before a rise and high before a fall.
-            let (before, after) = if p.input_edge == Rise { (0, 1) } else { (1, 0) };
-            let energy = internal_energy(
-                volts,
-                value.supply_fc,
-                value.rest_ps,
-                current[open][before][before],
-                current[open][after][after],
-                p.output_edge == Rise,
-                p.load_ff,
-            );
-            if !energy.is_finite() {
-                return Err(Error::Measurement(format!(
-                    "{} {:?}: internal energy {energy} fJ",
-                    cell.name, p
-                )));
-            }
-            // The grid lists the rise and the fall of each point.
-            power.keep_max(p.output_edge, i / 2, energy);
+        })
+        .collect();
+    for (i, (p, value)) in through.points.iter().zip(values).enumerate() {
+        // The data rests low before a rise and high before a fall.
+        let data_high = p.input_edge == Rise;
+        let (before, after) = (usize::from(!data_high), usize::from(data_high));
+        let rising_outputs = latch
+            .outputs
+            .iter()
+            .filter(|output| captured(!data_high, output.inverting) == Rise)
+            .count();
+        // Less the leakage of the open rests and the loads that rise.
+        let share = internal_energy(
+            volts,
+            value.supply_fc,
+            value.rest_ps,
+            current[open][before][before],
+            current[open][after][after],
+            rising_outputs > 0,
+            p.load_ff * rising_outputs as f64,
+        ) / latch.outputs.len() as f64;
+        if !share.is_finite() {
+            return Err(Error::Measurement(format!(
+                "{} {:?}: internal energy {share} fJ",
+                cell.name, p
+            )));
         }
-        powers.push(power);
+        for (output, power) in latch.outputs.iter().zip(&mut shares) {
+            // The grid lists the rise and the fall of each point.
+            power.keep_max(captured(!data_high, output.inverting), i / 2, share);
+        }
     }
+    powers.extend(shares);
     // The output groups related to the enable hold each output's share of
     // the opening edge that changes it. The edge already tells the old
     // bit, so a condition on it would have a consumer weigh the bit twice.

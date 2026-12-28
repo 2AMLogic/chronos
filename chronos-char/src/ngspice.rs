@@ -94,6 +94,11 @@ impl<'a> Ngspice<'a> {
         if p.load_ff > 0.0 {
             writeln!(deck, "C{prefix}load {output} 0 {}f", p.load_ff).unwrap();
         }
+        for (j, pin) in cell.pins.iter().enumerate() {
+            if p.load_ff > 0.0 && p.also_loaded.contains(&pin.name.as_str()) {
+                writeln!(deck, "C{prefix}load{j} {prefix}unused{j} 0 {}f", p.load_ff).unwrap();
+            }
+        }
         write!(deck, "X{prefix}cell").unwrap();
         for (j, pin) in cell.pins.iter().enumerate() {
             if pin.name == p.input {
@@ -1159,17 +1164,11 @@ impl Simulator for Ngspice<'_> {
                         cell.name, variable1, r.state_high
                     )));
                 }
-                // An open latch stores its data, and an asserted pin holds
+                // An open latch stores its data unless an asserted pin holds
                 // its reset state against the data passing through: a pin
                 // alone forces the bit to its reset state, and both to the
                 // level the group states for the first variable.
                 if opening.is_some_and(|rises| r.clock_high == rises) {
-                    if r.data_high != r.state_high {
-                        return Err(Error::Invalid(format!(
-                            "{}: an open latch stores its data, requested {} {} with D {}",
-                            cell.name, variable1, r.state_high, r.data_high
-                        )));
-                    }
                     let asserted: Vec<&ResetPin<'_>> = resets
                         .iter()
                         .filter(|reset| {
@@ -1179,6 +1178,12 @@ impl Simulator for Ngspice<'_> {
                         })
                         .collect();
                     let forced = match asserted.as_slice() {
+                        [] if r.data_high != r.state_high => {
+                            return Err(Error::Invalid(format!(
+                                "{}: an open latch stores its data, requested {} {} with D {}",
+                                cell.name, variable1, r.state_high, r.data_high
+                            )));
+                        }
                         [] => None,
                         [one] => Some(one.state_high),
                         _ => resets.both.map(|(first, _)| first),
