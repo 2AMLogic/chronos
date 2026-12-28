@@ -177,6 +177,37 @@ fn each_corner_changes_the_timing_and_each_change_reaches_the_result() -> R<()> 
 }
 
 #[test]
+fn a_corner_is_timed_at_the_slew_thresholds_of_its_library() -> R<()> {
+    // Two libraries that differ in their slew thresholds alone, at a wire
+    // model that reads them: the corner that fails ff2/D most is the one
+    // with the 10-90 % library, though its name sorts last. Under one set of
+    // thresholds the two would tie and the name that sorts first would win.
+    design::with_corners(fixtures::by_name("rc_pipeline").unwrap(), |design| {
+        let typical = &design.corners[0];
+        let mut wide = typical.library.clone();
+        let thresholds = &mut wide.slew_thresholds;
+        (thresholds.lower_rise, thresholds.upper_rise) = (10.0, 90.0);
+        (thresholds.lower_fall, thresholds.upper_fall) = (10.0, 90.0);
+        let corners = [("a20_80", &typical.library), ("z10_90", &wide)].map(|(name, library)| {
+            let mut corner = sta::Corner::new(name, library);
+            corner.spef = typical.spef.as_ref();
+            corner.options.wire_model = sta::WireModel::TwoMoment;
+            corner
+        });
+        let timing = sta::analyze_corners(design.module, &design.constraints, &corners)?;
+        let row = timing
+            .merged
+            .rows
+            .iter()
+            .find(|row| row.endpoint == "ff2/D" && row.check == sta::CheckKind::Setup)
+            .unwrap();
+        assert_eq!(row.corner, "z10_90");
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
 fn the_corners_share_one_topology_and_must_agree_on_the_arcs_they_time() -> R<()> {
     // A corner that leaves the clear and preset arcs out where the first
     // corner times them would give the graph another topology.

@@ -164,12 +164,15 @@ OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- \
 | `corners/async_reset.slow.txt` | `slow`: delay and transition tables × 1.25, constraint tables × 1.2, pin capacitances × 1.1 |
 | `corners/async_reset.fast.txt` | `fast`: tables × 0.8, pin capacitances × 0.9 |
 
-`opensta::parse_checks` reads each capture into its checks, the endpoint
-with the kind of its check read from the `Endpoint:` line, `recovery` and
-`removal` from the description, `output` at an output port, and otherwise
-`setup` under `max` and `hold` under `min`, so that the two path groups
-`clk` and `asynchronous` of one register give four checks. The oracle names
-a register by its instance, `ff1` for `ff1/D` and for `ff1/RN`.
+`opensta::parse_checks` reads each capture into its checks. The endpoint of
+a check is the full pin or port that the data path ends at, not the instance
+the `Endpoint:` line names, so `ff1/D` and `ff1/RN` stay apart. The kind is
+that of the path's own term: `library setup time`, `library hold time`,
+`library recovery time`, `library removal time` or, for `output`,
+`output external delay`. Each capture gives eight checks at four endpoints:
+`dout` (output, early and late), `ff1/D` (setup and hold), `ff1/RN`
+(recovery and removal) and `ff2/D` (setup and hold).
+
 `tests/corners_sta.rs` compares the three with the merged view of
 `chronos::sta::analyze_corners` over the same three libraries within
 0.0001 ps, every corner's own check with its capture and the merged slack
