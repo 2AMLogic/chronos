@@ -39,6 +39,7 @@ pub fn pipeline(lib: &Library, cell: &str, rising: bool) {
     let constraints = sdc::parse(
         "create_clock -name clk -period 1000 [get_ports clk]
          set_input_transition 20 [get_ports clk]
+         set_clock_transition 20 [get_clocks clk]
          set_input_delay 0 -clock clk [get_ports din]
          set_input_transition 10 [get_ports din]
          set_load -pin_load 4 [get_ports dout]
@@ -88,6 +89,7 @@ pub fn pipeline(lib: &Library, cell: &str, rising: bool) {
             let data_edge = path.points.last().unwrap().transition;
             let data_slew = path.points.last().unwrap().slew;
             let clock_slew = path.capture_points.last().unwrap().slew;
+            assert_eq!(clock_slew, 20.0, "{cell} {kind:?} clock slew at {endpoint}");
             let table = match data_edge {
                 Transition::Rise => &check.rise_constraint,
                 Transition::Fall => &check.fall_constraint,
@@ -152,6 +154,7 @@ pub fn reset_checks(
     let constraints = sdc::parse(
         "create_clock -name clk -period 1000 [get_ports clk]
          set_input_transition 20 [get_ports clk]
+         set_clock_transition 20 [get_clocks clk]
          set_input_transition 10 [get_ports rst]
          set_input_delay 0 -clock clk [get_ports rst]
          set_input_delay 0 -clock clk [get_ports din]
@@ -202,6 +205,7 @@ pub fn reset_checks(
         assert_eq!(path.points.last().unwrap().transition, release);
         let release_slew = path.points.last().unwrap().slew;
         let clock_slew = path.capture_points.last().unwrap().slew;
+        assert_eq!(clock_slew, 20.0, "{cell} {kind:?} clock slew at {endpoint}");
         let table = match release {
             Transition::Rise => &check.rise_constraint,
             Transition::Fall => &check.fall_constraint,
@@ -303,6 +307,7 @@ pub fn assertion_paths(
     let mut sdc = format!(
         "create_clock -name clk -period 1000 [get_ports clk]
          set_input_transition {clock} [get_ports clk]
+         set_clock_transition {clock} [get_clocks clk]
          set_input_transition {reset} [get_ports rst]
          set_input_delay -max {late} -clock clk [get_ports rst]
          set_input_delay -min {early} -clock clk [get_ports rst]
@@ -462,6 +467,7 @@ pub fn latch_stages(lib: &Library, cell: &str, enable: &str, data: &str, outputs
     let mut sdc = String::from(
         "create_clock -name en -period 1000 [get_ports en]
          set_input_transition 20 [get_ports en]
+         set_clock_transition 20 [get_clocks en]
          set_input_delay 100 -clock en [get_ports din]
          set_input_transition 10 [get_ports din]",
     );
