@@ -771,6 +771,9 @@ fn format_response(
                 Adjustment::Removal(_) => ("removal", "library removal time"),
                 Adjustment::SetupUncertainty(_) => ("clock_uncertainty", "clock uncertainty"),
                 Adjustment::HoldUncertainty(_) => ("clock_uncertainty", "clock uncertainty"),
+                Adjustment::SetupReconvergence(_) | Adjustment::HoldReconvergence(_) => {
+                    ("clock_reconvergence", "clock reconvergence pessimism")
+                }
             };
             j.begin_obj();
             j.field_str("kind", kind);

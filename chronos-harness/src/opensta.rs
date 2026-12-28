@@ -1197,15 +1197,26 @@ pub fn parse_report(text: &str) -> Result<TimingReport, ParseError> {
     Ok(report)
 }
 
+/// The `clock reconvergence pessimism` row of the capture block: what the
+/// program gives back to a check between registers for the part of the
+/// clock network its launch and capture paths share, with the sign of its
+/// analysis.
+const RECONVERGENCE: &str = "clock reconvergence pessimism";
+
 /// The terms between the capture clock edge and the required time: the
 /// `library setup time`, `library hold time`, `library recovery time` or
-/// `library removal time` of a check, the external delay of an output and
-/// the clock uncertainty. A path delay bound precedes the clock rows.
+/// `library removal time` of a check, the external delay of an output, the
+/// clock uncertainty and the clock reconvergence pessimism. A path delay
+/// bound precedes the clock rows.
 fn is_adjustment(description: &str) -> bool {
     (description.starts_with("library ") && description.ends_with(" time"))
         || matches!(
             description,
-            "output external delay" | "clock uncertainty" | "max_delay" | "min_delay"
+            "output external delay"
+                | "clock uncertainty"
+                | "max_delay"
+                | "min_delay"
+                | RECONVERGENCE
         )
 }
 
@@ -1644,10 +1655,17 @@ impl PathBuilder {
         } else if description.starts_with("slack ") {
             self.slack = time;
         } else if is_adjustment(description) && self.block != Block::Summary {
-            self.adjustments.push(Adjustment {
-                label: description.to_string(),
-                delay_ps: delay.ok_or(())?,
-            });
+            let delay = delay.ok_or(())?;
+            // The program prints a clock reconvergence pessimism row on
+            // every check, zero where it gives nothing back. A chronos
+            // report states no term for a zero credit, as none for a zero
+            // uncertainty, so a zero row is not kept.
+            if description != RECONVERGENCE || delay != 0.0 {
+                self.adjustments.push(Adjustment {
+                    label: description.to_string(),
+                    delay_ps: delay,
+                });
+            }
         } else if let Some(transition) = step.transition {
             let point = PathPoint {
                 pin: before_parenthesis(description),
