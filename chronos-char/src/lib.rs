@@ -652,9 +652,8 @@ struct Timing<'a> {
 /// One `internal_power` group: on the output of an arc, with its input as
 /// the related pin. The internal energy in femtojoules of the rising and
 /// the falling output edge at each grid point, in the order of
-/// [`Timing::values`]. A flip-flop's groups name the stored bit they hold
-/// for in `when`, and one of them states the one edge its stored bit lets
-/// the output take.
+/// [`Timing::values`]. A flip-flop's clock-pin groups name the stored bit,
+/// and the released reset when there is one, in `when`.
 struct Power<'a> {
     pin: &'a str,
     related: &'a str,
@@ -759,9 +758,10 @@ fn condition(inputs: &[&str], mask: usize) -> String {
 /// clear or preset level and stored bit. A `leakage_power` group holds
 /// each resting state. Clock energy is measured with data stable around
 /// the edges and reset inactive. The clock pin gets one `internal_power`
-/// group per stored bit, with each holding edge's energy. Each output
-/// gets its equal share of the capture energy beyond that hold, on the
-/// edge the capture gives it. The power decks load all outputs equally at
+/// group per stored bit, with each holding edge's energy, under a `when`
+/// that also requires the reset released: no clock energy is stated for an
+/// asserted reset. Each output gets one unconditional group with its equal
+/// share of the capture energy beyond that hold, on each edge. The power decks load all outputs equally at
 /// the table load. Every energy follows [`internal_energy`]: supply charge
 /// around the edge, less the leakage of the rest that follows it, less
 /// C·V² for each rising loaded output.

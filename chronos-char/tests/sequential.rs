@@ -1027,33 +1027,35 @@ fn clock_and_output_power_groups_follow_the_energies_and_split_each_edge_once() 
         }
         for &pin in outputs {
             let inverting = pin == "QN";
+            // One unconditional group: the edge itself tells the stored
+            // bit, which a `when` would have a consumer weigh again.
             let output = groups(&lib, cell, pin);
             assert_eq!(
                 output.iter().map(|(when, _)| *when).collect::<Vec<_>>(),
-                vec![Some("!IQ"), Some("IQ")]
+                vec![None]
             );
-            for (q, (_, group)) in output.iter().enumerate() {
-                assert_eq!(group.related_pin.as_deref(), Some("CK"));
-                let (edge, other) = if (q == 0) != inverting {
-                    (&group.rise_power, &group.fall_power)
-                } else {
-                    (&group.fall_power, &group.rise_power)
-                };
-                assert_eq!(
-                    power_table(edge),
-                    vec![CAPTURE[q] / outputs.len() as f64; 6],
-                    "{cell}/{pin} {q}"
-                );
-                assert!(other.is_none(), "{cell}/{pin}: one edge per stored bit");
-            }
+            let group = output[0].1;
+            assert_eq!(group.related_pin.as_deref(), Some("CK"));
+            let share = |q: usize| vec![CAPTURE[q] / outputs.len() as f64; 6];
+            let rising = usize::from(inverting);
+            assert_eq!(
+                power_table(&group.rise_power),
+                share(rising),
+                "{cell}/{pin}"
+            );
+            assert_eq!(
+                power_table(&group.fall_power),
+                share(1 - rising),
+                "{cell}/{pin}"
+            );
         }
         // Each clock edge is accounted once: the active edge through the
         // clock pin's group, a capture through the output's, the return
         // edge through the clock pin's group of the bit the cycle leaves.
-        let select = |pin: &str, when: &str| {
+        let select = |pin: &str, when: Option<&str>| {
             groups(&lib, cell, pin)
                 .into_iter()
-                .find(|(w, _)| *w == Some(when))
+                .find(|(w, _)| *w == when)
                 .unwrap()
                 .1
         };
@@ -1072,13 +1074,13 @@ fn clock_and_output_power_groups_follow_the_energies_and_split_each_edge_once() 
         for q in 0..2 {
             let stored = if q == 0 { "!IQ" } else { "IQ" };
             let after = if q == 0 { "IQ" } else { "!IQ" };
-            let active = table(select("CK", stored), rising);
+            let active = table(select("CK", Some(stored)), rising);
             assert_eq!(active, HOLD[q], "{cell}: the active edge holding");
-            let ret = table(select("CK", stored), !rising);
+            let ret = table(select("CK", Some(stored)), !rising);
             assert_eq!(ret, RETURN[q], "{cell}: the return edge at the stored bit");
             let capture: f64 = outputs
                 .iter()
-                .map(|output| table(select(output, stored), (q == 0) != (*output == "QN")))
+                .map(|output| table(select(output, None), (q == 0) != (*output == "QN")))
                 .sum();
             assert_eq!(capture, CAPTURE[q]);
             assert_eq!(
@@ -1087,7 +1089,7 @@ fn clock_and_output_power_groups_follow_the_energies_and_split_each_edge_once() 
                 "{cell}: a cycle holding the stored bit {q}"
             );
             assert_eq!(
-                active + capture + table(select("CK", after), !rising),
+                active + capture + table(select("CK", Some(after)), !rising),
                 HOLD[q] + CAPTURE[q] + RETURN[1 - q],
                 "{cell}: a cycle capturing onto the stored bit {q}"
             );

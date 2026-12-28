@@ -274,7 +274,8 @@ asynchronous pin inactive and data stable around every measured edge.
   asserted and the bit forced by clear or preset. An initializing capture
   stores the bit, the clock returns and, for a requested active clock
   level, captures the same bit again. The data then takes its requested
-  level. After `settle_ps` the cell rests for `rest_ps` (2 ns by default),
+  level. Each ramp ends at least `settle_ps` before the next
+  starts. After `settle_ps` the cell rests for `rest_ps` (2 ns by default),
   and supply current is averaged over the latter half. The current after
   an edge takes about a nanosecond to settle in the MOS fixtures. A
   `leakage_power` group per state holds that current times the supply
@@ -299,14 +300,21 @@ asynchronous pin inactive and data stable around every measured edge.
   as a combinational arc, with no rest before the ramp.
 - **The groups.** The clock pin has two `internal_power` groups, one per
   stored bit (`when : "!IQ"` and `when : "IQ"`), containing both holding
-  clock edges. The additional cell-wide capture energy, above the hold
-  energy of the old bit, is divided equally among the output pins. Each
-  output group states only its corresponding edge, e.g. `!IQ` selects
-  Q's rise and QN's fall. Summing all selected output shares and the
+  clock edges. They were measured with the asynchronous pin released, so
+  with one the conditions require that too (`RN&!IQ`, `!P&IQ`). No clock
+  energy is stated for an asserted clear or preset: a consumer selects no
+  group there and so does not count the clock's energy during reset. The
+  additional cell-wide capture energy, above the hold energy of the old
+  bit, is divided equally among the output pins. Each output has one
+  group without a `when`, holding its share on the rise and on the fall:
+  the edge already tells the old bit, and a condition on it made OpenSTA
+  weigh the bit twice and count half the energy of a toggling Q. No energy
+  is measured for an output edge that clear or preset causes. Summing all
+  selected output shares and the
   active clock group gives the capture energy once. A whole holding
   cycle uses both clock edges for the same state; a changing cycle uses
   the old state's active edge and output groups, then the new state's
-  return edge. The two complementary conditions alone cover the clock,
+  return edge. The two complementary conditions alone cover a released clock,
   including a held output with zero activity in OpenSTA's `report_power`.
   An extra unconditional mean would contribute a second clock cycle in
   that consumer. Tables use the `power_slew_load` grid. The multi-output
@@ -568,6 +576,10 @@ states, allowing 2 % for table evaluation and report precision.
 OpenSTA 3.2.0 on the same host reported 10.84045 µW of internal
 power and zero switching power, against table hold-cycle values of
 10.84000 and 11.17338 µW.
+
+The test also reports the same DFF with D and Q each making one
+transition per clock at 50 % duty, and requires the clock groups' mean
+plus one Q edge per cycle, within 2 %.
 
 **Power.** The [switch fixture](tests/data/power.sp) is an inverter
 `SINV` of ideal voltage-controlled switches with 10 fF inside at its

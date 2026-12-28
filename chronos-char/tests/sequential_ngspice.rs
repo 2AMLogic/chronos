@@ -1146,14 +1146,9 @@ fn mos_flip_flop_power_reads_back_and_a_cycle_matches_an_independent_deck() {
                     let mut sum = active;
                     for &output in outputs {
                         let rises = stored == (output == "QN");
-                        let g = group(&lib, cell, output, Some(when));
+                        let g = group(&lib, cell, output, None);
                         assert_eq!(g.related_pin.as_deref(), Some("CK"));
-                        let (table, other) = if rises {
-                            (&g.rise_power, &g.fall_power)
-                        } else {
-                            (&g.fall_power, &g.rise_power)
-                        };
-                        assert!(other.is_none(), "{cell}/{output} {when}: one edge");
+                        let table = if rises { &g.rise_power } else { &g.fall_power };
                         let share = energy(table, slew, load);
                         close(
                             share,
@@ -1235,7 +1230,7 @@ fn mos_flip_flop_power_reads_back_and_a_cycle_matches_an_independent_deck() {
                     };
                     let mut active_tables = clock_energy(when, rising);
                     for &output in outputs {
-                        let g = group(&lib, cell, output, Some(when));
+                        let g = group(&lib, cell, output, None);
                         let rises = stored == (output == "QN");
                         active_tables += energy(
                             if rises { &g.rise_power } else { &g.fall_power },
@@ -1300,41 +1295,50 @@ fn check_opensta_hold_power(text: &str, lib: &Library) {
         "module top (ck, d, q); input ck, d; output q; DFF u1 (.CK(ck), .D(d), .Q(q)); endmodule\n",
     )
     .unwrap();
-    std::fs::write(&tcl, format!(
-        "read_liberty {{{}}}\nread_verilog {{{}}}\nlink_design top\ncreate_clock -period 2000 [get_ports ck]\nset_clock_transition 8 [get_clocks *]\nset_load 2 [get_ports q]\nset_case_analysis 0 [get_ports d]\nset_power_activity -pins [get_pins u1/Q] -activity 0 -duty 0\nreport_power -digits 8\n",
-        liberty.display(), verilog.display()
-    )).unwrap();
-    let output = Command::new(executable)
-        .args(["-no_init", "-no_splash", "-exit"])
-        .arg(&tcl)
-        .output()
-        .unwrap();
-    let report = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    // Sequential internal and switching power under the given activities.
+    let report_power = |activity: &str| {
+        std::fs::write(&tcl, format!(
+            "read_liberty {{{}}}\nread_verilog {{{}}}\nlink_design top\ncreate_clock -period 2000 [get_ports ck]\nset_clock_transition 8 [get_clocks *]\nset_load 2 [get_ports q]\n{activity}\nreport_power -digits 8\n",
+            liberty.display(), verilog.display()
+        )).unwrap();
+        let output = Command::new(&executable)
+            .args(["-no_init", "-no_splash", "-exit"])
+            .arg(&tcl)
+            .output()
+            .unwrap();
+        let report = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        eprintln!("{report}");
+        assert!(output.status.success(), "{report}");
+        assert!(
+            !report.lines().any(|line| {
+                let line = line.to_ascii_lowercase();
+                line.trim_start().starts_with("error") || line.contains("[error")
+            }),
+            "{report}"
+        );
+        report
+            .lines()
+            .find_map(|line| {
+                let mut columns = line.split_whitespace();
+                (columns.next()? == "Sequential").then(|| {
+                    let internal = columns.next().unwrap().parse::<f64>().unwrap();
+                    let switching = columns.next().unwrap().parse::<f64>().unwrap();
+                    (internal, switching)
+                })
+            })
+            .expect("sequential internal and switching power in watts")
+    };
+    let (actual, switching) = report_power(
+        "set_case_analysis 0 [get_ports d]\nset_power_activity -pins [get_pins u1/Q] -activity 0 -duty 0",
+    );
+    let (toggling, _) = report_power(
+        "set_power_activity -pins [get_pins u1/D] -activity 1 -duty 0.5\nset_power_activity -pins [get_pins u1/Q] -activity 1 -duty 0.5",
     );
     let _ = std::fs::remove_dir_all(&dir);
-    eprintln!("{report}");
-    assert!(output.status.success(), "{report}");
-    assert!(
-        !report.lines().any(|line| {
-            let line = line.to_ascii_lowercase();
-            line.trim_start().starts_with("error") || line.contains("[error")
-        }),
-        "{report}"
-    );
-    let (actual, switching) = report
-        .lines()
-        .find_map(|line| {
-            let mut columns = line.split_whitespace();
-            (columns.next()? == "Sequential").then(|| {
-                let internal = columns.next().unwrap().parse::<f64>().unwrap();
-                let switching = columns.next().unwrap().parse::<f64>().unwrap();
-                (internal, switching)
-            })
-        })
-        .expect("sequential internal and switching power in watts");
     assert_eq!(switching, 0.0, "a held output has no switching power");
 
     // OpenSTA may infer the held bit or weight both states. Either way its
@@ -1349,6 +1353,16 @@ fn check_opensta_hold_power(text: &str, lib: &Library) {
     assert!(
         actual >= low.min(high) * 0.98 && actual <= low.max(high) * 1.02,
         "reported {actual} W, one hold cycle must be between {low} and {high} W"
+    );
+    // A Q that toggles every cycle adds one output edge per cycle, rise and
+    // fall in turn, to the clock's mean over both stored bits.
+    let q = group(lib, "DFF", "Q", None);
+    let capture = (energy(&q.rise_power, 8.0, 2.0) + energy(&q.fall_power, 8.0, 2.0)) / 2.0;
+    let expected = (low + high) / 2.0 + capture * 1e-15 / 2e-9;
+    eprintln!("OpenSTA toggling DFF: {toggling:.8e} W; tables {expected:.8e} W");
+    assert!(
+        (toggling - expected).abs() <= 0.02 * expected,
+        "reported {toggling} W for a toggling Q, the tables give {expected} W"
     );
 }
 
@@ -1397,8 +1411,28 @@ fn resting_decks_drive_physical_clock_and_reset_levels() {
                 });
             }
         }
-        let currents = backend.resting(cell, SWEEP.corner, &states).unwrap();
-        for (state, measured) in states.iter().zip(currents) {
+        let mut currents = backend.resting(cell, SWEEP.corner, &states).unwrap();
+        // Ramps as long as the settling time, and longer: the deck still
+        // leaves the settling time between one ramp and the next.
+        for (settle_ps, ramp_ps) in [(10.0, 10.0), (10.0, 40.0), (500.0, 500.0), (500.0, 600.0)] {
+            let slow: Vec<_> = states
+                .iter()
+                .map(|state| Rest {
+                    clock_ramp_ps: ramp_ps,
+                    data_ramp_ps: ramp_ps,
+                    // The data ramps too, where that cannot fight an
+                    // asserted reset.
+                    data_high: state.data_high != (state.reset.unwrap().1 != (flop.asserted > 0.0)),
+                    ..*state
+                })
+                .collect();
+            let backend = Ngspice {
+                settle_ps,
+                ..backend
+            };
+            currents.extend(backend.resting(cell, SWEEP.corner, &slow).unwrap());
+        }
+        for (state, measured) in states.iter().cycle().zip(currents) {
             let expected = SWEEP.corner.voltage
                 * (1e-6 * f64::from(u8::from(state.clock_high))
                     + 2e-6 * f64::from(u8::from(state.reset.unwrap().1)));

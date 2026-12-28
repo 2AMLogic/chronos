@@ -164,11 +164,10 @@ impl<'a> Ngspice<'a> {
         prefix: &str,
     ) -> Result<String, Error> {
         let volts = corner.voltage;
-        // No ramp starts before the one before it ends.
-        let spacing = self
-            .settle_ps
-            .max(r.clock_ramp_ps)
-            .max(if r.data_high == r.state_high {
+        // `spacing` is between ramp midpoints, so the longest ramp is added
+        // to leave `settle_ps` between one ramp's end and the next's start.
+        let spacing = self.settle_ps
+            + r.clock_ramp_ps.max(if r.data_high == r.state_high {
                 0.0
             } else {
                 r.data_ramp_ps

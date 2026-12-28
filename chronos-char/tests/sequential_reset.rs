@@ -1000,3 +1000,35 @@ fn leakage_groups_cover_asserted_and_inactive_clear_and_preset_states() {
         assert!((cell.cell_leakage_power.unwrap() - largest).abs() < 1e-12 * largest);
     }
 }
+
+#[test]
+fn clock_power_groups_are_selected_only_with_the_reset_released() {
+    let text = characterize(LIB, &SWEEP, &Fake::new()).unwrap();
+    let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
+    for flop in &FLOPS {
+        let cell = lib.cell(flop.cell).unwrap();
+        let clock = &cell.pins.iter().find(|p| p.name == "CK").unwrap();
+        for reset in [false, true] {
+            for iq in [false, true] {
+                let selected = clock
+                    .internal_power
+                    .iter()
+                    .filter(|group| {
+                        Expr::parse(group.when.as_deref().unwrap())
+                            .unwrap()
+                            .eval(&|name: &str| {
+                                Some(match name {
+                                    "IQ" => iq,
+                                    name if name == flop.pin => reset,
+                                    other => panic!("unexpected variable {other}"),
+                                })
+                            })
+                    })
+                    .count();
+                // The energies were measured with the reset released.
+                let expected = usize::from(reset != flop.active_high);
+                assert_eq!(selected, expected, "{} {reset} IQ={iq}", flop.cell);
+            }
+        }
+    }
+}

@@ -1138,16 +1138,13 @@ fn power<'a>(
         }
     }
 
-    // The clock groups carry the hold baseline once. On each output, one
-    // group per bit carries its share of the cell-wide additional energy.
+    // The clock groups carry the hold baseline once. They are measured with
+    // the reset released, so their conditions require it: an asserted reset
+    // selects neither. Each output gets one group with its share of the
+    // cell-wide additional energy on each edge. The edge already tells the
+    // stored bit, so a condition on it would have a consumer weigh the bit
+    // a second time.
     let by = |f: &dyn Fn(&Edges) -> f64| points.iter().map(f).collect::<Vec<f64>>();
-    let stored = |q: usize| {
-        if q == 0 {
-            format!("!{}", ff.variable1)
-        } else {
-            ff.variable1.clone()
-        }
-    };
     let mut powers = Vec::new();
     for q in 0..2 {
         let (active, ret) = (by(&|e| e.hold[q]), by(&|e| e.ret[q]));
@@ -1156,30 +1153,34 @@ fn power<'a>(
         } else {
             (ret, active)
         };
+        let stored = if q == 0 {
+            format!("!{}", ff.variable1)
+        } else {
+            ff.variable1.clone()
+        };
+        let when = match inactive {
+            Some((pin, true)) => format!("{pin}&{stored}"),
+            Some((pin, false)) => format!("!{pin}&{stored}"),
+            None => stored,
+        };
         powers.push(Power {
             pin: flop.clock,
             related: flop.clock,
-            when: Some(stored(q)),
+            when: Some(when),
             rise: Some(rise),
             fall: Some(fall),
         });
     }
     for &(output, inverting) in &flop.outputs {
-        for q in 0..2 {
-            let values = by(&|e| e.capture[q]);
-            let (rise, fall) = if captured(q != 0, inverting) == Rise {
-                (Some(values), None)
-            } else {
-                (None, Some(values))
-            };
-            powers.push(Power {
-                pin: output,
-                related: flop.clock,
-                when: Some(stored(q)),
-                rise,
-                fall,
-            });
-        }
+        // The stored bit from which the output rises.
+        let rising = usize::from(captured(false, inverting) != Rise);
+        powers.push(Power {
+            pin: output,
+            related: flop.clock,
+            when: None,
+            rise: Some(by(&|e| e.capture[rising])),
+            fall: Some(by(&|e| e.capture[1 - rising])),
+        });
     }
     Ok((leakage, powers))
 }
