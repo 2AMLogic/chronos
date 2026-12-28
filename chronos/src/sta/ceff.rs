@@ -46,7 +46,7 @@
 //!
 //! ## The step source
 //!
-//! Under [`WireModel::EffectiveCapacitance`] the source is a step. Let
+//! Under [`WireModel::EffectiveCapacitance`](super::WireModel::EffectiveCapacitance) the source is a step. Let
 //! `v(t)` be the response at the root of `Rd` and the pi to a unit step.
 //! Into a pi of `C1` at the root, `R` and `C2` at its far end it is
 //!
@@ -65,7 +65,7 @@
 //!
 //! ## The fitted ramp
 //!
-//! Under [`WireModel::EffectiveCapacitanceRamp`] the source is a **ramp**, as
+//! Under [`WireModel::EffectiveCapacitanceRamp`](super::WireModel::EffectiveCapacitanceRamp) the source is a **ramp**, as
 //! Dartu et al. model the driver: it starts at `t0`, rises linearly for `Tr`
 //! and then holds its full swing, all behind the same `Rd`. Its two times
 //! are fitted to the tables of the arc, read at the effective loads for the
@@ -93,7 +93,7 @@
 //! `Tr` is the ramp of the source *behind* `Rd`, not the waveform at the
 //! pin of the driver: the driver's resistance and the near capacitance of the
 //! pi smooth it, and the 20–80 % transition at the root is longer than
-//! `0.6 Tr`. Under [`WireModel::EffectiveCapacitanceRampWire`] the wire is
+//! `0.6 Tr`. Under [`WireModel::EffectiveCapacitanceRampWire`](super::WireModel::EffectiveCapacitanceRampWire) the wire is
 //! driven by the slew the model states at the driver, the transition table at
 //! `Cs`, which `through` turns into a linear edge of the full swing as under
 //! [`WireModel::TwoMomentRamp`](super::WireModel::TwoMomentRamp). That is
@@ -142,9 +142,9 @@
 //! When the model gives no effective load, STA uses the **total capacitance**
 //! it computed from the wire and pin loads. That load gives the driver
 //! slew, which passes unchanged through the Elmore wire under
-//! [`WireModel::EffectiveCapacitance`] and
-//! [`WireModel::EffectiveCapacitanceRamp`], and drives the two-moment ramp
-//! wire under [`WireModel::EffectiveCapacitanceRampWire`]. STA uses the
+//! [`WireModel::EffectiveCapacitance`](super::WireModel::EffectiveCapacitance) and
+//! [`WireModel::EffectiveCapacitanceRamp`](super::WireModel::EffectiveCapacitanceRamp), and drives the two-moment ramp
+//! wire under [`WireModel::EffectiveCapacitanceRampWire`](super::WireModel::EffectiveCapacitanceRampWire). STA uses the
 //! total load for a lumped net, for every [`SolveError`] of the fitted
 //! solve, and for the step source when `Rd` is not a positive finite number,
 //! a delay table that does not rise with its load or has no load axis; when

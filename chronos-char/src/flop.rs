@@ -1,11 +1,12 @@
 //! Characterize an edge-triggered flip-flop with one clock and one data pin,
 //! and at most one asynchronous clear or preset pin.
 //!
-//! The capture bench and the setup and hold sweep are shared with
-//! [`super::latch`]: the timeline of a capture, the run of one capture,
-//! the search of one table point and the walk of the grid know a clock, a
-//! data pin and an output, and nothing about the cell between. Each cell
-//! judges its own points where it calls the sweep.
+//! The capture bench, the delay-table sweep of the active edge and the
+//! setup and hold sweep are shared with [`super::latch`]: the timeline of a
+//! capture, the run of one capture, the walk of a grid and the search of
+//! one table point know a clock, a data pin and an output, and nothing
+//! about the cell between. Each cell judges its own points where it calls
+//! the sweeps.
 //!
 //! The clock-to-output tables come from captures with the data settled on
 //! both sides of the measured edge. The setup and hold tables come from the
@@ -626,6 +627,170 @@ impl Point<'_> {
     }
 }
 
+/// What stays the same across the delay tables of a sequential cell: its
+/// clock or enable pin and the edge that captures or opens, its data pin,
+/// and its asynchronous pin at rest.
+pub(super) struct Pins<'a> {
+    pub clock: &'a str,
+    pub data: &'a str,
+    pub clock_edge: Transition,
+    pub reset: Option<(&'a ResetPin<'a>, f64)>,
+}
+
+/// What the data does around the active edge of a delay-table capture.
+#[derive(Clone, Copy)]
+pub(super) enum Data {
+    /// The data settled on both sides of the edge, which a flip-flop
+    /// captures: the charge of the clock and of the data is read.
+    Settled,
+    /// The data changed to the other level one settled margin before the
+    /// edge and holds it, as a latch lets it through once its enable opens:
+    /// only the charge of the enable is read, since the data's is measured
+    /// on the data-to-output sweep.
+    Stepped,
+}
+
+impl Data {
+    /// The trial of one capture.
+    fn trial(self) -> Trial {
+        match self {
+            Self::Settled => Trial::Settled,
+            Self::Stepped => Trial::Step,
+        }
+    }
+
+    /// Whether the charge of the data is read with the clock's.
+    fn reads_data(self) -> bool {
+        match self {
+            Self::Settled => true,
+            Self::Stepped => false,
+        }
+    }
+
+    /// How an output that did not end at the rail of its transition failed.
+    fn missed_level(self) -> &'static str {
+        match self {
+            Self::Settled => "hold the captured level with the data settled",
+            Self::Stepped => "reach the level of the data when the enable opened it",
+        }
+    }
+
+    /// How an output that did not switch failed.
+    fn missed_switch(self) -> &'static str {
+        match self {
+            Self::Settled => "switch with the data settled",
+            Self::Stepped => "switch when the enable opened it",
+        }
+    }
+}
+
+/// The delay tables from the active edge of the clock in `pins` to each
+/// output, over the clock's slews in rows and the loads in columns, with
+/// both transitions of an output at a point: the clock-to-output tables of
+/// a flip-flop or the enable-to-output tables of a latch. The data switches
+/// with the clock's slew, to the level the output goes to, and sits around
+/// the edge as `kind` has it. The reset pin rests inactive. The output must
+/// end at the rail of its transition and have crossed both thresholds
+/// there, or characterization fails. The largest charge each pin `kind`
+/// reads draws over the grid is its capacitance, accumulated in `caps`.
+pub(super) fn delay_tables<'a>(
+    job: &Job<'_>,
+    pins: Pins<'a>,
+    outputs: &[(&'a str, bool)],
+    kind: Data,
+    caps: &mut BTreeMap<&'a str, f64>,
+) -> Result<Vec<Timing<'a>>, Error> {
+    let cell = job.cell;
+    let sweep = job.sweep;
+    let voltage = sweep.corner.voltage;
+    let t = job.thresholds;
+    let Pins {
+        clock,
+        data,
+        clock_edge,
+        reset,
+    } = pins;
+    let trial = kind.trial();
+    let mut timings = Vec::new();
+    for &(output, inverting) in outputs {
+        let mut timing = Timing {
+            pin: output,
+            related: clock,
+            sense: TimingSense::NonUnate,
+            timing_type: arc_type(clock_edge),
+            alone: None,
+            values: Vec::new(),
+        };
+        for &clock_slew in sweep.slews_ps {
+            let clock_ramp_ps = t.ramp_ps(clock_slew, clock_edge)?;
+            for &load_ff in sweep.loads_ff {
+                for output_edge in [Rise, Fall] {
+                    let data_high = (output_edge == Fall) != inverting;
+                    let bench = Bench {
+                        clock,
+                        data,
+                        output,
+                        clock_edge,
+                        clock_ramp_ps,
+                        clock_return_ramp_ps: clock_ramp_ps,
+                        data_ramp_ps: t.ramp_ps(clock_slew, if data_high { Fall } else { Rise })?,
+                        load_ff,
+                        reset,
+                    };
+                    let capture = bench.capture(job, output_edge, data_high, trial)?;
+                    let outcome = run(job, &capture)?;
+                    if !captured_ok(&outcome, output_edge, voltage) {
+                        return Err(Error::Measurement(format!(
+                            "{}/{output} {output_edge}: the output did not {}",
+                            cell.name,
+                            kind.missed_level()
+                        )));
+                    }
+                    let (Some(delay_ps), Some(slew_ps)) = (outcome.delay_ps, outcome.slew_ps)
+                    else {
+                        return Err(Error::Measurement(format!(
+                            "{}/{output} {output_edge}: the output did not {}",
+                            cell.name,
+                            kind.missed_switch()
+                        )));
+                    };
+                    let slew_ps = slew_ps / t.slew.derate;
+                    if !delay_ps.is_finite() || !slew_ps.is_finite() || slew_ps <= 0.0 {
+                        return Err(Error::Measurement(format!(
+                            "{}/{output} {output_edge}: delay {delay_ps} ps, slew {slew_ps} ps",
+                            cell.name
+                        )));
+                    }
+                    for (pin, charge) in [
+                        (clock, Some(outcome.clock_charge_fc)),
+                        (data, kind.reads_data().then_some(outcome.data_charge_fc)),
+                    ] {
+                        let Some(charge) = charge else { continue };
+                        let cap = charge.abs() / voltage;
+                        if !cap.is_finite() {
+                            return Err(Error::Measurement(format!(
+                                "{}/{}: input charge {charge} fC",
+                                cell.name, pin
+                            )));
+                        }
+                        let max: &mut f64 = caps.entry(pin).or_insert(cap);
+                        *max = max.max(cap);
+                    }
+                    timing.values.push(Measurement {
+                        delay_ps,
+                        slew_ps,
+                        charge_fc: 0.0,
+                        supply_fc: 0.0,
+                        rest_ps: [0.0; 2],
+                    });
+                }
+            }
+        }
+        timings.push(timing);
+    }
+    Ok(timings)
+}
+
 /// The setup and hold tables of `data` against the `clock_edge` of `clock`
 /// that captures it: each edge of the data a table, over the clock's slews
 /// in rows and the data's in columns, searched at the smallest load of the
@@ -846,83 +1011,18 @@ pub(crate) fn characterize(
     // Clock-to-output tables. The data settles on both sides of the measured
     // edge and switches with the clock's slew.
     let mut caps = BTreeMap::new();
-    let mut timings = Vec::new();
-    for &(output, inverting) in &flop.outputs {
-        let mut timing = Timing {
-            pin: output,
-            related: flop.clock,
-            sense: TimingSense::NonUnate,
-            timing_type: arc_type(flop.edge),
-            alone: None,
-            values: Vec::new(),
-        };
-        for &clock_slew in sweep.slews_ps {
-            let clock_ramp_ps = t.ramp_ps(clock_slew, flop.edge)?;
-            for &load_ff in sweep.loads_ff {
-                for output_edge in [Rise, Fall] {
-                    let data_high = (output_edge == Fall) != inverting;
-                    let data_ramp_ps =
-                        t.ramp_ps(clock_slew, if data_high { Fall } else { Rise })?;
-                    let bench = Bench {
-                        clock: flop.clock,
-                        data: flop.data,
-                        output,
-                        clock_edge: flop.edge,
-                        clock_ramp_ps,
-                        clock_return_ramp_ps: clock_ramp_ps,
-                        data_ramp_ps,
-                        load_ff,
-                        reset: inactive,
-                    };
-                    let capture = bench.capture(job, output_edge, data_high, Trial::Settled)?;
-                    let outcome = run(job, &capture)?;
-                    if !captured_ok(&outcome, output_edge, voltage) {
-                        return Err(Error::Measurement(format!(
-                            "{}/{output} {output_edge}: the output did not hold the captured level \
-                             with the data settled",
-                            cell.name
-                        )));
-                    }
-                    let (Some(delay_ps), Some(slew_ps)) = (outcome.delay_ps, outcome.slew_ps)
-                    else {
-                        return Err(Error::Measurement(format!(
-                            "{}/{output} {output_edge}: the output did not switch with the data settled",
-                            cell.name
-                        )));
-                    };
-                    let slew_ps = slew_ps / t.slew.derate;
-                    if !delay_ps.is_finite() || !slew_ps.is_finite() || slew_ps <= 0.0 {
-                        return Err(Error::Measurement(format!(
-                            "{}/{output} {output_edge}: delay {delay_ps} ps, slew {slew_ps} ps",
-                            cell.name
-                        )));
-                    }
-                    for (pin, charge) in [
-                        (flop.clock, outcome.clock_charge_fc),
-                        (flop.data, outcome.data_charge_fc),
-                    ] {
-                        let cap = charge.abs() / voltage;
-                        if !cap.is_finite() {
-                            return Err(Error::Measurement(format!(
-                                "{}/{}: input charge {charge} fC",
-                                cell.name, pin
-                            )));
-                        }
-                        let max: &mut f64 = caps.entry(pin).or_insert(cap);
-                        *max = max.max(cap);
-                    }
-                    timing.values.push(Measurement {
-                        delay_ps,
-                        slew_ps,
-                        charge_fc: 0.0,
-                        supply_fc: 0.0,
-                        rest_ps: [0.0; 2],
-                    });
-                }
-            }
-        }
-        timings.push(timing);
-    }
+    let mut timings = delay_tables(
+        job,
+        Pins {
+            clock: flop.clock,
+            data: flop.data,
+            clock_edge: flop.edge,
+            reset: inactive,
+        },
+        &flop.outputs,
+        Data::Settled,
+        &mut caps,
+    )?;
 
     // Tables of the reset pin's assertion to each output, with the clock at
     // rest after the initializing capture.

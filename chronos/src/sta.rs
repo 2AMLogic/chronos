@@ -5505,6 +5505,7 @@ mod tests {
     use crate::liberty::{parse as parse_library, Library};
     use crate::netlist::{link, parse};
     use crate::sdc;
+    use crate::test_ngspice::{ngspice_on_path, no_ngspice};
 
     type R<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -9937,14 +9938,6 @@ mod tests {
         Ok(())
     }
 
-    /// `ngspice` on `PATH`, if it is installed.
-    fn ngspice() -> Option<std::path::PathBuf> {
-        let path = std::env::var_os("PATH")?;
-        std::env::split_paths(&path)
-            .map(|dir| dir.join("ngspice"))
-            .find(|ngspice| ngspice.is_file())
-    }
-
     /// Runs `ngspice -b` on `deck` in a directory of its own, removed
     /// afterwards, and returns its output, failing the test with it when
     /// ngspice does not succeed.
@@ -10042,10 +10035,11 @@ mod tests {
     #[test]
     fn ngspice_drives_a_trunk_dominated_tree_behind_the_fitted_driver() -> R<()> {
         // Reproduce with `cargo test -p chronos --lib ngspice_drives_a_trunk -- --nocapture`.
-        let Some(ngspice) = ngspice() else {
-            eprintln!(
-                "skipping: ngspice is not on PATH, so the trunk-dominated tree was not simulated"
-            );
+        let caller = std::env::current_dir()?;
+        let Some((ngspice, _)) =
+            std::env::var_os("PATH").and_then(|path| ngspice_on_path(&caller, &path))
+        else {
+            no_ngspice("the trunk-dominated tree was not simulated");
             return Ok(());
         };
         use std::fmt::Write as _;

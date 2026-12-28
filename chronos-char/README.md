@@ -459,7 +459,9 @@ The arc and stand-in simulator tests run without ngspice, the power
 arithmetic among them: a stand-in whose supply charge, rests and leakage
 are known writes the groups the rules above give it. The [live
 tests](tests/ngspice.rs) and the live flip-flop and latch tests print a
-skip message if ngspice is absent. The flip-flop power arithmetic is in
+skip message if ngspice is absent, and fail instead when
+`CHRONOS_REQUIRE_NGSPICE` is set, as it is in CI, which builds ngspice-47
+from its release tarball. The flip-flop power arithmetic is in
 the stand-in tests: the energies of a rule known to the test, read back
 group by group, each cycle summed once.
 The following record is for ngspice-47 on an Intel Xeon Platinum 8488C

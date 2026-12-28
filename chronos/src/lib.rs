@@ -43,6 +43,8 @@
 //! hides, extracted by timing the block itself.
 
 mod cursor;
+#[cfg(test)]
+mod test_ngspice;
 
 pub mod graph;
 pub mod liberty;
