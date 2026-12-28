@@ -227,11 +227,9 @@ pub(super) fn annotate(
                 .map_err(not_a_tree)?,
             WireModel::TwoMoment => block
                 .two_moment_delays(driver, &pin_caps, names.delimiters, false, Wire::Step)
-                .map(|(wires, _)| (wires, None))
                 .map_err(not_a_tree)?,
             WireModel::TwoMomentRamp => block
                 .two_moment_delays(driver, &pin_caps, names.delimiters, false, Wire::Ramp)
-                .map(|(wires, _)| (wires, None))
                 .map_err(not_a_tree)?,
             WireModel::EffectiveCapacitanceRampWire => block
                 .two_moment_delays(driver, &pin_caps, names.delimiters, true, Wire::Ramp)

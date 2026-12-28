@@ -4403,8 +4403,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         }
     }
 
-    /// The loads in fF seen at `v` under the effective-capacitance models,
-    /// `None` under the others. The delay table `delay` supplies the driver
+    /// The effective loads in fF seen at `v`, or `None` when the driver
+    /// reads the STA net load. The delay table `delay` supplies the driver
     /// resistance for both loads, at the input transition `slew` of the edge
     /// `to`; under [`WireModel::EffectiveCapacitanceRamp`] and
     /// [`WireModel::EffectiveCapacitanceRampWire`] the transition table
@@ -4421,14 +4421,12 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let net = self.driven[v.0]?;
         let pi = self.pi.get(net.0)?.as_ref()?;
         match self.wire_model {
-            WireModel::EffectiveCapacitance => {
-                Some(ceff::loads(pi, self.slews.levels(to), |load| {
-                    driver_resistance(delay, slew, load)
-                }))
-            }
-            WireModel::EffectiveCapacitanceRamp | WireModel::EffectiveCapacitanceRampWire => {
-                Some(self.fitted_driver(pi, delay, transition, slew, to).loads)
-            }
+            WireModel::EffectiveCapacitance => ceff::stepped(pi, self.slews.levels(to), |load| {
+                driver_resistance(delay, slew, load)
+            }),
+            WireModel::EffectiveCapacitanceRamp | WireModel::EffectiveCapacitanceRampWire => self
+                .fitted_driver(pi, delay, transition, slew, to)
+                .map(|fit| fit.loads),
             _ => None,
         }
     }
@@ -4440,9 +4438,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         transition: Option<&Table>,
         slew: f64,
         to: Transition,
-    ) -> ceff::Fit {
+    ) -> Option<ceff::Fit> {
         let transition = transition.map(|table| move |load| eval(table, slew, load));
-        ceff::fitted(
+        ceff::try_fitted(
             pi,
             self.slews.levels(to),
             self.slews.derate(),
@@ -4454,6 +4452,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 resistance: &|load| driver_resistance(delay, slew, load),
             },
         )
+        .ok()
+        .flatten()
     }
 
     /// Time of the active source edge in the waveform, if the path has one.
@@ -9415,13 +9415,15 @@ mod tests {
             let v = edge.to;
             let net = analyzer.driven[v.0].expect("a driven net");
             let pi = analyzer.pi[net.0].as_ref().expect("an extracted pi");
-            let fit = analyzer.fitted_driver(
-                pi,
-                analyzer.table(v, arc, to, false)?,
-                Some(analyzer.table(v, arc, to, true)?),
-                input.slew,
-                to,
-            );
+            let fit = analyzer
+                .fitted_driver(
+                    pi,
+                    analyzer.table(v, arc, to, false)?,
+                    Some(analyzer.table(v, arc, to, true)?),
+                    input.slew,
+                    to,
+                )
+                .ok_or("no fit for the extracted driver")?;
             for (what, solved, recorded) in [
                 ("start (ps)", fit.source.start_ps, stimulus.start),
                 ("duration (ps)", fit.source.ramp_ps, stimulus.ramp),
@@ -9438,6 +9440,22 @@ mod tests {
         Ok(())
     }
 
+    fn rc_pipeline_inputs(
+        library: &Library,
+    ) -> R<(Netlist<'_>, TimingConstraints, crate::spef::Spef)> {
+        let netlist = design(
+            include_str!("../../fixtures/rc_pipeline/rc_pipeline.v"),
+            library,
+        )?;
+        let constraints = TimingConstraints::try_from(&sdc::parse(
+            include_str!("../../fixtures/rc_pipeline/rc_pipeline.sdc"),
+            &netlist,
+            library,
+        )?)?;
+        let spef = crate::spef::parse(include_str!("../../fixtures/rc_pipeline/rc_pipeline.spef"))?;
+        Ok((netlist, constraints, spef))
+    }
+
     /// The analysis of `rc_pipeline` under `wire_model`, for a caller that
     /// reads the fit of a driver or the timing of a wire from the analyzer.
     fn with_rc_pipeline(
@@ -9447,16 +9465,7 @@ mod tests {
         let library = Library::from_ast(&parse_library(include_str!(
             "../../fixtures/chronos_test_stdcells.lib"
         ))?)?;
-        let netlist = design(
-            include_str!("../../fixtures/rc_pipeline/rc_pipeline.v"),
-            &library,
-        )?;
-        let constraints = TimingConstraints::try_from(&sdc::parse(
-            include_str!("../../fixtures/rc_pipeline/rc_pipeline.sdc"),
-            &netlist,
-            &library,
-        )?)?;
-        let spef = crate::spef::parse(include_str!("../../fixtures/rc_pipeline/rc_pipeline.spef"))?;
+        let (netlist, constraints, spef) = rc_pipeline_inputs(&library)?;
         let options = AnalysisOptions {
             wire_model,
             slew_thresholds: library.slew_thresholds,
@@ -9527,7 +9536,9 @@ mod tests {
         let pi = analyzer.pi[net.0].as_ref().ok_or("no pi for the net")?;
         let delay = analyzer.table(v, arc, to, false)?;
         let transition = analyzer.table(v, arc, to, true)?;
-        let fit = analyzer.fitted_driver(pi, delay, Some(transition), input.slew, to);
+        let fit = analyzer
+            .fitted_driver(pi, delay, Some(transition), input.slew, to)
+            .ok_or("no fit for the extracted driver")?;
         let driver = (
             eval(delay, input.slew, fit.loads.delay_ff),
             eval(transition, input.slew, fit.loads.slew_ff),
@@ -9688,6 +9699,105 @@ mod tests {
         near(network[2].slew, 10.0 + 0.2 * 20.0 + 0.5 * 3.5);
         near(network[3].delay, 0.0);
         assert_eq!(network[3].slew, network[2].slew);
+        Ok(())
+    }
+
+    /// Keep only the clock tree, with wire capacitances in SPEF record order.
+    fn fractional_clock_caps(spef: &mut crate::spef::Spef, caps: [f64; 3]) {
+        spef.nets.retain(|net| net.name == "ck");
+        let clock = &mut spef.nets[0];
+        assert_eq!(clock.capacitors.len(), caps.len());
+        for (cap, value) in clock.capacitors.iter_mut().zip(caps) {
+            cap.cap_ff = value;
+        }
+        clock.declared_cap_ff = clock.total_cap_ff();
+    }
+
+    #[test]
+    fn fractional_caps_on_a_resistance_free_clock_match_the_lumped_analysis() -> R<()> {
+        let library = Library::from_ast(&parse_library(include_str!(
+            "../../fixtures/chronos_test_stdcells.lib"
+        ))?)?;
+        let (netlist, constraints, mut spef) = rc_pipeline_inputs(&library)?;
+        fractional_clock_caps(&mut spef, [0.3, 1.1, 1.2]);
+        for resistor in &mut spef.nets[0].resistors {
+            resistor.ohms = 0.0;
+        }
+        let mut lumped_constraints = constraints.clone();
+        lumped_constraints.wire_caps.insert("ck".to_owned(), 2.6);
+        let lumped = analyze(&netlist, &lumped_constraints)?;
+        // The pin caps must be added to the sum of the wire records. Adding
+        // them to the nodes first rounds the total differently.
+        for wire_model in [
+            WireModel::EffectiveCapacitance,
+            WireModel::EffectiveCapacitanceRamp,
+            WireModel::EffectiveCapacitanceRampWire,
+        ] {
+            let options = AnalysisOptions {
+                wire_model,
+                slew_thresholds: library.slew_thresholds,
+                ..AnalysisOptions::default()
+            };
+            let wired = analyze_with_options(&netlist, &constraints, Some(&spef), &options)?;
+            assert_eq!(wired.paths, lumped.paths, "{wire_model:?}");
+            assert_eq!(
+                wired.annotations.cells, lumped.annotations.cells,
+                "{wire_model:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fractional_caps_on_a_clock_with_a_failed_fit_match_total_load_timing() -> R<()> {
+        let mut library = Library::from_ast(&parse_library(include_str!(
+            "../../fixtures/chronos_test_stdcells.lib"
+        ))?)?;
+        let buffer = library
+            .cells
+            .iter_mut()
+            .find(|cell| cell.name == "BUF")
+            .unwrap();
+        let output = buffer.pins.iter_mut().find(|pin| pin.name == "Z").unwrap();
+        let arc = &mut output.timing[0];
+        for delay in [&mut arc.cell_rise, &mut arc.cell_fall] {
+            let Some(Table::Two { table, .. }) = delay else {
+                panic!("the fixture buffer has two-axis delay tables");
+            };
+            // Retain the load axis, with zero delay slope and no fit.
+            *table = crate::nldm::Table2d::new(
+                table.axis1().to_vec(),
+                table.axis2().to_vec(),
+                vec![16.1, 16.1, 29.6, 29.6],
+            )?;
+        }
+        let (netlist, constraints, mut spef) = rc_pipeline_inputs(&library)?;
+        fractional_clock_caps(&mut spef, [0.5, 1.1, 1.2]);
+        let run = |wire_model| {
+            analyze_with_options(
+                &netlist,
+                &constraints,
+                Some(&spef),
+                &AnalysisOptions {
+                    wire_model,
+                    slew_thresholds: library.slew_thresholds,
+                    ..AnalysisOptions::default()
+                },
+            )
+        };
+        for (wire_model, lumped_driver) in [
+            (WireModel::EffectiveCapacitance, WireModel::Elmore),
+            (WireModel::EffectiveCapacitanceRamp, WireModel::Elmore),
+            (
+                WireModel::EffectiveCapacitanceRampWire,
+                WireModel::TwoMomentRamp,
+            ),
+        ] {
+            let wired = run(wire_model)?;
+            let expected = run(lumped_driver)?;
+            assert_eq!(wired.paths, expected.paths, "{wire_model:?}");
+            assert_eq!(wired.annotations, expected.annotations, "{wire_model:?}");
+        }
         Ok(())
     }
 
@@ -9910,7 +10020,7 @@ mod tests {
     // The widest relative errors the test allows between the model and
     // ngspice-47 behind a fitted driver on the trunk-dominated tree: at the
     // root, where the pi model stands for the tree; at the end of the stub
-    // and of the branch; and at `l1` on the trunk next to the driver, where
+    // and of the branch; and at `n1` on the trunk next to the driver, where
     // two moments describe the response badly whatever drives it. The
     // buffer of the fixture library fits a step there, since the step into
     // the far capacitance of the tree already takes longer than its
@@ -10037,7 +10147,7 @@ mod tests {
             let mut analyzer =
                 Analyzer::new(&netlist, &graph, &constraints, Some(&spef), &options)?;
             analyzer.run()?;
-            let (fit, mut driver_delay, driver_slew, wires) =
+            let (fit, driver_delay, driver_slew, wires) =
                 fit_and_wires(&analyzer, &netlist, &graph, "ckbuf/ZN", Transition::Rise)?;
             let (lower, upper) = analyzer.slews.levels(Transition::Rise);
             eprintln!(
@@ -10052,8 +10162,7 @@ mod tests {
             let start = fit.source.start_ps + shift;
             let end = start + fit.source.ramp_ps;
             let stop = end + 5.0 * (fit.source.rd_kohm + resistance) * capacitance;
-            driver_delay += shift;
-            // The source from time zero on: a step of 1 fs, or a ramp from
+            // The source from time zero on: a step of 1 as, or a ramp from
             // its start.
             let source = if fit.source.ramp_ps == 0.0 {
                 format!("PWL(0 0 {start:.4}p 0 {:.6}p 1 {stop:.4}p 1)", start + 1e-6)
@@ -10090,17 +10199,19 @@ mod tests {
 
             // The driver: the fitted source at the root of the real tree,
             // which the pi model stands for.
-            let (root_delay, root_slew) =
-                (measurement(&text, "t_root")?, measurement(&text, "s_root")?);
+            let root_delay = measurement(&text, "t_root")? - shift;
+            let root_slew = measurement(&text, "s_root")?;
+            let delay_error = driver_delay / root_delay - 1.0;
+            let slew_error = driver_slew / root_slew - 1.0;
             eprintln!(
                 "at the root: delay {driver_delay:.4} against {root_delay:.4} ps ({:+.2} %); \
                  slew {driver_slew:.4} against {root_slew:.4} ps ({:+.2} %)",
-                100.0 * (driver_delay / root_delay - 1.0),
-                100.0 * (driver_slew / root_slew - 1.0)
+                100.0 * delay_error,
+                100.0 * slew_error
             );
             for (error, bound, kind) in [
-                (driver_delay / root_delay - 1.0, bounds.0, "the crossing"),
-                (driver_slew / root_slew - 1.0, bounds.1, "the transition"),
+                (delay_error, bounds.0, "the crossing"),
+                (slew_error, bounds.1, "the transition"),
             ] {
                 assert!(
                     error.abs() <= bound,
@@ -10114,13 +10225,15 @@ mod tests {
                 let n = node(&name);
                 let sim_delay = measurement(&text, &format!("d_{n}"))?;
                 let sim_slew = measurement(&text, &format!("s_{n}"))?;
+                let slew = slew.ok_or("a resistive load has a slew")?;
                 let delay_error = delay / sim_delay - 1.0;
-                let slew_error = slew.unwrap() / sim_slew - 1.0;
+                let slew_error = slew / sim_slew - 1.0;
                 eprintln!(
-                    "{n}: delay {delay:.4} against {sim_delay:.4} ps ({delay_error:+.2} %), \
-                     Elmore {:.4}; slew {:.4} against {sim_slew:.4} ps ({slew_error:+.2} %)",
+                    "{n}: delay {delay:.4} against {sim_delay:.4} ps ({:+.2} %), \
+                     Elmore {:.4}; slew {slew:.4} against {sim_slew:.4} ps ({:+.2} %)",
+                    100.0 * delay_error,
                     elmore[&name],
-                    slew.unwrap()
+                    100.0 * slew_error
                 );
                 let (delay_bound, slew_bound) = if n == "n1" {
                     (bounds.4, bounds.5)

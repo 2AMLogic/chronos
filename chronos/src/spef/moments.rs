@@ -86,9 +86,9 @@ impl Moments {
 
 fn load_delays<T>(
     tree: &Tree<'_>,
+    moments: &Moments,
     mut wrap: impl FnMut(TreeDelay) -> T,
 ) -> Result<BTreeMap<String, T>, TreeError> {
-    let moments = Moments::of(tree)?;
     tree.loads()
         .map(|(name, node)| {
             Ok((
@@ -187,7 +187,8 @@ impl Net {
         &self,
         extra_cap_ff: impl Fn(&Connection) -> f64,
     ) -> Result<BTreeMap<String, TreeDelay>, TreeError> {
-        load_delays(&Tree::build(self, &extra_cap_ff)?, std::convert::identity)
+        let tree = Tree::build(self, &extra_cap_ff)?;
+        load_delays(&tree, &Moments::of(&tree)?, std::convert::identity)
     }
 
     /// The two-moment estimates of [`Net::two_moment_delays_ps`] for the tree
@@ -210,9 +211,10 @@ impl Net {
         if driver.is_none() {
             return Ok((BTreeMap::new(), None));
         }
-        let delays = load_delays(&tree, wrap)?;
+        let moments = Moments::of(&tree)?;
+        let delays = load_delays(&tree, &moments, wrap)?;
         let pi = if pi {
-            Some(tree.driving_point_pi(&tree.first_moments_ps()?)?)
+            Some(tree.driving_point_pi(&moments.first_ps, &moments.sqrt_second_ps)?)
         } else {
             None
         };
@@ -262,7 +264,8 @@ impl Net {
         // Not through `Net::elmore_delays`: this caller has no use for the
         // map of load delays.
         let tree = Tree::rooted(self, Some(driver), pin_caps_ff, self.delimiters)?;
-        tree.driving_point_pi(&tree.first_moments_ps()?)
+        let moments = Moments::of(&tree)?;
+        tree.driving_point_pi(&moments.first_ps, &moments.sqrt_second_ps)
     }
 }
 

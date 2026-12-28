@@ -1310,26 +1310,27 @@ cargo test -p chronos --lib ngspice_drives_a_trunk -- --nocapture
 | Driver | Source: `Tr`, `t0`, `Rd` | Loads: `Cd`, `Cs` | At the root: delay, slew (model, ngspice) |
 |---|---|---|---|
 | The fixture buffer | a step at 20.0000 ps behind 0.8656 kΩ | 1.5745, 30.4729 | 20.9447, 20.3352 (+3.00 %); 29.2365, 36.7003 (−20.34 %) |
-| The slower table | a ramp of 65.9351 ps from −16.4527 ps behind 0.8656 kΩ | 14.3710, 33.6867 | 45.0753, 45.0862 (−0.02 %); 52.9494, 52.9923 (−0.08 %) |
+| The slower table | a ramp of 65.9351 ps from −16.4527 ps behind 0.8656 kΩ | 14.3710, 33.6867 | 28.6226, 28.6335 (−0.04 %); 52.9494, 52.9923 (−0.08 %) |
 
 The fixture buffer fits a **step**: a step into the lumped `Cs` of 30.5 fF
 behind 0.87 kΩ takes 36.6 ps between 20 % and 80 %, longer than the 29.2 ps
 its table states there, so no ramp fits. Its root jumps, and the linear edge
 of the stated slew stands badly for it. The ramp of the slower table starts
-before zero, so the deck shifts it to start at zero and counts the crossing
-at the root from the shifted start, 28.6226 + 16.4527 ps for the model; the
-delays after the root and the transitions do not move. The pi model stands
-for that tree at its root as it does on this fixture: within 0.08 % in
-transition and 0.02 % in delay.
+before zero, so the deck moves the source 16.4527 ps later. The test subtracts
+that shift from the measured root crossing to compare the cell delays in
+the model's original time reference. The wire delays are measured from the
+root crossing, and the slews are measured between threshold crossings.
+With the slower table, the pi model agrees with the simulated tree at its
+root within 0.04 % in delay and 0.09 % in transition.
 
 | Driver | Load | Delay: model, ngspice, Elmore (ps) | Delay error | Slew 20–80 %: model, ngspice (ps) | Slew error |
 |---|---|---|---|---|---|
-| Step | `n1` | 13.8420, 20.7441, 20.8000 | −33.31 % | 51.0737, 73.3450 | −30.37 % |
+| Step | `n1` | 13.8420, 20.7441, 20.8000 | −33.27 % | 51.0737, 73.3450 | −30.37 % |
 | Step | `n3` | 28.8720, 41.6977, 37.9000 | −30.76 % | 57.0044, 82.8247 | −31.17 % |
-| Step | `n5` | 32.8383, 45.7230, 41.8000 | −28.18 % | 57.2297, 82.8598 | −30.94 % |
-| Ramp | `n1` | 17.3774, 15.8589, 20.8000 | +9.57 % | 65.1619, 80.4477 | −19.00 % |
-| Ramp | `n3` | 32.9601, 32.9178, 37.9000 | +0.13 % | 69.7330, 87.4524 | −20.27 % |
-| Ramp | `n5` | 36.8773, 36.9384, 41.8000 | −0.17 % | 69.9116, 87.6909 | −20.26 % |
+| Step | `n5` | 32.8383, 45.7230, 41.8000 | −28.18 % | 57.2297, 82.8598 | −30.93 % |
+| Ramp | `n1` | 17.3774, 15.8589, 20.8000 | +9.58 % | 65.1619, 80.4477 | −19.00 % |
+| Ramp | `n3` | 32.9601, 32.9178, 37.9000 | +0.13 % | 69.7330, 87.4524 | −20.26 % |
+| Ramp | `n5` | 36.8773, 36.9384, 41.8000 | −0.17 % | 69.9116, 87.6909 | −20.27 % |
 
 Behind a ramp-fitted driver the delays at the ends of the stub and of the
 branch are within 0.2 % of ngspice, `n1` next to the driver is 9.6 % high,
