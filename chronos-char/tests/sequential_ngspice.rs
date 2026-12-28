@@ -14,11 +14,13 @@ use chronos::liberty::{
 use chronos::sta::Transition::{self, Fall, Rise};
 use chronos_char::{
     characterize, characterize_with_report, Assertion, Capture, Check, Corner, Error, Limits,
-    Measurement, Ngspice, Outcome, Reset, Rest, SetupHold, Simulator, Stimulus, Sweep,
+    Measurement, Ngspice, Outcome, Reset, Rest, SetupHold, Simulator, Stimulus, Sweep, Toggle,
+    Toggled,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 const SKELETON: &str = include_str!("data/flops.lib");
@@ -1832,6 +1834,24 @@ impl Simulator for PowerRecorded<'_> {
         self.backend.simulate(cell, corner, points)
     }
 
+    fn toggle(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        toggles: &[Toggle<'_>],
+    ) -> Result<Vec<Toggled>, Error> {
+        self.backend.toggle(cell, corner, toggles)
+    }
+
+    fn assert(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        assertions: &[Assertion<'_>],
+    ) -> Result<Vec<Outcome>, Error> {
+        self.backend.assert(cell, corner, assertions)
+    }
+
     fn capture(
         &self,
         cell: &Cell,
@@ -1839,7 +1859,12 @@ impl Simulator for PowerRecorded<'_> {
         captures: &[Capture<'_>],
     ) -> Result<Vec<Outcome>, Error> {
         let outcomes = self.backend.capture(cell, corner, captures)?;
-        for (c, o) in captures.iter().zip(&outcomes) {
+        // Only the power decks load every output.
+        for (c, o) in captures
+            .iter()
+            .zip(&outcomes)
+            .filter(|(c, _)| c.load_all_outputs)
+        {
             self.decks.borrow_mut().push(PowerDeck {
                 cell: cell.name.clone(),
                 output: c.output.to_owned(),
@@ -2287,10 +2312,9 @@ fn mos_flip_flop_power_reads_back_and_a_cycle_matches_an_independent_deck() {
     check_opensta_hold_power(&text, &lib);
 }
 
-/// A consumer that weights the two stored-bit conditions should account
-/// for exactly one clock cycle when the output has no switching activity.
-fn check_opensta_hold_power(text: &str, lib: &Library) {
-    let executable = std::env::var_os("OPENSTA_BIN")
+/// The external `sta` of `OPENSTA_BIN` or `PATH`, when there is one.
+fn opensta() -> Option<std::ffi::OsString> {
+    let found = std::env::var_os("OPENSTA_BIN")
         .filter(|bin| !bin.is_empty())
         .or_else(|| {
             std::env::var_os("PATH").and_then(|path| {
@@ -2300,65 +2324,132 @@ fn check_opensta_hold_power(text: &str, lib: &Library) {
                     .map(|path| path.into_os_string())
             })
         });
-    let Some(executable) = executable else {
+    if found.is_none() {
         eprintln!("skipping flip-flop report_power: no sta executable; set OPENSTA_BIN");
-        return;
-    };
-    let dir = std::env::temp_dir().join(format!("chronos-flop-power-{}", std::process::id()));
+    }
+    found
+}
+
+/// Link one instance `u1` of `cell`, its pins `inputs` and `outputs` on
+/// ports of their own, against the library `text` in OpenSTA, clock `CK` at
+/// 2 ns and 8 ps, and report its sequential internal and switching power in
+/// watts under the given activities. Any error or warning fails.
+fn opensta_power(
+    executable: &std::ffi::OsStr,
+    text: &str,
+    cell: &str,
+    inputs: &[&str],
+    outputs: &[&str],
+    activity: &str,
+) -> (f64, f64) {
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "chronos-flop-power-{}-{}",
+        std::process::id(),
+        RUNS.fetch_add(1, Ordering::Relaxed)
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let liberty = dir.join("flops.lib");
     let verilog = dir.join("top.v");
     let tcl = dir.join("power.tcl");
     std::fs::write(&liberty, text).unwrap();
+    let ports: Vec<_> = inputs
+        .iter()
+        .chain(outputs)
+        .map(|p| p.to_lowercase())
+        .collect();
+    let connections: Vec<_> = inputs
+        .iter()
+        .chain(outputs)
+        .map(|p| format!(".{p}({})", p.to_lowercase()))
+        .collect();
+    let directions: String = inputs
+        .iter()
+        .map(|p| format!("input {}; ", p.to_lowercase()))
+        .chain(
+            outputs
+                .iter()
+                .map(|p| format!("output {}; ", p.to_lowercase())),
+        )
+        .collect();
     std::fs::write(
         &verilog,
-        "module top (ck, d, q); input ck, d; output q; DFF u1 (.CK(ck), .D(d), .Q(q)); endmodule\n",
+        format!(
+            "module top ({}); {directions}{cell} u1 ({}); endmodule\n",
+            ports.join(", "),
+            connections.join(", ")
+        ),
     )
     .unwrap();
-    // Sequential internal and switching power under the given activities.
-    let report_power = |activity: &str| {
-        std::fs::write(&tcl, format!(
-            "read_liberty {{{}}}\nread_verilog {{{}}}\nlink_design top\ncreate_clock -period 2000 [get_ports ck]\nset_clock_transition 8 [get_clocks *]\nset_load 2 [get_ports q]\n{activity}\nreport_power -digits 8\n",
-            liberty.display(), verilog.display()
-        )).unwrap();
-        let output = Command::new(&executable)
-            .args(["-no_init", "-no_splash", "-exit"])
-            .arg(&tcl)
-            .output()
-            .unwrap();
-        let report = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        eprintln!("{report}");
-        assert!(output.status.success(), "{report}");
-        assert!(
-            !report.lines().any(|line| {
-                let line = line.to_ascii_lowercase();
-                line.trim_start().starts_with("error") || line.contains("[error")
-            }),
-            "{report}"
-        );
-        report
-            .lines()
-            .find_map(|line| {
-                let mut columns = line.split_whitespace();
-                (columns.next()? == "Sequential").then(|| {
-                    let internal = columns.next().unwrap().parse::<f64>().unwrap();
-                    let switching = columns.next().unwrap().parse::<f64>().unwrap();
-                    (internal, switching)
-                })
+    let loads: String = outputs
+        .iter()
+        .map(|p| format!("set_load 2 [get_ports {}]\n", p.to_lowercase()))
+        .collect();
+    let slews: String = inputs
+        .iter()
+        .filter(|p| **p != "CK")
+        .map(|p| format!("set_input_transition 8 [get_ports {}]\n", p.to_lowercase()))
+        .collect();
+    std::fs::write(&tcl, format!(
+        "read_liberty {{{}}}\nread_verilog {{{}}}\nlink_design top\ncreate_clock -period 2000 [get_ports ck]\nset_clock_transition 8 [get_clocks *]\n{slews}{loads}{activity}\nreport_power -digits 8\n",
+        liberty.display(), verilog.display()
+    )).unwrap();
+    let output = Command::new(executable)
+        .args(["-no_init", "-no_splash", "-exit"])
+        .arg(&tcl)
+        .output()
+        .unwrap();
+    let report = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    eprintln!("{report}");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(output.status.success(), "{report}");
+    assert!(
+        !report.lines().any(|line| {
+            let line = line.to_ascii_lowercase();
+            ["error", "warning"].iter().any(|kind| {
+                line.trim_start().starts_with(kind) || line.contains(&format!("[{kind}"))
             })
-            .expect("sequential internal and switching power in watts")
+        }),
+        "{report}"
+    );
+    report
+        .lines()
+        .find_map(|line| {
+            let mut columns = line.split_whitespace();
+            (columns.next()? == "Sequential").then(|| {
+                let internal = columns.next().unwrap().parse::<f64>().unwrap();
+                let switching = columns.next().unwrap().parse::<f64>().unwrap();
+                (internal, switching)
+            })
+        })
+        .expect("sequential internal and switching power in watts")
+}
+
+/// The mean energy of the rise and the fall of one group at the OpenSTA
+/// check's slew and load, in fJ.
+fn mean_energy(lib: &Library, cell: &str, pin: &str, when: &str) -> f64 {
+    let g = group(lib, cell, pin, Some(when));
+    (energy(&g.rise_power, 8.0, 2.0) + energy(&g.fall_power, 8.0, 2.0)) / 2.0
+}
+
+/// A consumer that weights the two stored-bit conditions should account
+/// for exactly one clock cycle when the output has no switching activity.
+fn check_opensta_hold_power(text: &str, lib: &Library) {
+    let Some(executable) = opensta() else {
+        return;
     };
+    let report_power =
+        |activity: &str| opensta_power(&executable, text, "DFF", &["CK", "D"], &["Q"], activity);
     let (actual, switching) = report_power(
         "set_case_analysis 0 [get_ports d]\nset_power_activity -pins [get_pins u1/Q] -activity 0 -duty 0",
     );
     let (toggling, _) = report_power(
         "set_power_activity -pins [get_pins u1/D] -activity 1 -duty 0.5\nset_power_activity -pins [get_pins u1/Q] -activity 1 -duty 0.5",
     );
-    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(switching, 0.0, "a held output has no switching power");
 
     // OpenSTA may infer the held bit or weight both states. Either way its
@@ -2375,15 +2466,231 @@ fn check_opensta_hold_power(text: &str, lib: &Library) {
         "reported {actual} W, one hold cycle must be between {low} and {high} W"
     );
     // A Q that toggles every cycle adds one output edge per cycle, rise and
-    // fall in turn, to the clock's mean over both stored bits.
+    // fall in turn, to the clock's mean over both stored bits, and a D that
+    // toggles adds one data edge: the mean of its four groups, each at the
+    // probability of its clock level and stored bit.
     let q = group(lib, "DFF", "Q", None);
     let capture = (energy(&q.rise_power, 8.0, 2.0) + energy(&q.fall_power, 8.0, 2.0)) / 2.0;
-    let expected = (low + high) / 2.0 + capture * 1e-15 / 2e-9;
+    let data: f64 = ["!CK&!IQ", "!CK&IQ", "CK&!IQ", "CK&IQ"]
+        .iter()
+        .map(|when| mean_energy(lib, "DFF", "D", when) / 4.0)
+        .sum();
+    let expected = (low + high) / 2.0 + (capture + data) * 1e-15 / 2e-9;
     eprintln!("OpenSTA toggling DFF: {toggling:.8e} W; tables {expected:.8e} W");
     assert!(
         (toggling - expected).abs() <= 0.02 * expected,
         "reported {toggling} W for a toggling Q, the tables give {expected} W"
     );
+}
+
+/// The first reset flip-flop of the reset fixtures on its own.
+const CLEAR_ONLY: &str = r#"
+library (clear_only) {
+  time_unit : "1ps"; capacitive_load_unit (1, ff); voltage_unit : "1V";
+  current_unit : "1mA"; pulling_resistance_unit (1, kohm); leakage_power_unit : "1nW";
+  cell (DFFRN) {
+    ff (IQ, IQN) { clocked_on : "CK"; next_state : "D"; clear : "RN'"; }
+    pin (CK) { direction : input; }
+    pin (D) { direction : input; }
+    pin (RN) { direction : input; }
+    pin (Q) { direction : output; function : "IQ"; }
+  }
+}"#;
+
+// The restored tables and the raw supply integral of one waveform may differ
+// by this fraction of the integral.
+const WAVEFORM_TOLERANCE: f64 = 0.005;
+
+/// One `DFFRN` storing low with CK resting low and RN released, then: D
+/// rises and falls, RN asserts and releases, D rises, CK captures it and CK
+/// returns. Every edge takes `ramp_ps` and is followed by its own rest. The
+/// deck integrates the supply from the first of those edges to the end.
+fn input_edge_deck(ramp_ps: f64, load_ff: f64, rests: &[f64; 7]) -> (String, f64) {
+    // Initialize with a capture of the low data and leave it to settle.
+    let mut ck = vec![(0.0, 0.0)];
+    for (at, from, to) in [(100.0, 0.0, 1.2), (1100.0, 1.2, 0.0)] {
+        ck.extend([(at, from), (at + ramp_ps, to)]);
+    }
+    // Sources 0 and 1 are D and RN.
+    let mut sources = [vec![(0.0, 0.0)], vec![(0.0, 1.2)]];
+    let start = 4000.0;
+    let mut at = start;
+    let edges = [
+        (0, 0.0, 1.2),
+        (0, 1.2, 0.0),
+        (1, 1.2, 0.0),
+        (1, 0.0, 1.2),
+        (0, 0.0, 1.2),
+    ];
+    for ((source, from, to), rest) in edges.into_iter().zip(rests) {
+        sources[source].extend([(at, from), (at + ramp_ps, to)]);
+        at += ramp_ps + rest;
+    }
+    let [d, rn] = sources;
+    for ((from, to), rest) in [(0.0, 1.2), (1.2, 0.0)].into_iter().zip(&rests[5..]) {
+        ck.extend([(at, from), (at + ramp_ps, to)]);
+        at += ramp_ps + rest;
+    }
+    let pwl = |points: &[(f64, f64)]| {
+        points
+            .iter()
+            .map(|(at, v)| format!("{at}p {v}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let step = simulator().step_ps.min(ramp_ps / 100.0);
+    let deck = format!(
+        "\
+* hand-written input edges and one capture: {ramp_ps} ps ramps, {load_ff} fF
+.include models.sp
+.include flops_reset.sp
+.temp 25
+.options reltol=1e-5
+Vdd v 0 1.2
+Vck ck 0 PWL({})
+Vd d 0 PWL({})
+Vrn rn 0 PWL({})
+X ck d rn q v 0 DFFRN
+Cload q 0 {load_ff}f
+.meas tran supply INTEG i(Vdd) FROM={start}p TO={at}p
+.meas tran before FIND v(q) AT={start}p
+.meas tran after FIND v(q) AT={}p
+.tran {step}p {at}p 0 {step}p
+.end
+",
+        pwl(&ck),
+        pwl(&d),
+        pwl(&rn),
+        at - step,
+    );
+    (deck, at - start)
+}
+
+#[test]
+fn input_edges_and_a_capture_match_an_independent_supply_integral() {
+    if !common::ngspice::installed("flip-flop characterization") {
+        return;
+    }
+    let recorded = PowerRecorded {
+        backend: Ngspice {
+            source: RESET_SOURCE,
+            ..simulator()
+        },
+        decks: RefCell::default(),
+        resting: RefCell::default(),
+    };
+    let text = characterize_with_report(CLEAR_ONLY, &SWEEP, &recorded)
+        .unwrap()
+        .0;
+    let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
+    let volts = SWEEP.corner.voltage;
+    // The leakage of a state of the cell from the library, in watts.
+    let watts = |ck: bool, d: bool, rn: bool, iq: bool| {
+        let selected: Vec<_> = lib
+            .cell("DFFRN")
+            .unwrap()
+            .leakage_power
+            .iter()
+            .filter(|g| {
+                Expr::parse(g.when.as_deref().unwrap())
+                    .unwrap()
+                    .eval(&|name: &str| {
+                        Some(match name {
+                            "CK" => ck,
+                            "D" => d,
+                            "RN" => rn,
+                            "IQ" => iq,
+                            other => panic!("unexpected {other}"),
+                        })
+                    })
+            })
+            .map(|g| g.value)
+            .collect();
+        assert_eq!(selected.len(), 1);
+        selected[0]
+    };
+    for &slew in SWEEP.slews_ps {
+        for &load in SWEEP.loads_ff {
+            let table = |pin: &str, when: Option<&str>, edge: Transition| {
+                let g = group(&lib, "DFFRN", pin, when);
+                let table = if edge == Rise {
+                    &g.rise_power
+                } else {
+                    &g.fall_power
+                };
+                energy(table, slew, load)
+            };
+            let data = |edge| table("D", Some("!CK&RN&!IQ"), edge);
+            let clear = |edge| table("RN", Some("!CK&!D&!IQ"), edge);
+            let tables = [
+                data(Rise),
+                data(Fall),
+                clear(Fall),
+                clear(Rise),
+                data(Rise),
+                table("CK", Some("RN&!IQ"), Rise) + table("Q", None, Rise),
+                table("CK", Some("RN&IQ"), Fall),
+            ];
+            // The rests of the characterization: a settled margin and the
+            // backend's settling time after an input edge, and what the
+            // capture and hold decks left after the clock edges.
+            let input_rest = POWER_SETTLED_PS + simulator().settle_ps;
+            let capture = recorded.deck("DFFRN", "Q", Deck::Step, false, slew, load);
+            let hold = recorded.deck("DFFRN", "Q", Deck::Hold, true, slew, load);
+            let mut rests = [input_rest; 7];
+            rests[5] = capture.rest_ps[1];
+            rests[6] = hold.rest_ps[0];
+            // CK, D, RN and IQ in the rest after each edge.
+            let states = [
+                (false, true, true, false),
+                (false, false, true, false),
+                (false, false, false, false),
+                (false, false, true, false),
+                (false, true, true, false),
+                (true, true, true, true),
+                (false, true, true, true),
+            ];
+            let leakage: f64 = states
+                .iter()
+                .zip(rests)
+                .map(|(&(ck, d, rn, iq), rest)| 1000.0 * watts(ck, d, rn, iq) * rest)
+                .sum();
+            let restored = tables.iter().sum::<f64>() + leakage + load * volts * volts;
+
+            let (deck, window_ps) = input_edge_deck(ramp(slew), load, &rests);
+            let log = common::ngspice::run(&deck);
+            let read = |name: &str| {
+                log.lines()
+                    .find_map(|line| {
+                        let (key, value) = line.split_once('=')?;
+                        (key.trim() == name).then(|| {
+                            let value = value.split_whitespace().next().unwrap();
+                            value.parse::<f64>().unwrap()
+                        })
+                    })
+                    .unwrap_or_else(|| panic!("no {name} in {log}"))
+            };
+            assert!(read("before").abs() < 0.06, "Q starts low");
+            assert!((read("after") - volts).abs() < 0.06, "Q captured high");
+            // The supply current is negative while the source delivers.
+            let integral = -read("supply") * 1e15 * volts;
+            eprintln!(
+                "DFFRN input edges and capture at {slew} ps and {load} fF over {window_ps} ps: \
+                 restored tables {restored:.4} fJ, supply integral {integral:.4} fJ, difference \
+                 {:+.4} fJ; D {:.4}/{:.4}, RN {:.4}/{:.4} fJ rise/fall",
+                restored - integral,
+                data(Rise),
+                data(Fall),
+                clear(Rise),
+                clear(Fall),
+            );
+            assert!(
+                (restored - integral).abs() <= WAVEFORM_TOLERANCE * integral.abs(),
+                "tables {restored} vs integral {integral} fJ"
+            );
+        }
+    }
+    check_opensta_input_power(&text, &lib);
 }
 
 #[test]
@@ -2600,4 +2907,98 @@ Eq q g ck g 1
             );
         }
     }
+}
+
+/// OpenSTA reads the data and clear groups of `DFFRN` and counts each as
+/// its transition density times the sum over the groups of the probability
+/// of the `when` times the mean of the rise and fall energies.
+fn check_opensta_input_power(text: &str, lib: &Library) {
+    let Some(executable) = opensta() else {
+        return;
+    };
+    let power = |d: [f64; 2], rn: [f64; 2]| {
+        let activity = format!(
+            "set_power_activity -pins [get_pins u1/D] -activity {} -duty {}\n\
+             set_power_activity -pins [get_pins u1/RN] -activity {} -duty {}\n\
+             set_power_activity -pins [get_pins u1/Q] -activity 0 -duty 0",
+            d[0], d[1], rn[0], rn[1]
+        );
+        opensta_power(
+            &executable,
+            text,
+            "DFFRN",
+            &["CK", "D", "RN"],
+            &["Q"],
+            &activity,
+        )
+        .0
+    };
+    let watts = |fj: f64| fj * 1e-15 / 2e-9;
+    let close = |found: f64, expected: f64, what: &str| {
+        eprintln!("OpenSTA DFFRN {what} edges: {found:.8e} W; tables {expected:.8e} W");
+        assert!(
+            (found - expected).abs() <= 0.02 * expected.abs(),
+            "{what}: {found} vs {expected} W"
+        );
+    };
+    // One D transition per clock with RN released. The clock is high half
+    // the time and OpenSTA gives the stored bit the data's probability,
+    // here one half: each released D group has a quarter.
+    let data: f64 = ["!CK&RN&!IQ", "!CK&RN&IQ", "CK&RN&!IQ", "CK&RN&IQ"]
+        .iter()
+        .map(|when| mean_energy(lib, "DFFRN", "D", when) / 4.0)
+        .sum();
+    close(
+        power([1.0, 0.5], [0.0, 1.0]) - power([0.0, 0.5], [0.0, 1.0]),
+        watts(data),
+        "data",
+    );
+    // One RN transition per clock with D low, which makes OpenSTA hold the
+    // stored bit low: the two such groups share the clock's time.
+    let clear: f64 = ["!CK&!D&!IQ", "CK&!D&!IQ"]
+        .iter()
+        .map(|when| mean_energy(lib, "DFFRN", "RN", when) / 2.0)
+        .sum();
+    close(
+        power([0.0, 0.0], [1.0, 0.5]) - power([0.0, 0.0], [0.0, 0.5]),
+        watts(clear),
+        "clear",
+    );
+}
+
+#[test]
+fn an_input_edge_that_moves_an_output_is_a_measurement_error() {
+    if !common::ngspice::installed("flip-flop characterization") {
+        return;
+    }
+    let lib = Library::from_ast(&parse(RESET_SKELETON).unwrap()).unwrap();
+    let cell = lib.cell("DFFRN").unwrap();
+    // Asserting the clear while the cell stores high switches Q.
+    let toggle = Toggle {
+        from: Rest {
+            clock: "CK",
+            clock_edge: Rise,
+            data: "D",
+            clock_high: false,
+            data_high: true,
+            state_high: true,
+            clock_ramp_ps: 10.0,
+            data_ramp_ps: 10.0,
+            resets: vec![("RN", true)],
+        },
+        pin: "RN",
+        ramps_ps: [10.0; 2],
+        settle_ps: POWER_SETTLED_PS,
+        load_ff: 2.0,
+    };
+    let err = Ngspice {
+        source: RESET_SOURCE,
+        ..simulator()
+    }
+    .toggle(cell, SWEEP.corner, &[toggle])
+    .unwrap_err();
+    assert!(
+        matches!(&err, Error::Measurement(m) if m.contains("did not hold")),
+        "{err:?}"
+    );
 }

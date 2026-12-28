@@ -12,7 +12,7 @@ use chronos::sta::Transition::{self, Fall, Rise};
 use chronos_char::search;
 use chronos_char::{
     characterize, characterize_with_report, Capture, Check, Corner, Error, Limits, Measurement,
-    Outcome, Rest, SetupHold, Simulator, Stimulus, Sweep,
+    Outcome, Rest, SetupHold, Simulator, Stimulus, Sweep, Toggle, Toggled,
 };
 use std::cell::{Cell as Count, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -110,6 +110,16 @@ fn amperes(clock_high: bool, data_high: bool, state_high: bool) -> f64 {
 const HOLD: [f64; 2] = [5.0, 8.0];
 const RETURN: [f64; 2] = [7.0, 18.0];
 const CAPTURE: [f64; 2] = [4.0, 5.0];
+// The energy of a data edge, in fJ, by the levels before it, its ramp and
+// the load on the outputs, so that a table read at the wrong condition,
+// edge or grid point shows.
+fn data_energy(clock: bool, data: bool, state: bool, ramp_ps: f64, load_ff: f64) -> f64 {
+    1.0 + f64::from(u8::from(clock))
+        + 2.0 * f64::from(u8::from(data))
+        + 4.0 * f64::from(u8::from(state))
+        + ramp_ps / 1000.0
+        + load_ff / 64.0
+}
 // The rests the stand-in reports after the two clock edges, in ps.
 const REST_PS: [f64; 2] = [400.0, 300.0];
 
@@ -271,6 +281,37 @@ impl Simulator for Fake {
                 assert!(r.resets.is_empty());
                 assert!(r.clock_ramp_ps > 0.0 && r.data_ramp_ps > 0.0, "{r:?}");
                 amperes(r.clock_high, r.data_high, r.state_high)
+            })
+            .collect())
+    }
+
+    fn toggle(
+        &self,
+        _: &Cell,
+        corner: Corner,
+        toggles: &[Toggle<'_>],
+    ) -> Result<Vec<Toggled>, Error> {
+        let volts = corner.voltage;
+        Ok(toggles
+            .iter()
+            .map(|t| {
+                let r = &t.from;
+                assert_eq!(t.pin, "D");
+                // The data starts at the stored bit and moves away first.
+                assert_eq!(r.data_high, r.state_high);
+                assert!(t.settle_ps >= 2000.0, "{t:?}");
+                let supply = |i: usize, data: bool| {
+                    let energy =
+                        data_energy(r.clock_high, data, r.state_high, t.ramps_ps[i], t.load_ff);
+                    // The data moves to the other level and back.
+                    let after = !data;
+                    let leak = amperes(r.clock_high, after, r.state_high);
+                    (energy + 1000.0 * volts * leak * REST_PS[i]) / volts
+                };
+                Toggled {
+                    supply_fc: [supply(0, r.data_high), supply(1, !r.data_high)],
+                    rest_ps: REST_PS,
+                }
             })
             .collect())
     }
@@ -1093,6 +1134,57 @@ fn clock_and_output_power_groups_follow_the_energies_and_split_each_edge_once() 
                 HOLD[q] + CAPTURE[q] + RETURN[1 - q],
                 "{cell}: a cycle capturing onto the stored bit {q}"
             );
+        }
+    }
+}
+
+#[test]
+fn data_power_groups_select_one_measured_value_per_holding_edge() {
+    let text = characterize(LIB, &SWEEP, &Fake::new()).unwrap();
+    let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
+    for cell in ["DFF", "DFFN"] {
+        let data = groups(&lib, cell, "D");
+        assert_eq!(data.len(), 4, "{cell}");
+        for ck in [false, true] {
+            for iq in [false, true] {
+                let selected: Vec<_> = data
+                    .iter()
+                    .filter(|(when, _)| {
+                        Expr::parse(when.unwrap())
+                            .unwrap()
+                            .eval(&|name: &str| match name {
+                                "CK" => Some(ck),
+                                "IQ" => Some(iq),
+                                other => panic!("unexpected variable {other}"),
+                            })
+                    })
+                    .collect();
+                assert_eq!(selected.len(), 1, "{cell} CK={ck} IQ={iq}");
+                let group = selected[0].1;
+                assert_eq!(group.related_pin.as_deref(), Some("D"));
+                for edge in [Rise, Fall] {
+                    let table = if edge == Rise {
+                        &group.rise_power
+                    } else {
+                        &group.fall_power
+                    };
+                    let expected: Vec<_> = SWEEP
+                        .slews_ps
+                        .iter()
+                        .flat_map(|&slew| {
+                            SWEEP.loads_ff.iter().map(move |&load| {
+                                data_energy(ck, edge == Fall, iq, ramp(slew, edge), load)
+                            })
+                        })
+                        .collect();
+                    for (found, expected) in power_table(table).iter().zip(&expected) {
+                        assert!(
+                            (found - expected).abs() < 1e-9,
+                            "{cell} CK={ck} IQ={iq} {edge}: {found} vs {expected}"
+                        );
+                    }
+                }
+            }
         }
     }
 }
