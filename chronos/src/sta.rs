@@ -191,18 +191,31 @@
 //!
 //! An endpoint is an output port with an [`OutputConstraint`] or a path
 //! delay bound, or a pin with a setup, hold, recovery or removal check.
-//! For clocks of one period, setup and recovery use the first capture edge
-//! strictly after the active launch edge. Hold and removal compare the capture
-//! with the first launch at or after it. These edge pairs depend on waveform
-//! phase, before network latency, and every edge keeps the place in the cycle
-//! the waveform gives it: a clock of waveform `{50 90}` rises at 50 ps and
-//! falls at 90 ps of every period, so a path launched by a `{0 40}` clock is
-//! captured at 50 ps, not at the time zero of its own clock. A physical
-//! capture uses the clock arrival at the related pin under the opposite
-//! analysis. I/O delays count from the rising edge of their clock with
-//! its reference latency. An explicit input
-//! arrival without a named clock uses cycle zero for hold and cycle one
-//! for setup at the endpoint.
+//! A check pairs the edge the path counts from, the launch edge, with an
+//! edge of the capture clock. The two clocks need not share a period: over
+//! their common period, the least time in which both repeat, setup and
+//! recovery pair each launch edge with the first capture edge strictly
+//! after it and keep the pair the closest, and hold and removal pair each
+//! capture edge with the first launch edge at or after it and keep the pair
+//! the closest. So a 60 ps clock launching into a 100 ps clock is captured
+//! 20 ps after its edge at 180 ps, and holds against the edge at 0 ps, as
+//! OpenSTA does; a clock of one period captures on the first edge after the
+//! launch and holds on the edge of the capture's own cycle, as before.
+//! The common period spans at most 1000 cycles of either clock; two clocks
+//! with none within that, say of 1 ps and of π ps, are a
+//! [`StaError::NoCommonPeriod`] naming the path, never a guess; waveforms so
+//! far out that an `f64` cannot tell their edges apart are a
+//! [`StaError::UnresolvedEdges`]. The edge
+//! pairs depend on waveform phase, before network latency, and every edge
+//! keeps the place in the cycle the waveform gives it: a clock of waveform
+//! `{50 90}` rises at 50 ps and falls at 90 ps of every period, so a path
+//! launched by a `{0 40}` clock is captured at 50 ps, not at the time zero
+//! of its own clock. A physical capture uses the clock arrival at the
+//! related pin under the opposite analysis. I/O delays count from the rising
+//! edge of their clock with its reference latency, whatever the period of
+//! that clock beside the one at the other end of the path. An explicit
+//! input arrival without a named clock uses cycle zero for hold and cycle
+//! one for setup at the endpoint.
 //! The [`Adjustment`]s turn the capture time into the required time: the
 //! external delay, a setup time and a recovery time come off it, a hold time
 //! and a removal time add to it, and a check between two registers is given
@@ -348,6 +361,14 @@
 //! that latch, not from the launch further back: its arrival times count
 //! from the opening edge the data left on, and a reported path shifts the
 //! pins before each latch by the whole periods that puts between them.
+//!
+//! A latch is timed within one period. The data at its pin must count from
+//! a clock of the period of the one that enables the latch, or from no
+//! clock: data from a clock of another period, at the data pin or on its
+//! way through, is a [`StaError::LatchClockPeriod`], which names the latch
+//! and the two clocks. What the data waits for and what it borrows are
+//! counted in the cycles of one waveform, and two waveforms of two periods
+//! have no such cycles.
 //!
 //! A chain of latches is swept once. A loop of latches has no order to
 //! sweep once, as a loop of flip-flops has none either, since the data a
@@ -540,8 +561,11 @@
 //!
 //! * A false path is not timed. The worst arrival at a pin can lie on a false
 //!   path, so a vertex keeps the arrivals of the paths that have matched
-//!   different sets of selectors apart. Different launch phases also need
-//!   separate arrivals to select the correct capture cycle. Per phase the
+//!   different sets of selectors apart. Different launch edges also need
+//!   separate arrivals to select the correct capture edge: a data arrival
+//!   keeps the edge its path counts from, the period of its clock included,
+//!   so data launched by clocks that share a phase but not a period never
+//!   merges where they reconverge. Per launch edge the
 //!   number of states is at most the product over the exceptions of their
 //!   numbers of `-through` stages plus two for each distinct launch event.
 //!   [Clock reconvergence pessimism](#clock-reconvergence-pessimism) can
@@ -559,10 +583,15 @@
 //!   The limit refuses the netlist and drops no arrival: no path is left
 //!   out without the error.
 //! * A multicycle path shifts the selected capture edge. A setup multiplier
-//!   of N adds N − 1 periods to both the setup and hold capture edges. A hold
-//!   multiplier of M subtracts M periods from the hold capture edge. A command
+//!   of N adds N − 1 cycles to both the setup and hold capture edges. A hold
+//!   multiplier of M subtracts M cycles from the hold capture edge. A command
 //!   naming neither `-setup` nor `-hold` acts as `-setup` (Synopsys,
 //!   *Timing Constraints and Optimization User Guide*, `set_multicycle_path`).
+//!   Between clocks of two periods the cycles are those of the capture clock
+//!   under `-end` and of the launch clock under `-start`, for a setup
+//!   multiplier, and those of the launch clock for a hold multiplier unless
+//!   `-end` is stated, as OpenSTA 3.1.0 counts them; a moved edge is then
+//!   not always an edge of the capture clock, and the report states its time.
 //! * A recovery check takes what a setup check takes and a removal check what
 //!   a hold check takes: `-setup` moves the first and `-hold` the second.
 //! * A false path wins over a delay bound, which wins over a multicycle
@@ -623,6 +652,7 @@ use crate::spef::{combine_slews_ps, PiModel, Spef};
 
 mod ceff;
 mod clock_paths;
+mod edges;
 mod exceptions;
 mod from_sdc;
 mod limits;
@@ -637,6 +667,7 @@ pub use parasitics::{AnnotationError, WireModel};
 use slew::SlewScale;
 
 use clock_paths::ClockUses;
+use edges::{paired_edges, unclocked_edges, ClockEdge, PairError, MAX_COMMON_CYCLES};
 use exceptions::{Capture, Origin, Requirement, Tag};
 
 /// Analyzes the timing of `netlist` under `constraints`.
@@ -2155,6 +2186,32 @@ impl fmt::Display for Transition {
     }
 }
 
+/// The error of a check at `pin` whose two clocks pair no edges.
+fn pair_error(
+    error: PairError,
+    pin: String,
+    launch: ClockEdge,
+    capture_name: &str,
+    capture: ClockEdge,
+) -> StaError {
+    let name = capture_name.to_owned();
+    match error {
+        PairError::NoCommonPeriod => StaError::NoCommonPeriod {
+            pin,
+            launch_period: launch.period,
+            capture: name,
+            capture_period: capture.period,
+            limit: MAX_COMMON_CYCLES,
+        },
+        PairError::Unresolved => StaError::UnresolvedEdges {
+            pin,
+            launch_phase: launch.phase,
+            capture: name,
+            capture_phase: capture.phase,
+        },
+    }
+}
+
 /// The edges in the order the analysis visits them. Among candidates that
 /// bring the same arrival the one visited last is kept, so a rising edge wins
 /// over a falling one.
@@ -2249,6 +2306,47 @@ pub enum StaError {
     NonPositivePeriod {
         /// The name of the clock.
         clock: String,
+    },
+    /// A path counts from an edge of a clock whose period has no common
+    /// period with that of its capture clock within the limit: the edges
+    /// the check pairs cannot be found, and the analysis refuses to guess.
+    NoCommonPeriod {
+        /// The endpoint of the path, as a port or `instance.pin`.
+        pin: String,
+        /// The period in ps of the clock the path counts from.
+        launch_period: f64,
+        /// The clock that captures the path.
+        capture: String,
+        /// The period in ps of the capture clock.
+        capture_period: f64,
+        /// The most cycles of either clock a common period may span.
+        limit: usize,
+    },
+    /// The waveforms of a launch and a capture clock are so far from zero,
+    /// or from each other, that their adjacent edges cannot be told apart.
+    UnresolvedEdges {
+        /// The pin the check is at.
+        pin: String,
+        /// The time of the launch edge in ps.
+        launch_phase: f64,
+        /// The name of the capture clock.
+        capture: String,
+        /// The time of the capture edge in ps.
+        capture_phase: f64,
+    },
+    /// Data that counts from an edge of a clock reaches a latch enabled by
+    /// a clock of another period. A latch is timed within one period: its
+    /// data waits for the opening edge of the cycle it arrives in, and
+    /// borrows from the time since that edge.
+    LatchClockPeriod {
+        /// The data pin of the latch, as `instance.pin`.
+        pin: String,
+        /// The period in ps of the clock the data counts from.
+        launch_period: f64,
+        /// The clock that enables the latch.
+        enable: String,
+        /// The period in ps of that clock.
+        enable_period: f64,
     },
     /// A number of the constraints is NaN or infinite.
     NonFinite {
@@ -2449,6 +2547,34 @@ impl fmt::Display for StaError {
             Self::NonPositivePeriod { clock } => {
                 write!(f, "the period of clock {clock:?} is not positive")
             }
+            Self::NoCommonPeriod {
+                pin,
+                launch_period,
+                capture,
+                capture_period,
+                limit,
+            } => write!(
+                f,
+                "the path to {pin:?} counts from a clock of period {launch_period} ps and is captured by clock {capture:?} of period {capture_period} ps, which have no common period within {limit} cycles of either"
+            ),
+            Self::UnresolvedEdges {
+                pin,
+                launch_phase,
+                capture,
+                capture_phase,
+            } => write!(
+                f,
+                "the path to {pin:?} counts from an edge at {launch_phase} ps and is captured by clock {capture:?} with an edge at {capture_phase} ps: their adjacent edges cannot be told apart"
+            ),
+            Self::LatchClockPeriod {
+                pin,
+                launch_period,
+                enable,
+                enable_period,
+            } => write!(
+                f,
+                "the path to {pin:?} counts from a clock of period {launch_period} ps and crosses a latch enabled by clock {enable:?} of period {enable_period} ps: a latch is timed within one period"
+            ),
             Self::NonFinite { what } => write!(f, "{what} is not a finite number"),
             Self::NegativeCapacitance { what, value } => write!(f, "{what} is negative ({value} fF)"),
             Self::ConflictingWireLoads {
@@ -2584,8 +2710,11 @@ struct LaunchEvent {
     latch_borrow: Option<f64>,
 }
 
-/// Clock network waveforms keep their source edge through inversion. Data
-/// paths retain the launch event when the reconvergence credit can differ.
+/// Clock network waveforms keep their source edge through inversion and
+/// reconvergence. A data arrival carries the selectors matched since its
+/// own start, the clock edge its path counts from, which the endpoint
+/// requirements pair with a capture edge, and the launch event when the
+/// reconvergence credit can differ.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ArrivalTag {
     Clock {
@@ -2595,7 +2724,9 @@ enum ArrivalTag {
     Data {
         origin: DataOrigin,
         selectors: Tag,
-        phase: Option<f64>,
+        /// The edge the path counts from: `None` for an explicit arrival
+        /// that names no clock.
+        counts_from: Option<ClockEdge>,
         /// The origin selected for macro characterization.
         selected: bool,
         launch: Option<LaunchEvent>,
@@ -2825,6 +2956,33 @@ struct CaptureEdge<'a, 'lib> {
     clock: Option<(Arrival, Launch<'a>, Transition)>,
     window: Option<LatchWindow>,
     slew: f64,
+}
+
+/// The clock edge a path is captured by, as [`Analyzer::times`] pairs it
+/// with the edge the path counts from.
+#[derive(Debug, Clone, Copy)]
+struct CaptureClock<'a> {
+    /// The time in ps the capture counts from at the clock pin: the arrival
+    /// of the edge there under the opposite analysis, or the place of the
+    /// edge in the waveform alone where a path delay bound is the
+    /// requirement.
+    time: f64,
+    /// The name of the clock.
+    name: &'a str,
+    /// The clock.
+    clock: &'a Clock,
+    /// The edge of the clock's waveform captured on.
+    edge: Transition,
+}
+
+impl CaptureClock<'_> {
+    /// The edge of the waveform, as a [`ClockEdge`] with its period.
+    fn waveform(&self) -> ClockEdge {
+        ClockEdge::new(
+            self.clock.edge(self.edge).unwrap_or_default(),
+            self.clock.period,
+        )
+    }
 }
 
 /// The adjustments that turn the capture time of a path into its required
@@ -3646,8 +3804,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         Ok(values)
     }
 
-    /// Checks that every clock has an edge and that every number of the
-    /// constraints is finite.
+    /// Checks that every clock has a positive period and an edge and that
+    /// every number of the constraints is finite.
     fn check_numbers(&self) -> Result<(), StaError> {
         for (name, clock) in &self.constraints.clocks {
             if finite(clock.period, &format!("period of clock {name:?}"))? <= 0.0 {
@@ -4119,7 +4277,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                             offer(ArrivalTag::Data {
                                 origin: DataOrigin::ClockPort,
                                 selectors: self.exceptions.at_start(self.netlist, v.0, &origin),
-                                phase: waveform.clock.edge(edge),
+                                counts_from: waveform
+                                    .clock
+                                    .edge(edge)
+                                    .map(|phase| ClockEdge::new(phase, waveform.clock.period)),
                                 selected: false,
                                 launch: None,
                             })?;
@@ -4131,12 +4292,18 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                             continue;
                         }
                         let origin = Origin::input(terminal, clock, edge);
-                        let phase = clock
+                        // An input delay counts from the rising edge of
+                        // its clock, wherever the waveform puts it.
+                        let counts_from = clock
                             .and_then(|name| self.constraints.clocks.get(name))
-                            .and_then(|clock| clock.edge(Transition::Rise));
+                            .and_then(|clock| {
+                                clock
+                                    .edge(Transition::Rise)
+                                    .map(|phase| ClockEdge::new(phase, clock.period))
+                            });
                         offer(ArrivalTag::Data {
                             selectors: self.exceptions.at_start(self.netlist, v.0, &origin),
-                            phase,
+                            counts_from,
                             origin: if *reference == InputReference::PathDelayOnly {
                                 DataOrigin::BoundOnly
                             } else {
@@ -4215,7 +4382,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 arrivals[v.0].starts_unclocked_register = true;
                 let tag = ArrivalTag::Data {
                     selectors: 0,
-                    phase: None,
+                    counts_from: None,
                     origin: DataOrigin::BoundOnly,
                     selected: false,
                     launch: None,
@@ -4436,7 +4603,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             let origin = Origin::register(clock_pin, from, clock);
             ArrivalTag::Data {
                 selectors: self.exceptions.at_start(self.netlist, edge.from.0, &origin),
-                phase: self.phase(source_tag),
+                counts_from: self.launch_edge(source_tag),
                 origin: if clock.is_none() && self.has_delay_bounds {
                     DataOrigin::BoundOnly
                 } else {
@@ -4487,6 +4654,12 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// behind the latch then counts from that opening edge, so the arrival
     /// it states is the launch less the whole periods between the opening
     /// edge of the clock's first cycle and the one the data left on.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StaError::LatchClockPeriod`] where the data counts from
+    /// a clock of another period than the one that enables the latch: a
+    /// latch is timed within one period.
     fn latch_crossing(
         &self,
         latch: LatchPins,
@@ -4506,13 +4679,27 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             return Ok([None, None]);
         };
         let at_enable = &arrivals[latch.enable.0];
-        let Some((launch, opening)) = at_enable.opening_clock(latch.opens, analysis) else {
+        let Some((enabling, opening)) = at_enable.opening_clock(latch.opens, analysis) else {
             return Ok([None, None]);
         };
-        let Some(closing) = at_enable.clock_from(launch, latch.opens.opposite(), analysis) else {
+        let Some(closing) = at_enable.clock_from(enabling, latch.opens.opposite(), analysis) else {
             return Ok([None, None]);
         };
-        let period = self.launches[launch].clock.period;
+        let enable = &self.launches[enabling];
+        let period = enable.clock.period;
+        if let Some(data) = self
+            .launch_edge(source.tag)
+            .filter(|data| data.period != period)
+        {
+            return Err(StaError::LatchClockPeriod {
+                pin: self
+                    .netlist
+                    .report_name(self.graph.vertices[latch.data.0].terminal),
+                launch_period: data.period,
+                enable: enable.name.to_owned(),
+                enable_period: period,
+            });
+        }
         let width = (closing.time - opening.time).rem_euclid(period);
         // The opening edge whose open time holds the arrival, or the next
         // one where the latch is shut: the first whose closing edge, an open
@@ -4522,14 +4709,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let (delay, slew) = self.physical_timing(e, source.slew, to)?;
         // The latch is a new timing start. A transparent D-to-Q setup path
         // starts at the data arrival, which has no outgoing clock path.
-        let phase = self.phase(opening.tag);
+        let counts_from = self.launch_edge(opening.tag);
         let rebase = cycles * period;
         let step = |launch, delay| Step {
             tag: ArrivalTag::Data {
                 origin,
                 selectors,
                 selected,
-                phase,
+                counts_from,
                 launch,
             },
             slew,
@@ -4579,18 +4766,48 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     }
 
     /// The closing edge a setup check at a latch captures on, in the frame of
-    /// a path launched at `launch`: the first closing edge after the launch
-    /// phase, as [`Analyzer::times`] counts it for a check.
-    fn latch_capture(&self, closing: &Arrival, launch: Option<f64>) -> f64 {
-        let period = self.period_of(closing.tag);
-        let later =
-            launch.is_some_and(|launch| self.phase(closing.tag).unwrap_or_default() > launch);
-        closing.time + if later { 0.0 } else { period }
-    }
-
-    fn period_of(&self, tag: ArrivalTag) -> f64 {
-        tag.clock()
-            .map_or(0.0, |(launch, _)| self.launches[launch].clock.period)
+    /// a path that counts from the launch edge `launch`: the capture edge
+    /// [`Analyzer::times`] pairs with it for the clock that enables the
+    /// latch, and the closing edge of its first cycle where the path counts
+    /// from no clock.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StaError::NoCommonPeriod`] where the two periods have no
+    /// common period within the limit; the sweep refuses a latch between
+    /// clocks of two periods before, so this guards the pairing alone.
+    fn latch_capture(
+        &self,
+        latch: LatchPins,
+        closing: &Arrival,
+        launch: Option<ClockEdge>,
+    ) -> Result<f64, StaError> {
+        let Some((enable, _)) = closing.tag.clock() else {
+            return Ok(closing.time);
+        };
+        let enable = &self.launches[enable];
+        let closing_edge = ClockEdge::new(
+            self.phase(closing.tag).unwrap_or_default(),
+            enable.clock.period,
+        );
+        let capture_cycles = match launch {
+            Some(launch) => {
+                paired_edges(launch, closing_edge, Analysis::Max)
+                    .map_err(|error| {
+                        pair_error(
+                            error,
+                            self.netlist
+                                .report_name(self.graph.vertices[latch.data.0].terminal),
+                            launch,
+                            enable.name,
+                            closing_edge,
+                        )
+                    })?
+                    .1
+            }
+            None => unclocked_edges(Analysis::Max).1,
+        };
+        Ok(closing.time + capture_cycles * enable.clock.period)
     }
 
     /// What the path `data` borrows from each latch it goes through, in the
@@ -4636,7 +4853,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 continue;
             };
             let setup = self.setup_time(latch, via.from, &closing, &source)?;
-            let capture_time = self.latch_capture(&closing, self.phase(source.tag));
+            let capture_time = self.latch_capture(latch, &closing, self.launch_edge(source.tag))?;
             let (borrowed, limit) = window.borrow(source.time, capture_time, setup);
             borrows.push(LatchBorrow {
                 pin: self
@@ -4839,16 +5056,27 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         .flatten()
     }
 
-    /// Time of the active source edge in the waveform, if the path has one.
-    fn phase(&self, tag: ArrivalTag) -> Option<f64> {
+    /// The clock edge a path that reaches a pin in the state `tag` counts
+    /// from: the source edge of a clock waveform, or the launch of a data
+    /// path; `None` where the path counts from no clock.
+    fn launch_edge(&self, tag: ArrivalTag) -> Option<ClockEdge> {
         match tag {
             ArrivalTag::Clock {
                 launch,
                 source_edge,
-                ..
-            } => self.launches[launch].clock.edge(source_edge),
-            ArrivalTag::Data { phase, .. } => phase,
+            } => {
+                let clock = self.launches[launch].clock;
+                clock
+                    .edge(source_edge)
+                    .map(|phase| ClockEdge::new(phase, clock.period))
+            }
+            ArrivalTag::Data { counts_from, .. } => counts_from,
         }
+    }
+
+    /// Time of the launch edge in the waveform, if the path has one.
+    fn phase(&self, tag: ArrivalTag) -> Option<f64> {
+        self.launch_edge(tag).map(|edge| edge.phase)
     }
 
     /// The delay table, or with `transition` the transition table, of `arc`
@@ -5019,7 +5247,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     worst = Some((data, times));
                 }
             },
-        );
+        )?;
         let Some((data, times)) = worst else {
             return Ok(None);
         };
@@ -5031,6 +5259,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// The arrival and the required time of every timed path to the output
     /// `endpoint` under `analysis`: for each arrival at the port that no
     /// exception takes away, captured as [`output_path`] captures it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Analyzer::times`].
     fn output_times(
         &self,
         endpoint: &Endpoint<'_>,
@@ -5038,10 +5270,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         analysis: Analysis,
         seen: &mut [bool],
         mut visit: impl FnMut(ArrivalTag, Transition, Arrival, Times),
-    ) {
+    ) -> Result<(), StaError> {
         let terminal = self.graph.vertices[endpoint.vertex.0].terminal;
-        let clock = output.map(|(constraint, clock)| (constraint.clock.as_str(), clock));
-        let capture_clock = clock.map(|(name, _)| Capture::new(name, Transition::Rise));
+        let capture_clock =
+            output.map(|(constraint, _)| Capture::new(constraint.clock.as_str(), Transition::Rise));
         let output_delay = output.map_or(0.0, |(constraint, _)| match analysis {
             Analysis::Min => constraint.delay_min,
             Analysis::Max => constraint.delay_max,
@@ -5050,12 +5282,16 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         // clock reaches it, read under the opposite analysis as any capture
         // is. The clock's own uncertainty applies; one stated on its source
         // port is for the checks it captures.
-        let reference = clock.map(|(_, clock)| clock);
-        let capture = reference.map(|clock| {
+        let reference = output.map(|(constraint, clock)| {
             let reference = PathReference::io(Some(clock), analysis.opposite(), 0.0);
-            (reference.time(), reference.edge)
+            CaptureClock {
+                time: reference.time(),
+                name: constraint.clock.as_str(),
+                clock,
+                edge: Transition::Rise,
+            }
         });
-        let uncertainty = reference.and_then(|clock| clock.uncertainty.adjustment(analysis));
+        let uncertainty = output.and_then(|(_, clock)| clock.uncertainty.adjustment(analysis));
         for &(tag, slots) in &self.arrivals[analysis.index()][endpoint.vertex.0].states {
             for edge in EDGES {
                 let Some(arrival) = slots[edge.index()] else {
@@ -5069,26 +5305,30 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 // A path delay bound at a port is the requirement itself:
                 // no latency of the output's reference moves it.
                 let capture = match requirement {
-                    Requirement::Delay(_) => capture.map(|(_, phase)| (phase, phase)),
-                    Requirement::CycleOffset(_) => capture,
+                    Requirement::Delay(_) => reference.map(|mut capture| {
+                        capture.time = capture.waveform().phase;
+                        capture
+                    }),
+                    Requirement::CycleOffset(_) => reference,
                 };
                 // An output delay has no clock network to share with a
                 // launch: nothing is given back.
                 let times = self.times(
                     analysis,
+                    &endpoint.pin,
                     arrival,
                     capture,
-                    clock.map(|(name, clock)| (name, clock.period)),
                     requirement,
                     Terms {
                         uncertainty,
                         reconvergence: 0.0,
                         check: Adjustment::OutputDelay(output_delay),
                     },
-                );
+                )?;
                 visit(tag, edge, arrival, times);
             }
         }
+        Ok(())
     }
 
     /// What the exceptions do to the path that ends at `terminal` with the
@@ -5303,29 +5543,45 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     else {
                         continue;
                     };
-                    let clock = capture
-                        .clock
-                        .map(|(_, launch, _)| (launch.name, launch.clock.period));
+                    let capture_clock =
+                        capture.clock.map(|(at, launch, source_edge)| CaptureClock {
+                            time: at.time,
+                            name: launch.name,
+                            clock: launch.clock,
+                            edge: source_edge,
+                        });
+                    // The data pin of a latch is timed within the period of
+                    // the clock that enables it, as the way through it is.
+                    if let (Some(launch), Some(enable)) = (
+                        self.launch_edge(data.tag),
+                        capture.window.and(capture_clock),
+                    ) {
+                        if launch.period != enable.clock.period {
+                            return Err(StaError::LatchClockPeriod {
+                                pin: endpoint.pin.clone(),
+                                launch_period: launch.period,
+                                enable: enable.name.to_owned(),
+                                enable_period: enable.clock.period,
+                            });
+                        }
+                    }
                     // The capturing clock pays its uncertainty, or the one
                     // stated on its source port.
                     let uncertainty = capture
                         .clock
                         .and_then(|(_, launch, _)| launch.uncertainty.adjustment(analysis));
-                    let capture_time = capture
-                        .clock
-                        .map(|(at, _, _)| (at.time, self.phase(at.tag).unwrap_or_default()));
                     let mut times = self.times(
                         analysis,
+                        &endpoint.pin,
                         data,
-                        capture_time,
-                        clock,
+                        capture_clock,
                         requirement,
                         Terms {
                             uncertainty,
                             reconvergence: self.reconvergence(launch.as_ref(), &capture, analysis),
                             check: check_adjustment(capture.check.timing_type, value),
                         },
-                    );
+                    )?;
                     times.borrow = capture
                         .window
                         .map(|window| window.borrow(data.time, times.capture, value));
@@ -5336,42 +5592,81 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         Ok(())
     }
 
-    /// When the path that reaches its endpoint with the arrival `data`
-    /// arrives and is required there under `analysis`: against the time and
-    /// the waveform phase of its capture, when it has one, the clock's name
-    /// and period, its [`Requirement`] and its [`Terms`]. The pins of the
-    /// path are reported with the shifts that put them on the cycle of its
-    /// capture edge.
+    /// When the path that reaches its endpoint `pin` with the arrival `data`
+    /// arrives and is required there under `analysis`: against the edge of
+    /// the capture clock [`paired_edges`] pairs with the edge the path
+    /// counts from, when it has one, and its [`Requirement`] and its
+    /// [`Terms`]. The pins of the path are reported with the shifts that
+    /// put them on the cycle of its capture edge.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StaError::NoCommonPeriod`] where the launch and the
+    /// capture clock have no common period within the limit.
     fn times(
         &self,
         analysis: Analysis,
+        pin: &str,
         data: Arrival,
-        capture: Option<(f64, f64)>,
-        clock: Option<(&str, f64)>,
+        capture: Option<CaptureClock<'_>>,
         requirement: Requirement,
         Terms {
             uncertainty,
             reconvergence,
             check,
         }: Terms,
-    ) -> Times {
-        let (clock_time, capture_phase) = capture.unwrap_or_default();
-        let period = clock.map_or(0.0, |(_, period)| period);
-        let launch_phase = self.phase(data.tag);
+    ) -> Result<Times, StaError> {
+        let launch = self.launch_edge(data.tag);
+        let (clock_time, capture_phase, period) = capture
+            .map(|capture| (capture.time, capture.waveform().phase, capture.clock.period))
+            .unwrap_or_default();
+        let launch_period = launch.map_or(period, |launch| launch.period);
         let mut adjustments = Vec::new();
         let (data_shift, capture, capture_shift) = match requirement {
             Requirement::CycleOffset(offset) => {
-                // Setup uses the first capture edge after launch. Hold checks
-                // the preceding capture against the next launch that could
-                // disturb it. Keep both traces on the selected waveform edges.
-                let capture_later = launch_phase.is_some_and(|launch| capture_phase > launch);
-                let (data_shift, capture_cycle) = match (analysis, capture_later) {
-                    (Analysis::Max, false) => (0.0, 1),
-                    (Analysis::Min, true) => (period, 0),
-                    _ => (0.0, 0),
+                // The edges module pairs the launch edge with the closest
+                // capture edge after it for setup, and the capture edge with
+                // the closest launch edge at or after it for hold, over the
+                // common period of the two clocks. The pins of the path are
+                // reported on the cycles of that pair.
+                let (launch_cycles, capture_cycles) = match (capture, launch) {
+                    (Some(capture), Some(launch)) => {
+                        paired_edges(launch, capture.waveform(), analysis).map_err(|error| {
+                            pair_error(
+                                error,
+                                pin.to_owned(),
+                                launch,
+                                capture.name,
+                                capture.waveform(),
+                            )
+                        })?
+                    }
+                    // An explicit arrival that names no clock.
+                    _ => unclocked_edges(analysis),
                 };
-                let shift = (capture_cycle + offset) as f64 * period;
-                (data_shift, clock_time + shift, shift)
+                // A multicycle path counts its setup cycles, which move the
+                // hold check too, in one clock and its hold cycles in
+                // another: the exceptions module says which.
+                let setup = f64::from(offset.setup)
+                    * if offset.setup_start {
+                        launch_period
+                    } else {
+                        period
+                    };
+                let multicycle = match analysis {
+                    Analysis::Max => setup,
+                    Analysis::Min => {
+                        setup
+                            - f64::from(offset.hold)
+                                * if offset.hold_end {
+                                    period
+                                } else {
+                                    launch_period
+                                }
+                    }
+                };
+                let shift = capture_cycles * period + multicycle;
+                (launch_cycles * launch_period, clock_time + shift, shift)
             }
             Requirement::Delay(bound) => {
                 // Remove waveform phase on both sides, keeping latency.
@@ -5381,7 +5676,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     Analysis::Min => Adjustment::MinDelay(bound),
                 });
                 (
-                    -launch_phase.unwrap_or_default(),
+                    -launch.map_or(0.0, |launch| launch.phase),
                     clock_time - capture_phase,
                     bound - capture_phase,
                 )
@@ -5404,7 +5699,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 .iter()
                 .map(|adjustment| adjustment.signed())
                 .sum::<f64>();
-        Times {
+        Ok(Times {
             arrival,
             required,
             capture,
@@ -5412,7 +5707,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             capture_shift,
             adjustments,
             borrow: None,
-        }
+        })
     }
 
     /// The pins of the clock network from the clock's source port to `pin`,
@@ -5578,7 +5873,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     analysis,
                     &mut seen,
                     |tag, edge, _, times| keep(tag, edge, &times),
-                ),
+                )?,
                 End::Checks => {
                     self.check_times(endpoint, analysis, &mut seen, |tag, edge, _, _, times| {
                         keep(tag, edge, &times)
@@ -6078,6 +6373,7 @@ mod tests {
     use crate::liberty::{parse as parse_library, Library};
     use crate::netlist::{link, parse};
     use crate::sdc;
+    use crate::sdc::{Checks, Exception, MulticyclePath};
     use crate::test_ngspice::{ngspice_on_path, no_ngspice};
 
     type R<T> = Result<T, Box<dyn std::error::Error>>;
@@ -11762,6 +12058,659 @@ mod tests {
             analyze(&netlist, &constrained(&[], &["b"])),
             Err(StaError::Graph(GraphError::Loop { .. }))
         ));
+        Ok(())
+    }
+
+    /// The constraints of the tests of clocks of two periods: a clock of
+    /// `period` and `waveform` for each `(name, period, waveform, source)`,
+    /// on the port `source` or virtual where that is `None`. A clock port
+    /// launches with a 20 ps transition; `din` arrives 10 ps after the rising
+    /// edge of the clock `input` with a 10 ps transition; `dout`, where
+    /// `output` names a clock, is checked against it with 1 ps and 5 ps of
+    /// external delay and drives 3 fF.
+    fn clocks(
+        specs: &[(&str, f64, &[f64], Option<&str>)],
+        input: &str,
+        output: Option<&str>,
+    ) -> TimingConstraints {
+        let port = |arrival: f64, reference: InputReference| InputConstraint {
+            arrival_min: arrival,
+            arrival_max: arrival,
+            transition_rise: 20.0,
+            transition_fall: 20.0,
+            reference,
+        };
+        TimingConstraints {
+            clocks: specs
+                .iter()
+                .map(|&(name, period, waveform, source)| {
+                    (
+                        name.to_owned(),
+                        Clock {
+                            period,
+                            waveform: waveform.to_vec(),
+                            propagation: ClockPropagation::Ideal,
+                            sources: source.into_iter().map(str::to_owned).collect(),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect(),
+            inputs: specs
+                .iter()
+                .filter_map(|&(_, _, _, source)| {
+                    source.map(|source| (source.to_owned(), port(0.0, InputReference::Unclocked)))
+                })
+                .chain([(
+                    "din".to_owned(),
+                    InputConstraint {
+                        transition_rise: 10.0,
+                        transition_fall: 10.0,
+                        ..port(10.0, InputReference::clock(input))
+                    },
+                )])
+                .collect(),
+            outputs: output
+                .map(|clock| {
+                    [(
+                        "dout".to_owned(),
+                        OutputConstraint {
+                            clock: clock.to_owned(),
+                            delay_min: 1.0,
+                            delay_max: 5.0,
+                            pin_load: 3.0,
+                        },
+                    )]
+                    .into()
+                })
+                .unwrap_or_default(),
+            wire_caps: BTreeMap::new(),
+            exceptions: Vec::new(),
+        }
+    }
+
+    /// `din` into `f1` on `fast`; `f1` into `s1` on `slow`; `s1` into `f2`
+    /// on `fast` and into `m1` on `mid`, which drives `dout`: the ratios
+    /// 1:2, 2:1 and 2:3, an input delay from a virtual clock and an output
+    /// delay against one.
+    const THREE_PERIODS: &str = "module top (fast, slow, mid, din, dout);\n  input fast, slow, mid, din;\n  output dout;\n  wire q1, q2, q3;\n  DFF f1 (.CK(fast), .D(din), .Q(q1));\n  DFF s1 (.CK(slow), .D(q1), .Q(q2));\n  DFF f2 (.CK(fast), .D(q2), .Q(q3));\n  DFF m1 (.CK(mid), .D(q2), .Q(dout));\nendmodule\n";
+
+    /// `fast` is 50 ps of `{0 25}`, `slow` 100 ps of `{20 70}` and `mid`
+    /// 150 ps of `{50 125}`; `vin` and `vout` are virtual clocks of 70 ps.
+    /// `din` counts from `vin` and `dout` is checked against `vout`.
+    fn three_periods() -> TimingConstraints {
+        clocks(
+            &[
+                ("fast", 50.0, &[0.0, 25.0], Some("fast")),
+                ("slow", 100.0, &[20.0, 70.0], Some("slow")),
+                ("mid", 150.0, &[50.0, 125.0], Some("mid")),
+                ("vin", 70.0, &[0.0, 35.0], None),
+                ("vout", 70.0, &[0.0, 35.0], None),
+            ],
+            "vin",
+            Some("vout"),
+        )
+    }
+
+    fn rising() -> String {
+        flipflop("DFF", "rising_edge", "setup_rising", "hold_rising", "c")
+    }
+
+    #[test]
+    fn checks_between_clocks_of_two_periods_pair_the_closest_edges() -> R<()> {
+        let library = library_with(CONSTRAINT_TEMPLATES, &rising())?;
+        let timing = analyze(&design(THREE_PERIODS, &library)?, &three_periods())?;
+        assert_eq!(
+            summary(&timing),
+            [
+                ("dout", Analysis::Min),
+                ("dout", Analysis::Max),
+                ("f1/D", Analysis::Min),
+                ("f1/D", Analysis::Max),
+                ("f2/D", Analysis::Min),
+                ("f2/D", Analysis::Max),
+                ("m1/D", Analysis::Min),
+                ("m1/D", Analysis::Max),
+                ("s1/D", Analysis::Min),
+                ("s1/D", Analysis::Max),
+            ]
+        );
+        // A clock-to-Q delay of 28 ps to a rising and 21 ps to a falling
+        // output, with a 14 ps transition, makes the setup time 13.5 ps and
+        // the hold time 5.4 ps for a rising and 4.4 ps for a falling data
+        // edge; `din`, at 10 ps with a 10 ps transition, needs 12.5 ps of
+        // setup and 5.0 ps of hold.
+        //
+        // `vin` (70 ps) into `fast` `{0 25}`, over 350 ps: of the launch
+        // edges at 0, 70, 140, 210 and 280, the one at 140 is the closest to
+        // the capture edge after it, at 150, 10 ps; the capture edge at 0 is
+        // on a launch edge, which is the hold pair.
+        check(path(&timing, "f1/D", Analysis::Max), 150.0, 137.5, -12.5);
+        check(path(&timing, "f1/D", Analysis::Min), 10.0, 5.0, 5.0);
+
+        // 1:2, `fast` into `slow`, over 100 ps: the launch at 0 is 20 ps
+        // before the capture at 20, closer than the launch at 50 is to the
+        // capture at 120. The hold pair is the launch at 50 against the
+        // capture at 20, and the launch network is reported on that cycle.
+        let setup = path(&timing, "s1/D", Analysis::Max);
+        check(setup, 28.0, 6.5, -21.5);
+        assert_eq!(capture(setup), [("slow", 20.0), ("s1/CK", 20.0)]);
+        let hold = path(&timing, "s1/D", Analysis::Min);
+        check(hold, 71.0, 24.4, 46.6);
+        assert_eq!(pins(hold), ["fast", "f1/CK", "f1/Q", "s1/D"]);
+        assert_eq!(hold.points[0].arrival, 50.0);
+        assert_eq!(capture(hold), [("slow", 20.0), ("s1/CK", 20.0)]);
+
+        // 2:1, `slow` into `fast`: the launch at 20 is 30 ps before the
+        // capture at 50; the hold pair is the launch at 20 against the
+        // capture at 0.
+        let setup = path(&timing, "f2/D", Analysis::Max);
+        check(setup, 48.0, 36.5, -11.5);
+        assert_eq!(capture(setup), [("fast", 50.0), ("f2/CK", 50.0)]);
+        let hold = path(&timing, "f2/D", Analysis::Min);
+        check(hold, 41.0, 4.4, 36.6);
+        assert_eq!(capture(hold), [("fast", 0.0), ("f2/CK", 0.0)]);
+
+        // 2:3, `slow` into `mid` `{50 125}`, over 300 ps: the launch at 20
+        // is 30 ps before the capture at 50. For hold the launch at 220 is
+        // 20 ps after the capture at 200: the launch network and the data
+        // are reported two periods of `slow` on, the capture network one
+        // period of `mid` on. The falling edge of `s1/Q` is the earlier one.
+        let setup = path(&timing, "m1/D", Analysis::Max);
+        check(setup, 48.0, 36.5, -11.5);
+        assert_eq!(capture(setup), [("mid", 50.0), ("m1/CK", 50.0)]);
+        let hold = path(&timing, "m1/D", Analysis::Min);
+        check(hold, 241.0, 204.4, 36.6);
+        assert_eq!(pins(hold), ["slow", "s1/CK", "s1/Q", "m1/D"]);
+        assert_eq!(
+            (
+                hold.points[0].arrival,
+                hold.points[1].arrival,
+                hold.points[2].arrival
+            ),
+            (220.0, 220.0, 241.0)
+        );
+        assert_eq!(capture(hold), [("mid", 200.0), ("m1/CK", 200.0)]);
+
+        // `mid` into the virtual `vout` (70 ps), over 1050 ps: the launch at
+        // 200 is 10 ps before the capture at 210, closer than the launch at
+        // 1250 is to the capture at 1260. The capture edge at 350 is on a
+        // launch edge, the hold pair; the early output delay comes off it.
+        check(path(&timing, "dout", Analysis::Max), 228.0, 205.0, -23.0);
+        check(path(&timing, "dout", Analysis::Min), 371.0, 349.0, 22.0);
+        check_pin_slacks(&timing, path(&timing, "f1/D", Analysis::Max), "din");
+        check_pin_slacks(&timing, path(&timing, "s1/D", Analysis::Max), "f1/CK");
+        check_pin_slacks(&timing, path(&timing, "m1/D", Analysis::Min), "s1/CK");
+        check_pin_slacks(&timing, path(&timing, "dout", Analysis::Min), "m1/CK");
+        Ok(())
+    }
+
+    #[test]
+    fn data_launched_by_clocks_of_one_phase_and_two_periods_stays_apart() -> R<()> {
+        // `fast` (50 ps) and `slow` (100 ps) share the waveform `{0 50}`, so
+        // their launch edges have the same phase. The register `f` on `fast`
+        // and the register `m` on `slow` take `din`; `m` goes through a
+        // buffer, so its arrival at `s/D` is the later one of the two, and
+        // `j` joins both for `s` on `slow`. The buffer takes 25.6 ps from
+        // `m`, and `j` takes 25.6 ps from `f` and 25.12 ps from the buffer.
+        let join = cell(
+            "JOIN",
+            &format!(
+                "{}{}",
+                input_pin("A", "capacitance : 2.0;"),
+                input_pin("B", "capacitance : 2.0;")
+            ),
+            &[("A", "positive_unate"), ("B", "positive_unate")],
+        );
+        let buffer = cell(
+            "BUF",
+            &input_pin("A", "capacitance : 2.0;"),
+            &[("A", "positive_unate")],
+        );
+        let library = library_with(CONSTRAINT_TEMPLATES, &(rising() + &join + &buffer))?;
+        let netlist = design(
+            "module top (fast, slow, din);\n  input fast, slow, din;\n  wire q1, q2, q3, n, b;\n  DFF f (.CK(fast), .D(din), .Q(q1));\n  DFF m (.CK(slow), .D(din), .Q(q2));\n  BUF ub (.A(q2), .ZN(b));\n  JOIN j (.A(q1), .B(b), .ZN(n));\n  DFF s (.CK(slow), .D(n), .Q(q3));\nendmodule\n",
+            &library,
+        )?;
+        let constraints = clocks(
+            &[
+                ("fast", 50.0, &[0.0, 50.0], Some("fast")),
+                ("slow", 100.0, &[0.0, 50.0], Some("slow")),
+            ],
+            "fast",
+            None,
+        );
+        let timing = analyze(&netlist, &constraints)?;
+        // The path from `f` is launched at 0 or at 50; the capture edge of
+        // `slow` at 100 is 50 ps after the launch at 50, the closest pair,
+        // where the path from `m` has a whole period. So the path from `f`
+        // is reported on the launch at 50, and it is the worst of the two
+        // under either analysis: 86.8 − 103.6 under `Max`, where the path
+        // from `m` has 8.08 to spare, and 35.944 under `Min`. Had the two
+        // merged into one arrival, the one state would have given the later
+        // arrival the cycle of one launch and reported another slack.
+        let setup = path(&timing, "s/D", Analysis::Max);
+        assert_eq!(setup.startpoint, "f");
+        assert_eq!(setup.points[0].arrival, 50.0);
+        check(setup, 103.6, 86.8, -16.8);
+        let hold = path(&timing, "s/D", Analysis::Min);
+        assert_eq!(hold.startpoint, "f");
+        check(hold, 40.2, 4.256, 35.944);
+        check_pin_slacks(&timing, setup, "f/CK");
+        Ok(())
+    }
+
+    #[test]
+    fn falling_edges_and_waveforms_away_from_zero_pair_over_the_common_period() -> R<()> {
+        // `din` into `rl` and `fl` on `fast` `{0 25}`: `rl` launches on the
+        // rising edge at 0 and 50, `fl` on the falling one at 25 and 75. `rl`
+        // drives `fc`, which captures on the falling edge of `slow` `{20 70}`,
+        // at 70; `fl` drives `rc`, which captures on its rising edge, at 20,
+        // and `fc2`, on its falling edge.
+        let falling = flipflop("DFFF", "falling_edge", "setup_falling", "hold_falling", "c");
+        let library = library_with(CONSTRAINT_TEMPLATES, &(rising() + &falling))?;
+        let netlist = design(
+            "module top (fast, slow, din);\n  input fast, slow, din;\n  wire q1, q2, q3, q4, q5;\n  DFF rl (.CK(fast), .D(din), .Q(q1));\n  DFFF fl (.CK(fast), .D(din), .Q(q2));\n  DFFF fc (.CK(slow), .D(q1), .Q(q3));\n  DFF rc (.CK(slow), .D(q2), .Q(q4));\n  DFFF fc2 (.CK(slow), .D(q2), .Q(q5));\nendmodule\n",
+            &library,
+        )?;
+        let constraints = clocks(
+            &[
+                ("fast", 50.0, &[0.0, 25.0], Some("fast")),
+                ("slow", 100.0, &[20.0, 70.0], Some("slow")),
+            ],
+            "fast",
+            None,
+        );
+        let timing = analyze(&netlist, &constraints)?;
+        assert_eq!(
+            summary(&timing),
+            [
+                ("fc/D", Analysis::Min),
+                ("fc/D", Analysis::Max),
+                ("fc2/D", Analysis::Min),
+                ("fc2/D", Analysis::Max),
+                ("fl/D", Analysis::Min),
+                ("fl/D", Analysis::Max),
+                ("rc/D", Analysis::Min),
+                ("rc/D", Analysis::Max),
+                ("rl/D", Analysis::Min),
+                ("rl/D", Analysis::Max),
+            ]
+        );
+        // Rising into falling: the launch at 50 is 20 ps before the capture
+        // at 70, closer than the launch at 100 is to the capture at 170; for
+        // hold the launch at 100 is 30 ps after the capture at 70.
+        let setup = path(&timing, "fc/D", Analysis::Max);
+        check(setup, 78.0, 56.5, -21.5);
+        assert_eq!(capture(setup), [("slow", 70.0), ("fc/CK", 70.0)]);
+        assert_eq!(setup.capture_points[1].transition, Transition::Fall);
+        let hold = path(&timing, "fc/D", Analysis::Min);
+        check(hold, 121.0, 74.4, 46.6);
+        assert_eq!(hold.points[1].arrival, 100.0);
+        // Falling into falling: the launch at 25 is 45 ps before the capture
+        // at 70, closer than the launch at 75 is to the capture at 170.
+        check(path(&timing, "fc2/D", Analysis::Max), 53.0, 56.5, 3.5);
+        check(path(&timing, "fc2/D", Analysis::Min), 96.0, 74.4, 21.6);
+        // Falling into rising: the launch at 75 is 45 ps before the capture
+        // at 120; for hold the launch at 25 is 5 ps after the capture at 20.
+        let setup = path(&timing, "rc/D", Analysis::Max);
+        check(setup, 103.0, 106.5, 3.5);
+        assert_eq!(capture(setup), [("slow", 120.0), ("rc/CK", 120.0)]);
+        check(path(&timing, "rc/D", Analysis::Min), 46.0, 24.4, 21.6);
+        // `din` counts from the rising edge of `fast`: into `rl` as into any
+        // rising register, and into `fl` against its falling edge at 25,
+        // which the launch at 50 first disturbs.
+        check(path(&timing, "rl/D", Analysis::Max), 10.0, 37.5, 27.5);
+        check(path(&timing, "rl/D", Analysis::Min), 10.0, 5.0, 5.0);
+        check(path(&timing, "fl/D", Analysis::Max), 10.0, 12.5, 2.5);
+        check(path(&timing, "fl/D", Analysis::Min), 60.0, 30.0, 30.0);
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_and_removal_follow_setup_and_hold_between_two_periods() -> R<()> {
+        let library = library_with(CONSTRAINT_TEMPLATES, &reset_flipflop("rising", "c"))?;
+        let netlist = design(
+            "module top (fast, slow, din);\n  input fast, slow, din;\n  wire q1, q2;\n  DFF f1 (.CK(fast), .D(din), .Q(q1));\n  DFF s1 (.CK(slow), .D(din), .RN(q1), .Q(q2));\nendmodule\n",
+            &library,
+        )?;
+        let constraints = clocks(
+            &[
+                ("fast", 50.0, &[0.0, 25.0], Some("fast")),
+                ("slow", 100.0, &[20.0, 70.0], Some("slow")),
+            ],
+            "fast",
+            None,
+        );
+        let timing = analyze(&netlist, &constraints)?;
+        // The reset of `s1` is launched at 0 and 50 and recovered on the
+        // edge at 20: the rising edge of `q1` needs 9 + 0.2 * 14 + 0.05 * 20
+        // = 12.8 ps of recovery, and its falling edge, at 71 on the launch
+        // at 50, 4 + 0.1 * 14 + 0.05 * 20 = 6.4 ps of removal before the
+        // edge at 20.
+        let recovery = path(&timing, "s1/RN", Analysis::Max);
+        check(recovery, 28.0, 7.2, -20.8);
+        assert_eq!(capture(recovery), [("slow", 20.0), ("s1/CK", 20.0)]);
+        let removal = path(&timing, "s1/RN", Analysis::Min);
+        check(removal, 71.0, 26.4, 44.6);
+        check_pin_slacks(&timing, removal, "f1/CK");
+        Ok(())
+    }
+
+    /// The two registers `f` on `fast` and `s` on `slow`, `f` into `s`.
+    const TWO_REGISTERS: &str = "module top (fast, slow, din, dout);\n  input fast, slow, din;\n  output dout;\n  wire q;\n  DFF f (.CK(fast), .D(din), .Q(q));\n  DFF s (.CK(slow), .D(q), .Q(dout));\nendmodule\n";
+
+    #[test]
+    fn long_periods_keep_a_capture_shortly_after_the_launch() -> R<()> {
+        let library = library_with(CONSTRAINT_TEMPLATES, &rising())?;
+        let netlist = design(TWO_REGISTERS, &library)?;
+        let slack = |launch: f64, capture: f64, analysis: Analysis| -> R<f64> {
+            let constraints = clocks(
+                &[
+                    ("fast", launch, &[0.0, launch / 2.0], Some("fast")),
+                    ("slow", capture, &[1.0, capture / 2.0], Some("slow")),
+                ],
+                "fast",
+                None,
+            );
+            let timing = analyze(&netlist, &constraints)?;
+            Ok(path(&timing, "s/D", analysis).slack)
+        };
+        // 1000 cycles of the first are 999 of the second, and the launch at 0
+        // is captured at 1 ps: the setup slack is that of one long period.
+        let (launch, capture) = (1_998_000.0, 2_000_000.0);
+        near(
+            slack(launch, capture, Analysis::Max)?,
+            slack(launch, launch, Analysis::Max)?,
+        );
+        // One picosecond more on each and they no longer repeat in time.
+        assert!(matches!(
+            slack(1_998_001.0, 2_000_001.0, Analysis::Max),
+            Err(error) if error.to_string().contains("common period")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_waveform_too_far_from_zero_to_resolve_its_edges_is_refused() -> R<()> {
+        let library = library_with(CONSTRAINT_TEMPLATES, &rising())?;
+        let netlist = design(TWO_REGISTERS, &library)?;
+        let far = 1e17;
+        let constraints = clocks(
+            &[
+                ("fast", 100.0, &[0.0, 50.0], Some("fast")),
+                ("slow", 100.0, &[far, far + 48.0], Some("slow")),
+            ],
+            "fast",
+            None,
+        );
+        assert!(matches!(
+            analyze(&netlist, &constraints),
+            Err(StaError::UnresolvedEdges { pin, capture, .. })
+                if pin == "s/D" && capture == "slow"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_multiplier_of_zero_built_by_hand_is_refused() -> R<()> {
+        let library = library_with(CONSTRAINT_TEMPLATES, &rising())?;
+        let netlist = design(TWO_REGISTERS, &library)?;
+        for checks in [Checks::Setup, Checks::Hold, Checks::Both] {
+            let mut constraints = clocks(
+                &[
+                    ("fast", 100.0, &[0.0, 50.0], Some("fast")),
+                    ("slow", 100.0, &[0.0, 50.0], Some("slow")),
+                ],
+                "fast",
+                None,
+            );
+            constraints
+                .exceptions
+                .push(Exception::MulticyclePath(MulticyclePath {
+                    path: crate::sdc::Path {
+                        from: None,
+                        through: Vec::new(),
+                        to: None,
+                    },
+                    checks,
+                    edge: None,
+                    reference: None,
+                    multiplier: 0,
+                }));
+            assert_eq!(
+                analyze(&netlist, &constraints),
+                Err(StaError::UnsupportedException {
+                    command: "set_multicycle_path",
+                    what: "a multiplier of 0".to_owned(),
+                })
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_unclocked_input_borrows_the_same_at_a_latch_and_through_it() -> R<()> {
+        let library = library_with(
+            CONSTRAINT_TEMPLATES,
+            &(latch("LATH", Transition::Rise) + &buffer("G20", 20.0)),
+        )?;
+        let netlist = design(&chain("G20", "G20"), &library)?;
+        let mut constraints = two_phase(0.0);
+        let input = constraints.inputs.get_mut("d").expect("the input d");
+        (input.arrival_min, input.arrival_max) = (110.0, 110.0);
+        input.reference = InputReference::Unclocked;
+        let timing = analyze(&netlist, &constraints)?;
+
+        // `l1` closes at 140 ps in the cycle that captures an unclocked path.
+        let at_l1 = path(&timing, "l1/D", Analysis::Max);
+        assert_eq!(borrows(at_l1), [("l1/D", (10.0, 40.0))]);
+        let at_l2 = path(&timing, "l2/D", Analysis::Max);
+        assert_eq!(borrows(at_l2)[0], ("l1/D", (10.0, 40.0)));
+        Ok(())
+    }
+
+    #[test]
+    fn clocks_with_no_common_period_within_the_limit_are_refused() -> R<()> {
+        let library = library_with(CONSTRAINT_TEMPLATES, &rising())?;
+        let netlist = design(
+            "module top (fast, slow, din, dout);\n  input fast, slow, din;\n  output dout;\n  wire q;\n  DFF f (.CK(fast), .D(din), .Q(q));\n  DFF s (.CK(slow), .D(q), .Q(dout));\nendmodule\n",
+            &library,
+        )?;
+        let two = |launch: f64, capture: f64| {
+            clocks(
+                &[
+                    ("fast", launch, &[0.0, launch / 2.0], Some("fast")),
+                    ("slow", capture, &[0.0, capture / 2.0], Some("slow")),
+                ],
+                "fast",
+                None,
+            )
+        };
+        let pi = std::f64::consts::PI;
+        for (launch, capture) in [
+            // Not commensurate, and commensurate only beyond the limit.
+            (10.0, 10.0 * pi),
+            (10.0, 30.0001),
+            (1.0, 1001.0),
+            (1001.0, 1.0),
+        ] {
+            assert_eq!(
+                analyze(&netlist, &two(launch, capture)),
+                Err(StaError::NoCommonPeriod {
+                    pin: "s/D".to_owned(),
+                    launch_period: launch,
+                    capture: "slow".to_owned(),
+                    capture_period: capture,
+                    limit: MAX_COMMON_CYCLES,
+                }),
+                "{launch} into {capture}"
+            );
+        }
+        // An output against a virtual clock with no common period is refused
+        // the same way, naming the port.
+        let mut output = two(10.0, 10.0);
+        output.clocks.insert(
+            "vout".to_owned(),
+            Clock {
+                period: 10.0 * pi,
+                ..Clock::default()
+            },
+        );
+        output.outputs.insert(
+            "dout".to_owned(),
+            OutputConstraint {
+                clock: "vout".to_owned(),
+                delay_min: 1.0,
+                delay_max: 5.0,
+                pin_load: 3.0,
+            },
+        );
+        assert_eq!(
+            analyze(&netlist, &output),
+            Err(StaError::NoCommonPeriod {
+                pin: "dout".to_owned(),
+                launch_period: 10.0,
+                capture: "vout".to_owned(),
+                capture_period: 10.0 * pi,
+                limit: MAX_COMMON_CYCLES,
+            })
+        );
+        // At the limit itself the clocks are timed: 1 ps into 1000 ps has a
+        // common period of 1000 cycles of the first, and the launch at 999
+        // is captured by the edge at 1000, 1 ps later; the launch at 0 is on
+        // the capture edge at 0.
+        let timing = analyze(&netlist, &two(1.0, 1000.0))?;
+        check(path(&timing, "s/D", Analysis::Max), 1027.0, 986.5, -40.5);
+        check(path(&timing, "s/D", Analysis::Min), 21.0, 4.4, 16.6);
+        Ok(())
+    }
+
+    #[test]
+    fn a_clock_whose_period_is_not_positive_is_refused() -> R<()> {
+        let library = library_with(CONSTRAINT_TEMPLATES, &rising())?;
+        let netlist = design(THREE_PERIODS, &library)?;
+        for period in [0.0, -5.0] {
+            let mut constraints = three_periods();
+            constraints.clocks.get_mut("slow").unwrap().period = period;
+            assert_eq!(
+                analyze(&netlist, &constraints),
+                Err(StaError::NonPositivePeriod {
+                    clock: "slow".to_owned()
+                })
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_latch_between_clocks_of_two_periods_is_refused() -> R<()> {
+        // `f` on `p1` drives the data pin of `l1`, enabled by `p2`.
+        let library = library_with(
+            CONSTRAINT_TEMPLATES,
+            &(rising() + &latch("LATH", Transition::Rise)),
+        )?;
+        let netlist = design(
+            "module top (ck1, ck2, din, z);\n  input ck1, ck2, din;\n  output z;\n  wire q;\n  DFF f (.CK(ck1), .D(din), .Q(q));\n  LATH l1 (.E(ck2), .D(q), .Q(z));\nendmodule\n",
+            &library,
+        )?;
+        let constrained = |enable: f64| {
+            clocks(
+                &[
+                    ("p1", 100.0, &[0.0, 40.0], Some("ck1")),
+                    ("p2", enable, &[0.0, 20.0], Some("ck2")),
+                ],
+                "p1",
+                None,
+            )
+        };
+        assert_eq!(
+            analyze(&netlist, &constrained(50.0)),
+            Err(StaError::LatchClockPeriod {
+                pin: "l1/D".to_owned(),
+                launch_period: 100.0,
+                enable: "p2".to_owned(),
+                enable_period: 50.0,
+            })
+        );
+        // Of one period, the latch is timed.
+        let timing = analyze(&netlist, &constrained(100.0))?;
+        assert_eq!(
+            summary(&timing),
+            [
+                ("f/D", Analysis::Min),
+                ("f/D", Analysis::Max),
+                ("l1/D", Analysis::Min),
+                ("l1/D", Analysis::Max)
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_multicycle_path_between_two_periods_counts_the_cycles_of_the_clock_its_flags_name() -> R<()>
+    {
+        const PATH: &str = "-from [get_pins f1/CK] -to [get_pins s1/D]";
+        let library = library_with(CONSTRAINT_TEMPLATES, &rising())?;
+        let netlist = design(
+            "module top (fast, slow, din);\n  input fast, slow, din;\n  wire q;\n  DFF f1 (.CK(fast), .D(din), .Q(q));\n  DFF s1 (.CK(slow), .D(q), .Q(r));\nendmodule\n",
+            &library,
+        )?;
+        let constraints = clocks(
+            &[
+                ("fast", 50.0, &[0.0, 25.0], Some("fast")),
+                ("slow", 100.0, &[20.0, 70.0], Some("slow")),
+            ],
+            "fast",
+            None,
+        );
+        // The path is launched at 0 and captured at 20, and held by the
+        // launch at 50 against the capture at 20. A setup multiplier of 2
+        // moves both capture edges on by a cycle of the capture clock, 100 ps,
+        // under `-end` and under a command naming neither flag, and by a
+        // cycle of the launch clock, 50 ps, under `-start`. A hold multiplier
+        // of 1 moves the hold capture edge back by a cycle of the launch
+        // clock where neither flag is stated and under `-start`, and by a
+        // cycle of the capture clock under `-end`: as OpenSTA 3.1.0 does.
+        for (commands, setup_capture, hold_capture) in [
+            (format!("set_multicycle_path -setup 2 {PATH}"), 120.0, 120.0),
+            (format!("set_multicycle_path -setup 2 -end {PATH}"), 120.0, 120.0),
+            (format!("set_multicycle_path 2 {PATH}"), 120.0, 120.0),
+            (format!("set_multicycle_path -setup 2 -start {PATH}"), 70.0, 70.0),
+            (format!("set_multicycle_path 2 -start {PATH}"), 70.0, 70.0),
+            (format!("set_multicycle_path -hold 1 {PATH}"), 20.0, -30.0),
+            (format!("set_multicycle_path -hold 1 -start {PATH}"), 20.0, -30.0),
+            (format!("set_multicycle_path -hold 1 -end {PATH}"), 20.0, -80.0),
+            (
+                format!("set_multicycle_path -setup 2 {PATH}\nset_multicycle_path -hold 1 {PATH}"),
+                120.0,
+                70.0,
+            ),
+            (
+                format!("set_multicycle_path -setup 2 -start {PATH}\nset_multicycle_path -hold 1 -end {PATH}"),
+                70.0,
+                -30.0,
+            ),
+        ] {
+            let mut constrained = constraints.clone();
+            exceptions(&mut constrained, &netlist, &library, &commands)?;
+            let timing = analyze(&netlist, &constrained)?;
+            assert!(timing.unmatched.is_empty(), "{commands}");
+            // The setup time of the path is 13.5 ps and its hold time 4.4 ps.
+            let setup = path(&timing, "s1/D", Analysis::Max);
+            assert_eq!(setup.capture, setup_capture, "{commands}");
+            check(setup, 28.0, setup_capture - 13.5, setup_capture - 41.5);
+            let hold = path(&timing, "s1/D", Analysis::Min);
+            assert_eq!(hold.capture, hold_capture, "{commands}");
+            check(hold, 71.0, hold_capture + 4.4, 66.6 - hold_capture);
+            // The launch edges stay where they were, and the capture network
+            // is reported at the moved edge.
+            assert_eq!((setup.points[1].arrival, hold.points[1].arrival), (0.0, 50.0), "{commands}");
+            assert_eq!(capture(setup), [("slow", setup_capture), ("s1/CK", setup_capture)]);
+            assert_eq!(capture(hold), [("slow", hold_capture), ("s1/CK", hold_capture)]);
+            // The other endpoint is not on the path.
+            check(path(&timing, "f1/D", Analysis::Max), 10.0, 37.5, 27.5);
+        }
         Ok(())
     }
 }

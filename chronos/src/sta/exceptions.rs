@@ -42,8 +42,10 @@
 //! worst timed path behind it. So a vertex keeps one arrival per edge and
 //! analysis for each state of the exceptions along the path, the state being,
 //! for every exception, whether `-from` matched and how many `-through`
-//! stages have matched so far. The launch phase is also part of the state.
-//! Paths launched on different edges can have different required times.
+//! stages have matched so far. The launch edge is also part of the state,
+//! with the period of its clock: paths launched on different edges, or by
+//! clocks of different periods, have different required times, so data
+//! launched by clocks that share a phase but not a period never merges.
 //! Paths with the same state share an arrival. As the [module documentation](super)
 //! describes, the transition can come from a
 //! false path that shares the pin.
@@ -90,17 +92,24 @@
 //!
 //! # Multicycle paths
 //!
-//! A setup multiplier of N shifts the ordinary setup and hold capture edges
-//! forward by N − 1 periods. A hold multiplier of M shifts the hold capture
-//! edge back by M periods. The defaults are N = 1 and M = 0. This follows
+//! A setup multiplier of N moves the ordinary setup and hold capture edges
+//! forward by N − 1 cycles. A hold multiplier of M moves the hold capture
+//! edge back by M cycles. The defaults are N = 1 and M = 0. This follows
 //! the SDC convention for `set_multicycle_path` (Synopsys, *Timing
 //! Constraints and Optimization User Guide*).
 //! A command that names neither `-setup` nor `-hold` is a setup multiplier
 //! and moves the hold check like one; `-hold` alone leaves the setup check
-//! alone. `-start` and `-end` count the cycles of either clock, which is the
-//! same for clocks of one period, the only paths the analysis times between
-//! registers. The tests of `chronos-harness` check each of these rules
-//! against OpenSTA.
+//! alone. The cycles are those of the capture clock under `-end` and of the
+//! launch clock under `-start`; between clocks of one period that makes no
+//! difference. Between clocks of two periods OpenSTA 3.1.0 counts a setup
+//! multiplier in cycles of the capture clock under `-end` and of the launch
+//! clock under `-start`, and a hold multiplier in cycles of the launch clock
+//! unless `-end` is stated, so the analysis does the same. The moved edge is
+//! then not always an edge of the capture clock, and the report states its
+//! time as it is. [`CycleOffset`] says which clock is counted;
+//! [`Analyzer::times`](super::Analyzer::times) turns the cycles into ps.
+//! The tests of `chronos-harness` check each of these rules against
+//! OpenSTA.
 //!
 //! An exception that matches no path is not an error: the analysis lists it
 //! in [`TimingResult::unmatched`](super::TimingResult::unmatched), so that a
@@ -151,6 +160,9 @@ struct Entry {
     /// them that this entry stands for.
     path: Path,
     effect: Effect,
+    /// The clock a multicycle path counts its cycles of; `None` for the
+    /// other exceptions and for a command that names neither flag.
+    reference: Option<Reference>,
     /// The exception of the constraints it comes from.
     source: usize,
     /// A later delay bound replaced this one on these members: they match,
@@ -251,10 +263,32 @@ impl<'a> Capture<'a> {
 /// library check or external delay.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Requirement {
-    /// Move the ordinary capture edge by this many clock periods.
-    CycleOffset(i64),
+    /// Move the ordinary capture edge as a multicycle path says.
+    CycleOffset(CycleOffset),
     /// Use a path delay in ps, independent of the clock waveform.
     Delay(f64),
+}
+
+/// How a multicycle path moves the capture edge of a check, by the cycles
+/// of the launch or of the capture clock: see the [module
+/// documentation](self#multicycle-paths). The analysis turns it into ps
+/// with the periods of the clocks of the check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CycleOffset {
+    /// The cycles the setup multiplier N moves the capture edge forward:
+    /// N − 1 of them, under `Max` and under `Min` alike.
+    pub(super) setup: u32,
+    /// Whether those are cycles of the launch clock, as `-start` states,
+    /// rather than of the capture clock, as `-end` and a command naming
+    /// neither flag state.
+    pub(super) setup_start: bool,
+    /// The cycles the hold multiplier M moves the capture edge back, under
+    /// `Min` alone.
+    pub(super) hold: u32,
+    /// Whether those are cycles of the capture clock, as an explicit `-end`
+    /// states, rather than of the launch clock, as `-start` and a command
+    /// naming neither flag state.
+    pub(super) hold_end: bool,
 }
 
 /// The checks an exception names, whether `-setup`, `-hold` or both, timed
@@ -284,8 +318,8 @@ impl Exceptions {
     ///
     /// # Errors
     ///
-    /// Returns a [`StaError::UnsupportedException`] for the
-    /// `-rise` or `-fall` flag, for `-through` naming a clock, and for
+    /// Returns a [`StaError::UnsupportedException`] for a multiplier of
+    /// zero, the `-rise` or `-fall` flag, for `-through` naming a clock, and for
     /// `-from` or `-to` naming a net that is not a port; and a
     /// [`StaError::ExceptionBudget`] when the states need more bits than a
     /// [`Tag`] holds.
@@ -296,6 +330,11 @@ impl Exceptions {
     ) -> Result<Self, StaError> {
         let mut entries = Vec::new();
         for (source, exception) in exceptions.iter().enumerate() {
+            // The clock a multicycle path counts the cycles of, if it says.
+            let reference = match exception {
+                Exception::MulticyclePath(found) => found.reference,
+                _ => None,
+            };
             let (command, path, edge, effect) = match exception {
                 Exception::FalsePath(found) => (
                     "set_false_path",
@@ -329,6 +368,10 @@ impl Exceptions {
                 super::finite(value, command)?;
             }
             let unsupported = |what: String| StaError::UnsupportedException { command, what };
+            // The SDC setter refuses it; constraints built by hand may not.
+            if let Effect::Multicycle { multiplier: 0, .. } = effect {
+                return Err(unsupported("a multiplier of 0".to_owned()));
+            }
             if let Some(edge) = edge {
                 return Err(unsupported(format!("the {} flag", flag(edge))));
             }
@@ -363,6 +406,7 @@ impl Exceptions {
             entries.push(Entry {
                 path,
                 effect,
+                reference,
                 source,
                 replaced: false,
                 offset: 0,
@@ -498,8 +542,10 @@ impl Exceptions {
                 Effect::Multicycle {
                     checks: Checks::Hold,
                     multiplier,
-                } => hold.push((index, multiplier)),
-                Effect::Multicycle { multiplier, .. } => setup.push((index, multiplier)),
+                } => hold.push((index, (multiplier, self.entries[index].reference))),
+                Effect::Multicycle { multiplier, .. } => {
+                    setup.push((index, (multiplier, self.entries[index].reference)))
+                }
             }
         }
         let bounded = matched
@@ -521,10 +567,22 @@ impl Exceptions {
         if let Some(value) = self.select(bounds, tighter) {
             return Some(Requirement::Delay(value));
         }
-        let offset = i64::from(self.select(setup, u32::min).unwrap_or(1)) - 1;
-        Some(Requirement::CycleOffset(match analysis {
-            Analysis::Max => offset,
-            Analysis::Min => offset - i64::from(self.select(hold, u32::min).unwrap_or(0)),
+        // Among the multipliers that apply, the smallest of each kind; of
+        // two that are equal, the one stated first.
+        let smallest = |a: (u32, Option<Reference>), b: (u32, Option<Reference>)| {
+            if b.0 < a.0 {
+                b
+            } else {
+                a
+            }
+        };
+        let setup = self.select(setup, smallest).unwrap_or((1, None));
+        let hold = self.select(hold, smallest).unwrap_or((0, None));
+        Some(Requirement::CycleOffset(CycleOffset {
+            setup: setup.0 - 1,
+            setup_start: setup.1 == Some(Reference::Start),
+            hold: hold.0,
+            hold_end: hold.1 == Some(Reference::End),
         }))
     }
 
@@ -720,6 +778,7 @@ fn replace_members(entries: &mut Vec<Entry>, later: &Path, analysis: Analysis) {
                 rank: entry.rank,
                 path,
                 effect: Effect::Delay(kind, value),
+                reference: None,
                 source: entry.source,
                 replaced: false,
                 offset: 0,
