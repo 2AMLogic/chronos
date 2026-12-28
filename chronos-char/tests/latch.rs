@@ -1,19 +1,21 @@
-//! Latches against a stand-in simulator whose setup and hold thresholds are
-//! known: both enable polarities and an inverting output, with the engine
-//! timing a design with the written library; a latch that never closes,
-//! refused with the typed error; broken readings; and refusal of skeletons
-//! the implementation does not cover.
+//! Latches against a stand-in simulator whose setup and hold thresholds,
+//! recovery and removal thresholds and assertion delays are known: both
+//! enable polarities, an inverting output, and latches with an asynchronous
+//! clear, or a clear and a preset, with the engine timing a design with the
+//! written library; a latch that never closes, refused with the typed
+//! error; broken readings; and refusal of skeletons the implementation does
+//! not cover.
 
 mod common;
 
 use chronos::liberty::{
-    parse, Cell, Expr, Library, Table, TimingArc, TimingSense, TimingType, Variable,
+    parse, Cell, ClearPreset, Expr, Library, Table, TimingArc, TimingSense, TimingType, Variable,
 };
 use chronos::sta::Transition::{self, Fall, Rise};
 use chronos_char::search;
 use chronos_char::{
-    characterize, characterize_with_report, Capture, Check, Corner, Error, Limits, Measurement,
-    Outcome, SetupHold, Simulator, Stimulus, Sweep,
+    characterize, characterize_with_report, Assertion, Capture, Check, Corner, Error, Limits,
+    Measurement, Outcome, SetupHold, Simulator, Stimulus, Sweep,
 };
 use std::cell::{Cell as Count, RefCell};
 use std::collections::BTreeMap;
@@ -51,6 +53,33 @@ library (latches) {
         pin (Q) { direction : output; function : "IQ"; }
         pin (QN) { direction : output; function : "!IQ"; }
     }
+    cell (LATR) {
+        latch (IQ, IQN) {
+            enable : "E";
+            data_in : "D";
+            clear : "RN'";
+        }
+        pin (E) { direction : input; }
+        pin (D) { direction : input; }
+        pin (RN) { direction : input; }
+        pin (Q) { direction : output; function : "IQ"; }
+    }
+    cell (LATLRP) {
+        latch (IQ, IQN) {
+            enable : "E'";
+            data_in : "D";
+            clear : "RN'";
+            preset : "P";
+            clear_preset_var1 : L;
+            clear_preset_var2 : L;
+        }
+        pin (D) { direction : input; }
+        pin (RN) { direction : input; }
+        pin (E) { direction : input; }
+        pin (P) { direction : input; }
+        pin (Q) { direction : output; function : "IQ"; }
+        pin (QN) { direction : output; function : "IQN"; }
+    }
 }"#;
 
 const SETTINGS: SetupHold = SetupHold {
@@ -73,12 +102,35 @@ const SWEEP: Sweep = Sweep {
     setup_hold: SETTINGS,
 };
 
-/// One latch of the skeleton: the edge its enable opens it on, and each
-/// output with whether it inverts the state.
+/// One asynchronous pin of a latch of the skeleton: its name, whether it
+/// asserts while high, and the state it holds.
+struct Pin {
+    name: &'static str,
+    active_high: bool,
+    state_high: bool,
+}
+
+impl Pin {
+    /// The edge on which it releases: a rise of an active-low pin and a
+    /// fall of an active-high one.
+    fn release(&self) -> Transition {
+        if self.active_high {
+            Fall
+        } else {
+            Rise
+        }
+    }
+}
+
+/// One latch of the skeleton: the edge its enable opens it on, each output
+/// with whether it inverts the state, and its asynchronous pins with the
+/// levels of the state variables while all of them assert.
 struct Latch {
     cell: &'static str,
     opening: Transition,
     outputs: &'static [(&'static str, bool)],
+    pins: &'static [Pin],
+    both: Option<(bool, bool)>,
 }
 
 const LATCHES: [Latch; 2] = [
@@ -86,16 +138,60 @@ const LATCHES: [Latch; 2] = [
         cell: "LATH",
         opening: Rise,
         outputs: &[("Q", false)],
+        pins: &[],
+        both: None,
     },
     Latch {
         cell: "LATL",
         opening: Fall,
         outputs: &[("Q", false), ("QN", true)],
+        pins: &[],
+        both: None,
+    },
+];
+
+// Latches with an asynchronous pin: a clear alone, on a latch that opens
+// while E is high, and a clear with a preset whose both-asserted state is
+// L, L, so that the inverting output is checked against
+// clear_preset_var2 rather than against the inverse of the first value.
+const RESET_LATCHES: [Latch; 2] = [
+    Latch {
+        cell: "LATR",
+        opening: Rise,
+        outputs: &[("Q", false)],
+        pins: &[Pin {
+            name: "RN",
+            active_high: false,
+            state_high: false,
+        }],
+        both: None,
+    },
+    Latch {
+        cell: "LATLRP",
+        opening: Fall,
+        outputs: &[("Q", false), ("QN", true)],
+        pins: &[
+            Pin {
+                name: "RN",
+                active_high: false,
+                state_high: false,
+            },
+            Pin {
+                name: "P",
+                active_high: true,
+                state_high: true,
+            },
+        ],
+        both: Some((false, false)),
     },
 ];
 
 fn latch(name: &str) -> &'static Latch {
-    LATCHES.iter().find(|l| l.cell == name).expect("a latch")
+    LATCHES
+        .iter()
+        .chain(&RESET_LATCHES)
+        .find(|l| l.cell == name)
+        .expect("a latch")
 }
 
 /// The edge the enable of a cell's latch opens it on, read from the group:
@@ -179,13 +275,51 @@ enum Fault {
     Reference,
 }
 
+// How long before the closing edge, in ps, a reset pin must release for
+// the edge to capture, by release edge: recovery passes at or above this
+// margin and removal strictly above its negation. A release less than twice
+// this early captures late, at twice the settled delay.
+const CAPTURE: [f64; 2] = [10.0, 18.0];
+
+// The reset pin's source delivers this many femtocoulombs per ps of its
+// release ramp, and per ps of its assertion ramp.
+const RESET_CHARGE: f64 = 3.0;
+
+// The delay and the transition, in ps and before the library's derate, the
+// stand-in reports for an assertion.
+const ASSERTED_DELAY: f64 = 30.0;
+const ASSERTED_SLEW: f64 = 200.0;
+
+fn index(edge: Transition) -> usize {
+    usize::from(edge == Fall)
+}
+
+fn reset_threshold(check: Check, edge: Transition) -> f64 {
+    match check {
+        Check::Recovery => CAPTURE[index(edge)],
+        Check::Removal => -CAPTURE[index(edge)],
+        _ => panic!("not a reset check"),
+    }
+}
+
+fn reset_passes(check: Check, edge: Transition, margin: f64) -> bool {
+    match check {
+        Check::Recovery => margin >= reset_threshold(check, edge),
+        Check::Removal => margin > reset_threshold(check, edge),
+        _ => panic!("not a reset check"),
+    }
+}
+
 /// How the stand-in's latches answer a capture against the closing edge of
 /// their enable: by the thresholds, or never closing, so that the output
-/// follows the data through and after the edge.
+/// follows the data through and after the edge; and, with both pins
+/// asserted, whether the inverting output follows `clear_preset_var2` or
+/// the inverse of the first value.
 #[derive(Clone, Copy, PartialEq)]
 enum Behaviour {
     Model,
     Open,
+    WrongBoth,
 }
 
 struct Fake {
@@ -243,8 +377,54 @@ impl Fake {
     fn outcome(&self, cell: &Cell, c: &Capture, corner: Corner) -> Outcome {
         let opening = opening(cell);
         assert_eq!((c.clock, c.data), ("E", "D"));
-        assert_eq!(c.reset, None);
+        let inverting = c.output == "QN";
         let measured = c.clock_at_ps[2];
+        // A reset trial names its pin; the latch rests open at the first
+        // closing edge and from the return on, the data sits at the level
+        // opposite to the reset state, and the output ends at the reset
+        // level unless the pin released early enough for the closing edge
+        // to capture the data.
+        if let Some(reset) = c.reset {
+            let (name, active_high) = reset.pin();
+            let pin = latch(&cell.name)
+                .pins
+                .iter()
+                .find(|pin| pin.name == name)
+                .unwrap_or_else(|| panic!("{} has no pin {name}", cell.name));
+            assert_eq!(pin.active_high, active_high, "{c:?}");
+            assert!(c.data_at_ps.is_none(), "data moves in a reset trial: {c:?}");
+            assert_eq!(c.data_high, !pin.state_high, "{c:?}");
+            // The output goes from the reset state to the data when the
+            // edge captures.
+            assert_eq!(c.output_edge == Rise, !pin.state_high != inverting, "{c:?}");
+            let lead = reset.release().map(|(at, _)| measured - at);
+            let capture = CAPTURE[index(pin.release())];
+            let late = lead.is_some_and(|lead| lead >= capture);
+            let captured = if lead.is_none() {
+                None
+            } else if late {
+                Some(settled_delay(c.clock_ramp_ps, c.data_ramp_ps, c.load_ff))
+            } else {
+                None
+            };
+            return Outcome {
+                delay_ps: captured,
+                slew_ps: captured
+                    .map(|_| settled_delay(c.clock_ramp_ps, c.data_ramp_ps, c.load_ff)),
+                final_v: if (c.output_edge == Rise) == captured.is_some() {
+                    corner.voltage
+                } else {
+                    0.0
+                },
+                clock_charge_fc: 2.0 * c.clock_ramp_ps,
+                data_charge_fc: 0.0,
+                reset_charge_fc: reset
+                    .release()
+                    .map_or(0.0, |(_, ramp_ps)| RESET_CHARGE * ramp_ps),
+                supply_fc: [0.0; 2],
+                rest_ps: [0.0; 2],
+            };
+        }
         // Reconstruct the PWL endpoints independently from the input
         // threshold voltages, including the return ramp.
         let endpoints = |at: f64, rising: bool, width: f64| {
@@ -308,8 +488,8 @@ impl Fake {
             let reference = measured - first_at == second_at - measured;
             let ends_high = match self.behaviour {
                 Behaviour::Open => c.data_high,
-                Behaviour::Model if margin >= limit => captured,
-                Behaviour::Model => !captured,
+                Behaviour::Model | Behaviour::WrongBoth if margin >= limit => captured,
+                Behaviour::Model | Behaviour::WrongBoth => !captured,
             };
             (
                 ends_high,
@@ -370,10 +550,23 @@ impl Simulator for Fake {
                     .expect("an output of the cell")
                     .function
                     .as_ref()
-                    .is_some_and(|f| f == &Expr::parse("!IQ").unwrap());
-                // The enable rests at the level that opens the latch, and
-                // the data's edge follows the output's through the latch.
-                let high: &[&str] = if opening == Rise { &["E"] } else { &[] };
+                    .is_some_and(|f| {
+                        f == &Expr::parse("!IQ").unwrap() || f == &Expr::parse("IQN").unwrap()
+                    });
+                // The enable rests at the level that opens the latch, each
+                // reset pin at its inactive level, and the data's edge
+                // follows the output's through the latch.
+                let high: Vec<&str> = (opening == Rise)
+                    .then_some("E")
+                    .into_iter()
+                    .chain(
+                        latch(&cell.name)
+                            .pins
+                            .iter()
+                            .filter(|pin| !pin.active_high)
+                            .map(|pin| pin.name),
+                    )
+                    .collect();
                 assert_eq!(p.high, high, "{p:?}");
                 assert_eq!(
                     (p.input_edge == Rise) != (p.output_edge == Rise),
@@ -423,6 +616,98 @@ impl Simulator for Fake {
             })
             .collect()
     }
+
+    // An assertion deck opens the latch on its initializing edge and closes
+    // it on the return; the data sits opposite to the reset state. With a
+    // second pin asserting on the same ramp, each output ends at the level
+    // its function gives on the `clear_preset_var` values.
+    fn assert(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        assertions: &[Assertion],
+    ) -> Result<Vec<Outcome>, Error> {
+        assert_eq!(corner, SWEEP.corner);
+        assertions
+            .iter()
+            .map(|a| {
+                self.calls.set(self.calls.get() + 1);
+                assert_eq!((a.clock, a.data), ("E", "D"));
+                assert_eq!(
+                    a.clock_edge == Rise,
+                    latch(&cell.name).opening == Rise,
+                    "{a:?}"
+                );
+                assert_eq!((a.rise_v, a.fall_v), (0.9, 0.6));
+                let inverting = a.output == "QN";
+                let level = |high: bool| if high { corner.voltage } else { 0.0 };
+                if let Some((other, active_high)) = a.asserted {
+                    let [clear, preset] = latch(&cell.name).pins else {
+                        panic!("both pins on {}", cell.name)
+                    };
+                    assert_eq!(
+                        (a.pin, a.active_high),
+                        (clear.name, clear.active_high),
+                        "{a:?}"
+                    );
+                    assert_eq!(
+                        (other, active_high),
+                        (preset.name, preset.active_high),
+                        "{a:?}"
+                    );
+                    let group = &cell.latches[0];
+                    let var2 = match group.clear_preset_var2 {
+                        Some(ClearPreset::High) => true,
+                        Some(ClearPreset::Low) => false,
+                        None => group.clear_preset_var1 != Some(ClearPreset::High),
+                        _ => unreachable!(),
+                    };
+                    let var1 = match group.clear_preset_var1 {
+                        Some(ClearPreset::High) => true,
+                        Some(ClearPreset::Low) => false,
+                        None => !var2,
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(a.data_high, !var1, "{a:?}");
+                    let correct = if inverting { var2 } else { var1 };
+                    assert_eq!(a.output_edge == Rise, correct, "{a:?}");
+                    let expected = if self.behaviour == Behaviour::WrongBoth && inverting {
+                        !var1
+                    } else {
+                        correct
+                    };
+                    return Ok(Outcome {
+                        delay_ps: None,
+                        slew_ps: None,
+                        final_v: level(expected),
+                        clock_charge_fc: 0.0,
+                        data_charge_fc: 0.0,
+                        reset_charge_fc: RESET_CHARGE * a.ramp_ps,
+                        supply_fc: [0.0; 2],
+                        rest_ps: [0.0; 2],
+                    });
+                }
+                let pin = latch(&cell.name)
+                    .pins
+                    .iter()
+                    .find(|pin| pin.name == a.pin)
+                    .unwrap_or_else(|| panic!("{} has no pin {}", cell.name, a.pin));
+                assert_eq!(a.active_high, pin.active_high, "{a:?}");
+                assert_eq!(a.data_high, !pin.state_high, "{a:?}");
+                assert_eq!(a.output_edge == Rise, pin.state_high != inverting, "{a:?}");
+                Ok(Outcome {
+                    delay_ps: Some(ASSERTED_DELAY + a.ramp_ps + a.load_ff),
+                    slew_ps: Some(ASSERTED_SLEW + a.ramp_ps + a.load_ff),
+                    final_v: level(pin.state_high != inverting),
+                    clock_charge_fc: 0.0,
+                    data_charge_fc: 0.0,
+                    reset_charge_fc: RESET_CHARGE * a.ramp_ps,
+                    supply_fc: [0.0; 2],
+                    rest_ps: [0.0; 2],
+                })
+            })
+            .collect()
+    }
 }
 
 fn axes(table: &Option<Table>) -> (Vec<f64>, Vec<f64>) {
@@ -463,14 +748,38 @@ fn arc<'a>(lib: &'a Library, cell: &str, pin: &str, related: &str) -> &'a Timing
 }
 
 fn check<'a>(lib: &'a Library, cell: &str, kind: TimingType) -> &'a TimingArc {
+    check_on(lib, cell, "D", kind)
+}
+
+fn check_on<'a>(lib: &'a Library, cell: &str, pin: &str, kind: TimingType) -> &'a TimingArc {
     lib.cell(cell)
         .unwrap()
-        .pin("D")
+        .pin(pin)
         .unwrap()
         .timing
         .iter()
         .find(|arc| arc.timing_type == Some(kind))
         .unwrap()
+}
+
+/// The recovery and removal types of a latch's reset pin, against the edge
+/// its enable closes it on.
+fn reset_kind(closing: Transition) -> (TimingType, TimingType) {
+    match closing {
+        Rise => (TimingType::RecoveryRising, TimingType::RemovalRising),
+        Fall => (TimingType::RecoveryFalling, TimingType::RemovalFalling),
+    }
+}
+
+/// Whether a written reset value is the stand-in's threshold found by the
+/// search: the value passes, lies within the resolution above the
+/// threshold, and one resolution below it fails.
+fn reset_verified(value: f64, check: Check, edge: Transition) -> bool {
+    let resolution = SETTINGS.limits.resolution_ps;
+    reset_passes(check, edge, value)
+        && 0.0 <= value - reset_threshold(check, edge)
+        && value - reset_threshold(check, edge) <= resolution
+        && !reset_passes(check, edge, value - resolution)
 }
 
 /// Whether a written constraint value is the stand-in's threshold found by
@@ -647,38 +956,229 @@ fn tables_timing_types_and_run_report() {
     }
     // The runs reported per table point add up to the captures and the
     // stimuli the stand-in saw besides the searches: per output, a
-    // stimulus and a capture at every slew, load and output edge.
-    let bench: usize = LATCHES.iter().map(|l| l.outputs.len()).sum::<usize>()
-        * SWEEP.slews_ps.len()
-        * SWEEP.loads_ff.len()
-        * 2
-        * 2;
+    // stimulus and a capture at every slew, load and output edge; per reset
+    // pin, an assertion per output and grid point; and per cell with both
+    // pins, one deck per output for the both-asserted check.
+    let every: Vec<&Latch> = LATCHES.iter().chain(&RESET_LATCHES).collect();
+    let grid = SWEEP.slews_ps.len() * SWEEP.loads_ff.len();
+    let bench: usize = every.iter().map(|l| l.outputs.len()).sum::<usize>() * grid * 2 * 2
+        + every
+            .iter()
+            .map(|l| l.outputs.len() * l.pins.len())
+            .sum::<usize>()
+            * grid
+        + every
+            .iter()
+            .map(|l| usize::from(l.both.is_some()) * l.outputs.len())
+            .sum::<usize>();
     assert_eq!(
         report.searches.iter().map(|s| s.runs).sum::<usize>() + bench,
         fake.calls.get()
     );
     let points = 2 * 2 * SWEEP.slews_ps.len() * SWEEP.slews_ps.len();
-    assert_eq!(report.searches.len(), LATCHES.len() * points);
+    assert_eq!(
+        report.searches.len(),
+        every.iter().map(|l| 2 + l.pins.len()).sum::<usize>() * points / 2
+    );
     for s in &report.searches {
-        let [setup, hold] = check_types(latch(&s.cell));
+        let closing = other(latch(&s.cell).opening);
         let kind = match s.check {
-            Check::Setup => setup,
-            Check::Hold => hold,
-            _ => panic!("no reset pin to check"),
+            Check::Setup => check_types(latch(&s.cell))[0],
+            Check::Hold => check_types(latch(&s.cell))[1],
+            Check::Recovery => reset_kind(closing).0,
+            Check::Removal => reset_kind(closing).1,
         };
-        let group = check(&lib, &s.cell, kind);
+        let group = check_on(&lib, &s.cell, &s.pin, kind);
         let table = if s.edge == Rise {
             &group.rise_constraint
         } else {
             &group.fall_constraint
         };
-        assert_eq!(s.pin, "D");
+        match s.check {
+            Check::Recovery | Check::Removal => {
+                let pin = latch(&s.cell)
+                    .pins
+                    .iter()
+                    .find(|pin| pin.name == s.pin)
+                    .expect("a reset pin");
+                assert_eq!(s.edge, pin.release(), "{s:?}");
+            }
+            Check::Setup | Check::Hold => assert_eq!(s.pin, "D"),
+        }
         assert_eq!(s.margin_ps, value(table, s.clock_slew_ps, s.data_slew_ps));
         assert!(s.runs >= 3);
     }
     // The engine reads the library and times a design with each latch.
     common::latch_stages(&lib, "LATH", "E", "D", &["Q"]);
     common::latch_stages(&lib, "LATL", "E", "D", &["Q", "QN"]);
+}
+
+#[test]
+fn latches_with_clear_and_preset_get_the_tables_of_a_flip_flop() {
+    let (text, report) =
+        characterize_with_report(LIB, &SWEEP, &Fake::new(Behaviour::Model)).unwrap();
+    let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
+    let resolution = SETTINGS.limits.resolution_ps;
+    for latch in &RESET_LATCHES {
+        let cell = lib.cell(latch.cell).unwrap();
+        assert!(cell.leakage_power.is_empty());
+        let closing = other(latch.opening);
+        let mut outputs = Vec::new();
+        for &(output, inverting) in latch.outputs {
+            outputs.push(output);
+            let pin = cell.pin(output).unwrap();
+            assert_eq!(pin.timing.len(), 2 + latch.pins.len());
+            assert_eq!(pin.timing[0].timing_type, Some(TimingType::Combinational));
+            assert_eq!(
+                pin.timing[1].timing_type,
+                Some(if latch.opening == Rise {
+                    TimingType::RisingEdge
+                } else {
+                    TimingType::FallingEdge
+                })
+            );
+            // Each pin's assertion gives the output an arc from it, with
+            // the delay and transition of the edge to the reset state
+            // alone, over the assertion slews and the loads.
+            for (index, reset) in latch.pins.iter().enumerate() {
+                let arc = &pin.timing[2 + index];
+                let assertion = other(reset.release());
+                let output_edge = if reset.state_high != inverting {
+                    Rise
+                } else {
+                    Fall
+                };
+                assert_eq!(
+                    arc.related_pin.as_deref(),
+                    Some(reset.name),
+                    "{}",
+                    latch.cell
+                );
+                assert_eq!(
+                    arc.timing_type,
+                    Some(if output_edge == Rise {
+                        TimingType::Preset
+                    } else {
+                        TimingType::Clear
+                    })
+                );
+                assert_eq!(
+                    arc.timing_sense,
+                    Some(if assertion == output_edge {
+                        TimingSense::PositiveUnate
+                    } else {
+                        TimingSense::NegativeUnate
+                    })
+                );
+                let (delay, transition) = if output_edge == Rise {
+                    (&arc.cell_rise, &arc.rise_transition)
+                } else {
+                    (&arc.cell_fall, &arc.fall_transition)
+                };
+                for &slew in SWEEP.slews_ps {
+                    for &load in SWEEP.loads_ff {
+                        let ramp_ps = ramp(slew, assertion);
+                        assert_eq!(value(delay, slew, load), ASSERTED_DELAY + ramp_ps + load);
+                        assert_eq!(
+                            value(transition, slew, load),
+                            (ASSERTED_SLEW + ramp_ps + load) / 0.8
+                        );
+                    }
+                }
+            }
+        }
+        // Each pin states its capacitance and, related to the enable, a
+        // recovery and a removal check against the closing edge, each with
+        // the table of its release edge alone, and its data keeps its setup
+        // and hold checks.
+        for pin in latch.pins {
+            let release = pin.release();
+            let stated = cell.pin(pin.name).unwrap();
+            assert_eq!(stated.capacitance, Some(RESET_CHARGE * ramp(40.0, release)));
+            assert_eq!(stated.timing.len(), 2);
+            for (kind, check_kind) in [
+                (reset_kind(closing).0, Check::Recovery),
+                (reset_kind(closing).1, Check::Removal),
+            ] {
+                let group = check_on(&lib, latch.cell, pin.name, kind);
+                assert_eq!(group.related_pin.as_deref(), Some("E"));
+                let table = if release == Rise {
+                    assert!(group.fall_constraint.is_none());
+                    &group.rise_constraint
+                } else {
+                    assert!(group.rise_constraint.is_none());
+                    &group.fall_constraint
+                };
+                for &slew in SWEEP.slews_ps {
+                    for &release_slew in SWEEP.slews_ps {
+                        let written = value(table, slew, release_slew);
+                        assert!(reset_verified(written, check_kind, release), "{written}");
+                        assert!(!reset_verified(written - resolution, check_kind, release));
+                    }
+                }
+            }
+            for kind in check_types(latch) {
+                assert!(check_on(&lib, latch.cell, "D", kind)
+                    .rise_constraint
+                    .is_some());
+            }
+        }
+        // The engine reads the library, reports both checks on each pin and
+        // times a path from the pin through each of its assertion arcs;
+        // the latch is not transparent to it, so its data-to-output arc is
+        // a rival for the transition at the output.
+        for pin in latch.pins {
+            common::reset_checks(
+                &lib,
+                latch.cell,
+                "E",
+                "D",
+                outputs[0],
+                pin.name,
+                closing == Rise,
+                pin.release(),
+            );
+            for &slew in SWEEP.slews_ps {
+                common::assertion_paths(
+                    &lib,
+                    latch.cell,
+                    "E",
+                    "D",
+                    pin.name,
+                    &outputs,
+                    other(pin.release()),
+                    [slew, slew],
+                    &[("D", 10.0)],
+                );
+            }
+        }
+    }
+    assert_eq!(
+        report.searches.len(),
+        (LATCHES.len() * 2
+            + RESET_LATCHES
+                .iter()
+                .map(|l| 2 + l.pins.len())
+                .sum::<usize>())
+            * 2
+            * SWEEP.slews_ps.len()
+            * SWEEP.slews_ps.len()
+    );
+    // A stand-in whose inverting output disagrees with clear_preset_var2
+    // when both assert is refused with the typed error naming the pins.
+    let err = characterize(LIB, &SWEEP, &Fake::new(Behaviour::WrongBoth)).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            Error::ResetLevels { cell, clear, preset, output, edge: Fall, reading: 1.0 }
+                if cell == "LATLRP" && clear == "RN" && preset == "P" && output == "QN"
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        err.to_string(),
+        "LATLRP/QN: ends at 1 V with RN and P asserted, where its clear_preset_var levels make it fall"
+    );
 }
 
 #[test]
@@ -776,6 +1276,7 @@ fn broken_readings_are_measurement_errors() {
 #[test]
 fn skeletons_outside_the_scope_are_refused() {
     let edits = [
+        // A clear or a preset naming the enable or the data pin.
         |lib: &str| {
             lib.replacen(
                 "enable : \"E\";",
@@ -787,6 +1288,14 @@ fn skeletons_outside_the_scope_are_refused() {
             lib.replacen(
                 "enable : \"E\";",
                 "enable : \"E\";\n            preset : \"D\";",
+                1,
+            )
+        },
+        // A clear that names more than one pin.
+        |lib: &str| {
+            lib.replacen(
+                "enable : \"E\";",
+                "enable : \"E\";\n            clear : \"E | D\";",
                 1,
             )
         },

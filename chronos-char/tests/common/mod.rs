@@ -117,20 +117,30 @@ pub fn pipeline(lib: &Library, cell: &str, rising: bool) {
     }
 }
 
-/// Time one `cell` whose clock captures on a rising edge when `rising` and
-/// a falling one otherwise, with its asynchronous reset pin `pin` on the
-/// input port `rst`, on one ideal clock. Check that `chronos::sta` reports
-/// a recovery check under `Max` and a removal check under `Min` at that
-/// pin, each with the one adjustment of its kind, equal to the value the
-/// check's table of the release edge `release` holds at the slews of the
-/// release and of the clock.
-#[allow(dead_code)]
-pub fn reset_checks(lib: &Library, cell: &str, pin: &str, rising: bool, release: Transition) {
+/// Time one `cell` whose clock or enable `clock` captures or closes it on
+/// a rising edge when `rising` and a falling one otherwise, with its data
+/// on `data`, its asynchronous reset pin `pin` on the input port `rst` and
+/// its `output` on a port, on one ideal clock. Check that `chronos::sta`
+/// reports a recovery check under `Max` and a removal check under `Min` at
+/// that pin, each with the one adjustment of its kind, equal to the value
+/// the check's table of the release edge `release` holds at the slews of
+/// the release and of the clock.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn reset_checks(
+    lib: &Library,
+    cell: &str,
+    clock: &str,
+    data: &str,
+    output: &str,
+    pin: &str,
+    rising: bool,
+    release: Transition,
+) {
     let source = format!(
         "module top (clk, rst, din, dout);
          input clk, rst, din;
          output dout;
-         {cell} ff1 (.CK(clk), .D(din), .{pin}(rst), .Q(dout));
+         {cell} ff1 (.{clock}(clk), .{data}(din), .{pin}(rst), .{output}(dout));
          endmodule"
     );
     let design = netlist::parse(&source).unwrap();
@@ -169,7 +179,7 @@ pub fn reset_checks(lib: &Library, cell: &str, pin: &str, rising: bool, release:
             .iter()
             .find(|arc| arc.timing_type == Some(kind))
             .unwrap_or_else(|| panic!("the {kind:?} check of {cell}/{pin}"));
-        assert_eq!(check.related_pin.as_deref(), Some("CK"));
+        assert_eq!(check.related_pin.as_deref(), Some(clock));
         let endpoint = format!("ff1/{pin}");
         let path = result
             .paths
@@ -220,29 +230,34 @@ pub fn stage(table: &Option<Table>, slew: f64, load: f64) -> f64 {
     }
 }
 
-/// Time one `cell` whose clock is `CK` and data `D`, with its asynchronous
-/// pin `pin`, which asserts on the `assertion` edge, on the input port `rst`
-/// and each of its `outputs` on a port of its own with a 4 fF load. Check,
-/// under each analysis, that the path `chronos::sta` reports to each output
-/// port starts at `rst`, takes the assertion edge at the pin and the edge
-/// its arc drives at the output, and that the delay of the output stage is
-/// the value of the arc's table at the transition `slews[0]` of `rst` and
-/// the load of the port. The reset arrives 100 ps after the active clock
-/// edge at the latest and 100 ps before it at the earliest, so its path is
-/// the one reported to each port. The transition at the output is the worst
-/// of the two arcs that reach it on that edge: the assertion's, read at
-/// `slews[0]`, and the clock-to-output arc's, read at the transition
-/// `slews[1]` of `clk`: the largest under `Max` and the smallest under
-/// `Min`. The assertion's is the one checked under the analysis where it is
-/// that extreme, and the clock-to-output arc's under the other.
-#[allow(dead_code)]
+/// Time one `cell` whose clock or enable is `clock` and its data `data`,
+/// with its asynchronous pin `pin`, which asserts on the `assertion` edge,
+/// on the input port `rst` and each of its `outputs` on a port of its own
+/// with a 4 fF load. Check, under each analysis, that the path
+/// `chronos::sta` reports to each output port starts at `rst`, takes the
+/// assertion edge at the pin and the edge its arc drives at the output, and
+/// that the delay of the output stage is the value of the arc's table at
+/// the transition `slews[0]` of `rst` and the load of the port. The reset
+/// arrives 100 ps after the active clock edge at the latest and 100 ps
+/// before it at the earliest, so its path is the one reported to each port.
+/// The transition at the output is the worst of the arcs that reach it on
+/// that edge: the assertion's, read at `slews[0]`, the clock-to-output
+/// arc's, read at the transition `slews[1]` of `clk`, and each arc in
+/// `rivals`, which names its related pin and the transition at that pin: the
+/// largest under `Max` and the smallest under `Min`. The assertion's is the
+/// one checked under the analysis where it is that extreme, and another
+/// arc's under the other.
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn assertion_paths(
     lib: &Library,
     cell: &str,
+    clock: &str,
+    data: &str,
     pin: &str,
     outputs: &[&str],
     assertion: Transition,
     slews: [f64; 2],
+    rivals: &[(&str, f64)],
 ) {
     let ports: Vec<_> = outputs
         .iter()
@@ -252,7 +267,7 @@ pub fn assertion_paths(
         "module top (clk, rst, din, {});
          input clk, rst, din;
          output {};
-         {cell} ff1 (.CK(clk), .D(din), .{pin}(rst)",
+         {cell} ff1 (.{clock}(clk), .{data}(din), .{pin}(rst)",
         ports.join(", "),
         ports.join(", ")
     );
@@ -274,7 +289,7 @@ pub fn assertion_paths(
         .expect("the first output")
         .timing
         .iter()
-        .find(|arc| arc.related_pin.as_deref() == Some("CK"))
+        .find(|arc| arc.related_pin.as_deref() == Some(clock))
         .unwrap_or_else(|| panic!("the clock-to-output arc of {cell}/{}", outputs[0]));
     let edge_ps = match clocked.timing_type {
         Some(TimingType::RisingEdge) => 0.0,
@@ -287,12 +302,18 @@ pub fn assertion_paths(
          set_input_transition {reset} [get_ports rst]
          set_input_delay -max {late} -clock clk [get_ports rst]
          set_input_delay -min {early} -clock clk [get_ports rst]
-         set_input_delay 0 -clock clk [get_ports din]
+         set_input_delay -max 0 -clock clk [get_ports din]
+         set_input_delay -min {data} -clock clk [get_ports din]
          set_input_transition 10 [get_ports din]",
         clock = slews[1],
         reset = slews[0],
         late = edge_ps + 100.0,
-        early = edge_ps - 100.0
+        early = edge_ps - 100.0,
+        // The data arrives late enough, at the earliest, that a path it
+        // drives through a combinational data-to-output arc, as a latch the
+        // engine does not read as transparent has, is never the worst one
+        // to the port under `Min`.
+        data = edge_ps + 300.0
     );
     for port in &ports {
         sdc.push_str(&format!(
@@ -313,7 +334,7 @@ pub fn assertion_paths(
         let clocked = output_pin
             .timing
             .iter()
-            .find(|arc| arc.related_pin.as_deref() == Some("CK"))
+            .find(|arc| arc.related_pin.as_deref() == Some(clock))
             .unwrap_or_else(|| panic!("the clock-to-output arc of {cell}/{output}"));
         let (delay, transition, driven) = match arc.timing_type {
             Some(TimingType::Preset) => (&arc.cell_rise, &arc.rise_transition, Transition::Rise),
@@ -326,13 +347,32 @@ pub fn assertion_paths(
             &clocked.fall_transition
         };
         let own = stage(transition, slews[0], 4.0);
-        let other = stage(captured, slews[1], 4.0);
-        // The analysis under which the larger of the two is the one at the
-        // output: the assertion's when it is the larger.
-        let largest = if own >= other {
+        let mut others = vec![stage(captured, slews[1], 4.0)];
+        for (related, slew) in rivals {
+            let arc = output_pin
+                .timing
+                .iter()
+                .find(|arc| arc.related_pin.as_deref() == Some(*related))
+                .unwrap_or_else(|| panic!("the arc from {related} of {cell}/{output}"));
+            let table = if driven == Transition::Rise {
+                &arc.rise_transition
+            } else {
+                &arc.fall_transition
+            };
+            others.push(stage(table, *slew, 4.0));
+        }
+        let (largest, smallest) = (
+            others.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            others.iter().copied().fold(f64::INFINITY, f64::min),
+        );
+        // The analysis under which the assertion's own is the one at the
+        // output: where it is the extreme of the arcs.
+        let largest_analysis = if own >= largest {
             Analysis::Max
-        } else {
+        } else if own <= smallest {
             Analysis::Min
+        } else {
+            panic!("the assertion's transition is the worst at {cell}/{output} under one analysis")
         };
         for analysis in [Analysis::Max, Analysis::Min] {
             let path = result
@@ -370,7 +410,11 @@ pub fn assertion_paths(
                 "{cell}/{output} {analysis:?} {driven:?}: {} vs {expected} ps",
                 path.points[2].delay
             );
-            let expected = if analysis == largest { own } else { other };
+            let expected = match analysis {
+                a if a == largest_analysis => own,
+                Analysis::Max => largest,
+                _ => smallest,
+            };
             for point in &path.points[2..] {
                 assert!(
                     (point.slew - expected).abs() < 1e-9,

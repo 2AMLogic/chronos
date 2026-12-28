@@ -268,7 +268,7 @@ impl Simulator for Fake {
             .map(|r| {
                 assert_eq!((r.clock, r.data), ("CK", "D"));
                 assert_eq!(r.clock_edge == Rise, cell.name == "DFF");
-                assert_eq!(r.reset, None);
+                assert!(r.resets.is_empty());
                 assert!(r.clock_ramp_ps > 0.0 && r.data_ramp_ps > 0.0, "{r:?}");
                 amperes(r.clock_high, r.data_high, r.state_high)
             })

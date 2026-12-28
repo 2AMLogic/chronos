@@ -1,0 +1,40 @@
+/* Latch skeletons with an asynchronous clear or preset for the latch tests:
+ * LATHR is latch.lib's LATH with an active-low clear RN, and LATLRP is LATL
+ * with an active-low clear RN and an active-high preset P, the preset
+ * dominating while both assert. Terminals of the matching subcircuits in
+ * latch_reset.sp follow this pin order, then VDD and VSS. */
+library (latch_reset) {
+  time_unit : "1ps";
+  capacitive_load_unit (1, ff);
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  pulling_resistance_unit (1, kohm);
+  leakage_power_unit : "1nW";
+  cell (LATHR) {
+    latch (IQ, IQN) {
+      enable : "E";
+      data_in : "D";
+      clear : "RN'";
+    }
+    pin (E) { direction : input; }
+    pin (D) { direction : input; }
+    pin (RN) { direction : input; }
+    pin (Q) { direction : output; function : "IQ"; }
+  }
+  cell (LATLRP) {
+    latch (IQ, IQN) {
+      enable : "E'";
+      data_in : "D";
+      clear : "RN'";
+      preset : "P";
+      clear_preset_var1 : H;
+      clear_preset_var2 : L;
+    }
+    pin (D) { direction : input; }
+    pin (RN) { direction : input; }
+    pin (E) { direction : input; }
+    pin (P) { direction : input; }
+    pin (Q) { direction : output; function : "IQ"; }
+    pin (QN) { direction : output; function : "IQN"; }
+  }
+}

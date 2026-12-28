@@ -47,3 +47,30 @@ that image in a container with the temporary directory mounted and ran
 - It read the negative `fall_power` values of the MOS cells without a
   warning, and a chain of two inverters and a NAND2 drew its internal
   power from the groups.
+
+## Registers with both a clear and a preset, and latches with a reset pin
+
+[registers.txt](registers.txt) is what the same `sta` 3.1.0 printed for
+the libraries `chronos-char` writes from
+[flops_both.lib](../flops_both.lib) and [latch_reset.lib](../latch_reset.lib)
+with the `characterize` example at 1.2 V and 25 °C, slews of 8 and 32 ps
+and loads of 2 and 8 fF:
+
+```sh
+cargo run -q -p chronos-char --example characterize -- \
+  chronos-char/tests/data/flops_both.lib 1.2 25 8,32 2,8 \
+  chronos-char/tests/data/models.sp chronos-char/tests/data/flops_both.sp > flops_both.lib
+cargo run -q -p chronos-char --example characterize -- \
+  chronos-char/tests/data/latch_reset.lib 1.2 25 8,32 2,8 \
+  chronos-char/tests/data/models.sp chronos-char/tests/data/latch_reset.sp > latch_reset.lib
+```
+
+Each library is read with `read_liberty` and linked into a one-instance
+design with `read_verilog` and `link_design`; `report_checks` states the
+setup and hold check at the data pin, the recovery and removal checks of
+each asynchronous pin against the clock or the enable, the clock-to-output
+and assertion paths, and `report_power` the sequential internal power and
+the leakage of the twenty groups of `DFFRP`. The run prints no line
+beginning `Warning` or `Error`. The program ran as a black box, from the
+same image as above, with `OPENSTA_BIN` naming a script that started the
+container; nothing here comes from the tool's source or repository.
