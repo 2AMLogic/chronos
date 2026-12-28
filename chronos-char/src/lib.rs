@@ -284,10 +284,10 @@ impl Reset<'_> {
 /// The clock rests at its inactive level, takes its active edge at
 /// `clock_at_ps[0]`, which captures `data_high`, and returns to the
 /// inactive level at `clock_at_ps[1]`, then rests again. The data holds
-/// `data_high` throughout. The pin rests at its inactive level until the
-/// threshold crossing `assert_at_ps` of its assertion, a ramp of `ramp_ps`
-/// ps, and holds asserted from then on. The output is left to settle past
-/// `horizon_ps` before its final level is read.
+/// `data_high` throughout. Once the clock and output have settled, the pin
+/// moves from its inactive level over a ramp of `ramp_ps` ps that crosses
+/// the input threshold at `assert_at_ps`, then holds the asserted level.
+/// The output settles past `horizon_ps` before its final level is read.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Assertion<'a> {
     pub clock: &'a str,
@@ -324,14 +324,14 @@ pub struct Assertion<'a> {
     pub slew_to_v: f64,
 }
 
-/// What one capture attempt produced.
+/// What one capture or assertion produced.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Outcome {
-    /// Clock-to-output delay at the output threshold, or `None` when the
-    /// output never crossed it.
+    /// Delay from the measured input crossing to the output threshold, or
+    /// `None` when the output transition could not be measured.
     pub delay_ps: Option<f64>,
-    /// Time between the output slew thresholds, or `None` when either was
-    /// never crossed.
+    /// Time between the output slew thresholds, or `None` when the output
+    /// transition could not be measured.
     pub slew_ps: Option<f64>,
     /// The output voltage at the end of the run, in volts. It and any delay
     /// must be finite, or characterization fails.
@@ -397,8 +397,9 @@ pub trait Simulator {
     /// Simulate assertions of the asynchronous clear or preset pin of a
     /// sequential cell. Return one outcome per assertion, in request order,
     /// each delay measured from the crossing of the assertion to that of
-    /// the output edge. An assertion whose output never crosses is an
-    /// outcome without a delay, not an error.
+    /// the output edge. Measure output crossings from the start of the
+    /// assertion ramp. If the output has not settled at the opposite rail
+    /// at that point or does not cross, return an outcome without a delay.
     fn assert(
         &self,
         _cell: &Cell,
@@ -449,8 +450,8 @@ pub enum Error {
         /// The output that followed the data.
         pin: String,
     },
-    /// The output of a flip-flop did not take the level its clear or preset
-    /// pin asserts, so no delay from the assertion can be measured.
+    /// The output transition from a flip-flop's clear or preset pin could
+    /// not be measured between the expected initial and final levels.
     NoAssertion {
         cell: String,
         /// The clear or preset pin.
@@ -505,7 +506,7 @@ impl fmt::Display for Error {
                 edge,
             } => write!(
                 f,
-                "{cell}/{output} {edge}: the output did not take the reset level when {pin} asserted"
+                "{cell}/{output} {edge}: could not measure the output transition when {pin} asserted"
             ),
         }
     }
@@ -557,6 +558,14 @@ pub(crate) fn other(edge: Transition) -> Transition {
     match edge {
         Rise => Fall,
         Fall => Rise,
+    }
+}
+
+/// Fraction of a rail-to-rail ramp before it crosses the input threshold.
+fn ramp_lead(edge: Transition, rise_v: f64, fall_v: f64, supply_v: f64) -> f64 {
+    match edge {
+        Rise => rise_v / supply_v,
+        Fall => 1.0 - fall_v / supply_v,
     }
 }
 
@@ -772,8 +781,8 @@ fn condition(inputs: &[&str], mask: usize) -> String {
 /// table of the output edge it drives alone: a `clear` arc where the output
 /// falls and a `preset` arc where it rises, `positive_unate` when the
 /// assertion and the output edge have the same direction and
-/// `negative_unate` otherwise. An output that does not take the reset level
-/// is [`Error::NoAssertion`]. It gets no power group.
+/// `negative_unate` otherwise. Failure to measure a transition between the
+/// expected rails is [`Error::NoAssertion`]. It gets no power group.
 ///
 /// A cell with a `latch` group is a level-sensitive latch with one enable
 /// and one data input, each output equal to the state or its inverse and

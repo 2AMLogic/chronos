@@ -33,8 +33,8 @@
 //! The tables from the pin's assertion to each output are direct
 //! measurements on the grid of the clock-to-output tables, the assertion
 //! slew in place of the clock's. Each deck captures the data at the value
-//! opposite to the reset state and lets the clock return to rest; the pin
-//! then asserts, and the output must end at the reset level, or
+//! opposite to the reset state and lets the clock return to rest. The
+//! output must start at the opposite rail and end at the reset level, or
 //! characterization fails with [`Error::NoAssertion`]. The arc is a `clear`
 //! where the output falls and a `preset` where it rises, unate by the
 //! directions of the assertion and the output edge.
@@ -42,8 +42,8 @@
 use super::search::{self, Missing, SearchError};
 use super::write;
 use super::{
-    constraint_name, groups, identifier, other, Assertion, Capture, Check, Constraint, Error, Item,
-    Job, Measurement, Outcome, Report, Reset, SearchReport, Timing,
+    constraint_name, groups, identifier, other, ramp_lead, Assertion, Capture, Check, Constraint,
+    Error, Item, Job, Measurement, Outcome, Report, Reset, SearchReport, Timing,
 };
 use chronos::liberty::{Cell, Direction, Expr, FlipFlop, Group, Pin, TimingSense};
 use chronos::sta::Transition::{self, Fall, Rise};
@@ -476,8 +476,13 @@ fn one(cell: &Cell, deck: impl std::fmt::Debug, outcomes: &[Outcome]) -> Result<
 
 /// Whether a capture took: the output ended at the rail its edge goes to.
 pub(super) fn captured_ok(outcome: &Outcome, output_edge: Transition, voltage: f64) -> bool {
-    let rail = if output_edge == Rise { voltage } else { 0.0 };
-    (outcome.final_v - rail).abs() <= CAPTURE_TOLERANCE * voltage
+    at_rail(outcome.final_v, output_edge, voltage)
+}
+
+/// Whether a reading is within tolerance of the rail the edge reaches.
+pub(super) fn at_rail(reading: f64, edge: Transition, supply: f64) -> bool {
+    let rail = if edge == Rise { supply } else { 0.0 };
+    (reading - rail).abs() <= CAPTURE_TOLERANCE * supply
 }
 
 /// Whether the output stayed where it was, at the rail the capture's edge
@@ -672,21 +677,23 @@ fn assertion_tables<'a>(
     let t = job.thresholds;
     let voltage = sweep.corner.voltage;
     let volts = |percent: f64| percent * voltage / 100.0;
+    let (rise_v, fall_v) = (volts(t.input_rise), volts(t.input_fall));
+    let lead = |edge| ramp_lead(edge, rise_v, fall_v, voltage);
     let assertion = reset.assertion_edge();
     // The data sits at the value opposite to the reset state, so that the
     // initializing capture leaves every output opposite to its reset level
     // and the assertion switches it. The output goes to the reset state, as
     // an inverting output shows it inverted.
     let data_high = !reset.state_high;
-    // The initializing capture runs at the slowest clock of the sweep, and
-    // every deck of the grid shares its timeline: the pin asserts a settled
-    // margin after the clock has returned, where the measured edge of a
-    // capture would come.
+    // The initializing capture uses the slowest clock of the sweep. Start
+    // the assertion ramp a settled margin after the clock reaches its
+    // inactive rail, regardless of where the input thresholds are.
     let clock_ramp_ps = t.ramp_ps(sweep.slews_ps[sweep.slews_ps.len() - 1], flop.edge)?;
     let init = 10.0 + clock_ramp_ps;
     let spacing = (settings.settled_ps / 2.0).max(2.0 * clock_ramp_ps);
     let returned = init + spacing;
-    let assert_at_ps = returned + spacing + settings.settled_ps;
+    let clock_end = returned + (1.0 - lead(other(flop.edge))) * clock_ramp_ps;
+    let assert_start = clock_end + settings.settled_ps;
     let mut timings = Vec::new();
     for &(output, inverting) in &flop.outputs {
         let output_edge = captured(data_high, inverting);
@@ -709,6 +716,13 @@ fn assertion_tables<'a>(
         };
         for &slew in sweep.slews_ps {
             let ramp_ps = t.ramp_ps(slew, assertion)?;
+            let assert_at_ps = assert_start + lead(assertion) * ramp_ps;
+            let horizon_ps = assert_start + ramp_ps;
+            if !horizon_ps.is_finite() {
+                return Err(Error::Invalid(
+                    "assertion timeline exceeds finite time".into(),
+                ));
+            }
             for &load_ff in sweep.loads_ff {
                 let outcome = assert(
                     job,
@@ -724,11 +738,11 @@ fn assertion_tables<'a>(
                         active_high: reset.active_high,
                         assert_at_ps,
                         ramp_ps,
-                        horizon_ps: assert_at_ps + ramp_ps,
+                        horizon_ps,
                         clock_ramp_ps,
                         load_ff,
-                        rise_v: volts(t.input_rise),
-                        fall_v: volts(t.input_fall),
+                        rise_v,
+                        fall_v,
                         output_v: volts(if output_edge == Rise {
                             t.output_rise
                         } else {

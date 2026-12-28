@@ -9,7 +9,8 @@ mod common;
 use chronos::liberty::{parse, Library, Table, TimingArc, TimingSense, TimingType};
 use chronos::sta::Transition::{self, Fall, Rise};
 use chronos_char::{
-    characterize, characterize_with_report, Check, Corner, Error, Limits, Ngspice, SetupHold, Sweep,
+    characterize, characterize_with_report, Assertion, Check, Corner, Error, Limits, Ngspice,
+    SetupHold, Simulator, Sweep,
 };
 use std::io::Write as _;
 use std::process::{Command, Stdio};
@@ -416,6 +417,7 @@ fn assertion_deck(
         (1.08, 0.12)
     };
     let node = output.to_lowercase();
+    let start = 1000.0 - ramp_ps / 2.0;
     let end = 1000.0 + ramp_ps + 300.0;
     format!(
         "\
@@ -432,9 +434,9 @@ Vrst rst 0 PWL(0 {released} {})
 Cload {node} 0 {load_ff}f
 .tran 0.2p {end}p 0 0.2p
 .meas tran t_rst when v(rst)=0.6 {assertion}=1
-.meas tran t_q when v({node})=0.6 {driven}=1 from=450p
-.meas tran t_lo when v({node})={lo} {driven}=1 from=450p
-.meas tran t_hi when v({node})={hi} {driven}=1 from=450p
+.meas tran t_q when v({node})=0.6 {driven}=1 TD={start}p
+.meas tran t_lo when v({node})={lo} {driven}=1 TD={start}p
+.meas tran t_hi when v({node})={hi} {driven}=1 TD={start}p
 .meas tran v_end find v({node}) at={}p
 .end
 ",
@@ -984,6 +986,81 @@ fn mos_reset_flip_flops_assert_at_the_reported_delays() {
             common::assertion_paths(&lib, flop.cell, flop.pin, &outputs, assertion, [slew, slew]);
         }
     }
+}
+
+#[test]
+fn reset_assertion_measures_after_the_clock_feedthrough() {
+    if !installed() {
+        return;
+    }
+    // The falling clock couples into Q through Cfeed. At 2 fF the glitch
+    // crosses 50% at 306.598 ps before Q recovers to the high rail.
+    let source = format!(
+        "{RESET_SOURCE}\n\
+         .subckt coupled CK D RN Q VDD VSS\n\
+         Xcore CK D RN internal VDD VSS DFFRN\n\
+         Ebuf buffered VSS internal VSS 1\n\
+         Rout buffered Q 2k\n\
+         Cfeed CK Q 40f\n\
+         .ends coupled"
+    );
+    let simulator = Ngspice::new(&source);
+    let lib = Library::from_ast(&parse(RESET_SKELETON).unwrap()).unwrap();
+    let mut cell = lib.cell("DFFRN").unwrap().clone();
+    cell.name = "coupled".into();
+    let settled = Assertion {
+        clock: "CK",
+        data: "D",
+        output: "Q",
+        clock_edge: Rise,
+        output_edge: Fall,
+        clock_at_ps: [50.0, 300.0],
+        data_high: true,
+        pin: "RN",
+        active_high: false,
+        assert_at_ps: 1050.0,
+        ramp_ps: 10.0,
+        horizon_ps: 1055.0,
+        clock_ramp_ps: 40.0,
+        load_ff: 2.0,
+        rise_v: 0.6,
+        fall_v: 0.6,
+        output_v: 0.6,
+        slew_from_v: 1.08,
+        slew_to_v: 0.12,
+    };
+    // The ramp still starts at 1045 ps, but Q crosses before the lower
+    // input threshold on a slow reset. The threshold delay is negative.
+    let slow = Assertion {
+        assert_at_ps: 1845.0,
+        ramp_ps: 1000.0,
+        horizon_ps: 2045.0,
+        fall_v: 0.24,
+        ..settled
+    };
+    // At 520 ps, Q has only recovered to 1.121 V, outside the 5% rail
+    // tolerance, even though it later crosses all three thresholds.
+    let unsettled = Assertion {
+        assert_at_ps: 525.0,
+        horizon_ps: 530.0,
+        ..settled
+    };
+    let readings = simulator
+        .assert(&cell, SWEEP.corner, &[settled, slow, unsettled])
+        .unwrap();
+    // Separate transient readings of output crossings from the ramp start.
+    for (actual, (delay, slew)) in readings.iter().zip([(99.650, 185.58), (-13.92, 188.25)]) {
+        assert!(
+            (actual.delay_ps.unwrap() - delay).abs() <= ASSERTION_TOLERANCE_PS,
+            "{actual:?}"
+        );
+        assert!(
+            (actual.slew_ps.unwrap() - slew).abs() <= ASSERTION_TOLERANCE_PS,
+            "{actual:?}"
+        );
+    }
+    assert_eq!((readings[2].delay_ps, readings[2].slew_ps), (None, None));
+    assert!(readings[2].final_v.abs() < 0.05 * SWEEP.corner.voltage);
 }
 
 // A skeleton whose clear has the polarity reversed against its subcircuit

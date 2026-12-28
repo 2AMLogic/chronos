@@ -244,14 +244,16 @@ of the clock-to-output tables with the assertion in place of the measured
 edge. Each deck captures the data at the value opposite to the reset
 state, so that every output settles opposite to its reset level, and lets
 the clock return to its inactive level at the slowest slew of the sweep.
-A settled margin later the pin asserts, a ramp of its own slew crossing
-the input threshold, and holds. The delay runs from that crossing to the
-output's at the library's output threshold, and the transition is the time
-between the library's slew thresholds, stated with its derate, as for any
-other arc. The output must end within 5 % of the supply at its reset level
-and have crossed both slew thresholds, or characterization fails with
-`Error::NoAssertion`, which names the cell, the pin, the output and the
-edge it was to take, and no library is written. The arc sits on the output
+A settled margin after the clock reaches its inactive rail, the assertion
+ramp starts. At that point the output must be at the opposite rail, within
+5 % of the supply voltage. The delay runs from the input threshold crossing
+to the output threshold crossing, and the transition is the time between the
+output slew thresholds, stated with the library's derate. Output crossings
+are measured from the start of the assertion ramp. An output crossing
+before the input threshold gives a negative delay. The output must cross
+both slew thresholds and finish at its reset rail within the same tolerance,
+or characterization fails with `Error::NoAssertion`, which names the cell,
+the pin, the output and the edge it was to take. The arc sits on the output
 with the pin as its related pin: a `clear` where the output falls to the
 reset level and a `preset` where it rises to it, on an inverting output
 too, so one preset pin gives a `preset` arc to Q and a `clear` arc to QN.
@@ -483,8 +485,8 @@ its own: the clock captures at 100 ps and returns at 400 ps, the data sits
 at the level opposite to the reset state, and the reset pin asserts with a
 ramp centred on its 50 % crossing at 1000 ps, measured with `when` at the
 same 50 % and 10–90 % thresholds on the same load. Each must agree within
-0.1 ps (`ASSERTION_TOLERANCE_PS`); the largest difference measured is
-0.010 ps. It also times a design with the library through `chronos::sta`
+0.1 ps (`ASSERTION_TOLERANCE_PS`). The largest difference measured is
+0.028 ps. It also times a design with the library through `chronos::sta`
 as the stand-in test does, where the arc's own transition is the worst at
 QN under `Max` and at Q under `Min`, and refuses a skeleton whose `clear`
 states the polarity opposite to its subcircuit with the measurement error
@@ -500,18 +502,18 @@ the hand-written deck in ps:
 
 | Cell | Arc | Slew (ps) | Load (fF) | Delay | Hand-written | Transition | Hand-written |
 |---|---|---:|---:|---:|---:|---:|---:|
-| DFFRN | clear, Q fall | 8 | 2 | 42.612 | 42.610 | 23.619 | 23.620 |
-| DFFRN | clear, Q fall | 8 | 8 | 53.327 | 53.330 | 39.397 | 39.400 |
-| DFFRN | clear, Q fall | 32 | 2 | 51.039 | 51.040 | 23.654 | 23.650 |
-| DFFRN | clear, Q fall | 32 | 8 | 61.773 | 61.770 | 39.416 | 39.410 |
-| DFFNP | preset, Q rise | 8 | 2 | 31.127 | 31.130 | 27.955 | 27.960 |
-| DFFNP | preset, Q rise | 8 | 8 | 43.756 | 43.760 | 49.980 | 49.980 |
-| DFFNP | preset, Q rise | 32 | 2 | 38.378 | 38.380 | 28.014 | 28.020 |
-| DFFNP | preset, Q rise | 32 | 8 | 51.161 | 51.160 | 50.009 | 50.010 |
-| DFFNP | clear, QN fall | 8 | 2 | 29.864 | 29.870 | 35.848 | 35.850 |
-| DFFNP | clear, QN fall | 8 | 8 | 38.731 | 38.740 | 51.820 | 51.820 |
-| DFFNP | clear, QN fall | 32 | 2 | 37.168 | 37.170 | 37.709 | 37.700 |
-| DFFNP | clear, QN fall | 32 | 8 | 45.967 | 45.970 | 53.095 | 53.090 |
+| DFFRN | clear, Q fall | 8 | 2 | 42.614 | 42.610 | 23.618 | 23.620 |
+| DFFRN | clear, Q fall | 8 | 8 | 53.330 | 53.330 | 39.397 | 39.400 |
+| DFFRN | clear, Q fall | 32 | 2 | 51.040 | 51.040 | 23.654 | 23.650 |
+| DFFRN | clear, Q fall | 32 | 8 | 61.774 | 61.770 | 39.416 | 39.410 |
+| DFFNP | preset, Q rise | 8 | 2 | 31.119 | 31.130 | 27.955 | 27.960 |
+| DFFNP | preset, Q rise | 8 | 8 | 43.747 | 43.760 | 49.981 | 49.980 |
+| DFFNP | preset, Q rise | 32 | 2 | 38.373 | 38.380 | 28.014 | 28.020 |
+| DFFNP | preset, Q rise | 32 | 8 | 51.155 | 51.160 | 50.009 | 50.010 |
+| DFFNP | clear, QN fall | 8 | 2 | 29.855 | 29.870 | 35.854 | 35.850 |
+| DFFNP | clear, QN fall | 8 | 8 | 38.712 | 38.740 | 51.838 | 51.820 |
+| DFFNP | clear, QN fall | 32 | 2 | 37.161 | 37.170 | 37.717 | 37.700 |
+| DFFNP | clear, QN fall | 32 | 8 | 45.954 | 45.970 | 53.113 | 53.090 |
 
 **Power.** The [switch fixture](tests/data/power.sp) is an inverter
 `SINV` of ideal voltage-controlled switches with 10 fF inside at its

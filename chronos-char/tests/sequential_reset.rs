@@ -258,6 +258,7 @@ struct Fake {
     /// Overrides the capture margin of every release edge when set.
     capture: Option<f64>,
     behaviour: Behaviour,
+    fall_width_pct: f64,
     calls: Count<usize>,
     /// The time from the measured edge to the horizon, by table point.
     horizons: RefCell<BTreeMap<String, f64>>,
@@ -268,6 +269,7 @@ impl Fake {
         Self {
             capture: None,
             behaviour: Behaviour::Model,
+            fall_width_pct: 70.0,
             calls: Count::new(0),
             horizons: RefCell::default(),
         }
@@ -497,8 +499,16 @@ impl Simulator for Fake {
                 // the sweep, and rests; the pin then asserts, leaving the
                 // inactive level on the edge opposite to its release, with
                 // the ramp of its own slew.
-                let clock_edge = if flop.rising { Rise } else { Fall };
-                assert_eq!(a.clock_ramp_ps, ramp(40.0, clock_edge), "{a:?}");
+                let clock_width_pct = if flop.rising {
+                    60.0
+                } else {
+                    self.fall_width_pct
+                };
+                assert_eq!(
+                    a.clock_ramp_ps,
+                    40.0 * 0.8 * 100.0 / clock_width_pct,
+                    "{a:?}"
+                );
                 let [init, returned] = a.clock_at_ps;
                 let init = endpoints(init, flop.rising, a.clock_ramp_ps);
                 let returned = endpoints(returned, !flop.rising, a.clock_ramp_ps);
@@ -507,8 +517,8 @@ impl Simulator for Fake {
                 assert!(
                     0.0 < init.0
                         && init.1 < returned.0
-                        && returned.1 < asserted.0
-                        && asserted.1 <= a.horizon_ps,
+                        && asserted.0 - returned.1 >= SETTINGS.settled_ps - 1e-9
+                        && asserted.1 <= a.horizon_ps + 1e-9,
                     "ramps out of order: {a:?}"
                 );
                 assert!(SWEEP.loads_ff.contains(&a.load_ff), "{a:?}");
@@ -996,6 +1006,24 @@ fn reset_references_that_do_not_hold_are_measurement_errors() {
 }
 
 #[test]
+fn the_assertion_ramp_starts_after_the_clock_settles_with_unequal_slew_windows() {
+    let skeleton = LIB
+        .replace(
+            "slew_lower_threshold_pct_fall : 15",
+            "slew_lower_threshold_pct_fall : 49.5",
+        )
+        .replace(
+            "slew_upper_threshold_pct_fall : 85",
+            "slew_upper_threshold_pct_fall : 50.5",
+        );
+    let simulator = Fake {
+        fall_width_pct: 1.0,
+        ..Fake::new()
+    };
+    characterize(&skeleton, &SWEEP, &simulator).unwrap();
+}
+
+#[test]
 fn an_output_that_does_not_take_the_reset_level_is_a_typed_error() {
     // The first cell and output of the skeleton, on the assertion at the
     // first slew and load of the grid: the output never crosses when the
@@ -1013,7 +1041,7 @@ fn an_output_that_does_not_take_the_reset_level_is_a_typed_error() {
     assert!(expected(&err), "{err}");
     assert_eq!(
         err.to_string(),
-        "DFFRN/Q fall: the output did not take the reset level when RN asserted"
+        "DFFRN/Q fall: could not measure the output transition when RN asserted"
     );
     let err = characterize(LIB, &SWEEP, &Fake::behaving(Behaviour::WeakAssertion)).unwrap_err();
     assert!(expected(&err), "{err}");
@@ -1032,7 +1060,7 @@ fn an_output_that_does_not_take_the_reset_level_is_a_typed_error() {
     );
     assert_eq!(
         err.to_string(),
-        "DFFP/QN fall: the output did not take the reset level when P asserted"
+        "DFFP/QN fall: could not measure the output transition when P asserted"
     );
 }
 

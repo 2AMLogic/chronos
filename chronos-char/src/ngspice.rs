@@ -4,8 +4,8 @@
 //! stdin.
 
 use super::{
-    identifier, other, Assertion, Capture, Corner, Error, Measurement, Outcome, Reset, Simulator,
-    Stimulus,
+    flop, identifier, other, ramp_lead, Assertion, Capture, Corner, Error, Measurement, Outcome,
+    Reset, Simulator, Stimulus,
 };
 use chronos::liberty::{Cell, Direction};
 use chronos::sta::Transition::{self, Fall, Rise};
@@ -167,15 +167,7 @@ impl<'a> Ngspice<'a> {
         } else {
             (volts, 0.0)
         };
-        // The fraction of a ramp before its crossing: the input threshold on
-        // a rise, its complement on a fall.
-        let lead = |edge: Transition| {
-            if edge == Rise {
-                c.rise_v / volts
-            } else {
-                1.0 - c.fall_v / volts
-            }
-        };
+        let lead = |edge| ramp_lead(edge, c.rise_v, c.fall_v, volts);
         let supply = format!("{prefix}supply");
         let clock = format!("{prefix}ck");
         let data = format!("{prefix}d");
@@ -350,15 +342,7 @@ impl<'a> Ngspice<'a> {
         } else {
             (volts, 0.0)
         };
-        // The fraction of a ramp before its crossing: the input threshold on
-        // a rise, its complement on a fall.
-        let lead = |edge: Transition| {
-            if edge == Rise {
-                a.rise_v / volts
-            } else {
-                1.0 - a.fall_v / volts
-            }
-        };
+        let lead = |edge| ramp_lead(edge, a.rise_v, a.fall_v, volts);
         let supply = format!("{prefix}supply");
         let clock = format!("{prefix}ck");
         let data = format!("{prefix}d");
@@ -392,6 +376,7 @@ impl<'a> Ngspice<'a> {
             a.ramp_ps,
         );
         writeln!(deck, "V{reset} {reset} 0 PWL({})", pwl(&reset, &points)?).unwrap();
+        let assert_start = points[1].0;
         if a.load_ff > 0.0 {
             writeln!(deck, "C{prefix}load {output} 0 {}f", a.load_ff).unwrap();
         }
@@ -404,9 +389,9 @@ impl<'a> Ngspice<'a> {
             a.output,
             Some(a.pin),
         );
-        // Each target is the first output crossing of the edge the assertion
-        // drives, after the clock returned: the initializing capture took
-        // the output the other way, and nothing else moves it.
+        // Start at the assertion ramp so clock feedthrough cannot count as
+        // the output transition. A crossing during the ramp can precede the
+        // input threshold and produce a negative delay.
         let reset_v = if assertion == Rise {
             a.rise_v
         } else {
@@ -419,15 +404,18 @@ impl<'a> Ngspice<'a> {
         ] {
             writeln!(
                 deck,
-                ".meas tran {key} TRIG v({reset}) VAL={reset_v} {assertion}=1 TARG v({output}) VAL={volts_at} {}=1 TD={returned}p",
+                ".meas tran {key} TRIG v({reset}) VAL={reset_v} {assertion}=1 TARG v({output}) VAL={volts_at} {}=1 TD={assert_start}p",
                 a.output_edge
             ).unwrap();
         }
-        // The charge of the assertion covers its ramp through the end of the run.
         writeln!(
             deck,
-            ".meas tran q_r INTEG i(V{reset}) FROM={}p TO={end}p",
-            a.assert_at_ps - a.ramp_ps
+            ".meas tran q_r INTEG i(V{reset}) FROM={assert_start}p TO={end}p"
+        )
+        .unwrap();
+        writeln!(
+            deck,
+            ".meas tran initial FIND v({output}) AT={assert_start}p"
         )
         .unwrap();
         // The last solver point can fall just short of the stop time.
@@ -658,9 +646,20 @@ impl Simulator for Ngspice<'_> {
                 deck.push_str(".end\n");
                 let output = run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
                 let log = simulator_log(&output)?;
+                let initial_v = measurement(&log, "initial").ok_or_else(|| {
+                    Error::Measurement(format!(
+                        "{} {a:?}: missing or invalid initial voltage",
+                        cell.name
+                    ))
+                })?;
                 // The clock only captures beforehand and the data never
                 // moves: the assertion alone has a charge.
-                outcome(&log, cell, a, [false, false, true])
+                let mut reading = outcome(&log, cell, a, [false, false, true])?;
+                if !flop::at_rail(initial_v, other(a.output_edge), corner.voltage) {
+                    reading.delay_ps = None;
+                    reading.slew_ps = None;
+                }
+                Ok(reading)
             })
             .collect()
     }
