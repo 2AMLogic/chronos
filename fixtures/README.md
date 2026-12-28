@@ -118,6 +118,7 @@ with OpenSTA 3.1.0 in the same way as the exception cases, by
 | Case | States |
 |---|---|
 | `reg_to_reg/clocks/latency_uncertainty.sdc` | a propagated clock with 8 ps of source latency on its rising edge and 5 ps on its falling edge, a 3 ps network latency that the timed network takes the place of, 5 ps of setup uncertainty and 7 ps of hold uncertainty, on the clock |
+| `reg_to_reg/clocks/bounded_output.sdc` | 8 ps of source latency with maximum and minimum delay bounds on `dout`: it moves the launch and not the requirement |
 | `inv_chain/clocks/latency_uncertainty.sdc` | a virtual clock with 6 ps early and 9 ps late of source latency, 3 ps of network latency, and both uncertainties, which the input and the output delay pay |
 | `async_reset/clocks/uncertainty.sdc` | a propagated clock with 4 ps of source latency and both uncertainties, which the recovery and the removal check pay like setup and hold |
 | `async_reset/clocks/port_uncertainty.sdc` | the same stated on the clock's port: the checks pay it and the output delay of `dout` does not |

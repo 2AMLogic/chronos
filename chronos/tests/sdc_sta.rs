@@ -1496,3 +1496,56 @@ fn ideal_network_latency_is_paid_once_past_a_checked_gate() {
     }
     assert!((find(&late, "ff/D", Analysis::Max).slack + 5.0).abs() < 1e-9);
 }
+
+/// The delays and slacks here are OpenSTA 3.1.0's for the same design and
+/// constraints: the buffer takes 20 ps.
+#[test]
+fn an_input_delay_at_a_clock_source_launches_data_beside_the_clock() {
+    let verilog = "module top (input clk, output z); BUF b (.A(clk), .Z(z)); endmodule";
+    let time = |input_delay: &str| {
+        time_design(
+            verilog,
+            &format!(
+                "create_clock -name c -period 100 [get_ports clk]
+                 create_clock -name v -period 100
+                 set_input_transition 20 [get_ports clk]
+                 {input_delay}
+                 set_output_delay 10 -clock v [get_ports z]
+                 set_output_delay -min -25 -clock v [get_ports z]
+                 set_clock_latency -source 8 [get_clocks c]"
+            ),
+        )
+    };
+    // Each case: the input delay, then the arrival, the slack and the launch
+    // latency of the early and of the late path. The clock's own launches
+    // arrive at 28 ps and, by its falling edge, at 78 ps.
+    for (input_delay, early, late) in [
+        ("", [28.0, 3.0, 8.0], [78.0, 12.0, 8.0]),
+        // The input launch wins the early analysis.
+        (
+            "set_input_delay 0 -clock v [get_ports clk]",
+            [20.0, -5.0, 0.0],
+            [78.0, 12.0, 8.0],
+        ),
+        // The input launch wins the late analysis, and the clock's waveform
+        // stays where it was.
+        (
+            "set_input_delay 60 -clock v [get_ports clk]",
+            [28.0, 3.0, 8.0],
+            [80.0, 10.0, 0.0],
+        ),
+        // A delay counting from the clock of the port launches nothing more.
+        (
+            "set_input_delay 60 -clock c [get_ports clk]",
+            [28.0, 3.0, 8.0],
+            [78.0, 12.0, 8.0],
+        ),
+    ] {
+        let result = time(input_delay);
+        for (analysis, expected) in [(Analysis::Min, early), (Analysis::Max, late)] {
+            let path = slack(&result, "z", analysis, expected[1]);
+            let launch = path.launch_reference.expect("a launch reference");
+            near_triple([path.arrival, path.slack, launch.latency], expected);
+        }
+    }
+}

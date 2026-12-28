@@ -302,6 +302,45 @@ fn latency_moves_both_references_and_uncertainty_the_required_time() -> R<()> {
 }
 
 #[test]
+fn no_latency_moves_the_requirement_of_a_bounded_output() -> R<()> {
+    let fixture = &fixtures::ALL[2];
+    let sdc = case(fixture, "bounded_output")?;
+    let text = captured(fixture, "bounded_output")?;
+    let (result, _) = differential(fixture, "bounded_output", &sdc, parse_report(&text))?;
+    for (analysis, required, bound) in [
+        (Analysis::Max, 70.0, Adjustment::MaxDelay(80.0)),
+        (Analysis::Min, 20.0, Adjustment::MinDelay(40.0)),
+    ] {
+        let found = path(&result, "dout", analysis);
+        near(found.required, required, "required");
+        near(found.capture, 0.0, "capture");
+        assert_eq!(found.adjustments[0], bound);
+        let reference = found.capture_reference.ok_or("no capture reference")?;
+        near(reference.latency, 0.0, "capture latency");
+        let launch = found.launch_reference.ok_or("no launch reference")?;
+        near(launch.latency, 8.0, "launch latency");
+    }
+
+    // Without the bounds the output counts from its clock, latency and all.
+    let unbounded = fs::read_to_string(&sdc)?
+        .lines()
+        .filter(|line| !line.starts_with("set_max_delay") && !line.starts_with("set_min_delay"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let library = design::library()?;
+    let verilog = fs::read_to_string(fixture.verilog())?;
+    let design = chronos::netlist::parse(&verilog)?;
+    let netlist =
+        chronos::netlist::link(design.module(fixture.top()).ok_or("missing top")?, &library)?;
+    let constraints = chronos::sdc::parse(&unbounded, &netlist, &library)?;
+    let result = sta::analyze(&netlist, &TimingConstraints::try_from(&constraints)?)?;
+    let found = path(&result, "dout", Analysis::Max);
+    near(found.capture, 108.0, "capture");
+    near(found.required, 98.0, "required");
+    Ok(())
+}
+
+#[test]
 fn physical_clock_latency_round_trips_on_each_trace() -> R<()> {
     let fixture = fixtures::by_name("reg_to_reg").ok_or("missing reg_to_reg")?;
     let library = design::library()?;
@@ -584,7 +623,7 @@ fn the_clock_cases_match_the_captured_oracle_reports() -> R<()> {
             count += 1;
         }
     }
-    assert_eq!(count, 4, "one captured report per case");
+    assert_eq!(count, 5, "one captured report per case");
     Ok(())
 }
 
