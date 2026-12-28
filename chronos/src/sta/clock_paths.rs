@@ -114,10 +114,12 @@ impl Analyzer<'_, '_> {
         // Walk back from the consumers. A register or an untimed branch
         // keeps its network waveform. A data endpoint consumes reachable
         // waveform edges, while reconvergent data can need either polarity.
+        // A pin with a pulse width or period limit consumes the waveform.
+        let limited = self.limited_vertices();
         for &v in self.graph.order.iter().rev() {
             for to in EDGES_BY_INDEX {
                 let at = &mut uses[v.0][to.index()];
-                at.network |= self.graph.vertices[v.0].clock || !at.data;
+                at.network |= self.graph.vertices[v.0].clock || limited[v.0] || !at.data;
                 let needed = *at;
                 for (edge, from) in self.fanin_transitions(v, to) {
                     if !clock_to_output(edge) {
