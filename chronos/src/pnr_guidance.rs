@@ -150,6 +150,8 @@ use crate::sta::{supports_coordinates, Analysis, TimingConstraints, TimingResult
 ///     outputs: [("b".to_owned(), OutputConstraint {
 ///         clock: "vclk".to_owned(), delay_min: 1.0, delay_max: 5.0, pin_load: 12.0,
 ///     })].into(),
+///     clock_groups: Vec::new(),
+///     interclock_uncertainty: Default::default(),
 ///     wire_caps: Default::default(), exceptions: Vec::new(), disabled: Vec::new(),
 ///     derate: Default::default(),
 /// };

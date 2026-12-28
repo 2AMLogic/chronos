@@ -112,6 +112,8 @@ impl TryFrom<&Constraints<'_>> for TimingConstraints {
 
     fn try_from(sdc: &Constraints<'_>) -> Result<Self, Self::Error> {
         let mut timing = Self {
+            clock_groups: sdc.clock_groups.clone(),
+            interclock_uncertainty: sdc.interclock_uncertainty.clone(),
             exceptions: sdc.exceptions.clone(),
             derate: sdc.derate,
             disabled: sdc.disabled.clone(),
