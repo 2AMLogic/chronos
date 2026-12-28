@@ -1,9 +1,11 @@
 //! Characterize an edge-triggered flip-flop with one clock and one data pin,
 //! and at most one asynchronous clear or preset pin.
 //!
-//! The capture bench is shared with [`super::latch`]: the timeline of a
-//! capture, the run of one capture and the search of one table point know
-//! a clock, a data pin and an output, and nothing about the cell between.
+//! The capture bench and the setup and hold sweep are shared with
+//! [`super::latch`]: the timeline of a capture, the run of one capture,
+//! the search of one table point and the walk of the grid know a clock, a
+//! data pin and an output, and nothing about the cell between. Each cell
+//! judges its own points where it calls the sweep.
 //!
 //! The clock-to-output tables come from captures with the data settled on
 //! both sides of the measured edge. The setup and hold tables come from the
@@ -551,6 +553,73 @@ impl Point<'_> {
     }
 }
 
+/// The setup and hold tables of `data` against the `clock_edge` of `clock`
+/// that captures it: each edge of the data a table, over the clock's slews
+/// in rows and the data's in columns, searched at the smallest load of the
+/// sweep on `output`, the first output of the cell, with the reset pin at
+/// `reset`. Each point is searched by `search_point`, which runs its
+/// settled reference and judges its trials.
+pub(super) fn setup_hold_tables<'a>(
+    job: &Job<'_>,
+    clock: &'a str,
+    data: &'a str,
+    clock_edge: Transition,
+    output: (&'a str, bool),
+    reset: Option<(&'a ResetPin<'a>, f64)>,
+    mut search_point: impl FnMut(Check, &Point<'a>) -> Result<f64, Error>,
+) -> Result<Vec<Constraint<'a>>, Error> {
+    let sweep = job.sweep;
+    let t = job.thresholds;
+    let (observed, inverting) = output;
+    let load_ff = sweep.loads_ff[0];
+    let mut constraints = Vec::new();
+    for check in [Check::Setup, Check::Hold] {
+        let (mut rise, mut fall) = (Vec::new(), Vec::new());
+        for edge in [Rise, Fall] {
+            let values = if edge == Rise { &mut rise } else { &mut fall };
+            // The constrained transition leaves the first data level in a
+            // setup trial and returns to it in a hold trial.
+            let data_high = match check {
+                Check::Setup => edge == Fall,
+                Check::Hold => edge == Rise,
+                _ => unreachable!("a data check"),
+            };
+            for &clock_slew in sweep.slews_ps {
+                let clock_ramp_ps = t.ramp_ps(clock_slew, clock_edge)?;
+                for &data_slew in sweep.slews_ps {
+                    let point = Point {
+                        bench: Bench {
+                            clock,
+                            data,
+                            output: observed,
+                            clock_edge,
+                            clock_ramp_ps,
+                            data_ramp_ps: t.ramp_ps(data_slew, edge)?,
+                            load_ff,
+                            reset,
+                        },
+                        pin: data,
+                        edge,
+                        clock_slew_ps: clock_slew,
+                        data_slew_ps: data_slew,
+                        data_high,
+                        output_edge: captured(data_high, inverting),
+                    };
+                    values.push(search_point(check, &point)?);
+                }
+            }
+        }
+        constraints.push(Constraint {
+            pin: data,
+            related: clock,
+            timing_type: check_type(check, clock_edge),
+            rise: Some(rise),
+            fall: Some(fall),
+        });
+    }
+    Ok(constraints)
+}
+
 /// Write the tables of one flip-flop and record what its searches took.
 pub(crate) fn characterize(
     job: &Job<'_>,
@@ -652,77 +721,43 @@ pub(crate) fn characterize(
     let first_search = report.searches.len();
     let (observed, inverting) = flop.outputs[0];
     let load_ff = sweep.loads_ff[0];
-    let mut constraints = Vec::new();
-    for check in [Check::Setup, Check::Hold] {
-        let (mut rise, mut fall) = (Vec::new(), Vec::new());
-        for edge in [Rise, Fall] {
-            let values = if edge == Rise { &mut rise } else { &mut fall };
-            // The constrained transition leaves the first data level in a
-            // setup trial and returns to it in a hold trial.
-            let data_high = match check {
-                Check::Setup => edge == Fall,
-                Check::Hold => edge == Rise,
-                _ => unreachable!("a data check"),
-            };
-            for &clock_slew in sweep.slews_ps {
-                let clock_ramp_ps = t.ramp_ps(clock_slew, flop.edge)?;
-                for &data_slew in sweep.slews_ps {
-                    let point = Point {
-                        bench: Bench {
-                            clock: flop.clock,
-                            data: flop.data,
-                            output: observed,
-                            clock_edge: flop.edge,
-                            clock_ramp_ps,
-                            data_ramp_ps: t.ramp_ps(data_slew, edge)?,
-                            load_ff,
-                            reset: inactive,
-                        },
-                        pin: flop.data,
-                        edge,
-                        clock_slew_ps: clock_slew,
-                        data_slew_ps: data_slew,
-                        data_high,
-                        output_edge: captured(data_high, inverting),
-                    };
-                    let reference = point.capture(job, Trial::Settled)?;
-                    let settled_delay_ps = match reference.delay_ps {
-                        Some(delay) if captured_ok(&reference, point.output_edge, voltage) => delay,
-                        _ => {
-                            return Err(Error::Measurement(format!(
-                                "{}/{observed} {}: the {check} {} capture with the data settled \
-                                 did not take",
-                                cell.name,
-                                point.output_edge,
-                                constraint_name(edge)
-                            )));
-                        }
-                    };
-                    values.push(point.search(
-                        job,
-                        check,
-                        |outcome| {
-                            passes(
-                                outcome,
-                                point.output_edge,
-                                settled_delay_ps,
-                                settings.degradation,
-                                voltage,
-                            )
-                        },
-                        report,
-                    )?);
+    let mut constraints = setup_hold_tables(
+        job,
+        flop.clock,
+        flop.data,
+        flop.edge,
+        (observed, inverting),
+        inactive,
+        |check, point| {
+            let reference = point.capture(job, Trial::Settled)?;
+            let settled_delay_ps = match reference.delay_ps {
+                Some(delay) if captured_ok(&reference, point.output_edge, voltage) => delay,
+                _ => {
+                    return Err(Error::Measurement(format!(
+                        "{}/{observed} {}: the {check} {} capture with the data settled did not \
+                         take",
+                        cell.name,
+                        point.output_edge,
+                        constraint_name(point.edge)
+                    )));
                 }
-            }
-        }
-        constraints.push(Constraint {
-            pin: flop.data,
-            related: flop.clock,
-            timing_type: check_type(check, flop.edge),
-            rise: Some(rise),
-            fall: Some(fall),
-        });
-    }
+            };
+            point.search(
+                job,
+                check,
+                |outcome| {
+                    passes(
+                        outcome,
+                        point.output_edge,
+                        settled_delay_ps,
+                        settings.degradation,
+                        voltage,
+                    )
+                },
+                report,
+            )
+        },
+    )?;
 
     // Recovery and removal tables of the reset pin, over the clock slews
     // and its release slews: the table of its release edge alone.
