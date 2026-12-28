@@ -557,8 +557,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use crate::graph::{
-    build_with, Edge, EdgeId, EdgeKind, GraphError, GraphOptions, LatchPins, Role, TimingCheck,
-    TimingGraph, Vertex, VertexId,
+    build_without, DisabledTiming, Edge, EdgeId, EdgeKind, GraphError, GraphOptions, LatchPins,
+    Role, TimingCheck, TimingGraph, Vertex, VertexId,
 };
 use crate::liberty::{
     Direction, Pin, SlewThresholds, Table, TimingArc, TimingSense, TimingType, Variable,
@@ -684,6 +684,7 @@ use exceptions::{Capture, Origin, Requirement, Tag};
 ///     )].into(),
 ///     wire_caps: Default::default(),
 ///     exceptions: Vec::new(),
+///     disabled: Vec::new(),
 /// };
 /// let timing = analyze(&netlist, &constraints)?;
 ///
@@ -768,6 +769,7 @@ pub fn analyze(
 /// let netlist = link(&parse(netlist_src)?.modules[0], &library)?;
 /// # let constraints = TimingConstraints {
 /// #     exceptions: Vec::new(),
+/// #     disabled: Vec::new(),
 /// #     clocks: [(
 /// #         "vclk".to_owned(),
 /// #         Clock {
@@ -1017,6 +1019,7 @@ impl Default for AnalysisOptions {
 /// let netlist = link(&parse(netlist_src)?.modules[0], &library)?;
 /// # let constraints = TimingConstraints {
 /// #     exceptions: Vec::new(),
+/// #     disabled: Vec::new(),
 /// #     clocks: [(
 /// #         "vclk".to_owned(),
 /// #         Clock {
@@ -1101,11 +1104,12 @@ pub fn analyze_with_options(
     spef: Option<&Spef>,
     options: &AnalysisOptions,
 ) -> Result<TimingResult, StaError> {
-    let graph = build_with(
+    let graph = build_without(
         netlist,
         &GraphOptions {
             clear_preset_arcs: options.clear_preset_arcs,
         },
+        &constraints.disabled,
     )?;
     analyze_with_graph(netlist, &graph, constraints, spef, options)
 }
@@ -1220,6 +1224,7 @@ pub(crate) fn analyze_with_graph<'a, 'lib>(
 ///     )].into(),
 ///     wire_caps: Default::default(),
 ///     exceptions: Vec::new(),
+///     disabled: Vec::new(),
 /// };
 /// let detail = analyze_detailed(&netlist, &constraints, None, &AnalysisOptions::default())?;
 ///
@@ -1255,11 +1260,12 @@ pub fn analyze_detailed(
     spef: Option<&Spef>,
     options: &AnalysisOptions,
 ) -> Result<TimingDetail, StaError> {
-    let graph = build_with(
+    let graph = build_without(
         netlist,
         &GraphOptions {
             clear_preset_arcs: options.clear_preset_arcs,
         },
+        &constraints.disabled,
     )?;
     let mut analyzer = Analyzer::new(netlist, &graph, constraints, spef, options)?;
     let result = analyzer.run()?;
@@ -1363,6 +1369,10 @@ pub struct TimingConstraints {
     /// The four SDC timing exceptions in command order. Unsupported
     /// selectors return [`StaError::UnsupportedException`].
     pub exceptions: Vec<Exception>,
+    /// The timing that `set_disable_timing` leaves out of the graph the
+    /// analysis builds. A check whose clock it cuts off is not made. An
+    /// entry that selects nothing in the netlist has no effect.
+    pub disabled: Vec<DisabledTiming>,
 }
 
 impl TimingConstraints {
@@ -3925,7 +3935,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         // Delay calculation starts at every root. Ports without a transition
         // constraint and floating pins start with zero slew.
         for (v, vertex) in self.graph.vertices.iter().enumerate() {
-            if delay_root(vertex) {
+            if delay_root(vertex) && !vertex.net_cut {
                 physical[v] = self.starts[v].map_or([0.0; 2], |s| s.slew).map(Some);
             }
         }
@@ -4149,6 +4159,12 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         // timed through it reports the missing table.
         let through =
             |e, slew| allow_missing_table(self.physical_timing(e, slew, to).map(|(_, out)| out));
+        // A disabled pin still hands its transition to the loads of its net.
+        if let Some(from) = self.graph.vertices[v.0].slew_from {
+            if let Some(slew) = physical[from.0][to.index()] {
+                keep(slew);
+            }
+        }
         for (e, edge, from) in fanin {
             // Use the clock waveform for clock-to-output arcs and branches
             // serving only the clock network.
@@ -5107,6 +5123,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 }
             }
             if captures.len() == before {
+                // Disabled timing took the clock away: the check is not made.
+                if !self.has_delay_bounds && self.graph.vertices[check.related.0].cut_off {
+                    continue;
+                }
                 if !self.has_delay_bounds {
                     return Err(self.no_capture_clock(v, check));
                 }
@@ -6042,6 +6062,7 @@ mod tests {
                 .collect(),
             wire_caps: BTreeMap::new(),
             exceptions: Vec::new(),
+            disabled: Vec::new(),
         }
     }
 
@@ -6296,6 +6317,7 @@ mod tests {
             .into(),
             wire_caps: BTreeMap::new(),
             exceptions: Vec::new(),
+            disabled: Vec::new(),
         }
     }
 
@@ -11018,6 +11040,7 @@ mod tests {
             .into(),
             wire_caps: BTreeMap::new(),
             exceptions: Vec::new(),
+            disabled: Vec::new(),
         }
     }
 

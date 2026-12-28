@@ -4,9 +4,9 @@ use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse as parse_design};
 use chronos::sdc;
 use chronos::sta::{
-    analyze, analyze_with_options, Adjustment, Analysis, AnalysisOptions, ClockPropagation,
-    InputConstraint, InputReference, SdcConversionError as Error, StaError, TimingConstraints,
-    TimingResult, Transition,
+    analyze, analyze_detailed, analyze_with_options, Adjustment, Analysis, AnalysisOptions,
+    ClockPropagation, InputConstraint, InputReference, SdcConversionError as Error, StaError,
+    TimingConstraints, TimingResult, Transition,
 };
 
 const DESIGN: &str = "module top(input a, input clk, output b);
@@ -1604,5 +1604,106 @@ fn an_input_delay_at_a_clock_source_launches_data_beside_the_clock() {
             let launch = path.launch_reference.expect("a launch reference");
             near_triple([path.arrival, path.slack, launch.latency], expected);
         }
+    }
+}
+
+/// What `set_disable_timing` leaves of `design` under `command`: the arrivals
+/// that reach each named pin, early and late.
+fn disabled(
+    design: &str,
+    command: &str,
+) -> Result<chronos::sta::TimingDetail, Box<dyn std::error::Error>> {
+    let library = stdcells();
+    let design = parse_design(design)?;
+    let netlist = link(&design.modules[0], &library)?;
+    let source = format!(
+        "create_clock -name clk -period 100 [get_ports clk]
+         set_input_transition 20 [all_inputs]
+         set_input_delay 1 -clock clk [get_ports d]
+         set_output_delay 1 -clock clk [all_outputs]
+         {command}"
+    );
+    let constraints = TimingConstraints::try_from(&sdc::parse(&source, &netlist, &library)?)?;
+    let options = AnalysisOptions::default();
+    Ok(analyze_detailed(&netlist, &constraints, None, &options)?)
+}
+
+#[test]
+fn a_disabled_arc_carries_no_arrival_and_its_neighbours_do() {
+    // The pins of the two gates, by the order of their vertices.
+    let design = "module top(input clk, input d, output y, output z);
+        NAND2 u1(.A(d), .B(d), .ZN(y)); NAND2 u2(.A(d), .B(d), .ZN(z)); endmodule";
+    let reached = |command: &str| {
+        let detail = disabled(design, command).unwrap();
+        let ends: Vec<_> = detail
+            .result
+            .paths
+            .iter()
+            .map(|path| {
+                let through = path.points[path.points.len() - 3].pin.clone();
+                (path.endpoint.clone(), path.analysis, through)
+            })
+            .collect();
+        ends
+    };
+    let all = reached("");
+    assert_eq!(all.len(), 4);
+    let cut = reached("set_disable_timing -from A -to ZN [get_cells u1]");
+    // `y` keeps both analyses, through `B` alone; `z` is untouched.
+    assert_eq!(cut.len(), 4);
+    assert!(cut
+        .iter()
+        .all(|(end, _, through)| end != "y" || through == "u1/B"));
+    let whole = reached("set_disable_timing [get_cells u1]");
+    assert!(whole.iter().all(|(end, _, _)| end == "z"));
+    assert_eq!(whole.len(), 2);
+}
+
+#[test]
+fn a_targeted_check_is_gone_and_the_others_stay() {
+    let design = "module top(input clk, input d, output q);
+        wire n; DFF ff1(.CK(clk), .D(d), .Q(n)); DFF ff2(.CK(clk), .D(n), .Q(q)); endmodule";
+    let checked = |command: &str| {
+        let detail = disabled(design, command).unwrap();
+        let mut ends: Vec<_> = detail
+            .result
+            .paths
+            .iter()
+            .map(|path| path.endpoint.clone())
+            .filter(|end| end.ends_with("/D"))
+            .collect();
+        ends.sort();
+        ends
+    };
+    assert_eq!(checked(""), ["ff1/D", "ff1/D", "ff2/D", "ff2/D"]);
+    assert_eq!(
+        checked("set_disable_timing -from CK -to D [get_cells ff2]"),
+        ["ff1/D", "ff1/D"]
+    );
+    // The instance form keeps the checks of the cell it names.
+    assert_eq!(
+        checked("set_disable_timing [get_cells ff2]"),
+        ["ff1/D", "ff1/D", "ff2/D", "ff2/D"]
+    );
+}
+
+#[test]
+fn every_form_cuts_a_combinational_loop() {
+    let design = "module top(input clk, input d, output y);
+        wire n1, n2; NAND2 u1(.A(d), .B(n2), .ZN(n1)); NAND2 u2(.A(n1), .B(d), .ZN(n2));
+        BUF u3(.A(n2), .Z(y)); endmodule";
+    let looped = disabled(design, "").unwrap_err();
+    assert_eq!(
+        looped.to_string(),
+        "loop in the timing graph -> u1.B -> u1.ZN -> u2.A -> u2.ZN -> u1.B"
+    );
+    for command in [
+        "set_disable_timing [get_cells u1]",
+        "set_disable_timing -from B -to ZN [get_cells u1]",
+        "set_disable_timing [get_pins u1/B]",
+        "set_disable_timing [get_pins u1/ZN]",
+    ] {
+        let detail = disabled(design, command).unwrap();
+        assert!(!detail.result.paths.is_empty(), "{command}");
     }
 }

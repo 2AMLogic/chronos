@@ -19,7 +19,9 @@
 //!   that of the wire;
 //! * `set_false_path`, `set_multicycle_path`, `set_max_delay` and
 //!   `set_min_delay`, the timing exceptions, which name the paths they apply
-//!   to with `-from`, `-through` and `-to`.
+//!   to with `-from`, `-through` and `-to`;
+//! * `set_disable_timing`, which leaves timing out of the analysis, as
+//!   described below.
 //!
 //! Each command takes the objects it applies to from a query in brackets:
 //! `[get_ports ...]`, `[get_nets ...]`, `[get_clocks ...]`, `[all_inputs]` or
@@ -68,6 +70,32 @@
 //! The uncertainty between two clocks,
 //! written with `-from` or `-to`, is not read.
 //!
+//! `set_disable_timing` takes one query, and its forms select:
+//!
+//! * `[get_cells u1]`: every delay arc of the instance, the clock-to-output,
+//!   `clear` and `preset` arcs included. Its setup, hold, recovery and
+//!   removal checks stay.
+//! * `-from A -to Z [get_cells u1]`: the delay arcs and the checks of `u1`
+//!   from its cell's pin `A` to its pin `Z`, in that direction only; a check
+//!   leads from its clock pin, so `-from CK -to D` removes the setup and hold
+//!   checks of a flip-flop. `-from` and `-to` come together.
+//! * `[get_pins u1/A]`: what leaves the pin, which is the delay arcs it is
+//!   the related pin of, the net edges it drives and the checks timed against
+//!   it. So an input pin of a gate loses the paths through it from that
+//!   input, and an output pin the paths it drives. A checked data pin, which
+//!   nothing leaves, keeps its check.
+//! * `[get_ports p]`: what leaves the port, so an input port launches no
+//!   path, and a clock port no clock. An output port drives nothing in the
+//!   module, so naming it changes nothing.
+//!
+//! The pin and port forms select what OpenSTA 3.1.0 does, for slews too. A
+//! disabled arc takes no part in slew calculation. The loads of a disabled
+//! output pin still see its transition, unless the pin was disabled to cut a
+//! loop, and those of a disabled input port see none. A check whose clock
+//! is cut off by any of these is not made. A query may name several objects.
+//! The arcs still load their nets. Library cells and library pins cannot be
+//! named.
+//!
 //! Nothing here panics on input. What cannot be read is an [`SdcError`] with
 //! the span of the token at fault.
 
@@ -80,6 +108,7 @@ use std::fmt;
 use crate::liberty::Library;
 use crate::netlist::Netlist;
 
+pub use crate::graph::DisabledTiming;
 pub use crate::liberty::{Pos, Span};
 pub use model::{
     Bound, Checks, Clock, ClockLatency, Constraints, Delay, Edge, Exception, FalsePath, Latency,
@@ -254,6 +283,16 @@ pub enum SdcErrorKind {
     },
     /// A timing exception has no start, through or end selector.
     MissingPathSelector,
+    /// A `set_disable_timing` whose two pins the cell joins by no delay arc
+    /// and no timing check in that direction.
+    NoTimingArc {
+        /// The name of the instance.
+        instance: String,
+        /// The pin `-from` names.
+        from: String,
+        /// The pin `-to` names.
+        to: String,
+    },
     /// A net bit that is not a port, where a port is needed.
     NotAPort {
         /// The net bit.
@@ -353,6 +392,10 @@ impl fmt::Display for SdcErrorKind {
             Self::AmbiguousPin { name } => {
                 write!(f, "pin name {name:?} matches multiple connections")
             }
+            Self::NoTimingArc { instance, from, to } => write!(
+                f,
+                "cell {instance:?} has no timing arc from pin {from:?} to pin {to:?}"
+            ),
             Self::MissingPathSelector => write!(f, "a timing exception needs a path selector"),
             Self::NotAPort { name } => write!(f, "{name:?} is not a port"),
             Self::NotAnInput { port } => write!(f, "port {port:?} is not an input"),

@@ -219,6 +219,7 @@
 //!     )].into(),
 //!     wire_caps: Default::default(),
 //!     exceptions: Vec::new(),
+//!     disabled: Vec::new(),
 //! };
 //! let model = extract(&MacroRequest {
 //!     netlist: &netlist,
@@ -606,7 +607,7 @@ pub enum ModelError {
         /// `is -1 fF`.
         what: String,
     },
-    /// The constraints state a timing exception.
+    /// The constraints state a timing exception, or disable timing.
     TimingException {
         /// The command that stated it: `set_false_path`,
         /// `set_multicycle_path`, `set_max_delay` or `set_min_delay`.
@@ -996,6 +997,11 @@ impl<'a, 'lib> Block<'a, 'lib> {
         if let Some(exception) = constraints.exceptions.first() {
             return Err(ModelError::TimingException {
                 command: exception_command(exception),
+            });
+        }
+        if !constraints.disabled.is_empty() {
+            return Err(ModelError::TimingException {
+                command: "set_disable_timing",
             });
         }
         let mut clocks = constraints.clocks.iter();
