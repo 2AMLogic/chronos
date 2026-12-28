@@ -157,10 +157,12 @@ impl<'a> Ngspice<'a> {
     }
 
     // One operating point: the inputs at their rails, no load, no stimulus.
+    // At ngspice's default tolerance the transient can drift from that point
+    // by more than the leakage of a transistor-level cell.
     fn leakage_body(&self, cell: &Cell, corner: Corner, high: &[&str], prefix: &str) -> String {
         let supply = format!("{prefix}supply");
         let mut deck = format!(
-            "chronos leakage characterization\n{}\n.temp {}\nV{prefix}dd {supply} 0 {}\n",
+            "chronos leakage characterization\n{}\n.temp {}\n.options reltol=1e-5\nV{prefix}dd {supply} 0 {}\n",
             self.source, corner.temperature, corner.voltage
         );
         write!(deck, "X{prefix}cell").unwrap();

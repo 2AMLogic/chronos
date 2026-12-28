@@ -201,6 +201,28 @@ fn ps(log: &str, name: &str) -> f64 {
 }
 
 #[test]
+fn leakage_reads_the_operating_point_of_a_bsim4_cell() {
+    if !common::ngspice::installed("characterization") {
+        return;
+    }
+    let ast = parse(include_str!("data/demo.lib")).unwrap();
+    let library = Library::from_ast(&ast).unwrap();
+    let corner = Corner {
+        voltage: 1.8,
+        temperature: 25.0,
+    };
+    let source = ".include tests/data/leakage-inv.sp";
+    let amperes = Ngspice::new(source)
+        .leakage(library.cell("INV").unwrap(), corner, &[&[]])
+        .unwrap()[0];
+    let expected = -reading(&reference("leakage-inv.cir"), "i(vdd)");
+    assert!(
+        (amperes - expected).abs() <= 0.01 * expected,
+        "{amperes} A vs the operating point's {expected} A"
+    );
+}
+
+#[test]
 fn global_model_nodes_are_isolated_from_the_bench_and_other_stimuli() {
     if !common::ngspice::installed("characterization") {
         return;
