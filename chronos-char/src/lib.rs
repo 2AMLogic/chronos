@@ -397,9 +397,11 @@ pub trait Simulator {
     /// Simulate assertions of the asynchronous clear or preset pin of a
     /// sequential cell. Return one outcome per assertion, in request order,
     /// each delay measured from the crossing of the assertion to that of
-    /// the output edge. Measure output crossings from the start of the
+    /// the output edge. Measure all three output crossings on the same
+    /// transition into the reset state, searching from the start of the
     /// assertion ramp. If the output has not settled at the opposite rail
-    /// at that point or does not cross, return an outcome without a delay.
+    /// at that point or the transition cannot be measured, return an
+    /// outcome without a delay.
     fn assert(
         &self,
         _cell: &Cell,

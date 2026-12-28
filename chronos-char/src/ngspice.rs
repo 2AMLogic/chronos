@@ -22,6 +22,14 @@ use std::process::{Command, Output, Stdio};
 const LEAD_IN_PS: f64 = 10.0;
 const OPERATING_POINT_PS: f64 = 1.0;
 
+// Measurement names for crossing each assertion threshold in the output
+// direction and in the opposite direction.
+const ASSERTION_CROSSINGS: [(&str, &str); 3] = [
+    ("delay", "delay_back"),
+    ("lo", "lo_back"),
+    ("hi", "hi_back"),
+];
+
 /// The ngspice backend. Use only trusted SPICE input, including any files
 /// referenced by `.include`. Subcircuit terminals are in Liberty pin order
 /// followed by supply and ground. Each transient runs separately after a
@@ -389,24 +397,23 @@ impl<'a> Ngspice<'a> {
             a.output,
             Some(a.pin),
         );
-        // Start at the assertion ramp so clock feedthrough cannot count as
-        // the output transition. A crossing during the ramp can precede the
-        // input threshold and produce a negative delay.
+        // Search from the start of the assertion ramp. Each time is
+        // relative to the input crossing, so it can be negative. Use the
+        // last crossings in both directions to distinguish the transition
+        // into the reset state from earlier excursions.
         let reset_v = if assertion == Rise {
             a.rise_v
         } else {
             a.fall_v
         };
-        for (key, volts_at) in [
-            ("delay", a.output_v),
-            ("lo", a.slew_from_v),
-            ("hi", a.slew_to_v),
-        ] {
-            writeln!(
-                deck,
-                ".meas tran {key} TRIG v({reset}) VAL={reset_v} {assertion}=1 TARG v({output}) VAL={volts_at} {}=1 TD={assert_start}p",
-                a.output_edge
-            ).unwrap();
+        let thresholds = [a.output_v, a.slew_from_v, a.slew_to_v];
+        for ((forward, backward), volts_at) in ASSERTION_CROSSINGS.into_iter().zip(thresholds) {
+            for (key, edge) in [(forward, a.output_edge), (backward, other(a.output_edge))] {
+                writeln!(
+                    deck,
+                    ".meas tran {key} TRIG v({reset}) VAL={reset_v} {assertion}=1 TARG v({output}) VAL={volts_at} {edge}=LAST TD={assert_start}p"
+                ).unwrap();
+            }
         }
         writeln!(
             deck,
@@ -655,7 +662,9 @@ impl Simulator for Ngspice<'_> {
                 // The clock only captures beforehand and the data never
                 // moves: the assertion alone has a charge.
                 let mut reading = outcome(&log, cell, a, [false, false, true])?;
-                if !flop::at_rail(initial_v, other(a.output_edge), corner.voltage) {
+                if !flop::at_rail(initial_v, other(a.output_edge), corner.voltage)
+                    || assertion_has_reversal(&log)
+                {
                     reading.delay_ps = None;
                     reading.slew_ps = None;
                 }
@@ -720,6 +729,20 @@ fn measurement(log: &str, name: &str) -> Option<f64> {
     (value.is_finite() && readings.next().is_none()).then_some(value)
 }
 
+// A reverse crossing after the first selected crossing invalidates the
+// measurement. ngspice omits thresholds without a reverse crossing.
+fn assertion_has_reversal(log: &str) -> bool {
+    let first = ASSERTION_CROSSINGS
+        .iter()
+        .filter_map(|(forward, _)| measurement(log, forward))
+        .reduce(f64::min);
+    first.is_some_and(|first| {
+        ASSERTION_CROSSINGS
+            .iter()
+            .any(|(_, backward)| measurement(log, backward).is_some_and(|reverse| reverse >= first))
+    })
+}
+
 /// The outcome one sequential deck's log states, for `deck`: its delay and
 /// slew intervals, its final level and, in femtocoulombs, the charges of
 /// the clock, data and reset sources among those that `switched` names. A
@@ -755,6 +778,20 @@ fn outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_partial_rebound_can_split_the_last_forward_crossings() {
+        // The rebound recrosses the delay threshold alone, leaving the
+        // first slew crossing on an earlier edge.
+        let crossings = "lo = -4e-12\ndelay_back = 5e-12\ndelay = 20e-12\nhi = 30e-12\n";
+        assert!(assertion_has_reversal(crossings));
+
+        // If the output also recrossed the first slew threshold, all
+        // three final forward crossings belong to the later transition.
+        let crossings =
+            "delay_back = 5e-12\nlo_back = 6e-12\nlo = 15e-12\ndelay = 20e-12\nhi = 30e-12\n";
+        assert!(!assertion_has_reversal(crossings));
+    }
 
     #[test]
     fn a_ramp_must_have_distinct_breakpoints_at_its_scheduled_time() {

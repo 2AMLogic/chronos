@@ -50,6 +50,28 @@ library (reversed) {
 // hand-written deck of the same assertion, in ps, may differ by this much.
 const ASSERTION_TOLERANCE_PS: f64 = 0.1;
 
+const CLEAR_ASSERTION: Assertion<'static> = Assertion {
+    clock: "CK",
+    data: "D",
+    output: "Q",
+    clock_edge: Rise,
+    output_edge: Fall,
+    clock_at_ps: [50.0, 300.0],
+    data_high: true,
+    pin: "RN",
+    active_high: false,
+    assert_at_ps: 825.0,
+    ramp_ps: 10.0,
+    horizon_ps: 830.0,
+    clock_ramp_ps: 40.0,
+    load_ff: 2.0,
+    rise_v: 0.6,
+    fall_v: 0.6,
+    output_v: 0.6,
+    slew_from_v: 1.08,
+    slew_to_v: 0.12,
+};
+
 const SETTINGS: SetupHold = SetupHold {
     limits: Limits {
         bracket_ps: [0.0, 32.0],
@@ -873,7 +895,7 @@ fn thresholds_outside_the_limit_are_errors_without_values() {
 //
 // The record for ngspice-47 on an Intel Xeon Platinum 8488C (x86-64
 // Linux) is in the crate README: the largest difference over the twelve
-// corners is 0.010 ps.
+// corners is 0.028 ps.
 #[test]
 fn mos_reset_flip_flops_assert_at_the_reported_delays() {
     if !installed() {
@@ -989,6 +1011,46 @@ fn mos_reset_flip_flops_assert_at_the_reported_delays() {
 }
 
 #[test]
+fn reset_assertion_measures_the_edge_after_reset_feedthrough() {
+    if !installed() {
+        return;
+    }
+    let lib = Library::from_ast(&parse(RESET_SKELETON).unwrap()).unwrap();
+    let mut cell = lib.cell("DFFRN").unwrap().clone();
+    cell.name = "RNCPL".into();
+    let measure = |resistance| {
+        let source = format!(
+            "{RESET_SOURCE}\n\
+             .subckt RNCPL CK D RN Q VDD VSS\n\
+             Xcore CK D RN internal VDD VSS DFFRN\n\
+             Ebuf buffered VSS internal VSS 1\n\
+             Rout buffered Q {resistance}\n\
+             Cfeed RN Q 20f\n\
+             .ends RNCPL"
+        );
+        Ngspice::new(&source)
+            .assert(&cell, SWEEP.corner, &[CLEAR_ASSERTION])
+            .unwrap()[0]
+    };
+    // At 400 ohms, the feedthrough dips Q through 90% and 50%, then
+    // Q recovers past both thresholds before the flop clears.
+    // In a hand-written transient RN crosses 50% at 825.000 ps.
+    // The falling edge to the clear rail crosses 90%, 50% and 10% at
+    // 861.129 ps, 870.931 ps and 888.902 ps, respectively.
+    let complete = measure(400);
+    let delay = complete.delay_ps.unwrap();
+    let slew = complete.slew_ps.unwrap();
+    assert!((delay - 45.931).abs() <= ASSERTION_TOLERANCE_PS, "{delay}");
+    assert!((slew - 27.773).abs() <= ASSERTION_TOLERANCE_PS, "{slew}");
+
+    // At 1 kohm the rebound recrosses 50% alone. The last falling
+    // crossings belong to separate edges even though Q reaches the rail.
+    let partial = measure(1000);
+    assert_eq!((partial.delay_ps, partial.slew_ps), (None, None));
+    assert!(partial.final_v.abs() < 0.05 * SWEEP.corner.voltage);
+}
+
+#[test]
 fn reset_assertion_measures_after_the_clock_feedthrough() {
     if !installed() {
         return;
@@ -1009,25 +1071,9 @@ fn reset_assertion_measures_after_the_clock_feedthrough() {
     let mut cell = lib.cell("DFFRN").unwrap().clone();
     cell.name = "coupled".into();
     let settled = Assertion {
-        clock: "CK",
-        data: "D",
-        output: "Q",
-        clock_edge: Rise,
-        output_edge: Fall,
-        clock_at_ps: [50.0, 300.0],
-        data_high: true,
-        pin: "RN",
-        active_high: false,
         assert_at_ps: 1050.0,
-        ramp_ps: 10.0,
         horizon_ps: 1055.0,
-        clock_ramp_ps: 40.0,
-        load_ff: 2.0,
-        rise_v: 0.6,
-        fall_v: 0.6,
-        output_v: 0.6,
-        slew_from_v: 1.08,
-        slew_to_v: 0.12,
+        ..CLEAR_ASSERTION
     };
     // The ramp still starts at 1045 ps, but Q crosses before the lower
     // input threshold on a slow reset. The threshold delay is negative.

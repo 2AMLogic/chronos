@@ -248,15 +248,18 @@ A settled margin after the clock reaches its inactive rail, the assertion
 ramp starts. At that point the output must be at the opposite rail, within
 5 % of the supply voltage. The delay runs from the input threshold crossing
 to the output threshold crossing, and the transition is the time between the
-output slew thresholds, stated with the library's derate. Output crossings
-are measured from the start of the assertion ramp. An output crossing
-before the input threshold gives a negative delay. The output must cross
-both slew thresholds and finish at its reset rail within the same tolerance,
-or characterization fails with `Error::NoAssertion`, which names the cell,
-the pin, the output and the edge it was to take. The arc sits on the output
-with the pin as its related pin: a `clear` where the output falls to the
-reset level and a `preset` where it rises to it, on an inverting output
-too, so one preset pin gives a `preset` arc to Q and a `clear` arc to QN.
+output slew thresholds, stated with the library's derate. The ngspice
+backend searches from the start of the assertion ramp for the last crossing
+of each threshold toward the reset rail. A reverse crossing through any
+threshold after the first selected crossing makes the measurement ambiguous.
+An output crossing before the input threshold gives a negative delay. The
+output must cross all three thresholds on one transition and finish at its
+reset rail within the same tolerance, or characterization fails with
+`Error::NoAssertion`, which names the cell, the pin, the output and the edge
+it was to take. The arc sits on the output with the pin as its related pin.
+A falling output gets a `clear` arc and a rising output gets a `preset` arc.
+This rule applies to inverting outputs too, so one preset pin gives a
+`preset` arc to Q and a `clear` arc to QN.
 It is `positive_unate` when the assertion and the output edge have the same
 direction and `negative_unate` when they differ, and states the tables of
 that edge alone: `cell_rise` and `rise_transition` for a rising output,
