@@ -35,9 +35,10 @@ const ASSERTION_CROSSINGS: [(&str, &str); 3] = [
 /// referenced by `.include`. Subcircuit terminals are in Liberty pin order
 /// followed by supply and ground. Each transient runs separately after a
 /// listing-only invocation for the group of stimuli. Before listing a
-/// sequential batch, the backend checks that each requested asynchronous
-/// control names a declared input, with the declared polarity for a
-/// capture or assertion. Invalid control requests return [`Error::Invalid`].
+/// sequential batch, the backend checks that every declared `clear` and
+/// `preset` names its own input pin, and that each requested asynchronous
+/// control is one of them, with the declared polarity for a capture or
+/// assertion. Otherwise it returns [`Error::Invalid`].
 pub struct Ngspice<'a> {
     /// Model and subcircuit definitions, without a title, analyses or `.end`.
     pub source: &'a str,
@@ -751,22 +752,17 @@ struct Controls<'a> {
 }
 
 impl<'a> Controls<'a> {
-    fn new(cell: &'a Cell) -> Self {
-        Self {
+    fn new(cell: &'a Cell) -> Result<Self, Error> {
+        Ok(Self {
             cell,
-            pins: control_pins(cell),
-        }
+            pins: control_pins(cell)?,
+        })
     }
 
     fn index(&self, name: &str) -> Result<usize, Error> {
         self.pins
             .iter()
             .position(|&(pin, _)| pin == name)
-            .filter(|_| {
-                self.cell
-                    .pin(name)
-                    .is_some_and(|p| p.direction == Direction::Input)
-            })
             .ok_or_else(|| {
                 Error::Invalid(format!(
                     "{}: {name} is not a declared clear or preset pin",
@@ -929,7 +925,7 @@ impl Simulator for Ngspice<'_> {
     ) -> Result<Vec<Outcome>, Error> {
         identifier(&cell.name)?;
         self.check()?;
-        let controls = Controls::new(cell);
+        let controls = Controls::new(cell)?;
         let requests: Vec<_> = captures
             .iter()
             .map(|c| {
@@ -996,7 +992,7 @@ impl Simulator for Ngspice<'_> {
     ) -> Result<Vec<Outcome>, Error> {
         identifier(&cell.name)?;
         self.check()?;
-        let controls = Controls::new(cell);
+        let controls = Controls::new(cell)?;
         let requests: Vec<_> = assertions
             .iter()
             .map(|a| Ok((a, controls.assertion_index(a)?)))
@@ -1067,7 +1063,7 @@ impl Simulator for Ngspice<'_> {
         // The level each output must show in a resting state: the stored
         // bit, or, with every asynchronous pin asserted, the level the
         // group states for both together.
-        let controls = Controls::new(cell);
+        let controls = Controls::new(cell)?;
         for r in states {
             controls.check_rest(r)?;
         }

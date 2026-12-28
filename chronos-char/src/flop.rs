@@ -184,6 +184,22 @@ pub(super) fn named_pin(expr: &Expr) -> Option<(&str, bool)> {
     }
 }
 
+/// The pin a `clear` or `preset` attribute names, and whether it is active
+/// high. Any expression other than one pin or its negation is refused.
+fn control_pin<'a>(
+    cell: &Cell,
+    attribute: &'static str,
+    expr: &'a Expr,
+) -> Result<(&'a str, bool), Error> {
+    let (pin, inverted) = named_pin(expr).ok_or_else(|| {
+        Error::Invalid(format!(
+            "expected {attribute} of {} to name one pin",
+            cell.name
+        ))
+    })?;
+    Ok((pin, !inverted))
+}
+
 /// Read the asynchronous pins of a sequential cell from the `clear` and
 /// `preset` attributes of its `ff` or `latch` group, each of which names
 /// one pin, and the state both assert from `clear_preset_var1` and
@@ -205,15 +221,10 @@ pub(super) fn resets<'a>(
         state_high: bool,
     ) -> Result<Option<ResetPin<'a>>, Error> {
         expr.map(|expr| {
-            let (pin, inverted) = named_pin(expr).ok_or_else(|| {
-                Error::Invalid(format!(
-                    "expected {attribute} of {} to name one pin",
-                    cell.name
-                ))
-            })?;
+            let (pin, active_high) = control_pin(cell, attribute, expr)?;
             Ok(ResetPin {
                 pin,
-                active_high: !inverted,
+                active_high,
                 state_high,
             })
         })
@@ -277,20 +288,40 @@ pub(super) fn resets<'a>(
 }
 
 /// The asynchronous pins of a cell with an `ff` or a `latch` group, each
-/// with its polarity, for a simulator holding them inactive: the clear,
-/// then the preset.
-pub(super) fn control_pins(cell: &Cell) -> Vec<(&str, bool)> {
-    let group = cell.ff.iter().map(|ff| (&ff.clear, &ff.preset)).chain(
+/// with whether it is active high, for a simulator holding them inactive:
+/// the clear, then the preset. A simulator grounds an input it knows
+/// nothing about, which asserts an active-low control, so every declared
+/// control must name its own input pin of the cell.
+pub(super) fn control_pins(cell: &Cell) -> Result<Vec<(&str, bool)>, Error> {
+    let groups = cell.ff.iter().map(|ff| (&ff.clear, &ff.preset)).chain(
         cell.latches
             .iter()
             .map(|latch| (&latch.clear, &latch.preset)),
     );
-    group
-        .flat_map(|(clear, preset)| [clear, preset])
-        .filter_map(|expr| expr.as_ref())
-        .filter_map(|expr| named_pin(expr))
-        .map(|(pin, inverted)| (pin, !inverted))
-        .collect()
+    let mut pins: Vec<(&str, bool)> = Vec::new();
+    for (clear, preset) in groups {
+        for (attribute, expr) in [("clear", clear), ("preset", preset)] {
+            let Some(expr) = expr else { continue };
+            let (name, active_high) = control_pin(cell, attribute, expr)?;
+            if !cell
+                .pin(name)
+                .is_some_and(|p| p.direction == Direction::Input)
+            {
+                return Err(Error::Invalid(format!(
+                    "expected {attribute} of {} to name an input pin, not {name}",
+                    cell.name
+                )));
+            }
+            if pins.iter().any(|&(pin, _)| pin == name) {
+                return Err(Error::Invalid(format!(
+                    "expected clear and preset of {} to name two pins",
+                    cell.name
+                )));
+            }
+            pins.push((name, active_high));
+        }
+    }
+    Ok(pins)
 }
 
 /// Read the flip-flop of a cell with an `ff` group: its clock and data pins,

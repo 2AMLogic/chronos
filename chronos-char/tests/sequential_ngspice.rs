@@ -648,6 +648,72 @@ fn ngspice_rejects_invalid_capture_controls_before_simulation() {
     );
 }
 
+// A declared control the deck cannot drive would be grounded, which asserts
+// an active-low clear under a request that never mentions it.
+#[test]
+fn ngspice_rejects_an_unreadable_control_that_no_request_names() {
+    let backend = Ngspice::new("");
+    let capture = Capture {
+        clock: "CK",
+        data: "D",
+        output: "Q",
+        clock_edge: Rise,
+        output_edge: Rise,
+        clock_at_ps: [20.0, 100.0, 200.0],
+        data_high: true,
+        data_at_ps: None,
+        horizon_ps: 260.0,
+        clock_ramp_ps: 10.0,
+        clock_return_ramp_ps: 10.0,
+        data_ramp_ps: 10.0,
+        load_ff: 2.0,
+        load_all_outputs: false,
+        rise_v: 0.6,
+        fall_v: 0.6,
+        output_v: 0.6,
+        slew_from_v: 0.12,
+        slew_to_v: 1.08,
+        reset: None,
+    };
+    let preset_only = Assertion {
+        pin: "P",
+        active_high: true,
+        asserted: None,
+        ..CLEAR_ASSERTION
+    };
+    for (clear, diagnostic) in [
+        ("!(RN & RN)", "expected clear of DFFRP to name one pin"),
+        ("P'", "to name two pins"),
+    ] {
+        let skeleton = BOTH_SKELETON.replace("clear : \"RN'\"", &format!("clear : \"{clear}\""));
+        assert_ne!(skeleton, BOTH_SKELETON);
+        let lib = Library::from_ast(&parse(&skeleton).unwrap()).unwrap();
+        let cell = lib.cell("DFFRP").unwrap();
+        for err in [
+            backend.capture(cell, SWEEP.corner, &[capture]).unwrap_err(),
+            backend
+                .assert(cell, SWEEP.corner, &[preset_only])
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(&err, Error::Invalid(detail) if detail.contains(diagnostic)),
+                "{clear}: {err}"
+            );
+        }
+    }
+    // A cell assembled in memory can lack the terminal the group names.
+    let lib = Library::from_ast(&parse(BOTH_SKELETON).unwrap()).unwrap();
+    let mut cell = lib.cell("DFFRP").unwrap().clone();
+    cell.pins.retain(|pin| pin.name != "RN");
+    let err = backend
+        .assert(&cell, SWEEP.corner, &[preset_only])
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Invalid(detail) if detail.contains("to name an input pin, not RN")),
+        "{err}"
+    );
+}
+
 #[test]
 fn ngspice_rejects_invalid_resting_controls_before_simulation() {
     let lib = Library::from_ast(&parse(BOTH_SKELETON).unwrap()).unwrap();
