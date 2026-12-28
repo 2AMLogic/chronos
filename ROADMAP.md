@@ -118,7 +118,7 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    clock and the data paths, late on the launch and data side of a setup
    check and early on its capture side, the other way round for a hold
    check, before the worst path is chosen, and states the factor at each
-   stage of the report; eight cases under `reg_to_reg/derates/`, one of
+   stage of the report; eight cases under `reg_to_reg/derates/`, three of
    them with a companion SPEF wire, agree with OpenSTA 3.1.0 within 1e-4 ps
    ([`chronos-harness/tests/derates_sta.rs`](chronos-harness/tests/derates_sta.rs)).
    The uncertainty between two clocks, the derate of the library checks
