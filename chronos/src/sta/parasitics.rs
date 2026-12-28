@@ -80,10 +80,11 @@ pub(super) enum Wire {
 
 /// What the `*D_NET` blocks of a SPEF file give the analysis.
 pub(super) struct Annotation {
-    /// The extracted capacitance in fF of each annotated net bit: every
-    /// `*CAP` record of its block once, a coupling capacitor at its full
-    /// value.
-    pub caps: Vec<(NetId, f64)>,
+    /// The wire capacitance in fF of each net bit, by [`NetId`]: the vector
+    /// the annotation was given, with the extracted capacitance of every
+    /// annotated net bit in its slot: every `*CAP` record of its block once,
+    /// a coupling capacitor at its full value.
+    pub caps: Vec<f64>,
     /// The wire along each edge of the graph that is an annotated net bit,
     /// from its driver to the load the edge ends at; `None` along every
     /// other edge.
@@ -91,20 +92,25 @@ pub(super) struct Annotation {
     /// Under [`WireModel::EffectiveCapacitance`] and
     /// [`WireModel::EffectiveCapacitanceRamp`], the pi model of the
     /// admittance each annotated net bit with a driver presents at the
-    /// driver's node, the capacitance of every load terminal included;
-    /// empty under the other models.
-    pub pi: Vec<(NetId, PiModel)>,
+    /// driver's node, the capacitance of every load terminal included, by
+    /// [`NetId`]; empty under the other models and when no block has a
+    /// driver.
+    pub pi: Vec<Option<PiModel>>,
 }
 
 /// Matches the blocks of `spef` to the net bits of `netlist`, whose timing
 /// graph is `graph`, and times each wire under `model`.
 ///
-/// `wire_loads` holds the net bits with a wire capacitance in the
-/// constraints, by name, and `terminal_cap` gives the capacitance in fF with
-/// which a load terminal charges its net bit: that of a pin, or the pin load
-/// of an output port. The tree of a block is rooted at the driver of its net
-/// bit, with the capacitance of every load terminal added at its node. A
-/// block is refused when one of those capacitances is negative or not finite.
+/// `wire` holds the wire capacitance in fF of each net bit of `netlist`, by
+/// [`NetId`], before the annotation; the [`Annotation::caps`] returned is
+/// this vector with the extracted total of each annotated net bit in its
+/// slot. `wire_loads` holds the net bits with a wire capacitance in the
+/// constraints, by name, and `terminal_cap` gives the capacitance in fF
+/// with which a load terminal charges its net bit: that of a pin, or the
+/// pin load of an output port. The tree of a block is rooted at the driver
+/// of its net bit, with the capacitance of every load terminal added at
+/// its node. A block is refused when one of those capacitances is negative
+/// or not finite.
 ///
 /// Under [`WireModel::Elmore`], [`WireModel::EffectiveCapacitance`] and
 /// [`WireModel::EffectiveCapacitanceRamp`] the delay to a load is the first
@@ -119,6 +125,7 @@ pub(super) fn annotate(
     netlist: &Netlist<'_>,
     graph: &TimingGraph<'_>,
     spef: &Spef,
+    wire: Vec<f64>,
     wire_loads: impl Fn(&str) -> bool,
     terminal_cap: impl Fn(Terminal) -> f64,
     model: WireModel,
@@ -131,7 +138,7 @@ pub(super) fn annotate(
         .map(|(v, vertex)| (vertex.terminal, v))
         .collect();
     let mut annotation = Annotation {
-        caps: Vec::with_capacity(spef.nets.len()),
+        caps: wire,
         wires: vec![None; graph.edges.len()],
         pi: Vec::new(),
     };
@@ -194,7 +201,7 @@ pub(super) fn annotate(
                 pin_caps.push((at, terminal_cap(load)));
             }
         }
-        annotation.caps.push((id, block.total_cap_ff()));
+        annotation.caps[id.0] = block.total_cap_ff();
 
         let driver = bit.driver.map(node).transpose()?;
         let not_a_tree = |error| AnnotationError::NotATree { net: net(), error };
@@ -219,7 +226,12 @@ pub(super) fn annotate(
                 .map(|wires| (wires, None))
                 .map_err(not_a_tree)?,
         };
-        annotation.pi.extend(pi.map(|pi| (id, pi)));
+        if let Some(pi) = pi {
+            if annotation.pi.is_empty() {
+                annotation.pi.resize(netlist.nets.len(), None);
+            }
+            annotation.pi[id.0] = Some(pi);
+        }
         for &load in &bit.loads {
             let (Some(&wire), Some(&vertex)) = (wires.get(node(load)?), vertices.get(&load)) else {
                 // An undriven net or the driver itself (an `inout` load).
