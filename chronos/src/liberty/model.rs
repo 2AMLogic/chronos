@@ -2123,6 +2123,9 @@ impl Table {
 /// the unit of its `kind`. An explicit singleton `index_1` still denotes
 /// just one point and has no axis unit to scale.
 fn scalar(group: &Group<'_>, kind: TableKind, units: Units) -> Result<f64, LibertyError> {
+    if let Some(span) = third_axis(&group.items) {
+        return Err(LibertyError::ScalarIndex { span });
+    }
     if let Some(index) = complex(&group.items, "index_1")? {
         if numbers(Scale::IDENTITY, index)?.len() != 1 {
             return Err(LibertyError::ScalarIndex { span: index.span });

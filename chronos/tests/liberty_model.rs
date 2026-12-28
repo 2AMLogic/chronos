@@ -2712,6 +2712,13 @@ fn a_scalar_timing_table_needs_exactly_one_value_and_a_single_point_index() -> R
             }),
         ),
         (
+            "a scalar timing table with a third index",
+            timing("        rise_transition (scalar) { index_3 ( \"0, 1\" ); values ( \"2\" ); }\n"),
+            |src| Ok(LibertyError::ScalarIndex {
+                span: span_of(src, "index_3 ( \"0, 1\" );", 0)?,
+            }),
+        ),
+        (
             "a scalar timing table without values",
             timing("        rise_constraint (scalar) {\n        }\n"),
             |src| {
@@ -2743,7 +2750,7 @@ fn a_scalar_timing_table_needs_exactly_one_value_and_a_single_point_index() -> R
             }
         }
     }
-    assert_eq!(cases.len(), 6, "every case above ran");
+    assert_eq!(cases.len(), 7, "every case above ran");
 
     let src =
         &timing("        cell_rise (scalar) { index_1 ( \"0, 1\" ); values ( \"0.010\" ); }\n");
