@@ -37,7 +37,8 @@
 //! the timed paths through every pin, and [`pnr_guidance`] reads that into
 //! the criticality of each net, the headroom of its load and its slews to
 //! the drive limits of the library, and the cells that can stand in for one
-//! another, for timing-driven placement and routing.
+//! another, for timing-driven placement and routing. [`diagnostics`] reads it
+//! into slack histograms and per-stage breakdowns of the worst paths.
 //! [`timing_model`] writes a block as a black-box Liberty cell: two NLDM
 //! views, one per analysis, and a JSON summary of the checks the model
 //! hides, extracted by timing the block itself.
@@ -46,6 +47,7 @@ mod cursor;
 #[cfg(test)]
 mod test_ngspice;
 
+pub mod diagnostics;
 pub mod graph;
 pub mod liberty;
 pub mod netlist;
