@@ -213,6 +213,7 @@ pub(crate) fn characterize(
                         output,
                         clock_edge: latch.opening,
                         clock_ramp_ps: enable_ramp_ps,
+                        clock_return_ramp_ps: enable_ramp_ps,
                         data_ramp_ps: t
                             .ramp_ps(enable_slew, if data_high { Fall } else { Rise })?,
                         load_ff,

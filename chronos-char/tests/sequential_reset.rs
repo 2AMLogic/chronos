@@ -10,12 +10,14 @@
 
 mod common;
 
-use chronos::liberty::{parse, Cell, Library, Table, TimingArc, TimingSense, TimingType, Variable};
+use chronos::liberty::{
+    parse, Cell, Expr, Library, Table, TimingArc, TimingSense, TimingType, Variable,
+};
 use chronos::sta::Transition::{self, Fall, Rise};
 use chronos_char::search;
 use chronos_char::{
     characterize, characterize_with_report, Assertion, Capture, Check, Corner, Error, Limits,
-    Measurement, Outcome, Reset, SetupHold, Simulator, Stimulus, Sweep,
+    Measurement, Outcome, Reset, Rest, SetupHold, Simulator, Stimulus, Sweep,
 };
 use std::cell::{Cell as Count, RefCell};
 use std::collections::BTreeMap;
@@ -313,9 +315,48 @@ impl Fake {
     }
 }
 
+// The stand-in's clock energies in fJ: the active edge while the output
+// holds and the return edge, by stored bit, and a capture beyond the hold.
+const HOLD: [f64; 2] = [5.0, 8.0];
+const RETURN: [f64; 2] = [7.0, 18.0];
+const BEYOND: [f64; 2] = [4.0, 5.0];
+
+/// The output edge of a toggle whose data starts at `data_high`, seen on
+/// an output that inverts the state when `inverting`.
+fn captured(data_high: bool, inverting: bool) -> Transition {
+    if !data_high != inverting {
+        Rise
+    } else {
+        Fall
+    }
+}
+
 impl Simulator for Fake {
     fn simulate(&self, _: &Cell, _: Corner, _: &[Stimulus]) -> Result<Vec<Measurement>, Error> {
         panic!("a flip-flop has no combinational stimuli")
+    }
+
+    // The leakage of a resting state grows with its levels and bit.
+    fn resting(&self, cell: &Cell, corner: Corner, states: &[Rest<'_>]) -> Result<Vec<f64>, Error> {
+        assert_eq!(corner, SWEEP.corner);
+        let flop = Flop::get(&cell.name);
+        Ok(states
+            .iter()
+            .map(|r| {
+                let reset = r.reset.expect("the reset pin is driven");
+                assert_eq!(reset.0, flop.pin);
+                if reset.1 == flop.active_high {
+                    assert_eq!(r.state_high, flop.state_high);
+                }
+                assert_eq!((r.clock, r.data), ("CK", "D"));
+                assert_eq!(r.clock_edge == Rise, flop.rising);
+                1e-9 * (1.0
+                    + 2.0 * u8::from(r.clock_high) as f64
+                    + 3.0 * u8::from(r.data_high) as f64
+                    + 4.0 * u8::from(r.state_high) as f64
+                    + 8.0 * u8::from(reset.1) as f64)
+            })
+            .collect())
     }
 
     fn capture(
@@ -352,20 +393,68 @@ impl Simulator for Fake {
                 let [init, returned, measured] = c.clock_at_ps;
                 let active = c.clock_edge == Rise;
                 let init = endpoints(init, active, c.clock_ramp_ps);
-                let returned = endpoints(returned, !active, c.clock_ramp_ps);
+                let returned = endpoints(returned, !active, c.clock_return_ramp_ps);
                 let measured_ramp = endpoints(measured, active, c.clock_ramp_ps);
                 assert!(
                     0.0 < init.0 && init.1 < returned.0 && returned.1 < measured_ramp.0,
                     "overlapping clock ramps: {c:?}"
                 );
                 let point = format!(
-                    "{} {} {} {} {}",
-                    cell.name, c.output, c.clock_ramp_ps, c.data_ramp_ps, c.load_ff
+                    "{} {} {} {} {} {}",
+                    cell.name,
+                    c.output,
+                    c.clock_ramp_ps,
+                    c.data_ramp_ps,
+                    c.load_ff,
+                    c.load_all_outputs
                 );
                 let outcome = match (c.data_at_ps, reset) {
+                    // The reset inactive and the data at the stored bit
+                    // from the start: the output holds through the edge.
+                    // The clock energies follow the stand-in's rule, as in
+                    // the sequential tests, through the inactive pin.
+                    (None, Reset::Inactive { .. }) => {
+                        assert_eq!(c.output_edge, captured(!c.data_high, c.output == "QN"));
+                        Outcome {
+                            delay_ps: None,
+                            slew_ps: None,
+                            final_v: if c.output_edge == Rise { 1.0 } else { 0.0 },
+                            clock_charge_fc: 2.0 * c.clock_ramp_ps,
+                            data_charge_fc: 0.0,
+                            reset_charge_fc: 0.0,
+                            supply_fc: [HOLD[c.data_high as usize], RETURN[c.data_high as usize]],
+                            rest_ps: [0.0; 2],
+                        }
+                    }
+                    // The reset inactive and the data a settled margin
+                    // before the edge: the edge captures the other bit.
+                    (Some((_, None)), Reset::Inactive { .. }) => {
+                        assert_eq!(c.output_edge, captured(c.data_high, c.output == "QN"));
+                        Outcome {
+                            delay_ps: Some(settled_delay(
+                                c.clock_ramp_ps,
+                                c.data_ramp_ps,
+                                c.load_ff,
+                            )),
+                            slew_ps: Some(settled_delay(
+                                c.clock_ramp_ps,
+                                c.data_ramp_ps,
+                                c.load_ff,
+                            )),
+                            final_v: if c.output_edge == Rise { 1.0 } else { 0.0 },
+                            clock_charge_fc: 2.0 * c.clock_ramp_ps,
+                            data_charge_fc: -c.data_ramp_ps,
+                            reset_charge_fc: 0.0,
+                            supply_fc: [
+                                HOLD[c.data_high as usize],
+                                HOLD[c.data_high as usize] + BEYOND[c.data_high as usize],
+                            ],
+                            rest_ps: [0.0; 2],
+                        }
+                    }
                     // The reset inactive: the clock-to-output, setup and
                     // hold captures, as for a flip-flop without a reset.
-                    (Some(_), Reset::Inactive { .. }) => {
+                    (Some((_, Some(_))), Reset::Inactive { .. }) => {
                         let (first_at, second_at) = Self::transitions(c);
                         let first = endpoints(first_at, !c.data_high, c.data_ramp_ps);
                         let second = endpoints(second_at, c.data_high, c.data_ramp_ps);
@@ -388,6 +477,8 @@ impl Simulator for Fake {
                             clock_charge_fc: 2.0 * c.clock_ramp_ps,
                             data_charge_fc: -c.data_ramp_ps,
                             reset_charge_fc: 0.0,
+                            supply_fc: [0.0; 2],
+                            rest_ps: [0.0; 2],
                         }
                     }
                     // The reset asserted throughout, or until it releases:
@@ -445,6 +536,8 @@ impl Simulator for Fake {
                             reset_charge_fc: reset
                                 .release()
                                 .map_or(0.0, |(_, ramp_ps)| RESET_CHARGE * ramp_ps),
+                            supply_fc: [0.0; 2],
+                            rest_ps: [0.0; 2],
                         }
                     }
                     (Some(_), _) => panic!("data transitions in a reset trial: {c:?}"),
@@ -535,6 +628,8 @@ impl Simulator for Fake {
                         clock_charge_fc: 0.0,
                         data_charge_fc: 0.0,
                         reset_charge_fc: charge_fc,
+                        supply_fc: [0.0; 2],
+                        rest_ps: [0.0; 2],
                     },
                     // The output crosses and stops halfway.
                     Behaviour::WeakAssertion => Outcome {
@@ -544,6 +639,8 @@ impl Simulator for Fake {
                         clock_charge_fc: 0.0,
                         data_charge_fc: 0.0,
                         reset_charge_fc: charge_fc,
+                        supply_fc: [0.0; 2],
+                        rest_ps: [0.0; 2],
                     },
                     _ => Outcome {
                         delay_ps: Some(ASSERTED_DELAY + ramp_ps + load_ff),
@@ -552,6 +649,8 @@ impl Simulator for Fake {
                         clock_charge_fc: 0.0,
                         data_charge_fc: 0.0,
                         reset_charge_fc: charge_fc,
+                        supply_fc: [0.0; 2],
+                        rest_ps: [0.0; 2],
                     },
                 })
             })
@@ -855,13 +954,15 @@ fn reset_tables_timing_types_and_run_report() {
         }
     }
     // The runs reported per table point add up to the captures the stand-in
-    // saw, besides the settled captures of the clock-to-output grid and the
-    // assertions of the reset pin's.
+    // saw, besides the settled captures of the clock-to-output grid, the
+    // assertions of the reset pin's and, per grid point, the two holds and
+    // the two toggles of each output.
     let grid = SWEEP.slews_ps.len() * SWEEP.loads_ff.len();
     let settled: usize = FLOPS.iter().map(|f| f.outputs).sum::<usize>() * grid * 2;
     let asserted: usize = FLOPS.iter().map(|f| f.outputs).sum::<usize>() * grid;
+    let power = FLOPS.len() * 4 * grid;
     assert_eq!(
-        report.searches.iter().map(|s| s.runs).sum::<usize>() + settled + asserted,
+        report.searches.iter().map(|s| s.runs).sum::<usize>() + settled + asserted + power,
         fake.calls.get()
     );
     // Per cell: setup and hold over two data edges, recovery and removal
@@ -1129,4 +1230,96 @@ fn unsupported_resets_are_refused_before_capture() {
         Err(Error::Liberty(_))
     ));
     assert_eq!(fake.calls.get(), 0);
+}
+
+#[test]
+fn leakage_groups_cover_asserted_and_inactive_clear_and_preset_states() {
+    let text = characterize(LIB, &SWEEP, &Fake::new()).unwrap();
+    let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
+    for flop in &FLOPS {
+        let cell = lib.cell(flop.cell).unwrap();
+        assert_eq!(cell.leakage_power.len(), 12);
+        let mut largest = 0.0_f64;
+        for ck in [false, true] {
+            for d in [false, true] {
+                for reset in [false, true] {
+                    for iq in [false, true] {
+                        let selected: Vec<_> = cell
+                            .leakage_power
+                            .iter()
+                            .filter(|group| {
+                                Expr::parse(group.when.as_deref().unwrap()).unwrap().eval(
+                                    &|name: &str| {
+                                        Some(match name {
+                                            "CK" => ck,
+                                            "D" => d,
+                                            "IQ" => iq,
+                                            name if name == flop.pin => reset,
+                                            other => panic!("unexpected variable {other}"),
+                                        })
+                                    },
+                                )
+                            })
+                            .collect();
+                        if reset == flop.active_high && iq != flop.state_high {
+                            assert!(
+                                selected.is_empty(),
+                                "unrealizable {flop_cell} CK={ck} D={d} reset={reset} IQ={iq}",
+                                flop_cell = flop.cell
+                            );
+                        } else {
+                            assert_eq!(
+                                selected.len(),
+                                1,
+                                "{} CK={ck} D={d} reset={reset} IQ={iq}",
+                                flop.cell
+                            );
+                            let expected = 1e-9
+                                * (1.0
+                                    + 2.0 * f64::from(u8::from(ck))
+                                    + 3.0 * f64::from(u8::from(d))
+                                    + 4.0 * f64::from(u8::from(iq))
+                                    + 8.0 * f64::from(u8::from(reset)))
+                                * SWEEP.corner.voltage;
+                            assert!((selected[0].value - expected).abs() < 1e-12 * expected);
+                            largest = largest.max(expected);
+                        }
+                    }
+                }
+            }
+        }
+        assert!((cell.cell_leakage_power.unwrap() - largest).abs() < 1e-12 * largest);
+    }
+}
+
+#[test]
+fn clock_power_groups_are_selected_only_with_the_reset_released() {
+    let text = characterize(LIB, &SWEEP, &Fake::new()).unwrap();
+    let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
+    for flop in &FLOPS {
+        let cell = lib.cell(flop.cell).unwrap();
+        let clock = &cell.pins.iter().find(|p| p.name == "CK").unwrap();
+        for reset in [false, true] {
+            for iq in [false, true] {
+                let selected = clock
+                    .internal_power
+                    .iter()
+                    .filter(|group| {
+                        Expr::parse(group.when.as_deref().unwrap())
+                            .unwrap()
+                            .eval(&|name: &str| {
+                                Some(match name {
+                                    "IQ" => iq,
+                                    name if name == flop.pin => reset,
+                                    other => panic!("unexpected variable {other}"),
+                                })
+                            })
+                    })
+                    .count();
+                // The energies were measured with the reset released.
+                let expected = usize::from(reset != flop.active_high);
+                assert_eq!(selected, expected, "{} {reset} IQ={iq}", flop.cell);
+            }
+        }
+    }
 }

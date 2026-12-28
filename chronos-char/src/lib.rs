@@ -18,7 +18,11 @@
 //! passes. The assertion of the pin, once a capture has settled the state
 //! opposite to the reset state and the clock is at rest, gives each output a
 //! delay and slew table over assertion slew and load: a `clear` arc where
-//! the output falls and a `preset` arc where it rises.
+//! the output falls and a `preset` arc where it rises. A flip-flop's power
+//! is the leakage of every resting state, by the levels of the clock and
+//! data pins and the stored bit, and the energy of each clock edge with the
+//! data stable: a conditional `internal_power` group per stored bit on the
+//! clock pin and on each output.
 //!
 //! A cell with a `latch` group is a level-sensitive latch with one enable
 //! and one data input and no asynchronous pins. Its data-to-output tables
@@ -190,9 +194,10 @@ pub fn internal_energy(
 /// `data_at_ps` and returns at the second when there is one, or holds it
 /// throughout when `data_at_ps` is `None`. An asynchronous clear or preset
 /// pin, when `reset` names one, is driven as that says: inactive, asserted
-/// throughout, or asserted until a release. Every clock ramp takes
-/// `clock_ramp_ps` and every data ramp `data_ramp_ps`. The output is left to
-/// settle past `horizon_ps` before its final level is read.
+/// throughout, or asserted until a release. Active clock ramps take
+/// `clock_ramp_ps`, the return takes `clock_return_ramp_ps`, and data ramps
+/// take `data_ramp_ps`. The output is left to settle past `horizon_ps`
+/// before its final level is read.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Capture<'a> {
     pub clock: &'a str,
@@ -219,8 +224,12 @@ pub struct Capture<'a> {
     /// Full rail-to-rail durations, in ps. The data's is unread when the
     /// data holds its level.
     pub clock_ramp_ps: f64,
+    pub clock_return_ramp_ps: f64,
     pub data_ramp_ps: f64,
     pub load_ff: f64,
+    /// Load every output equally for cell-wide energy measurements. Timing
+    /// captures load only the observed output.
+    pub load_all_outputs: bool,
     /// The input threshold voltages of a rising and a falling crossing.
     pub rise_v: f64,
     pub fall_v: f64,
@@ -348,6 +357,41 @@ pub struct Outcome {
     /// around its assertion, in femtocoulombs, or zero when the pin does
     /// neither.
     pub reset_charge_fc: f64,
+    /// Charge the cell drew from the supply around the inactive edge that
+    /// returns the clock and around the measured active edge, in
+    /// femtocoulombs: positive when the cell consumes. The first window runs
+    /// from the start of the return ramp to the start of the next ramp of
+    /// the deck, the second from the start of the measured ramp to the end
+    /// of the run. Each still holds the leakage current the cell draws over
+    /// the rest that follows its ramp, of `rest_ps` picoseconds.
+    pub supply_fc: [f64; 2],
+    /// How long the cell rested after the return ramp, within its window,
+    /// and after the measured ramp until the end of the run, in ps.
+    pub rest_ps: [f64; 2],
+}
+
+/// A resting state of a flip-flop: the level its clock and data pins hold
+/// and the bit it stores.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rest<'a> {
+    /// The clock pin.
+    pub clock: &'a str,
+    /// The clock edge that captures.
+    pub clock_edge: Transition,
+    /// The data pin.
+    pub data: &'a str,
+    /// The physical level the clock rests at, independent of its active edge.
+    pub clock_high: bool,
+    /// The level the data pin rests at.
+    pub data_high: bool,
+    /// The stored bit.
+    pub state_high: bool,
+    /// The durations in ps of the ramps that bring the cell to the state.
+    pub clock_ramp_ps: f64,
+    pub data_ramp_ps: f64,
+    /// The asynchronous clear or preset pin and its physical level (high
+    /// if true), held throughout the measurement, when the cell has one.
+    pub reset: Option<(&'a str, bool)>,
 }
 
 /// Simulate independent transitions. Return one measurement per stimulus,
@@ -377,6 +421,24 @@ pub trait Simulator {
     ) -> Result<Vec<f64>, Error> {
         Err(Error::Simulation(
             "power tables need a simulator that measures leakage".into(),
+        ))
+    }
+
+    /// Bring a sequential cell to each resting state in `states` and find
+    /// the current it then draws from the supply at rest, in amperes, one
+    /// per state in request order. The outputs carry no load. Verify that
+    /// they show the requested bit throughout the current measurement and
+    /// return a measurement error if the cell did not hold that bit.
+    fn resting(
+        &self,
+        _cell: &Cell,
+        _corner: Corner,
+        _states: &[Rest<'_>],
+    ) -> Result<Vec<f64>, Error> {
+        Err(Error::Simulation(
+            "power tables need a simulator that measures the leakage of a resting \
+             state"
+                .into(),
         ))
     }
 
@@ -696,12 +758,33 @@ struct Timing<'a> {
 }
 
 /// One `internal_power` group: on the output of an arc, with its input as
-/// the related pin. The internal energy in femtojoules of each output edge
-/// at each grid point, in the order of [`Timing::values`].
+/// the related pin. The internal energy in femtojoules of the rising and
+/// the falling output edge at each grid point, in the order of
+/// [`Timing::values`]. A flip-flop's clock-pin groups name the stored bit,
+/// and the released reset when there is one, in `when`.
 struct Power<'a> {
     pin: &'a str,
     related: &'a str,
-    values: Vec<f64>,
+    when: Option<String>,
+    rise: Option<Vec<f64>>,
+    fall: Option<Vec<f64>>,
+}
+
+impl Power<'_> {
+    /// Keep the larger energy so far of output edge `edge` at grid point
+    /// `i`, in point order.
+    fn keep_max(&mut self, edge: Transition, i: usize, energy: f64) {
+        let values = match edge {
+            Rise => &mut self.rise,
+            Fall => &mut self.fall,
+        }
+        .get_or_insert_with(Vec::new);
+        if let Some(best) = values.get_mut(i) {
+            *best = best.max(energy);
+        } else {
+            values.push(energy);
+        }
+    }
 }
 
 /// The leakage of a cell over its input states, in watts: one `leakage_power`
@@ -785,6 +868,18 @@ fn condition(inputs: &[&str], mask: usize) -> String {
 /// assertion and the output edge have the same direction and
 /// `negative_unate` otherwise. Failure to measure a transition between the
 /// expected rails is [`Error::NoAssertion`]. It gets no power group.
+///
+/// Leakage is measured for every realizable combination of clock, data,
+/// clear or preset level and stored bit. A `leakage_power` group holds
+/// each resting state. Clock energy is measured with data stable around
+/// the edges and reset inactive. The clock pin gets one `internal_power`
+/// group per stored bit, with each holding edge's energy, under a `when`
+/// that also requires the reset released: no clock energy is stated for an
+/// asserted reset. Each output gets one unconditional group with its equal
+/// share of the capture energy beyond that hold, on each edge. The power decks load all outputs equally at
+/// the table load. Every energy follows [`internal_energy`]: supply charge
+/// around the edge, less the leakage of the rest that follows it, less
+/// C·V² for each rising loaded output.
 ///
 /// A cell with a `latch` group is a level-sensitive latch with one enable
 /// and one data input, each output equal to the state or its inverse and
@@ -921,7 +1016,9 @@ impl Job<'_> {
             let mut power = Power {
                 pin: output,
                 related: input,
-                values: Vec::new(),
+                when: None,
+                rise: None,
+                fall: None,
             };
             for state in arc.states {
                 let high: Vec<_> = inputs
@@ -968,11 +1065,8 @@ impl Job<'_> {
                             cell.name, points[i]
                         )));
                     }
-                    if let Some(best) = power.values.get_mut(i) {
-                        *best = best.max(energy);
-                    } else {
-                        power.values.push(energy);
-                    }
+                    // The grid lists the rise and the fall of each point.
+                    power.keep_max(points[i].output_edge, i / 2, energy);
                 }
             }
             timings.push(timing);
@@ -1035,6 +1129,29 @@ impl Job<'_> {
         if let Some(bad) = amperes.iter().find(|a| !a.is_finite()) {
             return Err(Error::Measurement(format!(
                 "{}: leakage current {bad} A",
+                self.cell.name
+            )));
+        }
+        Ok(amperes)
+    }
+
+    /// The current every resting state of a sequential cell draws from the
+    /// supply, in amperes, in request order.
+    fn resting(&self, states: &[Rest<'_>]) -> Result<Vec<f64>, Error> {
+        let amperes = self
+            .simulator
+            .resting(self.cell, self.sweep.corner, states)?;
+        if amperes.len() != states.len() {
+            return Err(Error::Measurement(format!(
+                "{}: expected {} resting currents, got {}",
+                self.cell.name,
+                states.len(),
+                amperes.len()
+            )));
+        }
+        if let Some(bad) = amperes.iter().find(|a| !a.is_finite()) {
+            return Err(Error::Measurement(format!(
+                "{}: resting current {bad} A",
                 self.cell.name
             )));
         }

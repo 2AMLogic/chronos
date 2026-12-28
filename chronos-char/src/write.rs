@@ -1,7 +1,8 @@
 //! Liberty Reference Manual R-2020.09, library, lu_table_template,
 //! power_lut_template, cell, ff, latch, leakage_power, pin, timing and
 //! internal_power groups. Only the scalar combinational, flip-flop and
-//! latch subsets we measure.
+//! latch subsets we measure. A `leakage_power` or `internal_power` group
+//! states a `when` condition when it holds for one state of the cell.
 
 use super::{groups, Constraint, Leakage, Power, Sweep, Thresholds, Timing};
 use chronos::liberty::{Cell, Direction, Group, Item, TimingSense};
@@ -146,9 +147,10 @@ pub(super) fn cell(
             for arc in timings.iter().filter(|a| a.pin == pin.name) {
                 timing(out, arc, sweep.loads_ff.len());
             }
-            for arc in powers.iter().filter(|p| p.pin == pin.name) {
-                internal_power(out, arc, sweep.loads_ff.len());
-            }
+        }
+        // A flip-flop's clock pin carries the energy of its own edges.
+        for arc in powers.iter().filter(|p| p.pin == pin.name) {
+            internal_power(out, arc, sweep.loads_ff.len());
         }
         out.push_str("    }\n");
     }
@@ -188,22 +190,27 @@ fn leakage_groups(out: &mut String, leakage: &Leakage) {
 }
 
 fn internal_power(out: &mut String, arc: &Power, columns: usize) {
-    writeln!(
+    write!(
         out,
         "      internal_power () {{\n        related_pin : \"{}\";",
         arc.related
     )
     .unwrap();
-    for (name, edge) in [("rise_power", 0), ("fall_power", 1)] {
-        let values: Vec<_> = arc.values.iter().skip(edge).step_by(2).copied().collect();
-        writeln!(
-            out,
-            "        {name} (power_slew_load) {{\n          values ({});\n        }}",
-            rows(&values, columns)
-        )
-        .unwrap();
+    if let Some(when) = &arc.when {
+        write!(out, "\n        when : \"{when}\";").unwrap();
     }
-    out.push_str("      }\n");
+    for (name, values) in [("rise_power", &arc.rise), ("fall_power", &arc.fall)] {
+        // A group states the one edge its stored bit lets the output take.
+        if let Some(values) = values {
+            write!(
+                out,
+                "\n        {name} (power_slew_load) {{\n          values ({});\n        }}",
+                rows(values, columns)
+            )
+            .unwrap();
+        }
+    }
+    out.push_str("\n      }\n");
 }
 
 fn timing(out: &mut String, arc: &Timing, columns: usize) {
