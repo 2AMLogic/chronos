@@ -21,6 +21,9 @@ alone and says so. A run locks its output directory, so a second run on
 the same one waits for it. `scripts/sky130-probe.sh synth` maps the block with
 Yosys again first.
 
+The block with extracted wires, placed and routed, is
+[the routed probe](ROUTED.md).
+
 ## Result
 
 On 2026-12-28, with the fixes of #220 on top of `1420034`, both engines timed
