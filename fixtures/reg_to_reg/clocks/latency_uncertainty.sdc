@@ -16,8 +16,8 @@
 #
 # The source latency is the same early and late. OpenSTA 3.1.0 gives back the
 # difference of an early and a late source latency at a check between two
-# registers as clock reconvergence pessimism, which chronos does not model,
-# so a variant stating both would not compare.
+# registers as clock reconvergence pessimism, as chronos does;
+# source_latency_early_late.sdc next to this file states one that differs.
 
 create_clock -name clk -period 100 -waveform {0 50} [get_ports clk]
 set_clock_latency 3 [get_clocks clk]
