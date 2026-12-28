@@ -582,6 +582,7 @@ fn load_slope(table: &Table) -> Option<f64> {
         }
     };
     match table {
+        Table::Scalar(_) => None,
         Table::One { variable_1, table } => match variable_1 {
             Variable::TotalOutputNetCapacitance => along(table.axis(), table.values()),
             _ => None,

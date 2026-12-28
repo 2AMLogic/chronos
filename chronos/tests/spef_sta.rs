@@ -1873,11 +1873,11 @@ fn the_slope_of_a_table_is_read_along_its_load_axis_whichever_axis_that_is() {
     };
     assert_eq!(
         rise(&straight),
-        chronos::liberty::Variable::InputNetTransition
+        Some(chronos::liberty::Variable::InputNetTransition)
     );
     assert_eq!(
         rise(&swapped),
-        chronos::liberty::Variable::TotalOutputNetCapacitance
+        Some(chronos::liberty::Variable::TotalOutputNetCapacitance)
     );
     let straight = effective_capacitance(&straight, &design(CHAIN, &straight), &constraints, &spef);
     let swapped = effective_capacitance(&swapped, &design(CHAIN, &swapped), &constraints, &spef);

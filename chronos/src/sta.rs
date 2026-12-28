@@ -4524,7 +4524,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 })
             }
         };
-        let x = along(table.variable_1(), "variable_1")?;
+        let x = table
+            .variable_1()
+            .map_or(Ok(0.0), |variable| along(variable, "variable_1"))?;
         let y = table
             .variable_2()
             .map_or(Ok(0.0), |variable| along(variable, "variable_2"))?;
@@ -5439,7 +5441,7 @@ fn constraint_name(edge: Transition) -> &'static str {
 /// Evaluates a delay or transition table of an arc at an input transition of
 /// `slew` ps and a load of `load` fF, each along the axis that holds it.
 fn eval(table: &Table, slew: f64, load: f64) -> f64 {
-    if table.variable_1() == Variable::InputNetTransition {
+    if table.variable_1() == Some(Variable::InputNetTransition) {
         table.eval(slew, load)
     } else {
         table.eval(load, slew)
@@ -5451,12 +5453,12 @@ fn eval(table: &Table, slew: f64, load: f64) -> f64 {
 /// segment and a delay without a load axis gives no resistance.
 fn driver_resistance(table: &Table, slew: f64, load: f64) -> f64 {
     let axis = match (table.variable_1(), table.axis2()) {
-        (Variable::InputNetTransition, Some(axis2))
+        (Some(Variable::InputNetTransition), Some(axis2))
             if table.variable_2() == Some(Variable::TotalOutputNetCapacitance) =>
         {
             axis2
         }
-        (Variable::TotalOutputNetCapacitance, _) => table.axis1(),
+        (Some(Variable::TotalOutputNetCapacitance), _) => table.axis1(),
         _ => return 0.0,
     };
     let (i, _) = crate::nldm::bracket(axis, load);
@@ -6014,6 +6016,64 @@ mod tests {
         );
         assert_eq!((b.pin.as_str(), b.delay, b.cap), ("b", 0.0, None));
         near(b.slew, 12.0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_scalar_table_is_read_at_its_one_value_whatever_the_inputs() -> R<()> {
+        // The inverter with every table a `scalar` one: 25 ps of delay to a
+        // rising output, 17 ps to a falling one, and a 13 ps transition.
+        let scalar_inverter = format!(
+            "  cell (INV) {{\n{}\n    pin (ZN) {{\n      direction : output;\n      timing () {{\n        related_pin : \"A\";\n        timing_sense : negative_unate;\n        cell_rise (scalar) {{ values ( \"25.0\" ); }}\n        cell_fall (scalar) {{ values ( \"17.0\" ); }}\n        rise_transition (scalar) {{ values ( \"13.0\" ); }}\n        fall_transition (scalar) {{ values ( \"13.0\" ); }}\n      }}\n    }}\n  }}\n",
+            input_pin("A", "capacitance : 2.0;")
+        );
+        let cells = library(&scalar_inverter)?;
+        let netlist = design(
+            "module top (a, b);\n  input a;\n  output b;\n  INV u1 (.A(a), .ZN(b));\nendmodule\n",
+            &cells,
+        )?;
+        // The delay and the transition are the same at a slow input edge as
+        // at a fast one: neither is an input to the table.
+        for slew in [10.0, 40.0] {
+            let mut constraints = constrained(&["a"], &["b"]);
+            let input = constraints.inputs.get_mut("a").ok_or("no input a")?;
+            input.transition_rise = slew;
+            input.transition_fall = slew;
+            let timing = analyze(&netlist, &constraints)?;
+            // The rising input edge gives the falling output: 10 + 17 ps.
+            let min = path(&timing, "b", Analysis::Min);
+            check(min, 27.0, -1.0, 28.0);
+            near(min.points[2].delay, 17.0);
+            // The falling input edge gives the rising output: 10 + 25 ps.
+            let max = path(&timing, "b", Analysis::Max);
+            check(max, 35.0, 95.0, 60.0);
+            near(max.points[2].delay, 25.0);
+            for point in [
+                &min.points[2],
+                &min.points[3],
+                &max.points[2],
+                &max.points[3],
+            ] {
+                near(point.slew, 13.0);
+            }
+        }
+
+        // A `scalar` constraint is the setup or hold time itself, whatever
+        // the data and clock transitions: 12 ps of setup and 5 ps of hold.
+        let scalar_flop = "  cell (DFF) {\n    pin (CK) { direction : input; capacitance : 1.5; }\n    pin (D) {\n      direction : input; capacitance : 2.0;\n      timing () {\n        related_pin : \"CK\"; timing_type : setup_rising;\n        rise_constraint (scalar) { values ( \"12.0\" ); }\n        fall_constraint (scalar) { values ( \"12.0\" ); }\n      }\n      timing () {\n        related_pin : \"CK\"; timing_type : hold_rising;\n        rise_constraint (scalar) { values ( \"5.0\" ); }\n        fall_constraint (scalar) { values ( \"5.0\" ); }\n      }\n    }\n    pin (Q) {\n      direction : output;\n      timing () {\n        related_pin : \"CK\"; timing_type : rising_edge; timing_sense : non_unate;\n        cell_rise (t) { values ( \"22.0, 40.0\" ); }\n        cell_fall (t) { values ( \"16.5, 30.0\" ); }\n        rise_transition (t) { values ( \"11.0, 20.0\" ); }\n        fall_transition (t) { values ( \"11.0, 20.0\" ); }\n      }\n    }\n  }\n";
+        let flop_cells = library(scalar_flop)?;
+        let netlist = design(ONE_FLOP, &flop_cells)?;
+        let timing = analyze(&netlist, &sequential(ClockPropagation::Ideal))?;
+        // The capture edge at 100 ps less 12 ps of setup, and the launch
+        // edge plus 5 ps of hold.
+        let setup = path(&timing, "ff1/D", Analysis::Max);
+        check(setup, 10.0, 88.0, 78.0);
+        adjusted(setup, Adjustment::Setup(0.0), -12.0);
+        let hold = path(&timing, "ff1/D", Analysis::Min);
+        check(hold, 10.0, 5.0, 5.0);
+        adjusted(hold, Adjustment::Hold(0.0), 5.0);
+        // The clock-to-output arc keeps its tables over `t`.
+        check(path(&timing, "dout", Analysis::Max), 28.0, 95.0, 67.0);
         Ok(())
     }
 

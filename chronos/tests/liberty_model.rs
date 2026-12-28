@@ -20,8 +20,8 @@ use std::path::Path;
 
 use chronos::liberty::{
     parse, ClearPreset, Direction, Expr, InternalPower, LibertyError, Library, ParseError, Pin,
-    Pos, PowerTable, SlewThresholds, Span, Table, TimingArc, TimingSense, TimingType, Variable,
-    MAX_NESTING,
+    Pos, PowerTable, Quantity, SlewThresholds, Span, Table, TimingArc, TimingSense, TimingType,
+    Variable, MAX_NESTING,
 };
 use chronos::nldm::NldmError;
 use common::{offset_of, pos_at, span_of};
@@ -98,7 +98,7 @@ fn whole(src: &str) -> Span {
 fn one(table: &Table) -> (&[f64], &[f64]) {
     match table {
         Table::One { table, .. } => (table.axis(), table.values()),
-        Table::Two { .. } => panic!("expected a one-dimensional table"),
+        Table::Two { .. } | Table::Scalar(_) => panic!("expected a one-dimensional table"),
     }
 }
 
@@ -106,7 +106,7 @@ fn one(table: &Table) -> (&[f64], &[f64]) {
 fn two(table: &Table) -> (&[f64], &[f64], &[f64]) {
     match table {
         Table::Two { table, .. } => (table.axis1(), table.axis2(), table.values()),
-        Table::One { .. } => panic!("expected a two-dimensional table"),
+        Table::One { .. } | Table::Scalar(_) => panic!("expected a two-dimensional table"),
     }
 }
 
@@ -237,7 +237,7 @@ fn synthetic_fixture_loads_with_units_templates_cells_pins_and_arcs() -> R<()> {
     assert_eq!(y_arc.timing_sense, Some(TimingSense::NegativeUnate));
     assert_eq!(y_arc.timing_type, Some(TimingType::Combinational));
     let rise = table(&y_arc.cell_rise, "cell_rise")?;
-    assert_eq!(rise.variable_1(), Variable::InputNetTransition);
+    assert_eq!(rise.variable_1(), Some(Variable::InputNetTransition));
     assert_eq!(rise.variable_2(), Some(Variable::TotalOutputNetCapacitance));
     assert_eq!(
         two(rise),
@@ -287,7 +287,10 @@ fn synthetic_fixture_loads_with_units_templates_cells_pins_and_arcs() -> R<()> {
     assert_eq!(setup.timing_sense, None);
     assert_eq!(setup.timing_type, Some(TimingType::SetupRising));
     let constraint = table(&setup.rise_constraint, "rise_constraint")?;
-    assert_eq!(constraint.variable_1(), Variable::ConstrainedPinTransition);
+    assert_eq!(
+        constraint.variable_1(),
+        Some(Variable::ConstrainedPinTransition)
+    );
     assert_eq!(constraint.variable_2(), None);
     assert_eq!(
         one(constraint),
@@ -364,7 +367,11 @@ fn ihp_excerpt_loads_into_the_model() -> R<()> {
         (&x_arc.fall_transition, "fall_transition"),
     ] {
         let table = table(slot, name)?;
-        assert_eq!(table.variable_1(), Variable::InputNetTransition, "{name}");
+        assert_eq!(
+            table.variable_1(),
+            Some(Variable::InputNetTransition),
+            "{name}"
+        );
         assert_eq!(
             table.variable_2(),
             Some(Variable::TotalOutputNetCapacitance),
@@ -448,7 +455,7 @@ fn a_table_borrows_its_template_axes_or_overrides_them() -> R<()> {
     assert_eq!(timing.related_pin.as_deref(), Some("A"));
 
     let rise = table(&timing.cell_rise, "cell_rise")?;
-    assert_eq!(rise.variable_1(), Variable::InputNetTransition);
+    assert_eq!(rise.variable_1(), Some(Variable::InputNetTransition));
     assert_eq!(rise.variable_2(), None);
     assert_eq!(rise.axis2(), None);
     assert_eq!(
@@ -460,7 +467,7 @@ fn a_table_borrows_its_template_axes_or_overrides_them() -> R<()> {
     );
 
     let fall = table(&timing.cell_fall, "cell_fall")?;
-    assert_eq!(fall.variable_1(), Variable::InputNetTransition);
+    assert_eq!(fall.variable_1(), Some(Variable::InputNetTransition));
     assert_eq!(fall.variable_2(), Some(Variable::TotalOutputNetCapacitance));
     assert_eq!(
         two(fall),
@@ -490,7 +497,10 @@ fn a_table_borrows_its_template_axes_or_overrides_them() -> R<()> {
     assert_eq!(setup.timing_type, Some(TimingType::SetupRising));
     assert_eq!(setup.timing_sense, None);
     let constraint = table(&setup.rise_constraint, "rise_constraint")?;
-    assert_eq!(constraint.variable_1(), Variable::ConstrainedPinTransition);
+    assert_eq!(
+        constraint.variable_1(),
+        Some(Variable::ConstrainedPinTransition)
+    );
     assert_eq!(
         constraint.variable_2(),
         Some(Variable::RelatedPinTransition)
@@ -1552,7 +1562,7 @@ fn a_pin_reads_its_internal_power_tables_in_femtojoules() -> R<()> {
 
     // A 1 V, 1 pF library writes an energy in pJ: 1000 fJ to a unit.
     let rise = lookup(&group.rise_power, "rise_power")?;
-    assert_eq!(rise.variable_1(), Variable::InputTransitionTime);
+    assert_eq!(rise.variable_1(), Some(Variable::InputTransitionTime));
     assert_eq!(rise.variable_2(), Some(Variable::TotalOutputNetCapacitance));
     assert_eq!(
         two(rise),
@@ -1563,7 +1573,7 @@ fn a_pin_reads_its_internal_power_tables_in_femtojoules() -> R<()> {
         )
     );
     let fall = lookup(&group.fall_power, "fall_power")?;
-    assert_eq!(fall.variable_1(), Variable::InputTransitionTime);
+    assert_eq!(fall.variable_1(), Some(Variable::InputTransitionTime));
     assert_eq!(fall.variable_2(), None);
     assert_eq!(one(fall), ([10.0, 100.0].as_slice(), [1.5, 2.5].as_slice()));
     // The predefined `scalar` template holds one value and no axis.
@@ -1809,7 +1819,7 @@ fn the_power_only_template_variables_are_read() -> R<()> {
     )?;
     assert_eq!(
         rise.variable_1(),
-        Variable::EqualOrOppositeOutputNetCapacitance
+        Some(Variable::EqualOrOppositeOutputNetCapacitance)
     );
     assert_eq!(rise.variable_2(), Some(Variable::InputTransitionTime));
     assert_eq!(
@@ -1837,7 +1847,7 @@ fn a_power_table_may_name_a_timing_template() -> R<()> {
     assert!(first.power_templates.is_empty());
     let group = power(pin_of(cell_of(&first, "c")?, "A")?, 0)?;
     let rise = lookup(&group.rise_power, "rise_power")?;
-    assert_eq!(rise.variable_1(), Variable::InputNetTransition);
+    assert_eq!(rise.variable_1(), Some(Variable::InputNetTransition));
     assert_eq!(one(rise), ([10.0, 100.0].as_slice(), [1.1, 1.9].as_slice()));
 
     // Of two templates with one name, each kind of table reads its own.
@@ -1868,6 +1878,7 @@ fn two_or_one(table: &Table) -> (&[f64], &[f64], &[f64]) {
     match table {
         Table::One { table, .. } => (table.axis(), &[], table.values()),
         Table::Two { table, .. } => (table.axis1(), table.axis2(), table.values()),
+        Table::Scalar(_) => panic!("expected a table with an axis"),
     }
 }
 
@@ -1897,7 +1908,7 @@ fn the_synthetic_fixture_reads_the_power_groups_it_carries() -> R<()> {
     assert!(group.rise_power.is_none());
     assert!(group.power.is_none());
     let fall = lookup(&group.fall_power, "fall_power")?;
-    assert_eq!(fall.variable_1(), Variable::InputNetTransition);
+    assert_eq!(fall.variable_1(), Some(Variable::InputNetTransition));
     assert_eq!(fall.variable_2(), Some(Variable::TotalOutputNetCapacitance));
     assert_eq!(
         two(fall),
@@ -1979,7 +1990,11 @@ fn the_ihp_excerpt_reads_its_power_data() -> R<()> {
     let rise = lookup(&group.rise_power, "rise_power")?;
     let fall = lookup(&group.fall_power, "fall_power")?;
     for (table, name) in [(rise, "rise_power"), (fall, "fall_power")] {
-        assert_eq!(table.variable_1(), Variable::InputTransitionTime, "{name}");
+        assert_eq!(
+            table.variable_1(),
+            Some(Variable::InputTransitionTime),
+            "{name}"
+        );
         assert_eq!(
             table.variable_2(),
             Some(Variable::TotalOutputNetCapacitance),
@@ -2525,6 +2540,222 @@ fn a_missing_power_template_names_both_template_groups() -> R<()> {
         )
     );
     assert_eq!(error.span(), span_of(&src, "nope", 0)?);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// What the SKY130 HD libraries state and this reader used to reject: a
+// `normalized_voltage` axis, four `timing_type` values, and scalar timing
+// tables. Each library below is written here by hand; no PDK file is read.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_normalized_voltage_axis_is_scaled_by_no_library_unit() -> R<()> {
+    // Every unit but the volt is far from its canonical one, so that an
+    // axis scaled by the wrong one would show.
+    let units = "  time_unit : \"1ns\";\n  capacitive_load_unit (1, pf);\n  voltage_unit : \"1mV\";\n  current_unit : \"1uA\";\n  pulling_resistance_unit (1, kohm);\n  leakage_power_unit : \"nW\";\n";
+    let src = library_with(
+        units,
+        &format!(
+            "{}\n  cell (c) {{\n    pin (A) {{\n      direction : output;\n      timing () {{\n        related_pin : \"B\";\n        cell_rise (driver_waveform_template) {{\n          index_1 ( \"0.020, 0.200\" );\n          index_2 ( \"0.25, 0.75\" );\n          values ( \"0.1, 0.2\", \"0.3, 0.4\" );\n        }}\n      }}\n    }}\n    pin (B) {{ direction : input; }}\n  }}\n",
+            "  lu_table_template (driver_waveform_template) {\n    variable_1 : input_net_transition;\n    variable_2 : normalized_voltage;\n    index_1 ( \"0.010, 0.100\" );\n    index_2 ( \"0.0, 0.5, 1.0\" );\n  }\n"
+        ),
+    );
+    let library = load(&src)?;
+    let template = library
+        .template("driver_waveform_template")
+        .ok_or("no driver_waveform_template")?;
+    assert_eq!(template.variable_1, Variable::InputNetTransition);
+    assert_eq!(template.variable_2, Some(Variable::NormalizedVoltage));
+    // The transition axis is in nanoseconds; the voltage axis is a plain
+    // fraction of the supply, whatever the `voltage_unit`.
+    assert_eq!(template.index_1, [10.0, 100.0]);
+    assert_eq!(
+        template.index_2.as_deref(),
+        Some([0.0, 0.5, 1.0].as_slice())
+    );
+    assert_eq!(
+        Variable::NormalizedVoltage.quantity(),
+        Quantity::Dimensionless
+    );
+    assert_eq!(
+        library
+            .units
+            .scale(Variable::NormalizedVoltage.quantity())
+            .factor(),
+        1.0
+    );
+
+    // A table over that template scales its overridden axes the same way.
+    let cell = cell_of(&library, "c")?;
+    let rise = table(&arc(pin_of(cell, "A")?, 0)?.cell_rise, "cell_rise")?;
+    assert_eq!(rise.variable_1(), Some(Variable::InputNetTransition));
+    assert_eq!(rise.variable_2(), Some(Variable::NormalizedVoltage));
+    assert_eq!(
+        two(rise),
+        (
+            [20.0, 200.0].as_slice(),
+            [0.25, 0.75].as_slice(),
+            [100.0, 200.0, 300.0, 400.0].as_slice()
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn the_timing_types_of_sky130_flip_flops_and_three_state_cells_are_read() -> R<()> {
+    for (name, timing_type) in [
+        ("min_pulse_width", TimingType::MinPulseWidth),
+        ("non_seq_setup_rising", TimingType::NonSeqSetupRising),
+        ("non_seq_hold_rising", TimingType::NonSeqHoldRising),
+        ("three_state_enable", TimingType::ThreeStateEnable),
+        // Accepted before; kept here so the five load alike.
+        ("three_state_disable", TimingType::ThreeStateDisable),
+    ] {
+        let src = timing(&format!(
+            "        timing_type : \"{name}\";\n        rise_constraint (t) {{\n          values ( \"0.0213, 0.0388\" );\n        }}\n"
+        ));
+        let library = load(&src)?;
+        assert_eq!(TimingType::from_name(name), Some(timing_type), "{name}");
+        let arc = arc(pin_of(cell_of(&library, "c")?, "A")?, 0)?;
+        assert_eq!(arc.timing_type, Some(timing_type), "{name}");
+        // The arc keeps its table, read as any other.
+        let constraint = table(&arc.rise_constraint, "rise_constraint")?;
+        assert_eq!(
+            one(constraint),
+            ([10.0, 100.0].as_slice(), [21.3, 38.8].as_slice()),
+            "{name}"
+        );
+        assert_eq!(constraint.eval(100.0, 0.0), 38.8, "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_scalar_timing_table_evaluates_to_its_one_value_whatever_the_inputs() -> R<()> {
+    // 0.0213, 0.0388, 0.0100, 0.0110, 0.0120 and 0.0130 ns of a 1 ns
+    // library, each in the picoseconds every other table is read in.
+    let src = timing(concat!(
+        "        cell_rise (scalar) { values ( \"0.0213\" ); }\n",
+        "        cell_fall (\"scalar\") { values ( \"0.0388\" ); }\n",
+        "        rise_transition (scalar) { index_1 ( \"0\" ); values ( \"0.0100\" ); }\n",
+        "        fall_transition (scalar) { values ( \"0.0110\" ); }\n",
+        "        rise_constraint (scalar) { values ( \"0.0120\" ); }\n",
+        "        fall_constraint (scalar) { values ( \"0.0130\" ); }\n",
+    ));
+    let library = load(&src)?;
+    let arc = arc(pin_of(cell_of(&library, "c")?, "A")?, 0)?;
+    for (slot, name, value) in [
+        (&arc.cell_rise, "cell_rise", 21.3),
+        (&arc.cell_fall, "cell_fall", 38.8),
+        (&arc.rise_transition, "rise_transition", 10.0),
+        (&arc.fall_transition, "fall_transition", 11.0),
+        (&arc.rise_constraint, "rise_constraint", 12.0),
+        (&arc.fall_constraint, "fall_constraint", 13.0),
+    ] {
+        let table = table(slot, name)?;
+        let no_axis: &[f64] = &[];
+        assert_eq!(table, &Table::Scalar(value), "{name}");
+        assert_eq!(table.variable_1(), None, "{name}");
+        assert_eq!(table.variable_2(), None, "{name}");
+        assert_eq!(
+            (table.axis1(), table.axis2(), table.values()),
+            (no_axis, None, [value].as_slice()),
+            "{name}"
+        );
+        for (x, y) in [(0.0, 0.0), (-5.0, 1e9), (7.0, 2.0)] {
+            assert_eq!(table.eval(x, y), value, "{name} at ({x}, {y})");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_scalar_timing_table_needs_exactly_one_value_and_a_single_point_index() -> R<()> {
+    type Expected = fn(&str) -> R<LibertyError>;
+
+    let cases: Vec<(&str, String, Expected)> = vec![
+        (
+            "a scalar timing table with two values",
+            timing("        cell_rise (scalar) { values ( \"0.0213, 0.0388\" ); }\n"),
+            |src| {
+                Ok(LibertyError::ValueCount {
+                    expected: 1,
+                    found: 2,
+                    span: span_of(src, "values ( \"0.0213, 0.0388\" );", 0)?,
+                })
+            },
+        ),
+        (
+            "a scalar timing table with no value",
+            timing("        rise_transition (scalar) { values (); }\n"),
+            |src| {
+                Ok(LibertyError::ValueCount {
+                    expected: 1,
+                    found: 0,
+                    span: span_of(src, "values ();", 0)?,
+                })
+            },
+        ),
+        (
+            "a scalar timing table with a two-point index",
+            timing("        fall_transition (scalar) { index_1 ( \"0, 1\" ); values ( \"0.010\" ); }\n"),
+            |src| Ok(LibertyError::ScalarIndex {
+                span: span_of(src, "index_1 ( \"0, 1\" );", 0)?,
+            }),
+        ),
+        (
+            "a scalar timing table with a second index",
+            timing("        cell_fall (scalar) { index_2 ( \"0\" ); values ( \"0.010\" ); }\n"),
+            |src| Ok(LibertyError::ScalarIndex {
+                span: span_of(src, "index_2 ( \"0\" );", 0)?,
+            }),
+        ),
+        (
+            "a scalar timing table without values",
+            timing("        rise_constraint (scalar) {\n        }\n"),
+            |src| {
+                Ok(LibertyError::MissingAttribute {
+                    group: "rise_constraint",
+                    attribute: "values",
+                    span: span_of(src, "rise_constraint", 0)?,
+                })
+            },
+        ),
+        (
+            "a scalar timing table whose value is not finite",
+            timing("        fall_constraint (scalar) { values ( NaN ); }\n"),
+            |src| {
+                Ok(LibertyError::InvalidNumber {
+                    text: "NaN".to_owned(),
+                    span: span_of(src, "NaN", 0)?,
+                })
+            },
+        ),
+    ];
+
+    for (name, src, expected) in &cases {
+        let got = load(src).err();
+        match expected(src) {
+            Ok(expected) => assert_eq!(got, Some(expected), "{name}:\n{src}"),
+            Err(why) => {
+                panic!("{name}: its expected error is not well-formed ({why}); got {got:?}\n{src}")
+            }
+        }
+    }
+    assert_eq!(cases.len(), 6, "every case above ran");
+
+    let src =
+        &timing("        cell_rise (scalar) { index_1 ( \"0, 1\" ); values ( \"0.010\" ); }\n");
+    let error = load(src).expect_err("a two-point index on a scalar table");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "{}: {}",
+            span_of(src, "index_1 ( \"0, 1\" );", 0)?.start,
+            "a scalar table allows only an optional index_1 with one point"
+        )
+    );
     Ok(())
 }
 
