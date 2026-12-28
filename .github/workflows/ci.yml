@@ -48,10 +48,38 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    env:
+      # The pinned simulator, built from its release tarball rather than taken
+      # from the distribution, at the release and hash the sibling
+      # cosim-bridge pins, so that both repositories test against one build.
+      # The cache key repeats the archive's hash, so a new release never
+      # reuses an old build.
+      NGSPICE_VERSION: "47"
+      NGSPICE_SHA256: "894e649651f1838a14095e5a5439e7d3aa63e87ede14d283173fda4fcdef675f"
+      # The comparisons against ngspice skip where it is not installed; here
+      # it is required, so a missing simulator fails the job.
+      CHRONOS_REQUIRE_NGSPICE: "1"
     steps:
       - uses: actions/checkout@v4
       - run: rustup show active-toolchain
-      - run: cargo test --workspace
+      - name: Cache the pinned ngspice
+        id: ngspice
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ngspice
+          key: ngspice-${{ env.NGSPICE_VERSION }}-${{ env.NGSPICE_SHA256 }}-${{ runner.arch }}-${{ hashFiles('scripts/install-ngspice.sh') }}
+      - name: Build the pinned ngspice from its release tarball
+        if: steps.ngspice.outputs.cache-hit != 'true'
+        run: scripts/install-ngspice.sh "$RUNNER_TEMP/ngspice"
+      - name: Put the pinned ngspice on the path
+        run: echo "$RUNNER_TEMP/ngspice/bin" >> "$GITHUB_PATH"
+      - name: Show the pinned ngspice's version
+        run: ngspice --version
+      # cargo captures what a passing test prints, a skip line included.
+      # --show-output prints it afterwards, by test name, so the log records
+      # what each comparison measured and that none skipped.
+      - name: Test, showing what the ngspice comparisons measured
+        run: cargo test --workspace -- --show-output
 
   licence:
     name: licence
