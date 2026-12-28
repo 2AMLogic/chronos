@@ -488,10 +488,12 @@ fn format_response(
 
     let wns_ps = wns_setup.min(wns_hold);
     let tns_ps = tns_setup + tns_hold;
-    let status = if paths.is_empty() {
-        "UNCONSTRAINED"
-    } else if wns_ps < 0.0 || timing.clock_limits.status() == LimitStatus::Violated {
+    // A broken pulse width or period limit is a violation with or without a
+    // timed path.
+    let status = if wns_ps < 0.0 || timing.clock_limits.status() == LimitStatus::Violated {
         "VIOLATED"
+    } else if paths.is_empty() {
+        "UNCONSTRAINED"
     } else {
         "MET"
     };

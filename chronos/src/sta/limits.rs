@@ -403,11 +403,32 @@ impl Analyzer<'_, '_> {
                 let Some(required) = stated.required(|_| Some(open.slew)) else {
                     continue;
                 };
+                // The pin is the last one the two edges' paths share. As at
+                // a check between two registers, the lesser of what the late
+                // and the early arrival of either edge differ by there is
+                // given back.
+                let spread = |edge, source_edge| match (
+                    at(Analysis::Max, edge, source_edge),
+                    at(Analysis::Min, edge, source_edge),
+                ) {
+                    (Some(late), Some(early)) => late.time - early.time,
+                    _ => 0.0,
+                };
+                let credit = if self.clock_reconvergence
+                    && waveform.clock.propagation == ClockPropagation::Propagated
+                {
+                    spread(opens, source_edge)
+                        .min(spread(opens.opposite(), next))
+                        .max(0.0)
+                } else {
+                    0.0
+                };
                 // The closing edge is the first of its kind after the source
                 // edge that opened the pulse.
                 let cycles = ((from - to) / period).floor() + 1.0;
                 let width = time(close, Analysis::Min, next) + cycles * period
-                    - time(open, Analysis::Max, source_edge);
+                    - time(open, Analysis::Max, source_edge)
+                    + credit;
                 add(required, width);
             }
             if !paired {

@@ -304,9 +304,13 @@
 //! clock, its network latency in place of the network's delays. A network
 //! that inverts the clock gives the high pulse at the pin the low phase of
 //! the waveform. The minimum period is compared with the period of the clock.
-//! Clock uncertainty and timing exceptions do not apply, and no clock
-//! reconvergence pessimism is given back. A limit that no clock can be
-//! checked against is in [`ClockLimits::unchecked`], never among the checks.
+//! Clock uncertainty and timing exceptions do not apply. Under
+//! [`AnalysisOptions::clock_reconvergence`] the [clock reconvergence
+//! pessimism](#clock-reconvergence-pessimism) of a propagated clock is added
+//! to a width: the two edges' paths share the pin itself, so the credit is
+//! the lesser of what the late and the early arrival of either edge differ
+//! by there. A limit that no clock can be checked against is in
+//! [`ClockLimits::unchecked`], never among the checks.
 //!
 //! # Latches and time borrowing
 //!

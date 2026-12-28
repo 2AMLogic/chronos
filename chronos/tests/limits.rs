@@ -149,11 +149,36 @@ set_clock_uncertainty 7 [get_clocks clk]
     assert_eq!(values(&ideal, "u/CK", LowPulse), [(50.0, 41.0)]);
     assert_eq!(values(&ideal, "b/CK", LowPulse), [(50.0, 41.0)]);
     // A propagated clock has its network in place of the network latency:
-    // high from 11 + 30 to 40 + 13 + 18 at the buffer's output.
+    // high from 11 + 30 to 40 + 13 + 18 at the buffer's output, plus the 3 ps
+    // by which the edges' early and late arrivals differ at least.
     let sdc = format!("{CLOCK}{PROPAGATED}{latency}");
     let propagated = timed(&library, NETLIST, &sdc)?.clock_limits;
-    assert_eq!(values(&propagated, "b/CK", HighPulse), [(35.0, 30.0)]);
-    assert_eq!(values(&propagated, "u/CK", LowPulse), [(50.0, 46.0)]);
+    assert_eq!(values(&propagated, "b/CK", HighPulse), [(35.0, 33.0)]);
+    assert_eq!(values(&propagated, "u/CK", LowPulse), [(50.0, 49.0)]);
+    Ok(())
+}
+
+#[test]
+fn without_the_pessimism_removal_the_widths_are_the_early_and_late_ones() -> R<()> {
+    let library = Library::from_ast(&parse_library(&library_of("1ps", BOTH))?)?;
+    let parsed = parse(NETLIST)?;
+    let netlist = link(&parsed.modules[0], &library)?;
+    let text = format!(
+        "{CLOCK}{PROPAGATED}set_clock_latency -source -early 2 [get_clocks clk]
+set_clock_latency -source -late 11 [get_clocks clk]\n"
+    );
+    let constraints = TimingConstraints::try_from(&sdc::parse(&text, &netlist, &library)?)?;
+    for (clock_reconvergence, width) in [(true, 40.0), (false, 31.0)] {
+        let options = sta::AnalysisOptions {
+            clock_reconvergence,
+            ..Default::default()
+        };
+        let result = sta::analyze_with_options(&netlist, &constraints, None, &options)?;
+        assert_eq!(
+            values(&result.clock_limits, "u/CK", HighPulse),
+            [(35.0, width)]
+        );
+    }
     Ok(())
 }
 
