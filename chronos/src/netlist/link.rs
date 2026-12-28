@@ -18,7 +18,8 @@
 //! A connection to a constant, `.D(1'h1)`, ties the pin to no net bit: it
 //! drives and loads nothing, and the pin is [`InstancePin::constant`] and no
 //! [`InstancePin::net`]; a concatenation on a pin is a
-//! [`LinkError::Concatenation`], since a pin takes one bit. A constant on the
+//! [`LinkError::Concatenation`], since a pin takes one bit, and a constant on
+//! an `output` or `inout` pin is a [`LinkError::ConstantOutput`]. A constant on the
 //! right of an assignment, `assign y = 1'h0;`, stands for the driver of the
 //! bits on the left ([`BitNet::constant`]), so nothing drives them either; a
 //! constant and a driver on one wire is a [`LinkError::MultipleDrivers`], as
@@ -28,8 +29,10 @@
 //! A continuous assignment, `assign lhs = rhs;`, joins the bits of its two
 //! sides one by one, each from the left index it writes to the right, through
 //! bit selects, part selects, whole buses and concatenations, so the sides
-//! must be of equal width ([`LinkError::WidthMismatch`]). A constant alone on
-//! the right ties every bit of the left to it, whatever its width; a constant
+//! must be of equal width ([`LinkError::WidthMismatch`]); a part select runs
+//! the way its bus does ([`LinkError::ReversedPartSelect`]). A constant alone on
+//! the right is truncated or extended to the width of the left and ties it bit
+//! by bit; a constant
 //! among the parts of a concatenation counts its bits, and ties the bits
 //! opposite it one by one. The joined bits are one wire under several names:
 //! each keeps its name and its port, [`Netlist::aliases`] lists them together,
@@ -60,7 +63,8 @@ const MAX_BUS_BITS: u128 = 1 << 16;
 /// instance names a cell the library does not have, a connection names a pin
 /// its cell does not have or names one twice, a pin is internal to its cell,
 /// a connection selects a bit no declaration provides, or names a whole
-/// bus, a part of one or a concatenation where one bit is needed, an
+/// bus, a part of one or a concatenation where one bit is needed, a pin that
+/// drives is tied to a constant, a part select runs against its bus, an
 /// assignment joins sides of different widths, a net bit has two drivers, or
 /// a port or an assignment is too wide.
 ///
@@ -111,9 +115,10 @@ pub struct Netlist<'lib> {
     /// declaration order, then every other bit in the order a connection or
     /// an assignment first names it.
     pub nets: Vec<BitNet>,
-    /// The group of each net bit: the bits the assignments join it with, by
-    /// rising index.
-    aliases: Vec<Vec<NetId>>,
+    /// The wires: each the net bits the assignments join, by rising index.
+    wires: Vec<Vec<NetId>>,
+    /// The index in `wires` of the wire of each net bit.
+    wire_of: Vec<usize>,
 }
 
 impl<'lib> Netlist<'lib> {
@@ -133,7 +138,7 @@ impl<'lib> Netlist<'lib> {
     /// names it. They are one wire, and [`BitNet::driver`] is the same on
     /// each.
     pub fn aliases(&self, net: NetId) -> &[NetId] {
-        &self.aliases[net.0]
+        &self.wires[self.wire_of[net.0]]
     }
 
     /// How a terminal is named in a diagnostic: the port for a port bit,
@@ -292,6 +297,22 @@ pub enum LinkError {
         /// The part select in the connection.
         span: Span,
     },
+    /// A part select whose indices run against the range of its bus.
+    ReversedPartSelect {
+        /// The reference as written.
+        net: String,
+        /// The part select.
+        span: Span,
+    },
+    /// An `output` or `inout` pin connected to a constant.
+    ConstantOutput {
+        /// The instance.
+        instance: String,
+        /// The pin name.
+        pin: String,
+        /// The connection.
+        span: Span,
+    },
     /// A concatenation connected to one pin.
     Concatenation {
         /// The connection.
@@ -364,6 +385,8 @@ impl LinkError {
             | Self::WholeBus { span, .. }
             | Self::PartSelect { span, .. }
             | Self::Concatenation { span }
+            | Self::ReversedPartSelect { span, .. }
+            | Self::ConstantOutput { span, .. }
             | Self::NotABus { span, .. }
             | Self::BitOutOfRange { span, .. }
             | Self::UndeclaredBus { span, .. }
@@ -412,6 +435,14 @@ impl fmt::Display for LinkError {
             Self::PartSelect { net, .. } => {
                 write!(f, "a part of bus {net:?} is connected; select one bit")
             }
+            Self::ReversedPartSelect { net, .. } => write!(
+                f,
+                "the part select {net:?} runs against the range of its bus"
+            ),
+            Self::ConstantOutput { instance, pin, .. } => write!(
+                f,
+                "pin {pin:?} of instance {instance:?} drives, so it cannot be tied to a constant"
+            ),
             Self::Concatenation { .. } => {
                 write!(f, "a concatenation is connected; tie the pin to one bit")
             }
@@ -630,6 +661,13 @@ impl<'a, 'lib> Linker<'a, 'lib> {
                     span: connection.pin_span,
                 });
             }
+            if drives(pin.direction) && matches!(connection.value, Some(Value::Const(_))) {
+                return Err(LinkError::ConstantOutput {
+                    instance: instance.name.to_owned(),
+                    pin: connection.pin.to_owned(),
+                    span: connection.span,
+                });
+            }
             let (net, constant) = match &connection.value {
                 None => (None, None),
                 Some(Value::Const(constant)) => (None, Some(*constant)),
@@ -705,11 +743,12 @@ impl<'a, 'lib> Linker<'a, 'lib> {
             self.check_width(reference.name, self.width(reference), reference.span)?;
         }
         self.check_width(&spelled_lvalue(&assign.lhs), lhs_width, assign.span)?;
-        // A constant on its own on the right ties every bit of the left side
-        // to it, whatever its width; inside a concatenation it counts its bits.
+        // A constant on its own on the right is sized to the left side, as
+        // the language has it; inside a concatenation it counts its bits.
         if let Value::Const(constant) = &assign.rhs {
-            for bit in self.expanded_lvalue(&assign.lhs)? {
-                self.tie(bit, *constant, assign.span)?;
+            let lhs = self.expanded_lvalue(&assign.lhs)?;
+            for (index, bit) in lhs.into_iter().rev().enumerate() {
+                self.tie(bit, constant.extended_bit(index), assign.span)?;
             }
             return Ok(());
         }
@@ -825,7 +864,24 @@ impl<'a, 'lib> Linker<'a, 'lib> {
                     reference.span,
                 )?])
             }
-            Select::Part(range) => Some(range),
+            Select::Part(range) => {
+                let declared = self
+                    .declared
+                    .get(reference.name)
+                    .and_then(|declared| declared.range);
+                let reversed = declared.is_some_and(|declared| {
+                    range.msb != range.lsb
+                        && declared.msb != declared.lsb
+                        && (range.msb > range.lsb) != (declared.msb > declared.lsb)
+                });
+                if reversed {
+                    return Err(LinkError::ReversedPartSelect {
+                        net: spelled(reference),
+                        span: reference.span,
+                    });
+                }
+                Some(range)
+            }
         };
         let Some(range) = range else {
             return Ok(vec![self.bit(reference.name, None, reference.span)?]);
@@ -917,30 +973,29 @@ impl<'a, 'lib> Linker<'a, 'lib> {
     /// the group of each.
     fn finish(mut self) -> Netlist<'lib> {
         let count = self.nets.len();
-        let mut groups: Vec<Vec<NetId>> = vec![Vec::new(); count];
-        let heads: Vec<NetId> = (0..count)
-            .map(|index| {
-                let net = NetId(index);
-                let head = self.find(net);
-                groups[head.0].push(net);
-                head
-            })
-            .collect();
-        let aliases = (0..count)
-            .map(|index| {
-                let head = heads[index];
-                if index != head.0 {
-                    self.nets[index].driver = self.nets[head.0].driver;
-                    self.nets[index].constant = self.nets[head.0].constant;
-                }
-                groups[head.0].clone()
-            })
-            .collect();
+        let mut wires: Vec<Vec<NetId>> = Vec::new();
+        let mut wire_of = Vec::with_capacity(count);
+        for index in 0..count {
+            let net = NetId(index);
+            let head = self.find(net);
+            // The head of a group is its lowest bit, so it is met first.
+            if head == net {
+                wire_of.push(wires.len());
+                wires.push(vec![net]);
+            } else {
+                let wire = wire_of[head.0];
+                wire_of.push(wire);
+                wires[wire].push(net);
+                self.nets[index].driver = self.nets[head.0].driver;
+                self.nets[index].constant = self.nets[head.0].constant;
+            }
+        }
         Netlist {
             module: self.module.name.to_owned(),
             instances: self.instances,
             nets: self.nets,
-            aliases,
+            wires,
+            wire_of,
         }
     }
 

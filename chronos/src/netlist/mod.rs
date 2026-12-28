@@ -337,6 +337,9 @@ pub struct Constant {
     /// The bits an `x`, `z` or `?` digit states, as a mask: the literal
     /// states no value for them.
     pub unknown: u128,
+    /// Whether the literal is signed, `'s`, so that a wider net takes copies
+    /// of its leftmost bit; a plain decimal number is.
+    pub signed: bool,
     /// The whole literal.
     pub span: Span,
 }
@@ -362,8 +365,29 @@ impl Constant {
             width: 1,
             value: (self.value >> index) & 1,
             unknown: (self.unknown >> index) & 1,
+            signed: false,
             span: self.span,
         })
+    }
+
+    /// Bit `index`, counting from the right, of the constant extended to a
+    /// wider net: beyond its width, the leftmost bit of a signed literal and
+    /// 0 for any other. A leftmost `x` or `z` extends as itself.
+    fn extended_bit(&self, index: usize) -> Constant {
+        let last = self.width - 1;
+        let within = u32::try_from(index)
+            .ok()
+            .filter(|&index| index < self.width);
+        let extends = self.signed || (self.unknown >> last) & 1 == 1;
+        let from = within.or(extends.then_some(last));
+        let bit = |mask: u128| from.map_or(0, |index| (mask >> index) & 1);
+        Constant {
+            width: 1,
+            value: bit(self.value),
+            unknown: bit(self.unknown),
+            signed: false,
+            span: self.span,
+        }
     }
 }
 
@@ -886,6 +910,7 @@ impl<'a> Parser<'a> {
                 width: 32,
                 value,
                 unknown: 0,
+                signed: true,
                 span: token.span,
             });
         };
@@ -896,6 +921,7 @@ impl<'a> Parser<'a> {
                     "constant {text} states {size} bits; between 1 and 128 are read"
                 ))
             })? as u32;
+        let signed = rest.starts_with(['s', 'S']);
         let rest = rest.strip_prefix(['s', 'S']).unwrap_or(rest);
         let (radix, name): (u128, &str) = match rest.as_bytes().first() {
             Some(b'b' | b'B') => (2, "binary"),
@@ -912,8 +938,15 @@ impl<'a> Parser<'a> {
         let mut value: u128 = 0;
         let mut unknown: u128 = 0;
         let mut digits = 0;
+        let mut leftmost_unknown = false;
+        let mut any_unknown = false;
         for digit in rest[1..].chars().filter(|&digit| digit != '_') {
             digits += 1;
+            let states_none = matches!(digit, 'x' | 'X' | 'z' | 'Z' | '?');
+            any_unknown |= states_none;
+            if digits == 1 {
+                leftmost_unknown = states_none;
+            }
             let (place, unknown_place) = match digit {
                 'x' | 'X' | 'z' | 'Z' | '?' => (0, radix - 1),
                 '0'..='9' | 'a'..='f' | 'A'..='F' => {
@@ -938,10 +971,27 @@ impl<'a> Parser<'a> {
         if digits == 0 {
             return Err(error(format!("constant {text} states no digit")));
         }
+        if radix == 10 && any_unknown {
+            // A decimal `x` or `z` stands alone and states every bit.
+            if digits > 1 {
+                return Err(error(format!(
+                    "constant {text} mixes an unknown digit with others"
+                )));
+            }
+            unknown = mask;
+        } else if leftmost_unknown {
+            // A leftmost `x` or `z` digit fills the bits the digits leave
+            // unstated.
+            let stated = digits * radix.trailing_zeros();
+            if stated < width {
+                unknown |= mask & (u128::MAX << stated);
+            }
+        }
         Ok(Constant {
             width,
             value,
             unknown,
+            signed,
             span: token.span,
         })
     }

@@ -1293,7 +1293,7 @@ fn bits(constant: &Constant) -> (u32, u128, u128) {
 #[test]
 fn constant_connections_tie_pins_to_no_net() -> R<()> {
     let library = library(&stdcells()?)?;
-    let src = "module tie (input wire clk, input wire rst_n, output wire q);\n  DFFRN ff (.CK(clk), .D(1'h1), .Q(q), .RN(rst_n));\n  INV u (.A(4'b10xz), .ZN(1'h0)), v (.A(0), .ZN());\n  DFFRN ff2 (.CK(clk), .D(1'h1), .Q(), .RN(1'bz));\nendmodule\n";
+    let src = "module tie (input wire clk, input wire rst_n, output wire q);\n  DFFRN ff (.CK(clk), .D(1'h1), .Q(q), .RN(rst_n));\n  INV u (.A(4'b10xz), .ZN()), v (.A(0), .ZN());\n  DFFRN ff2 (.CK(clk), .D(1'h1), .Q(), .RN(1'bz));\nendmodule\n";
     let module = one_module(src)?;
 
     // The parse tree keeps the literal: its bits, its value and its span.
@@ -1336,7 +1336,6 @@ fn constant_connections_tie_pins_to_no_net() -> R<()> {
         ((1, 1, 0), (1, 0, 1))
     );
     assert!(x.bit(4).is_none());
-    assert_eq!(bits(&constant("u", "ZN")?), (1, 0, 0));
     assert_eq!(
         bits(&constant("v", "A")?),
         (32, 0, 0),
@@ -1374,10 +1373,7 @@ fn constant_connections_tie_pins_to_no_net() -> R<()> {
         bits(pin("ff2", "RN")?.constant.as_ref().ok_or("RN")?),
         (1, 0, 1)
     );
-    assert_eq!(
-        bits(pin("u", "ZN")?.constant.as_ref().ok_or("ZN")?),
-        (1, 0, 0)
-    );
+    assert!(pin("u", "ZN")?.net.is_none() && pin("u", "ZN")?.constant.is_none());
     assert!(netlist.net("1'h1").is_none());
     assert!(netlist.nets.iter().all(|net| net.constant.is_none()));
     assert_eq!(names(&netlist, &net(&netlist, "q")?.loads), ["q"]);
@@ -1852,8 +1848,8 @@ fn constants_on_the_right_and_cycles_of_assignments_link() -> R<()> {
         (1, 0, 1)
     );
 
-    // The constant travels along an assignment chain, whatever the width of
-    // the literal: every bit of the left side states it.
+    // The constant travels along an assignment chain, truncated or extended
+    // to the width of the left side.
     let src = with_body("  wire n;\n  wire [3:0] bus;\n  assign n = 2'h3, cc = n, bus = 4'h0;\n");
     let netlist = linked(&src, &library)?;
     for name in ["n", "cc"] {
@@ -1861,7 +1857,7 @@ fn constants_on_the_right_and_cycles_of_assignments_link() -> R<()> {
         assert!(bit.driver.is_none());
         assert_eq!(
             bits(bit.constant.as_ref().ok_or(name)?),
-            (2, 3, 0),
+            (1, 1, 0),
             "{name}"
         );
     }
@@ -1872,7 +1868,7 @@ fn constants_on_the_right_and_cycles_of_assignments_link() -> R<()> {
     for bit in 0..4 {
         let name = format!("bus[{bit}]");
         let bit = net(&netlist, &name)?;
-        assert_eq!(bits(bit.constant.as_ref().ok_or(name.as_str())?), (4, 0, 0));
+        assert_eq!(bits(bit.constant.as_ref().ok_or(name.as_str())?), (1, 0, 0));
     }
 
     // A cycle of assignments is one wire without a driver, or with the one
@@ -2145,5 +2141,70 @@ fn concatenations_join_bit_by_bit_from_left_to_right() -> R<()> {
         span_of(both, "ghost", 0)?,
         "the reference in the assignment is at fault"
     );
+    Ok(())
+}
+
+#[test]
+fn constants_are_sized_to_the_bits_they_tie() -> R<()> {
+    let library = library(&stdcells()?)?;
+    // The bits of a four-bit bus, from bit 3 to bit 0: `0`, `1` or `x`.
+    for (literal, expected) in [
+        ("2'b10", "0010"),
+        ("6'b110101", "0101"),
+        ("2'sb10", "1110"),
+        ("1'bx", "xxxx"),
+        ("2'bz", "xxxx"),
+        ("{2'bx, 2'b1}", "xx01"),
+        ("{4'hx}", "xxxx"),
+        ("{4'dz}", "xxxx"),
+        ("{3'bx1, 1'b0}", "xx10"),
+        ("{4'b1}", "0001"),
+    ] {
+        let src = format!("module m (output [3:0] y);\n  assign y = {literal};\n  assign y[0] = y[0];\nendmodule\n");
+        let netlist = linked(&src, &library)?;
+        let mut found = String::new();
+        for index in (0..4).rev() {
+            let bit = net(&netlist, &format!("y[{index}]"))?;
+            found.push_str(match bits(bit.constant.as_ref().ok_or(literal)?) {
+                (1, 0, 0) => "0",
+                (1, 1, 0) => "1",
+                (1, 0, 1) => "x",
+                other => return Err(format!("{literal}: {other:?}").into()),
+            });
+        }
+        assert_eq!(found, expected, "{literal}");
+    }
+    // A second assignment that agrees with a bit is no second driver.
+    let src = "module m (output [1:0] y);\n  assign y = 2'b10;\n  assign y[0] = 1'b0;\nendmodule\n";
+    linked(src, &library)?;
+    assert!(parse("module m ();\n  assign p = 4'd1x;\nendmodule\n").is_err());
+    Ok(())
+}
+
+#[test]
+fn a_driving_pin_on_a_constant_and_a_reversed_part_are_refused() -> R<()> {
+    let library = library(&stdcells()?)?;
+    let src = with_body("  INV u (.A(aa), .ZN(1'b1));\n");
+    assert_eq!(
+        link_error(&src, &library)?,
+        LinkError::ConstantOutput {
+            instance: "u".to_owned(),
+            pin: "ZN".to_owned(),
+            span: span_of(&src, ".ZN(1'b1)", 0)?,
+        }
+    );
+    for (body, reference) in [
+        ("assign y = a[0:1];", "a[0:1]"),
+        ("assign a[0:1] = y;", "a[0:1]"),
+    ] {
+        let src = format!("module m ();\n  wire [1:0] a, y;\n  {body}\nendmodule\n");
+        assert_eq!(
+            link_error(&src, &library)?,
+            LinkError::ReversedPartSelect {
+                net: reference.to_owned(),
+                span: span_of(&src, reference, 0)?,
+            }
+        );
+    }
     Ok(())
 }

@@ -166,12 +166,29 @@ pub(super) fn annotate(
         let Some(bit) = netlist.nets.get(id.0) else {
             return Err(AnnotationError::UnknownNet { net: net() });
         };
-        if !annotated.insert(id) {
+        // Net bits that assignments join are one wire, whichever of their
+        // names the file uses.
+        let aliases = netlist.aliases(id);
+        if !annotated.insert(aliases[0]) {
             return Err(AnnotationError::DuplicateNet { net: net() });
         }
-        if wire_loads(&bit.name) {
+        if aliases
+            .iter()
+            .any(|alias| wire_loads(&netlist.nets[alias.0].name))
+        {
             return Err(AnnotationError::WireLoad { net: net() });
         }
+        // Each load of the wire, with the net bit it is tied to.
+        let loads: Vec<(NetId, Terminal)> = aliases
+            .iter()
+            .flat_map(|&alias| {
+                netlist.nets[alias.0]
+                    .loads
+                    .iter()
+                    .map(move |&load| (alias, load))
+            })
+            .collect();
+        let load_set: HashSet<Terminal> = loads.iter().map(|&(_, load)| load).collect();
 
         // The node of each terminal of the net bit, as the block names it.
         let mut nodes: HashMap<Terminal, &str> = HashMap::new();
@@ -184,7 +201,7 @@ pub(super) fn annotate(
                         net: net(),
                         pin: pin(),
                     })?;
-            if bit.driver != Some(terminal) && !bit.loads.contains(&terminal) {
+            if bit.driver != Some(terminal) && !load_set.contains(&terminal) {
                 return Err(AnnotationError::ForeignPin {
                     net: net(),
                     pin: pin(),
@@ -208,13 +225,17 @@ pub(super) fn annotate(
         };
         // A terminal the netlist lists twice among the loads charges the
         // net bit once, as it does in the lumped load.
-        let mut pin_caps = Vec::with_capacity(bit.loads.len());
+        let mut pin_caps = Vec::with_capacity(loads.len());
         let mut counted = HashSet::new();
-        for &load in &bit.loads {
+        for &(_, load) in &loads {
             let at = node(load)?;
             if counted.insert(load) {
                 pin_caps.push((at, terminal_cap(load)));
             }
+        }
+        // The analysis totals the bits of a wire, so one of them holds it.
+        for alias in aliases {
+            annotation.caps[alias.0] = 0.0;
         }
         annotation.caps[id.0] = block.total_cap_ff();
 
@@ -246,15 +267,17 @@ pub(super) fn annotate(
             if annotation.pi.is_empty() {
                 annotation.pi.resize(netlist.nets.len(), None);
             }
-            annotation.pi[id.0] = Some(pi);
+            for alias in aliases {
+                annotation.pi[alias.0] = Some(pi);
+            }
         }
-        for &load in &bit.loads {
+        for &(alias, load) in &loads {
             let (Some(&wire), Some(&vertex)) = (wires.get(node(load)?), vertices.get(&load)) else {
                 // An undriven net or the driver itself (an `inout` load).
                 continue;
             };
             for &edge in &graph.vertices[vertex].fanin {
-                if graph.edges[edge.0].kind == EdgeKind::Net(id) {
+                if graph.edges[edge.0].kind == EdgeKind::Net(alias) {
                     annotation.wires[edge.0] = Some(wire);
                 }
             }
@@ -341,7 +364,8 @@ pub enum AnnotationError {
         /// The name of the block.
         net: String,
     },
-    /// Two `*D_NET` blocks name one net bit of the design.
+    /// Two `*D_NET` blocks name one net bit of the design, or two net bits
+    /// that assignments join into one wire.
     DuplicateNet {
         /// The name of the second block.
         net: String,

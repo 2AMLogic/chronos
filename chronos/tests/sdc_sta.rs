@@ -834,6 +834,60 @@ fn a_clockless_register_starts_at_an_undriven_clock_pin() {
 }
 
 #[test]
+fn a_constant_clock_pin_launches_no_bounded_path() {
+    for verilog in [
+        "module top (input d, output q);
+         DFF ff (.CK(1'b0), .D(d), .Q(q));
+         endmodule",
+        "module top (input d, output q); wire c; assign c = 1'b0;
+         DFF ff (.CK(c), .D(d), .Q(q));
+         endmodule",
+    ] {
+        let result = time_design(
+            verilog,
+            "set_max_delay 1 -from [get_pins ff/CK] -to [get_ports q]",
+        );
+        assert!(result.slacks.is_empty(), "{:?}", result.slacks);
+    }
+}
+
+#[test]
+fn a_net_selector_matches_its_wire_under_every_name() {
+    let verilog = "module top (input a, output y);
+        wire n, middle, sink;
+        INV u (.A(a), .ZN(n));
+        assign middle = n;
+        assign sink = middle;
+        INV v (.A(sink), .ZN(y));
+        endmodule";
+    for name in ["n", "middle", "sink"] {
+        let result = time_design(
+            verilog,
+            &format!(
+                "create_clock -name clk -period 100
+                set_input_delay 0 -clock clk [get_ports a]
+                set_input_transition 0 [get_ports a]
+                set_output_delay 0 -clock clk [get_ports y]
+                set_false_path -through [get_nets {name}]"
+            ),
+        );
+        assert!(result.slacks.is_empty(), "{name}: {:?}", result.slacks);
+        assert!(result.unmatched.is_empty(), "{name}");
+    }
+    // A port that ends a path stays its own endpoint.
+    let result = time_design(
+        "module top (input a, output y, output z); assign y = a, z = a; endmodule",
+        "create_clock -name clk -period 100
+        set_input_delay 0 -clock clk [get_ports a]
+        set_input_transition 0 [get_ports a]
+        set_output_delay 0 -clock clk [get_ports y]
+        set_output_delay 0 -clock clk [get_ports z]
+        set_false_path -to [get_ports y]",
+    );
+    assert_eq!(endpoints(&result), ["z"]);
+}
+
+#[test]
 fn replacing_one_pair_leaves_the_other_pairs_of_two_collections() {
     let verilog = "module top (input a, input b, output y, output z);
         NAND2 u (.A(a), .B(b), .ZN(y));

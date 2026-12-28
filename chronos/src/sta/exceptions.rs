@@ -612,7 +612,9 @@ pub(super) fn matches_pin(
 ) -> bool {
     match objects {
         PathObjects::Pins(pins) => pins.contains(&terminal),
-        PathObjects::Nets(nets) => net_of(netlist, terminal).is_some_and(|net| nets.contains(&net)),
+        // A net is its wire, under every name the assignments give it.
+        PathObjects::Nets(nets) => net_of(netlist, terminal)
+            .is_some_and(|net| netlist.aliases(net).iter().any(|name| nets.contains(name))),
         PathObjects::Ports(ports) => {
             matches!(terminal, Terminal::Port(net) if ports.contains(&net))
         }

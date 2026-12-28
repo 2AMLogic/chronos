@@ -26,6 +26,9 @@
 //! a block does not restate them. A coupling capacitor counts at its full
 //! value, as if its other terminal were held still.
 //!
+//! Net bits that continuous assignments join are one wire, so one block
+//! annotates it, under any of their names, with the loads of all of them.
+//!
 //! * The load on the driver of an annotated net bit is the sum of its `*CAP`
 //!   records, the capacitance of the pins that load it and the pin load of
 //!   an output port it reaches. A delay arc reads its tables at that load,
@@ -3590,6 +3593,22 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         Ok(endpoints.into_values().collect())
     }
 
+    /// Whether `terminal` is tied to a constant, on its connection or by an
+    /// assignment to its wire: it then never switches and launches nothing.
+    fn tied_to_constant(&self, terminal: Terminal) -> bool {
+        let net = match terminal {
+            Terminal::Port(net) => Some(net),
+            Terminal::Pin { instance, pin } => {
+                let pin = &self.netlist.instances[instance].pins[pin];
+                if pin.constant.is_some() {
+                    return true;
+                }
+                pin.net
+            }
+        };
+        net.is_some_and(|net| self.netlist.nets[net.0].constant.is_some())
+    }
+
     /// The wire capacitance of each net bit.
     fn wire(&self) -> Result<Vec<f64>, StaError> {
         let mut wire = vec![0.0; self.netlist.nets.len()];
@@ -3911,6 +3930,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             }
             let unclocked_pin = bounds
                 && self.graph.vertices[v.0].clock
+                && !self.tied_to_constant(self.graph.vertices[v.0].terminal)
                 && !candidates
                     .iter()
                     .any(|(_, arrival)| arrival.tag.is_clock_network());
