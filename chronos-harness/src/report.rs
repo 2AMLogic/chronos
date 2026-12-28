@@ -130,6 +130,18 @@ pub struct Adjustment {
     pub delay_ps: f64,
 }
 
+/// What a path borrows from a latch it goes through or ends at.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BorrowReport {
+    /// Data pin of the latch, `instance/pin`.
+    pub pin: String,
+    /// Time in ps the data came after the opening edge of the latch, and
+    /// took from the logic behind it.
+    pub borrowed_ps: f64,
+    /// The most in ps the latch can lend: its open time less its setup time.
+    pub limit_ps: f64,
+}
+
 /// The worst path to one endpoint under one analysis.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PathReport {
@@ -157,6 +169,11 @@ pub struct PathReport {
     pub capture_points: Vec<PathPoint>,
     /// Terms between the capture clock edge and the required time.
     pub adjustments: Vec<Adjustment>,
+    /// What the path borrows from each latch, in the order a signal travels
+    /// them; the latch it ends at last. Absent for a path through no latch,
+    /// so the reports of designs without latches are unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub borrows: Vec<BorrowReport>,
 }
 
 impl PathReport {
@@ -387,6 +404,15 @@ fn sta_path(path: &sta::Path) -> PathReport {
                 }
                 .to_string(),
                 delay_ps: adjustment.signed(),
+            })
+            .collect(),
+        borrows: path
+            .borrows
+            .iter()
+            .map(|borrow| BorrowReport {
+                pin: borrow.pin.clone(),
+                borrowed_ps: borrow.borrowed,
+                limit_ps: borrow.limit,
             })
             .collect(),
     }

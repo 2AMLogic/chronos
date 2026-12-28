@@ -19,7 +19,7 @@
 
 use crate::fixtures::{self, Fixture};
 use crate::report::{
-    Adjustment, Analysis, Clock, PathPoint, PathReport, TimingReport, Transition,
+    Adjustment, Analysis, BorrowReport, Clock, PathPoint, PathReport, TimingReport, Transition,
     DEFAULT_TIME_DIGITS,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -991,7 +991,9 @@ pub fn parse_report(text: &str) -> Result<TimingReport, ParseError> {
                 };
             }
         } else if let Some(builder) = current.as_mut() {
-            if is_separator(line) {
+            if builder.absorb_borrow(line) {
+                continue;
+            } else if is_separator(line) {
                 builder.close_block();
             } else if is_column_header(line) {
                 builder.set_columns(raw);
@@ -1355,6 +1357,9 @@ struct PathBuilder {
     arrival: Option<f64>,
     required: Option<f64>,
     slack: Option<f64>,
+    /// At the data pin of a latch, the `max time borrow` and the `actual
+    /// time borrow` of the Time Borrowing Information block.
+    borrow: Option<(f64, f64)>,
 }
 
 impl PathBuilder {
@@ -1376,6 +1381,7 @@ impl PathBuilder {
             arrival: None,
             required: None,
             slack: None,
+            borrow: None,
         }
     }
 
@@ -1399,6 +1405,25 @@ impl PathBuilder {
                 self.layout.ends.push(end);
             }
         }
+    }
+
+    /// A row of the Time Borrowing Information block after the summary of a
+    /// path to a latch: `max time borrow` and `actual time borrow` each end
+    /// in one number, unlike a row of the path. Whether the line was one.
+    fn absorb_borrow(&mut self, line: &str) -> bool {
+        let max = line.strip_prefix("max time borrow");
+        let actual = line.strip_prefix("actual time borrow");
+        let Some(value) = max.or(actual) else {
+            return false;
+        };
+        let value = value.trim().parse().unwrap_or(0.0);
+        let borrow = self.borrow.get_or_insert((0.0, 0.0));
+        if max.is_some() {
+            borrow.0 = value;
+        } else {
+            borrow.1 = value;
+        }
+        true
     }
 
     fn absorb(&mut self, step: Step) -> Result<(), ()> {
@@ -1425,7 +1450,7 @@ impl PathBuilder {
             }
         } else if description.starts_with("slack ") {
             self.slack = time;
-        } else if is_adjustment(description) {
+        } else if is_adjustment(description) && self.block != Block::Summary {
             self.adjustments.push(Adjustment {
                 label: description.to_string(),
                 delay_ps: delay.ok_or(())?,
@@ -1482,6 +1507,17 @@ impl PathBuilder {
                 what: "endpoint pin",
             })?
             .to_owned();
+        let borrows = self
+            .borrow
+            .filter(|_| analysis == Analysis::Max)
+            .map(|(limit_ps, borrowed_ps)| {
+                vec![BorrowReport {
+                    pin: endpoint.clone(),
+                    borrowed_ps,
+                    limit_ps,
+                }]
+            })
+            .unwrap_or_default();
         Ok(PathReport {
             analysis,
             startpoint: self.startpoint,
@@ -1493,6 +1529,7 @@ impl PathBuilder {
             points: self.points,
             capture_points: self.capture_points,
             adjustments: self.adjustments,
+            borrows,
         })
     }
 }
