@@ -651,7 +651,11 @@ set_load 5 [get_nets {\\odd+net }]
     // Without `-name`, the clock takes the name of its first port.
     let sources = sdc.clock("d[2]").map(|clock| clock.sources.clone());
     assert_eq!(sources, Some(vec![net_id(&netlist, "d[2]")]));
-    for name in ["d[2]", "d[0]", "s[1]"] {
+    // Every port bit is one, connected or not: the ones no connection
+    // names are constrained with the others.
+    for name in [
+        "d[3]", "d[2]", "d[1]", "d[0]", "s[0]", "s[1]", "s[2]", "s[3]",
+    ] {
         let found = sdc.port(net_id(&netlist, name)).ok_or(name)?;
         assert_eq!(found.input_transition, transition(1.0), "{name}");
     }
@@ -694,14 +698,14 @@ set_load 5 [get_nets {\\odd+net }]
         })
     );
 
-    // A bit the linked design does not have is unknown, at the bit's name.
+    // A name the linked design does not have is unknown, at the name: a bit
+    // outside the bus, a net that is no port, or a bus named whole.
     let port = |name: &str| SdcErrorKind::UnknownPort {
         name: name.to_owned(),
     };
     for (command, kind, needle, n) in [
         ("set_load 1 [get_ports {d[9]}]", port("d[9]"), "d[9]", 0),
         ("set_load 1 [get_ports {w[0]}]", port("w[0]"), "w[0]", 0),
-        ("set_load 1 [get_ports {d[1]}]", port("d[1]"), "d[1]", 0),
         (
             "set_load 1 [get_nets {w}]",
             SdcErrorKind::UnknownNet {
@@ -729,6 +733,11 @@ set_load 5 [get_nets {\\odd+net }]
         );
         assert_eq!(text_at(command, error.span)?, needle, "{command}: {error}");
     }
+    // A bus is no port bit of its own, whichever of its bits are linked.
+    let command = "set_load 1 [get_ports {d}]";
+    let error = refused(command, &netlist, &library)?;
+    assert_eq!(error.kind, port("d"), "{error}");
+    assert_eq!(error.span, within(command, "{d}", 0, 1, 1)?);
     Ok(())
 }
 
