@@ -72,6 +72,7 @@ fn combinational(inputs: &[&str], outputs: &[&str]) -> TimingConstraints {
                 waveform: vec![0.0, 100.0],
                 propagation: ClockPropagation::Ideal,
                 sources: Vec::new(),
+                ..Default::default()
             },
         )]
         .into(),
@@ -246,6 +247,7 @@ fn sequential(propagation: ClockPropagation) -> TimingConstraints {
                 waveform: vec![0.0, 50.0],
                 propagation,
                 sources: vec!["clk".to_owned()],
+                ..Default::default()
             },
         )]
         .into(),
@@ -2154,6 +2156,7 @@ fn clock_to_q_annotation_selects_the_clock_by_arrival_at_q() {
                 waveform: vec![0.0, 100.0],
                 propagation: ClockPropagation::Propagated,
                 sources: vec![name.into()],
+                ..Default::default()
             },
         );
         let input = constraints.inputs.get_mut(name).unwrap();

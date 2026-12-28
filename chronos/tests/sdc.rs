@@ -18,11 +18,11 @@ use std::path::Path;
 use chronos::liberty::{parse as parse_library, Library, Pos, Span};
 use chronos::netlist::{link, parse as parse_netlist, NetId, Netlist, Terminal};
 use chronos::sdc::{
-    parse as parse_sdc, Bound, Checks, Clock, Constraints, Delay, Edge, Exception, FalsePath,
-    LoadKind, Loads, MinMax, MulticyclePath, PathDelayBound, PathObjects, Reference, RiseFall,
-    SdcErrorKind, Selector,
+    parse as parse_sdc, Bound, Checks, Clock, ClockLatency, Constraints, Delay, Edge, Exception,
+    FalsePath, Latency, LoadKind, Loads, MinMax, MulticyclePath, PathDelayBound, PathObjects,
+    Reference, RiseFall, SdcErrorKind, Selector,
 };
-use common::{end, span_of, text_at, within};
+use common::{end, pos_at, span_of, text_at, within};
 
 type R<T> = Result<T, Box<dyn Error>>;
 
@@ -752,6 +752,8 @@ fn constraints_can_be_built_in_rust_without_a_file() -> R<()> {
         waveform: [0.0, 25.0],
         sources: vec![in1],
         propagated: true,
+        latency: ClockLatency::default(),
+        uncertainty: MinMax::default(),
     })?;
     sdc.set_input_delay(in1, Some(Bound::Min), at(-1.5, Some("in1")))?;
     sdc.set_input_transition(in1, None, Some(Edge::Rise), 20.0)?;
@@ -2864,5 +2866,501 @@ fn an_exception_names_objects_the_netlist_has() -> R<()> {
             Exception::MinDelay(PathDelayBound { value: 0.0, .. }),
         ]
     ));
+    Ok(())
+}
+
+/// A latency with the early and the late values `[rise, fall]` of the
+/// clock's source, each `None` where no command set it.
+fn latency(min: Option<[Option<f64>; 2]>, max: Option<[Option<f64>; 2]>) -> Latency {
+    let bound =
+        |values: Option<[Option<f64>; 2]>| values.map(|[rise, fall]| RiseFall { rise, fall });
+    Latency(MinMax {
+        min: bound(min),
+        max: bound(max),
+    })
+}
+
+/// A latency set to `value` on both edges, or not set.
+fn set(values: Option<(f64, f64)>) -> Option<[Option<f64>; 2]> {
+    values.map(|(rise, fall)| [Some(rise), Some(fall)])
+}
+
+#[test]
+fn a_latency_command_sets_the_analyses_and_edges_it_names() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("reg_to_reg", &library)?;
+    let prefix = "create_clock -name clk -period 100 [get_ports clk]\n";
+    let clock = |commands: &str| {
+        parse_sdc(&format!("{prefix}{commands}\n"), &netlist, &library)
+            .map(|sdc| sdc.clock("clk").ok_or("clk").map(|clock| clock.latency))
+    };
+    let unset = latency(None, None);
+    let both = |value| set(Some((value, value)));
+
+    // The analyses and the edges a command names, and no others, until a
+    // command names them.
+    assert_eq!(
+        clock("set_clock_latency -source -min -rise 6 [get_clocks clk]")??,
+        ClockLatency {
+            source: latency(Some([Some(6.0), None]), None),
+            network: unset,
+        }
+    );
+    assert_eq!(
+        clock("set_clock_latency [get_clocks clk] -source -late -fall 10")??,
+        ClockLatency {
+            source: latency(None, Some([None, Some(10.0)])),
+            network: unset,
+        }
+    );
+    // Naming both edges is naming neither: both are set.
+    assert_eq!(
+        clock("set_clock_latency -source -rise -fall 7 [get_clocks clk]")??,
+        ClockLatency {
+            source: latency(both(7.0), both(7.0)),
+            network: unset,
+        }
+    );
+
+    // A later command replaces what an earlier one set where they overlap
+    // and leaves the rest: the analyses and the edges are kept apart.
+    assert_eq!(
+        clock(
+            "set_clock_latency -source -min -rise 6 [get_clocks clk]\n\n\
+             set_clock_latency -source -max -fall 10 [get_clocks clk]\n\n\
+             set_clock_latency -source -rise -max 8 [get_clocks clk]\n\n\
+             set_clock_latency -source -min -fall 5 [get_clocks clk]"
+        )??,
+        ClockLatency {
+            source: latency(Some([Some(6.0), Some(5.0)]), Some([Some(8.0), Some(10.0)])),
+            network: unset,
+        }
+    );
+    // Without -source the latency is the network's. A network latency can
+    // select an operating condition and an edge.
+    assert_eq!(
+        clock(
+            "set_clock_latency -source 1 [get_clocks clk]\n\n\
+             set_clock_latency 3 [get_clocks clk]\n\n\
+             set_clock_latency -rise -fall 4 [get_clocks clk]\n\n\
+             set_clock_latency -min -fall 5 [get_clocks clk]"
+        )??,
+        ClockLatency {
+            source: latency(both(1.0), both(1.0)),
+            network: latency(Some([Some(4.0), Some(5.0)]), both(4.0)),
+        }
+    );
+
+    // A latency of zero is a set value.
+    assert_eq!(
+        clock("set_clock_latency -source 0 [get_clocks clk]")??,
+        ClockLatency {
+            source: latency(both(0.0), both(0.0)),
+            network: unset,
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn an_uncertainty_command_sets_the_checks_it_names() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("reg_to_reg", &library)?;
+    let prefix = "create_clock -name clk -period 100 [get_ports clk]\n";
+    let clock = |commands: &str| {
+        parse_sdc(&format!("{prefix}{commands}\n"), &netlist, &library)
+            .map(|sdc| sdc.clock("clk").ok_or("clk").map(|clock| clock.uncertainty))
+    };
+
+    // The setup uncertainty is the late bound and the hold uncertainty the
+    // early one; a command that names neither sets both.
+    assert_eq!(
+        clock("set_clock_uncertainty -setup 5 [get_clocks clk]")??,
+        MinMax {
+            min: None,
+            max: Some(5.0)
+        }
+    );
+    assert_eq!(
+        clock("set_clock_uncertainty -hold 7 [get_clocks clk]")??,
+        MinMax {
+            min: Some(7.0),
+            max: None
+        }
+    );
+    assert_eq!(
+        clock("set_clock_uncertainty 9 [get_clocks clk]")??,
+        both(9.0)
+    );
+    assert_eq!(
+        clock("set_clock_uncertainty -setup [get_clocks clk] 9 -hold")??,
+        both(9.0)
+    );
+    // A later command replaces what an earlier one set on the checks it
+    // names and leaves the other.
+    assert_eq!(
+        clock(
+            "set_clock_uncertainty 5 [get_clocks clk]\n\n\
+             set_clock_uncertainty -setup 7 [get_clocks clk]\n\n\
+             set_clock_uncertainty -hold 3 [get_clocks clk]"
+        )??,
+        MinMax {
+            min: Some(3.0),
+            max: Some(7.0)
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn a_port_target_is_the_clock_defined_on_the_port() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("reg_to_reg", &library)?;
+    let clk = net_id(&netlist, "clk");
+    let src = "
+        create_clock -name clk -period 100 [get_ports clk]
+        set_clock_latency -source 8 [get_ports clk]
+        set_clock_latency -min -rise 3 [get_ports clk]
+        set_clock_uncertainty -setup 5 [get_ports clk]
+        set_clock_uncertainty -hold 7 [get_clocks clk]
+    ";
+    let sdc = parse_sdc(src, &netlist, &library)?;
+    let clock = sdc.clock("clk").ok_or("clk")?;
+    // The latency stated on the port is the clock's own.
+    assert_eq!(
+        clock.latency,
+        ClockLatency {
+            source: latency(set(Some((8.0, 8.0))), set(Some((8.0, 8.0)))),
+            network: latency(Some([Some(3.0), None]), None),
+        }
+    );
+    // The uncertainty stated on the port is kept apart from the clock's.
+    assert_eq!(
+        clock.uncertainty,
+        MinMax {
+            min: Some(7.0),
+            max: None
+        }
+    );
+    assert_eq!(
+        sdc.port(clk).ok_or("clk")?.clock_uncertainty,
+        MinMax {
+            min: None,
+            max: Some(5.0)
+        }
+    );
+    assert_eq!(
+        sdc.clocks_from(clk)
+            .map(|clock| clock.name.as_str())
+            .collect::<Vec<_>>(),
+        ["clk"]
+    );
+    assert!(sdc.clocks_from(net_id(&netlist, "din")).next().is_none());
+    // The methods the reader uses build the same constraints in Rust.
+    let mut built = Constraints::new(&netlist);
+    built.create_clock(Clock {
+        sources: vec![clk],
+        ..Clock::new("clk", 100.0)
+    })?;
+    built.set_clock_latency("clk", true, None, None, 8.0)?;
+    built.set_clock_latency("clk", false, Some(Bound::Min), Some(Edge::Rise), 3.0)?;
+    built.set_port_clock_uncertainty(clk, Some(Bound::Max), 5.0)?;
+    built.set_clock_uncertainty("clk", Some(Bound::Min), 7.0)?;
+    assert_eq!(built.clock("clk"), sdc.clock("clk"));
+    assert_eq!(built.port(clk), sdc.port(clk));
+    assert_eq!(
+        built.set_port_clock_uncertainty(net_id(&netlist, "din"), None, 1.0),
+        Err(SdcErrorKind::NotAClockSource {
+            port: "din".to_owned()
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn a_latency_or_uncertainty_needs_a_clock_on_a_port_and_a_number() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("reg_to_reg", &library)?;
+    let prefix = "create_clock -name clk -period 100 [get_ports clk]\n";
+    // A port no clock is defined on, an output port, and a net bit.
+    for query in [
+        "[get_ports din]",
+        "[get_ports dout]",
+        "[all_inputs]",
+        "[get_nets clk]",
+    ] {
+        for command in [
+            "set_clock_latency -source 1",
+            "set_clock_latency 1",
+            "set_clock_uncertainty 1",
+        ] {
+            let src = format!("{prefix}{command} {query}\n");
+            let error = refused(&src, &netlist, &library)?;
+            let port = if query == "[all_inputs]" {
+                "clk"
+            } else {
+                query
+                    .trim_matches(|c| c == '[' || c == ']')
+                    .strip_prefix("get_ports ")
+                    .unwrap_or("")
+            };
+            let kind = if query == "[get_nets clk]" {
+                unexpected(
+                    "a query for clocks or ports, such as [get_clocks ...]",
+                    "a query for ports or nets",
+                )
+            } else if port == "clk" {
+                SdcErrorKind::NotAClockSource {
+                    port: "din".to_owned(),
+                }
+            } else {
+                SdcErrorKind::NotAClockSource {
+                    port: port.to_owned(),
+                }
+            };
+            let span = span_of(&src, query, 0)?;
+            let chronos::sdc::SdcError {
+                kind: found,
+                span: at,
+            } = &error;
+            assert_eq!((found, *at), (&kind, span), "{command} {query}: {error}");
+        }
+    }
+    // A clock that is not defined.
+    let error = refused(
+        &format!("{prefix}set_clock_latency 1 [get_clocks nope]\n"),
+        &netlist,
+        &library,
+    )?;
+    assert_eq!(
+        error.kind,
+        SdcErrorKind::UnknownClock {
+            name: "nope".to_owned()
+        }
+    );
+    // A number that is not one.
+    let src = format!("{prefix}set_clock_latency -source x [get_clocks clk]\n");
+    let error = refused(&src, &netlist, &library)?;
+    assert_eq!(
+        error.kind,
+        SdcErrorKind::NotANumber {
+            text: "x".to_owned()
+        }
+    );
+    assert_eq!(error.span, span_of(&src, "x", 0)?);
+    Ok(())
+}
+
+#[test]
+fn latency_and_uncertainty_flags_are_errors_at_the_token_at_fault() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("reg_to_reg", &library)?;
+    let prefix = "create_clock -name clk -period 100 [get_ports clk]\n";
+    let flag = |command: &str, flag: &str| SdcErrorKind::UnknownFlag {
+        command: command.to_owned(),
+        flag: flag.to_owned(),
+    };
+    let duplicate = |command: &str, flag: &str| SdcErrorKind::DuplicateFlag {
+        command: command.to_owned(),
+        flag: flag.to_owned(),
+    };
+    let interclock = || SdcErrorKind::InterclockUncertainty {
+        command: "set_clock_uncertainty".to_owned(),
+    };
+    let query_for = |found: &str| {
+        unexpected(
+            "a query for clocks or ports, such as [get_clocks ...]",
+            found,
+        )
+    };
+    // The command, the error, the text at fault and which occurrence of it.
+    for (command, kind, needle, nth) in [
+        (
+            "set_clock_latency -source -bogus 1 [get_clocks clk]",
+            flag("set_clock_latency", "-bogus"),
+            "-bogus",
+            0,
+        ),
+        (
+            "set_clock_latency -setup 1 [get_clocks clk]",
+            flag("set_clock_latency", "-setup"),
+            "-setup",
+            0,
+        ),
+        (
+            "set_clock_uncertainty -source 1 [get_clocks clk]",
+            flag("set_clock_uncertainty", "-source"),
+            "-source",
+            0,
+        ),
+        (
+            "set_clock_uncertainty -min 1 [get_clocks clk]",
+            flag("set_clock_uncertainty", "-min"),
+            "-min",
+            0,
+        ),
+        // The uncertainty between two clocks is refused by name.
+        (
+            "set_clock_latency -from clk 5",
+            flag("set_clock_latency", "-from"),
+            "-from",
+            0,
+        ),
+        (
+            "set_clock_uncertainty -from clk -to clk 5",
+            interclock(),
+            "-from",
+            0,
+        ),
+        (
+            "set_clock_uncertainty -rise_to [get_clocks clk] 5",
+            interclock(),
+            "-rise_to",
+            0,
+        ),
+        // Two analyses of one latency conflict, and a flag twice.
+        (
+            "set_clock_latency -source -min -max 6 [get_clocks clk]",
+            unexpected("one of -min and -max, not both", "'-max'"),
+            "-max",
+            0,
+        ),
+        (
+            "set_clock_latency -early 10 [get_clocks clk]",
+            unexpected("-source with -early or -late", "'-early'"),
+            "-early",
+            0,
+        ),
+        (
+            "set_clock_latency 10 [get_clocks clk] -late",
+            unexpected("-source with -early or -late", "'-late'"),
+            "-late",
+            0,
+        ),
+        (
+            "set_clock_latency -early -source -late 6 [get_clocks clk]",
+            unexpected("one of -early and -late, not both", "'-late'"),
+            "-late",
+            0,
+        ),
+        (
+            "set_clock_latency -early -early -source 6 [get_clocks clk]",
+            duplicate("set_clock_latency", "-early"),
+            "-early",
+            1,
+        ),
+        (
+            "set_clock_latency -source -min -late 6 [get_clocks clk]",
+            unexpected("a source latency for -min -early or -max -late", "'-late'"),
+            "-late",
+            0,
+        ),
+        (
+            "set_clock_latency -early -max -source 6 [get_clocks clk]",
+            unexpected("a source latency for -min -early or -max -late", "'-max'"),
+            "-max",
+            0,
+        ),
+        (
+            "set_clock_latency -source -source 6 [get_clocks clk]",
+            duplicate("set_clock_latency", "-source"),
+            "-source",
+            1,
+        ),
+        (
+            "set_clock_latency -rise -rise 6 [get_clocks clk]",
+            duplicate("set_clock_latency", "-rise"),
+            "-rise",
+            1,
+        ),
+        (
+            "set_clock_uncertainty -setup -setup 6 [get_clocks clk]",
+            duplicate("set_clock_uncertainty", "-setup"),
+            "-setup",
+            1,
+        ),
+        // One number and one query, and no more.
+        (
+            "set_clock_latency 6 7 [get_clocks clk]",
+            unexpected("an object query, such as [get_ports ...]", "'7'"),
+            "7",
+            0,
+        ),
+        (
+            "set_clock_latency 6",
+            unexpected(
+                "a query for clocks or ports, such as [get_clocks ...]",
+                "end of command",
+            ),
+            "",
+            0,
+        ),
+        (
+            "set_clock_latency [get_clocks clk]",
+            unexpected("a number", "end of command"),
+            "",
+            0,
+        ),
+        (
+            "set_clock_latency -source",
+            unexpected("a number", "end of command"),
+            "",
+            0,
+        ),
+        (
+            "set_clock_uncertainty 6 [get_clocks clk] [get_ports clk]",
+            unexpected(
+                "the end of the command, which takes one number and one query",
+                "a second query",
+            ),
+            "[get_ports clk]",
+            0,
+        ),
+        (
+            "set_clock_latency 6 [get_cells u1]",
+            query_for("a query for cells"),
+            "[get_cells u1]",
+            0,
+        ),
+        (
+            "set_clock_latency 6 [get_pins u1/A]",
+            query_for("a query for pins"),
+            "[get_pins u1/A]",
+            0,
+        ),
+    ] {
+        let line_break = if command.ends_with('\n') { "" } else { "\n" };
+        let src = format!("{prefix}{command}{line_break}");
+        let error = match parse_sdc(&src, &netlist, &library) {
+            Err(error) => error,
+            Ok(_) => panic!("parsed without an error: {command:?}"),
+        };
+        assert_eq!(error.kind, kind, "{command:?}: {error}");
+        // The command starts one line and `prefix.len()` bytes into the
+        // source; an empty needle is the line break that ends the command.
+        let shift = |pos: Pos| Pos {
+            line: pos.line + 1,
+            col: pos.col,
+            offset: pos.offset + prefix.len(),
+        };
+        let expected = if needle.is_empty() {
+            let at = shift(pos_at(command, command.len()));
+            Span::new(
+                at,
+                Pos {
+                    line: at.line + 1,
+                    col: 1,
+                    offset: at.offset + 1,
+                },
+            )
+        } else {
+            let found = span_of(command, needle, nth)?;
+            Span::new(shift(found.start), shift(found.end))
+        };
+        assert_eq!(error.span, expected, "{command:?}: {error}");
+        if !needle.is_empty() {
+            assert_eq!(text_at(&src, error.span)?, needle, "{command:?}: {error}");
+        }
+    }
     Ok(())
 }

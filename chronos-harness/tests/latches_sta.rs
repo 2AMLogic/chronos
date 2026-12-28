@@ -232,3 +232,40 @@ fn the_agrees_with_the_oracle_when_it_is_installed() -> R<()> {
     differential(&native, &parse_report(&read("latches.txt")?)?);
     Ok(())
 }
+
+#[test]
+fn the_setup_uncertainty_comes_off_what_a_latch_can_lend() -> R<()> {
+    let liberty = read("latches.lib")?;
+    let library = Library::from_ast(&parse_library(&liberty)?)?;
+    let verilog = read("latches.v")?;
+    let design = parse(&verilog)?;
+    let netlist = link(
+        design.module("latches").ok_or("no module latches")?,
+        &library,
+    )?;
+    let sdc = format!(
+        "{}\nset_clock_uncertainty -setup 30 [get_clocks p2]\n\
+         set_clock_latency -source -max -rise 3 [get_clocks p2]\n\
+         set_clock_latency -source -max -fall 20 [get_clocks p2]\n",
+        read("latches.sdc")?
+    );
+    let constraints = TimingConstraints::try_from(&sdc::parse(&sdc, &netlist, &library)?)?;
+    let result = sta::analyze(&netlist, &constraints)?;
+    let check = path(&result, "l2/D", Analysis::Max);
+    near(check.arrival, 62.0);
+    near(check.capture, 90.0);
+    near(check.required, 60.0);
+    near(check.slack, -2.0);
+    // The late waveform opens at 53 ps and closes at 110 ps. The setup
+    // window at the latch and on paths through it runs from 50 to 90 ps.
+    for endpoint in ["l2/D", "l3/D", "z"] {
+        let lent = path(&result, endpoint, Analysis::Max)
+            .borrows
+            .iter()
+            .find(|borrow| borrow.pin == "l2/D")
+            .ok_or("l2 lends nothing")?;
+        near(lent.borrowed, 12.0);
+        near(lent.limit, 10.0);
+    }
+    Ok(())
+}

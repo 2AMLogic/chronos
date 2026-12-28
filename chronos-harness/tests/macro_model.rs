@@ -1142,6 +1142,7 @@ fn unsupported_constructs_are_refused() -> R<()> {
                 waveform: vec![0.0, 50.0],
                 propagation: ClockPropagation::Ideal,
                 sources: Vec::new(),
+                ..Default::default()
             },
         )]
         .into(),
@@ -1219,6 +1220,68 @@ fn unsupported_constructs_are_refused() -> R<()> {
         })
     );
     std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn external_clock_latency_is_excluded_from_liberty_and_retained_in_hidden_checks() -> R<()> {
+    let library = library()?;
+    let grid = axes(&[10.0, 20.0], &[2.0, 4.0]);
+    for (name, propagation) in [
+        ("inv_chain", ClockPropagation::Ideal),
+        ("reg_to_reg", ClockPropagation::Propagated),
+        ("reg_to_reg", ClockPropagation::Ideal),
+    ] {
+        let fixture = fixtures::by_name(name).ok_or("fixture")?;
+        let mut block = block(fixture, &library)?;
+        for clock in block.constraints.clocks.values_mut() {
+            clock.propagation = propagation;
+        }
+        let baseline = extract_block(&block, grid.clone(), Default::default())?;
+        // Only the ideal register clock pays the network estimate in hidden checks.
+        let clock = block
+            .constraints
+            .clocks
+            .values_mut()
+            .next()
+            .ok_or("clock")?;
+        clock.latency.source.min.rise = 6.0;
+        clock.latency.source.max.rise = 8.0;
+        clock.latency.network.min.rise = 2.0;
+        clock.latency.network.max.rise = 3.0;
+        let model = extract_block(&block, grid.clone(), Default::default())?;
+        for analysis in [Analysis::Min, Analysis::Max] {
+            assert_eq!(
+                model.view(analysis).liberty,
+                baseline.view(analysis).liberty
+            );
+        }
+        assert_eq!(
+            model.summary.hidden_checks.len(),
+            baseline.summary.hidden_checks.len()
+        );
+        if fixture.top() == "reg_to_reg" {
+            assert!(!model.summary.hidden_checks.is_empty());
+        }
+        let (early, late) = match propagation {
+            ClockPropagation::Ideal => (6.0 + 2.0, 8.0 + 3.0),
+            ClockPropagation::Propagated => (6.0, 8.0),
+        };
+        for (check, before) in model
+            .summary
+            .hidden_checks
+            .iter()
+            .zip(&baseline.summary.hidden_checks)
+        {
+            let (launch, capture) = match check.analysis {
+                Analysis::Max => (late, early),
+                Analysis::Min => (early, late),
+            };
+            assert_eq!(check.endpoint, before.endpoint);
+            assert!((check.arrival_ps - before.arrival_ps - launch).abs() < 1e-9);
+            assert!((check.required_ps - before.required_ps - capture).abs() < 1e-9);
+        }
+    }
     Ok(())
 }
 

@@ -855,3 +855,697 @@ fn replacing_one_pair_leaves_the_other_pairs_of_two_collections() {
     }
     assert!(result.unmatched.is_empty());
 }
+
+/// The constraints of `reg_to_reg` with an ideal clock, and the commands
+/// that follow: the fixture's own, without `set_propagated_clock`.
+fn reg_to_reg(commands: &str) -> TimingResult {
+    let sdc = include_str!("../../fixtures/reg_to_reg/reg_to_reg.sdc")
+        .replace("set_propagated_clock [get_clocks clk]\n", "")
+        .replace("# reg_to_reg.sdc", "# reg_to_reg.sdc, ideal clock");
+    let sdc = format!("{sdc}\n{commands}\n");
+    time_design(include_str!("../../fixtures/reg_to_reg/reg_to_reg.v"), &sdc)
+}
+
+/// The constraints of `async_reset`, propagated, and the commands that
+/// follow.
+fn async_reset(commands: &str) -> TimingResult {
+    let sdc = include_str!("../../fixtures/async_reset/async_reset.sdc");
+    let sdc = format!("{sdc}\n{commands}\n");
+    time_design(
+        include_str!("../../fixtures/async_reset/async_reset.v"),
+        &sdc,
+    )
+}
+
+/// `baseline` and `constrained` agree on every path but by `moved`: each
+/// path keeps its pins, its clock and its analysis, its arrival moves by
+/// `arrival` and its required time by `required`, so that its slack moves by
+/// `required - arrival` under `Max` and by `arrival - required` under `Min`.
+#[track_caller]
+fn against_baseline(
+    baseline: &TimingResult,
+    constrained: &TimingResult,
+    arrival: fn(&chronos::sta::Path) -> f64,
+    required: fn(&chronos::sta::Path) -> f64,
+) {
+    assert_eq!(constrained.paths.len(), baseline.paths.len());
+    for (before, after) in baseline.paths.iter().zip(&constrained.paths) {
+        assert_eq!(
+            (
+                after.endpoint.as_str(),
+                after.analysis,
+                &after.clock,
+                &after.startpoint
+            ),
+            (
+                before.endpoint.as_str(),
+                before.analysis,
+                &before.clock,
+                &before.startpoint
+            )
+        );
+        let pins = |path: &chronos::sta::Path| {
+            path.points
+                .iter()
+                .chain(&path.capture_points)
+                .map(|point| (point.pin.clone(), point.transition))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pins(after),
+            pins(before),
+            "{} {}",
+            after.endpoint,
+            after.analysis
+        );
+        let (moved_arrival, moved_required) = (arrival(after), required(after));
+        assert!(
+            (after.arrival - before.arrival - moved_arrival).abs() < 1e-9,
+            "{} {}: arrival moved {} but {moved_arrival} was expected",
+            after.endpoint,
+            after.analysis,
+            after.arrival - before.arrival
+        );
+        assert!(
+            (after.required - before.required - moved_required).abs() < 1e-9,
+            "{} {}: required time moved {} but {moved_required} was expected",
+            after.endpoint,
+            after.analysis,
+            after.required - before.required
+        );
+        let slack = match after.analysis {
+            Analysis::Min => moved_arrival - moved_required,
+            Analysis::Max => moved_required - moved_arrival,
+        };
+        assert!(
+            (after.slack - before.slack - slack).abs() < 1e-9,
+            "{} {}: slack moved {} but {slack} was expected",
+            after.endpoint,
+            after.analysis,
+            after.slack - before.slack
+        );
+    }
+}
+
+fn none(_: &chronos::sta::Path) -> f64 {
+    0.0
+}
+
+#[test]
+fn a_setup_uncertainty_lowers_the_required_time_of_the_late_checks_alone() {
+    let baseline = reg_to_reg("");
+    let constrained = reg_to_reg("set_clock_uncertainty -setup 5 [get_clocks clk]");
+    against_baseline(&baseline, &constrained, none, |path| match path.analysis {
+        Analysis::Max => -5.0,
+        Analysis::Min => 0.0,
+    });
+    for path in constrained
+        .paths
+        .iter()
+        .filter(|path| path.analysis == Analysis::Max)
+    {
+        assert_eq!(
+            path.adjustments[0],
+            Adjustment::SetupUncertainty(5.0),
+            "{}",
+            path.endpoint
+        );
+        assert_eq!(path.adjustments[0].signed(), -5.0);
+        assert_eq!(path.adjustments.len(), 2);
+    }
+    for path in constrained
+        .paths
+        .iter()
+        .filter(|path| path.analysis == Analysis::Min)
+    {
+        assert_eq!(path.adjustments.len(), 1, "{}", path.endpoint);
+    }
+    // Every check still meets, so the negative slack totals stay at zero.
+    assert_eq!(
+        constrained.worst_negative_slack(),
+        baseline.worst_negative_slack()
+    );
+    // The slack at each pin moves with its analysis: the latest path through
+    // a pin loses 5 ps under Max and keeps its slack under Min.
+    for (before, after) in baseline.slacks.iter().zip(&constrained.slacks) {
+        let moved = if after.analysis == Analysis::Max {
+            -5.0
+        } else {
+            0.0
+        };
+        assert!(
+            (after.slack - before.slack - moved).abs() < 1e-9,
+            "{} {}: slack moved {} but {moved} was expected",
+            after.pin,
+            after.analysis,
+            after.slack - before.slack
+        );
+    }
+}
+
+#[test]
+fn a_hold_uncertainty_raises_the_required_time_of_the_early_checks_alone() {
+    let baseline = reg_to_reg("");
+    let constrained = reg_to_reg("set_clock_uncertainty -hold 7 [get_clocks clk]");
+    against_baseline(&baseline, &constrained, none, |path| match path.analysis {
+        Analysis::Min => 7.0,
+        Analysis::Max => 0.0,
+    });
+    for path in constrained
+        .paths
+        .iter()
+        .filter(|path| path.analysis == Analysis::Min)
+    {
+        assert_eq!(
+            path.adjustments[0],
+            Adjustment::HoldUncertainty(7.0),
+            "{}",
+            path.endpoint
+        );
+        assert_eq!(path.adjustments[0].signed(), 7.0);
+    }
+    // A command naming neither check is both.
+    let both = reg_to_reg("set_clock_uncertainty 2 [get_clocks clk]");
+    against_baseline(&baseline, &both, none, |path| match path.analysis {
+        Analysis::Min => 2.0,
+        Analysis::Max => -2.0,
+    });
+    // A later command replaces the earlier one on the check it names.
+    let later = reg_to_reg(
+        "set_clock_uncertainty 2 [get_clocks clk]\nset_clock_uncertainty -hold 9 [get_clocks clk]",
+    );
+    against_baseline(&baseline, &later, none, |path| match path.analysis {
+        Analysis::Min => 9.0,
+        Analysis::Max => -2.0,
+    });
+}
+
+#[test]
+fn recovery_pays_the_setup_uncertainty_and_removal_the_hold_uncertainty() {
+    let baseline = async_reset("");
+    let setup = async_reset("set_clock_uncertainty -setup 5 [get_clocks clk]");
+    against_baseline(&baseline, &setup, none, |path| match path.analysis {
+        Analysis::Max => -5.0,
+        Analysis::Min => 0.0,
+    });
+    let recovery = slack(&setup, "ff1/RN", Analysis::Max, -2.7125 - 5.0);
+    assert_eq!(recovery.adjustments[0], Adjustment::SetupUncertainty(5.0));
+    let hold = async_reset("set_clock_uncertainty -hold 7 [get_clocks clk]");
+    against_baseline(&baseline, &hold, none, |path| match path.analysis {
+        Analysis::Min => 7.0,
+        Analysis::Max => 0.0,
+    });
+    let removal = slack(&hold, "ff1/RN", Analysis::Min, -1.7125 - 7.0);
+    assert_eq!(removal.adjustments[0], Adjustment::HoldUncertainty(7.0));
+    slack(&hold, "dout", Analysis::Min, 76.775 - 7.0);
+}
+
+#[test]
+fn recovery_and_removal_inherit_only_the_omitted_port_margin() {
+    let baseline = async_reset("");
+    let clock = "set_clock_uncertainty 5 [get_clocks clk]";
+    let setup = async_reset(&format!(
+        "{clock}\nset_clock_uncertainty -setup 9 [get_ports clk]"
+    ));
+    against_baseline(&baseline, &setup, none, |path| match path.analysis {
+        Analysis::Max if path.endpoint == "dout" => -5.0,
+        Analysis::Max => -9.0,
+        Analysis::Min => 5.0,
+    });
+    slack(&setup, "ff1/RN", Analysis::Min, -1.7125 - 5.0);
+
+    // An explicit zero wins even when the clock command comes last.
+    let hold = async_reset(&format!(
+        "set_clock_uncertainty -hold 0 [get_ports clk]\n{clock}"
+    ));
+    against_baseline(&baseline, &hold, none, |path| match path.analysis {
+        Analysis::Max => -5.0,
+        Analysis::Min if path.endpoint == "dout" => 5.0,
+        Analysis::Min => 0.0,
+    });
+    slack(&hold, "ff1/RN", Analysis::Max, -2.7125 - 5.0);
+    slack(&hold, "ff1/RN", Analysis::Min, -1.7125);
+}
+
+const TWO_CLOCKS: &str = "module top(input clk1, input clk2, input din, output dout);
+    wire q; DFF ff1(.CK(clk1), .D(din), .Q(q)); DFF ff2(.CK(clk2), .D(q), .Q(dout)); endmodule";
+
+#[test]
+fn captures_follow_their_source_port_when_one_clock_has_two_sources() {
+    let constraints = "create_clock -name clk -period 100 [get_ports {clk1 clk2}]
+        set_input_transition 20 [all_inputs]
+        set_input_delay 50 -clock clk [get_ports din]
+        set_output_delay 10 -clock clk [get_ports dout]";
+    let baseline = time_design(TWO_CLOCKS, constraints);
+    let setup = "set_clock_uncertainty -setup 13 [get_ports clk1]";
+    let hold = "set_clock_uncertainty -hold 7 [get_ports clk2]";
+    for commands in [format!("{setup}\n{hold}"), format!("{hold}\n{setup}")] {
+        let result = time_design(TWO_CLOCKS, &format!("{constraints}\n{commands}"));
+        against_baseline(&baseline, &result, none, |path| {
+            match (path.endpoint.as_str(), path.analysis) {
+                ("ff1/D", Analysis::Max) => -13.0,
+                ("ff2/D", Analysis::Min) => 7.0,
+                _ => 0.0,
+            }
+        });
+    }
+}
+
+#[test]
+fn a_zero_port_margin_overrides_the_clock_on_register_checks() {
+    let result = propagated(
+        "set_clock_uncertainty 5 [get_clocks clk]\nset_clock_uncertainty 0 [get_ports clk]",
+    );
+    against_baseline(&propagated(""), &result, none, |path| {
+        match (path.endpoint.as_str(), path.analysis) {
+            ("dout", Analysis::Min) => 5.0,
+            ("dout", Analysis::Max) => -5.0,
+            _ => 0.0,
+        }
+    });
+    slack(&result, "ff2/D", Analysis::Max, 11.6325);
+}
+
+#[test]
+fn an_uncertainty_on_a_port_reaches_the_checks_its_clock_captures_alone() {
+    let sdc = "create_clock -name c1 -period 100 [get_ports clk1]
+        create_clock -name c2 -period 100 [get_ports clk2]
+        set_input_transition 20 [get_ports clk1]
+        set_input_transition 20 [get_ports clk2]
+        set_input_transition 20 [get_ports din]
+        set_input_delay 50 -clock c1 [get_ports din]
+        set_output_delay 10 -clock c2 [get_ports dout]
+        set_output_delay -min 20 -clock c2 [get_ports dout]";
+    let baseline = time_design(TWO_CLOCKS, sdc);
+    let port = time_design(
+        TWO_CLOCKS,
+        &format!(
+            "{sdc}\nset_clock_uncertainty -setup 5 [get_ports clk1]\nset_clock_uncertainty -hold 7 [get_ports clk2]"
+        ),
+    );
+    // The setup check of ff1/D is captured by c1, the clock of port clk1,
+    // and pays its 5 ps; the hold check of ff2/D is captured by c2 and pays
+    // its 7 ps. The other two checks, captured by the other clock, and both
+    // analyses of dout, which reference c2 without a port uncertainty of its
+    // own reaching them, are the controls.
+    against_baseline(&baseline, &port, none, |path| {
+        match (path.endpoint.as_str(), path.analysis) {
+            ("ff1/D", Analysis::Max) => -5.0,
+            ("ff2/D", Analysis::Min) => 7.0,
+            _ => 0.0,
+        }
+    });
+    assert_eq!(
+        slack(&port, "ff1/D", Analysis::Max, 37.0 - 5.0).adjustments[0],
+        Adjustment::SetupUncertainty(5.0)
+    );
+    assert_eq!(
+        slack(&port, "ff2/D", Analysis::Min, 25.7 - 7.0).adjustments[0],
+        Adjustment::HoldUncertainty(7.0)
+    );
+    slack(&port, "ff1/D", Analysis::Min, 45.0);
+    slack(&port, "ff2/D", Analysis::Max, 56.05);
+
+    // The port overrides setup alone. Hold still comes from the clock,
+    // as do both margins for the output delay.
+    let both = time_design(
+        TWO_CLOCKS,
+        &format!(
+            "{sdc}\nset_clock_uncertainty -setup 5 [get_clocks c2]\nset_clock_uncertainty -hold 7 [get_clocks c2]\nset_clock_uncertainty -setup 9 [get_ports clk2]"
+        ),
+    );
+    against_baseline(&baseline, &both, none, |path| {
+        match (path.endpoint.as_str(), path.analysis) {
+            ("ff2/D", Analysis::Max) => -9.0,
+            ("ff2/D", Analysis::Min) => 7.0,
+            ("dout", Analysis::Max) => -5.0,
+            ("dout", Analysis::Min) => 7.0,
+            _ => 0.0,
+        }
+    });
+    assert_eq!(
+        slack(&both, "ff2/D", Analysis::Max, 56.05 - 9.0).adjustments[0],
+        Adjustment::SetupUncertainty(9.0)
+    );
+    assert_eq!(
+        slack(&both, "ff2/D", Analysis::Min, 25.7 - 7.0).adjustments[0],
+        Adjustment::HoldUncertainty(7.0)
+    );
+    slack(&both, "dout", Analysis::Max, 59.0 - 5.0);
+    slack(&both, "dout", Analysis::Min, 48.0 - 7.0);
+}
+
+/// The constraints of `reg_to_reg`, propagated, and the commands that follow.
+fn propagated(commands: &str) -> TimingResult {
+    let sdc = include_str!("../../fixtures/reg_to_reg/reg_to_reg.sdc");
+    time_design(
+        include_str!("../../fixtures/reg_to_reg/reg_to_reg.v"),
+        &format!("{sdc}\n{commands}\n"),
+    )
+}
+
+#[track_caller]
+fn near_pair(found: [f64; 2], expected: [f64; 2]) {
+    for (found, expected) in found.iter().zip(expected) {
+        assert!((found - expected).abs() < 1e-9, "{found} is not {expected}");
+    }
+}
+
+#[track_caller]
+fn near_triple(found: [f64; 3], expected: [f64; 3]) {
+    for (found, expected) in found.iter().zip(expected) {
+        assert!((found - expected).abs() < 1e-9, "{found} is not {expected}");
+    }
+}
+
+#[track_caller]
+fn at_pin(path: &chronos::sta::Path, capture: bool, pin: &str) -> f64 {
+    let points = if capture {
+        &path.capture_points
+    } else {
+        &path.points
+    };
+    points
+        .iter()
+        .find(|point| point.pin == pin)
+        .unwrap_or_else(|| panic!("no pin {pin} on the path to {}", path.endpoint))
+        .arrival
+}
+
+#[test]
+fn a_source_latency_moves_every_reference_of_the_clock_by_the_same_amount() {
+    let baseline = propagated("");
+    let latency = propagated("set_clock_latency -source 8 [get_clocks clk]");
+    against_baseline(&baseline, &latency, |_| 8.0, |_| 8.0);
+    // The launch network starts at the source port 8 ps late, and the
+    // capture network as well; the input delay and the output delay count
+    // from the clock as it reaches them.
+    let to_d = slack(&latency, "ff2/D", Analysis::Max, 11.6325);
+    near_pair(
+        [at_pin(to_d, false, "clk"), at_pin(to_d, false, "ff1/CK")],
+        [8.0, 30.7],
+    );
+    near_pair(
+        [at_pin(to_d, true, "clk"), at_pin(to_d, true, "ff2/CK")],
+        [108.0, 134.3],
+    );
+    let input = slack(&latency, "ff1/D", Analysis::Max, 59.7);
+    near_pair(
+        [at_pin(input, false, "din"), at_pin(input, true, "clk")],
+        [58.0, 108.0],
+    );
+    let out = slack(&latency, "dout", Analysis::Min, 81.275);
+    near_triple(
+        [out.arrival, out.capture, out.required],
+        [69.275, 8.0, -12.0],
+    );
+    let out = slack(&latency, "dout", Analysis::Max, 25.725);
+    near_pair([out.capture, out.required], [108.0, 98.0]);
+
+    // A port stands for the clock defined on it.
+    let by_port = propagated("set_clock_latency -source 8 [get_ports clk]");
+    assert_eq!(by_port.paths, latency.paths);
+}
+
+#[test]
+fn source_latency_can_select_both_operating_condition_and_arrival() {
+    for (flags, setup, hold) in [
+        ("-source -min -early", 97.0, 5.0),
+        ("-late -max -source", 87.0, 15.0),
+        ("-early -source", 97.0, 5.0),
+        ("-source -late", 87.0, 15.0),
+    ] {
+        let timing = reg_to_reg(&format!("set_clock_latency {flags} 10 [get_clocks clk]"));
+        for (analysis, required) in [(Analysis::Max, setup), (Analysis::Min, hold)] {
+            let path = timing
+                .paths
+                .iter()
+                .find(|p| p.endpoint == "ff1/D" && p.analysis == analysis)
+                .unwrap();
+            assert_eq!(path.required, required, "{flags}, {analysis}");
+        }
+    }
+}
+
+#[test]
+fn early_and_late_source_latencies_reach_the_launch_and_the_capture_apart() {
+    let baseline = propagated("");
+    let latency = propagated(
+        "set_clock_latency -source -min 6 [get_clocks clk]\nset_clock_latency -source -max 9 [get_clocks clk]",
+    );
+    // The late analysis launches 9 ps late and captures 6 ps late; the early
+    // analysis the other way round. Neither gives the difference back.
+    against_baseline(
+        &baseline,
+        &latency,
+        |path| match path.analysis {
+            Analysis::Max => 9.0,
+            Analysis::Min => 6.0,
+        },
+        |path| match path.analysis {
+            Analysis::Max => 6.0,
+            Analysis::Min => 9.0,
+        },
+    );
+    let to_d = slack(&latency, "ff2/D", Analysis::Max, 11.6325 - 3.0);
+    near_pair(
+        [at_pin(to_d, false, "clk"), at_pin(to_d, true, "clk")],
+        [9.0, 106.0],
+    );
+    let to_d = slack(&latency, "ff2/D", Analysis::Min, 68.614 - 3.0);
+    near_pair(
+        [at_pin(to_d, false, "clk"), at_pin(to_d, true, "clk")],
+        [6.0, 9.0],
+    );
+    slack(&latency, "dout", Analysis::Max, 25.725 - 3.0);
+    slack(&latency, "dout", Analysis::Min, 81.275 - 3.0);
+
+    // The latency qualifies the edge of the clock's source: every register
+    // and every I/O delay of the design counts from the rising edge, so the
+    // falling edge states a latency that nothing here pays.
+    let rise = propagated("set_clock_latency -source -rise 7 [get_clocks clk]");
+    let both = propagated(
+        "set_clock_latency -source -rise 7 [get_clocks clk]\nset_clock_latency -source -fall 4 [get_clocks clk]",
+    );
+    assert_eq!(both.paths, rise.paths);
+    let to_d = slack(&rise, "ff2/D", Analysis::Max, 11.6325);
+    assert!((at_pin(to_d, false, "ff1/CK") - 29.7).abs() < 1e-9);
+    let swapped = propagated(
+        "set_clock_latency -source -fall 7 [get_clocks clk]\nset_clock_latency -source -rise 4 [get_clocks clk]",
+    );
+    assert!(
+        (at_pin(
+            slack(&swapped, "ff2/D", Analysis::Max, 11.6325),
+            false,
+            "ff1/CK"
+        ) - 26.7)
+            .abs()
+            < 1e-9
+    );
+}
+
+#[test]
+fn an_ideal_clock_pays_its_network_latency_where_a_propagated_one_times_it() {
+    let baseline = reg_to_reg("");
+    let network = reg_to_reg("set_clock_latency 3 [get_clocks clk]");
+    // The ideal network is crossed without delay until the register's clock
+    // pin, which carries the network latency; the source port does not move.
+    against_baseline(&baseline, &network, |_| 3.0, |_| 3.0);
+    // The baseline of the ideal clock: the latest path to ff2/D arrives
+    // 81.56 ps after the edge and needs 11.885 ps of setup.
+    let to_d = slack(&network, "ff2/D", Analysis::Max, 100.0 - 11.885 - 81.56);
+    near_pair(
+        [at_pin(to_d, false, "clk"), at_pin(to_d, false, "ff1/CK")],
+        [0.0, 3.0],
+    );
+    assert_eq!(
+        to_d.points
+            .iter()
+            .find(|point| point.pin == "ff1/CK")
+            .unwrap()
+            .delay,
+        3.0
+    );
+    assert_eq!(at_pin(to_d, true, "ff2/CK"), 103.0);
+    assert_eq!(
+        at_pin(slack(&network, "ff1/D", Analysis::Max, 37.0), false, "din"),
+        53.0
+    );
+    let out = slack(&network, "dout", Analysis::Max, 90.0 - 38.2);
+    near_pair([out.arrival, out.capture], [41.2, 103.0]);
+
+    // The source latency is counted once: it moves the port, and the
+    // network latency is added at the register's clock pin.
+    let both = reg_to_reg(
+        "set_clock_latency -source 8 [get_clocks clk]\nset_clock_latency 3 [get_clocks clk]",
+    );
+    let to_d = slack(&both, "ff2/D", Analysis::Max, 100.0 - 11.885 - 81.56);
+    near_pair(
+        [at_pin(to_d, false, "clk"), at_pin(to_d, false, "ff1/CK")],
+        [8.0, 11.0],
+    );
+    assert_eq!(at_pin(to_d, true, "ff2/CK"), 111.0);
+    assert_eq!(
+        slack(&both, "dout", Analysis::Max, 90.0 - 38.2).capture,
+        111.0
+    );
+
+    // Once the clock is propagated its network is timed, and the ideal
+    // network latency takes no part: only the source latency is left, as if
+    // it had been stated alone.
+    let superseded = propagated(
+        "set_clock_latency 3 [get_clocks clk]\nset_clock_latency -source 8 [get_clocks clk]",
+    );
+    let source_alone = propagated("set_clock_latency -source 8 [get_clocks clk]");
+    assert_eq!(superseded.paths, source_alone.paths);
+    let to_d = slack(&superseded, "ff2/D", Analysis::Max, 11.6325);
+    assert!((at_pin(to_d, false, "ff1/CK") - 30.7).abs() < 1e-9);
+    assert_eq!(
+        slack(&superseded, "dout", Analysis::Max, 25.725).capture,
+        108.0
+    );
+}
+
+#[test]
+fn ideal_network_latency_is_paid_once_past_a_checked_gate() {
+    // A NAND2 that checks its enable B against its clock input A and passes
+    // the clock on to a flip-flop.
+    let check = |kind: &str, rise: &str, fall: &str| {
+        format!(
+            "timing () {{ related_pin : \"A\"; timing_type : {kind};
+            rise_constraint ( constraint_2x2 ) {{ index_1 ( \"5.0, 50.0\" );
+            index_2 ( \"5.0, 50.0\" ); values ( {rise} ); }}
+            fall_constraint ( constraint_2x2 ) {{ index_1 ( \"5.0, 50.0\" );
+            index_2 ( \"5.0, 50.0\" ); values ( {fall} ); }} }}\n"
+        )
+    };
+    let lib = include_str!("../../fixtures/chronos_test_stdcells.lib");
+    let (before, nand) = lib.split_once("cell ( NAND2 )").unwrap();
+    let (head, tail) = nand.split_once("pin ( B ) {").unwrap();
+    let lib = format!(
+        "{before}cell ( NAND2 ){head}pin ( B ) {{\n{}{}{tail}",
+        check(
+            "setup_rising",
+            "\"9.25, 20.5\", \"9.25, 20.5\"",
+            "\"7, 16\", \"7, 16\""
+        ),
+        check(
+            "hold_rising",
+            "\"3.5, 8\", \"3.5, 8\"",
+            "\"2.5, 7\", \"2.5, 7\""
+        ),
+    );
+    let library = Library::from_ast(&parse_library(&lib).unwrap()).unwrap();
+    let design = parse_design(
+        "module top(input clk, input en, input d, output q); wire g;
+        NAND2 gate(.A(clk), .B(en), .ZN(g)); DFF ff(.CK(g), .D(d), .Q(q)); endmodule",
+    )
+    .unwrap();
+    let netlist = link(&design.modules[0], &library).unwrap();
+    let run = |latency: &str| {
+        let source = format!(
+            "create_clock -name clk -period 100 [get_ports clk]
+            create_clock -name v -period 100
+            set_input_transition 20 [get_ports {{clk en d}}]
+            set_input_delay 42 -clock clk [get_ports d]
+            set_input_delay 0 -clock v [get_ports en]
+            {latency}"
+        );
+        let parsed = sdc::parse(&source, &netlist, &library).unwrap();
+        analyze(&netlist, &TimingConstraints::try_from(&parsed).unwrap()).unwrap()
+    };
+    let plain = run("");
+    let late = run("set_clock_latency 10 [get_clocks clk]");
+    let find = |result: &TimingResult, endpoint: &str, analysis| {
+        result
+            .paths
+            .iter()
+            .find(|path| path.endpoint == endpoint && path.analysis == analysis)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing {analysis} path to {endpoint}"))
+    };
+    for analysis in [Analysis::Max, Analysis::Min] {
+        // Both sides of the register's check count from the clock.
+        let before = find(&plain, "ff/D", analysis);
+        let after = find(&late, "ff/D", analysis);
+        assert!((after.slack - before.slack).abs() < 1e-9, "{analysis}");
+        for pin in ["gate/A", "gate/ZN", "ff/CK"] {
+            let at = |path: &chronos::sta::Path| {
+                path.capture_points
+                    .iter()
+                    .find(|point| point.pin == pin)
+                    .unwrap()
+                    .arrival
+            };
+            assert!((at(&after) - at(&before) - 10.0).abs() < 1e-9, "{pin}");
+        }
+        let paid: f64 = after.capture_points.iter().map(|p| p.clock_latency).sum();
+        assert_eq!(paid, 10.0, "{analysis}");
+        // The gate's own check captures on the delayed clock, while its
+        // data counts from a virtual clock without latency.
+        let before = find(&plain, "gate/B", analysis);
+        let after = find(&late, "gate/B", analysis);
+        let moved = match analysis {
+            Analysis::Max => 10.0,
+            Analysis::Min => -10.0,
+        };
+        assert!(
+            (after.slack - before.slack - moved).abs() < 1e-9,
+            "{analysis}"
+        );
+    }
+    assert!((find(&late, "ff/D", Analysis::Max).slack + 5.0).abs() < 1e-9);
+}
+
+/// The delays and slacks here are OpenSTA 3.1.0's for the same design and
+/// constraints: the buffer takes 20 ps.
+#[test]
+fn an_input_delay_at_a_clock_source_launches_data_beside_the_clock() {
+    let verilog = "module top (input clk, output z); BUF b (.A(clk), .Z(z)); endmodule";
+    let time = |input_delay: &str| {
+        time_design(
+            verilog,
+            &format!(
+                "create_clock -name c -period 100 [get_ports clk]
+                 create_clock -name v -period 100
+                 set_input_transition 20 [get_ports clk]
+                 {input_delay}
+                 set_output_delay 10 -clock v [get_ports z]
+                 set_output_delay -min -25 -clock v [get_ports z]
+                 set_clock_latency -source 8 [get_clocks c]"
+            ),
+        )
+    };
+    // Each case: the input delay, then the arrival, the slack and the launch
+    // latency of the early and of the late path. The clock's own launches
+    // arrive at 28 ps and, by its falling edge, at 78 ps.
+    for (input_delay, early, late) in [
+        ("", [28.0, 3.0, 8.0], [78.0, 12.0, 8.0]),
+        // The input launch wins the early analysis.
+        (
+            "set_input_delay 0 -clock v [get_ports clk]",
+            [20.0, -5.0, 0.0],
+            [78.0, 12.0, 8.0],
+        ),
+        // The input launch wins the late analysis, and the clock's waveform
+        // stays where it was.
+        (
+            "set_input_delay 60 -clock v [get_ports clk]",
+            [28.0, 3.0, 8.0],
+            [80.0, 10.0, 0.0],
+        ),
+        // A delay counting from the clock of the port launches nothing more.
+        (
+            "set_input_delay 60 -clock c [get_ports clk]",
+            [28.0, 3.0, 8.0],
+            [78.0, 12.0, 8.0],
+        ),
+    ] {
+        let result = time(input_delay);
+        for (analysis, expected) in [(Analysis::Min, early), (Analysis::Max, late)] {
+            let path = slack(&result, "z", analysis, expected[1]);
+            let launch = path.launch_reference.expect("a launch reference");
+            near_triple([path.arrival, path.slack, launch.latency], expected);
+        }
+    }
+}

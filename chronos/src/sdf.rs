@@ -100,6 +100,7 @@
 //!             waveform: vec![0.0, 50.0],
 //!             propagation: ClockPropagation::Ideal,
 //!             sources: Vec::new(),
+//!             ..Default::default()
 //!         },
 //!     )].into(),
 //!     inputs: [(

@@ -47,6 +47,10 @@
 //! the axes of the entry. The analysis keeps arrival times from the source
 //! being characterized separate from competing paths. All paths still
 //! contribute to the same slew extrema as in flat STA.
+//! Each sample starts at the block ports, with zero external input delay
+//! and zero clock latency from SDC. Propagated delays inside the block
+//! contribute to the sequential tables. Hidden checks use the original
+//! timing constraints.
 //!
 //! * **Combinational arcs** are indexed by the slew at `A` and the load at
 //!   `O`. At a sample every data input of the block has the slew of the row,
@@ -163,7 +167,7 @@
 //! let constraints = TimingConstraints {
 //!     clocks: [(
 //!         "vclk".to_owned(),
-//!         Clock { period: 100.0, waveform: vec![0.0, 50.0], propagation: ClockPropagation::Ideal, sources: Vec::new() },
+//!         Clock { period: 100.0, waveform: vec![0.0, 50.0], propagation: ClockPropagation::Ideal, sources: Vec::new(), ..Default::default() },
 //!     )].into(),
 //!     inputs: [(
 //!         "a".to_owned(),
@@ -1178,6 +1182,11 @@ impl<'a, 'lib> Block<'a, 'lib> {
         loads: impl Fn(&str) -> f64,
     ) -> TimingConstraints {
         let mut constraints = reference.clone();
+        // Measure from the block port. The parent supplies the ideal network
+        // estimate, while a propagated clock still times the internal tree.
+        for clock in constraints.clocks.values_mut() {
+            clock.latency = Default::default();
+        }
         for (ai, input) in self.inputs.iter().enumerate() {
             let slew = if Some(ai) == self.clock_input {
                 clock_slew
@@ -1189,6 +1198,7 @@ impl<'a, 'lib> Block<'a, 'lib> {
                 .get_mut(&input.name)
                 .expect("checked by new");
             (constraint.arrival_min, constraint.arrival_max) = (0.0, 0.0);
+            constraint.reference = sta::InputReference::Unclocked;
             (constraint.transition_rise, constraint.transition_fall) = (slew, slew);
         }
         for output in &self.outputs {

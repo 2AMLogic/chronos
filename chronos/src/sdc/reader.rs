@@ -27,6 +27,12 @@
 //! and as many `-through` as it likes, each one stage of the path, in the
 //! order written; a command that names none of them is an error.
 //!
+//! `set_clock_latency` and `set_clock_uncertainty` take flags without
+//! values, one number and one query, for clocks or for the ports the
+//! clocks are defined on, in either order. `-min` with `-max` (or `-early`
+//! with `-late`), a flag twice, and the uncertainty between two clocks
+//! (`-from`, `-to`) are errors at the flag.
+//!
 //! Nothing here panics on input.
 
 use crate::liberty::{Quantity, Span, Units};
@@ -34,8 +40,8 @@ use crate::netlist::{NetId, Netlist, Terminal};
 
 use super::lexer::{self, Token, TokenKind};
 use super::model::{
-    self, Bound, Checks, Clock, Constraints, Delay, Edge, FalsePath, LoadKind, MulticyclePath,
-    Path, PathDelayBound, PathObjects, Reference, Selector,
+    self, Bound, Checks, Clock, ClockLatency, Constraints, Delay, Edge, FalsePath, LoadKind,
+    MinMax, MulticyclePath, Path, PathDelayBound, PathObjects, Reference, Selector,
 };
 use super::{SdcError, SdcErrorKind};
 
@@ -409,6 +415,9 @@ impl<'a, 'n> Reader<'a, 'n> {
             "set_false_path" | "set_multicycle_path" | "set_max_delay" | "set_min_delay" => {
                 self.exception(sdc, name, args, end)
             }
+            "set_clock_latency" | "set_clock_uncertainty" => {
+                self.clock_command(sdc, name, args, end)
+            }
             _ => Err(unknown_command(name)),
         }
     }
@@ -537,6 +546,8 @@ impl<'a, 'n> Reader<'a, 'n> {
             waveform,
             sources: sources.iter().map(|&(net, _)| net).collect(),
             propagated: false,
+            latency: ClockLatency::default(),
+            uncertainty: MinMax::default(),
         };
         let span_of = |kind: &SdcErrorKind| match kind {
             SdcErrorKind::InvalidPeriod { .. } => period_token.span,
@@ -665,43 +676,16 @@ impl<'a, 'n> Reader<'a, 'n> {
                     }
                     _ => return Err(unknown_flag(command.text, *flag)),
                 },
-                Arg::Literal(token) => {
-                    let expected = if number.is_none() {
-                        number = Some(*token);
-                        at += 1;
-                        continue;
-                    } else if objects.is_none() {
-                        "an object query, such as [get_ports ...]"
-                    } else {
-                        "the end of the command, which takes one number and one query"
-                    };
-                    return Err(unexpected(expected, *token));
-                }
-                Arg::Query {
-                    objects: found,
-                    span,
-                } => {
-                    if number.is_some() && objects.is_none() {
-                        objects = Some((found, *span));
-                        at += 1;
-                        continue;
-                    }
-                    let (expected, found) = if number.is_none() {
-                        ("a number, before the query", "a query")
-                    } else {
-                        (
-                            "the end of the command, which takes one number and one query",
-                            "a second query",
-                        )
-                    };
+                Arg::Query { span, .. } if number.is_none() => {
                     return Err(SdcError::new(
                         *span,
                         SdcErrorKind::Unexpected {
-                            expected: expected.to_owned(),
-                            found: found.to_owned(),
+                            expected: "a number, before the query".to_owned(),
+                            found: "a query".to_owned(),
                         },
                     ));
                 }
+                arg => number_or_query(arg, &mut number, &mut objects)?,
             }
             at += 1;
         }
@@ -754,6 +738,130 @@ impl<'a, 'n> Reader<'a, 'n> {
             })?;
         }
         Ok(())
+    }
+
+    /// Reads `set_clock_latency` and `set_clock_uncertainty`, which share one
+    /// shape: flags without values, one number and one query for the clocks,
+    /// or for the ports the clocks are defined on, that the command applies
+    /// to. The uncertainty between two clocks, which `-from` or `-to`
+    /// writes, is not read.
+    fn clock_command(
+        &self,
+        sdc: &mut Constraints<'n>,
+        command: Token<'a>,
+        args: Vec<Arg<'a>>,
+        end: Token<'a>,
+    ) -> Result<(), SdcError> {
+        let latency = command.text == "set_clock_latency";
+        const CONDITIONS: &str = "-min and -max";
+        const VARIATIONS: &str = "-early and -late";
+        let mut condition = None;
+        let mut variation = None;
+        let mut edges: Vec<Edge> = Vec::new();
+        let mut checks: Vec<Checks> = Vec::new();
+        let mut source: Option<Token<'a>> = None;
+        let mut number: Option<Token<'a>> = None;
+        let mut objects: Option<(&PathObjects, Span)> = None;
+        for arg in &args {
+            match arg {
+                Arg::Flag(flag) => {
+                    if !latency
+                        && matches!(
+                            flag.text,
+                            "-from" | "-rise_from" | "-fall_from" | "-to" | "-rise_to" | "-fall_to"
+                        )
+                    {
+                        return Err(SdcError::new(
+                            flag.span,
+                            SdcErrorKind::InterclockUncertainty {
+                                command: command.text.to_owned(),
+                            },
+                        ));
+                    }
+                    match (latency, flag.text) {
+                        (true, "-source") => {
+                            if source.replace(*flag).is_some() {
+                                return Err(duplicate_flag(command.text, *flag));
+                            }
+                        }
+                        (true, "-min") => {
+                            one_of(&mut condition, *flag, command.text, CONDITIONS, Bound::Min)?
+                        }
+                        (true, "-max") => {
+                            one_of(&mut condition, *flag, command.text, CONDITIONS, Bound::Max)?
+                        }
+                        (true, "-early") => {
+                            one_of(&mut variation, *flag, command.text, VARIATIONS, Bound::Min)?
+                        }
+                        (true, "-late") => {
+                            one_of(&mut variation, *flag, command.text, VARIATIONS, Bound::Max)?
+                        }
+                        (true, "-rise") => once(&mut edges, Edge::Rise, command, *flag)?,
+                        (true, "-fall") => once(&mut edges, Edge::Fall, command, *flag)?,
+                        (false, "-setup") => once(&mut checks, Checks::Setup, command, *flag)?,
+                        (false, "-hold") => once(&mut checks, Checks::Hold, command, *flag)?,
+                        _ => return Err(unknown_flag(command.text, *flag)),
+                    }
+                }
+                arg => number_or_query(arg, &mut number, &mut objects)?,
+            }
+        }
+        let number = number.ok_or_else(|| unexpected("a number", end))?;
+        let (objects, objects_span) = objects.ok_or_else(|| {
+            unexpected("a query for clocks or ports, such as [get_clocks ...]", end)
+        })?;
+        let value = self.number(number.text, Quantity::Time, number.span)?;
+        // A setup uncertainty is the late one and a hold uncertainty the
+        // early one; a latency names its analyses itself.
+        let bound = match (latency, checks.as_slice()) {
+            (true, _) => latency_bound(source.is_some(), condition, variation)?,
+            (false, [Checks::Setup]) => Some(Bound::Max),
+            (false, [Checks::Hold]) => Some(Bound::Min),
+            (false, _) => None,
+        };
+        let edge = match edges.as_slice() {
+            [edge] => Some(*edge),
+            _ => None,
+        };
+        let found = match objects {
+            PathObjects::Clocks(clocks) => clocks.iter().try_for_each(|clock| {
+                if latency {
+                    sdc.set_clock_latency(clock, source.is_some(), bound, edge, value)
+                } else {
+                    sdc.set_clock_uncertainty(clock, bound, value)
+                }
+            }),
+            PathObjects::Ports(ports) => ports.iter().try_for_each(|&port| {
+                if latency {
+                    // The port stands for the clocks defined on it.
+                    let clocks: Vec<String> = sdc
+                        .clocks_from(port)
+                        .map(|clock| clock.name.clone())
+                        .collect();
+                    if clocks.is_empty() {
+                        return Err(SdcErrorKind::NotAClockSource {
+                            port: sdc.netlist().nets[port.0].name.to_owned(),
+                        });
+                    }
+                    clocks.iter().try_for_each(|clock| {
+                        sdc.set_clock_latency(clock, source.is_some(), bound, edge, value)
+                    })
+                } else {
+                    sdc.set_port_clock_uncertainty(port, bound, value)
+                }
+            }),
+            objects => Err(SdcErrorKind::Unexpected {
+                expected: "a query for clocks or ports, such as [get_clocks ...]".to_owned(),
+                found: resolved(objects).to_owned(),
+            }),
+        };
+        found.map_err(|kind| {
+            let span = match kind {
+                SdcErrorKind::NotANumber { .. } => number.span,
+                _ => objects_span,
+            };
+            SdcError::new(span, kind)
+        })
     }
 
     /// Reads `set_false_path`, `set_multicycle_path`, `set_max_delay` and
@@ -917,6 +1025,81 @@ impl<'a, 'n> Reader<'a, 'n> {
             };
             SdcError::new(span, kind)
         })
+    }
+}
+
+/// Selects the sweeps to which a latency applies. Chronos pairs minimum
+/// conditions with early arrivals, and maximum conditions with late arrivals.
+fn latency_bound(
+    source: bool,
+    condition: Option<(Token<'_>, Bound)>,
+    variation: Option<(Token<'_>, Bound)>,
+) -> Result<Option<Bound>, SdcError> {
+    let Some((flag, arrival)) = variation else {
+        return Ok(condition.map(|(_, bound)| bound));
+    };
+    if !source {
+        return Err(unexpected("-source with -early or -late", flag));
+    }
+    if let Some((other, bound)) = condition {
+        if bound != arrival {
+            let last = if flag.span.start.offset > other.span.start.offset {
+                flag
+            } else {
+                other
+            };
+            return Err(unexpected(
+                "a source latency for -min -early or -max -late",
+                last,
+            ));
+        }
+    }
+    Ok(Some(arrival))
+}
+
+/// Takes the number of a command that takes one number and one query,
+/// and its query, in either order. A number or a query beyond the two is
+/// an error at its token.
+fn number_or_query<'a, 'p>(
+    arg: &'p Arg<'a>,
+    number: &mut Option<Token<'a>>,
+    objects: &mut Option<(&'p PathObjects, Span)>,
+) -> Result<(), SdcError> {
+    match arg {
+        Arg::Literal(token) => {
+            if number.is_none() {
+                *number = Some(*token);
+                return Ok(());
+            }
+            let expected = if objects.is_none() {
+                "an object query, such as [get_ports ...]"
+            } else {
+                "the end of the command, which takes one number and one query"
+            };
+            Err(unexpected(expected, *token))
+        }
+        Arg::Query {
+            objects: found,
+            span,
+        } => {
+            if objects.is_none() {
+                *objects = Some((found, *span));
+                return Ok(());
+            }
+            Err(SdcError::new(
+                *span,
+                SdcErrorKind::Unexpected {
+                    expected: if number.is_none() {
+                        "a number"
+                    } else {
+                        "the end of the command, which takes one number and one query"
+                    }
+                    .to_owned(),
+                    found: "a second query".to_owned(),
+                },
+            ))
+        }
+        Arg::Flag(token) => Err(unexpected("a number or an object query", *token)),
     }
 }
 

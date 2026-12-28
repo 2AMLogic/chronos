@@ -86,6 +86,7 @@ fn optional_pin_quantities_default_when_absent() {
     )
     .unwrap();
     assert_eq!(point.cap_ff, None);
+    assert_eq!(point.clock_latency_ps, None);
     assert_eq!(point.fanout, None);
 }
 

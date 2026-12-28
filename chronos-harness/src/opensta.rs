@@ -19,8 +19,8 @@
 
 use crate::fixtures::{self, Fixture};
 use crate::report::{
-    Adjustment, Analysis, BorrowReport, Clock, PathPoint, PathReport, TimingReport, Transition,
-    DEFAULT_TIME_DIGITS,
+    Adjustment, Analysis, BorrowReport, Clock, PathPoint, PathReference, PathReport, TimingReport,
+    Transition, DEFAULT_TIME_DIGITS,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -1353,6 +1353,8 @@ struct PathBuilder {
     layout: Layout,
     points: Vec<PathPoint>,
     capture_points: Vec<PathPoint>,
+    launch_reference: Option<PathReference>,
+    capture_reference: Option<PathReference>,
     adjustments: Vec<Adjustment>,
     arrival: Option<f64>,
     required: Option<f64>,
@@ -1377,6 +1379,8 @@ impl PathBuilder {
             },
             points: Vec::new(),
             capture_points: Vec::new(),
+            launch_reference: None,
+            capture_reference: None,
             adjustments: Vec::new(),
             arrival: None,
             required: None,
@@ -1430,16 +1434,35 @@ impl PathBuilder {
         let time = step.column(&self.layout.columns, "Time");
         let delay = step.column(&self.layout.columns, "Delay");
         let description = step.description.as_str();
-        if self.block == Block::Capture && self.clock.is_empty() {
-            // Some endpoint headers omit the clock. The capture edge row still names it.
-            if let Some(clock) = description.strip_prefix("clock ").and_then(|edge| {
-                edge.strip_suffix(" (rise edge)")
-                    .or_else(|| edge.strip_suffix(" (fall edge)"))
-            }) {
+        let reference = match self.block {
+            Block::Launch => Some(&mut self.launch_reference),
+            Block::Capture => Some(&mut self.capture_reference),
+            Block::Summary => None,
+        };
+        if let Some(clock) = description.strip_prefix("clock ").and_then(|edge| {
+            edge.strip_suffix(" (rise edge)")
+                .or_else(|| edge.strip_suffix(" (fall edge)"))
+        }) {
+            if self.block == Block::Capture && self.clock.is_empty() {
                 self.clock = clock.to_owned();
             }
-        }
-        if description == "data arrival time" {
+            if let Some(reference) = reference {
+                *reference = time.map(|edge_ps| PathReference {
+                    edge_ps,
+                    ..Default::default()
+                });
+            }
+        } else if description == "clock source latency"
+            || description.starts_with("clock network delay")
+        {
+            if let (Some(Some(reference)), Some(delay)) = (reference, delay) {
+                reference.latency_ps += delay;
+            }
+        } else if description == "input external delay" {
+            if let (Some(Some(reference)), Some(delay)) = (reference, delay) {
+                reference.input_delay_ps = delay;
+            }
+        } else if description == "data arrival time" {
             if self.block == Block::Launch {
                 self.arrival = time;
                 self.block = Block::Capture;
@@ -1456,23 +1479,24 @@ impl PathBuilder {
                 delay_ps: delay.ok_or(())?,
             });
         } else if let Some(transition) = step.transition {
-            if description != "input external delay" {
-                let point = PathPoint {
-                    pin: before_parenthesis(description),
-                    transition,
-                    arrival_ps: time.ok_or(())?,
-                    delay_ps: delay.unwrap_or(0.0),
-                    slew_ps: step.column(&self.layout.columns, "Slew"),
-                    cap_ff: step.column(&self.layout.columns, "Cap"),
-                    fanout: step
-                        .column(&self.layout.columns, "Fanout")
-                        .map(|f| f.round() as u32),
-                };
-                match self.block {
-                    Block::Launch => self.points.push(point),
-                    Block::Capture => self.capture_points.push(point),
-                    Block::Summary => {}
-                }
+            let point = PathPoint {
+                pin: before_parenthesis(description),
+                transition,
+                arrival_ps: time.ok_or(())?,
+                delay_ps: delay.unwrap_or(0.0),
+                // The oracle labels clock latency on a reference row.
+                // Its pin rows give only the total increment.
+                clock_latency_ps: None,
+                slew_ps: step.column(&self.layout.columns, "Slew"),
+                cap_ff: step.column(&self.layout.columns, "Cap"),
+                fanout: step
+                    .column(&self.layout.columns, "Fanout")
+                    .map(|f| f.round() as u32),
+            };
+            match self.block {
+                Block::Launch => self.points.push(point),
+                Block::Capture => self.capture_points.push(point),
+                Block::Summary => {}
             }
         }
         Ok(())
@@ -1528,6 +1552,8 @@ impl PathBuilder {
             required_ps,
             points: self.points,
             capture_points: self.capture_points,
+            launch_reference: self.launch_reference,
+            capture_reference: self.capture_reference,
             adjustments: self.adjustments,
             borrows,
         })

@@ -108,10 +108,14 @@ pub struct PathPoint {
     pub transition: Transition,
     /// Arrival time at the pin in ps.
     pub arrival_ps: f64,
-    /// Signed delay in ps of the arc that produced this edge. Zero for the first pin
-    /// of a path. For a pin that only receives a net it is the delay of the
-    /// wire from the driver, zero where the net has no wire resistance.
+    /// Total signed increment in ps at this pin, including any ideal clock
+    /// latency applied here. Zero at the start of the trace.
     pub delay_ps: f64,
+    /// Portion of `delay_ps` due to ideal clock network latency. At a
+    /// receiving pin, subtract this from the total to obtain the wire delay.
+    /// Absent when the producer did not report this breakdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_latency_ps: Option<f64>,
     /// Slew at the pin in ps.
     pub slew_ps: Option<f64>,
     /// Total capacitance in fF of the net the pin drives, if it drives one.
@@ -130,6 +134,27 @@ pub struct Adjustment {
     pub delay_ps: f64,
 }
 
+/// The terms leading up to the first pin of a trace or an output capture.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct PathReference {
+    /// Waveform edge on the reported cycle, including the bound on a bounded capture trace.
+    pub edge_ps: f64,
+    /// Clock latency before the first reported pin, or at an output capture.
+    pub latency_ps: f64,
+    /// External input delay before the first pin.
+    pub input_delay_ps: f64,
+}
+
+impl From<sta::PathReference> for PathReference {
+    fn from(reference: sta::PathReference) -> Self {
+        Self {
+            edge_ps: reference.edge,
+            latency_ps: reference.latency,
+            input_delay_ps: reference.input_delay,
+        }
+    }
+}
+
 /// What a path borrows from a latch it goes through or ends at.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BorrowReport {
@@ -138,7 +163,7 @@ pub struct BorrowReport {
     /// Time in ps the data came after the opening edge of the latch, and
     /// took from the logic behind it.
     pub borrowed_ps: f64,
-    /// The most in ps the latch can lend: its open time less its setup time.
+    /// The most in ps the latch can lend after setup time and setup uncertainty.
     pub limit_ps: f64,
 }
 
@@ -161,6 +186,12 @@ pub struct PathReport {
     pub arrival_ps: f64,
     /// Data required time in ps.
     pub required_ps: f64,
+    /// Terms at the start of the data trace, when available in the report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_reference: Option<PathReference>,
+    /// Terms at the start of the capture trace or at an output reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_reference: Option<PathReference>,
     /// Pins from the startpoint to the endpoint. For a path launched by a
     /// flip-flop, the clock network pins leading to its clock pin come first.
     pub points: Vec<PathPoint>,
@@ -387,6 +418,8 @@ fn sta_path(path: &sta::Path) -> PathReport {
         slack_ps: path.slack,
         arrival_ps: path.arrival,
         required_ps: path.required,
+        launch_reference: path.launch_reference.map(Into::into),
+        capture_reference: path.capture_reference.map(Into::into),
         points: path.points.iter().map(sta_point).collect(),
         capture_points: path.capture_points.iter().map(sta_point).collect(),
         adjustments: path
@@ -401,6 +434,11 @@ fn sta_path(path: &sta::Path) -> PathReport {
                     sta::Adjustment::Hold(_) => "library hold time",
                     sta::Adjustment::Recovery(_) => "library recovery time",
                     sta::Adjustment::Removal(_) => "library removal time",
+                    // The oracle states both uncertainties under one label,
+                    // with the sign of the analysis.
+                    sta::Adjustment::SetupUncertainty(_) | sta::Adjustment::HoldUncertainty(_) => {
+                        "clock uncertainty"
+                    }
                 }
                 .to_string(),
                 delay_ps: adjustment.signed(),
@@ -429,6 +467,7 @@ fn sta_point(point: &sta::PathPoint) -> PathPoint {
         transition,
         arrival_ps: point.arrival,
         delay_ps: point.delay,
+        clock_latency_ps: Some(point.clock_latency),
         slew_ps: Some(point.slew),
         cap_ff: point.cap,
         fanout: point.fanout,

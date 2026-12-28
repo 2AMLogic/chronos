@@ -47,6 +47,64 @@ OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fi
 `reg_to_reg.false_from_clock.txt` holds no path: the exception takes them
 all.
 
+## Clock latency and uncertainty
+
+`<fixture>.<case>.txt` under this heading is the run of a constraint case
+under `fixtures/<fixture>/clocks/`, which states the latency and the
+uncertainty of the fixture's clock on top of its own constraints, captured
+with the `sta` executable of OpenSTA 3.1.0 as the OpenROAD build ships it
+(the executable the `async_reset` reports above name):
+
+```sh
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fixtures/reg_to_reg/clocks/latency_uncertainty.sdc --raw
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fixtures/inv_chain/clocks/latency_uncertainty.sdc --raw
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fixtures/async_reset/clocks/uncertainty.sdc --raw
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fixtures/async_reset/clocks/port_uncertainty.sdc --raw
+```
+
+| File | Case |
+|---|---|
+| `reg_to_reg.latency_uncertainty.txt` | a propagated clock with a source latency, a network latency it supersedes, and both uncertainties |
+| `inv_chain.latency_uncertainty.txt` | a virtual clock whose source and network latency and uncertainties its input and output delays pay |
+| `async_reset.uncertainty.txt` | the recovery and removal checks pay the setup and the hold uncertainty |
+| `async_reset.port_uncertainty.txt` | the uncertainties stated on the clock's port reach its checks and not its output delay |
+
+The reports state the latency in `clock source latency` and `clock network
+delay` rows and the uncertainty in a `clock uncertainty` row with the sign
+of its analysis, which the adapter reads as an adjustment. `tests/clocks_sta.rs`
+compares the analysis of each case with its file within 0.0001 ps, and
+checks the rows and the terms of the path by hand. The source latency of
+the `reg_to_reg` case is the same early and late: OpenSTA 3.1.0 gives the
+difference of an early and a late source latency back at a check between
+two registers as clock reconvergence pessimism, which `chronos::sta` does
+not model. Like the other captures, these files hold only `CHRONOS_*` lines
+and data the program derived from the inputs.
+
+**Mixed clock and port margins.** Chronos resolves setup and hold independently.
+OpenSTA 3.1.0 clears the omitted margin at register checks when the port
+specifies only one. Reproduce from the repository root with the same binary:
+
+```sh
+mkdir -p target
+sed '/^set_clock_uncertainty/d' \
+  fixtures/async_reset/clocks/port_uncertainty.sdc > target/mixed.sdc
+cat >> target/mixed.sdc <<'SDC'
+set_clock_uncertainty 5 [get_clocks clk]
+set_clock_uncertainty -setup 9 [get_ports clk]
+SDC
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- \
+  --lib fixtures/chronos_test_stdcells.lib --verilog fixtures/async_reset/async_reset.v \
+  --sdc target/mixed.sdc --top async_reset --raw
+```
+
+With 5 ps on the clock and a 9 ps setup override on the port, the OpenSTA
+removal path at `ff1/RN` goes directly from `clock reconvergence pessimism`
+to `library removal time` and reports `-1.7125   slack (VIOLATED)`. The
+early output path at `dout` still shows `5.0000    9.0000   clock uncertainty`.
+Chronos keeps the 5 ps hold margin on both paths, giving removal slack of
+−6.7125 ps. The mixed cases in `chronos/tests/sdc_sta.rs` check this
+per-margin rule independently of the four matching reports.
+
 `rc_pipeline` has a SPEF file, which the run reads with `read_spef` and no
 options. It was captured twice, once per delay calculator set with
 `set_delay_calculator`:

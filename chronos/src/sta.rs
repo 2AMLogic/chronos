@@ -148,7 +148,10 @@
 //!
 //! Timing starts at an input port with an [`InputConstraint`] and at each
 //! clock source port, where every edge of the clock's waveform arrives
-//! with the transition the port's constraint states. A delay arc reads its
+//! with the transition the port's constraint states. An input delay
+//! there that names another clock also launches data from the port, counted
+//! from that clock like any input delay, and leaves the clock's waveform
+//! where it is; one that names the port's own clock launches nothing more. A delay arc reads its
 //! delay and its output transition from its tables, at the transition on its
 //! related pin and the capacitance of the net that the pin it sits on drives.
 //! Which input edges give which output edge follows the arc's `timing_sense`;
@@ -177,10 +180,10 @@
 //! falls at 90 ps of every period, so a path launched by a `{0 40}` clock is
 //! captured at 50 ps, not at the time zero of its own clock. A physical
 //! capture uses the clock arrival at the related pin under the opposite
-//! analysis. An output uses the rising edge of its clock where the waveform
-//! puts it, with zero latency, and an input delay counts from the rising edge
-//! of its clock the same way. An explicit input arrival without a named
-//! clock uses cycle zero for hold and cycle one for setup at the endpoint.
+//! analysis. I/O delays count from the rising edge of their clock with
+//! its reference latency. An explicit input
+//! arrival without a named clock uses cycle zero for hold and cycle one
+//! for setup at the endpoint.
 //! The [`Adjustment`]s turn the capture time into the required time: the
 //! external delay, a setup time and a recovery time come off it, a hold time
 //! and a removal time add to it. A setup check and a recovery check are timed
@@ -265,8 +268,9 @@
 //! open launches on arrival and *borrows* from the logic behind the latch
 //! the time since the opening edge. Nothing appears at the output before
 //! the launch from the opening edge. The data must reach the pin before the
-//! closing edge less the setup time, so the most a latch lends is the time
-//! it is open less its setup time; data later than that fails the check,
+//! closing edge less the setup time and the setup uncertainty, so the most
+//! a latch lends is the time it is open less both; data later than that
+//! fails the check,
 //! and a [`LatchBorrow`] on a [`Path`] states what each latch lent and the
 //! limit. Under `Max` a path that ends at the data pin of a latch states the
 //! borrow there last, after the latches it went through; a hold path states
@@ -328,6 +332,58 @@
 //! Without delay bounds, a check whose clock pin no clock reaches returns
 //! [`StaError::NoCaptureClock`].
 //!
+//! # Clock latency and uncertainty
+//!
+//! `set_clock_latency` states a clock's latency ([`Clock::latency`]) for
+//! each analysis and each edge of the clock's source. The source latency
+//! ([`ClockLatency::source`], `-source`) moves the clock's source port, and
+//! with it every register clock pin and every input and output delay that
+//! counts from the clock, under an ideal and a propagated clock alike. The
+//! network latency ([`ClockLatency::network`], without `-source`) is what an
+//! ideal clock pays for its network: the ideal network is crossed without
+//! delay except where it first reaches the clock pin of a register: that hop
+//! carries the latency ([`Analyzer::edge_timing`](Analyzer::edge_timing)),
+//! so the source port does not move by it and the pins within the network
+//! do not either. A propagated clock times its network instead and pays no
+//! network latency. An input or an output delay counts from the rising edge
+//! of its clock as the clock reaches it, under the analysis of the path
+//! that launches it and under the opposite analysis where it captures, by
+//! [`Clock::reference_latency`]: the source latency, and the network latency
+//! of an ideal clock. So the source latency is counted once on each side of
+//! a check, and an ideal network latency once on each path to a clock pin
+//! and once at each I/O delay.
+//!
+//! `set_clock_uncertainty` states the margin a check gives up on account of
+//! the clock ([`Clock::uncertainty`]): the setup uncertainty (`-setup`,
+//! [`Uncertainty::setup`]) lowers the required time of a setup check, of a
+//! recovery check and of the late analysis of an output delay by
+//! [`Adjustment::SetupUncertainty`], and the hold uncertainty (`-hold`,
+//! [`Uncertainty::hold`]) raises that of a hold check, of a removal check
+//! and of the early analysis of an output delay by
+//! [`Adjustment::HoldUncertainty`]. The slack moves by the uncertainty and
+//! the arrival does not: the other analysis is left alone. The uncertainty
+//! of a check is that of the clock that captures it; the one of an output
+//! delay is that of the clock it references. A command naming neither
+//! `-setup` nor `-hold` states both. On a port, the command stands for the
+//! clocks defined on the port. A latency belongs to the clock. A port
+//! uncertainty overrides only the stated margins for checks captured from
+//! that port ([`Clock::port_uncertainty`]). Each omitted margin and both
+//! I/O margins come from the clock. OpenSTA 3.1.0 instead clears an omitted
+//! port margin at register checks (see the mixed case in
+//! `chronos-harness/tests/data/opensta/README.md`).
+//! An uncertainty of zero adds no term. A path delay
+//! bound keeps the capture latency and the uncertainty of its clock:
+//! [`Adjustment::MaxDelay`] or [`Adjustment::MinDelay`] comes first, then
+//! the uncertainty, then the check.
+//!
+//! OpenSTA 3.1.0 agrees with all of this on the four cases of
+//! `chronos-harness/tests/clocks_sta.rs`, within 1e-4 ps, except where it
+//! gives back the difference of an early and a late source latency at a
+//! check between two registers as clock reconvergence pessimism, which the
+//! analysis does not model, and in that a network latency stated on a port
+//! reaches the register clock pins alone there, where it is the clock's own
+//! latency here.
+//!
 //! # Timing exceptions
 //!
 //! The analysis applies `set_false_path`, `set_multicycle_path`, `set_max_delay`
@@ -385,7 +441,7 @@
 //! * `B + L − setup` (or recovery) for `set_max_delay`,
 //! * `B + L + hold` (or removal) for `set_min_delay`,
 //! * `B − output delay` at a port, using the signed output delay of that
-//!   analysis or zero if absent.
+//!   analysis or zero if absent. No latency of the output's clock moves it.
 //!
 //! The other analysis keeps its own requirement, including any multicycle
 //! shift. The first [`Adjustment`] of a bounded path names the bound.
@@ -419,7 +475,7 @@ use crate::liberty::{
     Direction, Pin, SlewThresholds, Table, TimingArc, TimingSense, TimingType, Variable,
 };
 use crate::netlist::{NetId, Netlist, Terminal};
-use crate::sdc::Exception;
+use crate::sdc::{Exception, RiseFall};
 use crate::spef::{combine_slews_ps, PiModel, Spef};
 
 mod ceff;
@@ -515,6 +571,7 @@ use exceptions::{Capture, Origin, Requirement, Tag};
 ///             waveform: vec![0.0, 50.0],
 ///             propagation: ClockPropagation::Ideal,
 ///             sources: Vec::new(),
+///             ..Default::default()
 ///         },
 ///     )].into(),
 ///     inputs: [(
@@ -629,6 +686,7 @@ pub fn analyze(
 /// #             waveform: vec![0.0, 50.0],
 /// #             propagation: ClockPropagation::Ideal,
 /// #             sources: Vec::new(),
+/// #             ..Default::default()
 /// #         },
 /// #     )].into(),
 /// #     inputs: [(
@@ -856,6 +914,7 @@ impl Default for AnalysisOptions {
 /// #             waveform: vec![0.0, 50.0],
 /// #             propagation: ClockPropagation::Ideal,
 /// #             sources: Vec::new(),
+/// #             ..Default::default()
 /// #         },
 /// #     )].into(),
 /// #     inputs: [(
@@ -1027,6 +1086,7 @@ pub(crate) fn analyze_with_graph<'a, 'lib>(
 ///             waveform: vec![0.0, 50.0],
 ///             propagation: ClockPropagation::Ideal,
 ///             sources: Vec::new(),
+///             ..Default::default()
 ///         },
 ///     )].into(),
 ///     inputs: [(
@@ -1203,7 +1263,9 @@ impl TimingConstraints {
     }
 }
 
-/// A clock of the design.
+/// A clock of the design. The [default](Clock::default) is an ideal
+/// virtual clock of 100 ps with a 50 % duty cycle and no latency and no
+/// uncertainty.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Clock {
     /// The period in ps.
@@ -1220,6 +1282,29 @@ pub struct Clock {
     /// The input ports the clock is defined on, by name; empty for a virtual
     /// clock.
     pub sources: Vec<String>,
+    /// What `set_clock_latency` states for the clock.
+    pub latency: ClockLatency,
+    /// What `set_clock_uncertainty` states on the clock: the margin its
+    /// checks give up.
+    pub uncertainty: Uncertainty,
+    /// Effective setup and hold margins by source port. SDC conversion
+    /// fills each omitted margin from [`Clock::uncertainty`] and preserves
+    /// explicit zeroes. I/O references use the clock's own margins.
+    pub port_uncertainty: BTreeMap<String, Uncertainty>,
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self {
+            period: 100.0,
+            waveform: vec![0.0, 50.0],
+            propagation: ClockPropagation::Ideal,
+            sources: Vec::new(),
+            latency: ClockLatency::default(),
+            uncertainty: Uncertainty::default(),
+            port_uncertainty: BTreeMap::new(),
+        }
+    }
 }
 
 impl Clock {
@@ -1231,13 +1316,101 @@ impl Clock {
             Transition::Fall => self.waveform.get(1).copied(),
         }
     }
+
+    /// The latency in ps of the edge `edge` under `analysis` where the clock
+    /// is defined: the source latency.
+    fn source_latency(&self, analysis: Analysis, edge: Transition) -> f64 {
+        self.latency.source.get(analysis, edge)
+    }
+
+    /// The latency in ps of the edge `edge` under `analysis` that an input
+    /// or an output delay counting from the clock pays: the source latency,
+    /// and the network latency of an ideal clock, which has no network of
+    /// its own to time. A propagated clock pays the source latency alone.
+    fn reference_latency(&self, analysis: Analysis, edge: Transition) -> f64 {
+        self.source_latency(analysis, edge)
+            + match self.propagation {
+                ClockPropagation::Ideal => self.latency.network.get(analysis, edge),
+                ClockPropagation::Propagated => 0.0,
+            }
+    }
+}
+
+/// A clock latency in ps for each analysis and each edge of the clock's
+/// source; zero where no command stated one.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Latency {
+    /// The early latency, which `-min` states.
+    pub min: RiseFall<f64>,
+    /// The late latency, which `-max` states.
+    pub max: RiseFall<f64>,
+}
+
+impl Latency {
+    /// The latency under `analysis` of the edge `edge`.
+    pub fn get(self, analysis: Analysis, edge: Transition) -> f64 {
+        let values = match analysis {
+            Analysis::Min => self.min,
+            Analysis::Max => self.max,
+        };
+        match edge {
+            Transition::Rise => values.rise,
+            Transition::Fall => values.fall,
+        }
+    }
+}
+
+/// What `set_clock_latency` states for a clock.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ClockLatency {
+    /// `-source`: the latency from the clock's source to where the clock is
+    /// defined, which moves the clock's source port. Every clock pays it.
+    pub source: Latency,
+    /// Without `-source`: the latency of the clock network. An ideal clock
+    /// pays it at its registers' clock pins, in place of the delay of its
+    /// network; a propagated clock does not, since its network is timed.
+    pub network: Latency,
+}
+
+/// The clock uncertainty in ps: the margin a check gives up on account of
+/// the clock, which reduces its slack.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Uncertainty {
+    /// `-setup`: what a setup or a recovery check, and the late analysis of
+    /// an output delay, pay.
+    pub setup: f64,
+    /// `-hold`: what a hold or a removal check, and the early analysis of an
+    /// output delay, pay.
+    pub hold: f64,
+}
+
+impl Uncertainty {
+    /// The uncertainty under `analysis`: `setup` under `Max` and `hold`
+    /// under `Min`.
+    pub fn get(self, analysis: Analysis) -> f64 {
+        match analysis {
+            Analysis::Min => self.hold,
+            Analysis::Max => self.setup,
+        }
+    }
+
+    /// The term the uncertainty adds to the required time under `analysis`,
+    /// or `None` when there is none.
+    fn adjustment(self, analysis: Analysis) -> Option<Adjustment> {
+        let value = self.get(analysis);
+        (value != 0.0).then_some(match analysis {
+            Analysis::Min => Adjustment::HoldUncertainty(value),
+            Analysis::Max => Adjustment::SetupUncertainty(value),
+        })
+    }
 }
 
 /// How a clock reaches the clock pins its network leads to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ClockPropagation {
     /// An ideal clock keeps the time and transition of the source edge
     /// throughout its network.
+    #[default]
     Ideal,
     /// A propagated clock: its edges travel through the network, which delays
     /// them and degrades their transitions.
@@ -1253,12 +1426,12 @@ pub enum ClockPropagation {
 #[derive(Debug, Clone, PartialEq)]
 pub struct InputConstraint {
     /// The earliest arrival of either edge in ps: the `-min` input delay. At
-    /// the source port of a clock, the time every edge of the clock is
-    /// delayed by under `Min`.
+    /// the source port of a clock with an [`InputReference::Unclocked`]
+    /// reference, the time every edge of the clock is delayed by under `Min`.
     pub arrival_min: f64,
     /// The latest arrival of either edge in ps: the `-max` input delay. At
-    /// the source port of a clock, the time every edge of the clock is
-    /// delayed by under `Max`.
+    /// the source port of a clock with an [`InputReference::Unclocked`]
+    /// reference, the time every edge of the clock is delayed by under `Max`.
     pub arrival_max: f64,
     /// The transition of the rising edge in ps.
     pub transition_rise: f64,
@@ -1302,16 +1475,6 @@ impl InputReference {
                 Analysis::Max => max,
             }),
             Self::Unclocked | Self::PathDelayOnly => None,
-        }
-    }
-}
-
-impl InputConstraint {
-    /// The arrival under `analysis`.
-    fn arrival(&self, analysis: Analysis) -> f64 {
-        match analysis {
-            Analysis::Min => self.arrival_min,
-            Analysis::Max => self.arrival_max,
         }
     }
 }
@@ -1613,11 +1776,17 @@ pub struct Path {
     /// The slack in ps; negative when the check fails.
     pub slack: f64,
     /// Capture time before adjustments in ps. For a bounded path this is
-    /// the capture latency alone, zero at an output. Adding the signed
-    /// adjustments gives the required time.
+    /// the capture latency alone. Adding the signed adjustments gives the
+    /// required time.
     pub capture: f64,
     /// What turns the capture time into the required time.
     pub adjustments: Vec<Adjustment>,
+    /// The time at the launch port before the first pin or arc delay.
+    /// Absent when the trace begins at an internal pin without a clock.
+    pub launch_reference: Option<PathReference>,
+    /// The time at the capture clock's source port, or the reference for
+    /// an output delay. Absent for a check without a capture clock.
+    pub capture_reference: Option<PathReference>,
     /// The pins from the startpoint to the endpoint. A register launch puts
     /// the pins of its clock network first, from the clock's source port.
     pub points: Vec<PathPoint>,
@@ -1644,8 +1813,50 @@ pub struct LatchBorrow {
     /// that edge and waited for it.
     pub borrowed: f64,
     /// The most the latch can lend in ps: the time it is open, from the
-    /// opening edge to the closing edge, less the setup time the path reads.
+    /// opening edge to the closing edge, less the setup time the path reads
+    /// and the setup uncertainty of the capturing clock.
     pub limit: f64,
+}
+
+/// The terms before the pins of a launch or capture trace, in ps.
+/// Their sum is the time at the first port or the reference for an output
+/// delay, on the cycle of the trace.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PathReference {
+    /// Waveform edge on the cycle shown by the trace. A bounded capture
+    /// trace starts at the path delay bound. An unclocked input starts at zero.
+    pub edge: f64,
+    /// Source latency at a physical clock port. At an I/O reference this
+    /// also includes the network latency of an ideal clock.
+    pub latency: f64,
+    /// External input delay, including any explicit arrival at a clock port.
+    /// Zero for an output capture.
+    pub input_delay: f64,
+}
+
+impl PathReference {
+    fn io(clock: Option<&Clock>, analysis: Analysis, input_delay: f64) -> Self {
+        Self {
+            edge: clock
+                .and_then(|clock| clock.edge(Transition::Rise))
+                .unwrap_or_default(),
+            latency: clock.map_or(0.0, |clock| {
+                clock.reference_latency(analysis, Transition::Rise)
+            }),
+            input_delay,
+        }
+    }
+
+    fn time(self) -> f64 {
+        self.edge + self.latency + self.input_delay
+    }
+
+    fn shifted(self, shift: f64) -> Self {
+        Self {
+            edge: self.edge + shift,
+            ..self
+        }
+    }
 }
 
 /// A term between the capture time and the required time of a [`Path`].
@@ -1666,17 +1877,27 @@ pub enum Adjustment {
     Recovery(f64),
     /// The removal time of a check in ps, which adds to the capture time.
     Removal(f64),
+    /// The setup clock uncertainty in ps, which comes off the capture time
+    /// of a setup or a recovery check and of the late analysis of an output.
+    SetupUncertainty(f64),
+    /// The hold clock uncertainty in ps, which adds to the capture time of a
+    /// hold or a removal check and of the early analysis of an output.
+    HoldUncertainty(f64),
 }
 
 impl Adjustment {
     /// The term in ps as it enters the required time.
     pub fn signed(self) -> f64 {
         match self {
-            Self::OutputDelay(delay) | Self::Setup(delay) | Self::Recovery(delay) => -delay,
+            Self::OutputDelay(delay)
+            | Self::Setup(delay)
+            | Self::Recovery(delay)
+            | Self::SetupUncertainty(delay) => -delay,
             Self::MaxDelay(delay)
             | Self::MinDelay(delay)
             | Self::Hold(delay)
-            | Self::Removal(delay) => delay,
+            | Self::Removal(delay)
+            | Self::HoldUncertainty(delay) => delay,
         }
     }
 }
@@ -1693,8 +1914,13 @@ pub struct PathPoint {
     pub arrival: f64,
     /// The delay in ps of what produced the edge: of the arc of a cell, or
     /// of the wire of a net bit with extracted parasitics. Zero at the
-    /// startpoint, and at a pin that receives a net bit without parasitics.
+    /// startpoint, and at a pin that receives a net bit without parasitics
+    /// or ideal clock latency.
     pub delay: f64,
+    /// The part of `delay` in ps that no arc or wire produced: the network
+    /// latency of an ideal clock ([`ClockLatency::network`]), at the pin
+    /// where the clock pays it. Zero elsewhere.
+    pub clock_latency: f64,
     /// The slew at the pin in ps.
     pub slew: f64,
     /// The capacitance in fF of the net the pin drives, if it drives one.
@@ -2152,6 +2378,10 @@ struct Arrival {
     slew: f64,
     /// How the arrival reached the vertex; `None` where timing starts.
     via: Option<Via>,
+    /// The ideal network latency in ps already in `time`: a clock waveform
+    /// pays it at the first register clock pin it reaches, and does not pay
+    /// it again at the ones behind that pin.
+    network: f64,
     tag: ArrivalTag,
 }
 
@@ -2169,6 +2399,8 @@ struct Via {
     /// Through the data-to-output arc of a latch, the time the data waited
     /// for the opening edge and the delay of the arc.
     delay: f64,
+    /// The ideal clock network latency in ps within `delay`.
+    latency: f64,
     /// How many periods earlier in ps the edge made the path start, so that
     /// a loop of latches settles: the data leaving a latch counts from the
     /// opening edge it left on, which is a period or more after the one the
@@ -2188,12 +2420,14 @@ struct Launch<'a> {
     name: &'a str,
     /// The clock.
     clock: &'a Clock,
+    /// The setup and hold margins on captures from this source port.
+    uncertainty: Uncertainty,
 }
 
-/// What a vertex launches: the arrival by edge and analysis, the slew by edge.
+/// What a port launches, before applying its clock reference.
 #[derive(Debug, Clone, Copy)]
 struct Start<'a> {
-    time: [[Option<f64>; 2]; 2],
+    input_delay: [f64; 2],
     slew: [f64; 2],
     source: StartSource<'a>,
 }
@@ -2243,6 +2477,25 @@ impl Arrivals {
             .filter_map(move |(_, slots)| slots[edge.index()])
     }
 
+    /// The clock that opens a latch in the data sweep, with its arrival.
+    fn opening_clock(&self, opens: Transition, analysis: Analysis) -> Option<(usize, Arrival)> {
+        let opening = worst_arrival(
+            self.on_edge(opens).filter(|at| at.tag.is_clock_network()),
+            analysis,
+        )?;
+        Some((opening.tag.clock()?.0, opening))
+    }
+
+    /// Arrival of a particular clock at this pin, retaining its identity
+    /// when looking up its opposite edge or switching sweeps for a check.
+    fn clock_from(&self, launch: usize, edge: Transition, analysis: Analysis) -> Option<Arrival> {
+        worst_arrival(
+            self.on_edge(edge)
+                .filter(|at| at.tag.clock().is_some_and(|(id, _)| id == launch)),
+            analysis,
+        )
+    }
+
     /// The worst arrival of the edge over all states.
     fn worst(&self, analysis: Analysis, edge: Transition) -> Option<Arrival> {
         worst_arrival(self.on_edge(edge), analysis)
@@ -2278,6 +2531,21 @@ fn worst_arrival(arrivals: impl Iterator<Item = Arrival>, analysis: Analysis) ->
     })
 }
 
+/// The open interval and margin of a latch in the setup capture sweep.
+#[derive(Debug, Clone, Copy)]
+struct LatchWindow {
+    width: f64,
+    uncertainty: f64,
+}
+
+impl LatchWindow {
+    /// Borrowed time and its limit on the cycle of this setup capture.
+    fn borrow(self, arrival: f64, capture: f64, setup: f64) -> (f64, f64) {
+        let borrowed = (arrival - (capture - self.width)).max(0.0);
+        (borrowed, self.width - setup - self.uncertainty)
+    }
+}
+
 /// An endpoint: an output port that is checked, or a pin with checks.
 struct Endpoint<'a> {
     /// The port, or `instance/pin`.
@@ -2297,17 +2565,25 @@ enum End<'a> {
 /// A capture clock edge a check on a pin is made against: the check, the
 /// edge of the clock, the arrival of the clock at the related pin with its
 /// clock and source edge, and the transition the check's tables read. Where
-/// the pin is the data pin of a latch and the check is made against its
-/// closing edge, `opening` is the arrival of the opening edge before it,
-/// under the same analysis. Only a delay bound times the check where no
+/// this is a latch setup check, `window` gives the open time and margin
+/// for the same capture. Only a delay bound times the check where no
 /// clock reaches the pin.
 #[derive(Debug, Clone, Copy)]
 struct CaptureEdge<'a, 'lib> {
     check: &'a TimingCheck<'lib>,
     clock_edge: Transition,
     clock: Option<(Arrival, Launch<'a>, Transition)>,
-    opening: Option<(Arrival, Launch<'a>)>,
+    window: Option<LatchWindow>,
     slew: f64,
+}
+
+/// The adjustments that turn the capture time of a path into its required
+/// time besides a path delay bound: the uncertainty of its clock, where it
+/// pays one, then its check or its output delay.
+#[derive(Debug, Clone, Copy)]
+struct Terms {
+    uncertainty: Option<Adjustment>,
+    check: Adjustment,
 }
 
 /// How an arrival at the data pin of a latch crosses the latch's
@@ -2327,8 +2603,6 @@ struct Crossing {
     /// The time of the opening edge in the clock's waveform: the phase of
     /// the path beyond the latch.
     phase: f64,
-    /// The arrival of the closing edge at the enable.
-    closing: Arrival,
 }
 
 /// When a path arrives at its endpoint and when it is required there, with
@@ -2387,6 +2661,11 @@ pub(crate) struct Analyzer<'a, 'lib> {
     constraints: &'a TimingConstraints,
     /// The clock each source port launches.
     launches: Vec<Launch<'a>>,
+    /// The reference at each start port, shared by the sweep and path reports.
+    starts: Vec<Option<Start<'a>>>,
+    /// The launches that an input delay counting from another clock makes at
+    /// a clock's source port, beside the clock's own in `starts`.
+    clock_port_inputs: Vec<Option<Start<'a>>>,
     /// Which clock waveforms and clock-origin data paths each vertex carries.
     clock_uses: Vec<[ClockUses; 2]>,
     /// The net bit each vertex drives, if it is the driver of one.
@@ -2442,6 +2721,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             graph,
             constraints,
             launches: Vec::new(),
+            starts: Vec::new(),
+            clock_port_inputs: Vec::new(),
             clock_uses: Vec::new(),
             driven: Vec::new(),
             caps: Vec::new(),
@@ -2471,9 +2752,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     ) -> Result<Self, StaError> {
         let mut analyzer = Self::new(netlist, graph, constraints, spef, options)?;
         analyzer.check_numbers()?;
-        let starts = analyzer.starts()?;
+        analyzer.starts = analyzer.find_starts()?;
         let endpoints = analyzer.endpoints()?;
-        analyzer.propagate(&starts, &endpoints, Some(source))?;
+        analyzer.propagate(&endpoints, Some(source))?;
         Ok(analyzer)
     }
 
@@ -2548,12 +2829,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
 
     fn propagate(
         &mut self,
-        starts: &[Option<Start<'a>>],
         endpoints: &[Endpoint<'_>],
         source: Option<DataSource>,
     ) -> Result<(), StaError> {
         if !self.launches.is_empty() {
-            self.clock_uses = self.clock_uses(starts, endpoints);
+            self.clock_uses = self.clock_uses(endpoints);
         }
         let mut wire = self.wire()?;
         self.find_driven();
@@ -2586,7 +2866,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             .iter()
             .any(|vertex| vertex.latch.is_some());
         for analysis in ANALYSES {
-            let (arrivals, slews) = self.settled(analysis, starts, source, latched)?;
+            let (arrivals, slews) = self.settled(analysis, source, latched)?;
             self.arrivals.push(arrivals);
             self.physical_slews.push(slews);
         }
@@ -2604,17 +2884,16 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     fn settled(
         &self,
         analysis: Analysis,
-        starts: &[Option<Start<'a>>],
         source: Option<DataSource>,
         latched: bool,
     ) -> Result<(Vec<Arrivals>, Vec<PhysicalSlew>), StaError> {
-        let swept = self.sweep(analysis, starts, source, None)?;
+        let swept = self.sweep(analysis, source, None)?;
         if !latched {
             return Ok(swept);
         }
         let (mut arrivals, _) = swept;
         for _ in 1..self.max_latch_passes.max(1) {
-            let (next, slews) = self.sweep(analysis, starts, source, Some(&arrivals))?;
+            let (next, slews) = self.sweep(analysis, source, Some(&arrivals))?;
             let settled = next.iter().zip(&arrivals).all(|(a, b)| a.same_times(b));
             if settled {
                 return Ok((next, slews));
@@ -2622,7 +2901,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             arrivals = next;
         }
         // Sweep once more to name the latches whose launch still moves.
-        let (next, _) = self.sweep(analysis, starts, source, Some(&arrivals))?;
+        let (next, _) = self.sweep(analysis, source, Some(&arrivals))?;
         let pins = self
             .graph
             .vertices
@@ -2642,9 +2921,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
 
     fn run(&mut self) -> Result<TimingResult, StaError> {
         self.check_numbers()?;
-        let starts = self.starts()?;
+        self.starts = self.find_starts()?;
         let endpoints = self.endpoints()?;
-        self.propagate(&starts, &endpoints, None)?;
+        self.propagate(&endpoints, None)?;
         let mut paths = Vec::new();
         let mut seen = vec![false; self.constraints.exceptions.len()];
         for endpoint in &endpoints {
@@ -3058,6 +3337,29 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             for (index, edge) in clock.waveform.iter().enumerate() {
                 finite(*edge, &format!("edge {index} of clock {name:?}"))?;
             }
+            for analysis in ANALYSES {
+                for edge in EDGES {
+                    for (kind, latency) in [
+                        ("source", clock.latency.source),
+                        ("network", clock.latency.network),
+                    ] {
+                        finite(
+                            latency.get(analysis, edge),
+                            &format!("{analysis} {edge} {kind} latency of clock {name:?}"),
+                        )?;
+                    }
+                }
+                finite(
+                    clock.uncertainty.get(analysis),
+                    &format!("{analysis} uncertainty of clock {name:?}"),
+                )?;
+                for (port, uncertainty) in &clock.port_uncertainty {
+                    finite(
+                        uncertainty.get(analysis),
+                        &format!("{analysis} uncertainty of port {port:?} of clock {name:?}"),
+                    )?;
+                }
+            }
         }
         for (name, input) in &self.constraints.inputs {
             let what = |field: &str| format!("{field} of input port {name:?}");
@@ -3098,9 +3400,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
 
     /// What each vertex launches, at the ports of the clocks and of the input
     /// constraints.
-    fn starts(&mut self) -> Result<Vec<Option<Start<'a>>>, StaError> {
+    fn find_starts(&mut self) -> Result<Vec<Option<Start<'a>>>, StaError> {
         let constraints = self.constraints;
         let mut starts = vec![None; self.graph.vertices.len()];
+        self.clock_port_inputs = vec![None; self.graph.vertices.len()];
         let mut sources = BTreeMap::new();
         for (name, clock) in &constraints.clocks {
             for port in &clock.sources {
@@ -3126,12 +3429,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                         port: port.clone(),
                     });
                 }
-                let time = EDGES_BY_INDEX.map(|edge| {
-                    ANALYSES
-                        .map(|analysis| clock.edge(edge).map(|time| time + input.arrival(analysis)))
-                });
+                // An input delay that names a clock is a data launch of its
+                // own, and leaves the clock's waveform where it is.
+                let input_delay = match input.reference {
+                    InputReference::Clocks { .. } => [0.0; 2],
+                    _ => [input.arrival_min, input.arrival_max],
+                };
                 starts[vertex.0] = Some(Start {
-                    time,
+                    input_delay,
                     slew: [input.transition_rise, input.transition_fall],
                     source: StartSource::Clock(self.launches.len()),
                 });
@@ -3139,6 +3444,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     port: vertex,
                     name,
                     clock,
+                    uncertainty: clock
+                        .port_uncertainty
+                        .get(port)
+                        .copied()
+                        .unwrap_or(clock.uncertainty),
                 });
             }
         }
@@ -3149,22 +3459,19 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             else {
                 return Err(StaError::UnknownInputPort { port: name.clone() });
             };
-            // A clock's source port launches the edges of the clock, at the
-            // transition of its constraint.
-            if starts[vertex.0].is_some() {
-                continue;
-            }
-            starts[vertex.0] = Some(Start {
-                // An input delay counts from the rising edge of its clock,
-                // wherever the waveform puts that edge.
-                time: [(); 2].map(|_| {
-                    ANALYSES.map(|analysis| {
-                        Some(input.arrival(analysis) + self.launch_edge(&input.reference, analysis))
-                    })
-                }),
+            let start = Start {
+                input_delay: [input.arrival_min, input.arrival_max],
                 slew: [input.transition_rise, input.transition_fall],
                 source: StartSource::Input(&input.reference),
-            });
+            };
+            // A clock's source port launches the edges of the clock, at the
+            // transition of its constraint. An input delay there that counts
+            // from a clock launches data beside them.
+            if starts[vertex.0].is_none() {
+                starts[vertex.0] = Some(start);
+            } else if matches!(input.reference, InputReference::Clocks { .. }) {
+                self.clock_port_inputs[vertex.0] = Some(start);
+            }
         }
         if self.has_delay_bounds {
             for (v, vertex) in self.graph.vertices.iter().enumerate() {
@@ -3172,7 +3479,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     && vertex.direction != Direction::Output
                 {
                     starts[v].get_or_insert(Start {
-                        time: [[Some(0.0); 2]; 2],
+                        input_delay: [0.0; 2],
                         slew: [0.0; 2],
                         source: StartSource::Input(&InputReference::PathDelayOnly),
                     });
@@ -3182,15 +3489,29 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         Ok(starts)
     }
 
-    /// The time in ps of the rising edge of the clock an input's reference
-    /// names under `analysis`: where its input delay counts from, and zero
-    /// without a named clock.
-    fn launch_edge(&self, reference: &InputReference, analysis: Analysis) -> f64 {
-        reference
-            .launch_clock(analysis)
-            .and_then(|name| self.constraints.clocks.get(name))
-            .and_then(|clock| clock.edge(Transition::Rise))
-            .unwrap_or(0.0)
+    fn start_reference(
+        &self,
+        start: Start<'_>,
+        analysis: Analysis,
+        edge: Transition,
+    ) -> Option<PathReference> {
+        let input_delay = start.input_delay[analysis.index()];
+        match start.source {
+            StartSource::Clock(launch) => {
+                let clock = self.launches[launch].clock;
+                Some(PathReference {
+                    edge: clock.edge(edge)?,
+                    latency: clock.source_latency(analysis, edge),
+                    input_delay,
+                })
+            }
+            StartSource::Input(reference) => {
+                let clock = reference
+                    .launch_clock(analysis)
+                    .and_then(|name| self.constraints.clocks.get(name));
+                Some(PathReference::io(clock, analysis, input_delay))
+            }
+        }
     }
 
     /// The endpoints by name: the constrained output ports, and the pins
@@ -3366,7 +3687,6 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     fn sweep(
         &self,
         analysis: Analysis,
-        starts: &[Option<Start<'a>>],
         selected_source: Option<DataSource>,
         previous: Option<&[Arrivals]>,
     ) -> Result<(Vec<Arrivals>, Vec<PhysicalSlew>), StaError> {
@@ -3376,18 +3696,26 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         // constraint and floating pins start with zero slew.
         for (v, vertex) in self.graph.vertices.iter().enumerate() {
             if delay_root(vertex) {
-                physical[v] = starts[v].map_or([0.0; 2], |s| s.slew).map(Some);
+                physical[v] = self.starts[v].map_or([0.0; 2], |s| s.slew).map(Some);
             }
         }
         let bounds = self.has_delay_bounds;
-        for (v, start) in starts.iter().enumerate() {
+        let inputs_at_clock_ports = self.clock_port_inputs.iter().enumerate();
+        for (v, start) in self.starts.iter().enumerate().chain(inputs_at_clock_ports) {
             let Some(start) = start else { continue };
             let v = VertexId(v);
+            // A delay that counts from the clock defined on the port adds no
+            // launch to the clock's own.
+            let own_clock = self.starts[v.0].and_then(|at| match at.source {
+                StartSource::Clock(launch) => Some(self.launches[launch].name),
+                StartSource::Input(_) => None,
+            });
             let terminal = self.graph.vertices[v.0].terminal;
             for edge in EDGES_BY_INDEX {
-                let Some(time) = start.time[edge.index()][analysis.index()] else {
+                let Some(reference) = self.start_reference(*start, analysis, edge) else {
                     continue;
                 };
+                let time = reference.time();
                 let slew = start.slew[edge.index()];
                 // A clock source and an input port each launch a path that
                 // starts at the port. What the clock network matched stops
@@ -3403,6 +3731,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                             time,
                             slew,
                             via: None,
+                            network: 0.0,
                         },
                     )
                 };
@@ -3429,6 +3758,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     }
                     StartSource::Input(reference) => {
                         let clock = reference.launch_clock(analysis);
+                        if clock.is_some() && clock == own_clock {
+                            continue;
+                        }
                         let origin = Origin::input(terminal, clock, edge);
                         let phase = clock
                             .and_then(|name| self.constraints.clocks.get(name))
@@ -3501,13 +3833,16 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                                     crossing.rebase,
                                 ),
                                 None => {
-                                    let (delay, slew) = self.edge_timing(e, &source, to)?;
+                                    let (delay, slew) =
+                                        self.edge_timing(e, &source, to, analysis)?;
                                     (delay, slew, delay, 0.0)
                                 }
                             };
+                            let latency = self.network_latency(e, &source, analysis);
                             candidates.push((
                                 to,
                                 Arrival {
+                                    network: source.network + latency,
                                     tag,
                                     time: source.time + delay,
                                     slew,
@@ -3515,6 +3850,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                                         edge: e,
                                         from,
                                         delay: waited,
+                                        latency,
                                         rebase,
                                         tag: source.tag,
                                     }),
@@ -3544,6 +3880,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                         time: 0.0,
                         slew: 0.0,
                         via: None,
+                        network: 0.0,
                     };
                     candidates.extend(EDGES.map(|edge| (edge, start)));
                 }
@@ -3551,6 +3888,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 for (_, candidate) in &mut candidates {
                     candidate.time = 0.0;
                     candidate.via = None;
+                    candidate.network = 0.0;
                     candidate.tag = tag;
                 }
             }
@@ -3804,23 +4142,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             return Ok(None);
         };
         let at_enable = &arrivals[latch.enable.0];
-        let Some(opening) = worst_arrival(
-            at_enable
-                .on_edge(latch.opens)
-                .filter(|arrival| arrival.tag.is_clock_network()),
-            analysis,
-        ) else {
+        let Some((launch, opening)) = at_enable.opening_clock(latch.opens, analysis) else {
             return Ok(None);
         };
-        let Some((launch, _)) = opening.tag.clock() else {
-            return Ok(None);
-        };
-        let Some(closing) = worst_arrival(
-            at_enable
-                .on_edge(latch.opens.opposite())
-                .filter(|arrival| arrival.tag.clock().is_some_and(|(at, _)| at == launch)),
-            analysis,
-        ) else {
+        let Some(closing) = at_enable.clock_from(launch, latch.opens.opposite(), analysis) else {
             return Ok(None);
         };
         let period = self.launches[launch].clock.period;
@@ -3839,28 +4164,28 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             waited: launch_at + delay - source.time,
             rebase,
             phase: self.phase(opening.tag).unwrap_or_default(),
-            closing,
         }))
     }
 
-    /// What the data arriving at the data pin of a latch at `arrival` borrows
-    /// from it under `Max`, and the latch's open time in ps: the time the
-    /// data came after the opening edge before the closing edge `capture`,
-    /// the one a setup check captures on, and the time from that opening
-    /// edge to this closing one. The data borrows nothing where it arrived
-    /// before the opening edge and waited for it, and more than the latch
-    /// can lend where it arrived after the closing edge: the setup check
-    /// there fails.
-    fn borrow(
+    /// The opening edge paired with this setup capture must belong to the
+    /// same clock, under the same (early) sweep as its closing edge.
+    fn latch_window(
         &self,
-        arrival: f64,
-        capture: f64,
-        opening: &Arrival,
-        closing: &Arrival,
-    ) -> (f64, f64) {
-        let period = self.period_of(closing.tag);
-        let width = (closing.time - opening.time).rem_euclid(period);
-        ((arrival - (capture - width)).max(0.0), width)
+        latch: LatchPins,
+        launch: usize,
+        closing: Arrival,
+    ) -> Option<LatchWindow> {
+        let capture = Analysis::Min;
+        let opening = self.arrivals[capture.index()][latch.enable.0].clock_from(
+            launch,
+            latch.opens,
+            capture,
+        )?;
+        let clock = self.launches[launch];
+        Some(LatchWindow {
+            width: (closing.time - opening.time).rem_euclid(clock.clock.period),
+            uncertainty: clock.uncertainty.setup,
+        })
     }
 
     /// The closing edge a setup check at a latch captures on, in the frame of
@@ -3873,42 +4198,15 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         closing.time + if later { 0.0 } else { period }
     }
 
-    /// The arrival of the `edge` of the clock at the enable of `latch`
-    /// under `analysis`, from the clock whose waveform `launch_of` carries.
-    fn latch_clock(
-        &self,
-        latch: LatchPins,
-        edge: Transition,
-        launch_of: ArrivalTag,
-        analysis: Analysis,
-    ) -> Result<Arrival, StaError> {
-        let launch = launch_of.clock().map(|(launch, _)| launch);
-        worst_arrival(
-            self.arrivals[analysis.index()][latch.enable.0]
-                .on_edge(edge)
-                .filter(|arrival| arrival.tag.is_clock_network())
-                .filter(|arrival| arrival.tag.clock().map(|(at, _)| at) == launch),
-            analysis,
-        )
-        .ok_or_else(|| StaError::NoCaptureClock {
-            pin: self
-                .netlist
-                .report_name(self.graph.vertices[latch.data.0].terminal),
-            clock_pin: self
-                .netlist
-                .report_name(self.graph.vertices[latch.enable.0].terminal),
-        })
-    }
-
     fn period_of(&self, tag: ArrivalTag) -> f64 {
         tag.clock()
             .map_or(0.0, |(launch, _)| self.launches[launch].clock.period)
     }
 
     /// What the path `data` borrows from each latch it goes through, in the
-    /// order a signal travels them, under `analysis`: the crossing the sweep
-    /// made at each, and for its limit the setup time the cell states at the
-    /// data pin, zero where it states none against the closing edge.
+    /// order a signal travels them. The data sweep selects the clock that
+    /// opened each latch. Its setup capture in the opposite sweep limits
+    /// the time the latch can lend, just as at a latch endpoint.
     fn crossed_borrows(
         &self,
         analysis: Analysis,
@@ -3918,7 +4216,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         if analysis != Analysis::Max {
             return Ok(borrows);
         }
-        for &(v, to, arrival) in data {
+        for &(v, _, arrival) in data {
             let Some(via) = arrival.via else {
                 continue;
             };
@@ -3933,59 +4231,61 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             else {
                 continue;
             };
-            let Some(crossing) = self.latch_crossing(
-                via.edge,
-                &source,
-                to,
-                analysis,
-                &self.arrivals[analysis.index()],
-            )?
+            let enable = latch.enable.0;
+            let Some((launch, _)) =
+                self.arrivals[analysis.index()][enable].opening_clock(latch.opens, analysis)
             else {
                 continue;
             };
-            let opening = self.latch_clock(latch, latch.opens, crossing.closing.tag, analysis)?;
-            let (borrowed, width) = self.borrow(
-                source.time,
-                self.latch_capture(&crossing.closing, self.phase(source.tag)),
-                &opening,
-                &crossing.closing,
-            );
-            let setup =
-                self.setup_time(latch.data, via.from, &crossing.closing, &source, analysis)?;
+            let capture = analysis.opposite();
+            let Some(closing) = self.arrivals[capture.index()][enable].clock_from(
+                launch,
+                latch.opens.opposite(),
+                capture,
+            ) else {
+                continue;
+            };
+            let Some(window) = self.latch_window(latch, launch, closing) else {
+                continue;
+            };
+            let setup = self.setup_time(latch, via.from, &closing, &source)?;
+            let capture_time = self.latch_capture(&closing, self.phase(source.tag));
+            let (borrowed, limit) = window.borrow(source.time, capture_time, setup);
             borrows.push(LatchBorrow {
                 pin: self
                     .netlist
                     .report_name(self.graph.vertices[latch.data.0].terminal),
                 borrowed,
-                limit: width - setup,
+                limit,
             });
         }
         Ok(borrows)
     }
 
-    /// The setup time the cell states at the data pin `data` of a latch
+    /// The setup time the cell states at the data pin of `latch`
     /// against the closing edge of its enable, for the data edge `edge` and
     /// the slews of the data and of the closing edge; zero where the cell
     /// states no such check.
     fn setup_time(
         &self,
-        data: VertexId,
+        latch: LatchPins,
         edge: Transition,
         closing: &Arrival,
         source: &Arrival,
-        analysis: Analysis,
     ) -> Result<f64, StaError> {
-        let Some(latch) = self.graph.vertices[data.0].latch else {
-            return Ok(0.0);
-        };
-        let Some(check) = self.graph.vertices[data.0].checks.iter().find(|check| {
-            timed_under(check.timing_type, analysis)
-                && clock_edge_of(check.timing_type) == latch.opens.opposite()
-        }) else {
+        let Some(check) = self.graph.vertices[latch.data.0]
+            .checks
+            .iter()
+            .find(|check| {
+                check.related == latch.enable
+                    && timed_under(check.timing_type, Analysis::Max)
+                    && clock_edge_of(check.timing_type) == latch.opens.opposite()
+            })
+        else {
             return Ok(0.0);
         };
         Ok(self
-            .constraint(data, check, edge, closing.slew, source.slew)?
+            .constraint(latch.data, check, edge, closing.slew, source.slew)?
             .unwrap_or(0.0))
     }
 
@@ -3996,17 +4296,48 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     }
 
     /// The delay and outgoing slew of a transition admitted by `crossed`.
-    /// Both timing passes use the same input slew and electrical model.
+    /// Both timing passes use the same input slew and electrical model. An
+    /// ideal clock crosses its network without delay, except where it first
+    /// reaches the clock pin of a register: that hop carries the network
+    /// latency the clock states in place of the delay of its network
+    /// ([`Analyzer::network_latency`]).
     fn edge_timing(
         &self,
         e: EdgeId,
         source: &Arrival,
         to: Transition,
+        analysis: Analysis,
     ) -> Result<(f64, f64), StaError> {
-        if self.ideal_edge(source.tag, &self.graph.edges[e.0]) {
-            return Ok((0.0, source.slew));
+        let edge = &self.graph.edges[e.0];
+        if self.ideal_edge(source.tag, edge) {
+            return Ok((self.network_latency(e, source, analysis), source.slew));
         }
         self.physical_timing(e, source.slew, to)
+    }
+
+    /// The ideal network latency the waveform `source` pays on the edge `e`:
+    /// the clock's, on the first hop into a checked clock pin, and zero on
+    /// every other. A gate that checks its enable against its clock input
+    /// and passes the clock on pays it there, not again at the flip-flop
+    /// behind it.
+    fn network_latency(&self, e: EdgeId, source: &Arrival, analysis: Analysis) -> f64 {
+        let edge = &self.graph.edges[e.0];
+        match source.tag {
+            ArrivalTag::Clock {
+                launch,
+                source_edge,
+            } if self.ideal_edge(source.tag, edge)
+                && self.graph.vertices[edge.to.0].clock
+                && source.network == 0.0 =>
+            {
+                self.launches[launch]
+                    .clock
+                    .latency
+                    .network
+                    .get(analysis, source_edge)
+            }
+            _ => 0.0,
+        }
     }
 
     /// The delay and outgoing slew of the edge `e` for the input slew `slew`.
@@ -4289,13 +4620,20 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let terminal = self.graph.vertices[endpoint.vertex.0].terminal;
         let clock = output.map(|(constraint, clock)| (constraint.clock.as_str(), clock));
         let capture_clock = clock.map(|(name, _)| Capture::new(name, Transition::Rise));
-        // An output is captured at the rising edge of its clock, where the
-        // waveform puts it.
-        let rise = clock.and_then(|(_, clock)| clock.edge(Transition::Rise));
         let output_delay = output.map_or(0.0, |(constraint, _)| match analysis {
             Analysis::Min => constraint.delay_min,
             Analysis::Max => constraint.delay_max,
         });
+        // The reference of the output is the rising edge of its clock as the
+        // clock reaches it, read under the opposite analysis as any capture
+        // is. The clock's own uncertainty applies; one stated on its source
+        // port is for the checks it captures.
+        let reference = clock.map(|(_, clock)| clock);
+        let capture = reference.map(|clock| {
+            let reference = PathReference::io(Some(clock), analysis.opposite(), 0.0);
+            (reference.time(), reference.edge)
+        });
+        let uncertainty = reference.and_then(|clock| clock.uncertainty.adjustment(analysis));
         for &(tag, slots) in &self.arrivals[analysis.index()][endpoint.vertex.0].states {
             for edge in EDGES {
                 let Some(arrival) = slots[edge.index()] else {
@@ -4306,13 +4644,22 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 else {
                     continue;
                 };
+                // A path delay bound at a port is the requirement itself:
+                // no latency of the output's reference moves it.
+                let capture = match requirement {
+                    Requirement::Delay(_) => capture.map(|(_, phase)| (phase, phase)),
+                    Requirement::CycleOffset(_) => capture,
+                };
                 let times = self.times(
                     analysis,
                     arrival,
-                    rise.map(|time| (time, time)),
+                    capture,
                     clock.map(|(name, clock)| (name, clock.period)),
                     requirement,
-                    Adjustment::OutputDelay(output_delay),
+                    Terms {
+                        uncertainty,
+                        check: Adjustment::OutputDelay(output_delay),
+                    },
                 );
                 visit(tag, edge, arrival, times);
             }
@@ -4458,25 +4805,19 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     // The data pin of a latch captures on its closing edge;
                     // the opening edge before it says how late the data
                     // came, and how late it may come.
-                    let latch = self.graph.vertices[v.0]
+                    let window = self.graph.vertices[v.0]
                         .latch
-                        .filter(|latch| clock_edge == latch.opens.opposite());
-                    let opening = latch.and_then(|latch| {
-                        let opening = worst_arrival(
-                            capture[latch.enable.0]
-                                .on_edge(latch.opens)
-                                .filter(|arrival| {
-                                    arrival.tag.clock().is_some_and(|(at, _)| at == launch)
-                                }),
-                            analysis.opposite(),
-                        )?;
-                        Some((opening, self.launches[launch]))
-                    });
+                        .filter(|latch| {
+                            analysis == Analysis::Max
+                                && check.related == latch.enable
+                                && clock_edge == latch.opens.opposite()
+                        })
+                        .and_then(|latch| self.latch_window(latch, launch, clock));
                     captures.push(CaptureEdge {
                         check,
                         clock_edge,
                         clock: Some((clock, self.launches[launch], source_edge)),
-                        opening,
+                        window,
                         slew: clock.slew,
                     });
                 }
@@ -4492,7 +4833,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     check,
                     clock_edge,
                     clock: None,
-                    opening: None,
+                    window: None,
                     slew,
                 });
             }
@@ -4539,23 +4880,28 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     let clock = capture
                         .clock
                         .map(|(_, launch, _)| (launch.name, launch.clock.period));
+                    // The capturing clock pays its uncertainty, or the one
+                    // stated on its source port.
+                    let uncertainty = capture
+                        .clock
+                        .and_then(|(_, launch, _)| launch.uncertainty.adjustment(analysis));
+                    let capture_time = capture
+                        .clock
+                        .map(|(at, _, _)| (at.time, self.phase(at.tag).unwrap_or_default()));
                     let mut times = self.times(
                         analysis,
                         data,
-                        capture
-                            .clock
-                            .map(|(at, _, _)| (at.time, self.phase(at.tag).unwrap_or_default())),
+                        capture_time,
                         clock,
                         requirement,
-                        check_adjustment(capture.check.timing_type, value),
+                        Terms {
+                            uncertainty,
+                            check: check_adjustment(capture.check.timing_type, value),
+                        },
                     );
-                    if analysis == Analysis::Max {
-                        times.borrow = capture.opening.and_then(|(opening, _)| {
-                            let (borrowed, width) =
-                                self.borrow(data.time, times.capture, &opening, &capture.clock?.0);
-                            Some((borrowed, width - value))
-                        });
-                    }
+                    times.borrow = capture
+                        .window
+                        .map(|window| window.borrow(data.time, times.capture, value));
                     visit(tag, edge, data, capture, times);
                 }
             }
@@ -4564,12 +4910,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     }
 
     /// When the path that reaches its endpoint with the arrival `data`
-    /// arrives and is required there under `analysis`: against `capture`,
-    /// the time of its capture clock edge in the cycle it is stated in and
-    /// the time of that edge in the clock's waveform, when it has one, the
-    /// clock's name and period, its [`Requirement`] and the [`Adjustment`] of
-    /// its check or output. The pins of the path are reported with the shifts
-    /// that put them on the cycle of its capture edge.
+    /// arrives and is required there under `analysis`: against the time and
+    /// the waveform phase of its capture, when it has one, the clock's name
+    /// and period, its [`Requirement`] and its [`Terms`]. The pins of the
+    /// path are reported with the shifts that put them on the cycle of its
+    /// capture edge.
     fn times(
         &self,
         analysis: Analysis,
@@ -4577,12 +4922,13 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         capture: Option<(f64, f64)>,
         clock: Option<(&str, f64)>,
         requirement: Requirement,
-        adjustment: Adjustment,
+        Terms { uncertainty, check }: Terms,
     ) -> Times {
         let (clock_time, capture_phase) = capture.unwrap_or_default();
         let period = clock.map_or(0.0, |(_, period)| period);
         let launch_phase = self.phase(data.tag);
-        let (data_shift, capture, capture_shift, adjustments) = match requirement {
+        let mut adjustments = Vec::new();
+        let (data_shift, capture, capture_shift) = match requirement {
             Requirement::CycleOffset(offset) => {
                 // Setup uses the first capture edge after launch. Hold checks
                 // the preceding capture against the next launch that could
@@ -4594,23 +4940,26 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     _ => (0.0, 0),
                 };
                 let shift = (capture_cycle + offset) as f64 * period;
-                (data_shift, clock_time + shift, shift, vec![adjustment])
+                (data_shift, clock_time + shift, shift)
             }
             Requirement::Delay(bound) => {
                 // Remove waveform phase on both sides, keeping latency.
                 // The expanded capture trace starts at the bound.
-                let delay = match analysis {
+                adjustments.push(match analysis {
                     Analysis::Max => Adjustment::MaxDelay(bound),
                     Analysis::Min => Adjustment::MinDelay(bound),
-                };
+                });
                 (
                     -launch_phase.unwrap_or_default(),
                     clock_time - capture_phase,
                     bound - capture_phase,
-                    vec![delay, adjustment],
                 )
             }
         };
+        // The bound of a path, then the uncertainty of its clock, then its
+        // check: the order a timing report states them in.
+        adjustments.extend(uncertainty);
+        adjustments.push(check);
         let arrival = data.time + data_shift;
         let required = capture
             + adjustments
@@ -4744,7 +5093,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                             };
                             let delay = match crossing {
                                 Some(crossing) => crossing.delay,
-                                None => self.edge_timing(g, &source, to)?.0,
+                                None => self.edge_timing(g, &source, to, analysis)?.0,
                             };
                             *slot = Some(tighten(analysis, *slot, required_w - delay));
                         }
@@ -4877,9 +5226,6 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         times: Times,
         borrows: Vec<LatchBorrow>,
     ) -> Option<Path> {
-        if data.is_empty() {
-            return None;
-        }
         // Behind a latch the path was timed from an earlier cycle than the
         // one it is reported on: each pin before a latch moves by the whole
         // periods the latch made the path start earlier.
@@ -4896,6 +5242,31 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             .into_iter()
             .rev()
             .collect();
+        let at_port = |&(v, edge, arrival): &(VertexId, Transition, Arrival), analysis, shift| {
+            // At a clock's source port the arrival says which launch it is.
+            let input = self.clock_port_inputs[v.0].filter(|_| {
+                matches!(arrival.tag, ArrivalTag::Data { origin, .. } if origin != DataOrigin::ClockPort)
+            });
+            self.start_reference(input.or(self.starts[v.0])?, analysis, edge)
+                .map(|r| r.shifted(shift))
+        };
+        let launch_reference = at_port(data.first()?, analysis, times.data_shift - later);
+        let capture_reference = match capture.first() {
+            Some(root) => at_port(root, analysis.opposite(), times.capture_shift),
+            None => clock
+                .and_then(|name| self.constraints.clocks.get(name))
+                .map(|clock| {
+                    let mut reference = PathReference::io(Some(clock), analysis.opposite(), 0.0);
+                    // As in the required time of a bounded output.
+                    if matches!(
+                        times.adjustments.first(),
+                        Some(Adjustment::MaxDelay(_) | Adjustment::MinDelay(_))
+                    ) {
+                        reference.latency = 0.0;
+                    }
+                    reference.shifted(times.capture_shift)
+                }),
+        };
         Some(Path {
             analysis,
             startpoint: self.startpoint(&data),
@@ -4906,6 +5277,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             slack: analysis.slack(times.arrival, times.required),
             capture: times.capture,
             adjustments: times.adjustments,
+            launch_reference,
+            capture_reference,
             points,
             capture_points: capture
                 .iter()
@@ -4924,6 +5297,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             transition: edge,
             arrival: arrival.time + shift,
             delay: arrival.via.map_or(0.0, |via| via.delay),
+            clock_latency: arrival.via.map_or(0.0, |via| via.latency),
             slew: arrival.slew,
             cap: net.map(|net| self.caps[net.0]),
             fanout: net.map(|net| self.fanout[net.0]),
@@ -5190,6 +5564,7 @@ mod tests {
                     waveform: vec![0.0, 50.0],
                     propagation: ClockPropagation::Ideal,
                     sources: Vec::new(),
+                    ..Default::default()
                 },
             )]
             .into(),
@@ -5423,6 +5798,7 @@ mod tests {
                     waveform: vec![0.0, 50.0],
                     propagation,
                     sources: vec!["clk".to_owned()],
+                    ..Default::default()
                 },
             )]
             .into(),
@@ -5927,6 +6303,18 @@ mod tests {
         near(min.required, 9.0);
         near(max.arrival, 44.0);
         near(max.required, 105.0);
+
+        // Latency shifts both I/O references without changing their cycles.
+        vclk(&mut constraints).latency.source.max.rise = 3.0;
+        let shifted = analyze(&netlist, &constraints)?;
+        let setup = path(&shifted, "b", Analysis::Max);
+        near(setup.arrival, 44.0 + 3.0);
+        near(setup.required, 105.0);
+        near(setup.launch_reference.unwrap().edge, 10.0);
+        near(setup.capture_reference.unwrap().edge, 110.0);
+        let hold = path(&shifted, "b", Analysis::Min);
+        near(hold.arrival, 38.0);
+        near(hold.required, 9.0 + 3.0);
         Ok(())
     }
 
@@ -6950,6 +7338,65 @@ mod tests {
     }
 
     #[test]
+    fn nonfinite_clock_margins_and_latencies_are_refused_before_timing() -> R<()> {
+        let cells = flipflop("DFF", "rising_edge", "setup_rising", "hold_rising", "s");
+        let library = library_with(CONSTRAINT_TEMPLATES, &cells)?;
+        let netlist = design(ONE_FLOP, &library)?;
+        let refused = |field: fn(&mut Clock) -> &mut f64, value, what: &str| {
+            let mut constraints = sequential(ClockPropagation::Propagated);
+            let clock = constraints.clocks.get_mut("clk").unwrap();
+            *field(clock) = value;
+            assert_eq!(
+                analyze(&netlist, &constraints).unwrap_err(),
+                StaError::NonFinite {
+                    what: what.to_owned()
+                },
+            );
+        };
+        refused(
+            |c| &mut c.uncertainty.setup,
+            f64::NAN,
+            "max uncertainty of clock \"clk\"",
+        );
+        refused(
+            |c| &mut c.uncertainty.hold,
+            f64::NEG_INFINITY,
+            "min uncertainty of clock \"clk\"",
+        );
+        refused(
+            |c| &mut c.latency.source.min.fall,
+            f64::INFINITY,
+            "min fall source latency of clock \"clk\"",
+        );
+        // Even an ideal-network constraint superseded by propagation is validated.
+        refused(
+            |c| &mut c.latency.network.max.rise,
+            f64::NAN,
+            "max rise network latency of clock \"clk\"",
+        );
+        refused(
+            |c| &mut c.port_uncertainty.entry("clk".into()).or_default().setup,
+            f64::INFINITY,
+            "max uncertainty of port \"clk\" of clock \"clk\"",
+        );
+        refused(
+            |c| &mut c.port_uncertainty.entry("clk".into()).or_default().hold,
+            f64::NAN,
+            "min uncertainty of port \"clk\" of clock \"clk\"",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn default_clock_has_the_virtual_clock_waveform() {
+        let clock = Clock::default();
+        assert_eq!(clock.period, 100.0);
+        assert_eq!(clock.waveform, [0.0, 50.0]);
+        assert!(clock.sources.is_empty());
+        assert_eq!(clock.propagation, ClockPropagation::Ideal);
+    }
+
+    #[test]
     fn a_clock_without_edges_and_a_number_that_is_not_finite_are_refused() -> R<()> {
         let library = library(&inverter())?;
         let src =
@@ -7474,6 +7921,96 @@ mod tests {
         adjusted(hold, Adjustment::Hold(0.0), 5.0);
         check_pin_slacks(&timing, hold, "din");
         check_pin_slacks(&timing, setup, "din");
+        Ok(())
+    }
+
+    /// The latency qualifies the edge of the clock's source: a falling-edge
+    /// register pays the falling latency, an ideal network latency at its
+    /// clock pin, and a propagated clock times its network in its place.
+    #[test]
+    fn a_falling_edge_register_pays_the_falling_source_latency() -> R<()> {
+        let cells = flipflop("DFF", "falling_edge", "setup_falling", "hold_falling", "s");
+        let library = library_with(CONSTRAINT_TEMPLATES, &cells)?;
+        let netlist = design(ONE_FLOP, &library)?;
+        let latency = |propagation, latency: ClockLatency| {
+            let mut constraints = sequential(propagation);
+            constraints.clocks.get_mut("clk").unwrap().latency = latency;
+            analyze(&netlist, &constraints)
+        };
+        let source = |rise, fall| Latency {
+            min: RiseFall { rise, fall },
+            max: RiseFall { rise, fall },
+        };
+        let both = Latency {
+            min: RiseFall {
+                rise: 2.0,
+                fall: 2.0,
+            },
+            max: RiseFall {
+                rise: 2.0,
+                fall: 2.0,
+            },
+        };
+
+        // 7 ps on the rising edge and 3 ps on the falling one: the register
+        // triggers on the falling edge at 50 ps, which moves to 53 ps, and
+        // the data launched there moves with it. The output delay counts
+        // from the rising edge, which moves to 107 ps.
+        let timing = latency(
+            ClockPropagation::Ideal,
+            ClockLatency {
+                source: source(7.0, 3.0),
+                network: Latency::default(),
+            },
+        )?;
+        let to_output = path(&timing, "dout", Analysis::Max);
+        check(to_output, 81.0, 107.0 - 5.0, 21.0);
+        assert_eq!(to_output.points[0].arrival, 53.0);
+        // The input delay counts from the rising edge too: din arrives at
+        // 7 + 10 ps, and the capture at 53 ps needs 12.5 ps of setup.
+        let setup = path(&timing, "ff1/D", Analysis::Max);
+        check(setup, 17.0, 40.5, 23.5);
+        assert_eq!(capture(setup), [("clk", 53.0), ("ff1/CK", 53.0)]);
+        let hold = path(&timing, "ff1/D", Analysis::Min);
+        check(hold, 117.0, 58.0, 59.0);
+
+        // An ideal network latency is paid at the clock pin, and by the
+        // input delay that counts from the clock.
+        let timing = latency(
+            ClockPropagation::Ideal,
+            ClockLatency {
+                source: Latency::default(),
+                network: both,
+            },
+        )?;
+        let setup = path(&timing, "ff1/D", Analysis::Max);
+        check(setup, 12.0, 52.0 - 12.5, 27.5);
+        assert_eq!(capture(setup), [("clk", 50.0), ("ff1/CK", 52.0)]);
+        assert_eq!(setup.capture_points[1].delay, 2.0);
+        // Under propagation the network is timed, and a register on the
+        // clock port alone sees no latency: the network latency is dropped.
+        let timing = latency(
+            ClockPropagation::Propagated,
+            ClockLatency {
+                source: Latency::default(),
+                network: both,
+            },
+        )?;
+        let setup = path(&timing, "ff1/D", Analysis::Max);
+        check(setup, 10.0, 37.5, 27.5);
+        assert_eq!(capture(setup), [("clk", 50.0), ("ff1/CK", 50.0)]);
+        // The source latency is kept under propagation.
+        let timing = latency(
+            ClockPropagation::Propagated,
+            ClockLatency {
+                source: source(7.0, 3.0),
+                network: both,
+            },
+        )?;
+        assert_eq!(
+            capture(path(&timing, "ff1/D", Analysis::Max)),
+            [("clk", 53.0), ("ff1/CK", 53.0)]
+        );
         Ok(())
     }
 
@@ -9046,6 +9583,7 @@ mod tests {
             waveform: waveform.to_vec(),
             propagation: ClockPropagation::Ideal,
             sources: vec![source.to_owned()],
+            ..Default::default()
         };
         let port = |arrival: f64, reference: InputReference| InputConstraint {
             arrival_min: arrival,

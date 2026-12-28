@@ -422,6 +422,11 @@ function renderEndpoints(resp) {
   });
 }
 
+// Ideal clock latency is neither a wire nor a cell delay.
+function latencyNote(st) {
+  return st.clock_latency_ps ? ` <small>ideal latency +${fmtPs(st.clock_latency_ps)}</small>` : "";
+}
+
 function renderPathTables(resp) {
   const path = resp.paths[state.selectedPathIndex];
   dom.stagesTbody.innerHTML = "";
@@ -467,7 +472,7 @@ function renderPathTables(resp) {
     const cellStyle = st.cell_delay_ps > 0 ? ' style="color:var(--fog-200)"' : ' style="color:var(--fog-400)"';
 
     tr.innerHTML = [
-      `<td title="net: ${st.net_name ? escapeHtml(st.net_name) : "--"}"><strong>${escapeHtml(st.pin)}</strong></td>`,
+      `<td title="net: ${st.net_name ? escapeHtml(st.net_name) : "--"}"><strong>${escapeHtml(st.pin)}</strong>${latencyNote(st)}</td>`,
       `<td style="color:var(--fog-400)">${escapeHtml(st.cell_type)}</td>`,
       `<td><span class="role-badge ${roleCls}">${roleLabel}</span></td>`,
       `<td class="${edgeCls}">${edgeGlyph}</td>`,
@@ -492,7 +497,7 @@ function renderPathTables(resp) {
       const wireStr = st.wire_delay_ps > 0 ? `+${fmtPs(st.wire_delay_ps)}` : "0.00";
       const cellStr = st.cell_delay_ps > 0 ? `+${fmtPs(st.cell_delay_ps)}` : "0.00";
       tr.innerHTML = [
-        `<td><strong>${escapeHtml(st.pin)}</strong></td>`,
+        `<td><strong>${escapeHtml(st.pin)}</strong>${latencyNote(st)}</td>`,
         `<td style="color:var(--fog-400)">${escapeHtml(st.cell_type)}</td>`,
         `<td><span class="role-badge role-clk">CAPT</span></td>`,
         `<td class="${edgeCls}">${edgeGlyph}</td>`,

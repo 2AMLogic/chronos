@@ -236,6 +236,8 @@ struct EnrichedStage {
     net_name: Option<String>,
     wire_delay_ps: f64,
     cell_delay_ps: f64,
+    /// Ideal clock network latency: neither a wire nor a cell delays it.
+    clock_latency_ps: f64,
     slew_ps: f64,
     cap_ff: Option<f64>,
     fanout: Option<u32>,
@@ -291,15 +293,15 @@ fn enrich_points(
                 if let Some(eid) = find_edge_between(graph, u, v) {
                     match graph.edges[eid].kind {
                         EdgeKind::Net(nid) => {
-                            wire_delay_ps = pt.delay;
+                            wire_delay_ps = pt.delay - pt.clock_latency;
                             net_name = Some(netlist.nets[nid.0].name.clone());
                         }
                         EdgeKind::Arc { .. } => {
-                            cell_delay_ps = pt.delay;
+                            cell_delay_ps = pt.delay - pt.clock_latency;
                         }
                     }
                 } else {
-                    cell_delay_ps = pt.delay;
+                    cell_delay_ps = pt.delay - pt.clock_latency;
                 }
             }
         } else if let Some(v) = vid {
@@ -339,6 +341,7 @@ fn enrich_points(
             net_name,
             wire_delay_ps,
             cell_delay_ps,
+            clock_latency_ps: pt.clock_latency,
             slew_ps: pt.slew,
             cap_ff: pt.cap,
             fanout: pt.fanout,
@@ -535,7 +538,7 @@ fn format_response(
                         if let Some(eid) = find_edge_between(graph, prev_vid, vid) {
                             min_opt(&mut e_worst_slack[eid], p.slack);
                             if p.analysis == Analysis::Max || e_delay_max[eid].is_none() {
-                                max_opt(&mut e_delay_max[eid], pt.delay);
+                                max_opt(&mut e_delay_max[eid], pt.delay - pt.clock_latency);
                             }
                             if is_crit {
                                 e_on_crit[eid] = true;
@@ -554,7 +557,7 @@ fn format_response(
                     if let Some(&prev_vid) = vertex_by_pin.get(&p.capture_points[i - 1].pin) {
                         if let Some(eid) = find_edge_between(graph, prev_vid, vid) {
                             if e_delay_max[eid].is_none() {
-                                max_opt(&mut e_delay_max[eid], pt.delay);
+                                max_opt(&mut e_delay_max[eid], pt.delay - pt.clock_latency);
                             }
                             if is_crit {
                                 e_on_capt[eid] = true;
@@ -735,9 +738,24 @@ fn format_response(
         j.field_f64("arrival_ps", p.arrival);
         j.field_f64("required_ps", p.required);
         j.field_f64("capture_ps", p.capture);
+        for (key, reference) in [
+            ("launch_reference", p.launch_reference),
+            ("capture_reference", p.capture_reference),
+        ] {
+            if let Some(reference) = reference {
+                j.key(key);
+                j.begin_obj();
+                j.field_f64("edge_ps", reference.edge);
+                j.field_f64("latency_ps", reference.latency);
+                j.field_f64("input_delay_ps", reference.input_delay);
+                j.end_obj();
+            }
+        }
         j.field_f64("data_delay_ps", p.arrival - launch_time);
         j.field_f64("total_wire_delay_ps", *total_wire);
         j.field_f64("total_cell_delay_ps", *total_cell);
+        let total_latency = stages.iter().map(|s| s.clock_latency_ps).sum::<f64>();
+        j.field_f64("total_clock_latency_ps", total_latency);
 
         j.key("adjustments");
         j.begin_arr();
@@ -750,6 +768,8 @@ fn format_response(
                 Adjustment::Hold(_) => ("hold", "library hold time"),
                 Adjustment::Recovery(_) => ("recovery", "library recovery time"),
                 Adjustment::Removal(_) => ("removal", "library removal time"),
+                Adjustment::SetupUncertainty(_) => ("clock_uncertainty", "clock uncertainty"),
+                Adjustment::HoldUncertainty(_) => ("clock_uncertainty", "clock uncertainty"),
             };
             j.begin_obj();
             j.field_str("kind", kind);
@@ -907,6 +927,7 @@ fn write_stage(j: &mut JsonWriter, s: &EnrichedStage) {
     j.field_opt_str("net_name", s.net_name.as_deref());
     j.field_f64("wire_delay_ps", s.wire_delay_ps);
     j.field_f64("cell_delay_ps", s.cell_delay_ps);
+    j.field_f64("clock_latency_ps", s.clock_latency_ps);
     j.field_f64("slew_ps", s.slew_ps);
     j.field_opt_f64("cap_ff", s.cap_ff);
     j.field_opt_u32("fanout", s.fanout);
@@ -1143,6 +1164,75 @@ mod tests {
         serde_json::from_str::<serde_json::Value>(&met_json).expect("valid RFC 8259 JSON");
         assert!(met_json.contains("\"status\":\"MET\""), "{met_json}");
         assert!(met_json.contains("\"wns_ps\":0"), "{met_json}");
+    }
+
+    #[test]
+    fn io_path_json_separates_latency_from_the_clock_edge_and_port_delay() {
+        let request = build_payload(
+            None,
+            include_str!("../../fixtures/inv_chain/inv_chain.v"),
+            include_str!("../../fixtures/inv_chain/clocks/latency_uncertainty.sdc"),
+            "",
+        );
+        let report: serde_json::Value =
+            serde_json::from_str(&run_sta_json(&request).unwrap()).unwrap();
+        let path = report["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["analysis"] == "max")
+            .unwrap();
+        let launch = &path["launch_reference"];
+        let capture = &path["capture_reference"];
+        assert_eq!(launch["edge_ps"].as_f64(), Some(0.0));
+        assert_eq!(launch["latency_ps"].as_f64(), Some(12.0));
+        assert_eq!(launch["input_delay_ps"].as_f64(), Some(50.0));
+        assert_eq!(capture["edge_ps"].as_f64(), Some(100.0));
+        assert_eq!(capture["latency_ps"].as_f64(), Some(9.0));
+    }
+
+    #[test]
+    fn ideal_clock_latency_is_not_reported_as_wire_delay() {
+        let sdc = include_str!("../../fixtures/reg_to_reg/reg_to_reg.sdc").replace(
+            "set_propagated_clock [get_clocks clk]",
+            "set_clock_latency 10 [get_clocks clk]",
+        );
+        let request = build_payload(
+            None,
+            include_str!("../../fixtures/reg_to_reg/reg_to_reg.v"),
+            &sdc,
+            "",
+        );
+        let report: serde_json::Value =
+            serde_json::from_str(&run_sta_json(&request).unwrap()).unwrap();
+        let path = report["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["analysis"] == "max" && p["endpoint"] == "ff2/D")
+            .unwrap();
+        for (stages, pin) in [("stages", "ff1/CK"), ("capture_stages", "ff2/CK")] {
+            let stage = path[stages]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["pin"] == pin)
+                .unwrap();
+            assert_eq!(stage["clock_latency_ps"].as_f64(), Some(10.0), "{pin}");
+            assert_eq!(stage["wire_delay_ps"].as_f64(), Some(0.0), "{pin}");
+            assert_eq!(stage["cell_delay_ps"].as_f64(), Some(0.0), "{pin}");
+        }
+        assert_eq!(path["total_clock_latency_ps"].as_f64(), Some(10.0));
+        assert_eq!(path["total_wire_delay_ps"].as_f64(), Some(0.0));
+        let summed = ["total_clock_latency_ps", "total_cell_delay_ps"]
+            .iter()
+            .map(|key| path[*key].as_f64().unwrap())
+            .sum::<f64>();
+        assert!((path["arrival_ps"].as_f64().unwrap() - summed).abs() < 1e-6);
+        assert_eq!(report["has_spef"], false);
+        for edge in report["graph"]["edges"].as_array().unwrap() {
+            assert_eq!(edge["has_spef"], false, "{edge}");
+        }
     }
 
     #[test]

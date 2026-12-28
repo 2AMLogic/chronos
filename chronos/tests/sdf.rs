@@ -105,6 +105,7 @@ fn combinational(inputs: &[&str], outputs: &[&str]) -> TimingConstraints {
                 waveform: vec![0.0, 50.0],
                 propagation: ClockPropagation::Ideal,
                 sources: Vec::new(),
+                ..Default::default()
             },
         )]
         .into(),
@@ -909,6 +910,7 @@ fn ideal_clock() -> TimingConstraints {
                 waveform: vec![0.0, 50.0],
                 propagation: ClockPropagation::Ideal,
                 sources: vec!["clk".to_owned()],
+                ..Default::default()
             },
         )]
         .into(),
