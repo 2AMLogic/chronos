@@ -688,8 +688,18 @@ fn timing_groups_the_graph_does_not_read_are_passed_over() -> R<()> {
     for group in [
         "timing () { related_pin : \"EN\"; timing_type : three_state_stable; }",
         "timing () { related_pin : \"EN\"; timing_type : three_state_disable; }",
+        "timing () { related_pin : \"EN\"; timing_type : three_state_enable; }",
         "timing () { related_pin : \"EN\"; timing_type : non_unate; }",
+        "timing () { related_pin : \"EN\"; timing_type : non_seq_setup_rising; }",
+        "timing () { related_pin : \"EN\"; timing_type : non_seq_hold_rising; }",
+        "timing () { related_pin : \"EN\"; timing_type : min_pulse_width; }",
         "timing () { timing_type : minimum_period; }",
+        // The SKY130 form: a three-state disable arc whose transitions are
+        // scalar tables.
+        "timing () { related_pin : \"EN\"; timing_type : three_state_disable; \
+         cell_rise (scalar) { values (\"0.0\"); } \
+         rise_transition (scalar) { values (\"0.0\"); } \
+         fall_transition (scalar) { values (\"0.0\"); } }",
     ] {
         let library = cell_library(
             "X",

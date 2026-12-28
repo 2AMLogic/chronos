@@ -66,7 +66,9 @@
 //! outputs. Only groups of two cells or more are listed. [`buffer_cells`]
 //! lists single-input, non-inverting buffers for repeater insertion,
 //! including singletons.
-//! Both lists exclude cells marked `dont_use`. In a library with delay
+//! Both lists exclude cells marked `dont_use`, and cells with an arc that
+//! [`crate::sta`] would time from a table over a coordinate it cannot supply,
+//! such as `normalized_voltage`. In a library with delay
 //! tables they also exclude a cell with an output that has no delay arc,
 //! and a list with any measured drive resistance leaves out the cells
 //! without one: an unknown drive has no rank.
@@ -80,7 +82,7 @@ use crate::liberty::{
     Cell, ClearPreset, Direction, Expr, Library, Pin, Table, TimingSense, TimingType, Variable,
 };
 use crate::netlist::{Netlist, Terminal};
-use crate::sta::{Analysis, TimingConstraints, TimingResult};
+use crate::sta::{supports_coordinates, Analysis, TimingConstraints, TimingResult};
 
 /// The timing guidance of a design for placement and routing.
 ///
@@ -454,6 +456,7 @@ pub fn buffer_cells(library: &Library) -> Vec<CellDrive> {
 
 /// In a library with delay tables, candidates need a delay arc on every output.
 /// A library without delay tables still supplies unranked functional matches.
+/// A cell with a table that [`crate::sta`] cannot read is never a candidate.
 fn characterized_cells(library: &Library) -> impl Iterator<Item = &Cell> {
     let delays = |pin: &Pin| {
         pin.timing
@@ -461,13 +464,20 @@ fn characterized_cells(library: &Library) -> impl Iterator<Item = &Cell> {
             .any(|arc| arc.cell_rise.is_some() || arc.cell_fall.is_some())
     };
     let timed_library = library.cells.iter().flat_map(|cell| &cell.pins).any(delays);
+    let readable = |cell: &Cell| {
+        cell.pins
+            .iter()
+            .flat_map(|pin| &pin.timing)
+            .all(supports_coordinates)
+    };
     library.cells.iter().filter(move |cell| {
-        !timed_library
-            || cell
-                .pins
-                .iter()
-                .filter(|pin| pin.direction == Direction::Output)
-                .all(delays)
+        readable(cell)
+            && (!timed_library
+                || cell
+                    .pins
+                    .iter()
+                    .filter(|pin| pin.direction == Direction::Output)
+                    .all(delays))
     })
 }
 
@@ -583,6 +593,7 @@ fn load_slope(table: &Table) -> Option<f64> {
         }
     };
     match table {
+        Table::Scalar(_) => None,
         Table::One { variable_1, table } => match variable_1 {
             Variable::TotalOutputNetCapacitance => along(table.axis(), table.values()),
             _ => None,
@@ -1052,6 +1063,68 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert_eq!(names(&groups[0].cells), ["strong", "weak"]);
         assert_eq!(names(&buffer_cells(&library)), ["strong", "weak"]);
+    }
+
+    #[test]
+    fn candidates_are_the_cells_the_analysis_can_time() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::netlist::{link, parse};
+        use crate::sta::{analyze, StaError};
+
+        let buffer = |name: &str, delay: &str, transition: &str| {
+            format!(
+                "cell ({name}) {{ pin (A) {{ direction : input; capacitance : 1; }}
+                   pin (Z) {{ direction : output; function : \"A\";
+                     timing () {{ related_pin : \"A\"; timing_sense : positive_unate;
+                       cell_rise ({delay}) {{ values ( \"10, 20\", \"30, 80\" ); }}
+                       cell_fall ({delay}) {{ values ( \"10, 20\", \"30, 80\" ); }}
+                       rise_transition ({transition}) {{ values ( \"10, 20\", \"30, 80\" ); }}
+                       fall_transition ({transition}) {{ values ( \"10, 20\", \"30, 80\" ); }}
+                     }} }} }}"
+            )
+        };
+        let library = library(&format!(
+            "library (t) {{ {UNITS}
+              lu_table_template (d) {{ variable_1 : input_net_transition;
+                variable_2 : total_output_net_capacitance;
+                index_1 ( \"5, 50\" ); index_2 ( \"1, 3\" ); }}
+              lu_table_template (v) {{ variable_1 : normalized_voltage;
+                variable_2 : total_output_net_capacitance;
+                index_1 ( \"0, 1\" ); index_2 ( \"1, 11\" ); }}
+              {} {} {} {} }}",
+            buffer("BUF", "d", "d"),
+            buffer("BUF_X", "d", "d"),
+            buffer("BUF_V", "v", "d"),
+            buffer("BUF_T", "d", "v"),
+        ));
+        let timing = |cell: &str| {
+            let source =
+                format!("module top (a, b); input a; output b; {cell} u (.A(a), .Z(b)); endmodule");
+            let modules = parse(&source).unwrap().modules;
+            let netlist = link(&modules[0], &library).unwrap();
+            let constraints = TimingConstraints::default();
+            analyze(&netlist, &constraints).map(|result| {
+                let options = GuidanceOptions {
+                    cell_groups: true,
+                    ..GuidanceOptions::default()
+                };
+                guidance(&netlist, &library, &constraints, &result, &options).unwrap()
+            })
+        };
+        let guidance = timing("BUF")?;
+        let names = |cells: &[CellDrive]| -> Vec<String> {
+            cells.iter().map(|cell| cell.name.clone()).collect()
+        };
+        assert_eq!(guidance.cell_groups.len(), 1);
+        assert_eq!(names(&guidance.cell_groups[0].cells), ["BUF", "BUF_X"]);
+        assert_eq!(names(&guidance.buffer_cells), ["BUF", "BUF_X"]);
+        // The two left out are those the analysis refuses.
+        for cell in ["BUF_V", "BUF_T"] {
+            assert!(
+                matches!(timing(cell), Err(StaError::DelayVariable { .. })),
+                "{cell}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

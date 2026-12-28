@@ -483,7 +483,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use crate::graph::{
-    build_with, Edge, EdgeId, EdgeKind, GraphError, GraphOptions, LatchPins, TimingCheck,
+    build_with, Edge, EdgeId, EdgeKind, GraphError, GraphOptions, LatchPins, Role, TimingCheck,
     TimingGraph, Vertex, VertexId,
 };
 use crate::liberty::{
@@ -533,9 +533,9 @@ use exceptions::{Capture, Origin, Requirement, Tag};
 /// have; a [`StaError::UnknownClockSource`], a
 /// [`StaError::UnconstrainedClockSource`] or a [`StaError::SharedClockSource`]
 /// when the source port of a clock is not an input port with a constraint of
-/// its own; and a [`StaError::MissingTable`] or a
-/// [`StaError::ConstraintVariable`] when a path or a check needs a table an
-/// arc does not state, or one indexed by what the analysis cannot supply; a
+/// its own; a [`StaError::MissingTable`] when an arc lacks a required table;
+/// a [`StaError::DelayVariable`] or [`StaError::ConstraintVariable`] when
+/// the analysis needs a table indexed by a quantity it cannot supply; a
 /// [`StaError::UnsupportedException`] for a timing exception the analysis
 /// does not apply; a [`StaError::ExceptionBudget`] when the exceptions
 /// need more state than a sweep keeps apart; and a
@@ -2172,6 +2172,22 @@ pub enum StaError {
         /// The output slew in ps at total load.
         value: f64,
     },
+    /// A delay or output transition table requires a coordinate other than
+    /// the input transition or the total output net capacitance.
+    DelayVariable {
+        /// The name of the cell.
+        cell: String,
+        /// The output pin, as `instance.pin`.
+        pin: String,
+        /// The related pin of the arc.
+        related_pin: String,
+        /// The delay or transition table being read.
+        table: &'static str,
+        /// The axis of the template, `variable_1` or `variable_2`.
+        axis: &'static str,
+        /// What the axis holds.
+        variable: Variable,
+    },
     /// A constraint table of a check is indexed by something other than the
     /// transition at the clock pin or at the checked pin.
     ConstraintVariable {
@@ -2304,6 +2320,10 @@ impl fmt::Display for StaError {
             Self::InvalidTransition { cell, pin, related_pin, edge, value } => write!(
                 f,
                 "the arc from {related_pin:?} to {pin:?} of cell {cell:?} gives an invalid {edge} transition of {value} ps at total load"
+            ),
+            Self::DelayVariable { cell, pin, related_pin, table, axis, variable } => write!(
+                f,
+                "the {table} table of the arc from {related_pin:?} to {pin:?} of cell {cell:?} requires {variable:?} along {axis}, where STA can supply only input transition or output load"
             ),
             Self::ConstraintVariable {
                 cell,
@@ -3310,19 +3330,18 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         };
         let ideal = self.ideal_edge(source.tag, edge);
         let delay = if ideal {
-            let table = match self.table(edge.to, arc, to, false) {
-                Ok(table) => table,
-                // An ideal clock reaches the pin without the table, so the
-                // analysis never read it and there is no delay to state.
-                Err(_) => return Ok(None),
+            let lookup = |transition| {
+                allow_missing_table(self.table(edge.to, arc, to, transition, source.slew))
+            };
+            let Some(table) = lookup(false)? else {
+                return Ok(None);
             };
             // The transition table is read where the wire model fits a ramp
             // to it; an arc without one is annotated behind a step.
-            let transition = self.table(edge.to, arc, to, true).ok();
             let load = self
-                .effective_loads(edge.to, table, transition, source.slew, to)
+                .effective_loads(edge.to, table, || lookup(true), to)?
                 .map_or_else(|| self.load(edge.to), |loads| loads.delay_ff);
-            eval(table, source.slew, load)
+            table.at_load(load)
         } else {
             self.physical_timing(e, source.slew, to)?.0
         };
@@ -4029,11 +4048,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         };
         // An arc with no table for this transition gives none; a path
         // timed through it reports the missing table.
-        let through = |e, slew| match self.physical_timing(e, slew, to) {
-            Ok((_, out)) => Ok(Some(out)),
-            Err(StaError::MissingTable { .. }) => Ok(None),
-            Err(error) => Err(error),
-        };
+        let through =
+            |e, slew| allow_missing_table(self.physical_timing(e, slew, to).map(|(_, out)| out));
         for (e, edge, from) in fanin {
             // Use the clock waveform for clock-to-output arcs and branches
             // serving only the clock network.
@@ -4432,18 +4448,18 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 Ok((delay, out.unwrap_or(slew)))
             }
             EdgeKind::Arc { arc, .. } => {
-                let delay = self.table(edge.to, arc, to, false)?;
-                let transition = self.table(edge.to, arc, to, true)?;
+                let delay = self.table(edge.to, arc, to, false, slew)?;
+                let transition = self.table(edge.to, arc, to, true, slew)?;
                 let timing_at = |loads: ceff::Loads| {
-                    let out = eval(transition, slew, loads.slew_ff);
+                    let out = transition.at_load(loads.slew_ff);
                     if out.is_finite() && out >= 0.0 {
-                        Ok((eval(delay, slew, loads.delay_ff), out))
+                        Ok((delay.at_load(loads.delay_ff), out))
                     } else {
                         Err(out)
                     }
                 };
                 if let Some(timing) = self
-                    .effective_loads(edge.to, delay, Some(transition), slew, to)
+                    .effective_loads(edge.to, delay, || Ok(Some(transition)), to)?
                     .and_then(|loads| timing_at(loads).ok())
                 {
                     return Ok(timing);
@@ -4464,7 +4480,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
 
     /// The effective loads in fF seen at `v`, or `None` when the driver
     /// reads the STA net load. The delay table `delay` supplies the driver
-    /// resistance for both loads, at the input transition `slew` of the edge
+    /// resistance for both loads, at the input transition of the edge
     /// `to`; under [`WireModel::EffectiveCapacitanceRamp`] and
     /// [`WireModel::EffectiveCapacitanceRampWire`] the transition table
     /// `transition`, where the arc states one, also fits the ramp of the
@@ -4472,43 +4488,55 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     fn effective_loads(
         &self,
         v: VertexId,
-        delay: &Table,
-        transition: Option<&Table>,
-        slew: f64,
+        delay: GateTable<'lib>,
+        transition: impl FnOnce() -> Result<Option<GateTable<'lib>>, StaError>,
         to: Transition,
-    ) -> Option<ceff::Loads> {
-        let net = self.driven[v.0]?;
-        let pi = self.pi.get(net.0)?.as_ref()?;
-        match self.wire_model {
+    ) -> Result<Option<ceff::Loads>, StaError> {
+        let Some(pi) = self.driven[v.0]
+            .and_then(|net| self.pi.get(net.0))
+            .and_then(Option::as_ref)
+        else {
+            return Ok(None);
+        };
+        Ok(match self.wire_model {
             WireModel::EffectiveCapacitance => ceff::stepped(pi, self.slews.levels(to), |load| {
-                driver_resistance(delay, slew, load)
+                delay.driver_resistance(load)
             }),
-            WireModel::EffectiveCapacitanceRamp | WireModel::EffectiveCapacitanceRampWire => self
-                .fitted_driver(pi, delay, transition, slew, to)
-                .map(|fit| fit.loads),
+            WireModel::EffectiveCapacitanceRamp | WireModel::EffectiveCapacitanceRampWire => {
+                // A lump needs no fit. A driver without a usable resistance
+                // also falls back to total load before reading a transition.
+                if pi.far_ff == 0.0 || pi.ohms == 0.0 {
+                    return Ok(None);
+                }
+                let rd = delay.driver_resistance(pi.total_ff());
+                if !(rd.is_finite() && rd > 0.0) {
+                    return Ok(None);
+                }
+                self.fitted_driver(pi, delay, transition()?, to)
+                    .map(|fit| fit.loads)
+            }
             _ => None,
-        }
+        })
     }
 
     fn fitted_driver(
         &self,
         pi: &PiModel,
-        delay: &Table,
-        transition: Option<&Table>,
-        slew: f64,
+        delay: GateTable<'_>,
+        transition: Option<GateTable<'_>>,
         to: Transition,
     ) -> Option<ceff::Fit> {
-        let transition = transition.map(|table| move |load| eval(table, slew, load));
+        let transition = transition.map(|table| move |load| table.at_load(load));
         ceff::try_fitted(
             pi,
             self.slews.levels(to),
             self.slews.derate(),
             &ceff::Tables {
-                delay: &|load| eval(delay, slew, load),
+                delay: &|load| delay.at_load(load),
                 transition: transition
                     .as_ref()
                     .map(|table| table as &dyn Fn(f64) -> f64),
-                resistance: &|load| driver_resistance(delay, slew, load),
+                resistance: &|load| delay.driver_resistance(load),
             },
         )
         .ok()
@@ -4528,23 +4556,43 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     }
 
     /// The delay table, or with `transition` the transition table, of `arc`
-    /// for its `to` edge. The arc ends at `v`.
+    /// for its `to` edge at the given input slew. The arc ends at `v`.
     fn table(
         &self,
         v: VertexId,
         arc: &'lib TimingArc,
         to: Transition,
         transition: bool,
-    ) -> Result<&'lib Table, StaError> {
+        slew: f64,
+    ) -> Result<GateTable<'lib>, StaError> {
         let (table, name) = match (to, transition) {
             (Transition::Rise, false) => (&arc.cell_rise, "cell_rise"),
             (Transition::Fall, false) => (&arc.cell_fall, "cell_fall"),
             (Transition::Rise, true) => (&arc.rise_transition, "rise_transition"),
             (Transition::Fall, true) => (&arc.fall_transition, "fall_transition"),
         };
-        table
+        let table = table
             .as_ref()
-            .ok_or_else(|| self.missing_table(v, arc, name))
+            .ok_or_else(|| self.missing_table(v, arc, name))?;
+        let is_load = |variable, axis| {
+            delay_axis_is_load(variable).map_err(|variable| {
+                let (cell, pin, related_pin) = self.site(v, arc);
+                StaError::DelayVariable {
+                    cell,
+                    pin,
+                    related_pin,
+                    table: name,
+                    axis,
+                    variable,
+                }
+            })
+        };
+        Ok(GateTable {
+            table,
+            slew,
+            x_is_load: is_load(table.variable_1(), "variable_1")?,
+            y_is_load: is_load(table.variable_2(), "variable_2")?,
+        })
     }
 
     /// The constraint of the check `check` on `v` for the data edge `edge`:
@@ -4572,22 +4620,24 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             }
             return Err(self.missing_table(v, arc, name));
         };
-        let along = |variable: Variable, axis: &'static str| match variable {
-            Variable::RelatedPinTransition => Ok(clock),
-            Variable::ConstrainedPinTransition => Ok(data),
-            variable => {
-                let (cell, pin, related_pin) = self.site(v, arc);
-                Err(StaError::ConstraintVariable {
-                    cell,
-                    pin,
-                    related_pin,
-                    table: name,
-                    axis,
-                    variable,
+        let along = |variable: Variable, axis: &'static str| {
+            constraint_axis_is_data(variable)
+                .map(|is_data| if is_data { data } else { clock })
+                .map_err(|variable| {
+                    let (cell, pin, related_pin) = self.site(v, arc);
+                    StaError::ConstraintVariable {
+                        cell,
+                        pin,
+                        related_pin,
+                        table: name,
+                        axis,
+                        variable,
+                    }
                 })
-            }
         };
-        let x = along(table.variable_1(), "variable_1")?;
+        let x = table
+            .variable_1()
+            .map_or(Ok(0.0), |variable| along(variable, "variable_1"))?;
         let y = table
             .variable_2()
             .map_or(Ok(0.0), |variable| along(variable, "variable_2"))?;
@@ -5499,32 +5549,98 @@ fn constraint_name(edge: Transition) -> &'static str {
     }
 }
 
-/// Evaluates a delay or transition table of an arc at an input transition of
-/// `slew` ps and a load of `load` fF, each along the axis that holds it.
-fn eval(table: &Table, slew: f64, load: f64) -> f64 {
-    if table.variable_1() == Variable::InputNetTransition {
-        table.eval(slew, load)
-    } else {
-        table.eval(load, slew)
+/// Whether an axis of a delay or transition table varies with the load rather
+/// than holding the input slew (or being absent). The error is a variable the
+/// analysis has no value for.
+fn delay_axis_is_load(variable: Option<Variable>) -> Result<bool, Variable> {
+    match variable {
+        None | Some(Variable::InputNetTransition) => Ok(false),
+        Some(Variable::TotalOutputNetCapacitance) => Ok(true),
+        Some(variable) => Err(variable),
     }
 }
 
-/// Driver resistance in kΩ from the local load slope of the delay table:
-/// at the 50% crossing, dt/dC = Rd ln 2. Extrapolation uses the nearest
-/// segment and a delay without a load axis gives no resistance.
-fn driver_resistance(table: &Table, slew: f64, load: f64) -> f64 {
-    let axis = match (table.variable_1(), table.axis2()) {
-        (Variable::InputNetTransition, Some(axis2))
-            if table.variable_2() == Some(Variable::TotalOutputNetCapacitance) =>
-        {
-            axis2
-        }
-        (Variable::TotalOutputNetCapacitance, _) => table.axis1(),
-        _ => return 0.0,
+/// Whether an axis of a constraint table holds the transition of the data pin
+/// rather than that of the clock pin. The error is a variable the analysis has
+/// no value for.
+fn constraint_axis_is_data(variable: Variable) -> Result<bool, Variable> {
+    match variable {
+        Variable::RelatedPinTransition => Ok(false),
+        Variable::ConstrainedPinTransition => Ok(true),
+        variable => Err(variable),
+    }
+}
+
+/// Whether the analysis has a value for every axis of the tables it reads from
+/// `arc`, with the `clear` and `preset` arcs timed. An arc the timing graph
+/// passes over asks for none.
+pub(crate) fn supports_coordinates(arc: &TimingArc) -> bool {
+    let supported = |tables: &[&Option<Table>], axis: fn(Variable) -> bool| {
+        tables.iter().copied().flatten().all(|table| {
+            [table.variable_1(), table.variable_2()]
+                .into_iter()
+                .flatten()
+                .all(axis)
+        })
     };
-    let (i, _) = crate::nldm::bracket(axis, load);
-    let (lo, hi) = (axis[i], axis[i + 1]);
-    (eval(table, slew, hi) - eval(table, slew, lo)) / (hi - lo) / std::f64::consts::LN_2
+    match Role::of(arc.timing_type, true) {
+        None => true,
+        Some(Role::Check(_)) => {
+            supported(&[&arc.rise_constraint, &arc.fall_constraint], |variable| {
+                constraint_axis_is_data(variable).is_ok()
+            })
+        }
+        Some(_) => supported(
+            &[
+                &arc.cell_rise,
+                &arc.cell_fall,
+                &arc.rise_transition,
+                &arc.fall_transition,
+            ],
+            |variable| delay_axis_is_load(Some(variable)).is_ok(),
+        ),
+    }
+}
+
+/// A delay or transition table at a given input slew. A coordinate is fixed
+/// to that slew (or unused for a missing axis) unless it varies with load.
+#[derive(Clone, Copy)]
+struct GateTable<'a> {
+    table: &'a Table,
+    slew: f64,
+    x_is_load: bool,
+    y_is_load: bool,
+}
+
+impl GateTable<'_> {
+    fn at_load(self, load: f64) -> f64 {
+        let x = if self.x_is_load { load } else { self.slew };
+        let y = if self.y_is_load { load } else { self.slew };
+        self.table.eval(x, y)
+    }
+
+    /// Driver resistance in kΩ from the local load slope of the delay table.
+    /// At the 50% crossing, dt/dC = Rd ln 2.
+    fn driver_resistance(self, load: f64) -> f64 {
+        let axis = match (self.x_is_load, self.y_is_load, self.table.axis2()) {
+            (true, false, _) => self.table.axis1(),
+            (false, true, Some(axis)) => axis,
+            _ => return 0.0,
+        };
+        let (i, _) = crate::nldm::bracket(axis, load);
+        let (lo, hi) = (axis[i], axis[i + 1]);
+        (self.at_load(hi) - self.at_load(lo)) / (hi - lo) / std::f64::consts::LN_2
+    }
+}
+
+/// A missing table is permitted in some clock and slew lookups. A table
+/// that was found but could not be evaluated still reports its error.
+fn allow_missing_table<T>(result: Result<T, StaError>) -> Result<Option<T>, StaError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(StaError::MissingTable { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// The capacitance in fF an input pin loads its net with: `capacitance`, or
@@ -6077,6 +6193,64 @@ mod tests {
         );
         assert_eq!((b.pin.as_str(), b.delay, b.cap), ("b", 0.0, None));
         near(b.slew, 12.0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_scalar_table_is_read_at_its_one_value_whatever_the_inputs() -> R<()> {
+        // The inverter with every table a `scalar` one: 25 ps of delay to a
+        // rising output, 17 ps to a falling one, and a 13 ps transition.
+        let scalar_inverter = format!(
+            "  cell (INV) {{\n{}\n    pin (ZN) {{\n      direction : output;\n      timing () {{\n        related_pin : \"A\";\n        timing_sense : negative_unate;\n        cell_rise (scalar) {{ values ( \"25.0\" ); }}\n        cell_fall (scalar) {{ values ( \"17.0\" ); }}\n        rise_transition (scalar) {{ values ( \"13.0\" ); }}\n        fall_transition (scalar) {{ values ( \"13.0\" ); }}\n      }}\n    }}\n  }}\n",
+            input_pin("A", "capacitance : 2.0;")
+        );
+        let cells = library(&scalar_inverter)?;
+        let netlist = design(
+            "module top (a, b);\n  input a;\n  output b;\n  INV u1 (.A(a), .ZN(b));\nendmodule\n",
+            &cells,
+        )?;
+        // The delay and the transition are the same at a slow input edge as
+        // at a fast one: neither is an input to the table.
+        for slew in [10.0, 40.0] {
+            let mut constraints = constrained(&["a"], &["b"]);
+            let input = constraints.inputs.get_mut("a").ok_or("no input a")?;
+            input.transition_rise = slew;
+            input.transition_fall = slew;
+            let timing = analyze(&netlist, &constraints)?;
+            // The rising input edge gives the falling output: 10 + 17 ps.
+            let min = path(&timing, "b", Analysis::Min);
+            check(min, 27.0, -1.0, 28.0);
+            near(min.points[2].delay, 17.0);
+            // The falling input edge gives the rising output: 10 + 25 ps.
+            let max = path(&timing, "b", Analysis::Max);
+            check(max, 35.0, 95.0, 60.0);
+            near(max.points[2].delay, 25.0);
+            for point in [
+                &min.points[2],
+                &min.points[3],
+                &max.points[2],
+                &max.points[3],
+            ] {
+                near(point.slew, 13.0);
+            }
+        }
+
+        // A `scalar` constraint is the setup or hold time itself, whatever
+        // the data and clock transitions: 12 ps of setup and 5 ps of hold.
+        let scalar_flop = "  cell (DFF) {\n    pin (CK) { direction : input; capacitance : 1.5; }\n    pin (D) {\n      direction : input; capacitance : 2.0;\n      timing () {\n        related_pin : \"CK\"; timing_type : setup_rising;\n        rise_constraint (scalar) { values ( \"12.0\" ); }\n        fall_constraint (scalar) { values ( \"12.0\" ); }\n      }\n      timing () {\n        related_pin : \"CK\"; timing_type : hold_rising;\n        rise_constraint (scalar) { values ( \"5.0\" ); }\n        fall_constraint (scalar) { values ( \"5.0\" ); }\n      }\n    }\n    pin (Q) {\n      direction : output;\n      timing () {\n        related_pin : \"CK\"; timing_type : rising_edge; timing_sense : non_unate;\n        cell_rise (t) { values ( \"22.0, 40.0\" ); }\n        cell_fall (t) { values ( \"16.5, 30.0\" ); }\n        rise_transition (t) { values ( \"11.0, 20.0\" ); }\n        fall_transition (t) { values ( \"11.0, 20.0\" ); }\n      }\n    }\n  }\n";
+        let flop_cells = library(scalar_flop)?;
+        let netlist = design(ONE_FLOP, &flop_cells)?;
+        let timing = analyze(&netlist, &sequential(ClockPropagation::Ideal))?;
+        // The capture edge at 100 ps less 12 ps of setup, and the launch
+        // edge plus 5 ps of hold.
+        let setup = path(&timing, "ff1/D", Analysis::Max);
+        check(setup, 10.0, 88.0, 78.0);
+        adjusted(setup, Adjustment::Setup(0.0), -12.0);
+        let hold = path(&timing, "ff1/D", Analysis::Min);
+        check(hold, 10.0, 5.0, 5.0);
+        adjusted(hold, Adjustment::Hold(0.0), 5.0);
+        // The clock-to-output arc keeps its tables over `t`.
+        check(path(&timing, "dout", Analysis::Max), 28.0, 95.0, 67.0);
         Ok(())
     }
 
@@ -9484,9 +9658,8 @@ mod tests {
             let fit = analyzer
                 .fitted_driver(
                     pi,
-                    analyzer.table(v, arc, to, false)?,
-                    Some(analyzer.table(v, arc, to, true)?),
-                    input.slew,
+                    analyzer.table(v, arc, to, false, input.slew)?,
+                    Some(analyzer.table(v, arc, to, true, input.slew)?),
                     to,
                 )
                 .ok_or("no fit for the extracted driver")?;
@@ -9600,14 +9773,14 @@ mod tests {
         .ok_or("no arrival at the input")?;
         let net = analyzer.driven[v.0].ok_or("the pin drives no net")?;
         let pi = analyzer.pi[net.0].as_ref().ok_or("no pi for the net")?;
-        let delay = analyzer.table(v, arc, to, false)?;
-        let transition = analyzer.table(v, arc, to, true)?;
+        let delay = analyzer.table(v, arc, to, false, input.slew)?;
+        let transition = analyzer.table(v, arc, to, true, input.slew)?;
         let fit = analyzer
-            .fitted_driver(pi, delay, Some(transition), input.slew, to)
+            .fitted_driver(pi, delay, Some(transition), to)
             .ok_or("no fit for the extracted driver")?;
         let driver = (
-            eval(delay, input.slew, fit.loads.delay_ff),
-            eval(transition, input.slew, fit.loads.slew_ff),
+            delay.at_load(fit.loads.delay_ff),
+            transition.at_load(fit.loads.slew_ff),
         );
         let mut wires = Vec::new();
         for &load in &netlist.nets[net.0].loads {
