@@ -291,7 +291,8 @@
 //! applies always, so the largest over all conditions does. A table of a
 //! timing group is read at the slew of the edge that opens the pulse, along
 //! `related_pin_transition` or `constrained_pin_transition`, which both name
-//! the pin itself; a `minimum_period` table at the late slew of each edge.
+//! the pin itself; a `minimum_period` table at the late slew of each edge
+//! from each edge of the clock's source, the largest requirement applying.
 //! These are not supported, and the first two are listed as unchecked: a
 //! table along any other variable; a timing group whose `related_pin` is
 //! another pin; the `k_factor` scaling of the limits; and library-wide or
@@ -304,6 +305,8 @@
 //! clock, its network latency in place of the network's delays. A network
 //! that inverts the clock gives the high pulse at the pin the low phase of
 //! the waveform. The minimum period is compared with the period of the clock.
+//! A waveform whose two edges fall at the same point of the period has no
+//! pulse to measure: its width limits are listed as unchecked.
 //! Clock uncertainty and timing exceptions do not apply. Under
 //! [`AnalysisOptions::clock_reconvergence`] the [clock reconvergence
 //! pessimism](#clock-reconvergence-pessimism) of a propagated clock is added
@@ -647,8 +650,8 @@ use exceptions::{Capture, Origin, Requirement, Tag};
 /// `preset` arc; a
 /// [`StaError::NoCaptureClock`] when the clock pin of a check is reached by
 /// no clock when there are no delay bounds, a
-/// [`StaError::NoEdges`] or a [`StaError::NonFinite`] when a constraint states
-/// no usable number; a [`StaError::UnknownInputPort`], a
+/// [`StaError::NoEdges`], a [`StaError::NonPositivePeriod`] or a
+/// [`StaError::NonFinite`] when a constraint states no usable number; a [`StaError::UnknownInputPort`], a
 /// [`StaError::UnknownOutputPort`], a [`StaError::UnknownNet`] or a
 /// [`StaError::UnknownClock`] when a constraint names what the design does not
 /// have; a [`StaError::UnknownClockSource`], a
@@ -2233,6 +2236,11 @@ pub enum StaError {
         /// The name of the clock.
         clock: String,
     },
+    /// The period of a clock is zero or negative.
+    NonPositivePeriod {
+        /// The name of the clock.
+        clock: String,
+    },
     /// A number of the constraints is NaN or infinite.
     NonFinite {
         /// What the number is, for example `period of clock "vclk"`.
@@ -2420,6 +2428,9 @@ impl fmt::Display for StaError {
                 "no clock reaches {clock_pin:?}, the clock pin of the check at {pin:?}"
             ),
             Self::NoEdges { clock } => write!(f, "clock {clock:?} states no edges"),
+            Self::NonPositivePeriod { clock } => {
+                write!(f, "the period of clock {clock:?} is not positive")
+            }
             Self::NonFinite { what } => write!(f, "{what} is not a finite number"),
             Self::NegativeCapacitance { what, value } => write!(f, "{what} is negative ({value} fF)"),
             Self::UnknownInputPort { port } => {
@@ -3614,7 +3625,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// constraints is finite.
     fn check_numbers(&self) -> Result<(), StaError> {
         for (name, clock) in &self.constraints.clocks {
-            finite(clock.period, &format!("period of clock {name:?}"))?;
+            if finite(clock.period, &format!("period of clock {name:?}"))? <= 0.0 {
+                return Err(StaError::NonPositivePeriod {
+                    clock: name.clone(),
+                });
+            }
             if clock.waveform.is_empty() {
                 return Err(StaError::NoEdges {
                     clock: name.clone(),
@@ -4293,6 +4308,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 if !analysis.is_worse(kept.time, candidate.time) {
                     kept.time = candidate.time;
                     kept.via = candidate.via;
+                    // It states what `time` already holds, so goes with it.
+                    kept.network = candidate.network;
                 }
                 kept.slew = analysis.worst(kept.slew, candidate.slew);
             }

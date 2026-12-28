@@ -330,3 +330,151 @@ fn a_timing_group_the_analysis_cannot_read_is_listed() -> R<()> {
     assert_eq!(variable.status(), LimitStatus::Unchecked);
     Ok(())
 }
+
+#[test]
+fn a_period_table_is_read_at_the_slew_of_each_source_edge() -> R<()> {
+    // Either source edge can make the output of `x` rise: after 10 ps of
+    // slew from the positive arc, 90 ps from the negative one.
+    let arc = |sense: &str, rise: u32| {
+        format!(
+            "timing () {{ related_pin : \"A\"; timing_sense : {sense};
+               cell_rise (scalar) {{ values (\"1\"); }} cell_fall (scalar) {{ values (\"1\"); }}
+               rise_transition (scalar) {{ values (\"{rise}\"); }}
+               fall_transition (scalar) {{ values (\"20\"); }} }}"
+        )
+    };
+    let xor = format!(
+        "cell (X) {{ pin (A) {{ direction : input; }}
+           pin (Z) {{ direction : output; function : \"A\";
+             {} {} }} }}
+         cell (LOAD)",
+        arc("positive_unate", 10),
+        arc("negative_unate", 90)
+    );
+    let pin = "timing () { timing_type : minimum_period;
+                 rise_constraint (width) { values (\"150, 50\"); } }";
+    let library = library_of("1ps", pin).replace("cell (LOAD)", &xor);
+    let netlist = "module top (clk, d);
+  input clk, d;
+  wire w;
+  X x (.A(clk), .Z(w));
+  LOAD u (.CK(w));
+endmodule
+";
+    let limits = timed(&library, netlist, &format!("{CLOCK}{PROPAGATED}"))?.clock_limits;
+    assert_eq!(values(&limits, "u/CK", Period), [(140.0, 100.0)]);
+    assert_eq!(limits.status(), LimitStatus::Violated);
+    Ok(())
+}
+
+#[test]
+fn a_passing_period_does_not_hide_a_table_of_a_missing_edge() -> R<()> {
+    let netlist = "module top (clk, d);
+  input clk, d;
+  wire p;
+  PULSE g (.A(clk), .Z(p));
+  LOAD rises (.CK(p));
+endmodule
+";
+    let library = library_of(
+        "1ps",
+        "min_period : 50; timing () { timing_type : minimum_period;
+           fall_constraint (width) { values (\"150, 50\"); } }",
+    );
+    let limits = timed(&library, netlist, CLOCK)?.clock_limits;
+    assert_eq!(values(&limits, "rises/CK", Period), [(50.0, 100.0)]);
+    assert_eq!(
+        reasons(&limits),
+        [("rises/CK", Period, UncheckedReason::MissingEdge)]
+    );
+    assert_eq!(limits.status(), LimitStatus::Unchecked);
+    Ok(())
+}
+
+#[test]
+fn ideal_network_latency_is_paid_once_where_branches_reconverge() -> R<()> {
+    // `g` has a check against its clock input, so its branch pays the
+    // network latency there; the direct branch pays it at `u`.
+    let gate = "cell (GATE) { pin (CK) { direction : input; clock : true; }
+         pin (EN) { direction : input;
+           timing () { related_pin : \"CK\"; timing_type : setup_rising;
+             rise_constraint (scalar) { values (\"1\"); }
+             fall_constraint (scalar) { values (\"1\"); } } }
+         pin (Z) { direction : output; function : \"CK\";
+           timing () { related_pin : \"CK\"; timing_sense : positive_unate;
+             cell_rise (scalar) { values (\"1\"); } cell_fall (scalar) { values (\"1\"); }
+             rise_transition (scalar) { values (\"1\"); }
+             fall_transition (scalar) { values (\"1\"); } } } }
+       cell (OR) { pin (A) { direction : input; } pin (B) { direction : input; }
+         pin (Z) { direction : output; function : \"A+B\";
+           timing () { related_pin : \"A\"; timing_sense : positive_unate;
+             cell_rise (scalar) { values (\"1\"); } cell_fall (scalar) { values (\"1\"); }
+             rise_transition (scalar) { values (\"1\"); }
+             fall_transition (scalar) { values (\"1\"); } }
+           timing () { related_pin : \"B\"; timing_sense : positive_unate;
+             cell_rise (scalar) { values (\"1\"); } cell_fall (scalar) { values (\"1\"); }
+             rise_transition (scalar) { values (\"1\"); }
+             fall_transition (scalar) { values (\"1\"); } } } }
+       cell (LOAD)";
+    let library =
+        library_of("1ps", "clock : true; min_pulse_width_high : 35;").replace("cell (LOAD)", gate);
+    let netlist = "module top (clk, d);
+  input clk, d;
+  wire g, w;
+  GATE g0 (.CK(clk), .EN(d), .Z(g));
+  OR o (.A(clk), .B(g), .Z(w));
+  LOAD u (.CK(w));
+endmodule
+";
+    for latency in [10, -10] {
+        let sdc = format!("{CLOCK}set_clock_latency {latency} [get_clocks clk]\n");
+        let limits = timed(&library, netlist, &sdc)?.clock_limits;
+        assert_eq!(values(&limits, "u/CK", HighPulse), [(35.0, 40.0)]);
+    }
+    Ok(())
+}
+
+#[test]
+fn coincident_edges_leave_the_pulse_widths_unchecked() -> R<()> {
+    let library = library_of("1ps", "min_pulse_width_high : 5; min_period : 5;");
+    let netlist = "module top (clk);
+  input clk;
+  LOAD u (.CK(clk));
+endmodule
+";
+    for waveform in ["0 100", "20 20"] {
+        let sdc = format!(
+            "create_clock -name clk -period 100 -waveform {{{waveform}}} [get_ports clk]
+set_input_transition 25 [get_ports clk]\n"
+        );
+        let limits = timed(&library, netlist, &sdc)?.clock_limits;
+        assert_eq!(values(&limits, "u/CK", Period), [(5.0, 100.0)]);
+        assert_eq!(
+            reasons(&limits),
+            [("u/CK", HighPulse, UncheckedReason::DegenerateWaveform)]
+        );
+        assert_eq!(limits.status(), LimitStatus::Unchecked);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_clock_without_a_positive_period_is_refused() -> R<()> {
+    let library = Library::from_ast(&parse_library(&library_of("1ps", "min_period : 5;"))?)?;
+    let parsed = parse(NETLIST)?;
+    let netlist = link(&parsed.modules[0], &library)?;
+    let constraints = TimingConstraints::try_from(&sdc::parse(CLOCK, &netlist, &library)?)?;
+    for period in [0.0, -100.0] {
+        let mut constraints = constraints.clone();
+        for clock in constraints.clocks.values_mut() {
+            clock.period = period;
+        }
+        assert_eq!(
+            sta::analyze(&netlist, &constraints).unwrap_err(),
+            sta::StaError::NonPositivePeriod {
+                clock: "clk".to_owned()
+            }
+        );
+    }
+    Ok(())
+}

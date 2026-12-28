@@ -6,7 +6,9 @@
 //! [`Difference`] naming the field, for example
 //! `path out1 max point u1/ZN arrival_ps`.
 
-use crate::report::{Analysis, Endpoint, PathPoint, PathReport, TimingReport};
+use crate::report::{
+    Analysis, Endpoint, LimitReport, LimitRow, PathPoint, PathReport, TimingReport, UncheckedRow,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -203,7 +205,68 @@ pub fn compare(left: &TimingReport, right: &TimingReport, tolerance: Tolerance) 
             (None, None) => {}
         }
     }
+    // Older JSON reports, and the oracle's, may state no clock limits.
+    if let (Some(a), Some(b)) = (&left.clock_limits, &right.clock_limits) {
+        compare_clock_limits(a, b, tolerance, &mut out);
+    }
     Differences(out)
+}
+
+fn compare_clock_limits(
+    left: &LimitReport,
+    right: &LimitReport,
+    tolerance: Tolerance,
+    out: &mut Vec<Difference>,
+) {
+    note_name(
+        out,
+        "clock_limits status".to_string(),
+        &left.status,
+        &right.status,
+    );
+
+    let check_key = |c: &LimitRow| (c.pin.clone(), c.kind.clone(), c.clock.clone());
+    let check_item = |c: &LimitRow| format!("clock limit {} {} {}", c.pin, c.kind, c.clock);
+    for (a, b) in match_by(&left.checks, &right.checks, check_key) {
+        match (a, b) {
+            (Some(a), Some(b)) => {
+                let item = check_item(a);
+                for (field, x, y) in [
+                    ("required_ps", a.required_ps, b.required_ps),
+                    ("actual_ps", a.actual_ps, b.actual_ps),
+                    ("slack_ps", a.slack_ps, b.slack_ps),
+                ] {
+                    note_number(out, format!("{item} {field}"), x, y, tolerance.ps);
+                }
+            }
+            (Some(a), None) => out.push(only(Side::Left, check_item(a))),
+            (None, Some(b)) => out.push(only(Side::Right, check_item(b))),
+            (None, None) => {}
+        }
+    }
+
+    let unchecked_key = |u: &UncheckedRow| {
+        (
+            u.pin.clone(),
+            u.kind.clone(),
+            u.clock.clone(),
+            u.reason.clone(),
+        )
+    };
+    let unchecked_item = |u: &UncheckedRow| {
+        let clock = u.clock.as_deref().unwrap_or("-");
+        format!(
+            "unchecked limit {} {} {clock} ({})",
+            u.pin, u.kind, u.reason
+        )
+    };
+    for (a, b) in match_by(&left.unchecked, &right.unchecked, unchecked_key) {
+        match (a, b) {
+            (Some(a), None) => out.push(only(Side::Left, unchecked_item(a))),
+            (None, Some(b)) => out.push(only(Side::Right, unchecked_item(b))),
+            _ => {}
+        }
+    }
 }
 
 fn only(side: Side, item: String) -> Difference {

@@ -10,6 +10,7 @@ use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse};
 use chronos::sdc;
 use chronos::sta::{self, AnalysisOptions, ClockLimits, LimitStatus, TimingConstraints};
+use chronos_harness::compare::{compare, Tolerance};
 use chronos_harness::opensta::{parse_clock_limits, OpenSta, OracleLimit, StaRun, CRPR_LINE};
 use chronos_harness::report::{LimitReport, TimingReport};
 
@@ -276,5 +277,30 @@ fn the_captures_are_what_the_oracle_prints() -> R<()> {
             "{file}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn the_comparator_sees_a_clock_limit_that_differs() -> R<()> {
+    let limits = analyze("clock_limits", "clock_limits", "ideal", false)?;
+    let mut left = TimingReport::from_paths("top", Vec::new(), Vec::new());
+    left.clock_limits = Some(LimitReport::from(&limits));
+    let tolerance = Tolerance { ps: 0.0, ff: 0.0 };
+    assert!(compare(&left, &left, tolerance).is_empty());
+
+    let mut right = left.clone();
+    let stated = right.clock_limits.as_mut().ok_or("no limits")?;
+    let row = stated.checks.first_mut().ok_or("no check")?;
+    row.required_ps += 30.0;
+    row.slack_ps -= 30.0;
+    assert_eq!(compare(&left, &right, tolerance).iter().count(), 2);
+    let stated = right.clock_limits.as_mut().ok_or("no limits")?;
+    stated.checks.remove(0);
+    stated.status.push('?');
+    assert_eq!(compare(&left, &right, tolerance).iter().count(), 2);
+
+    // A report that states no limits, as an older one, is not held to them.
+    right.clock_limits = None;
+    assert!(compare(&left, &right, tolerance).is_empty());
     Ok(())
 }

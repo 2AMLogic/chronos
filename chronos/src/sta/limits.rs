@@ -73,6 +73,9 @@ pub enum UncheckedReason {
     /// A table of the timing group is along a variable the analysis has no
     /// value for.
     UnsupportedVariable,
+    /// The two edges of the clock's waveform fall at the same point of its
+    /// period, which leaves the pulse widths undefined.
+    DegenerateWaveform,
 }
 
 impl std::fmt::Display for UncheckedReason {
@@ -83,6 +86,7 @@ impl std::fmt::Display for UncheckedReason {
             Self::MissingEdge => "an edge of the clock does not reach the pin",
             Self::OtherRelatedPin => "the timing group names another related pin",
             Self::UnsupportedVariable => "a table variable is not supported",
+            Self::DegenerateWaveform => "the edges of the clock's waveform coincide",
         })
     }
 }
@@ -230,14 +234,20 @@ impl<'a> Stated<'a> {
         self.constant.is_some() || !self.tables.is_empty() || self.unreadable.is_some()
     }
 
-    /// The limit where the pin's edges have the slews `slew` gives.
-    fn required(&self, slew: impl Fn(Transition) -> Option<f64>) -> Option<f64> {
+    /// The largest limit over the slews `slews` states for the pin's edges.
+    /// Each table is read at every slew of its edge: it need not grow with
+    /// the slew.
+    fn required(&self, slews: &[(Transition, f64)]) -> Option<f64> {
         self.tables
             .iter()
-            .filter_map(|&(table, edge)| {
-                let slew = slew(edge)?;
-                let at = |variable: Option<Variable>| variable.map_or(0.0, |_| slew);
-                Some(table.eval(at(table.variable_1()), at(table.variable_2())))
+            .flat_map(|&(table, edge)| {
+                slews
+                    .iter()
+                    .filter(move |&&(at, _)| at == edge)
+                    .map(move |&(_, slew)| {
+                        let at = |variable: Option<Variable>| variable.map_or(0.0, |_| slew);
+                        table.eval(at(table.variable_1()), at(table.variable_2()))
+                    })
             })
             .chain(self.constant)
             .reduce(f64::max)
@@ -365,20 +375,37 @@ impl Analyzer<'_, '_> {
                 });
             };
             if kind == LimitKind::Period {
-                let slew = |edge| {
-                    edges
-                        .iter()
-                        .filter_map(|&s| at(Analysis::Max, edge, s))
-                        .map(|arrival| arrival.slew)
-                        .reduce(f64::max)
-                };
-                // A table alone, of an edge that does not reach the pin,
-                // gives no limit.
-                match stated.required(slew) {
-                    Some(required) => add(required, period),
-                    None => unchecked(Some(waveform.name), UncheckedReason::MissingEdge),
+                let slews: Vec<_> = edges
+                    .iter()
+                    .flat_map(|&edge| edges.map(|source_edge| (edge, source_edge)))
+                    .filter_map(|(edge, source_edge)| {
+                        Some((edge, at(Analysis::Max, edge, source_edge)?.slew))
+                    })
+                    .collect();
+                // A table of an edge that does not reach the pin gives no
+                // limit: what the others give does not stand for it.
+                let missing = stated
+                    .tables
+                    .iter()
+                    .any(|&(_, edge)| slews.iter().all(|&(at, _)| at != edge));
+                if missing {
+                    unchecked(Some(waveform.name), UncheckedReason::MissingEdge);
+                }
+                if let Some(required) = stated.required(&slews) {
+                    add(required, period);
                 }
                 continue;
+            }
+            if let (Some(rise), Some(fall)) = (
+                waveform.clock.edge(Transition::Rise),
+                waveform.clock.edge(Transition::Fall),
+            ) {
+                // Rounding of the times keeps coincident edges this close.
+                let phase = (fall - rise).rem_euclid(period);
+                if phase.min(period - phase) <= period * 1e-9 {
+                    unchecked(Some(waveform.name), UncheckedReason::DegenerateWaveform);
+                    continue;
+                }
             }
             let opens = if kind == LimitKind::HighPulse {
                 Transition::Rise
@@ -400,7 +427,7 @@ impl Analyzer<'_, '_> {
                     continue;
                 };
                 paired = true;
-                let Some(required) = stated.required(|_| Some(open.slew)) else {
+                let Some(required) = stated.required(&[(opens, open.slew)]) else {
                     continue;
                 };
                 // The pin is the last one the two edges' paths share. As at

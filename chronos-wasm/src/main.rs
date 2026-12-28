@@ -488,11 +488,14 @@ fn format_response(
 
     let wns_ps = wns_setup.min(wns_hold);
     let tns_ps = tns_setup + tns_hold;
-    // A broken pulse width or period limit is a violation with or without a
-    // timed path.
-    let status = if wns_ps < 0.0 || timing.clock_limits.status() == LimitStatus::Violated {
+    // Pulse width and period limits count with or without a timed path. A
+    // known violation comes before a limit that was not checked.
+    let limits = timing.clock_limits.status();
+    let status = if wns_ps < 0.0 || limits == LimitStatus::Violated {
         "VIOLATED"
-    } else if paths.is_empty() {
+    } else if limits == LimitStatus::Unchecked {
+        "UNCHECKED"
+    } else if paths.is_empty() && limits == LimitStatus::NoLimits {
         "UNCONSTRAINED"
     } else {
         "MET"
@@ -1217,6 +1220,49 @@ mod tests {
         serde_json::from_str::<serde_json::Value>(&met_json).expect("valid RFC 8259 JSON");
         assert!(met_json.contains("\"status\":\"MET\""), "{met_json}");
         assert!(met_json.contains("\"wns_ps\":0"), "{met_json}");
+    }
+
+    #[test]
+    fn an_unchecked_or_broken_limit_shows_in_the_status() {
+        // `A` of the first cell, `INV`.
+        let library = LIBERTY.replacen("pin ( A ) {", "pin ( A ) { min_period : 100;", 1);
+        assert_ne!(library, LIBERTY);
+        let status = |sdc: &str| {
+            let request = build_payload(
+                Some(230.0),
+                include_str!("../../fixtures/inv_chain/inv_chain.v"),
+                sdc,
+                "",
+            )
+            .replace(LIBERTY, &library);
+            let report: serde_json::Value =
+                serde_json::from_str(&run_sta_json(&request).unwrap()).unwrap();
+            report["status"].as_str().unwrap().to_owned()
+        };
+        // The clock of the fixture is virtual: it reaches no pin.
+        assert_eq!(
+            status(include_str!("../../fixtures/inv_chain/inv_chain.sdc")),
+            "UNCHECKED"
+        );
+        // Limits alone, with no timed path: checked, then broken.
+        let limits_only = |period: u32| {
+            let request = build_payload(
+                None,
+                "module top (clk);\n  input clk;\n  wire w;\n  \
+                 INV i (.A(clk), .ZN(w));\nendmodule\n",
+                &format!(
+                    "create_clock -name clk -period {period} [get_ports clk]\nset_input_transition 5 [get_ports clk]\n"
+                ),
+                "",
+            )
+            .replace(LIBERTY, &library);
+            let report: serde_json::Value =
+                serde_json::from_str(&run_sta_json(&request).unwrap()).unwrap();
+            assert!(report["paths"].as_array().unwrap().is_empty());
+            report["status"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(limits_only(230), "MET");
+        assert_eq!(limits_only(90), "VIOLATED");
     }
 
     #[test]
