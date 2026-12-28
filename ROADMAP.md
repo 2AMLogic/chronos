@@ -295,10 +295,11 @@ Also true on `main`:
 The four timing exceptions of plan step 4 are implemented, and so is the
 effective capacitance of plan step 5 (#161), with the cell's own transition
 in its driver (#171) and the ramp-driven wire behind it (#197). The default
-wire model has been weighed against each and stays Elmore. The `clear` and
-`preset` arcs of plan step 3 are timed (#172), characterized for a flip-flop
-with one asynchronous pin (#188), and extracted by the black-box model of a
-block (#198).
+wire model has been weighed against each and stays Elmore. The engine times
+`clear` and `preset` arcs on flip-flops (#172) and extracts them in a block's
+black-box model (#198). The characterizer measures those arcs for flip-flops
+with one asynchronous pin (#188), flip-flops with both a clear and a preset,
+and latches with a clear, a preset, or both (#199).
 
 ## Next
 
@@ -311,9 +312,7 @@ plan step 5 as the README states it. The next work is the first item of
 - **Extend the cell characterizer** (plan step 6) beyond combinational
   cells, flip-flops and latches to the leakage and internal power of
   latches, which depend on the stored state (combinational cells have
-  theirs, #174, and flip-flops theirs, #182), to latches with clear or
-  preset and to registers with both a clear and a preset, whose arcs to the
-  outputs a flip-flop with one of them has (#188)
+  theirs, #174, and flip-flops theirs, #182)
   ([`README.md` §Why build this](README.md#why-build-this), item 2).
 - **In-process multi-corner STA**: all PVT/RC corners over one compiled timing
   graph (README §Why build this, item 1). The plan has no step for it.

@@ -1,8 +1,9 @@
 //! Flip-flops built from ngspice's built-in MOS models with original
-//! parameters, characterized live, with and without an asynchronous reset.
-//! Each reported margin is confirmed by separate hand-written decks at one
-//! resolution on either side of it, and each delay and transition from the
-//! assertion of the reset against a hand-written deck of its own.
+//! parameters, characterized live, without an asynchronous reset, with one,
+//! and with both a clear and a preset. Each reported margin is confirmed by
+//! separate hand-written decks at one resolution on either side of it, and
+//! each delay and transition from the assertion of a reset against a
+//! hand-written deck of its own.
 
 mod common;
 
@@ -13,7 +14,7 @@ use chronos::liberty::{
 use chronos::sta::Transition::{self, Fall, Rise};
 use chronos_char::{
     characterize, characterize_with_report, Assertion, Capture, Check, Corner, Error, Limits,
-    Measurement, Ngspice, Outcome, Rest, SetupHold, Simulator, Stimulus, Sweep,
+    Measurement, Ngspice, Outcome, Reset, Rest, SetupHold, Simulator, Stimulus, Sweep,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -36,6 +37,8 @@ library (late) {
 const SOURCE: &str = ".include tests/data/models.sp\n.include tests/data/flops.sp";
 const RESET_SKELETON: &str = include_str!("data/flops_reset.lib");
 const RESET_SOURCE: &str = ".include tests/data/models.sp\n.include tests/data/flops_reset.sp";
+const BOTH_SKELETON: &str = include_str!("data/flops_both.lib");
+const BOTH_SOURCE: &str = ".include tests/data/models.sp\n.include tests/data/flops_both.sp";
 // The first reset flip-flop with the polarity of its clear reversed: the
 // skeleton says RN clears while high, where the subcircuit clears while it
 // is low.
@@ -65,6 +68,7 @@ const CLEAR_ASSERTION: Assertion<'static> = Assertion {
     data_high: true,
     pin: "RN",
     active_high: false,
+    asserted: None,
     assert_at_ps: 825.0,
     ramp_ps: 10.0,
     horizon_ps: 830.0,
@@ -102,9 +106,11 @@ const SWEEP: Sweep = Sweep {
 
 /// One flip-flop with an asynchronous reset: its cell, its reset pin and
 /// the rail the pin asserts, the clock edge that captures, the edge the pin
-/// releases on, the level of Q while the reset holds, its instance in a
-/// hand-written deck, and each output with the edge the assertion drives it
-/// to.
+/// releases on, the level of Q while the reset holds, its subcircuit file
+/// and instance in a hand-written deck, the other asynchronous pin of a
+/// cell with both, held at its inactive level in those decks, and each
+/// output with the edge the assertion drives it to.
+#[derive(Debug)]
 struct ResetFlop {
     cell: &'static str,
     pin: &'static str,
@@ -112,7 +118,9 @@ struct ResetFlop {
     rising: bool,
     release: Transition,
     reset_q_high: bool,
+    file: &'static str,
     instance: &'static str,
+    other: Option<(&'static str, f64)>,
     outputs: &'static [(&'static str, Transition)],
 }
 
@@ -136,7 +144,9 @@ const RESET_FLOPS: [ResetFlop; 2] = [
         rising: true,
         release: Rise,
         reset_q_high: false,
+        file: "flops_reset.sp",
         instance: "X ck d rst q v 0 DFFRN",
+        other: None,
         outputs: &[("Q", Fall)],
     },
     // A falling-edge flip-flop with an active-high preset: Q rises and the
@@ -148,7 +158,38 @@ const RESET_FLOPS: [ResetFlop; 2] = [
         rising: false,
         release: Fall,
         reset_q_high: true,
+        file: "flops_reset.sp",
         instance: "X d ck rst q qn v 0 DFFNP",
+        other: None,
+        outputs: &[("Q", Rise), ("QN", Fall)],
+    },
+];
+
+// The pins of DFFRP, a rising-edge flip-flop with an active-low clear and
+// an active-high preset, each measured with the other held inactive.
+const BOTH_PINS: [ResetFlop; 2] = [
+    ResetFlop {
+        cell: "DFFRP",
+        pin: "RN",
+        asserted: 0.0,
+        rising: true,
+        release: Rise,
+        reset_q_high: false,
+        file: "flops_both.sp",
+        instance: "X ck d rst other q qn v 0 DFFRP",
+        other: Some(("P", 0.0)),
+        outputs: &[("Q", Fall), ("QN", Rise)],
+    },
+    ResetFlop {
+        cell: "DFFRP",
+        pin: "P",
+        asserted: 1.2,
+        rising: true,
+        release: Fall,
+        reset_q_high: true,
+        file: "flops_both.sp",
+        instance: "X ck d other rst q qn v 0 DFFRP",
+        other: Some(("RN", 1.2)),
         outputs: &[("Q", Rise), ("QN", Fall)],
     },
 ];
@@ -377,18 +418,21 @@ fn reset_deck(
     let output_edge = if flop.reset_q_high { "fall" } else { "rise" };
     let clock_edge = if flop.rising { "rise" } else { "fall" };
     let released = 1.2 - flop.asserted;
-    let end = 1000.0 + release_ramp + 300.0;
+    // The characterizer reads the final level a settling time after a
+    // horizon one settled margin and the release ramp past the edge.
+    let end = 700.0 + SETTINGS.settled_ps + release_ramp + simulator().settle_ps;
     format!(
         "\
 * hand-written reset check: {}, {}, margin {margin} ps
 .include models.sp
-.include flops_reset.sp
+.include {}
 .temp 25
 .options reltol=1e-5
 Vdd v 0 1.2
 Vck ck 0 PWL(0 {inactive} {clock})
 Vd d 0 {data}
 Vrst rst 0 PWL(0 {} {})
+{}
 {}
 Cload q 0 2f
 .tran 0.2p {end}p 0 0.2p
@@ -399,11 +443,20 @@ Cload q 0 2f
 ",
         flop.cell,
         if recovery { "recovery" } else { "removal" },
+        flop.file,
         flop.asserted,
         edge(release_at, flop.asserted, released, release_ramp),
+        other(flop),
         flop.instance,
         end - 0.1
     )
+}
+
+// The source holding the other asynchronous pin of a flip-flop with both at
+// its inactive level in a hand-written deck, if it has one.
+fn other(flop: &ResetFlop) -> String {
+    flop.other
+        .map_or_else(String::new, |(_, level)| format!("Vother other 0 {level}"))
 }
 
 // The criterion of the characterizer for the reset checks, restated for
@@ -460,13 +513,14 @@ fn assertion_deck(
         "\
 * hand-written assertion check: {}/{output} {driven}, ramp {ramp_ps} ps, load {load_ff} fF
 .include models.sp
-.include flops_reset.sp
+.include {}
 .temp 25
 .options reltol=1e-5
 Vdd v 0 1.2
 Vck ck 0 PWL(0 {inactive} {clock})
 Vd d 0 {data}
 Vrst rst 0 PWL(0 {released} {})
+{}
 {}
 Cload {node} 0 {load_ff}f
 .tran 0.2p {end}p 0 0.2p
@@ -478,7 +532,9 @@ Cload {node} 0 {load_ff}f
 .end
 ",
         flop.cell,
+        flop.file,
         edge(1000.0, released, flop.asserted, ramp_ps),
+        other(flop),
         flop.instance,
         end - 0.1
     )
@@ -499,6 +555,302 @@ fn asserted(
         ramp(slew),
         load_ff,
     ))
+}
+
+// Invalid controls must be caught before even listing the first deck. The
+// empty source cannot simulate the valid first request in each batch.
+#[test]
+fn ngspice_rejects_invalid_assertion_controls_before_simulation() {
+    let lib = Library::from_ast(&parse(BOTH_SKELETON).unwrap()).unwrap();
+    let cell = lib.cell("DFFRP").unwrap();
+    let backend = Ngspice::new("");
+    for (pin, second, diagnostic) in [
+        (
+            "TYPO",
+            Some(("P", true)),
+            "TYPO is not a declared clear or preset pin",
+        ),
+        (
+            "RN",
+            Some(("TYPO", true)),
+            "TYPO is not a declared clear or preset pin",
+        ),
+        ("RN", Some(("RN", false)), "repeated asynchronous pin RN"),
+        ("D", None, "D is not a declared clear or preset pin"),
+        ("RN", Some(("P", false)), "active polarity of P"),
+    ] {
+        let invalid = Assertion {
+            pin,
+            asserted: second,
+            ..CLEAR_ASSERTION
+        };
+        let err = backend
+            .assert(cell, SWEEP.corner, &[CLEAR_ASSERTION, invalid])
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Invalid(detail) if detail.contains("DFFRP") && detail.contains(diagnostic)),
+            "{err}"
+        );
+    }
+    // The secondary preset needs its own source even when the request
+    // assigns another role to that same input.
+    let both = Assertion {
+        asserted: Some(("P", true)),
+        ..CLEAR_ASSERTION
+    };
+    for (clock, data, output, diagnostic) in [
+        ("CK", "P", "Q", "data shares asynchronous pin P"),
+        ("RN", "D", "Q", "clock shares asynchronous pin RN"),
+        ("CK", "D", "P", "output shares asynchronous pin P"),
+        ("D", "D", "Q", "clock and data share pin D"),
+        ("CK", "D", "D", "output pin D must have direction Output"),
+        (
+            "CK",
+            "MISSING",
+            "Q",
+            "data pin MISSING must have direction Input",
+        ),
+    ] {
+        let invalid = Assertion {
+            clock,
+            data,
+            output,
+            ..both
+        };
+        let err = backend
+            .assert(cell, SWEEP.corner, &[both, invalid])
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Invalid(detail) if detail.contains("DFFRP") && detail.contains(diagnostic)),
+            "{err}"
+        );
+    }
+    // A caller can also supply a cell assembled in memory. The ff group
+    // names RN, but the pin list has no terminal for the source to drive.
+    let mut missing_input = cell.clone();
+    missing_input.pins.retain(|pin| pin.name != "RN");
+    let err = backend
+        .assert(&missing_input, SWEEP.corner, &[CLEAR_ASSERTION])
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Invalid(detail) if detail.contains("DFFRP") && detail.contains("RN")),
+        "{err}"
+    );
+}
+
+#[test]
+fn ngspice_rejects_invalid_capture_controls_before_simulation() {
+    let lib = Library::from_ast(&parse(BOTH_SKELETON).unwrap()).unwrap();
+    let cell = lib.cell("DFFRP").unwrap();
+    let backend = Ngspice::new("");
+    let capture = Capture {
+        clock: "CK",
+        data: "D",
+        output: "Q",
+        clock_edge: Rise,
+        output_edge: Rise,
+        clock_at_ps: [20.0, 100.0, 200.0],
+        data_high: true,
+        data_at_ps: None,
+        horizon_ps: 260.0,
+        clock_ramp_ps: 10.0,
+        clock_return_ramp_ps: 10.0,
+        data_ramp_ps: 10.0,
+        load_ff: 2.0,
+        load_all_outputs: false,
+        rise_v: 0.6,
+        fall_v: 0.6,
+        output_v: 0.6,
+        slew_from_v: 0.12,
+        slew_to_v: 1.08,
+        reset: None,
+    };
+    let invalid = Capture {
+        reset: Some(Reset::Asserted {
+            pin: "TYPO",
+            active_high: true,
+        }),
+        ..capture
+    };
+    let err = backend
+        .capture(cell, SWEEP.corner, &[capture, invalid])
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Invalid(detail) if detail.contains("DFFRP") && detail.contains("TYPO")),
+        "{err}"
+    );
+    // Even an implicitly inactive control must keep its terminal.
+    let invalid = Capture {
+        data: "RN",
+        ..capture
+    };
+    let err = backend
+        .capture(cell, SWEEP.corner, &[capture, invalid])
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Invalid(detail) if detail.contains("DFFRP") && detail.contains("RN")),
+        "{err}"
+    );
+}
+
+// A declared control the deck cannot drive would be grounded, which asserts
+// an active-low clear under a request that never mentions it.
+#[test]
+fn ngspice_rejects_an_unreadable_control_that_no_request_names() {
+    let backend = Ngspice::new("");
+    let capture = Capture {
+        clock: "CK",
+        data: "D",
+        output: "Q",
+        clock_edge: Rise,
+        output_edge: Rise,
+        clock_at_ps: [20.0, 100.0, 200.0],
+        data_high: true,
+        data_at_ps: None,
+        horizon_ps: 260.0,
+        clock_ramp_ps: 10.0,
+        clock_return_ramp_ps: 10.0,
+        data_ramp_ps: 10.0,
+        load_ff: 2.0,
+        load_all_outputs: false,
+        rise_v: 0.6,
+        fall_v: 0.6,
+        output_v: 0.6,
+        slew_from_v: 0.12,
+        slew_to_v: 1.08,
+        reset: None,
+    };
+    let preset_only = Assertion {
+        pin: "P",
+        active_high: true,
+        asserted: None,
+        ..CLEAR_ASSERTION
+    };
+    for (clear, diagnostic) in [
+        ("!(RN & RN)", "expected clear of DFFRP to name one pin"),
+        ("P'", "to name two pins"),
+    ] {
+        let skeleton = BOTH_SKELETON.replace("clear : \"RN'\"", &format!("clear : \"{clear}\""));
+        assert_ne!(skeleton, BOTH_SKELETON);
+        let lib = Library::from_ast(&parse(&skeleton).unwrap()).unwrap();
+        let cell = lib.cell("DFFRP").unwrap();
+        for err in [
+            backend.capture(cell, SWEEP.corner, &[capture]).unwrap_err(),
+            backend
+                .assert(cell, SWEEP.corner, &[preset_only])
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(&err, Error::Invalid(detail) if detail.contains(diagnostic)),
+                "{clear}: {err}"
+            );
+        }
+    }
+    // A cell assembled in memory can lack the terminal the group names.
+    let lib = Library::from_ast(&parse(BOTH_SKELETON).unwrap()).unwrap();
+    let mut cell = lib.cell("DFFRP").unwrap().clone();
+    cell.pins.retain(|pin| pin.name != "RN");
+    let err = backend
+        .assert(&cell, SWEEP.corner, &[preset_only])
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Invalid(detail) if detail.contains("to name an input pin, not RN")),
+        "{err}"
+    );
+}
+
+#[test]
+fn ngspice_rejects_invalid_resting_controls_before_simulation() {
+    let lib = Library::from_ast(&parse(BOTH_SKELETON).unwrap()).unwrap();
+    let cell = lib.cell("DFFRP").unwrap();
+    let backend = Ngspice::new("");
+    let state = Rest {
+        clock: "CK",
+        data: "D",
+        clock_edge: Rise,
+        clock_high: false,
+        data_high: true,
+        state_high: true,
+        clock_ramp_ps: 10.0,
+        data_ramp_ps: 10.0,
+        resets: vec![("RN", true), ("P", false)],
+    };
+    for (resets, culprit) in [
+        (vec![("RN", true), ("TYPO", false)], "TYPO"),
+        (vec![("RN", true), ("RN", false)], "RN"),
+        (vec![("P", false)], "RN"),
+    ] {
+        let invalid = Rest {
+            resets,
+            ..state.clone()
+        };
+        let err = backend
+            .resting(cell, SWEEP.corner, &[state.clone(), invalid])
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Invalid(detail) if detail.contains("DFFRP") && detail.contains(culprit)),
+            "{err}"
+        );
+    }
+    let invalid = Rest {
+        clock: "P",
+        ..state.clone()
+    };
+    let err = backend
+        .resting(cell, SWEEP.corner, &[state, invalid])
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Invalid(detail) if detail.contains("clock shares asynchronous pin P")),
+        "{err}"
+    );
+}
+
+#[test]
+fn resting_with_both_controls_requires_the_declared_bit_and_output_levels() {
+    if !installed() {
+        return;
+    }
+    let lib = Library::from_ast(&parse(BOTH_SKELETON).unwrap()).unwrap();
+    let cell = lib.cell("DFFRP").unwrap();
+    let backend = Ngspice::new(BOTH_SOURCE);
+    let preset_wins = Rest {
+        clock: "CK",
+        data: "D",
+        clock_edge: Rise,
+        clock_high: false,
+        data_high: false,
+        state_high: true,
+        clock_ramp_ps: 10.0,
+        data_ramp_ps: 10.0,
+        resets: vec![("RN", false), ("P", true)],
+    };
+    let valid = std::slice::from_ref(&preset_wins);
+    let current = backend.resting(cell, SWEEP.corner, valid).unwrap();
+    assert!(matches!(&current[..], [amps] if amps.is_finite() && *amps > 0.0));
+
+    let impossible = Rest {
+        state_high: false,
+        ..preset_wins.clone()
+    };
+    let err = backend
+        .resting(cell, SWEEP.corner, &[impossible])
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Invalid(detail) if detail.contains("DFFRP") && detail.contains("IQ")),
+        "{err}"
+    );
+
+    // IQ still agrees with the requested bit, but the actual low QN
+    // disagrees with its output function when the declaration says H/H.
+    let high_high = BOTH_SKELETON.replace("clear_preset_var2 : L", "clear_preset_var2 : H");
+    let lib = Library::from_ast(&parse(&high_high).unwrap()).unwrap();
+    let err = backend
+        .resting(lib.cell("DFFRP").unwrap(), SWEEP.corner, valid)
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Measurement(detail) if detail.contains("DFFRP/QN")),
+        "{err}"
+    );
 }
 
 #[test]
@@ -762,7 +1114,16 @@ fn mos_flip_flops_recover_and_remove_at_the_reported_margins() {
             }
         }
         // The engine reads the library and reports both checks on it.
-        common::reset_checks(&lib, flop.cell, flop.pin, flop.rising, flop.release);
+        common::reset_checks(
+            &lib,
+            flop.cell,
+            "CK",
+            "D",
+            "Q",
+            flop.pin,
+            flop.rising,
+            flop.release,
+        );
     }
     // Every table point reports its runs, and its margin is the one written:
     // per cell, setup and hold over two data edges and recovery and removal
@@ -1020,9 +1381,328 @@ fn mos_reset_flip_flops_assert_at_the_reported_delays() {
         // The engine reads the library and times a path from the pin through
         // each of its assertion arcs, at each slew of the grid.
         for &slew in SWEEP.slews_ps {
-            common::assertion_paths(&lib, flop.cell, flop.pin, &outputs, assertion, [slew, slew]);
+            common::assertion_paths(
+                &lib,
+                flop.cell,
+                "CK",
+                "D",
+                flop.pin,
+                &outputs,
+                assertion,
+                [slew, slew],
+                &[],
+            );
         }
     }
+}
+
+// DFFRP has both a clear and a preset. Each pin's recovery and removal
+// margins are confirmed with the other pin held inactive by three
+// hand-written decks at one resolution on either side of the reported
+// margin, each delay and transition of each pin's assertion against a
+// hand-written deck of its own, and both pins asserted together leave Q
+// high and QN low, as the skeleton states. Reproduce with ngspice on
+// `PATH`, from the workspace root:
+//
+// ```sh
+// cargo test -p chronos-char --test sequential_ngspice mos_flip_flop_with_clear_and_preset -- --nocapture
+// ```
+#[test]
+fn mos_flip_flop_with_clear_and_preset() {
+    if !installed() {
+        return;
+    }
+    let started = Instant::now();
+    let simulator = Ngspice {
+        step_ps: 0.2,
+        settle_ps: 150.0,
+        ..Ngspice::new(BOTH_SOURCE)
+    };
+    let (text, report) = characterize_with_report(BOTH_SKELETON, &SWEEP, &simulator).unwrap();
+    eprintln!(
+        "characterized DFFRP in {:.1} s",
+        started.elapsed().as_secs_f64()
+    );
+    let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
+    let cell = lib.cell("DFFRP").unwrap();
+    for pin in ["CK", "D", "RN", "P"] {
+        assert!(cell.pin(pin).unwrap().capacitance.is_some_and(|c| c > 0.0));
+    }
+    let resolution = SETTINGS.limits.resolution_ps;
+    let outputs: Vec<&str> = BOTH_PINS[0]
+        .outputs
+        .iter()
+        .map(|(output, _)| *output)
+        .collect();
+    for flop in &BOTH_PINS {
+        let kinds = [TimingType::RecoveryRising, TimingType::RemovalRising];
+        for (kind, recovery) in [(kinds[0], true), (kinds[1], false)] {
+            let group = check(&lib, flop.cell, flop.pin, kind);
+            assert_eq!(group.related_pin.as_deref(), Some("CK"));
+            assert_eq!(
+                (
+                    group.rise_constraint.is_some(),
+                    group.fall_constraint.is_some()
+                ),
+                (flop.release == Rise, flop.release == Fall),
+                "{kind:?}"
+            );
+            let table = if flop.release == Rise {
+                &group.rise_constraint
+            } else {
+                &group.fall_constraint
+            };
+            for &clock_slew in SWEEP.slews_ps {
+                for &release_slew in SWEEP.slews_ps {
+                    let reported = value(table, clock_slew, release_slew);
+                    let stimulus = |margin: f64| {
+                        run(&reset_deck(
+                            flop,
+                            recovery,
+                            margin,
+                            (ramp(clock_slew), ramp(release_slew)),
+                        ))
+                    };
+                    let above = stimulus(reported + resolution);
+                    let below = stimulus(reported - resolution);
+                    let q_high = !flop.reset_q_high;
+                    if recovery {
+                        let settled = stimulus(200.0)
+                            .delay_ps
+                            .expect("the settled release captures");
+                        eprintln!(
+                            "{} recovery: {:.3} ps; settled {settled:.3} ps; +res delay {:?} final {:.3}; -res delay {:?} final {:.3}",
+                            flop.pin, reported, above.delay_ps, above.final_v, below.delay_ps, below.final_v
+                        );
+                        assert!(
+                            ends_at(&above, q_high),
+                            "{}: release at {reported} ps + resolution should capture: {:?}",
+                            flop.pin,
+                            above
+                        );
+                        assert!(
+                            !ends_at(&below, q_high),
+                            "{}: release at {reported} ps - resolution should not capture: {:?}",
+                            flop.pin,
+                            below
+                        );
+                    } else {
+                        eprintln!(
+                            "{} removal: {:.3} ps; +res delay {:?} final {:.3}; -res delay {:?} final {:.3}",
+                            flop.pin, reported, above.delay_ps, above.final_v, below.delay_ps, below.final_v
+                        );
+                        assert!(
+                            ends_at(&above, !q_high),
+                            "{}: release at {reported} ps + resolution should keep the reset: {:?}",
+                            flop.pin,
+                            above
+                        );
+                        assert!(
+                            !ends_at(&below, !q_high),
+                            "{}: release at {reported} ps - resolution should capture: {:?}",
+                            flop.pin,
+                            below
+                        );
+                    }
+                }
+            }
+        }
+        let assertion = flop.assertion();
+        for &(output, output_edge) in flop.outputs {
+            let pin = cell.pin(output).unwrap();
+            let arc = pin
+                .timing
+                .iter()
+                .find(|arc| arc.related_pin.as_deref() == Some(flop.pin))
+                .unwrap_or_else(|| panic!("the arc from {} of {}/{}", flop.pin, flop.cell, output));
+            assert_eq!(
+                arc.timing_type,
+                Some(if output_edge == Rise {
+                    TimingType::Preset
+                } else {
+                    TimingType::Clear
+                })
+            );
+            assert_eq!(
+                arc.timing_sense,
+                Some(if assertion == output_edge {
+                    TimingSense::PositiveUnate
+                } else {
+                    TimingSense::NegativeUnate
+                })
+            );
+            let (delay, transition) = if output_edge == Rise {
+                (&arc.cell_rise, &arc.rise_transition)
+            } else {
+                (&arc.cell_fall, &arc.fall_transition)
+            };
+            let rail = if (flop.reset_q_high) != (output == "QN") {
+                1.2
+            } else {
+                0.0
+            };
+            for &slew in SWEEP.slews_ps {
+                for &load in SWEEP.loads_ff {
+                    let reading = asserted(flop, output, output_edge, slew, load);
+                    let (delay_ps, slew_ps) = (
+                        reading.delay_ps.expect("the output crosses its threshold"),
+                        reading
+                            .slew_ps
+                            .expect("the output crosses both slew thresholds"),
+                    );
+                    assert!((reading.final_v - rail).abs() <= 0.05 * 1.2, "{flop:?}");
+                    let (d, t) = (value(delay, slew, load), value(transition, slew, load));
+                    eprintln!(
+                        "{}/{output} from {} {output_edge:?} slew {slew} load {load}: delay {d:.4} ps, hand-written {delay_ps:.4} ps ({:+.4}); transition {t:.4} ps, hand-written {slew_ps:.4} ps ({:+.4})",
+                        flop.cell, flop.pin, delay_ps - d, slew_ps - t
+                    );
+                    assert!((delay_ps - d).abs() <= ASSERTION_TOLERANCE_PS, "{flop:?}");
+                    assert!((slew_ps - t).abs() <= ASSERTION_TOLERANCE_PS, "{flop:?}");
+                }
+            }
+        }
+    }
+    // Every table point reports its runs, and its margin is the one
+    // written: setup and hold over two data edges and, per pin, recovery
+    // and removal over its one release edge.
+    assert_eq!(
+        report.searches.len(),
+        8 * SWEEP.slews_ps.len() * SWEEP.slews_ps.len()
+    );
+    for s in &report.searches {
+        let pin = BOTH_PINS.iter().find(|f| f.pin == s.pin);
+        let kind = match (s.check, pin) {
+            (Check::Setup, _) => TimingType::SetupRising,
+            (Check::Hold, _) => TimingType::HoldRising,
+            (Check::Recovery, _) => TimingType::RecoveryRising,
+            (Check::Removal, _) => TimingType::RemovalRising,
+        };
+        match s.check {
+            Check::Recovery | Check::Removal => {
+                assert_eq!(s.edge, pin.unwrap().release, "{s:?}");
+            }
+            Check::Setup | Check::Hold => assert!(pin.is_none() && s.pin == "D", "{s:?}"),
+        }
+        let group = check(&lib, &s.cell, &s.pin, kind);
+        let table = if s.edge == Rise {
+            &group.rise_constraint
+        } else {
+            &group.fall_constraint
+        };
+        assert_eq!(s.margin_ps, value(table, s.clock_slew_ps, s.data_slew_ps));
+        assert!((3..=24).contains(&s.runs), "{s:?}");
+    }
+    // Both pins assert on one ramp: the preset dominates, so Q ends high
+    // and QN low, which the characterizer's own check reads before any
+    // table. The initializing capture stores 0, so Q starts low.
+    let output_high = Assertion {
+        output: "Q",
+        output_edge: Rise,
+        data_high: false,
+        asserted: Some(("P", true)),
+        ..CLEAR_ASSERTION
+    };
+    let readings = simulator
+        .assert(
+            cell,
+            SWEEP.corner,
+            &[
+                output_high,
+                Assertion {
+                    output: "QN",
+                    output_edge: Fall,
+                    ..output_high
+                },
+            ],
+        )
+        .unwrap();
+    for (reading, rail) in readings.iter().zip([1.2, 0.0]) {
+        eprintln!("both asserted: {reading:?}");
+        assert!((reading.final_v - rail).abs() <= 0.05 * 1.2, "{reading:?}");
+    }
+    // The engine reads the library and times a design with it: both checks
+    // on each pin, and a path from each pin through each of its arcs.
+    for flop in &BOTH_PINS {
+        common::reset_checks(
+            &lib,
+            flop.cell,
+            "CK",
+            "D",
+            "Q",
+            flop.pin,
+            true,
+            flop.release,
+        );
+        for &slew in SWEEP.slews_ps {
+            common::assertion_paths(
+                &lib,
+                flop.cell,
+                "CK",
+                "D",
+                flop.pin,
+                &outputs,
+                flop.assertion(),
+                [slew, slew],
+                &[],
+            );
+        }
+    }
+    // Twenty leakage groups: eight with both pins inactive, four with the
+    // clear asserted alone, four with the preset alone and four with both,
+    // where IQ is high. Each realizable combination selects exactly one.
+    assert_eq!(cell.leakage_power.len(), 20);
+    for ck in [false, true] {
+        for d in [false, true] {
+            for (rn, p) in [(false, false), (false, true), (true, false), (true, true)] {
+                for iq in [false, true] {
+                    let forced = match (rn, p) {
+                        // RN low clears, P high presets, both preset.
+                        (false, false) => Some(false),
+                        (false, true) | (true, true) => Some(true),
+                        (true, false) => None,
+                    };
+                    let selected: Vec<_> = cell
+                        .leakage_power
+                        .iter()
+                        .filter(|group| {
+                            Expr::parse(group.when.as_deref().unwrap()).unwrap().eval(
+                                &|name: &str| {
+                                    Some(match name {
+                                        "CK" => ck,
+                                        "D" => d,
+                                        "IQ" => iq,
+                                        "RN" => rn,
+                                        "P" => p,
+                                        other => panic!("unexpected variable {other}"),
+                                    })
+                                },
+                            )
+                        })
+                        .collect();
+                    match forced {
+                        Some(state) if state != iq => assert!(selected.is_empty()),
+                        _ => assert_eq!(selected.len(), 1, "RN={rn} P={p} IQ={iq}"),
+                    }
+                }
+            }
+        }
+    }
+    // A skeleton stating the opposite, that the clear dominates, is refused
+    // before any table with the typed error naming both pins.
+    let wrong = BOTH_SKELETON
+        .replace("clear_preset_var1 : H;", "clear_preset_var1 : L;")
+        .replace("clear_preset_var2 : L;", "clear_preset_var2 : H;");
+    assert_ne!(wrong, BOTH_SKELETON);
+    let err = characterize(&wrong, &SWEEP, &Ngspice::new(BOTH_SOURCE)).unwrap_err();
+    eprintln!("clear stated to dominate: {err}");
+    assert!(
+        matches!(
+            &err,
+            Error::ResetLevels { cell, clear, preset, output, edge: Fall, reading }
+                if cell == "DFFRP" && clear == "RN" && preset == "P" && output == "Q" && *reading > 1.1
+        ),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -1817,7 +2497,7 @@ fn resting_leakage_requires_the_requested_bit_on_a_delayed_clock() {
             state_high,
             clock_ramp_ps: ramp(8.0),
             data_ramp_ps: ramp(8.0),
-            reset: None,
+            resets: Vec::new(),
         };
         let expected = if state_high {
             SWEEP.corner.voltage * 1e-6
@@ -1831,7 +2511,9 @@ fn resting_leakage_requires_the_requested_bit_on_a_delayed_clock() {
                 settle_ps,
                 ..backend
             };
-            let currents = backend.resting(cell, SWEEP.corner, &[state]).unwrap();
+            let currents = backend
+                .resting(cell, SWEEP.corner, std::slice::from_ref(&state))
+                .unwrap();
             assert!(
                 (currents[0] - expected).abs() < 1e-9,
                 "{state:?}: {currents:?}"
@@ -1840,7 +2522,9 @@ fn resting_leakage_requires_the_requested_bit_on_a_delayed_clock() {
 
         // A reversed output cannot be repaired by waiting. Its supply
         // current is still finite and plausible.
-        let err = broken.resting(cell, SWEEP.corner, &[state]).unwrap_err();
+        let err = broken
+            .resting(cell, SWEEP.corner, std::slice::from_ref(&state))
+            .unwrap_err();
         assert!(
             matches!(&err, Error::Measurement(s) if s.contains("LATE_SENSE/QN")),
             "{err}"
@@ -1889,7 +2573,7 @@ fn resting_decks_drive_physical_clock_and_reset_levels() {
                     state_high: flop.reset_q_high,
                     clock_ramp_ps: 10.0,
                     data_ramp_ps: 10.0,
-                    reset: Some((flop.pin, reset_high)),
+                    resets: vec![(flop.pin, reset_high)],
                 });
             }
         }
@@ -1904,8 +2588,8 @@ fn resting_decks_drive_physical_clock_and_reset_levels() {
                     data_ramp_ps: ramp_ps,
                     // The data ramps too, where that cannot fight an
                     // asserted reset.
-                    data_high: state.data_high != (state.reset.unwrap().1 != (flop.asserted > 0.0)),
-                    ..*state
+                    data_high: state.data_high != (state.resets[0].1 != (flop.asserted > 0.0)),
+                    ..state.clone()
                 })
                 .collect();
             let backend = Ngspice {
@@ -1917,7 +2601,7 @@ fn resting_decks_drive_physical_clock_and_reset_levels() {
         for (state, measured) in states.iter().cycle().zip(currents) {
             let expected = SWEEP.corner.voltage
                 * (1e-6 * f64::from(u8::from(state.clock_high))
-                    + 2e-6 * f64::from(u8::from(state.reset.unwrap().1)));
+                    + 2e-6 * f64::from(u8::from(state.resets[0].1)));
             assert!(
                 (measured - expected).abs() < 1e-9,
                 "{} {state:?}: {measured} A vs {expected} A",
