@@ -197,7 +197,9 @@
 //! launch and holds on the edge of the capture's own cycle, as before.
 //! The common period spans at most 1000 cycles of either clock; two clocks
 //! with none within that, say of 1 ps and of π ps, are a
-//! [`StaError::NoCommonPeriod`] naming the path, never a guess. The edge
+//! [`StaError::NoCommonPeriod`] naming the path, never a guess; waveforms so
+//! far out that an `f64` cannot tell their edges apart are a
+//! [`StaError::UnresolvedEdges`]. The edge
 //! pairs depend on waveform phase, before network latency, and every edge
 //! keeps the place in the cycle the waveform gives it: a clock of waveform
 //! `{50 90}` rises at 50 ps and falls at 90 ps of every period, so a path
@@ -607,7 +609,7 @@ pub use parasitics::{AnnotationError, WireModel};
 use slew::SlewScale;
 
 use clock_paths::ClockUses;
-use edges::{paired_edges, ClockEdge, MAX_COMMON_CYCLES};
+use edges::{paired_edges, unclocked_edges, ClockEdge, PairError, MAX_COMMON_CYCLES};
 use exceptions::{Capture, Origin, Requirement, Tag};
 
 /// Analyzes the timing of `netlist` under `constraints`.
@@ -2118,6 +2120,32 @@ impl fmt::Display for Transition {
     }
 }
 
+/// The error of a check at `pin` whose two clocks pair no edges.
+fn pair_error(
+    error: PairError,
+    pin: String,
+    launch: ClockEdge,
+    capture_name: &str,
+    capture: ClockEdge,
+) -> StaError {
+    let name = capture_name.to_owned();
+    match error {
+        PairError::NoCommonPeriod => StaError::NoCommonPeriod {
+            pin,
+            launch_period: launch.period,
+            capture: name,
+            capture_period: capture.period,
+            limit: MAX_COMMON_CYCLES,
+        },
+        PairError::Unresolved => StaError::UnresolvedEdges {
+            pin,
+            launch_phase: launch.phase,
+            capture: name,
+            capture_phase: capture.phase,
+        },
+    }
+}
+
 /// The edges in the order the analysis visits them. Among candidates that
 /// bring the same arrival the one visited last is kept, so a rising edge wins
 /// over a falling one.
@@ -2229,6 +2257,18 @@ pub enum StaError {
         capture_period: f64,
         /// The most cycles of either clock a common period may span.
         limit: usize,
+    },
+    /// The waveforms of a launch and a capture clock are so far from zero,
+    /// or from each other, that their adjacent edges cannot be told apart.
+    UnresolvedEdges {
+        /// The pin the check is at.
+        pin: String,
+        /// The time of the launch edge in ps.
+        launch_phase: f64,
+        /// The name of the capture clock.
+        capture: String,
+        /// The time of the capture edge in ps.
+        capture_phase: f64,
     },
     /// Data that counts from an edge of a clock reaches a latch enabled by
     /// a clock of another period. A latch is timed within one period: its
@@ -2443,6 +2483,15 @@ impl fmt::Display for StaError {
             } => write!(
                 f,
                 "the path to {pin:?} counts from a clock of period {launch_period} ps and is captured by clock {capture:?} of period {capture_period} ps, which have no common period within {limit} cycles of either"
+            ),
+            Self::UnresolvedEdges {
+                pin,
+                launch_phase,
+                capture,
+                capture_phase,
+            } => write!(
+                f,
+                "the path to {pin:?} counts from an edge at {launch_phase} ps and is captured by clock {capture:?} with an edge at {capture_phase} ps: their adjacent edges cannot be told apart"
             ),
             Self::LatchClockPeriod {
                 pin,
@@ -4616,21 +4665,23 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             self.phase(closing.tag).unwrap_or_default(),
             enable.clock.period,
         );
-        let Some(launch) = launch else {
-            return Ok(closing.time);
+        let capture_cycles = match launch {
+            Some(launch) => {
+                paired_edges(launch, closing_edge, Analysis::Max)
+                    .map_err(|error| {
+                        pair_error(
+                            error,
+                            self.netlist
+                                .report_name(self.graph.vertices[latch.data.0].terminal),
+                            launch,
+                            enable.name,
+                            closing_edge,
+                        )
+                    })?
+                    .1
+            }
+            None => unclocked_edges(Analysis::Max).1,
         };
-        let (_, capture_cycles) =
-            paired_edges(launch, closing_edge, Analysis::Max).ok_or_else(|| {
-                StaError::NoCommonPeriod {
-                    pin: self
-                        .netlist
-                        .report_name(self.graph.vertices[latch.data.0].terminal),
-                    launch_period: launch.period,
-                    capture: enable.name.to_owned(),
-                    capture_period: enable.clock.period,
-                    limit: MAX_COMMON_CYCLES,
-                }
-            })?;
         Ok(closing.time + capture_cycles * enable.clock.period)
     }
 
@@ -5455,19 +5506,18 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 // reported on the cycles of that pair.
                 let (launch_cycles, capture_cycles) = match (capture, launch) {
                     (Some(capture), Some(launch)) => {
-                        paired_edges(launch, capture.waveform(), analysis).ok_or_else(|| {
-                            StaError::NoCommonPeriod {
-                                pin: pin.to_owned(),
-                                launch_period: launch.period,
-                                capture: capture.name.to_owned(),
-                                capture_period: period,
-                                limit: MAX_COMMON_CYCLES,
-                            }
+                        paired_edges(launch, capture.waveform(), analysis).map_err(|error| {
+                            pair_error(
+                                error,
+                                pin.to_owned(),
+                                launch,
+                                capture.name,
+                                capture.waveform(),
+                            )
                         })?
                     }
-                    // An explicit arrival that names no clock uses cycle
-                    // zero for hold and cycle one for setup.
-                    _ => (0.0, f64::from(analysis == Analysis::Max)),
+                    // An explicit arrival that names no clock.
+                    _ => unclocked_edges(analysis),
                 };
                 // A multicycle path counts its setup cycles, which move the
                 // hold check too, in one clock and its hold cycles in
@@ -6203,6 +6253,7 @@ mod tests {
     use crate::liberty::{parse as parse_library, Library};
     use crate::netlist::{link, parse};
     use crate::sdc;
+    use crate::sdc::{Checks, Exception, MulticyclePath};
     use crate::test_ngspice::{ngspice_on_path, no_ngspice};
 
     type R<T> = Result<T, Box<dyn std::error::Error>>;
@@ -12223,6 +12274,119 @@ mod tests {
         let removal = path(&timing, "s1/RN", Analysis::Min);
         check(removal, 71.0, 26.4, 44.6);
         check_pin_slacks(&timing, removal, "f1/CK");
+        Ok(())
+    }
+
+    /// The two registers `f` on `fast` and `s` on `slow`, `f` into `s`.
+    const TWO_REGISTERS: &str = "module top (fast, slow, din, dout);\n  input fast, slow, din;\n  output dout;\n  wire q;\n  DFF f (.CK(fast), .D(din), .Q(q));\n  DFF s (.CK(slow), .D(q), .Q(dout));\nendmodule\n";
+
+    #[test]
+    fn long_periods_keep_a_capture_shortly_after_the_launch() -> R<()> {
+        let library = library_with(CONSTRAINT_TEMPLATES, &rising())?;
+        let netlist = design(TWO_REGISTERS, &library)?;
+        let slack = |launch: f64, capture: f64, analysis: Analysis| -> R<f64> {
+            let constraints = clocks(
+                &[
+                    ("fast", launch, &[0.0, launch / 2.0], Some("fast")),
+                    ("slow", capture, &[1.0, capture / 2.0], Some("slow")),
+                ],
+                "fast",
+                None,
+            );
+            let timing = analyze(&netlist, &constraints)?;
+            Ok(path(&timing, "s/D", analysis).slack)
+        };
+        // 1000 cycles of the first are 999 of the second, and the launch at 0
+        // is captured at 1 ps: the setup slack is that of one long period.
+        let (launch, capture) = (1_998_000.0, 2_000_000.0);
+        near(
+            slack(launch, capture, Analysis::Max)?,
+            slack(launch, launch, Analysis::Max)?,
+        );
+        // One picosecond more on each and they no longer repeat in time.
+        assert!(matches!(
+            slack(1_998_001.0, 2_000_001.0, Analysis::Max),
+            Err(error) if error.to_string().contains("common period")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_waveform_too_far_from_zero_to_resolve_its_edges_is_refused() -> R<()> {
+        let library = library_with(CONSTRAINT_TEMPLATES, &rising())?;
+        let netlist = design(TWO_REGISTERS, &library)?;
+        let far = 1e17;
+        let constraints = clocks(
+            &[
+                ("fast", 100.0, &[0.0, 50.0], Some("fast")),
+                ("slow", 100.0, &[far, far + 48.0], Some("slow")),
+            ],
+            "fast",
+            None,
+        );
+        assert!(matches!(
+            analyze(&netlist, &constraints),
+            Err(StaError::UnresolvedEdges { pin, capture, .. })
+                if pin == "s/D" && capture == "slow"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_multiplier_of_zero_built_by_hand_is_refused() -> R<()> {
+        let library = library_with(CONSTRAINT_TEMPLATES, &rising())?;
+        let netlist = design(TWO_REGISTERS, &library)?;
+        for checks in [Checks::Setup, Checks::Hold, Checks::Both] {
+            let mut constraints = clocks(
+                &[
+                    ("fast", 100.0, &[0.0, 50.0], Some("fast")),
+                    ("slow", 100.0, &[0.0, 50.0], Some("slow")),
+                ],
+                "fast",
+                None,
+            );
+            constraints
+                .exceptions
+                .push(Exception::MulticyclePath(MulticyclePath {
+                    path: crate::sdc::Path {
+                        from: None,
+                        through: Vec::new(),
+                        to: None,
+                    },
+                    checks,
+                    edge: None,
+                    reference: None,
+                    multiplier: 0,
+                }));
+            assert_eq!(
+                analyze(&netlist, &constraints),
+                Err(StaError::UnsupportedException {
+                    command: "set_multicycle_path",
+                    what: "a multiplier of 0".to_owned(),
+                })
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_unclocked_input_borrows_the_same_at_a_latch_and_through_it() -> R<()> {
+        let library = library_with(
+            CONSTRAINT_TEMPLATES,
+            &(latch("LATH", Transition::Rise) + &buffer("G20", 20.0)),
+        )?;
+        let netlist = design(&chain("G20", "G20"), &library)?;
+        let mut constraints = two_phase(0.0);
+        let input = constraints.inputs.get_mut("d").expect("the input d");
+        (input.arrival_min, input.arrival_max) = (110.0, 110.0);
+        input.reference = InputReference::Unclocked;
+        let timing = analyze(&netlist, &constraints)?;
+
+        // `l1` closes at 140 ps in the cycle that captures an unclocked path.
+        let at_l1 = path(&timing, "l1/D", Analysis::Max);
+        assert_eq!(borrows(at_l1), [("l1/D", (10.0, 40.0))]);
+        let at_l2 = path(&timing, "l2/D", Analysis::Max);
+        assert_eq!(borrows(at_l2)[0], ("l1/D", (10.0, 40.0)));
         Ok(())
     }
 

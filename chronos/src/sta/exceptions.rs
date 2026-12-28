@@ -316,8 +316,8 @@ impl Exceptions {
     ///
     /// # Errors
     ///
-    /// Returns a [`StaError::UnsupportedException`] for the
-    /// `-rise` or `-fall` flag, for `-through` naming a clock, and for
+    /// Returns a [`StaError::UnsupportedException`] for a multiplier of
+    /// zero, the `-rise` or `-fall` flag, for `-through` naming a clock, and for
     /// `-from` or `-to` naming a net that is not a port; and a
     /// [`StaError::ExceptionBudget`] when the states need more bits than a
     /// [`Tag`] holds.
@@ -366,6 +366,10 @@ impl Exceptions {
                 super::finite(value, command)?;
             }
             let unsupported = |what: String| StaError::UnsupportedException { command, what };
+            // The SDC setter refuses it; constraints built by hand may not.
+            if let Effect::Multicycle { multiplier: 0, .. } = effect {
+                return Err(unsupported("a multiplier of 0".to_owned()));
+            }
             if let Some(edge) = edge {
                 return Err(unsupported(format!("the {} flag", flag(edge))));
             }

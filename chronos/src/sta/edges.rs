@@ -31,11 +31,34 @@ use super::Analysis;
 /// timed against a guess: [`super::StaError::NoCommonPeriod`].
 pub(super) const MAX_COMMON_CYCLES: usize = 1000;
 
-/// Two edges of the two clocks are the same time when they differ by less
-/// than this fraction of the common period, which is far above the rounding
-/// of the edge times and far below the distance of any two distinct edges of
-/// clocks stated in picoseconds.
-const CLOSE: f64 = 1e-9;
+/// The rounding allowed in an edge time or in the span of a common period, as
+/// a fraction of the magnitudes it is computed from: a few dozen units in the
+/// last place. Times that differ by more are distinct.
+const ROUNDING: f64 = 32.0 * f64::EPSILON;
+
+/// The edges of a clock are told apart only where the rounding of their
+/// times is below this fraction of the period.
+const RESOLUTION: f64 = 1e-6;
+
+/// The most steps that correct the estimate of a cycle number. Where the
+/// edges are resolved the estimate is off by no more than one or two.
+const MAX_CORRECTIONS: usize = 4;
+
+/// Why [`paired_edges`] pairs no edges of two clocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PairError {
+    /// They have no common period within [`MAX_COMMON_CYCLES`].
+    NoCommonPeriod,
+    /// Their waveforms are so far from zero, or from each other, that
+    /// adjacent edges cannot be told apart in an `f64`.
+    Unresolved,
+}
+
+/// The pair of a path that counts from no clock: cycle zero of the capture
+/// clock under `Min` and cycle one under `Max`, from launch cycle zero.
+pub(super) fn unclocked_edges(analysis: Analysis) -> (f64, f64) {
+    (0.0, f64::from(analysis == Analysis::Max))
+}
 
 /// A clock edge: the time of the edge in the first period of the clock's
 /// waveform, and the period. A data path counts from one, and a check
@@ -59,27 +82,30 @@ impl ClockEdge {
     }
 
     /// The first edge at or after `time`, in cycles from the first one.
-    fn first_at_or_after(self, time: f64, close: f64) -> f64 {
-        let mut cycles = ((time - self.phase) / self.period).ceil();
-        while self.at(cycles) < time - close {
-            cycles += 1.0;
-        }
-        while self.at(cycles - 1.0) >= time - close {
-            cycles -= 1.0;
-        }
-        cycles
+    fn first_at_or_after(self, time: f64, close: f64) -> Option<f64> {
+        let estimate = ((time - self.phase) / self.period).ceil();
+        self.corrected(estimate, |at| at >= time - close)
     }
 
     /// The first edge strictly after `time`, in cycles from the first one.
-    fn first_after(self, time: f64, close: f64) -> f64 {
-        let mut cycles = ((time - self.phase) / self.period).floor() + 1.0;
-        while self.at(cycles) <= time + close {
-            cycles += 1.0;
+    fn first_after(self, time: f64, close: f64) -> Option<f64> {
+        let estimate = ((time - self.phase) / self.period).floor() + 1.0;
+        self.corrected(estimate, |at| at > time + close)
+    }
+
+    /// The first cycle whose edge time is `late` enough, from an estimate of
+    /// it. `None` where [`MAX_CORRECTIONS`] steps do not find it.
+    fn corrected(self, mut cycles: f64, late: impl Fn(f64) -> bool) -> Option<f64> {
+        for _ in 0..MAX_CORRECTIONS {
+            if !late(self.at(cycles)) {
+                cycles += 1.0;
+            } else if late(self.at(cycles - 1.0)) {
+                cycles -= 1.0;
+            } else {
+                return Some(cycles);
+            }
         }
-        while self.at(cycles - 1.0) > time + close {
-            cycles -= 1.0;
-        }
-        cycles
+        None
     }
 }
 
@@ -105,10 +131,14 @@ pub(super) fn common_period(launch: f64, capture: f64) -> Option<CommonPeriod> {
             return None;
         }
         let span = launch_cycles as f64 * launch;
-        ((span - capture_cycles as f64 * capture).abs() <= CLOSE * span).then_some(CommonPeriod {
-            launch: launch_cycles,
-            capture: capture_cycles,
-        })
+        // Only the rounding of the two products: periods whose cycles differ
+        // by any more than that do not repeat together there.
+        ((span - capture_cycles as f64 * capture).abs() <= ROUNDING * span).then_some(
+            CommonPeriod {
+                launch: launch_cycles,
+                capture: capture_cycles,
+            },
+        )
     })
 }
 
@@ -116,41 +146,52 @@ pub(super) fn common_period(launch: f64, capture: f64) -> Option<CommonPeriod> {
 /// counted from the first period of each waveform: the launch edge a data
 /// path counts from and the capture edge it is timed against. The numbers
 /// are whole; where a waveform starts before zero they may be negative, as
-/// the edge that far before the first one. `None` where the clocks have no
-/// common period within [`MAX_COMMON_CYCLES`].
+/// the edge that far before the first one.
+///
+/// # Errors
+///
+/// [`PairError::NoCommonPeriod`] where the clocks have no common period
+/// within [`MAX_COMMON_CYCLES`], and [`PairError::Unresolved`] where their
+/// adjacent edges cannot be told apart.
 pub(super) fn paired_edges(
     launch: ClockEdge,
     capture: ClockEdge,
     analysis: Analysis,
-) -> Option<(f64, f64)> {
-    let common = common_period(launch.period, capture.period)?;
-    let close = CLOSE * common.launch as f64 * launch.period;
-    Some(match analysis {
+) -> Result<(f64, f64), PairError> {
+    let common = common_period(launch.period, capture.period).ok_or(PairError::NoCommonPeriod)?;
+    let scale = launch.phase.abs() + capture.phase.abs() + common.launch as f64 * launch.period;
+    let close = ROUNDING * scale;
+    if !close.is_finite() || close >= RESOLUTION * launch.period.min(capture.period) {
+        return Err(PairError::Unresolved);
+    }
+    let mut best: Option<(f64, f64, f64)> = None;
+    let mut keep = |distance: f64, i: f64, j: f64| {
+        if best.is_none_or(|(kept, _, _)| distance < kept) {
+            best = Some((distance, i, j));
+        }
+    };
+    match analysis {
         Analysis::Max => {
-            let mut best: Option<(f64, f64, f64)> = None;
             for i in 0..common.launch {
                 let from = launch.at(i as f64);
-                let j = capture.first_after(from, close);
-                let distance = capture.at(j) - from;
-                if best.is_none_or(|(kept, _, _)| distance < kept) {
-                    best = Some((distance, i as f64, j));
-                }
+                let j = capture
+                    .first_after(from, close)
+                    .ok_or(PairError::Unresolved)?;
+                keep(capture.at(j) - from, i as f64, j);
             }
-            best.map(|(_, i, j)| (i, j))?
         }
         Analysis::Min => {
-            let mut best: Option<(f64, f64, f64)> = None;
             for j in 0..common.capture {
                 let at = capture.at(j as f64);
-                let i = launch.first_at_or_after(at, close);
-                let distance = launch.at(i) - at;
-                if best.is_none_or(|(kept, _, _)| distance < kept) {
-                    best = Some((distance, i, j as f64));
-                }
+                let i = launch
+                    .first_at_or_after(at, close)
+                    .ok_or(PairError::Unresolved)?;
+                keep(launch.at(i) - at, i, j as f64);
             }
-            best.map(|(_, i, j)| (i, j))?
         }
-    })
+    }
+    best.map(|(_, i, j)| (i, j))
+        .ok_or(PairError::NoCommonPeriod)
 }
 
 #[cfg(test)]
@@ -161,7 +202,7 @@ mod tests {
         ClockEdge::new(phase, period)
     }
 
-    fn near(actual: Option<(f64, f64)>, expected: (usize, usize)) {
+    fn near(actual: Result<(f64, f64), PairError>, expected: (usize, usize)) {
         let (i, j) = expected;
         let (a, b) = actual.expect("a pair of edges");
         assert!(
@@ -342,5 +383,36 @@ mod tests {
             paired_edges(edge(-50.0, 60.0), edge(-50.0, 100.0), Analysis::Min),
             (0, 0),
         );
+    }
+
+    #[test]
+    fn a_small_phase_difference_of_long_periods_keeps_the_edges_apart() {
+        // 1000 cycles of 1 998 000 ps are 999 of 2 000 000 ps. The capture
+        // 1 ps after the launch is a pair, not the launch edge itself.
+        let (launch, capture) = (edge(0.0, 1_998_000.0), edge(1.0, 2_000_000.0));
+        near(paired_edges(launch, capture, Analysis::Max), (0, 0));
+        // For hold that capture is matched by the next launch, not by the
+        // one 1 ps before it.
+        let (i, j) = paired_edges(launch, capture, Analysis::Min).expect("a pair");
+        assert!(launch.at(i) >= capture.at(j), "({i}, {j})");
+    }
+
+    #[test]
+    fn periods_one_picosecond_from_a_common_period_have_none() {
+        // The two spans differ by exactly 1 ps in about 2e9 ps.
+        assert_eq!(common_period(1_998_001.0, 2_000_001.0), None);
+    }
+
+    #[test]
+    fn edges_that_an_f64_cannot_tell_apart_are_refused() {
+        for (launch, capture) in [(1e30, 0.0), (0.0, -1e30), (1e30, 1e30), (f64::MAX, 0.0)] {
+            for analysis in [Analysis::Max, Analysis::Min] {
+                assert_eq!(
+                    paired_edges(edge(launch, 100.0), edge(capture, 150.0), analysis),
+                    Err(PairError::Unresolved),
+                    "{launch} and {capture}"
+                );
+            }
+        }
     }
 }
