@@ -435,10 +435,12 @@ fn sta_path(path: &sta::Path) -> PathReport {
                     sta::Adjustment::Recovery(_) => "library recovery time",
                     sta::Adjustment::Removal(_) => "library removal time",
                     // The oracle states both uncertainties under one label,
-                    // with the sign of the analysis.
+                    // with the sign of the analysis; the credit likewise.
                     sta::Adjustment::SetupUncertainty(_) | sta::Adjustment::HoldUncertainty(_) => {
                         "clock uncertainty"
                     }
+                    sta::Adjustment::SetupReconvergence(_)
+                    | sta::Adjustment::HoldReconvergence(_) => "clock reconvergence pessimism",
                 }
                 .to_string(),
                 delay_ps: adjustment.signed(),

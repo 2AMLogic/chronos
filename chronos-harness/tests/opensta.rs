@@ -692,6 +692,65 @@ fn retains_signed_clock_uncertainty_in_the_required_time_breakdown() {
     }
 }
 
+/// A `clock reconvergence pessimism` row is an adjustment with the sign of
+/// its analysis, after the uncertainty and before the check. The program
+/// prints the row on every check, zero where it gives nothing back, and a
+/// zero row adds no term, as a chronos report states none.
+#[test]
+fn reads_the_clock_reconvergence_pessimism_row_when_it_is_not_zero() {
+    let report = parse_report(SIMPLE_PATHS).unwrap();
+    for analysis in [Analysis::Min, Analysis::Max] {
+        assert!(
+            path(&report, "out1", analysis)
+                .adjustments
+                .iter()
+                .all(|term| term.label != "clock reconvergence pessimism"),
+            "{analysis}: a zero row adds no term"
+        );
+    }
+    // The late path of the hand-written report, given 4 ps back: the terms
+    // after the row and the required time move with it.
+    let credited = SIMPLE_PATHS
+        .replacen(
+            "   0.00   10.00   clock reconvergence pessimism\n  -2.00    8.00   clock uncertainty\n  -1.00    7.00   output external delay\n           7.00   data required time\n---------------------------------------------------------\n           7.00   data required time\n          -7.00   data arrival time\n---------------------------------------------------------\n           0.00   slack (MET)",
+            "   4.00   14.00   clock reconvergence pessimism\n  -2.00   12.00   clock uncertainty\n  -1.00   11.00   output external delay\n          11.00   data required time\n---------------------------------------------------------\n          11.00   data required time\n          -7.00   data arrival time\n---------------------------------------------------------\n           4.00   slack (MET)",
+            1,
+        )
+        .replacen(
+            "   0.00    0.00   clock network delay (ideal)\n   2.00    2.00   clock uncertainty\n  -3.00   -1.00   output external delay\n          -1.00   data required time\n---------------------------------------------------------\n          -1.00   data required time",
+            "   0.00    0.00   clock network delay (ideal)\n  -4.00   -4.00   clock reconvergence pessimism\n   2.00   -2.00   clock uncertainty\n  -3.00   -5.00   output external delay\n          -5.00   data required time\n---------------------------------------------------------\n          -5.00   data required time",
+            1,
+        )
+        .replacen("           8.00   slack (MET)", "          12.00   slack (MET)", 1);
+    assert_ne!(credited, SIMPLE_PATHS);
+    assert!(credited.matches("clock reconvergence pessimism").count() == 2);
+    let report = parse_report(&credited).unwrap();
+    report.validate().unwrap();
+    for (analysis, credit, uncertainty, external_delay, required, slack) in [
+        (Analysis::Max, 4.0, -2.0, -1.0, 11.0, 4.0),
+        (Analysis::Min, -4.0, 2.0, -3.0, -5.0, 12.0),
+    ] {
+        let path = path(&report, "out1", analysis);
+        assert_eq!(
+            path.adjustments
+                .iter()
+                .map(|term| (term.label.as_str(), term.delay_ps))
+                .collect::<Vec<_>>(),
+            [
+                ("clock reconvergence pessimism", credit),
+                ("clock uncertainty", uncertainty),
+                ("output external delay", external_delay)
+            ],
+            "{analysis}"
+        );
+        assert_eq!(path.required_ps, required, "{analysis}");
+        assert_eq!(path.slack_ps, slack, "{analysis}");
+    }
+    // A capture reference counts the clock rows before the credit alone.
+    let max = path(&report, "out1", Analysis::Max);
+    assert_eq!(max.capture_reference.unwrap().latency_ps, 0.0);
+}
+
 #[test]
 fn rejects_a_report_truncated_before_its_last_slack() {
     let text = captured("inv_chain");
