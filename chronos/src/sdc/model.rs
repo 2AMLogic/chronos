@@ -49,6 +49,37 @@ pub struct Clock {
     /// ([`Constraints::set_port_clock_uncertainty`]). I/O references always
     /// use the clock's margins.
     pub uncertainty: MinMax<f64>,
+    /// How `create_generated_clock` derives the clock from another one, or
+    /// `None` for a clock of `create_clock`. A generated clock has no
+    /// [`Clock::sources`], and its [`Clock::period`] and [`Clock::waveform`]
+    /// are zero here: they come from its master, which is found in the
+    /// netlist when the constraints are converted for
+    /// [`chronos::sta`](crate::sta).
+    pub generated: Option<GeneratedClock>,
+}
+
+/// What `create_generated_clock` states of a clock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedClock {
+    /// The port or pin the clock is defined on.
+    pub target: Terminal,
+    /// `-source`: a port or pin that the master clock reaches.
+    pub source: Terminal,
+    /// `-master_clock`: which clock at `-source` is the master.
+    pub master: Option<String>,
+    /// `-divide_by` or `-multiply_by`.
+    pub ratio: ClockRatio,
+    /// `-invert`.
+    pub invert: bool,
+}
+
+/// How the frequency of a generated clock relates to that of its master.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClockRatio {
+    /// `-divide_by`.
+    Divide(u32),
+    /// `-multiply_by`.
+    Multiply(u32),
 }
 
 impl Clock {
@@ -63,6 +94,7 @@ impl Clock {
             propagated: false,
             latency: ClockLatency::default(),
             uncertainty: MinMax::default(),
+            generated: None,
         }
     }
 }
@@ -484,7 +516,7 @@ impl<'n> Constraints<'n> {
     /// already, and [`SdcErrorKind::NotAPort`] for a source that is not a port
     /// of the netlist.
     pub fn create_clock(&mut self, clock: Clock) -> Result<(), SdcErrorKind> {
-        if !clock.period.is_finite() || clock.period <= 0.0 {
+        if clock.generated.is_none() && (!clock.period.is_finite() || clock.period <= 0.0) {
             return Err(SdcErrorKind::InvalidPeriod {
                 text: clock.period.to_string(),
             });

@@ -7,6 +7,8 @@ use crate::liberty::Direction;
 use crate::netlist::NetId;
 use crate::sdc::{self, Constraints, Delay, MinMax, PortConstraints, RiseFall};
 
+mod generated;
+
 use super::{
     Analysis, Clock, ClockLatency, ClockPropagation, InputConstraint, InputReference, Latency,
     OutputConstraint, TimingConstraints, Uncertainty,
@@ -46,6 +48,18 @@ pub enum SdcConversionError {
     SharedClockSource { clock: String, port: String },
     /// A clock uncertainty on a port that sources no clock.
     PortWithoutClock { port: String },
+    /// No clock reaches the `-source` of a generated clock, or the clock of
+    /// its `-master_clock` does not.
+    MissingMaster { clock: String },
+    /// Several clocks reach the `-source` of a generated clock that names no
+    /// `-master_clock`.
+    AmbiguousMaster { clock: String, masters: Vec<String> },
+    /// Generated clocks that derive from each other.
+    GeneratedClockLoop { clocks: Vec<String> },
+    /// The port or pin of a generated clock sources another clock already.
+    SharedGeneratedSource { clock: String, pin: String },
+    /// The netlist has no timing graph to find a master clock in.
+    ClockGraph { reason: String },
 }
 
 impl fmt::Display for SdcConversionError {
@@ -81,6 +95,24 @@ impl fmt::Display for SdcConversionError {
                 f,
                 "the source {port:?} of clock {clock:?} is already in use"
             ),
+            Self::MissingMaster { clock } => write!(
+                f,
+                "no master clock reaches the -source of generated clock {clock:?}"
+            ),
+            Self::AmbiguousMaster { clock, masters } => write!(
+                f,
+                "generated clock {clock:?} needs -master_clock: {masters:?} reach its -source"
+            ),
+            Self::GeneratedClockLoop { clocks } => {
+                write!(f, "generated clocks {clocks:?} form a loop")
+            }
+            Self::SharedGeneratedSource { clock, pin } => write!(
+                f,
+                "the pin {pin:?} of generated clock {clock:?} is already in use"
+            ),
+            Self::ClockGraph { reason } => {
+                write!(f, "no timing graph to find a master clock in: {reason}")
+            }
             Self::PortWithoutClock { port } => write!(
                 f,
                 "the clock uncertainty on {port:?} needs a clock defined on the port"
@@ -118,7 +150,12 @@ impl TryFrom<&Constraints<'_>> for TimingConstraints {
         let netlist = sdc.netlist();
         let nets = &netlist.nets;
         let mut sources = HashSet::new();
+        let mut generated = Vec::new();
         for clock in &sdc.clocks {
+            if clock.generated.is_some() {
+                generated.push(clock);
+                continue;
+            }
             let converted = convert_clock(clock, sdc, &mut sources)?;
             if timing
                 .clocks
@@ -129,6 +166,10 @@ impl TryFrom<&Constraints<'_>> for TimingConstraints {
                     clock: clock.name.clone(),
                 });
             }
+        }
+
+        if !generated.is_empty() {
+            generated::convert(sdc, &generated, &mut timing.clocks)?;
         }
 
         for (i, bit) in nets.iter().enumerate() {
@@ -204,6 +245,7 @@ fn convert_clock(
         }
     }
     Ok(Clock {
+        generated: None,
         period: clock.period,
         waveform: clock.waveform.to_vec(),
         propagation: if clock.propagated {

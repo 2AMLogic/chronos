@@ -45,6 +45,8 @@ impl Analyzer<'_, '_> {
         let mut uses = vec![[ClockUses::default(); 2]; self.starts.len()];
         for &v in &self.graph.order {
             let start = self.starts[v.0];
+            // A generated clock's pin takes nothing from what drives it.
+            let generated = self.generated_at(v).is_some();
             let clock_port = start.is_some_and(|s| matches!(s.source, StartSource::Clock(_)));
             let physical_root = !clock_port && self.delay_root(&self.graph.vertices[v.0]);
             for to in EDGES_BY_INDEX {
@@ -63,7 +65,8 @@ impl Analyzer<'_, '_> {
                         }
                     }
                 }
-                for (edge, from) in self.fanin_transitions(v, to) {
+                let fanin = (!generated).then(|| self.fanin_transitions(v, to));
+                for (edge, from) in fanin.into_iter().flatten() {
                     let source = uses[edge.from.0][from.index()];
                     if clock_to_output(edge) {
                         at.data |= source.waveform;
@@ -77,6 +80,13 @@ impl Analyzer<'_, '_> {
                     }
                 }
                 uses[v.0][to.index()] = at;
+            }
+        }
+        // A generated clock starts with the transition of the arcs that
+        // drive its pin, also where its master is ideal.
+        for (v, at) in uses.iter_mut().enumerate() {
+            if self.generated_at(VertexId(v)).is_some() {
+                at.iter_mut().for_each(|at| at.physical = true);
             }
         }
         // A clock-only output with no output delay needs a matching bound
@@ -121,10 +131,11 @@ impl Analyzer<'_, '_> {
                 let at = &mut uses[v.0][to.index()];
                 at.network |= self.graph.vertices[v.0].clock || limited[v.0] || !at.data;
                 let needed = *at;
+                let generated = self.generated_at(v).is_some();
                 for (edge, from) in self.fanin_transitions(v, to) {
                     if !clock_to_output(edge) {
                         let source = &mut uses[edge.from.0][from.index()];
-                        source.data |= needed.data && source.waveform;
+                        source.data |= needed.data && source.waveform && !generated;
                         source.network |= needed.network;
                         source.physical |= needed.physical;
                     }

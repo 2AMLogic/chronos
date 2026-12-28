@@ -756,6 +756,7 @@ fn constraints_can_be_built_in_rust_without_a_file() -> R<()> {
 
     sdc.create_clock(Clock::new("vclk", 100.0))?;
     sdc.create_clock(Clock {
+        generated: None,
         name: "in1".to_owned(),
         period: 50.0,
         waveform: [0.0, 25.0],
