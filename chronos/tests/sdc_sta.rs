@@ -2164,3 +2164,126 @@ fn an_undriven_alias_and_a_tied_net_start_no_arrival() {
     assert_eq!(y.startpoint, "a[0]");
     assert_eq!(y.points[0].pin, "a[0]");
 }
+
+#[test]
+fn only_a_cut_that_removes_a_clock_edge_hides_a_missing_capture_clock() {
+    let library = stdcells();
+    let analyzed = |a: &str, command: &str| {
+        let verilog = format!(
+            "module top(input clk, input e, input d, output q);
+             wire n; NAND2 g(.A({a}), .B(e), .ZN(n)); DFF ff(.CK(n), .D(d), .Q(q));
+             endmodule"
+        );
+        let design = parse_design(&verilog).unwrap();
+        let netlist = link(&design.modules[0], &library).unwrap();
+        let source = format!(
+            "create_clock -name ck -period 100 [get_ports clk]
+             set_input_delay 1 -clock ck [get_ports {{e d}}]
+             set_output_delay 1 -clock ck [get_ports q]
+             set_input_transition 1 [all_inputs]
+             {command}"
+        );
+        let constraints = sdc::parse(&source, &netlist, &library).unwrap();
+        analyze(
+            &netlist,
+            &TimingConstraints::try_from(&constraints).unwrap(),
+        )
+    };
+    let cut = "set_disable_timing -from A -to ZN [get_cells g]";
+    // A constant never delivered a clock, so the cut did not take it away.
+    for command in ["", cut] {
+        assert!(
+            matches!(
+                analyzed("1'b1", command),
+                Err(StaError::NoCaptureClock { .. })
+            ),
+            "{command}"
+        );
+    }
+    assert!(analyzed("clk", cut).unwrap().paths.is_empty());
+}
+
+#[test]
+fn a_register_cut_off_from_its_clock_launches_under_a_bound_alone() {
+    let launched = |commands: &str| {
+        let result = time_design(
+            "module top(input clk, input e, input d, output q);
+             wire n; NAND2 g(.A(clk), .B(e), .ZN(n)); DFF ff(.CK(n), .D(d), .Q(q));
+             endmodule",
+            &format!(
+                "create_clock -name ck -period 100 [get_ports clk]
+                 set_propagated_clock [get_clocks ck]
+                 set_input_delay 1 -clock ck [get_ports {{e d}}]
+                 set_output_delay 1 -clock ck [get_ports q]
+                 set_input_transition 1 [all_inputs]
+                 set_disable_timing -from A -to ZN [get_cells g]
+                 {commands}"
+            ),
+        );
+        result.paths.iter().filter(|p| p.endpoint == "q").count()
+    };
+    assert_eq!(launched(""), 0);
+    // A bound elsewhere changes nothing; one on the launch times it.
+    assert_eq!(
+        launched("set_max_delay 10 -from [get_ports d] -to [get_ports q]"),
+        0
+    );
+    assert_ne!(
+        launched("set_max_delay 10 -from [get_pins ff/CK] -to [get_ports q]"),
+        0
+    );
+}
+
+#[test]
+fn a_disconnected_cut_loop_leaves_the_other_transitions_alone() {
+    let timed = |extra: &str, command: &str| {
+        let result = time_design(
+            &format!(
+                "module top(input a, input b, output w);
+                 wire n, m; BUF u1(.A(a), .Z(n)); BUF u4(.A(n), .Z(m));
+                 NAND2 u5(.A(m), .B(b), .ZN(w));
+                 {extra}
+                 endmodule"
+            ),
+            &format!(
+                "create_clock -name v -period 100
+                 set_input_delay 1 -clock v [get_ports {{a b}}]
+                 set_output_delay 1 -clock v [get_ports w]
+                 set_input_transition 50 [get_ports a]
+                 set_input_transition 1 [get_ports b]
+                 set_disable_timing [get_pins u1/Z]
+                 {command}"
+            ),
+        );
+        let path = result
+            .paths
+            .iter()
+            .find(|p| p.endpoint == "w" && p.analysis == Analysis::Max)
+            .unwrap();
+        let slew = result.slews.iter().find(|s| s.pin == "u4/A").unwrap().slew;
+        (path.arrival, path.slack, slew)
+    };
+    let alone = timed("", "");
+    assert!(alone.2 > 0.0);
+    assert_eq!(
+        timed(
+            "wire x, y; NAND2 l1(.A(y), .B(y), .ZN(x)); NAND2 l2(.A(x), .B(x), .ZN(y));",
+            "set_disable_timing [get_pins l1/ZN]"
+        ),
+        alone
+    );
+}
+
+#[test]
+fn a_disabled_input_port_creates_no_data_demand_on_an_ideal_clock() {
+    let result = time_design(
+        "module top(input clk, input d, output y); NAND2 g(.A(clk), .B(d), .ZN(y)); endmodule",
+        "create_clock -name ck -period 100 [get_ports clk]
+         set_input_transition 5 [get_ports clk]
+         set_max_delay 10 -through [get_pins g/B] -to [get_ports y]
+         set_disable_timing [get_ports d]",
+    );
+    assert!(result.paths.is_empty());
+    let output = result.slews.iter().find(|s| s.pin == "y").unwrap();
+    assert_eq!(output.slew, 5.0);
+}

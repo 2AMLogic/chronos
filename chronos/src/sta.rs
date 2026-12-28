@@ -2870,6 +2870,9 @@ pub(crate) struct Analyzer<'a, 'lib> {
     clock_port_inputs: Vec<Option<Start<'a>>>,
     /// Which clock waveforms and clock-origin data paths each vertex carries.
     clock_uses: Vec<[ClockUses; 2]>,
+    /// The clock edges that would reach each vertex with no timing disabled.
+    /// Empty where nothing is left out of the graph.
+    uncut_clocks: Vec<[bool; 2]>,
     /// The net bit each vertex drives, if it is the driver of one.
     driven: Vec<Option<NetId>>,
     /// The lumped capacitance in fF of each net bit.
@@ -2950,6 +2953,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             starts: Vec::new(),
             clock_port_inputs: Vec::new(),
             clock_uses: Vec::new(),
+            uncut_clocks: Vec::new(),
             driven: Vec::new(),
             caps: Vec::new(),
             fanout: Vec::new(),
@@ -3062,6 +3066,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     ) -> Result<(), StaError> {
         if !self.launches.is_empty() {
             self.clock_uses = self.clock_uses(endpoints);
+            if !self.graph.removed.is_empty() {
+                self.uncut_clocks = self.uncut_clocks();
+            }
         }
         let mut wire = self.wire()?;
         self.find_driven();
@@ -3844,9 +3851,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     }
 
     /// Floating pins and input ports seed a physical transition even without
-    /// a timing constraint. A terminal tied to a constant never switches.
+    /// a timing constraint. A terminal tied to a constant never switches, and
+    /// a load whose driver is disabled has no transition of its own.
     fn delay_root(&self, vertex: &Vertex<'_>) -> bool {
         (vertex.fanin.is_empty() || (vertex.is_port() && vertex.direction != Direction::Output))
+            && !vertex.net_cut
             && !self.tied_to_constant(vertex.terminal)
     }
 
@@ -4002,7 +4011,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let mut arrivals: Vec<Arrivals> = vec![Arrivals::default(); self.graph.vertices.len()];
         let mut physical = vec![PhysicalSlew::default(); arrivals.len()];
         for (v, vertex) in self.graph.vertices.iter().enumerate() {
-            if self.delay_root(vertex) && !vertex.net_cut {
+            if self.delay_root(vertex) {
                 physical[v] = self.starts[v].map_or([0.0; 2], |s| s.slew).map(Some);
             }
         }
@@ -4380,7 +4389,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             ArrivalTag::Data {
                 selectors: self.exceptions.at_start(self.netlist, edge.from.0, &origin),
                 phase: self.phase(source_tag),
-                origin: if clock.is_none() && self.has_delay_bounds {
+                // A register no clock reaches is timed by a bound alone.
+                origin: if clock.is_none() {
                     DataOrigin::BoundOnly
                 } else {
                     DataOrigin::Constrained
@@ -5191,8 +5201,13 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 }
             }
             if captures.len() == before {
-                // Disabled timing took the clock away: the check is not made.
-                if !self.has_delay_bounds && self.graph.vertices[check.related.0].cut_off {
+                // Disabled timing took the clock edge away: the check is not
+                // made.
+                let cut = self
+                    .uncut_clocks
+                    .get(check.related.0)
+                    .is_some_and(|edges| edges[clock_edge.index()]);
+                if !self.has_delay_bounds && cut {
                     continue;
                 }
                 if !self.has_delay_bounds {

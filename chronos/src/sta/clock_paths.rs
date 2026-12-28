@@ -7,6 +7,7 @@ use super::{
     carries, clock_to_output, exceptions, Analyzer, Edge, End, Endpoint, Exception, InputReference,
     StartSource, Transition, VertexId, EDGES_BY_INDEX,
 };
+use crate::graph::EdgeKind;
 use crate::sdc::Path;
 
 #[derive(Clone, Copy, Default)]
@@ -37,6 +38,48 @@ impl Analyzer<'_, '_> {
                     .filter(move |&from| carries(edge, from, to))
                     .map(move |from| (edge, from))
             })
+    }
+
+    /// Which edges of a clock waveform would reach each vertex if the graph
+    /// still had the edges that disabled timing left out of it.
+    pub(super) fn uncut_clocks(&self) -> Vec<[bool; 2]> {
+        let mut removed = vec![Vec::new(); self.graph.vertices.len()];
+        for edge in &self.graph.removed {
+            removed[edge.from.0].push(edge);
+        }
+        let mut reached = vec![[false; 2]; removed.len()];
+        let mut pending: Vec<_> = self
+            .launches
+            .iter()
+            .flat_map(|launch| {
+                EDGES_BY_INDEX
+                    .into_iter()
+                    .filter(|&edge| launch.clock.edge(edge).is_some())
+                    .map(|edge| (launch.port, edge))
+            })
+            .collect();
+        while let Some((v, from)) = pending.pop() {
+            if std::mem::replace(&mut reached[v.0][from.index()], true) {
+                continue;
+            }
+            let vertex = &self.graph.vertices[v.0];
+            // A clock waveform crosses neither into a register's data nor
+            // from the data pin of a latch.
+            let data_pin = vertex.latch.is_some_and(|latch| latch.data == v);
+            let kept = vertex.fanout.iter().map(|e| &self.graph.edges[e.0]);
+            for edge in kept.chain(removed[v.0].iter().copied()) {
+                if clock_to_output(edge) || (data_pin && matches!(edge.kind, EdgeKind::Arc { .. }))
+                {
+                    continue;
+                }
+                for to in EDGES_BY_INDEX {
+                    if carries(edge, from, to) {
+                        pending.push((edge.to, to));
+                    }
+                }
+            }
+        }
+        reached
     }
 
     pub(super) fn clock_uses(&self, endpoints: &[Endpoint<'_>]) -> Vec<[ClockUses; 2]> {
