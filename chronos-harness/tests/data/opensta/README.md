@@ -123,7 +123,8 @@ Each of the two names its setting on a `CHRONOS_DELAY_CALCULATOR` line.
 Neither equals the report of `chronos::sta`: under its default wire model a
 wire has an Elmore delay and leaves the slew alone, under its two-moment
 wire model a two-moment delay and a slower slew. `tests/spef_sta.rs` holds
-the differences of both, and
+the differences of both for every wire model, and the largest difference of
+each in arrival, slew and slack at every pin, and
 [`fixtures/rc_pipeline/README.md`](../../../../fixtures/rc_pipeline/README.md#comparison-with-opensta)
 explains them.
 

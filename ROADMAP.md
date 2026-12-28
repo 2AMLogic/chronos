@@ -116,9 +116,9 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    `dmp_ceff_elmore` report by up to 4.2899 ps. The fixture documents the
    differences and reproducing commands
    ([`fixtures/rc_pipeline/README.md`](fixtures/rc_pipeline/README.md#comparison-with-opensta)).
-   Both wire models load a driver with the total capacitance of its net,
-   and STA takes one SPEF file per corner. By default a slew passes through
-   a wire unchanged.
+   The Elmore and two-moment wire models load a driver with the total
+   capacitance of its net, and STA takes one SPEF file per corner. By
+   default a slew passes through a wire unchanged.
 
    The SPEF module estimates each load's 50 % delay and 10–90 % slew from two
    moments (#91); its documentation gives the circuits, ngspice version and
@@ -183,6 +183,31 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    and the fitted model keeps Elmore's wires and slews, which are what
    remains between it and the oracle
    ([`fixtures/rc_pipeline/README.md`](fixtures/rc_pipeline/README.md#the-effective-capacitance-model-behind-the-cells-own-ramp)).
+
+   `WireModel::EffectiveCapacitanceRampWire` times the wire behind the
+   fitted driver with the ramp model (#197). The driver is read as under
+   the fitted model, and the edge at the root of the wire is the slew that
+   model states at the driver, the transition table at its effective load,
+   as a linear edge; not the ramp of the fit, which is the ramp of the
+   source behind `Rd`. Where the fit gives a step the wire is driven the
+   same way by the slew the table states at the loads of the step, where
+   the solve falls back to the total the net is timed as under
+   `WireModel::TwoMomentRamp`, and a net without resistance is a lump
+   exactly. On `rc_pipeline` its arrivals are within 1.2058 ps of the
+   default report of OpenSTA 3.1.0 and its slews at the pins within
+   2.2025 ps, and its worst slack is 0.2824 ps from the oracle's, the
+   nearest of the six wire models and on the pessimistic side. ngspice-47
+   puts its wire delays 1.8 to 4.8 % high and the slews at the receivers
+   6.8 to 16.1 % low behind the fitted sources, since the root of a fitted
+   source is not a linear edge; on the trunk-dominated tree it is 9.6 %
+   high at the near-driver load and 19 to 20 % low in slew behind a
+   ramp-fitted driver, and 28 to 33 % low in delay and in slew behind a
+   driver that fits a step. Elmore stays the default: behind a driver that
+   fits a step the new model is a third low at every load of that tree, it
+   inherits the fitted solve's iteration and fallback, and what it adds is
+   the slews at the receivers, a refinement to select where the slew behind
+   a wire matters
+   ([`fixtures/rc_pipeline/README.md`](fixtures/rc_pipeline/README.md#the-fitted-driver-with-the-ramp-driven-wire)).
 
    `chronos::sdf` writes the delays and the checks of an analysis as an SDF 3.0
    file (#104). The analysis returns them as `TimingResult::annotations` in
@@ -255,9 +280,12 @@ Also true on `main`:
   ngspice step responses (#91), and the two-moment wire model on
   `rc_pipeline` against OpenSTA and against ngspice driven by the driver's
   ramp (#103), the ramp wire model against both and on a trunk-dominated
-  tree (#114), and the effective-capacitance model against both captured
-  calculators of `rc_pipeline` (#161), and its fitted source against the
-  same reports and against ngspice at the root of each tree (#171). The
+  tree (#114), the effective-capacitance model against both captured
+  calculators of `rc_pipeline` (#161), its fitted source against the same
+  reports and against ngspice at the root of each tree (#171), and the
+  fitted source with the ramp-driven wire against both reports, against
+  ngspice at every receiver behind the fitted sources, and on the
+  trunk-dominated tree behind two fitted drivers (#197). The
   [characterizer comparisons](chronos-char/README.md#reproduce-the-comparisons)
   cover the circuits and corner recorded there (#116)
   ([`CLAUDE.md`](CLAUDE.md), "No unmeasured performance claims").
@@ -266,22 +294,18 @@ Also true on `main`:
 
 The four timing exceptions of plan step 4 are implemented, and so is the
 effective capacitance of plan step 5 (#161), with the cell's own transition
-in its driver (#171). The default wire model has been weighed against it
-and stays Elmore. The `clear` and `preset` arcs of plan step 3 are timed
-(#172), characterized for a flip-flop with one asynchronous pin (#188) and
-with both a clear and a preset, and for a latch with either (#199), and
-extracted by the black-box model of a block (#198).
+in its driver (#171) and the ramp-driven wire behind it (#197). The default
+wire model has been weighed against each and stays Elmore. The engine times
+`clear` and `preset` arcs on flip-flops (#172) and extracts them in a block's
+black-box model (#198). The characterizer measures those arcs for flip-flops
+with one asynchronous pin (#188), flip-flops with both a clear and a preset,
+and latches with a clear, a preset, or both (#199).
 
 ## Next
 
-The rest of plan step 5, each with a differential comparison:
-
-- Time the wire behind the fitted driver with the ramp model. Each is the
-  nearest to the default calculator of OpenSTA in its place on `rc_pipeline`:
-  the fitted source at the driver, the ramp-driven wire at the receivers
-  (#114), where the effective-capacitance model keeps Elmore's wires and
-  slews. A model with both, and the default weighed once more against it
-  (#161, #171), is the refinement to make.
+With the wire behind the fitted driver timed (#197), nothing remains of
+plan step 5 as the README states it. The next work is the first item of
+[Later](#later), each with a differential comparison:
 
 ## Later
 
