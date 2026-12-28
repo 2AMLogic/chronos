@@ -212,16 +212,69 @@ fn output_min_and_max_must_share_the_same_clock() {
 }
 
 #[test]
-fn input_delay_cannot_lose_a_different_launch_period() {
-    let commands = "create_clock -name cap -period 50\nset_output_delay 1 -clock cap [get_ports b]\nset_input_delay 1 -clock v [get_ports a]\nset_input_transition 1 [get_ports a]";
-    assert_eq!(
-        convert(commands),
-        Err(Error::IncompatibleClocks {
-            port: "a".into(),
-            launch: "v".into(),
-            capture: "cap".into()
-        })
-    );
+fn an_input_delay_may_name_a_clock_of_another_period_than_the_capture() {
+    // `v` has a period of 100 ps and `cap`, which captures the output, one
+    // of 50 ps: the delay keeps its reference, and the analysis pairs the
+    // edges of the two clocks over their common period of 100 ps. The launch
+    // edge at 0 is captured 50 ps later, at the first edge of `cap` after
+    // it, instead of 100 ps later; for hold it is checked against the edge
+    // at 0, as against the one at 0 before.
+    let commands = |capture: i32| {
+        format!(
+            "create_clock -name cap -period {capture}\nset_output_delay 1 -clock cap [get_ports b]\nset_input_delay 1 -clock v [get_ports a]\nset_input_transition 1 [get_ports a]"
+        )
+    };
+    let c = convert(&commands(50)).unwrap();
+    assert_eq!(c.inputs["a"].reference, InputReference::clock("v"));
+    let library = stdcells();
+    let design = parse_design(DESIGN).unwrap();
+    let netlist = link(&design.modules[0], &library).unwrap();
+    let baseline = analyze(&netlist, &convert(&commands(100)).unwrap()).unwrap();
+    let result = analyze(&netlist, &c).unwrap();
+    against_baseline(&baseline, &result, none, |path| match path.analysis {
+        Analysis::Max => -50.0,
+        Analysis::Min => 0.0,
+    });
+}
+
+#[test]
+fn an_output_delay_may_name_a_clock_of_another_period_than_the_launch() {
+    // The output is captured by `cap`, of 70 ps, and launched by `c` on the
+    // register, of 100 ps: over the common period of 700 ps the launch edge
+    // at 200 is 10 ps before the capture edge at 210, the closest pair,
+    // where the launch edge at 0 was 100 ps before the capture edge at 100.
+    // The report puts the path on that launch edge, 200 ps later, against
+    // the capture edge at 210, 110 ps later than the one at 100. For hold
+    // the capture edge at 0 is checked against the launch edge at 0, as
+    // before.
+    let clocks = |capture: i32| {
+        format!(
+            "create_clock -name c -period 100 [get_ports clk1]
+            create_clock -name cap -period {capture}
+            set_input_transition 20 [get_ports clk1]
+            set_input_transition 20 [get_ports din]
+            set_input_delay 50 -clock c [get_ports din]
+            set_output_delay 10 -clock cap [get_ports dout]"
+        )
+    };
+    let one = "module top(input clk1, input din, output dout);
+    DFF ff(.CK(clk1), .D(din), .Q(dout)); endmodule";
+    let baseline = time_design(one, &clocks(100));
+    let result = time_design(one, &clocks(70));
+    fn moved_arrival(path: &chronos::sta::Path) -> f64 {
+        match (path.endpoint.as_str(), path.analysis) {
+            ("dout", Analysis::Max) => 200.0,
+            _ => 0.0,
+        }
+    }
+    fn moved_required(path: &chronos::sta::Path) -> f64 {
+        match (path.endpoint.as_str(), path.analysis) {
+            ("dout", Analysis::Max) => 110.0,
+            _ => 0.0,
+        }
+    }
+    // `ff/D` is launched and captured by `c`, and stays where it was.
+    against_baseline(&baseline, &result, moved_arrival, moved_required);
 }
 
 #[test]
@@ -1177,6 +1230,95 @@ fn captures_follow_their_source_port_when_one_clock_has_two_sources() {
                 _ => 0.0,
             }
         });
+    }
+}
+
+#[test]
+fn a_check_between_registers_of_two_periods_pairs_the_closest_edges() {
+    let clocks = |capture: i32| {
+        format!(
+            "create_clock -name c1 -period 100 [get_ports clk1]
+            create_clock -name c2 -period {capture} [get_ports clk2]
+            set_input_transition 20 [get_ports clk1]
+            set_input_transition 20 [get_ports clk2]
+            set_input_transition 20 [get_ports din]
+            set_input_delay 50 -clock c1 [get_ports din]
+            set_output_delay 10 -clock c1 [get_ports dout]"
+        )
+    };
+    let baseline = time_design(TWO_CLOCKS, &clocks(100));
+    let result = time_design(TWO_CLOCKS, &clocks(50));
+    // ff2/D is launched by c1 at 0 and captured by c2, now of 50 ps: the
+    // first capture edge after the launch is at 50, not at 100, and the
+    // hold pair, the launch at 0 against the capture at 0, is the same.
+    // dout is launched by c2 and captured by c1: the closest launch edge is
+    // the one at 50, 50 ps before the capture edge at 100, where the launch
+    // at 0 was 100 ps before it, and the report puts the path on it. ff1/D
+    // is launched and captured by c1.
+    against_baseline(
+        &baseline,
+        &result,
+        |path| match (path.endpoint.as_str(), path.analysis) {
+            ("dout", Analysis::Max) => 50.0,
+            _ => 0.0,
+        },
+        |path| match (path.endpoint.as_str(), path.analysis) {
+            ("ff2/D", Analysis::Max) => -50.0,
+            _ => 0.0,
+        },
+    );
+}
+
+#[test]
+fn derated_paths_between_two_periods_keep_the_paired_clock_edges() {
+    let design = include_str!("../../fixtures/reg_to_reg/reg_to_reg.v")
+        .replace("clk, din", "clk, capture, din")
+        .replace("ckbuf2 ( .A(clk)", "ckbuf2 ( .A(capture)");
+    let sdc = include_str!("../../fixtures/reg_to_reg/reg_to_reg.sdc").replace(
+        "-period 100 -waveform {0 50}",
+        "-period 60 -waveform {0 30}",
+    );
+    let timing = time_design(
+        &design,
+        &format!(
+            "{sdc}
+            create_clock -name capture -period 100 -waveform {{25 75}} [get_ports capture]
+            set_propagated_clock [get_clocks capture]
+            set_input_transition 20 [get_ports capture]
+            set_timing_derate -early -clock -cell_delay 0.9
+            set_timing_derate -late -clock -cell_delay 1.1
+            set_timing_derate -early -data -cell_delay 0.8
+            set_timing_derate -late -data -cell_delay 1.2"
+        ),
+    );
+
+    // Over the 300 ps common period, the closest setup pair is 120 to 125 ps
+    // and the closest hold pair is 225 ps capture to 240 ps launch. The cell
+    // delays scale on each side of the check and the paired edges stay put.
+    let setup = slack(&timing, "ff2/D", Analysis::Max, -104.2855);
+    let hold = slack(&timing, "ff2/D", Analysis::Min, 63.561);
+    for (path, launch, capture, clock, data, capture_clock) in [
+        (setup, 120.0, 125.0, 1.1, 1.2, 0.9),
+        (hold, 240.0, 225.0, 0.9, 0.8, 1.1),
+    ] {
+        assert_eq!(path.launch_reference.unwrap().edge, launch);
+        assert_eq!(path.capture_reference.unwrap().edge, capture);
+        let factors: Vec<_> = path
+            .points
+            .iter()
+            .chain(&path.capture_points)
+            .filter_map(|point| point.derate.map(|factor| (point.pin.as_str(), factor)))
+            .collect();
+        assert_eq!(
+            factors,
+            [
+                ("ckbuf1/Z", clock),
+                ("ff1/Q", data),
+                ("u1/ZN", data),
+                ("ubuf/Z", data),
+                ("ckbuf2/Z", capture_clock),
+            ]
+        );
     }
 }
 
