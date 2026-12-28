@@ -224,7 +224,7 @@ impl TimingGraph<'_> {
     /// combinational and is returned.
     fn levelize(&mut self) -> Option<Vec<VertexId>> {
         if let Some(cycle) = self.place(false) {
-            if !self.edges.iter().any(|e| self.is_latch_arc(e)) {
+            if !self.edges.iter().any(|edge| self.latch_arc(edge).is_some()) {
                 return Some(cycle);
             }
             if let Some(cycle) = self.place(true) {
@@ -255,7 +255,7 @@ impl TimingGraph<'_> {
                 self.vertices[v]
                     .fanin
                     .iter()
-                    .filter(|&&e| !(skip_latch_arcs && self.is_latch_arc(&self.edges[e.0])))
+                    .filter(|&&e| !(skip_latch_arcs && self.latch_arc(&self.edges[e.0]).is_some()))
                     .count()
             })
             .collect();
@@ -270,7 +270,7 @@ impl TimingGraph<'_> {
             self.vertices[v.0].level = level;
             placed += 1;
             for &e in &self.vertices[v.0].fanout {
-                if skip_latch_arcs && self.is_latch_arc(&self.edges[e.0]) {
+                if skip_latch_arcs && self.latch_arc(&self.edges[e.0]).is_some() {
                     continue;
                 }
                 let to = self.edges[e.0].to.0;
@@ -283,12 +283,18 @@ impl TimingGraph<'_> {
         (placed != self.vertices.len()).then(|| self.cycle(&unplaced_fanin, skip_latch_arcs))
     }
 
-    /// Whether `edge` is the data-to-output arc of a latch the graph reads.
-    fn is_latch_arc(&self, edge: &Edge<'_>) -> bool {
-        matches!(edge.kind, EdgeKind::Arc { .. })
-            && self.vertices[edge.to.0]
-                .latch
-                .is_some_and(|latch| latch.data == edge.from)
+    /// The latch whose data-to-output arc `edge` is: `edge` is then a delay
+    /// arc of a cell from the data pin of a latch the graph reads to one of
+    /// its outputs. `None` for any other edge. Levelization leaves such an
+    /// arc out of the ordering, and the analysis ([`crate::sta`]) times the
+    /// crossing of it by the latch returned here.
+    pub(crate) fn latch_arc(&self, edge: &Edge<'_>) -> Option<LatchPins> {
+        if !matches!(edge.kind, EdgeKind::Arc { .. }) {
+            return None;
+        }
+        self.vertices[edge.to.0]
+            .latch
+            .filter(|latch| latch.data == edge.from)
     }
 
     /// A cycle among the vertices that `pending` leaves unplaced, not
@@ -318,7 +324,7 @@ impl TimingGraph<'_> {
                 .fanin
                 .iter()
                 .map(|&e| &self.edges[e.0])
-                .filter(|edge| !(skip_latch_arcs && self.is_latch_arc(edge)))
+                .filter(|edge| !(skip_latch_arcs && self.latch_arc(edge).is_some()))
                 .map(|edge| edge.from)
                 .find(unplaced);
             let Some(from) = from else { break };

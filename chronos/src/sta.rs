@@ -3808,11 +3808,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             let mut candidates = Vec::new();
             for &e in &self.graph.vertices[v.0].fanin {
                 let edge = &self.graph.edges[e.0];
-                let latch = self.is_latch_arc(e);
+                let latch = self.graph.latch_arc(edge);
                 // Around a loop of latches the data pin of a latch comes
                 // after its output in the order: the data it reached the pin
                 // with is the one the sweep before found.
-                let behind = latch
+                let behind = latch.is_some()
                     && previous.is_some_and(|_| {
                         self.graph.vertices[edge.from.0].level >= self.graph.vertices[v.0].level
                     });
@@ -3832,10 +3832,12 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                             // while it is open; without a clock at its
                             // enable nothing goes through.
                             let crossing = match latch {
-                                true => self.latch_crossing(e, &source, to, analysis, &arrivals)?,
-                                false => None,
+                                Some(latch) => {
+                                    self.latch_crossing(latch, e, &source, to, analysis, &arrivals)?
+                                }
+                                None => None,
                             };
-                            if latch && crossing.is_none() {
+                            if latch.is_some() && crossing.is_none() {
                                 continue;
                             }
                             let phase = crossing.as_ref().map(|crossing| crossing.phase);
@@ -4128,20 +4130,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         Some(tag)
     }
 
-    /// Whether `e` is the data-to-output arc of a latch the graph reads.
-    fn is_latch_arc(&self, e: EdgeId) -> bool {
-        let edge = &self.graph.edges[e.0];
-        matches!(edge.kind, EdgeKind::Arc { .. })
-            && self.graph.vertices[edge.to.0]
-                .latch
-                .is_some_and(|latch| latch.data == edge.from)
-    }
-
-    /// How the arrival `source` at the data pin of a latch crosses the latch's
-    /// data-to-output arc `e` to its output edge `to`, as the clock reaches
-    /// the latch's enable under `analysis`: `None` where no clock reaches
-    /// the enable on both of its edges, or where `source` is itself a clock
-    /// waveform rather than data.
+    /// How the arrival `source` at the data pin of the latch `latch` crosses
+    /// the latch's data-to-output arc `e` to its output edge `to`, as the
+    /// clock reaches the latch's enable under `analysis`: `None` where no
+    /// clock reaches the enable on both of its edges, or where `source` is
+    /// itself a clock waveform rather than data.
     ///
     /// The data waits for the opening edge of the latch when it arrives
     /// while the latch is shut, and goes through as it arrives while the
@@ -4153,6 +4146,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// edge of the clock's first cycle and the one the data left on.
     fn latch_crossing(
         &self,
+        latch: LatchPins,
         e: EdgeId,
         source: &Arrival,
         to: Transition,
@@ -4162,10 +4156,6 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         if source.tag.is_clock_network() {
             return Ok(None);
         }
-        let edge = &self.graph.edges[e.0];
-        let Some(latch) = self.graph.vertices[edge.to.0].latch else {
-            return Ok(None);
-        };
         let at_enable = &arrivals[latch.enable.0];
         let Some((launch, opening)) = at_enable.opening_clock(latch.opens, analysis) else {
             return Ok(None);
@@ -4241,17 +4231,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         if analysis != Analysis::Max {
             return Ok(borrows);
         }
-        for &(v, _, arrival) in data {
+        for &(_, _, arrival) in data {
             let Some(via) = arrival.via else {
                 continue;
             };
-            if !self.is_latch_arc(via.edge) {
-                continue;
-            }
-            let Some(latch) = self.graph.vertices[v.0].latch else {
+            let edge = &self.graph.edges[via.edge.0];
+            let Some(latch) = self.graph.latch_arc(edge) else {
                 continue;
             };
-            let edge = &self.graph.edges[via.edge.0];
             let Some(source) = self.arrivals[analysis.index()][edge.from.0].get(via.tag, via.from)
             else {
                 continue;
@@ -5078,7 +5065,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 }
                 let launches_data = clock_to_output(arc_edge);
                 let has_clock = launches_data && arrivals[v.0].has_clock();
-                let latch = self.is_latch_arc(g);
+                let latch = self.graph.latch_arc(arc_edge);
                 for (&(tag, slots), at_source) in arrivals[v.0].states.iter().zip(&mut at_source) {
                     for from in EDGES_BY_INDEX {
                         let Some(source) = slots[from.index()] else {
@@ -5094,10 +5081,12 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                             // The wait at a latch is read as the sweep read
                             // it, from the arrival at the data pin.
                             let crossing = match latch {
-                                true => self.latch_crossing(g, &source, to, analysis, arrivals)?,
-                                false => None,
+                                Some(latch) => {
+                                    self.latch_crossing(latch, g, &source, to, analysis, arrivals)?
+                                }
+                                None => None,
                             };
-                            if latch && crossing.is_none() {
+                            if latch.is_some() && crossing.is_none() {
                                 continue;
                             }
                             let Some(tag) = self.crossed(
@@ -5192,9 +5181,13 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 // The path starts at the data pin of the first latch it went
                 // through: the data pin already on the path, or the one it
                 // came round to.
-                let cut = points
-                    .iter()
-                    .position(|&at| at.2.via.is_some_and(|via| self.is_latch_arc(via.edge)))?;
+                let cut = points.iter().position(|&at| {
+                    at.2.via.is_some_and(|via| {
+                        self.graph
+                            .latch_arc(&self.graph.edges[via.edge.0])
+                            .is_some()
+                    })
+                })?;
                 let (data, edge, arrival) = match points.get(cut + 1) {
                     Some(&(data, edge, arrival)) => (data, edge, arrival),
                     None => (from, via.from, arrivals[from.0].get(via.tag, via.from)?),
