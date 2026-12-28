@@ -683,6 +683,8 @@ fn an_arc_without_a_timing_type_is_a_combinational_delay_arc() -> R<()> {
     Ok(())
 }
 
+/// `min_pulse_width` and `minimum_period` are no edge and no check of the
+/// graph either; the analysis reads them from the cell (`tests/limits.rs`).
 #[test]
 fn timing_groups_the_graph_does_not_read_are_passed_over() -> R<()> {
     for group in [

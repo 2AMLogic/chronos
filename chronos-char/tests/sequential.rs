@@ -1293,8 +1293,5 @@ fn power_without_a_resting_leakage_or_with_broken_readings_is_an_error() {
         }
     }
     let err = characterize(LIB, &SWEEP, &Without).unwrap_err();
-    assert!(
-        matches!(&err, Error::Simulation(s) if s.contains("resting")),
-        "{err}"
-    );
+    assert!(matches!(err, Error::RestingUnsupported), "{err}");
 }

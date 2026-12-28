@@ -27,8 +27,11 @@
 //! `three_state_disable` included; the non-sequential checks
 //! `non_seq_setup_rising` and `non_seq_hold_rising`, which a cell states
 //! between two of its own pins, such as the set and the reset of a
-//! flip-flop; and `min_pulse_width`, `minimum_period`,
-//! `max_clock_tree_path`, `min_clock_tree_path` and the `nochange_*` checks.
+//! flip-flop; and `max_clock_tree_path`, `min_clock_tree_path` and the
+//! `nochange_*` checks. A `min_pulse_width` or `minimum_period` group is
+//! neither an edge nor a check of the graph either, but it is not ignored:
+//! the analysis reads it from the cell, beside the pin's attributes and
+//! groups of the same limits ([`crate::sta`]).
 //! OpenSTA 3.1.0 differs: it times a `three_state_enable` and a
 //! `three_state_disable` arc as a delay from the enable pin to the output,
 //! and a `non_seq_*` arc as a setup or hold check between its two pins when
