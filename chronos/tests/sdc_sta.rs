@@ -1549,3 +1549,89 @@ fn an_input_delay_at_a_clock_source_launches_data_beside_the_clock() {
         }
     }
 }
+
+#[test]
+fn a_timing_derate_scales_the_delays_before_the_worst_path_is_selected() {
+    use chronos::sta::PathPoint;
+    let verilog = include_str!("../../fixtures/false_reconverge/false_reconverge.v");
+    // Without its exception, the input path through un1 is the latest
+    // arrival at n3, 78.35 ps against 68.35 ps for the register path
+    // (fixtures/false_reconverge/README.md), which pays the 21.8 ps of the
+    // clock buffer before its 46.48 ps of data.
+    let sdc = include_str!("../../fixtures/false_reconverge/false_reconverge.sdc")
+        .lines()
+        .filter(|line| !line.starts_with("set_false_path"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let library = stdcells();
+    let design = parse_design(verilog).unwrap();
+    let netlist = link(&design.modules[0], &library).unwrap();
+    let constraints = sdc::parse(&sdc, &netlist, &library).unwrap();
+    let nominal = analyze(
+        &netlist,
+        &TimingConstraints::try_from(&constraints).unwrap(),
+    )
+    .unwrap();
+    fn worst(result: &TimingResult) -> &chronos::sta::Path {
+        result
+            .paths
+            .iter()
+            .find(|path| path.endpoint == "ff2/D" && path.analysis == Analysis::Max)
+            .expect("the setup path to ff2/D")
+    }
+    fn point<'a>(path: &'a chronos::sta::Path, pin: &str) -> &'a PathPoint {
+        path.points
+            .iter()
+            .find(|point| point.pin == pin)
+            .unwrap_or_else(|| panic!("no {pin} on the path"))
+    }
+    assert_eq!(worst(&nominal).startpoint, "in2");
+    assert!((worst(&nominal).arrival - 78.35).abs() < 1e-9);
+
+    // A late clock factor of 1.5 moves the register path to 21.8 * 1.5 +
+    // 46.48 = 79.18 ps, past the input path, which pays no clock stage: the
+    // worst path is found among the derated delays, and is the register
+    // path, timed with the scaled clock and unscaled data stages.
+    let constraints = sdc::parse(
+        &format!("{sdc}\nset_timing_derate -late -clock -cell_delay 1.5"),
+        &netlist,
+        &library,
+    )
+    .unwrap();
+    let derated = analyze(
+        &netlist,
+        &TimingConstraints::try_from(&constraints).unwrap(),
+    )
+    .unwrap();
+    let derated_worst = worst(&derated);
+    assert_eq!(derated_worst.startpoint, "ff1");
+    assert!(
+        (derated_worst.arrival - 79.18).abs() < 1e-9,
+        "{}",
+        derated_worst.arrival
+    );
+    let clock = point(derated_worst, "ckbuf/Z");
+    assert_eq!((clock.delay, clock.derate), (32.7, Some(1.5)));
+    for pin in ["ff1/Q", "un2/ZN"] {
+        assert_eq!(
+            point(derated_worst, pin).derate,
+            None,
+            "{pin}: the data stages keep their delays"
+        );
+    }
+    assert!((point(derated_worst, "ff1/CK").arrival - 32.7).abs() < 1e-9);
+
+    // A factor that is not positive is refused, naming what it scales.
+    let mut invalid = TimingConstraints::try_from(&constraints).unwrap();
+    invalid.derate.late.clock.cell = 0.0;
+    assert!(matches!(
+        analyze(&netlist, &invalid),
+        Err(StaError::InvalidDerate { ref what, value: 0.0 }) if what == "max clock cell delay derate"
+    ));
+    let mut invalid = TimingConstraints::try_from(&constraints).unwrap();
+    invalid.derate.early.data.net = -1.0;
+    assert!(matches!(
+        analyze(&netlist, &invalid),
+        Err(StaError::InvalidDerate { ref what, value: -1.0 }) if what == "min data net delay derate"
+    ));
+}

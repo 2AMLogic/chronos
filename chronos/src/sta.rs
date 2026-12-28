@@ -393,6 +393,39 @@
 //! reaches the register clock pins alone there, where it is the clock's own
 //! latency here.
 //!
+//! # Timing derates
+//!
+//! `set_timing_derate` states the factors of an on-chip variation margin
+//! ([`TimingConstraints::derate`], read by the
+//! [SDC model](crate::sdc::TimingDerate)): one for the early analysis and one
+//! for the late, for the clock network (`-clock`) and for the data paths
+//! (`-data`), and for the cell delays (`-cell_delay`) and the net delays
+//! (`-net_delay`) of each. A factor no command states is 1.0. Under an
+//! analysis, the sweep scales the delay of every arc and wire it crosses by
+//! the factor of that analysis before it selects the arrivals at a pin, so
+//! the worst path is found among the derated ones: the late factors scale
+//! the launch clock and the data stages of a setup check and the early
+//! factors its capture clock, and a hold check exchanges early and late. A
+//! clock-to-output arc is a data stage: `-clock` scales the clock network
+//! alone, `-data` the register outputs and the logic behind them. The
+//! edges of the clock waveform, the source latency, the network latency of
+//! an ideal clock, the I/O delays, the uncertainty, the slews and the values
+//! of the checks keep their own semantics and are not scaled, as in OpenSTA
+//! 3.1.0. A net without extracted parasitics has no wire delay to scale. A
+//! factor that is not a positive number is a [`StaError::InvalidDerate`].
+//!
+//! A reported path states at each pin the factor that scaled its stage
+//! ([`PathPoint::derate`]) beside the scaled increment
+//! ([`PathPoint::delay`]), so that the reference terms, the increments and
+//! the adjustments still reconstruct the arrival and the required times.
+//! Without a derate no stage states a factor, and the reports are those of
+//! the analysis without one.
+//!
+//! OpenSTA 3.1.0 agrees with this on the cases of
+//! `chronos-harness/tests/derates_sta.rs` within 1e-4 ps. It takes exactly
+//! one of `-early` and `-late`, as the reader does, and gives back no clock
+//! reconvergence credit on those paths.
+//!
 //! # Timing exceptions
 //!
 //! The analysis applies `set_false_path`, `set_multicycle_path`, `set_max_delay`
@@ -484,7 +517,7 @@ use crate::liberty::{
     Direction, Pin, SlewThresholds, Table, TimingArc, TimingSense, TimingType, Variable,
 };
 use crate::netlist::{NetId, Netlist, Terminal};
-use crate::sdc::{Exception, RiseFall};
+use crate::sdc::{Exception, RiseFall, TimingDerate};
 use crate::spef::{combine_slews_ps, PiModel, Spef};
 
 mod ceff;
@@ -519,7 +552,8 @@ use exceptions::{Capture, Origin, Requirement, Tag};
 /// [`StaError::NoCaptureClock`] when the clock pin of a check is reached by
 /// no clock when there are no delay bounds, a
 /// [`StaError::NoEdges`] or a [`StaError::NonFinite`] when a constraint states
-/// no usable number; a [`StaError::UnknownInputPort`], a
+/// no usable number, and a [`StaError::InvalidDerate`] for a timing derate
+/// that is not positive; a [`StaError::UnknownInputPort`], a
 /// [`StaError::UnknownOutputPort`], a [`StaError::UnknownNet`] or a
 /// [`StaError::UnknownClock`] when a constraint names what the design does not
 /// have; a [`StaError::UnknownClockSource`], a
@@ -604,6 +638,7 @@ use exceptions::{Capture, Origin, Requirement, Tag};
 ///     )].into(),
 ///     wire_caps: Default::default(),
 ///     exceptions: Vec::new(),
+///     derate: Default::default(),
 /// };
 /// let timing = analyze(&netlist, &constraints)?;
 ///
@@ -688,6 +723,7 @@ pub fn analyze(
 /// let netlist = link(&parse(netlist_src)?.modules[0], &library)?;
 /// # let constraints = TimingConstraints {
 /// #     exceptions: Vec::new(),
+/// #     derate: Default::default(),
 /// #     clocks: [(
 /// #         "vclk".to_owned(),
 /// #         Clock {
@@ -918,6 +954,7 @@ impl Default for AnalysisOptions {
 /// let netlist = link(&parse(netlist_src)?.modules[0], &library)?;
 /// # let constraints = TimingConstraints {
 /// #     exceptions: Vec::new(),
+/// #     derate: Default::default(),
 /// #     clocks: [(
 /// #         "vclk".to_owned(),
 /// #         Clock {
@@ -1121,6 +1158,7 @@ pub(crate) fn analyze_with_graph<'a, 'lib>(
 ///     )].into(),
 ///     wire_caps: Default::default(),
 ///     exceptions: Vec::new(),
+///     derate: Default::default(),
 /// };
 /// let detail = analyze_detailed(&netlist, &constraints, None, &AnalysisOptions::default())?;
 ///
@@ -1264,6 +1302,11 @@ pub struct TimingConstraints {
     /// The four SDC timing exceptions in command order. Unsupported
     /// selectors return [`StaError::UnsupportedException`].
     pub exceptions: Vec<Exception>,
+    /// What `set_timing_derate` states for the design: the factors the
+    /// delays are scaled by, 1.0 where no command stated one. The
+    /// [module documentation](self#timing-derates) says which delays each
+    /// factor scales.
+    pub derate: TimingDerate,
 }
 
 impl TimingConstraints {
@@ -1935,6 +1978,10 @@ pub struct PathPoint {
     /// latency of an ideal clock ([`ClockLatency::network`]), at the pin
     /// where the clock pays it. Zero elsewhere.
     pub clock_latency: f64,
+    /// The factor `set_timing_derate` scaled the arc or wire delay of this
+    /// stage by, where a factor other than 1.0 did; `None` elsewhere. `delay`
+    /// is the scaled increment.
+    pub derate: Option<f64>,
     /// The slew at the pin in ps.
     pub slew: f64,
     /// The capacitance in fF of the net the pin drives, if it drives one.
@@ -2072,6 +2119,13 @@ pub enum StaError {
     NonFinite {
         /// What the number is, for example `period of clock "vclk"`.
         what: String,
+    },
+    /// A factor of [`TimingConstraints::derate`] is not a positive number.
+    InvalidDerate {
+        /// What the factor is, for example `late clock cell delay derate`.
+        what: String,
+        /// The factor.
+        value: f64,
     },
     /// A wire or load terminal contributes a negative capacitance to its net.
     NegativeCapacitance {
@@ -2240,6 +2294,9 @@ impl fmt::Display for StaError {
             ),
             Self::NoEdges { clock } => write!(f, "clock {clock:?} states no edges"),
             Self::NonFinite { what } => write!(f, "{what} is not a finite number"),
+            Self::InvalidDerate { what, value } => {
+                write!(f, "{what} is {value}, not a positive number")
+            }
             Self::NegativeCapacitance { what, value } => write!(f, "{what} is negative ({value} fF)"),
             Self::UnknownInputPort { port } => {
                 write!(f, "no input port {port:?} for an input constraint")
@@ -2415,6 +2472,9 @@ struct Via {
     delay: f64,
     /// The ideal clock network latency in ps within `delay`.
     latency: f64,
+    /// The factor [`TimingConstraints::derate`] states for the delay the
+    /// edge added: 1.0 where none scaled it.
+    derate: f64,
     /// How many periods earlier in ps the edge made the path start, so that
     /// a loop of latches settles: the data leaving a latch counts from the
     /// opening edge it left on, which is a period or more after the one the
@@ -3402,6 +3462,23 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         for (name, cap) in &self.constraints.wire_caps {
             finite(*cap, &format!("wire capacitance of net {name:?}"))?;
         }
+        let derate = &self.constraints.derate;
+        for (analysis, paths) in [
+            (Analysis::Min, &derate.early),
+            (Analysis::Max, &derate.late),
+        ] {
+            for (path, delays) in [("clock", &paths.clock), ("data", &paths.data)] {
+                for (delay, factor) in [("cell delay", delays.cell), ("net delay", delays.net)] {
+                    let what = format!("{analysis} {path} {delay} derate");
+                    if finite(factor, &what)? <= 0.0 {
+                        return Err(StaError::InvalidDerate {
+                            what,
+                            value: factor,
+                        });
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -3866,6 +3943,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                                 }
                             };
                             let latency = self.network_latency(e, &source, analysis);
+                            let derate = self.derate(e, &source, analysis);
                             candidates.push((
                                 to,
                                 Arrival {
@@ -3878,6 +3956,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                                         from,
                                         delay: waited,
                                         latency,
+                                        derate,
                                         rebase,
                                         tag: source.tag,
                                     }),
@@ -4171,7 +4250,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let cycles = ((source.time - opening.time - width) / period).ceil();
         let opens_at = opening.time + cycles * period;
         let launch_at = source.time.max(opens_at);
-        let (delay, slew) = self.physical_timing(e, source.slew, to)?;
+        let (delay, slew) = self.edge_timing(e, source, to, analysis)?;
         let rebase = cycles * period;
         Ok(Some(Crossing {
             delay: launch_at + delay - rebase - source.time,
@@ -4312,7 +4391,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// ideal clock crosses its network without delay, except where it first
     /// reaches the clock pin of a register: that hop carries the network
     /// latency the clock states in place of the delay of its network
-    /// ([`Analyzer::network_latency`]).
+    /// ([`Analyzer::network_latency`]). Any other delay is scaled by the
+    /// factor `set_timing_derate` states for it ([`Analyzer::derate`]).
     fn edge_timing(
         &self,
         e: EdgeId,
@@ -4324,7 +4404,39 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         if self.ideal_edge(source.tag, edge) {
             return Ok((self.network_latency(e, source, analysis), source.slew));
         }
-        self.physical_timing(e, source.slew, to)
+        let (delay, slew) = self.physical_timing(e, source.slew, to)?;
+        Ok((delay * self.derate(e, source, analysis), slew))
+    }
+
+    /// The factor `set_timing_derate` scales the delay of the edge `e` by
+    /// where it carries `source` to the edge `to` under `analysis`: of the
+    /// analysis itself, of the clock network where `source` is a clock
+    /// waveform and the edge is no clock-to-output arc, else of the data
+    /// paths, and of the net where `e` is a net edge with an extracted
+    /// wire, else of the cell. A net without parasitics and an ideal clock
+    /// crossing its network have no wire delay to scale: 1.0.
+    fn derate(&self, e: EdgeId, source: &Arrival, analysis: Analysis) -> f64 {
+        let edge = &self.graph.edges[e.0];
+        if self.ideal_edge(source.tag, edge) {
+            return 1.0;
+        }
+        let derate = &self.constraints.derate;
+        let paths = match analysis {
+            Analysis::Min => &derate.early,
+            Analysis::Max => &derate.late,
+        };
+        let paths = if source.tag.is_clock_network() && !clock_to_output(edge) {
+            &paths.clock
+        } else {
+            &paths.data
+        };
+        match &edge.kind {
+            EdgeKind::Net(_) => match self.wires.get(e.0).copied().flatten() {
+                Some(_) => paths.net,
+                None => 1.0,
+            },
+            EdgeKind::Arc { .. } => paths.cell,
+        }
     }
 
     /// The ideal network latency the waveform `source` pays on the edge `e`:
@@ -5317,6 +5429,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             arrival: arrival.time + shift,
             delay: arrival.via.map_or(0.0, |via| via.delay),
             clock_latency: arrival.via.map_or(0.0, |via| via.latency),
+            derate: arrival
+                .via
+                .and_then(|via| (via.derate != 1.0).then_some(via.derate)),
             slew: arrival.slew,
             cap: net.map(|net| self.caps[net.0]),
             fanout: net.map(|net| self.fanout[net.0]),
@@ -5598,6 +5713,7 @@ mod tests {
                 .collect(),
             wire_caps: BTreeMap::new(),
             exceptions: Vec::new(),
+            derate: Default::default(),
         }
     }
 
@@ -5852,6 +5968,7 @@ mod tests {
             .into(),
             wire_caps: BTreeMap::new(),
             exceptions: Vec::new(),
+            derate: Default::default(),
         }
     }
 
@@ -10450,6 +10567,7 @@ mod tests {
             .into(),
             wire_caps: BTreeMap::new(),
             exceptions: Vec::new(),
+            derate: Default::default(),
         }
     }
 

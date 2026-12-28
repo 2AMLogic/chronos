@@ -104,6 +104,31 @@ fn clock_latency_is_compared_when_both_points_report_it() {
 }
 
 #[test]
+fn a_derate_is_compared_exactly_when_both_points_report_it() {
+    let mut a = common::sample();
+    a.paths[1].points[1].derate = Some(1.1);
+    let old = a.clone();
+    a.paths[1].points[1].arrival_ps += 0.0009;
+    assert!(compare(&a, &old, TOL).is_empty());
+    // A stage scaled by 1.1 is not one scaled by 1.1000001, within no
+    // tolerance: the increment is where the tolerance goes.
+    let b = without(&a, |r| r.paths[1].points[1].derate = Some(1.1000001));
+    assert_findings_both_ways(
+        &a,
+        &b,
+        &[Difference::Number {
+            field: "path out1 max point u1/ZN derate".into(),
+            left: 1.1,
+            right: 1.1000001,
+        }],
+    );
+    // A report that states no factor, as the oracle's, is not compared on it.
+    let b = without(&a, |r| r.paths[1].points[1].derate = None);
+    assert!(compare(&a, &b, TOL).is_empty());
+    assert!(compare(&b, &a, TOL).is_empty());
+}
+
+#[test]
 fn non_finite_measurements_are_differences() {
     let a = common::sample();
     for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {

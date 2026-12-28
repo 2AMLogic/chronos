@@ -98,6 +98,7 @@ fn input(arrival: f64, transition: f64) -> InputConstraint {
 fn combinational(inputs: &[&str], outputs: &[&str]) -> TimingConstraints {
     TimingConstraints {
         exceptions: Vec::new(),
+        derate: Default::default(),
         clocks: [(
             "vclk".to_owned(),
             Clock {
@@ -903,6 +904,7 @@ const IDEAL: &str = "module top (clk, din, dout);\n  input clk, din;\n  output d
 fn ideal_clock() -> TimingConstraints {
     TimingConstraints {
         exceptions: Vec::new(),
+        derate: Default::default(),
         clocks: [(
             "clk".to_owned(),
             Clock {

@@ -29,6 +29,7 @@ pub fn point(
         arrival_ps,
         delay_ps,
         clock_latency_ps: None,
+        derate: None,
         slew_ps: Some(slew_ps),
         cap_ff: Some(cap_ff),
         fanout: Some(fanout),

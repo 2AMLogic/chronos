@@ -128,6 +128,34 @@ same early and late because OpenSTA 3.1.0 gives the difference of an early
 and a late source latency back at a check between two registers, as clock
 reconvergence pessimism, which `chronos::sta` does not model.
 
+## Timing derates
+
+`reg_to_reg/derates/` holds the cases of `set_timing_derate`, each the
+fixture's own constraints and the derate commands, compared with OpenSTA
+3.1.0 by `chronos-harness/tests/derates_sta.rs` within 0.0001 ps:
+
+| Case | States |
+|---|---|
+| `late_cell.sdc` | every cell delay of the late analysis at 1.1: the launch clock and the data of the setup check, and the capture clock of the hold check |
+| `early_cell.sdc` | every cell delay of the early analysis at 0.9: the capture clock of the setup check, and the launch clock and the data of the hold check |
+| `clock_cell.sdc` | the cell delays of the clock network alone at 1.1, late |
+| `data_cell.sdc` | the cell delays of the data paths alone at 1.1, late |
+| `repeated.sdc` | five commands, each setting what it names and leaving the rest |
+| `wire.sdc` | the parasitics of `n1` from `wire.spef` and no derate |
+| `wire_net.sdc` | the same wire with its delay at 1.2 late and 0.8 early, and no cell delay scaled |
+| `wire_cell.sdc` | the control: the same wire at its nominal delay under a late cell derate |
+
+`wire.spef` extracts `n1` alone: a 10 fF wire capacitance at `ubuf/A`
+behind a resistance of 0.25 ohm, so `u1` drives 12.0 fF and the wire delays
+`ubuf/A` by 0.003 ps. OpenSTA 3.1.0 times a driver into the whole
+capacitance of its net only while the resistance of the wire is a fraction
+of an ohm, and above it with an effective capacitance that `chronos::sta`
+does not model
+([`rc_pipeline/README.md`](rc_pipeline/README.md#comparison-with-opensta));
+the wire stays below, so the two agree nominally within the tolerance and
+the comparison shows the derate of the wire alone. The three `wire` cases
+leave out the `set_load` of `n1`, which the SPEF file replaces.
+
 ## Units
 
 Times are picoseconds and capacitances femtofarads everywhere: in the cell

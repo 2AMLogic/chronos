@@ -148,6 +148,7 @@ use crate::sta::{Analysis, TimingConstraints, TimingResult};
 ///         clock: "vclk".to_owned(), delay_min: 1.0, delay_max: 5.0, pin_load: 12.0,
 ///     })].into(),
 ///     wire_caps: Default::default(), exceptions: Vec::new(),
+///     derate: Default::default(),
 /// };
 /// let timing = analyze(&netlist, &constraints)?;
 /// let result = guidance(&netlist, &library, &constraints, &timing, &GuidanceOptions::default())?;

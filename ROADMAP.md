@@ -100,8 +100,16 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    directories of `reg_to_reg`, `inv_chain` and `async_reset` agree with
    OpenSTA 3.1.0 within 1e-4 ps
    ([`chronos-harness/tests/clocks_sta.rs`](chronos-harness/tests/clocks_sta.rs)).
-   The uncertainty between two clocks, clock reconvergence pessimism and
-   variation derates are not modeled.
+   `set_timing_derate` scales the cell and the extracted net delays of the
+   clock and the data paths, late on the launch and data side of a setup
+   check and early on its capture side, the other way round for a hold
+   check, before the worst path is chosen, and states the factor at each
+   stage of the report; eight cases under `reg_to_reg/derates/`, one of
+   them with a companion SPEF wire, agree with OpenSTA 3.1.0 within 1e-4 ps
+   ([`chronos-harness/tests/derates_sta.rs`](chronos-harness/tests/derates_sta.rs)).
+   The uncertainty between two clocks, clock reconvergence pessimism, the
+   derate of the library checks (`-cell_check`) and per-object derates are
+   not modeled.
 5. **SPEF net load and wire delay in the analysis.** `chronos::spef`
    parses `*D_NET` blocks and computes Elmore tree delays (#41, #52).
    `chronos::sta::analyze_with_spef` matches the nets of a SPEF file to the

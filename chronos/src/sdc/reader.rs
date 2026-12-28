@@ -33,6 +33,11 @@
 //! with `-late`), a flag twice, and the uncertainty between two clocks
 //! (`-from`, `-to`) are errors at the flag.
 //!
+//! `set_timing_derate` takes flags without values and one number, the
+//! factor, which no unit scales. Exactly one of `-early` and `-late` is
+//! needed; `-clock`, `-data`, `-cell_delay` and `-net_delay` each once;
+//! `-cell_check`, a query and a second number are refused at themselves.
+//!
 //! Nothing here panics on input.
 
 use crate::liberty::{Quantity, Span, Units};
@@ -418,6 +423,7 @@ impl<'a, 'n> Reader<'a, 'n> {
             "set_clock_latency" | "set_clock_uncertainty" => {
                 self.clock_command(sdc, name, args, end)
             }
+            "set_timing_derate" => self.set_timing_derate(sdc, name, args, end),
             _ => Err(unknown_command(name)),
         }
     }
@@ -864,6 +870,65 @@ impl<'a, 'n> Reader<'a, 'n> {
         })
     }
 
+    /// Reads `set_timing_derate`: flags without values, and one number, the
+    /// dimensionless factor. Exactly one of `-early` and `-late` names the
+    /// analysis, as OpenSTA 3.1.0 requires; `-clock` and `-data` name the
+    /// paths and `-cell_delay` and `-net_delay` the kinds of delay, each flag
+    /// at most once, and the model sets both of a pair neither flag names.
+    /// `-cell_check` and an object list, whether a query or a second number,
+    /// are refused at the argument that states them.
+    fn set_timing_derate(
+        &self,
+        sdc: &mut Constraints<'n>,
+        command: Token<'a>,
+        args: Vec<Arg<'a>>,
+        end: Token<'a>,
+    ) -> Result<(), SdcError> {
+        const VARIATIONS: &str = "-early and -late";
+        let mut variation: Option<(Token<'a>, Bound)> = None;
+        let mut paths: Vec<&'a str> = Vec::new();
+        let mut delays: Vec<&'a str> = Vec::new();
+        let mut number: Option<Token<'a>> = None;
+        for arg in &args {
+            match arg {
+                Arg::Flag(flag) => match flag.text {
+                    "-early" => {
+                        one_of(&mut variation, *flag, command.text, VARIATIONS, Bound::Min)?
+                    }
+                    "-late" => one_of(&mut variation, *flag, command.text, VARIATIONS, Bound::Max)?,
+                    "-clock" | "-data" => once(&mut paths, &flag.text[1..], command, *flag)?,
+                    "-cell_delay" | "-net_delay" => {
+                        once(&mut delays, &flag.text[1..], command, *flag)?
+                    }
+                    "-cell_check" => {
+                        return Err(unsupported_derate(command, flag.span, "-cell_check"));
+                    }
+                    _ => return Err(unknown_flag(command.text, *flag)),
+                },
+                Arg::Query { span, .. } => {
+                    return Err(unsupported_derate(command, *span, "an object list"));
+                }
+                Arg::Literal(token) => {
+                    if number.replace(*token).is_some() {
+                        return Err(unsupported_derate(command, token.span, "an object list"));
+                    }
+                }
+            }
+        }
+        let (_, bound) = variation.ok_or_else(|| unexpected("-early or -late", end))?;
+        let number = number.ok_or_else(|| unexpected("a derate factor", end))?;
+        let factor = factor(number.text, number.span)?;
+        sdc.set_timing_derate(
+            Some(bound),
+            paths.contains(&"clock"),
+            paths.contains(&"data"),
+            delays.contains(&"cell_delay"),
+            delays.contains(&"net_delay"),
+            factor,
+        )
+        .map_err(|kind| SdcError::new(number.span, kind))
+    }
+
     /// Reads `set_false_path`, `set_multicycle_path`, `set_max_delay` and
     /// `set_min_delay`, the timing exceptions: the paths they name, with
     /// their qualifiers, and for three of them one number.
@@ -1101,6 +1166,23 @@ fn number_or_query<'a, 'p>(
         }
         Arg::Flag(token) => Err(unexpected("a number or an object query", *token)),
     }
+}
+
+/// `text` as a dimensionless factor: a finite decimal that the units of the
+/// library do not scale, unlike [`Reader::number`].
+fn factor(text: &str, span: Span) -> Result<f64, SdcError> {
+    is_number(text)
+        .then(|| text.parse::<f64>().ok())
+        .flatten()
+        .filter(|value| value.is_finite())
+        .ok_or_else(|| {
+            SdcError::new(
+                span,
+                SdcErrorKind::NotANumber {
+                    text: text.to_owned(),
+                },
+            )
+        })
 }
 
 /// Where a problem found by `set_input_delay` and the commands shaped like
@@ -1368,6 +1450,16 @@ fn unknown_command(command: Token<'_>) -> SdcError {
         command.span,
         SdcErrorKind::UnknownCommand {
             command: command.text.to_owned(),
+        },
+    )
+}
+
+fn unsupported_derate(command: Token<'_>, span: Span, what: &'static str) -> SdcError {
+    SdcError::new(
+        span,
+        SdcErrorKind::UnsupportedDerate {
+            command: command.text.to_owned(),
+            what,
         },
     )
 }

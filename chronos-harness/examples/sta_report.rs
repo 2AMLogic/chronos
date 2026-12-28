@@ -3,10 +3,10 @@
 //! ```text
 //! cargo run -p chronos-harness --example sta_report -- <fixture> [--raw]
 //!     [--delay-calculator <name>] [--write-sdf <file>]
-//! cargo run -p chronos-harness --example sta_report -- <path/to/file.sdc> [--raw]
+//! cargo run -p chronos-harness --example sta_report -- <path/to/file.sdc> [--spef <file.spef>] [--raw]
 //! cargo run -p chronos-harness --example sta_report -- --top <module>
 //!     --lib <file.lib> --verilog <file.v> --sdc <file.sdc>
-//!     [--preset-clear-arcs] [--raw] [--write-sdf <file>]
+//!     [--spef <file.spef>] [--preset-clear-arcs] [--raw] [--write-sdf <file>]
 //! ```
 //!
 //! Without `--raw` the JSON timing report parsed out of the oracle's text is
@@ -17,7 +17,9 @@
 //! this is how the captured SDF files of `tests/data/opensta/` were produced.
 //! A fixture with parasitics is run with its SPEF file, and
 //! `--delay-calculator` chooses the oracle's delay calculator in place of its
-//! default. An argument that names an `.sdc` file times the netlist of the
+//! default. `--spef` reads that file in place of the fixture's own, or beside
+//! the constraints of a fixture that has none. An argument that names an
+//! `.sdc` file times the netlist of the
 //! fixture directory the file is in or under, such as the exception cases
 //! under `<fixture>/exceptions/`, with that file in place of the fixture's
 //! own. `--top` with `--lib`, `--verilog` and `--sdc` times a design of the
@@ -42,6 +44,7 @@ fn main() -> ExitCode {
     let mut lib = Vec::new();
     let mut verilog = Vec::new();
     let mut sdc = None;
+    let mut spef = None;
     let mut names = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -57,6 +60,8 @@ fn main() -> ExitCode {
             verilog.extend(args.next().map(PathBuf::from));
         } else if arg == "--sdc" {
             sdc = args.next().map(PathBuf::from);
+        } else if arg == "--spef" {
+            spef = args.next().map(PathBuf::from);
         } else if arg == "--delay-calculator" {
             let Some(name) = args.next() else {
                 eprintln!("--delay-calculator needs the name of a delay calculator");
@@ -125,6 +130,9 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     };
     for (name, mut run) in runs {
+        if let Some(path) = &spef {
+            run = run.spef(path);
+        }
         if let Some(calculator) = &delay_calculator {
             run = run.delay_calculator(calculator);
         }

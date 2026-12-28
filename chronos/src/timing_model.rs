@@ -219,6 +219,7 @@
 //!     )].into(),
 //!     wire_caps: Default::default(),
 //!     exceptions: Vec::new(),
+//!     derate: Default::default(),
 //! };
 //! let model = extract(&MacroRequest {
 //!     netlist: &netlist,
