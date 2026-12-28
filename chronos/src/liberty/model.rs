@@ -1232,6 +1232,19 @@ pub struct Pin {
     /// The `fanout_load` attribute: what the pin counts for at its driver,
     /// a dimensionless number.
     pub fanout_load: Option<f64>,
+    /// The `min_pulse_width_high` attribute, in picoseconds: the least time
+    /// the pin may stay high.
+    pub min_pulse_width_high: Option<f64>,
+    /// The `min_pulse_width_low` attribute, in picoseconds: the least time
+    /// the pin may stay low.
+    pub min_pulse_width_low: Option<f64>,
+    /// The `min_period` attribute, in picoseconds: the least clock period at
+    /// the pin.
+    pub min_period: Option<f64>,
+    /// The `min_pulse_width` groups of the pin, in file order.
+    pub min_pulse_width: Vec<MinPulseWidth>,
+    /// The `minimum_period` groups of the pin, in file order.
+    pub minimum_period: Vec<MinimumPeriod>,
     /// The `related_power_pin` attribute: the supply pin that powers this
     /// signal pin.
     pub related_power_pin: Option<String>,
@@ -1269,9 +1282,17 @@ impl Pin {
         let function = expression(&group.items, "function", names)?;
         let mut timing = Vec::new();
         let mut internal_power = Vec::new();
+        let mut min_pulse_width = Vec::new();
+        let mut minimum_period = Vec::new();
         for item in &group.items {
             if let Item::Group(group) = item {
                 match group.name {
+                    "min_pulse_width" => {
+                        min_pulse_width.push(MinPulseWidth::from_group(group, units)?)
+                    }
+                    "minimum_period" => {
+                        minimum_period.push(MinimumPeriod::from_group(group, units)?)
+                    }
                     "timing" => timing.push(TimingArc::from_group(group, units, templates)?),
                     "internal_power" => {
                         internal_power.push(InternalPower::from_group(group, units, templates)?)
@@ -1291,10 +1312,56 @@ impl Pin {
             max_capacitance: optional(&group.items, "max_capacitance", units.capacitance)?,
             max_fanout: optional(&group.items, "max_fanout", Scale::IDENTITY)?,
             fanout_load: optional(&group.items, "fanout_load", Scale::IDENTITY)?,
+            min_pulse_width_high: optional(&group.items, "min_pulse_width_high", units.time)?,
+            min_pulse_width_low: optional(&group.items, "min_pulse_width_low", units.time)?,
+            min_period: optional(&group.items, "min_period", units.time)?,
+            min_pulse_width,
+            minimum_period,
             related_power_pin: text(&group.items, "related_power_pin")?,
             related_ground_pin: text(&group.items, "related_ground_pin")?,
             timing,
             internal_power,
+        })
+    }
+}
+
+/// A `min_pulse_width` group of a pin (Liberty Reference Manual, "pin Group
+/// Description and Syntax", "min_pulse_width Group").
+#[derive(Debug, Clone, PartialEq)]
+pub struct MinPulseWidth {
+    /// The `constraint_high` attribute, in picoseconds.
+    pub constraint_high: Option<f64>,
+    /// The `constraint_low` attribute, in picoseconds.
+    pub constraint_low: Option<f64>,
+    /// The `when` condition, as written.
+    pub when: Option<String>,
+}
+
+impl MinPulseWidth {
+    fn from_group(group: &Group<'_>, units: Units) -> Result<Self, LibertyError> {
+        Ok(Self {
+            constraint_high: optional(&group.items, "constraint_high", units.time)?,
+            constraint_low: optional(&group.items, "constraint_low", units.time)?,
+            when: text(&group.items, "when")?,
+        })
+    }
+}
+
+/// A `minimum_period` group of a pin (Liberty Reference Manual, "pin Group
+/// Description and Syntax", "minimum_period Group").
+#[derive(Debug, Clone, PartialEq)]
+pub struct MinimumPeriod {
+    /// The `constraint` attribute, in picoseconds.
+    pub constraint: Option<f64>,
+    /// The `when` condition, as written.
+    pub when: Option<String>,
+}
+
+impl MinimumPeriod {
+    fn from_group(group: &Group<'_>, units: Units) -> Result<Self, LibertyError> {
+        Ok(Self {
+            constraint: optional(&group.items, "constraint", units.time)?,
+            when: text(&group.items, "when")?,
         })
     }
 }

@@ -17,8 +17,8 @@ use chronos::graph::{build, EdgeKind, TimingGraph, VertexId};
 use chronos::liberty::{parse as parse_library, Direction, Library, TimingSense};
 use chronos::netlist::{link, parse as parse_verilog, Design, Module, Netlist, Terminal};
 use chronos::sta::{
-    analyze, analyze_with_spef, Adjustment, Analysis, Path, PathPoint, TimingConstraints,
-    TimingResult, Transition,
+    analyze, analyze_with_spef, Adjustment, Analysis, ClockLimits, LimitKind, LimitStatus, Path,
+    PathPoint, TimingConstraints, TimingResult, Transition,
 };
 use chronos::{sdc, spef};
 
@@ -490,7 +490,7 @@ fn format_response(
     let tns_ps = tns_setup + tns_hold;
     let status = if paths.is_empty() {
         "UNCONSTRAINED"
-    } else if wns_ps < 0.0 {
+    } else if wns_ps < 0.0 || timing.clock_limits.status() == LimitStatus::Violated {
         "VIOLATED"
     } else {
         "MET"
@@ -649,6 +649,7 @@ fn format_response(
             .is_some_and(|(_, c)| c.propagation == chronos::sta::ClockPropagation::Propagated),
     );
     j.field_f64("wns_ps", wns_ps);
+    write_clock_limits(&mut j, &timing.clock_limits);
     j.field_f64("tns_ps", tns_ps);
     j.field_f64("wns_setup_ps", wns_setup);
     j.field_f64("tns_setup_ps", tns_setup);
@@ -934,6 +935,53 @@ fn write_stage(j: &mut JsonWriter, s: &EnrichedStage) {
     j.field_f64("arrival_ps", s.arrival_ps);
     j.field_opt_f64("required_ps", s.required_ps);
     j.field_opt_f64("slack_ps", s.slack_ps);
+    j.end_obj();
+}
+
+/// The `clock_limits` object of the summary: whether the design has pulse
+/// width or period limits and how they came out, each check, and each limit
+/// that was not checked.
+fn write_clock_limits(j: &mut JsonWriter, limits: &ClockLimits) {
+    let kind = |kind| match kind {
+        LimitKind::HighPulse => "high_pulse",
+        LimitKind::LowPulse => "low_pulse",
+        LimitKind::Period => "period",
+    };
+    j.key("clock_limits");
+    j.begin_obj();
+    j.field_str(
+        "status",
+        match limits.status() {
+            LimitStatus::NoLimits => "no_limits",
+            LimitStatus::Violated => "violated",
+            LimitStatus::Unchecked => "unchecked",
+            LimitStatus::Met => "met",
+        },
+    );
+    j.key("checks");
+    j.begin_arr();
+    for check in &limits.checks {
+        j.begin_obj();
+        j.field_str("pin", &check.pin);
+        j.field_str("clock", &check.clock);
+        j.field_str("kind", kind(check.kind));
+        j.field_f64("required_ps", check.required);
+        j.field_f64("actual_ps", check.actual);
+        j.field_f64("slack_ps", check.slack);
+        j.end_obj();
+    }
+    j.end_arr();
+    j.key("unchecked");
+    j.begin_arr();
+    for limit in &limits.unchecked {
+        j.begin_obj();
+        j.field_str("pin", &limit.pin);
+        j.field_opt_str("clock", limit.clock.as_deref());
+        j.field_str("kind", kind(limit.kind));
+        j.field_str("reason", &limit.reason.to_string());
+        j.end_obj();
+    }
+    j.end_arr();
     j.end_obj();
 }
 

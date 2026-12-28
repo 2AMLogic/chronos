@@ -107,6 +107,11 @@ fn report(fixture: &Fixture, wire_model: WireModel) -> Result<TimingReport, Box<
                 adjustment.delay_ps = rounded(adjustment.delay_ps);
             }
         }
+        for row in report.clock_limits.iter_mut().flat_map(|l| &mut l.checks) {
+            row.required_ps = rounded(row.required_ps);
+            row.actual_ps = rounded(row.actual_ps);
+            row.slack_ps = rounded(row.slack_ps);
+        }
         report.validate()?;
         Ok(report)
     })

@@ -35,8 +35,8 @@ pub use ast::{Attr, ComplexAttr, File, Group, Item, Pos, Span, Value, ValueKind}
 pub use expr::{Expr, MAX_NESTING};
 pub use model::{
     Cell, ClearPreset, DelayThresholds, Direction, FlipFlop, InternalPower, Latch, LeakagePower,
-    LibertyError, Library, PgPin, Pin, PowerTable, SlewThresholds, Table, TableTemplate, TimingArc,
-    TimingSense, TimingType, Variable,
+    LibertyError, Library, MinPulseWidth, MinimumPeriod, PgPin, Pin, PowerTable, SlewThresholds,
+    Table, TableTemplate, TimingArc, TimingSense, TimingType, Variable,
 };
 pub use units::{Quantity, Scale, Units};
 

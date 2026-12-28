@@ -260,6 +260,47 @@
 //! clock's source port, and starts at the register. A check reports the
 //! capture clock network at the time of its selected edge.
 //!
+//! # Minimum pulse width and minimum period
+//!
+//! A pin of an instance may state the least time it has to stay high or low
+//! and the least clock period it works at. [`TimingResult::clock_limits`]
+//! checks them at every such pin a clock reaches, whatever else the pin is:
+//! a register clock, a latch enable or a pin of a combinational cell.
+//!
+//! The limits are read from these forms (Liberty Reference Manual):
+//!
+//! | Form | Limit |
+//! |---|---|
+//! | pin attributes `min_pulse_width_high`, `min_pulse_width_low` | high, low pulse |
+//! | pin attribute `min_period` | period |
+//! | pin group `min_pulse_width`: `constraint_high`, `constraint_low` | high, low pulse |
+//! | pin group `minimum_period`: `constraint` | period |
+//! | timing group `min_pulse_width`: `rise_constraint`, `fall_constraint` | high, low pulse |
+//! | timing group `minimum_period`: `rise_constraint`, `fall_constraint` | period |
+//!
+//! Where a pin states a limit in several forms, the largest applies, except
+//! that a `minimum_period` group supersedes the `min_period` attribute, as
+//! the manual says. A `when` condition is not evaluated: a conditional limit
+//! applies always, so the largest over all conditions does. A table of a
+//! timing group is read at the slew of the edge that opens the pulse, along
+//! `related_pin_transition` or `constrained_pin_transition`, which both name
+//! the pin itself; a `minimum_period` table at the late slew of each edge.
+//! These are not supported, and the first two are listed as unchecked: a
+//! table along any other variable; a timing group whose `related_pin` is
+//! another pin; the `k_factor` scaling of the limits; and library-wide or
+//! `operating_conditions` scaling of them.
+//!
+//! The width of a high pulse runs from the latest rising edge at the pin to
+//! the earliest falling edge that the next edge of the clock's source gives,
+//! a low pulse the other way round, from the arrivals of the clock at the
+//! pin: the delays of its network, its source latency and, for an ideal
+//! clock, its network latency in place of the network's delays. A network
+//! that inverts the clock gives the high pulse at the pin the low phase of
+//! the waveform. The minimum period is compared with the period of the clock.
+//! Clock uncertainty and timing exceptions do not apply, and no clock
+//! reconvergence pessimism is given back. A limit that no clock can be
+//! checked against is in [`ClockLimits::unchecked`], never among the checks.
+//!
 //! # Latches and time borrowing
 //!
 //! A cell with a `latch` group is a transparent latch, which the graph reads
@@ -491,9 +532,13 @@ mod ceff;
 mod clock_paths;
 mod exceptions;
 mod from_sdc;
+mod limits;
 mod parasitics;
 mod slew;
 pub use from_sdc::SdcConversionError;
+pub use limits::{
+    ClockLimits, LimitCheck, LimitKind, LimitStatus, UncheckedLimit, UncheckedReason,
+};
 use parasitics::Wire;
 pub use parasitics::{AnnotationError, WireModel};
 use slew::SlewScale;
@@ -1530,6 +1575,11 @@ pub struct TimingResult {
     /// The load of every net bit, in the order of [`Netlist::nets`]: the
     /// capacitance its driver sees and its number of load terminals.
     pub loads: Vec<NetLoad>,
+    /// The minimum pulse width and minimum period checks of the pins of the
+    /// design that have such a limit, as the [module
+    /// documentation](self#minimum-pulse-width-and-minimum-period)
+    /// describes. Their slacks are not part of the slacks of the paths.
+    pub clock_limits: ClockLimits,
 }
 
 /// The largest slew at one pin over every arrival that reaches it.
@@ -3006,7 +3056,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 fanout,
             })
             .collect();
+        let clock_limits = self.clock_limits();
         Ok(TimingResult {
+            clock_limits,
             paths,
             unmatched,
             annotations,
