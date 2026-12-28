@@ -23,7 +23,7 @@ Yosys again first.
 
 ## Result
 
-On 2026-12-28, with the fixes of #220 on top of `3e24f82`, both engines timed
+On 2026-12-28, with the fixes of #220 on top of `1420034`, both engines timed
 the checked-in netlist and SDC with the unmodified Liberty file: corner
 `tt_025C_1v80`, no SPEF, 888 endpoints (444 each under `min` and `max`), all
 matched, none on one side alone. The reference is OpenSTA 3.1.0 embedded in
