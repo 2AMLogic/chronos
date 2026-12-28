@@ -474,9 +474,10 @@ fn power<'a>(
             current[usize::from(rest.clock_high)][usize::from(rest.data_high)]
                 [usize::from(rest.state_high)] = a;
         }
-        leakage
-            .states
-            .push((rest_condition(cell, &model.variable1, rest), a * volts));
+        leakage.states.push((
+            rest_condition(cell, &model.variable1, rest, None),
+            a * volts,
+        ));
     }
 
     // Subtract the leakage of the rest that follows the edge and the

@@ -46,6 +46,13 @@
 //! two captures. The clock pin's groups hold the energy of each holding
 //! edge, and the output groups share the additional capture energy.
 //!
+//! The data, clear and preset pins have groups of their own for the edges
+//! that leave the stored bit and every output where they were. From each
+//! resting state one pin moves to its other level and back ([`Toggle`]),
+//! and each edge's energy is its supply charge less the leakage of the rest
+//! that follows it, with no load deducted. An edge of a clear or preset pin
+//! that would change the bit or an output is not measured.
+//!
 //! The tables from a pin's assertion to each output are direct measurements
 //! on the grid of the clock-to-output tables, the assertion slew in place
 //! of the clock's. Each deck captures the data at the value opposite to the
@@ -60,7 +67,7 @@ use super::write;
 use super::{
     constraint_name, groups, internal_energy, other, partition_pins, ramp_lead, validate_cell,
     Assertion, Capture, Check, Constraint, Error, Job, Leakage, Measurement, Outcome, Power,
-    Report, Reset, Rest, SearchReport, Timing,
+    Report, Reset, Rest, SearchReport, Timing, Toggle,
 };
 use chronos::liberty::{Cell, ClearPreset, Direction, Expr, FlipFlop, Group, Pin, TimingSense};
 use chronos::sta::Transition::{self, Fall, Rise};
@@ -1540,11 +1547,17 @@ pub(super) fn term(pin: &str, high: bool) -> String {
     }
 }
 
-/// The condition of a resting state, in input pin order, then the stored bit.
-pub(super) fn rest_condition(cell: &Cell, state: &str, rest: &Rest<'_>) -> String {
+/// The condition of a resting state, in input pin order, then the stored
+/// bit. `switching` leaves one pin out, whose own edges the condition is for.
+pub(super) fn rest_condition(
+    cell: &Cell,
+    state: &str,
+    rest: &Rest<'_>,
+    switching: Option<&str>,
+) -> String {
     cell.pins
         .iter()
-        .filter(|pin| pin.direction == Direction::Input)
+        .filter(|pin| pin.direction == Direction::Input && switching != Some(pin.name.as_str()))
         .map(|pin| {
             let high = if pin.name == rest.clock {
                 rest.clock_high
@@ -1624,7 +1637,12 @@ fn power<'a>(
     let volts = sweep.corner.voltage;
     // The asynchronous pins in the order the cell declares them, as the
     // conditions name the inputs.
-    let mut pins: Vec<&ResetPin<'_>> = flop.resets.iter().collect();
+    let mut pins: Vec<&ResetPin<'a>> = flop
+        .resets
+        .clear
+        .iter()
+        .chain(flop.resets.preset.iter())
+        .collect();
     pins.sort_by_key(|reset| {
         cell.pins
             .iter()
@@ -1638,7 +1656,7 @@ fn power<'a>(
     // The levels of the pins with each set of them asserted by name: one
     // pin alone, forcing its reset state, or both, forcing the state the
     // group states.
-    let asserted = |asserting: &[&str]| -> Vec<(&str, bool)> {
+    let asserted = |asserting: &[&str]| -> Vec<(&'a str, bool)> {
         pins.iter()
             .map(|reset| {
                 (
@@ -1703,14 +1721,14 @@ fn power<'a>(
             * volts,
         states: Vec::new(),
     };
-    for (rest, a) in states.iter().zip(amperes) {
+    for (rest, &a) in states.iter().zip(&amperes) {
         if rest.resets == inactive {
             current[usize::from(rest.clock_high)][usize::from(rest.data_high)]
                 [usize::from(rest.state_high)] = a;
         }
         leakage
             .states
-            .push((rest_condition(cell, &ff.variable1, rest), a * volts));
+            .push((rest_condition(cell, &ff.variable1, rest, None), a * volts));
     }
 
     // Subtract the leakage of the rest that follows the edge and the
@@ -1858,7 +1876,140 @@ fn power<'a>(
             fall: Some(by(&|e| e.capture[1 - rising])),
         });
     }
+    powers.extend(input_powers(job, flop, ff, &pins, &states, &amperes)?);
     Ok((leakage, powers))
+}
+
+/// The groups of the data, clear and preset pins: the energy of each edge
+/// that holds the stored bit and every output, from the resting states in
+/// `states` with their currents in `amperes`. `pins` are the asynchronous
+/// pins in the order of [`Rest::resets`].
+fn input_powers<'a>(
+    job: &Job<'_>,
+    flop: &Flop<'a>,
+    ff: &FlipFlop,
+    pins: &[&ResetPin<'a>],
+    states: &[Rest<'a>],
+    amperes: &[f64],
+) -> Result<Vec<Power<'a>>, Error> {
+    let cell = job.cell;
+    let sweep = job.sweep;
+    let t = job.thresholds;
+    let volts = sweep.corner.voltage;
+    // The level of each output in a resting state.
+    let levels = |rest: &Rest<'_>| -> Vec<bool> {
+        let both = pins.len() == 2
+            && pins
+                .iter()
+                .zip(&rest.resets)
+                .all(|(pin, &(_, high))| high == pin.active_high);
+        flop.outputs
+            .iter()
+            .map(|output| match output.both_high {
+                Some(high) if both => high,
+                _ => rest.state_high != output.inverting,
+            })
+            .collect()
+    };
+    // Each toggle to measure: the switching pin, the state it starts from
+    // and returns to, the state in between, and the direction of its first
+    // edge. The data starts at the stored bit. An asynchronous pin starts
+    // released and asserts, only where the asserted state is realizable with
+    // the same bit and outputs; its release is the edge back.
+    let same = |a: &Rest<'_>, b: &Rest<'_>| {
+        (a.clock_high, a.data_high, a.state_high) == (b.clock_high, b.data_high, b.state_high)
+            && a.resets == b.resets
+    };
+    let index = |rest: &Rest<'_>| states.iter().position(|state| same(state, rest));
+    let mut cases = Vec::new();
+    for (from, state) in states.iter().enumerate() {
+        if state.data_high != state.state_high {
+            continue;
+        }
+        let mut other_data = state.clone();
+        other_data.data_high = !state.data_high;
+        let to = index(&other_data).expect("both data levels of every resting state");
+        let first = if state.data_high { Fall } else { Rise };
+        cases.push((flop.data, from, to, first));
+    }
+    for (i, reset) in pins.iter().enumerate() {
+        for (from, state) in states.iter().enumerate() {
+            if state.resets[i].1 == reset.active_high {
+                continue;
+            }
+            let mut asserted = state.clone();
+            asserted.resets[i].1 = reset.active_high;
+            if let Some(to) = index(&asserted) {
+                if levels(state) == levels(&states[to]) {
+                    cases.push((reset.pin, from, to, reset.assertion_edge()));
+                }
+            }
+        }
+    }
+
+    let settle_ps = sweep.setup_hold.settled_ps.max(POWER_SETTLED_PS);
+    let mut powers: Vec<Power<'a>> = Vec::new();
+    for (pin, from, to, first) in cases {
+        let when = rest_condition(cell, &ff.variable1, &states[from], Some(pin));
+        let mut values = [Vec::new(), Vec::new()];
+        for &slew in sweep.slews_ps {
+            let ramps_ps = [t.ramp_ps(slew, first)?, t.ramp_ps(slew, other(first))?];
+            for &load_ff in sweep.loads_ff {
+                let toggle = Toggle {
+                    from: states[from].clone(),
+                    pin,
+                    ramps_ps,
+                    settle_ps,
+                    load_ff,
+                };
+                let outcomes =
+                    job.simulator
+                        .toggle(cell, sweep.corner, std::slice::from_ref(&toggle))?;
+                let [outcome] = outcomes.as_slice() else {
+                    return Err(Error::Measurement(format!(
+                        "{} {toggle:?}: expected one outcome, got {}",
+                        cell.name,
+                        outcomes.len()
+                    )));
+                };
+                // The first edge rests in the other state, the return in
+                // the starting one. No load is charged: no output moves.
+                for (i, rest) in [to, from].into_iter().enumerate() {
+                    let (supply_fc, rest_ps) = (outcome.supply_fc[i], outcome.rest_ps[i]);
+                    let energy = internal_energy(
+                        volts,
+                        supply_fc,
+                        [0.0, rest_ps],
+                        0.0,
+                        amperes[rest],
+                        false,
+                        0.0,
+                    );
+                    if !energy.is_finite() || !rest_ps.is_finite() || rest_ps < 0.0 {
+                        return Err(Error::Measurement(format!(
+                            "{}/{pin}: supply charge {supply_fc} fC over a rest of {rest_ps} ps",
+                            cell.name
+                        )));
+                    }
+                    values[i].push(energy);
+                }
+            }
+        }
+        let [out, back] = values;
+        let (rise, fall) = if first == Rise {
+            (out, back)
+        } else {
+            (back, out)
+        };
+        powers.push(Power {
+            pin,
+            related: pin,
+            when: Some(when),
+            rise: Some(rise),
+            fall: Some(fall),
+        });
+    }
+    Ok(powers)
 }
 
 #[cfg(test)]
