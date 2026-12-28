@@ -88,10 +88,11 @@
 //!   path, and a clock port no clock. An output port drives nothing in the
 //!   module, so naming it changes nothing.
 //!
-//! The pin and port forms select what OpenSTA 3.1.0 does, for slews too. A
-//! disabled arc takes no part in slew calculation. The loads of a disabled
-//! output pin still see its transition, unless the pin was disabled to cut a
-//! loop, and those of a disabled input port see none. A check whose clock
+//! On unannotated wires the pin and port forms match OpenSTA 3.1.0 for slews
+//! too. A disabled cell arc takes no part in slew calculation. A load of a
+//! disabled output pin still receives the driver's slew through its wire
+//! model, unless that dependency would close a loop. A load of a disabled
+//! input port receives no transition. A check whose clock
 //! is cut off by any of these is not made. A query may name several objects.
 //! The arcs still load their nets. Library cells and library pins cannot be
 //! named.

@@ -14,6 +14,9 @@ use crate::sdc::Path;
 pub(super) struct ClockUses {
     /// Reachable from a clock port, including edges absent from its waveform.
     pub(super) clock_branch: bool,
+    /// A clock branch reaches this polarity through a slew-only dependency.
+    /// It can contribute to delay calculation without carrying a timing tag.
+    slew_only_clock: bool,
     /// An edge of a clock waveform can reach this pin and polarity.
     pub(super) waveform: bool,
     pub(super) network: bool,
@@ -106,14 +109,22 @@ impl Analyzer<'_, '_> {
                         }
                     }
                 }
+                // A disabled output passes a transition to its load without
+                // launching a data path or a clock waveform there.
+                if let Some(driver) = self.graph.vertices[v.0].slew_from {
+                    let source = uses[driver.0][to.index()];
+                    at.physical |= source.physical;
+                    at.slew_only_clock |= source.clock_branch || source.slew_only_clock;
+                }
                 for (edge, from) in self.fanin_transitions(v, to) {
                     let source = uses[edge.from.0][from.index()];
                     if clock_to_output(edge) {
                         at.data |= source.waveform;
                         // Q supplies a physical slew only if its clock pin can switch.
-                        at.physical |= source.waveform || source.physical;
+                        at.physical |= source.waveform || source.physical || source.slew_only_clock;
                     } else {
                         at.clock_branch |= source.clock_branch;
+                        at.slew_only_clock |= source.slew_only_clock;
                         at.waveform |= source.waveform;
                         at.data |= source.data;
                         at.physical |= source.physical;
@@ -143,7 +154,11 @@ impl Analyzer<'_, '_> {
         // that data path. Timing tags still follow the endpoint rules.
         for at in uses.iter_mut().flatten() {
             at.data &= at.waveform;
-            at.physical &= at.clock_branch;
+            // A retained slew can bring either side of a data/clock meeting
+            // across the cut. It can also meet a live clock branch as a
+            // physical transition with no waveform of its own.
+            let data_meets_clock = at.physical && (at.clock_branch || at.slew_only_clock);
+            at.physical = data_meets_clock || (at.slew_only_clock && at.clock_branch);
         }
         if !clock_only_outputs.is_empty() {
             for exception in &self.constraints.exceptions {
@@ -164,6 +179,9 @@ impl Analyzer<'_, '_> {
                 let at = &mut uses[v.0][to.index()];
                 at.network |= self.graph.vertices[v.0].clock || limited[v.0] || !at.data;
                 let needed = *at;
+                if let Some(driver) = self.graph.vertices[v.0].slew_from {
+                    uses[driver.0][to.index()].physical |= needed.physical;
+                }
                 for (edge, from) in self.fanin_transitions(v, to) {
                     if !clock_to_output(edge) {
                         let source = &mut uses[edge.from.0][from.index()];

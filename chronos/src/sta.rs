@@ -3,7 +3,7 @@
 //! computes when it is also given the extracted parasitics of a [`Spef`], and
 //! what [`analyze_with_options`] computes under any [`WireModel`] and the
 //! thresholds of any library. Each of them builds the
-//! [`TimingGraph`] it walks from the netlist, with [`build`](crate::graph::build).
+//! [`TimingGraph`] it walks from the netlist and constraints with [`build_without`].
 //!
 //! # The model
 //!
@@ -1195,6 +1195,22 @@ pub fn analyze_with_options(
     spef: Option<&Spef>,
     options: &AnalysisOptions,
 ) -> Result<TimingResult, StaError> {
+    analyze_and_build_graph(netlist, constraints, spef, options).map(|(result, _)| result)
+}
+
+/// Runs [`analyze_with_options`] and returns the graph used in the analysis,
+/// including the effect of [`TimingConstraints::disabled`], for callers that
+/// also report vertices and edges.
+///
+/// # Errors
+///
+/// Returns the errors of [`analyze_with_options`].
+pub fn analyze_and_build_graph<'lib>(
+    netlist: &Netlist<'lib>,
+    constraints: &TimingConstraints,
+    spef: Option<&Spef>,
+    options: &AnalysisOptions,
+) -> Result<(TimingResult, TimingGraph<'lib>), StaError> {
     let graph = build_without(
         netlist,
         &GraphOptions {
@@ -1202,12 +1218,12 @@ pub fn analyze_with_options(
         },
         &constraints.disabled,
     )?;
-    analyze_with_graph(netlist, &graph, constraints, spef, options)
+    let result = analyze_with_graph(netlist, &graph, constraints, spef, options)?;
+    Ok((result, graph))
 }
 
 /// [`analyze_with_options`] on `graph`, the timing graph
-/// [`build`](crate::graph::build) or
-/// [`build_with`] has already made of `netlist`, so that a caller that holds
+/// [`build_without`] has already made of `netlist`, so that a caller that holds
 /// the graph need not make it again. The graph is the caller's: the analysis
 /// times the arcs it holds, whatever [`AnalysisOptions::clear_preset_arcs`]
 /// of `options` says, which [`analyze_with_options`] reads when it makes
@@ -3113,10 +3129,8 @@ pub(crate) struct Analyzer<'a, 'lib> {
     spef: Option<&'a Spef>,
     /// How the wire of an annotated net bit acts on an edge.
     wire_model: WireModel,
-    /// The wire along each edge of the graph that is an annotated net bit:
-    /// what the wire model states of it; `None` along a delay arc and a net bit without
-    /// parasitics. Empty without parasitics.
-    wires: Vec<Option<Wire>>,
+    /// The wire response at each receiver vertex. Empty without parasitics.
+    wire_to: Vec<Option<Wire>>,
     /// Under [`WireModel::EffectiveCapacitance`],
     /// [`WireModel::EffectiveCapacitanceRamp`] and
     /// [`WireModel::EffectiveCapacitanceRampWire`], the pi model of the
@@ -3184,7 +3198,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             physical_slews: Vec::new(),
             spef,
             wire_model: options.wire_model,
-            wires: Vec::new(),
+            wire_to: Vec::new(),
             pi: Vec::new(),
             slews: SlewScale::new(&options.slew_thresholds)?,
             max_arrivals_per_vertex: options.max_arrivals_per_vertex,
@@ -3305,7 +3319,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 self.wire_model,
             )?;
             wire = annotation.caps;
-            self.wires = annotation.wires;
+            self.wire_to = annotation.wire_to;
             self.pi = annotation.pi;
         }
         self.find_loads(&wire)?;
@@ -3638,16 +3652,21 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             .into_iter()
             .filter(|cell| !cell.arcs.is_empty() || !cell.checks.is_empty())
             .collect();
+        if self.wire_to.is_empty() {
+            return Ok(Annotations {
+                cells,
+                wires: Vec::new(),
+            });
+        }
         let wires = self
             .graph
             .edges
             .iter()
-            .zip(&self.wires)
-            .filter_map(|(edge, wire)| {
-                let wire = (*wire)?;
+            .filter_map(|edge| {
                 let EdgeKind::Net(net) = edge.kind else {
                     return None;
                 };
+                let wire = self.wire_to[edge.to.0]?;
                 let delays = |to| self.wire_delays(wire, edge, to);
                 let (rise, fall) = (delays(Transition::Rise), delays(Transition::Fall));
                 (rise.is_stated() || fall.is_stated()).then(|| WireDelay {
@@ -4218,6 +4237,15 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         }
     }
 
+    /// The physical delay and slew at this receiver, including its wire when annotated.
+    fn wire_timing(&self, load: VertexId, slew: f64, to: Transition) -> (f64, f64) {
+        let Some(wire) = self.wire_to.get(load.0).copied().flatten() else {
+            return (0.0, slew);
+        };
+        let (delay, out) = self.through(wire, slew, to);
+        (delay, out.unwrap_or(slew))
+    }
+
     /// The capacitance in fF of the net bit `v` drives, if it drives one.
     fn load(&self, v: VertexId) -> f64 {
         self.driven[v.0].map_or(0.0, |net| self.caps[net.0])
@@ -4477,7 +4505,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         // A disabled pin still hands its transition to the loads of its net.
         if let Some(from) = self.graph.vertices[v.0].slew_from {
             if let Some(slew) = physical[from.0][to.index()] {
-                keep(slew);
+                keep(self.wire_timing(v, slew, to).1);
             }
         }
         for (e, edge, from) in fanin {
@@ -4979,13 +5007,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     ) -> Result<(f64, f64), StaError> {
         let edge = &self.graph.edges[e.0];
         match &edge.kind {
-            EdgeKind::Net(_) => {
-                let Some(wire) = self.wires.get(e.0).copied().flatten() else {
-                    return Ok((0.0, slew));
-                };
-                let (delay, out) = self.through(wire, slew, to);
-                Ok((delay, out.unwrap_or(slew)))
-            }
+            EdgeKind::Net(_) => Ok(self.wire_timing(edge.to, slew, to)),
             EdgeKind::Arc { arc, .. } => {
                 let delay = self.table(edge.to, arc, to, false, slew)?;
                 let transition = self.table(edge.to, arc, to, true, slew)?;
@@ -10562,13 +10584,7 @@ mod tests {
         let mut wires = Vec::new();
         for &load in &netlist.nets[net.0].loads {
             let lv = vertex(load)?;
-            let wire = graph.vertices[lv.0]
-                .fanin
-                .iter()
-                .copied()
-                .find(|&e| matches!(graph.edges[e.0].kind, EdgeKind::Net(n) if n == net))
-                .and_then(|e| analyzer.wires[e.0])
-                .ok_or("no wire to the load")?;
+            let wire = analyzer.wire_to[lv.0].ok_or("no wire to the load")?;
             let (delay, slew) = analyzer.through(wire, driver.1, to);
             wires.push((netlist.report_name(load), delay, slew));
         }

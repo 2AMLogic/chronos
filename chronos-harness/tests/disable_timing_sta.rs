@@ -189,7 +189,7 @@ fn the_cases_match_the_captured_oracle_reports() -> R<()> {
 }
 
 #[test]
-fn the_feedback_loop_without_the_command_is_a_typed_error() -> R<()> {
+fn a_feedback_loop_with_no_cut_on_the_cycle_reports_its_timing_edges() -> R<()> {
     let cut = read("feedback.cut.sdc")?;
     let kept: String = cut
         .lines()
@@ -197,11 +197,15 @@ fn the_feedback_loop_without_the_command_is_a_typed_error() -> R<()> {
         .map(|line| format!("{line}\n"))
         .collect();
     assert_ne!(cut, kept);
-    let error = analyze("feedback", &kept).expect_err("the design is a loop");
-    let Some(StaError::Graph(GraphError::Loop { cycle })) = error.downcast_ref::<StaError>() else {
-        panic!("{error}")
-    };
-    assert_eq!(cycle, &["u1.B", "u1.ZN", "u2.A", "u2.ZN"]);
+    for command in ["", "set_disable_timing [get_pins u3/Z]"] {
+        let error =
+            analyze("feedback", &format!("{kept}{command}")).expect_err("the design is a loop");
+        let Some(StaError::Graph(GraphError::Loop { cycle })) = error.downcast_ref::<StaError>()
+        else {
+            panic!("{error}")
+        };
+        assert_eq!(cycle, &["u1.B", "u1.ZN", "u2.A", "u2.ZN"]);
+    }
     Ok(())
 }
 

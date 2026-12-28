@@ -297,7 +297,11 @@ impl TimingGraph<'_> {
     fn levelize(&mut self) -> Option<Vec<VertexId>> {
         // A disabled pin is placed before the loads its transition reaches,
         // unless that would close the cycle that disabling it cut.
-        if self.order_vertices().is_some() {
+        if let Some(cycle) = self.order_vertices() {
+            // A cycle with only timing predecessors survives every slew cut.
+            if !cycle.iter().any(|v| self.vertices[v.0].slew_from.is_some()) {
+                return Some(cycle);
+            }
             self.drop_cyclic_slews();
             if let Some(cycle) = self.order_vertices() {
                 return Some(cycle);
@@ -364,6 +368,23 @@ impl TimingGraph<'_> {
         self.place(true)
     }
 
+    /// All predecessors counted for levelization, including a disabled pin
+    /// whose electrical transition the receiver still needs.
+    fn predecessors(
+        &self,
+        v: VertexId,
+        skip_latch_arcs: bool,
+    ) -> impl Iterator<Item = VertexId> + '_ {
+        let vertex = &self.vertices[v.0];
+        vertex
+            .fanin
+            .iter()
+            .map(|&e| &self.edges[e.0])
+            .filter(move |edge| !(skip_latch_arcs && self.latch_arc(edge).is_some()))
+            .map(|edge| edge.from)
+            .chain(vertex.slew_from)
+    }
+
     /// Kahn's algorithm over the fan-in edges, leaving the data-to-output
     /// arcs of latches out when `skip_latch_arcs`. Returns the vertices of a
     /// cycle where any stay unplaced.
@@ -376,14 +397,7 @@ impl TimingGraph<'_> {
             }
         }
         let mut unplaced_fanin: Vec<usize> = (0..self.vertices.len())
-            .map(|v| {
-                self.vertices[v]
-                    .fanin
-                    .iter()
-                    .filter(|&&e| !(skip_latch_arcs && self.latch_arc(&self.edges[e.0]).is_some()))
-                    .count()
-                    + usize::from(self.vertices[v].slew_from.is_some())
-            })
+            .map(|v| self.predecessors(VertexId(v), skip_latch_arcs).count())
             .collect();
         let mut queue: VecDeque<(VertexId, usize)> = unplaced_fanin
             .iter()
@@ -391,10 +405,8 @@ impl TimingGraph<'_> {
             .filter(|(_, &fanin)| fanin == 0)
             .map(|(v, _)| (VertexId(v), 0))
             .collect();
-        let mut placed = 0;
         while let Some((v, level)) = queue.pop_front() {
             self.vertices[v.0].level = level;
-            placed += 1;
             let fanout = self.vertices[v.0]
                 .fanout
                 .iter()
@@ -408,7 +420,7 @@ impl TimingGraph<'_> {
                 }
             }
         }
-        (placed != self.vertices.len()).then(|| self.cycle(&unplaced_fanin, skip_latch_arcs))
+        self.cycle(&unplaced_fanin, skip_latch_arcs)
     }
 
     /// The latch whose data-to-output arc `edge` is: `edge` is then a delay
@@ -432,33 +444,21 @@ impl TimingGraph<'_> {
     /// among unplaced vertices. An unplaced vertex keeps an unplaced fan-in
     /// vertex, so the walk meets its own path; the path from there on is the
     /// cycle, backwards.
-    fn cycle(&self, pending: &[usize], skip_latch_arcs: bool) -> Vec<VertexId> {
+    fn cycle(&self, pending: &[usize], skip_latch_arcs: bool) -> Option<Vec<VertexId>> {
         let unplaced = |&v: &VertexId| pending[v.0] > 0;
+        let mut v = VertexId(pending.iter().position(|&n| n > 0)?);
         let mut at = vec![usize::MAX; self.vertices.len()];
         let mut path: Vec<VertexId> = Vec::new();
-        let mut v = (0..self.vertices.len())
-            .map(VertexId)
-            .find(unplaced)
-            .unwrap_or(VertexId(0));
         loop {
             if at[v.0] != usize::MAX {
                 let mut cycle = path[at[v.0]..].to_vec();
                 cycle.reverse();
-                return turned(cycle);
+                return Some(turned(cycle));
             }
             at[v.0] = path.len();
             path.push(v);
-            let from = self.vertices[v.0]
-                .fanin
-                .iter()
-                .map(|&e| &self.edges[e.0])
-                .filter(|edge| !(skip_latch_arcs && self.latch_arc(edge).is_some()))
-                .map(|edge| edge.from)
-                .find(unplaced);
-            let Some(from) = from else { break };
-            v = from;
+            v = self.predecessors(v, skip_latch_arcs).find(unplaced)?;
         }
-        turned(path)
     }
 }
 

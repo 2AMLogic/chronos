@@ -2398,3 +2398,38 @@ fn a_disabled_input_port_creates_no_data_demand_on_an_ideal_clock() {
     let output = result.slews.iter().find(|s| s.pin == "y").unwrap();
     assert_eq!(output.slew, 5.0);
 }
+
+#[test]
+fn a_disabled_output_pin_still_supplies_physical_slew_beside_an_ideal_clock() {
+    for (buffer_input, direct_input, buffer_slew, output_slew) in
+        [("d", "clk", 11.0, 12.2), ("clk", "d", 12.0, 12.4)]
+    {
+        let design = format!(
+            "module top(input clk, input d, output y);
+             wire b; BUF u(.A({buffer_input}), .Z(b));
+             NAND2 g(.A({direct_input}), .B(b), .ZN(y)); endmodule"
+        );
+        for command in ["", "set_disable_timing [get_pins u/Z]"] {
+            let result = time_design(
+                &design,
+                &format!(
+                    "create_clock -name ck -period 100 [get_ports clk]
+                     set_input_transition 5 [get_ports clk]
+                     {command}"
+                ),
+            );
+            assert!(result.paths.is_empty());
+            for (pin, expected) in [
+                ("g/B", buffer_slew),
+                ("g/ZN", output_slew),
+                ("y", output_slew),
+            ] {
+                let slew = result.slews.iter().find(|s| s.pin == pin).unwrap().slew;
+                assert!(
+                    (slew - expected).abs() < 1e-9,
+                    "{buffer_input} drives u, {command}: {pin} has {slew} ps"
+                );
+            }
+        }
+    }
+}
