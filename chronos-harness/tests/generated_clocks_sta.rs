@@ -683,3 +683,138 @@ fn rust_generated_terminals_outside_the_netlist_are_typed_errors() -> R<()> {
     }
     Ok(())
 }
+
+const MUX: &str = r"
+    module top (clk, d, s, q);
+      input clk, d, s;
+      output q;
+      wire short_path, stage, long_path, g;
+      BUF short_buf (.A(clk), .Z(short_path));
+      BUF long_buf1 (.A(clk), .Z(stage));
+      BUF long_buf2 (.A(stage), .Z(long_path));
+      MUX2 mux (.A(short_path), .B(long_path), .S(s), .Z(g));
+      DFF capture (.CK(g), .D(d), .Q(q));
+    endmodule
+";
+
+#[test]
+fn an_ideal_generated_clock_on_a_register_clock_pin_pays_its_network_latency() -> R<()> {
+    let verilog = r"
+        module top (clk, d, q);
+          input clk, d;
+          output q;
+          DFF ff (.CK(clk), .D(d), .Q(q));
+        endmodule
+    ";
+    for (latency, slack) in [(0, 10.0), (17, -7.0)] {
+        let text = format!(
+            "create_clock -name clk -period 100 [get_ports clk]\n\
+             set_input_transition 0 [get_ports clk]\n\
+             create_generated_clock -name g -source [get_ports clk] \
+                 -divide_by 2 [get_pins ff/CK]\n\
+             set_clock_latency {latency} [get_clocks g]\n\
+             set_output_delay 65 -clock clk [get_ports q]\n"
+        );
+        let report = analyze_text(verilog, &text)?;
+        let found = path(&report, "q", Analysis::Max)?;
+        assert!(
+            (found.arrival_ps - 25.0 - f64::from(latency)).abs() <= TOLERANCE_PS,
+            "{found:?}"
+        );
+        assert!((found.slack_ps - slack).abs() <= TOLERANCE_PS, "{found:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_false_path_through_a_master_branch_cuts_its_insertion_delay() -> R<()> {
+    let text = "create_clock -name clk -period 100 [get_ports clk]\n\
+                set_input_transition 20 [get_ports clk]\n\
+                create_generated_clock -name g -source [get_ports clk] \
+                    -divide_by 1 [get_pins mux/Z]\n\
+                set_propagated_clock [get_clocks {clk g}]\n\
+                set_output_delay 12 -clock clk [get_ports q]\n";
+    for (extra, slack) in [
+        ("", -5.275),
+        ("set_false_path -through [get_pins mux/B]", 14.125),
+    ] {
+        let report = analyze_text(MUX, &format!("{text}{extra}"))?;
+        let found = path(&report, "q", Analysis::Max)?;
+        assert!(
+            (found.slack_ps - slack).abs() <= TOLERANCE_PS,
+            "{extra}: {found:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_reconverging_clock_keeps_the_worst_slew_of_its_branches() -> R<()> {
+    let verilog = r"
+        module top (clk, d, q);
+          input clk, d;
+          output q;
+          wire a, stage, b, n, g;
+          BUF a_buf (.A(clk), .Z(a));
+          BUF b_buf1 (.A(clk), .Z(stage));
+          BUF b_buf2 (.A(stage), .Z(b));
+          NAND2 merge_gate (.A(a), .B(b), .ZN(n));
+          INV invert (.A(n), .ZN(g));
+          DFF capture (.CK(g), .D(d), .Q(q));
+        endmodule
+    ";
+    let text = "create_clock -name clk -period 132 [get_ports clk]\n\
+                set_input_transition 45 [get_ports clk]\n\
+                set_load 15 [get_nets a]\n\
+                set_propagated_clock [get_clocks clk]\n\
+                set_output_delay 12 -clock clk [get_ports q]\n";
+    let generated = "create_generated_clock -name g -source [get_ports clk] \
+                     -divide_by 1 [get_pins invert/ZN]\n\
+                     set_propagated_clock [get_clocks g]";
+    // OpenSTA 3.1.0 gives the same slack with and without the generated clock.
+    for extra in ["", generated] {
+        let report = analyze_text(verilog, &format!("{text}{extra}"))?;
+        let found = path(&report, "q", Analysis::Max)?;
+        assert!(
+            (found.slack_ps + 0.665).abs() <= TOLERANCE_PS,
+            "{extra}: {found:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_disabled_source_pin_leaves_a_generated_clock_without_a_master() -> R<()> {
+    let verilog = fs::read_to_string(data("divider.v"))?;
+    let text = fs::read_to_string(data("propagated.sdc"))?;
+    let error = analyze_text(
+        &verilog,
+        &format!("{text}\nset_disable_timing [get_pins ffdiv/CK]\n"),
+    )
+    .expect_err("div2 has no master");
+    assert!(
+        matches!(
+            error.downcast_ref::<SdcConversionError>(),
+            Some(SdcConversionError::MissingMaster { clock }) if clock == "div2"
+        ),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_clock_derate_scales_the_whole_insertion_delay() -> R<()> {
+    let verilog = fs::read_to_string(data("divider.v"))?;
+    let text = fs::read_to_string(data("propagated.sdc"))?;
+    let report = analyze_text(
+        &verilog,
+        &format!(
+            "{text}\nset_timing_derate -late -clock 1.2\nset_timing_derate -early -clock 0.8\n"
+        ),
+    )?;
+    // OpenSTA 3.1.0, where the divider's clock-to-output delay in the source
+    // latency of `div2` takes the factor of a clock path.
+    let found = path(&report, "ffdiv/D", Analysis::Max)?;
+    assert_times(found, [212.612, 227.275, 14.663]);
+    Ok(())
+}

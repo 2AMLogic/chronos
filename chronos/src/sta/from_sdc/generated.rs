@@ -68,8 +68,33 @@ pub(super) fn convert(
         targets.push((clock, derived, source));
     }
 
+    // With nothing disabled, the graph above already joins all that the
+    // netlist does.
+    let joined = if sdc.disabled.is_empty() {
+        None
+    } else {
+        let options = GraphOptions {
+            clear_preset_arcs: false,
+        };
+        Some(build_unlevelized(netlist, &options, &[]).map_err(|error| {
+            SdcConversionError::ClockGraph {
+                reason: error.to_string(),
+            }
+        })?)
+    };
     let mut pending = Vec::new();
     for (clock, derived, source) in targets {
+        // A source that disabled timing cuts off from its target gives the
+        // generated clock no master, as in OpenSTA 3.1.0.
+        let target = vertex(&clock.name, "target", derived.target)?;
+        if joined
+            .as_ref()
+            .is_some_and(|full| leads(full, source, target) && !leads(&graph, source, target))
+        {
+            return Err(SdcConversionError::MissingMaster {
+                clock: clock.name.clone(),
+            });
+        }
         let master = master(&graph, &starts, source, &clock.name, derived)?;
         pending.push((clock, derived, master));
     }
@@ -101,6 +126,26 @@ pub(super) fn convert(
         }
     }
     Ok(())
+}
+
+/// Whether the edges of `graph` lead from `source` to `target`.
+fn leads(graph: &TimingGraph<'_>, source: VertexId, target: VertexId) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut next = vec![target];
+    while let Some(v) = next.pop() {
+        if v == source {
+            return true;
+        }
+        if visited.insert(v) {
+            next.extend(
+                graph.vertices[v.0]
+                    .fanin
+                    .iter()
+                    .map(|e| graph.edges[e.0].from),
+            );
+        }
+    }
+    false
 }
 
 /// The clock that reaches `source`: the clocks whose sources the netlist

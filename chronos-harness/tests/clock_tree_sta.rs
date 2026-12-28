@@ -1,7 +1,7 @@
 //! Clock reconvergence pessimism on a branching propagated clock, through
 //! `chronos::sta` against the oracle: the design of the harness's own under
 //! `tests/data/opensta/clock_tree/`, compared with what OpenSTA 3.1.0
-//! printed for it under four sets of source latencies. The numbers asserted
+//! printed for it under four sets of source latencies, and under a derate. The numbers asserted
 //! below are derived by hand in the `README.md` next to the design. The live
 //! test skips when `sta` is absent.
 //!
@@ -560,5 +560,22 @@ fn the_credit_can_change_which_event_controls_a_latch_departure() -> R<()> {
     let case = LaunchCase::run("open_latch", "latch_opening")?;
     case.check(Analysis::Max, "capture/D", "latch1/Q", 25.7500, 0.0);
     case.check(Analysis::Min, "capture/D", "latch1/Q", 57.9000, 20.0);
+    Ok(())
+}
+
+/// A derate of the cells parts the late arrival of the common clock path
+/// from its early one, and the credit is read from the derated arrivals:
+/// the report still matches the oracle's, and `ff_a` is given back more
+/// than the 4 ps of the source latency alone.
+#[test]
+fn a_derated_clock_path_is_credited_from_its_derated_arrivals() -> R<()> {
+    let library = design::library()?;
+    let (sdc, text) = inputs("derated")?;
+    let (_, result, native) = analyze(&library, &sdc, &AnalysisOptions::default())?;
+    differential(&native, &parse_report(&text)?, "clock_tree.derated");
+    for analysis in [Analysis::Max, Analysis::Min] {
+        let check = path(&result, "ff_r/RN", analysis);
+        assert!(credit(check) > 4.0, "{analysis}: {}", credit(check));
+    }
     Ok(())
 }

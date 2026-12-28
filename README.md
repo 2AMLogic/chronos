@@ -18,7 +18,10 @@ arcs, and matches the five fixtures without parasitics
 `false_reconverge`). A `set_false_path` removes a check, `set_multicycle_path`
 moves its capture edge, and `set_max_delay` and `set_min_delay` replace the
 clock requirement with a delay bound. The harness compares all four against
-OpenSTA on [43 constraint cases](fixtures/README.md#timing-exceptions).
+OpenSTA on [43 constraint cases](fixtures/README.md#timing-exceptions), and
+`set_timing_derate` scales the cell and wire delays of the launch and the
+capture side of a check as its factors state, compared on
+[8 derate cases](fixtures/README.md#timing-derates).
 A `set_disable_timing` leaves arcs out of the timing graph, which also cuts a
 combinational loop.
 The SDC reader models clocks, I/O delays and timing
@@ -97,9 +100,9 @@ parasitics. Building both in one clean-room Rust workspace gives us:
    levelization, combinational loop detection, clock definitions, arrival/
    required/slack propagation, and setup/hold checks.
 4. **SDC exception and constraint evaluation.** `create_clock`,
-    `create_generated_clock`, `set_input_delay`, `set_output_delay`,
-    `set_false_path`, `set_multicycle_path`, `set_max_delay`,
-    `set_min_delay`, and `set_disable_timing`.
+   `create_generated_clock`, `set_input_delay`, `set_output_delay`,
+   `set_false_path`, `set_multicycle_path`, `set_max_delay`,
+   `set_min_delay`, `set_timing_derate`, and `set_disable_timing`.
 5. **SPEF parasitic delay calculation.** IEEE 1481 SPEF ingestion (pairing with
    [pex](https://github.com/2AMLogic/pex)), Elmore and reduced-order RC tree
    delay/slew propagation, and SDF emission for

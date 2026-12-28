@@ -1086,6 +1086,62 @@ fn rc_pipeline_hidden_checks_follow_the_tap_load() -> R<()> {
 }
 
 #[test]
+fn a_parent_derates_a_nominal_macro_arc_once() -> R<()> {
+    let library = library()?;
+    let wire = spef::parse(include_str!("../../fixtures/reg_to_reg/derates/wire.spef"))?;
+    let parent = parse_verilog("module top (input a, output z); leaf m (.a(a), .z(z)); endmodule")?;
+    let sdc = "create_clock -name v -period 100
+               set_input_transition 20 [get_ports a]
+               set_input_delay 0 -clock v [get_ports a]
+               set_load -pin_load 2 [get_ports z]
+               set_output_delay 0 -clock v [get_ports z]
+               set_timing_derate -early -data -cell_delay 0.9
+               set_timing_derate -late -data -cell_delay 1.1";
+    for (cells, spef) in [
+        ("BUF u (.A(a), .Z(z));", None),
+        (
+            "wire n1; INV u1 (.A(a), .ZN(n1)); BUF ubuf (.A(n1), .Z(z));",
+            Some(&wire),
+        ),
+    ] {
+        let text = format!("module leaf (input a, output z); {cells} endmodule");
+        let source = parse_verilog(&text)?;
+        let flat = link(&source.modules[0], &library)?;
+        let mut constraints = TimingConstraints::try_from(&sdc::parse(sdc, &flat, &library)?)?;
+        let model = |constraints: &TimingConstraints| {
+            extract(&MacroRequest {
+                netlist: &flat,
+                library: &library,
+                constraints,
+                spef,
+                axes: axes(&[10.0, 20.0], &[2.0, 4.0]),
+                reference_loads_ff: Default::default(),
+            })
+        };
+        if spef.is_some() {
+            // The parent has one cell arc in place of two cells and a wire.
+            assert_eq!(model(&constraints), Err(ModelError::TimingDerate));
+            constraints.derate.early.data.net = 0.9;
+            constraints.derate.late.data.net = 1.1;
+        }
+        let model = model(&constraints)?;
+        let flat_timing = time(&flat, &constraints, spef)?;
+        for (analysis, factor) in [(Analysis::Min, 0.9), (Analysis::Max, 1.1)] {
+            let netlist = link(&parent.modules[0], &model.view(analysis).library)?;
+            let timing = time(&netlist, &constraints, None)?;
+            let modeled = path(&timing, "z", analysis).unwrap();
+            let flat = path(&flat_timing, "z", analysis).unwrap();
+            if spef.is_none() {
+                assert!((modeled.arrival - 21.2 * factor).abs() < 1e-9);
+            }
+            assert!((modeled.arrival - flat.arrival).abs() < 1e-9);
+            assert!((modeled.slack - flat.slack).abs() < 1e-9);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn unsupported_constructs_are_refused() -> R<()> {
     let library = library()?;
     let grid = axes(&SEQ_SLEWS, &REG_LOADS);
@@ -1112,6 +1168,13 @@ fn unsupported_constructs_are_refused() -> R<()> {
             command: "set_false_path"
         })
     ));
+    // A clock-to-output or setup table folds internal clock and data delays together.
+    let sequential = block_with(
+        &fixtures::ALL[2],
+        &library,
+        fixtures::root().join("reg_to_reg/derates/clock_cell.sdc"),
+    )?;
+    assert_eq!(extract_with(&sequential), Err(ModelError::TimingDerate));
     // Several clocks.
     let two_clocks = format!(
         "{}\ncreate_clock -name clk2 -period 100\n",
@@ -1212,6 +1275,7 @@ fn unsupported_constructs_are_refused() -> R<()> {
         .into(),
         wire_caps: Default::default(),
         exceptions: Vec::new(),
+        derate: Default::default(),
         disabled: Vec::new(),
     };
     let latched_model = extract(&MacroRequest {

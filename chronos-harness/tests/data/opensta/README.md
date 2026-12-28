@@ -166,6 +166,7 @@ OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- \
 | `clock_tree/clock_tree.both_edges.txt` | either edge 8 ps early and 12 ps late |
 | `clock_tree/clock_tree.rise_5_fall_2.txt` | a difference of 5 ps on the rising edge and 2 ps on the falling edge |
 | `clock_tree/clock_tree.rise_2_fall_5.txt` | 2 ps on the rising edge and 5 ps on the falling edge |
+| `clock_tree/clock_tree.derated.txt` | the latencies of the first under cell derates of 1.2 late and 0.9 early |
 
 The captures state the credit in a `clock reconvergence pessimism` row,
 compared term for term. OpenSTA 3.1.0 names the clock behind the inverter
@@ -178,6 +179,61 @@ the same directory compare independent sources that meet on a common net.
 The launch and capture waveforms must trace to the same source for credit.
 The latch cases compare data-controlled and enable-controlled departures.
 The test runs the program again whenever it is installed.
+
+## Timing derates
+
+`reg_to_reg.<case>.txt` is the run of a derate case under
+`fixtures/reg_to_reg/derates/`, which states `set_timing_derate` on top of
+the constraints of `reg_to_reg`, captured with the `sta` executable of
+OpenSTA 3.1.0 as the OpenROAD build ships it (the executable the clock and
+`async_reset` reports above name), with its delay calculator left at its
+default, `dmp_ceff_elmore`:
+
+```sh
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fixtures/reg_to_reg/derates/late_cell.sdc --raw
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fixtures/reg_to_reg/derates/wire_net.sdc --spef fixtures/reg_to_reg/derates/wire.spef --raw
+```
+
+| File | Case |
+|---|---|
+| `reg_to_reg.late_cell.txt` | every cell delay of the late analysis at 1.1 |
+| `reg_to_reg.early_cell.txt` | every cell delay of the early analysis at 0.9 |
+| `reg_to_reg.clock_cell.txt` | the cell delays of the clock network alone at 1.1, late |
+| `reg_to_reg.data_cell.txt` | the cell delays of the data paths alone at 1.1, late |
+| `reg_to_reg.repeated.txt` | five commands, each setting what it names and leaving the rest |
+| `reg_to_reg.wire.txt` | the parasitics of `n1` read from `wire.spef` with `read_spef`, and no derate |
+| `reg_to_reg.wire_net.txt` | the same wire with `-net_delay` 1.2 late and 0.8 early |
+| `reg_to_reg.wire_cell.txt` | the same wire under a late `-cell_delay` of 1.1: the wire keeps its nominal delay |
+
+`tests/derates_sta.rs` compares the analysis of each case with its file
+within 0.0001 ps, and checks the rows by hand against the baseline of the
+fixture. The program takes exactly one of `-early` and `-late` (errors 111
+and 110), refuses `-min`, `-max`, `-static`, `-dynamic` and `-constexpr` as
+unknown flags (562), and refuses a factor that is not a number (`derate
+'abc' is not a float`, 571). It reads a second positional argument as an
+object and warns that it is not found, and it takes a `-cell_check` factor,
+a per-object list and a zero or a negative factor without an error;
+`chronos::sdc` refuses each at its argument, as the checks and the objects
+are not derated here and a delay cannot change sign under a margin. A flag
+stated twice is an error here and not there.
+
+The `reg_to_reg` cases have one clock whose source latency is the same
+early and late, and its launch and capture paths share no cell, so every
+path of every report states `clock reconvergence pessimism` as 0.0000: the
+credit is zero on the compared paths and nothing in the reference is
+switched off. The test checks the row on every path. `clock_tree` with a
+derate, below, compares a credit that the derate makes nonzero.
+
+`wire.spef` extracts `n1` with a 10 fF wire capacitance at `ubuf/A` behind
+0.25 ohm. The program times the wire by its Elmore delay, 0.003 ps, and
+loads `u1` with the whole 12.0 fF of the net: under its default calculator
+it does so only while the resistance of the wire is a fraction of an ohm
+(0.25 ohm here; at 0.5 ohm the early slews of the driver already differ,
+at 0.75 ohm its late ones too), and above that loads a driver with an
+effective capacitance, which `rc_pipeline` records. The wire stays below,
+so the nominal report agrees with the analysis within the tolerance and the
+two derated reports show the wire alone scaled. Like the other captures, these files hold only `CHRONOS_*`
+lines and data the program derived from the inputs.
 
 ## Ideal clock transition and pin capacitance per edge
 

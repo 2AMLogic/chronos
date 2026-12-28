@@ -27,6 +27,9 @@
 //! * `set_false_path`, `set_multicycle_path`, `set_max_delay` and
 //!   `set_min_delay`, the timing exceptions, which name the paths they apply
 //!   to with `-from`, `-through` and `-to`;
+//! * `set_timing_derate`, with `-early` or `-late`, with `-clock` or
+//!   `-data`, with `-cell_delay` or `-net_delay`, and one number: the factor
+//!   the delays of the whole design are scaled by;
 //! * `set_disable_timing`, which leaves timing out of the analysis, as
 //!   described below.
 //!
@@ -83,8 +86,11 @@
 //! each edge. Both ideal and propagated generated clocks pay it. As in
 //! OpenSTA 3.1.0, an ideal master gives none, not even its own source
 //! latency. `set_clock_latency -source` on the generated clock replaces it.
-//! An ideal generated clock has a transition of zero; a propagated one takes
-//! the transition at its pin.
+//! The default transition of an ideal generated clock is zero, which
+//! `set_clock_transition` overrides; a propagated one takes the transition at
+//! its pin. A `set_false_path` of both checks that names only `-through` pins
+//! also cuts the insertion delay paths through them, from the `-source`
+//! terminal on.
 //!
 //! `set_clock_latency` sets network latency by default and source latency
 //! with `-source`. The operating condition (`-min` or `-max`) and source
@@ -111,6 +117,24 @@
 //! Other source ports and I/O delays keep their own applicable margins.
 //! The uncertainty between two clocks,
 //! written with `-from` or `-to`, is not read.
+//!
+//! `set_timing_derate` states an on-chip variation margin as factors the
+//! analysis scales the delays by ([`TimingDerate`]). The factor is
+//! dimensionless, so the units of the library do not scale it, and it has
+//! to be finite and positive. Exactly one of `-early` and `-late` names the
+//! analysis the factor is for, as OpenSTA 3.1.0 requires: a command with
+//! neither or both is an error. `-clock` selects the delays of the clock
+//! network and `-data` those of the data paths, a register's clock-to-output
+//! arc included; `-cell_delay` selects the delay arcs of the cells and
+//! `-net_delay` the wires of the nets with extracted parasitics. A pair
+//! neither of which a command states selects both of its members, and a
+//! later command replaces what an earlier one set on the analyses, the paths
+//! and the kinds of delay it names, leaving the rest: distinct settings
+//! coexist, and what no command names stays at 1.0. `-cell_check`, which scales the values of
+//! the checks, and an object list, which derates the objects it names alone,
+//! are not read: each is an error at the argument that states it. The
+//! [module documentation of `chronos::sta`](crate::sta) says how the analysis
+//! applies the factors.
 //!
 //! `set_disable_timing` takes one query, and its forms select:
 //!
@@ -154,9 +178,10 @@ use crate::netlist::Netlist;
 pub use crate::graph::DisabledTiming;
 pub use crate::liberty::{Pos, Span};
 pub use model::{
-    Bound, Checks, Clock, ClockLatency, ClockRatio, Constraints, Delay, Edge, Exception, FalsePath,
-    GeneratedClock, Latency, LoadKind, Loads, MinMax, MulticyclePath, Path, PathDelayBound,
-    PathObjects, PortConstraints, Reference, RiseFall, Selector,
+    Bound, Checks, Clock, ClockLatency, ClockRatio, Constraints, Delay, DelayDerate, Edge,
+    Exception, FalsePath, GeneratedClock, Latency, LoadKind, Loads, MinMax, MulticyclePath, Path,
+    PathDelayBound, PathDerate, PathObjects, PortConstraints, Reference, RiseFall, Selector,
+    TimingDerate,
 };
 
 /// Parses an SDC file into the constraints it puts on `netlist`, with the
@@ -171,7 +196,9 @@ pub use model::{
 /// finite decimal, a name that matches no port, net bit, clock, cell or pin,
 /// a clock defined twice or without a positive period, a waveform that is not
 /// a pair, an exception that names no path or whose multiplier is not a
-/// positive integer, a port without the direction its constraint needs, a
+/// positive integer, a derate without exactly one of `-early` and `-late`,
+/// with `-cell_check` or an object list, or whose factor is not a positive
+/// number, a port without the direction its constraint needs, a
 /// port that is not the source of a clock where `set_clock_latency` or
 /// `set_clock_uncertainty` needs one, or the uncertainty between two clocks.
 /// The input is never panicked on.
@@ -361,6 +388,20 @@ pub enum SdcErrorKind {
         /// The command, as written.
         command: String,
     },
+    /// A form of `set_timing_derate` the reader does not take: `-cell_check`
+    /// or an object list.
+    UnsupportedDerate {
+        /// The command, as written.
+        command: String,
+        /// What it states that is not read: `-cell_check` or
+        /// `an object list`.
+        what: &'static str,
+    },
+    /// A derate factor that is not finite or not positive.
+    InvalidDerate {
+        /// The factor, as written.
+        text: String,
+    },
     /// A clock with the name of one defined before it.
     DuplicateClock {
         /// The name, as written.
@@ -456,6 +497,12 @@ impl fmt::Display for SdcErrorKind {
                 f,
                 "{command} between two clocks, with -from or -to, is not supported"
             ),
+            Self::UnsupportedDerate { command, what } => {
+                write!(f, "{command} with {what} is not supported")
+            }
+            Self::InvalidDerate { text } => {
+                write!(f, "a derate factor is finite and positive, not {text}")
+            }
             Self::DuplicateClock { name } => write!(f, "clock {name:?} is defined twice"),
             Self::InvalidPeriod { text } => {
                 write!(f, "a clock period is finite and positive, not {text}")

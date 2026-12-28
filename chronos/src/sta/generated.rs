@@ -13,6 +13,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
+use super::exceptions::Tag;
 use super::{
     allow_missing_table, carries, clock_to_output, Analysis, AnalysisOptions, Analyzer, Arrival,
     ArrivalTag, ClockPropagation, StaError, TimingConstraints, Trace, Transition, VertexId,
@@ -38,16 +39,20 @@ pub(super) struct SourcePath {
 struct Reached {
     /// The delay in ps from the edge of the master's waveform.
     latency: f64,
-    slew: f64,
+    /// The launch and the source edge of the master's waveform it left.
+    waveform: (usize, Transition),
     from: From,
 }
 
+/// The arrivals of the walk at one pin on one edge, the worst of each set of
+/// `-through` stages matched on the way.
+type Slot = Vec<(Tag, Reached)>;
+
 #[derive(Clone, Copy)]
 enum From {
-    /// The master's waveform is here: the launch and the source edge of its
-    /// arrival in the sweep.
-    Waveform(usize, Transition),
-    Pin(VertexId, Transition),
+    /// The master's waveform is here.
+    Waveform,
+    Pin(VertexId, Transition, Tag),
 }
 
 /// `constraints` with the source latency of every generated clock filled in.
@@ -191,31 +196,32 @@ impl Analyzer<'_, '_> {
         for analysis in ANALYSES {
             for edge in EDGES_BY_INDEX {
                 let at = &reached[analysis.index()];
-                let Some(end) = at[target.0][edge.index()] else {
+                let Some((tag, end)) = worst(analysis, &at[target.0][edge.index()]) else {
                     continue;
                 };
                 path.latency[analysis.index()][edge.index()] = Some(end.latency);
                 // Walk back to the source of the master.
                 let mut pins = Vec::new();
                 let mut from = end.from;
-                // The pin and the edge the walk back is at.
-                let mut here = (target, edge);
+                // The pin, the edge and the state the walk back is at.
+                let mut here = (target, edge, tag);
                 loop {
                     match from {
-                        From::Pin(v, edge) => {
+                        From::Pin(v, edge, tag) => {
                             let [early, late] = ANALYSES.map(|analysis| {
-                                reached[analysis.index()][v.0][edge.index()]
+                                find(&reached[analysis.index()][v.0][edge.index()], tag)
                                     .map(|at| (analysis, at.latency))
                             });
                             pins.push((v, spread(early, late)));
-                            here = (v, edge);
-                            match at[v.0][edge.index()] {
+                            here = (v, edge, tag);
+                            match find(&at[v.0][edge.index()], tag) {
                                 Some(previous) => from = previous.from,
                                 None => break,
                             }
                         }
-                        From::Waveform(clock, source_edge) => {
-                            let waveform = (clock, source_edge);
+                        From::Waveform => {
+                            let waveform = end.waveform;
+                            let here = (here.0, here.1);
                             self.waveform_path(analysis, here, waveform, paths, &mut pins);
                             break;
                         }
@@ -289,37 +295,49 @@ impl Analyzer<'_, '_> {
 
     /// Where the master reaches each pin between its selected terminal
     /// `through` and the point where the generated clock starts. The clock
-    /// waveforms already timed at `through` are the only seeds.
+    /// waveforms already timed at `through` are the only seeds. A path that
+    /// a false path naming only `-through` pins cuts is not followed. The
+    /// slew at a pin is the one the sweep found there, the worst of every
+    /// branch, whichever branch gives the latency.
     fn reach(
         &self,
         launch: usize,
         master: &str,
         through: VertexId,
         analysis: Analysis,
-    ) -> Result<Vec<[Option<Reached>; 2]>, StaError> {
+    ) -> Result<Vec<[Slot; 2]>, StaError> {
         let target = self.launches[launch].port;
-        let mut reached: Vec<[Option<Reached>; 2]> = vec![[None; 2]; self.graph.vertices.len()];
-        reached[through.0] = EDGES_BY_INDEX.map(|edge| {
-            self.arrivals[analysis.index()][through.0]
-                .on_edge(edge)
-                .filter_map(|arrival| {
-                    let (clock, source_edge) = arrival.tag.clock()?;
-                    let at = &self.launches[clock];
-                    (at.name == master).then_some(())?;
-                    Some(Reached {
-                        latency: arrival.time - at.clock.edge(source_edge)?,
-                        slew: arrival.slew,
-                        from: From::Waveform(clock, source_edge),
-                    })
-                })
-                .reduce(|kept, next| worse(analysis, kept, next))
-        });
+        let physical = &self.physical_slews[analysis.index()];
+        let mut reached: Vec<[Slot; 2]> = vec![Default::default(); self.graph.vertices.len()];
+        for edge in EDGES_BY_INDEX {
+            let tag = self.exceptions.advance(0, through.0, edge);
+            if self.exceptions.cuts_clock(tag) {
+                continue;
+            }
+            for arrival in self.arrivals[analysis.index()][through.0].on_edge(edge) {
+                let Some((clock, source_edge)) = arrival.tag.clock() else {
+                    continue;
+                };
+                let at = &self.launches[clock];
+                let Some(start) = at.clock.edge(source_edge) else {
+                    continue;
+                };
+                if at.name == master {
+                    let next = Reached {
+                        latency: arrival.time - start,
+                        waveform: (clock, source_edge),
+                        from: From::Waveform,
+                    };
+                    keep(analysis, &mut reached[through.0][edge.index()], tag, next);
+                }
+            }
+        }
         for &v in &self.graph.order {
             if v == through {
                 continue;
             }
             for to in EDGES_BY_INDEX {
-                let mut worst: Option<Reached> = None;
+                let mut slot = Slot::new();
                 for &e in &self.graph.vertices[v.0].fanin {
                     let edge = &self.graph.edges[e.0];
                     if self.graph.latch_arc(edge).is_some() && !clock_to_output(edge) {
@@ -329,22 +347,35 @@ impl Analyzer<'_, '_> {
                         if !carries(edge, from, to) {
                             continue;
                         }
-                        let Some(source) = reached[edge.from.0][from.index()] else {
+                        let Some(slew) = physical[edge.from.0][from.index()] else {
                             continue;
                         };
-                        let timing = self.physical_timing(e, source.slew, to);
-                        let Some((delay, out)) = allow_missing_table(timing)? else {
-                            continue;
-                        };
-                        let next = Reached {
-                            latency: source.latency + delay,
-                            slew: out,
-                            from: From::Pin(edge.from, from),
-                        };
-                        worst = Some(worst.map_or(next, |kept| worse(analysis, kept, next)));
+                        for &(tag, source) in &reached[edge.from.0][from.index()] {
+                            let next_tag = self.exceptions.advance(tag, v.0, to);
+                            if self.exceptions.cuts_clock(next_tag) {
+                                continue;
+                            }
+                            let timing = self.physical_timing(e, slew, to);
+                            let Some((delay, _)) = allow_missing_table(timing)? else {
+                                continue;
+                            };
+                            // The whole insertion path is a clock path,
+                            // the clock-to-output arc of a divider too.
+                            let delay = self.finite_at(
+                                v,
+                                "scaled delay",
+                                delay * self.path_derate(e, analysis, true),
+                            )?;
+                            let next = Reached {
+                                latency: source.latency + delay,
+                                waveform: source.waveform,
+                                from: From::Pin(edge.from, from, tag),
+                            };
+                            keep(analysis, &mut slot, next_tag, next);
+                        }
                     }
                 }
-                reached[v.0][to.index()] = worst;
+                reached[v.0][to.index()] = slot;
             }
             if v == target {
                 break;
@@ -354,18 +385,36 @@ impl Analyzer<'_, '_> {
     }
 }
 
-fn worse(analysis: Analysis, kept: Reached, next: Reached) -> Reached {
-    if analysis.is_worse(kept.latency, next.latency) {
-        kept
-    } else {
-        next
+fn find(slot: &[(Tag, Reached)], tag: Tag) -> Option<Reached> {
+    slot.iter().find(|at| at.0 == tag).map(|at| at.1)
+}
+
+fn worst(analysis: Analysis, slot: &[(Tag, Reached)]) -> Option<(Tag, Reached)> {
+    slot.iter().copied().reduce(|kept, next| {
+        if analysis.is_worse(kept.1.latency, next.1.latency) {
+            kept
+        } else {
+            next
+        }
+    })
+}
+
+/// Merges `next` into the arrival of its state in `slot`.
+fn keep(analysis: Analysis, slot: &mut Slot, tag: Tag, next: Reached) {
+    match slot.iter_mut().find(|at| at.0 == tag) {
+        Some(at) => {
+            if !analysis.is_worse(at.1.latency, next.latency) {
+                at.1 = next;
+            }
+        }
+        None => slot.push((tag, next)),
     }
 }
 
-/// The late time less the early one, zero where either is missing.
+/// How far apart the late and early times are, zero where either is missing.
 fn spread(early: Option<(Analysis, f64)>, late: Option<(Analysis, f64)>) -> f64 {
     match (early, late) {
-        (Some((_, early)), Some((_, late))) => late - early,
+        (Some((_, early)), Some((_, late))) => (late - early).abs(),
         _ => 0.0,
     }
 }
