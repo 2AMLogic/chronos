@@ -1,14 +1,15 @@
 //! Flip-flops built from ngspice's built-in MOS models with original
 //! parameters, characterized live, with and without an asynchronous reset.
 //! Each reported margin is confirmed by separate hand-written decks at one
-//! resolution on either side of it.
+//! resolution on either side of it, and each delay and transition from the
+//! assertion of the reset against a hand-written deck of its own.
 
 mod common;
 
-use chronos::liberty::{parse, Library, Table, TimingArc, TimingType};
+use chronos::liberty::{parse, Library, Table, TimingArc, TimingSense, TimingType};
 use chronos::sta::Transition::{self, Fall, Rise};
 use chronos_char::{
-    characterize_with_report, Check, Corner, Error, Limits, Ngspice, SetupHold, Sweep,
+    characterize, characterize_with_report, Check, Corner, Error, Limits, Ngspice, SetupHold, Sweep,
 };
 use std::io::Write as _;
 use std::process::{Command, Stdio};
@@ -29,6 +30,24 @@ library (late) {
 const SOURCE: &str = ".include tests/data/models.sp\n.include tests/data/flops.sp";
 const RESET_SKELETON: &str = include_str!("data/flops_reset.lib");
 const RESET_SOURCE: &str = ".include tests/data/models.sp\n.include tests/data/flops_reset.sp";
+// The first reset flip-flop with the polarity of its clear reversed: the
+// skeleton says RN clears while high, where the subcircuit clears while it
+// is low.
+const REVERSED_CLEAR: &str = r#"
+library (reversed) {
+  time_unit : "1ps"; capacitive_load_unit (1, ff); voltage_unit : "1V";
+  current_unit : "1mA"; pulling_resistance_unit (1, kohm); leakage_power_unit : "1nW";
+  cell (DFFRN) {
+    ff (IQ, IQN) { clocked_on : "CK"; next_state : "D"; clear : "RN"; }
+    pin (CK) { direction : input; }
+    pin (D) { direction : input; }
+    pin (RN) { direction : input; }
+    pin (Q) { direction : output; function : "IQ"; }
+  }
+}"#;
+// A delay or transition from the characterizer's deck and one from a
+// hand-written deck of the same assertion, in ps, may differ by this much.
+const ASSERTION_TOLERANCE_PS: f64 = 0.1;
 
 const SETTINGS: SetupHold = SetupHold {
     limits: Limits {
@@ -52,8 +71,9 @@ const SWEEP: Sweep = Sweep {
 
 /// One flip-flop with an asynchronous reset: its cell, its reset pin and
 /// the rail the pin asserts, the clock edge that captures, the edge the pin
-/// releases on, the level of Q while the reset holds, and its instance in
-/// a hand-written deck.
+/// releases on, the level of Q while the reset holds, its instance in a
+/// hand-written deck, and each output with the edge the assertion drives it
+/// to.
 struct ResetFlop {
     cell: &'static str,
     pin: &'static str,
@@ -62,10 +82,22 @@ struct ResetFlop {
     release: Transition,
     reset_q_high: bool,
     instance: &'static str,
+    outputs: &'static [(&'static str, Transition)],
+}
+
+impl ResetFlop {
+    /// The edge on which its pin asserts: the other one to its release.
+    fn assertion(&self) -> Transition {
+        if self.release == Rise {
+            Fall
+        } else {
+            Rise
+        }
+    }
 }
 
 const RESET_FLOPS: [ResetFlop; 2] = [
-    // A rising-edge flip-flop with an active-low clear.
+    // A rising-edge flip-flop with an active-low clear: Q falls.
     ResetFlop {
         cell: "DFFRN",
         pin: "RN",
@@ -74,8 +106,10 @@ const RESET_FLOPS: [ResetFlop; 2] = [
         release: Rise,
         reset_q_high: false,
         instance: "X ck d rst q v 0 DFFRN",
+        outputs: &[("Q", Fall)],
     },
-    // A falling-edge flip-flop with an active-high preset.
+    // A falling-edge flip-flop with an active-high preset: Q rises and the
+    // inverting QN falls.
     ResetFlop {
         cell: "DFFNP",
         pin: "P",
@@ -84,6 +118,7 @@ const RESET_FLOPS: [ResetFlop; 2] = [
         release: Fall,
         reset_q_high: true,
         instance: "X d ck rst q qn v 0 DFFNP",
+        outputs: &[("Q", Rise), ("QN", Fall)],
     },
 ];
 
@@ -143,6 +178,9 @@ fn check<'a>(lib: &'a Library, cell: &str, pin: &str, kind: TimingType) -> &'a T
 #[derive(Debug)]
 struct Reading {
     delay_ps: Option<f64>,
+    /// The transition between the deck's own slew thresholds, when both
+    /// crossings were measured.
+    slew_ps: Option<f64>,
     final_v: f64,
 }
 
@@ -246,10 +284,15 @@ fn run(deck: &str) -> Reading {
             (key.trim() == name).then(|| value.trim().parse::<f64>().unwrap())
         })
     };
+    // A capture launches from the clock and an assertion from the reset pin.
     Reading {
         delay_ps: reading("t_ck")
+            .or_else(|| reading("t_rst"))
             .zip(reading("t_q"))
-            .map(|(clock, output)| (output - clock) * 1e12),
+            .map(|(input, output)| (output - input) * 1e12),
+        slew_ps: reading("t_lo")
+            .zip(reading("t_hi"))
+            .map(|(lo, hi)| (hi - lo).abs() * 1e12),
         final_v: reading("v_end").expect("the final output voltage"),
     }
 }
@@ -332,6 +375,91 @@ Cload q 0 2f
 fn ends_at(reading: &Reading, q_high: bool) -> bool {
     let rail = if q_high { 1.2 } else { 0.0 };
     (reading.final_v - rail).abs() <= 0.05 * 1.2
+}
+
+// A hand-written assertion of the reset on its own. The clock captures at
+// 100 ps and returns at 400 ps as in `deck`, with the slowest ramp of the
+// grid; the data sits at the level opposite to the reset state, so the
+// capture leaves the output opposite to its reset level. The reset pin
+// rests inactive until its assertion, a ramp of `ramp_ps` centred on the
+// crossing at 1000 ps, and holds asserted. `output` carries `load_ff`. The
+// delay runs from the 50 % crossing of the assertion to that of the output
+// edge, and the transition between the output's 10 % and 90 % crossings.
+fn assertion_deck(
+    flop: &ResetFlop,
+    output: &str,
+    output_edge: Transition,
+    ramp_ps: f64,
+    load_ff: f64,
+) -> String {
+    let edge = |at: f64, from: f64, to: f64, ramp: f64| {
+        format!("{}p {} {}p {}", at - ramp / 2.0, from, at + ramp / 2.0, to)
+    };
+    let (inactive, active) = if flop.rising { (0.0, 1.2) } else { (1.2, 0.0) };
+    let clock = [
+        edge(100.0, inactive, active, ramp(32.0)),
+        edge(400.0, active, inactive, ramp(32.0)),
+    ]
+    .join(" ");
+    let data = if flop.reset_q_high { 0.0 } else { 1.2 };
+    let released = 1.2 - flop.asserted;
+    let assertion = if flop.assertion() == Rise {
+        "rise"
+    } else {
+        "fall"
+    };
+    let driven = if output_edge == Rise { "rise" } else { "fall" };
+    // The first and last crossings of the transition, in time order.
+    let (lo, hi) = if output_edge == Rise {
+        (0.12, 1.08)
+    } else {
+        (1.08, 0.12)
+    };
+    let node = output.to_lowercase();
+    let end = 1000.0 + ramp_ps + 300.0;
+    format!(
+        "\
+* hand-written assertion check: {}/{output} {driven}, ramp {ramp_ps} ps, load {load_ff} fF
+.include models.sp
+.include flops_reset.sp
+.temp 25
+.options reltol=1e-5
+Vdd v 0 1.2
+Vck ck 0 PWL(0 {inactive} {clock})
+Vd d 0 {data}
+Vrst rst 0 PWL(0 {released} {})
+{}
+Cload {node} 0 {load_ff}f
+.tran 0.2p {end}p 0 0.2p
+.meas tran t_rst when v(rst)=0.6 {assertion}=1
+.meas tran t_q when v({node})=0.6 {driven}=1 from=450p
+.meas tran t_lo when v({node})={lo} {driven}=1 from=450p
+.meas tran t_hi when v({node})={hi} {driven}=1 from=450p
+.meas tran v_end find v({node}) at={}p
+.end
+",
+        flop.cell,
+        edge(1000.0, released, flop.asserted, ramp_ps),
+        flop.instance,
+        end - 0.1
+    )
+}
+
+// The hand-written deck's delay and transition of one assertion.
+fn asserted(
+    flop: &ResetFlop,
+    output: &str,
+    output_edge: Transition,
+    slew: f64,
+    load_ff: f64,
+) -> Reading {
+    run(&assertion_deck(
+        flop,
+        output,
+        output_edge,
+        ramp(slew),
+        load_ff,
+    ))
 }
 
 #[test]
@@ -727,6 +855,157 @@ fn thresholds_outside_the_limit_are_errors_without_values() {
             Error::NoBracket { cell, check: Check::Setup, missing: chronos_char::search::Missing::Fail, .. }
                 if cell == "DFFLATE"
         ),
+        "{err}"
+    );
+}
+
+// The delay and transition from the assertion of each reset pin, at every
+// corner of the grid on every output, against a hand-written deck of the
+// same circuit and initial state, and a path from the pin timed with the
+// library. Each of the two must agree within `ASSERTION_TOLERANCE_PS`.
+// Reproduce with ngspice on `PATH`, from the workspace root:
+//
+// ```sh
+// cargo test -p chronos-char --test sequential_ngspice mos_reset_flip_flops_assert -- --nocapture
+// ```
+//
+// The record for ngspice-47 on an Intel Xeon Platinum 8488C (x86-64
+// Linux) is in the crate README: the largest difference over the twelve
+// corners is 0.010 ps.
+#[test]
+fn mos_reset_flip_flops_assert_at_the_reported_delays() {
+    if !installed() {
+        return;
+    }
+    let started = Instant::now();
+    let simulator = Ngspice {
+        step_ps: 0.2,
+        settle_ps: 150.0,
+        ..Ngspice::new(RESET_SOURCE)
+    };
+    let (text, _) = characterize_with_report(RESET_SKELETON, &SWEEP, &simulator).unwrap();
+    eprintln!(
+        "characterized DFFRN and DFFNP in {:.1} s",
+        started.elapsed().as_secs_f64()
+    );
+    let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
+    for flop in &RESET_FLOPS {
+        let cell = lib.cell(flop.cell).unwrap();
+        let assertion = flop.assertion();
+        let mut outputs = Vec::new();
+        for &(output, output_edge) in flop.outputs {
+            outputs.push(output);
+            let pin = cell.pin(output).unwrap();
+            let arc = pin
+                .timing
+                .iter()
+                .find(|arc| arc.related_pin.as_deref() == Some(flop.pin))
+                .unwrap_or_else(|| panic!("the arc from {} of {}/{}", flop.pin, flop.cell, output));
+            assert_eq!(
+                arc.timing_type,
+                Some(if output_edge == Rise {
+                    TimingType::Preset
+                } else {
+                    TimingType::Clear
+                })
+            );
+            assert_eq!(
+                arc.timing_sense,
+                Some(if assertion == output_edge {
+                    TimingSense::PositiveUnate
+                } else {
+                    TimingSense::NegativeUnate
+                })
+            );
+            let (delay, transition, other_delay, other_transition) = if output_edge == Rise {
+                (
+                    &arc.cell_rise,
+                    &arc.rise_transition,
+                    &arc.cell_fall,
+                    &arc.fall_transition,
+                )
+            } else {
+                (
+                    &arc.cell_fall,
+                    &arc.fall_transition,
+                    &arc.cell_rise,
+                    &arc.rise_transition,
+                )
+            };
+            assert!(other_delay.is_none() && other_transition.is_none());
+            // The output ends at its reset level: the reset state, or its
+            // inverse on QN.
+            let rail = if (flop.reset_q_high) != (output == "QN") {
+                1.2
+            } else {
+                0.0
+            };
+            for &slew in SWEEP.slews_ps {
+                for &load in SWEEP.loads_ff {
+                    let reading = asserted(flop, output, output_edge, slew, load);
+                    let (delay_ps, slew_ps) = (
+                        reading.delay_ps.expect("the output crosses its threshold"),
+                        reading
+                            .slew_ps
+                            .expect("the output crosses both slew thresholds"),
+                    );
+                    assert!(
+                        (reading.final_v - rail).abs() <= 0.05 * 1.2,
+                        "{flop}/{output}: final {final_v}",
+                        flop = flop.cell,
+                        final_v = reading.final_v
+                    );
+                    let (d, t) = (value(delay, slew, load), value(transition, slew, load));
+                    eprintln!(
+                        "{}/{} {output_edge:?} slew {slew} load {load}: delay {d:.4} ps, hand-written {delay_ps:.4} ps ({:+.4}); transition {t:.4} ps, hand-written {slew_ps:.4} ps ({:+.4})",
+                        flop.cell,
+                        output,
+                        delay_ps - d,
+                        slew_ps - t
+                    );
+                    assert!(
+                        (delay_ps - d).abs() <= ASSERTION_TOLERANCE_PS,
+                        "{}/{} {output_edge:?} at slew {slew} and load {load}: delay {d} ps vs {delay_ps} ps",
+                        flop.cell,
+                        output
+                    );
+                    assert!(
+                        (slew_ps - t).abs() <= ASSERTION_TOLERANCE_PS,
+                        "{}/{} {output_edge:?} at slew {slew} and load {load}: transition {t} ps vs {slew_ps} ps",
+                        flop.cell,
+                        output
+                    );
+                }
+            }
+        }
+        // The engine reads the library and times a path from the pin through
+        // each of its assertion arcs, at each slew of the grid.
+        for &slew in SWEEP.slews_ps {
+            common::assertion_paths(&lib, flop.cell, flop.pin, &outputs, assertion, [slew, slew]);
+        }
+    }
+}
+
+// A skeleton whose clear has the polarity reversed against its subcircuit
+// holds the pin at the level that asserts it through the clock-to-output
+// captures: the output does not follow the data, and characterization fails
+// with the measurement named, so no library is written.
+#[test]
+fn a_reversed_clear_polarity_gives_no_library() {
+    if !installed() {
+        return;
+    }
+    let simulator = Ngspice {
+        step_ps: 0.2,
+        settle_ps: 150.0,
+        ..Ngspice::new(RESET_SOURCE)
+    };
+    let err = characterize(REVERSED_CLEAR, &SWEEP, &simulator).unwrap_err();
+    eprintln!("reversed clear: {err}");
+    assert!(matches!(&err, Error::Measurement(_)), "{err:?}");
+    assert!(
+        err.to_string()
+            .contains("DFFRN/Q rise: the output did not hold the captured level"),
         "{err}"
     );
 }

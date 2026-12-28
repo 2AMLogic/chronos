@@ -1,7 +1,8 @@
 //! Shared by the sequential tests: link a two-flip-flop pipeline against a
 //! characterized library and read its checks back with `chronos::sta`, and
-//! time a flip-flop with an asynchronous reset pin the same way. Each test
-//! binary compiles the module and calls the helpers it needs.
+//! time a flip-flop with an asynchronous reset pin the same way, through its
+//! recovery and removal checks and through the arcs its assertion drives.
+//! Each test binary compiles the module and calls the helpers it needs.
 
 use chronos::liberty::{Library, Table, TimingType};
 use chronos::sta::{self, Adjustment, Analysis, Transition};
@@ -216,6 +217,169 @@ pub fn stage(table: &Option<Table>, slew: f64, load: f64) -> f64 {
     match table {
         Some(Table::Two { table, .. }) => table.eval(slew, load),
         _ => panic!("missing 2D delay table"),
+    }
+}
+
+/// Time one `cell` whose clock is `CK` and data `D`, with its asynchronous
+/// pin `pin`, which asserts on the `assertion` edge, on the input port `rst`
+/// and each of its `outputs` on a port of its own with a 4 fF load. Check,
+/// under each analysis, that the path `chronos::sta` reports to each output
+/// port starts at `rst`, takes the assertion edge at the pin and the edge
+/// its arc drives at the output, and that the delay of the output stage is
+/// the value of the arc's table at the transition `slews[0]` of `rst` and
+/// the load of the port. The reset arrives 100 ps after the active clock
+/// edge at the latest and 100 ps before it at the earliest, so its path is
+/// the one reported to each port. The transition at the output is the worst
+/// of the two arcs that reach it on that edge: the assertion's, read at
+/// `slews[0]`, and the clock-to-output arc's, read at the transition
+/// `slews[1]` of `clk`: the largest under `Max` and the smallest under
+/// `Min`. The assertion's is the one checked under the analysis where it is
+/// that extreme, and the clock-to-output arc's under the other.
+#[allow(dead_code)]
+pub fn assertion_paths(
+    lib: &Library,
+    cell: &str,
+    pin: &str,
+    outputs: &[&str],
+    assertion: Transition,
+    slews: [f64; 2],
+) {
+    let ports: Vec<_> = outputs
+        .iter()
+        .map(|output| format!("out_{output}"))
+        .collect();
+    let mut source = format!(
+        "module top (clk, rst, din, {});
+         input clk, rst, din;
+         output {};
+         {cell} ff1 (.CK(clk), .D(din), .{pin}(rst)",
+        ports.join(", "),
+        ports.join(", ")
+    );
+    for (output, port) in outputs.iter().zip(&ports) {
+        source.push_str(&format!(", .{output}({port})"));
+    }
+    source.push_str(");\n         endmodule");
+    let design = netlist::parse(&source).unwrap();
+    let netlist = netlist::link(&design.modules[0], lib).unwrap();
+    // The active clock edge is at 0 ps, or at half the period for a
+    // falling-edge clock. The reset arrives 100 ps after it at the latest
+    // and 100 ps before it at the earliest, so its path, rather than the
+    // one the clock launches through the clock-to-output arc, is the one
+    // reported to each port under either analysis.
+    let clocked = lib
+        .cell(cell)
+        .expect("the cell")
+        .pin(outputs[0])
+        .expect("the first output")
+        .timing
+        .iter()
+        .find(|arc| arc.related_pin.as_deref() == Some("CK"))
+        .unwrap_or_else(|| panic!("the clock-to-output arc of {cell}/{}", outputs[0]));
+    let edge_ps = match clocked.timing_type {
+        Some(TimingType::RisingEdge) => 0.0,
+        Some(TimingType::FallingEdge) => 500.0,
+        kind => panic!("the clock-to-output arc of {cell} is {kind:?}"),
+    };
+    let mut sdc = format!(
+        "create_clock -name clk -period 1000 [get_ports clk]
+         set_input_transition {clock} [get_ports clk]
+         set_input_transition {reset} [get_ports rst]
+         set_input_delay -max {late} -clock clk [get_ports rst]
+         set_input_delay -min {early} -clock clk [get_ports rst]
+         set_input_delay 0 -clock clk [get_ports din]
+         set_input_transition 10 [get_ports din]",
+        clock = slews[1],
+        reset = slews[0],
+        late = edge_ps + 100.0,
+        early = edge_ps - 100.0
+    );
+    for port in &ports {
+        sdc.push_str(&format!(
+            "\n         set_load -pin_load 4 [get_ports {port}]\n         set_output_delay 0 -clock clk [get_ports {port}]"
+        ));
+    }
+    let constraints = sdc::parse(&sdc, &netlist, lib).unwrap();
+    let timing = sta::TimingConstraints::try_from(&constraints).unwrap();
+    let result = sta::analyze(&netlist, &timing).unwrap();
+    let pins = lib.cell(cell).expect("the cell");
+    for (output, port) in outputs.iter().zip(&ports) {
+        let output_pin = pins.pin(output).expect("the output");
+        let arc = output_pin
+            .timing
+            .iter()
+            .find(|arc| arc.related_pin.as_deref() == Some(pin))
+            .unwrap_or_else(|| panic!("the arc from {pin} of {cell}/{output}"));
+        let clocked = output_pin
+            .timing
+            .iter()
+            .find(|arc| arc.related_pin.as_deref() == Some("CK"))
+            .unwrap_or_else(|| panic!("the clock-to-output arc of {cell}/{output}"));
+        let (delay, transition, driven) = match arc.timing_type {
+            Some(TimingType::Preset) => (&arc.cell_rise, &arc.rise_transition, Transition::Rise),
+            Some(TimingType::Clear) => (&arc.cell_fall, &arc.fall_transition, Transition::Fall),
+            kind => panic!("the arc from {pin} of {cell}/{output} is {kind:?}"),
+        };
+        let captured = if driven == Transition::Rise {
+            &clocked.rise_transition
+        } else {
+            &clocked.fall_transition
+        };
+        let own = stage(transition, slews[0], 4.0);
+        let other = stage(captured, slews[1], 4.0);
+        // The analysis under which the larger of the two is the one at the
+        // output: the assertion's when it is the larger.
+        let largest = if own >= other {
+            Analysis::Max
+        } else {
+            Analysis::Min
+        };
+        for analysis in [Analysis::Max, Analysis::Min] {
+            let path = result
+                .paths
+                .iter()
+                .find(|p| p.endpoint == *port && p.analysis == analysis && p.startpoint == "rst")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "no {analysis:?} path from rst to {port}: {:?}",
+                        result
+                            .paths
+                            .iter()
+                            .filter(|p| p.analysis == analysis)
+                            .map(|p| (&p.startpoint, &p.endpoint))
+                            .collect::<Vec<_>>()
+                    )
+                });
+            let route: Vec<_> = path.points.iter().map(|p| p.pin.as_str()).collect();
+            assert_eq!(
+                route,
+                [
+                    "rst",
+                    &format!("ff1/{pin}"),
+                    &format!("ff1/{output}"),
+                    port.as_str()
+                ],
+                "{cell} {analysis:?}"
+            );
+            assert_eq!(path.points[1].transition, assertion, "{cell} {analysis:?}");
+            assert_eq!(path.points[2].transition, driven, "{cell} {analysis:?}");
+            assert_eq!(path.points[3].transition, driven, "{cell} {analysis:?}");
+            let expected = stage(delay, slews[0], 4.0);
+            assert!(
+                (path.points[2].delay - expected).abs() < 1e-9,
+                "{cell}/{output} {analysis:?} {driven:?}: {} vs {expected} ps",
+                path.points[2].delay
+            );
+            let expected = if analysis == largest { own } else { other };
+            for point in &path.points[2..] {
+                assert!(
+                    (point.slew - expected).abs() < 1e-9,
+                    "{cell}/{output} {analysis:?} at {}: {} vs {expected} ps",
+                    point.pin,
+                    point.slew
+                );
+            }
+        }
     }
 }
 

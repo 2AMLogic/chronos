@@ -29,12 +29,21 @@
 //! reset state, so the edge did not capture. Before the searches, a capture
 //! with the pin asserted throughout must hold that rail, and one released a
 //! settled margin before the edge must capture, or characterization fails.
+//!
+//! The tables from the pin's assertion to each output are direct
+//! measurements on the grid of the clock-to-output tables, the assertion
+//! slew in place of the clock's. Each deck captures the data at the value
+//! opposite to the reset state and lets the clock return to rest; the pin
+//! then asserts, and the output must end at the reset level, or
+//! characterization fails with [`Error::NoAssertion`]. The arc is a `clear`
+//! where the output falls and a `preset` where it rises, unate by the
+//! directions of the assertion and the output edge.
 
 use super::search::{self, Missing, SearchError};
 use super::write;
 use super::{
-    constraint_name, groups, identifier, other, Capture, Check, Constraint, Error, Item, Job,
-    Measurement, Outcome, Report, Reset, SearchReport, Timing,
+    constraint_name, groups, identifier, other, Assertion, Capture, Check, Constraint, Error, Item,
+    Job, Measurement, Outcome, Report, Reset, SearchReport, Timing,
 };
 use chronos::liberty::{Cell, Direction, Expr, FlipFlop, Group, Pin, TimingSense};
 use chronos::sta::Transition::{self, Fall, Rise};
@@ -75,6 +84,12 @@ impl ResetPin<'_> {
         } else {
             Rise
         }
+    }
+
+    /// The edge of its assertion, which enters the asserted level: the
+    /// other one.
+    fn assertion_edge(&self) -> Transition {
+        other(self.release_edge())
     }
 }
 
@@ -419,25 +434,41 @@ impl Bench<'_> {
 
 /// Run one capture and return its outcome.
 pub(super) fn run(job: &Job<'_>, capture: &Capture<'_>) -> Result<Outcome, Error> {
-    let outcomes =
-        job.simulator
-            .capture(job.cell, job.sweep.corner, std::slice::from_ref(capture))?;
-    match outcomes.as_slice() {
-        // A missing crossing is a failed capture. A number that is not
-        // finite is a broken measurement and says nothing about the circuit.
+    one(
+        job.cell,
+        capture,
+        &job.simulator
+            .capture(job.cell, job.sweep.corner, std::slice::from_ref(capture))?,
+    )
+}
+
+/// Run one assertion of the reset pin and return its outcome.
+fn assert(job: &Job<'_>, assertion: &Assertion<'_>) -> Result<Outcome, Error> {
+    one(
+        job.cell,
+        assertion,
+        &job.simulator
+            .assert(job.cell, job.sweep.corner, std::slice::from_ref(assertion))?,
+    )
+}
+
+/// The one outcome a simulator returned for a capture or an assertion of
+/// `cell`. A missing crossing is a failed transition, but a number that is
+/// not finite is a broken measurement and says nothing about the circuit.
+fn one(cell: &Cell, deck: impl std::fmt::Debug, outcomes: &[Outcome]) -> Result<Outcome, Error> {
+    match outcomes {
         [outcome]
             if !outcome.final_v.is_finite() || outcome.delay_ps.is_some_and(|d| !d.is_finite()) =>
         {
             Err(Error::Measurement(format!(
-                "{} {:?}: invalid {:?}",
-                job.cell.name, capture, outcome
+                "{} {deck:?}: invalid {outcome:?}",
+                cell.name
             )))
         }
         [outcome] => Ok(*outcome),
         _ => Err(Error::Measurement(format!(
-            "{} {:?}: expected one outcome, got {}",
-            job.cell.name,
-            capture,
+            "{} {deck:?}: expected one outcome, got {}",
+            cell.name,
             outcomes.len()
         ))),
     }
@@ -620,6 +651,129 @@ pub(super) fn setup_hold_tables<'a>(
     Ok(constraints)
 }
 
+/// The tables of the assertion of `reset` to each output of `flop`, over
+/// the assertion slews in rows and the loads in columns: the grid of the
+/// clock-to-output tables with the assertion in place of the measured edge.
+/// Each deck captures the data at the value opposite to the reset state and
+/// lets it settle while the clock returns to rest; the pin then asserts
+/// with its ramp, and the delay runs from the crossing of the assertion to
+/// that of the output edge it drives. The arc is a `clear` where the output
+/// falls and a `preset` where it rises, positive unate when the assertion
+/// and the output edge have the same direction and negative unate when they
+/// differ.
+fn assertion_tables<'a>(
+    job: &Job<'_>,
+    flop: &Flop<'a>,
+    reset: &ResetPin<'a>,
+) -> Result<Vec<Timing<'a>>, Error> {
+    let cell = job.cell;
+    let sweep = job.sweep;
+    let settings = &sweep.setup_hold;
+    let t = job.thresholds;
+    let voltage = sweep.corner.voltage;
+    let volts = |percent: f64| percent * voltage / 100.0;
+    let assertion = reset.assertion_edge();
+    // The data sits at the value opposite to the reset state, so that the
+    // initializing capture leaves every output opposite to its reset level
+    // and the assertion switches it. The output goes to the reset state, as
+    // an inverting output shows it inverted.
+    let data_high = !reset.state_high;
+    // The initializing capture runs at the slowest clock of the sweep, and
+    // every deck of the grid shares its timeline: the pin asserts a settled
+    // margin after the clock has returned, where the measured edge of a
+    // capture would come.
+    let clock_ramp_ps = t.ramp_ps(sweep.slews_ps[sweep.slews_ps.len() - 1], flop.edge)?;
+    let init = 10.0 + clock_ramp_ps;
+    let spacing = (settings.settled_ps / 2.0).max(2.0 * clock_ramp_ps);
+    let returned = init + spacing;
+    let assert_at_ps = returned + spacing + settings.settled_ps;
+    let mut timings = Vec::new();
+    for &(output, inverting) in &flop.outputs {
+        let output_edge = captured(data_high, inverting);
+        let (slew_from, slew_to) = t.slew_window(output_edge);
+        let mut timing = Timing {
+            pin: output,
+            related: reset.pin,
+            sense: if (assertion == Rise) == (output_edge == Rise) {
+                TimingSense::PositiveUnate
+            } else {
+                TimingSense::NegativeUnate
+            },
+            timing_type: if output_edge == Rise {
+                "preset"
+            } else {
+                "clear"
+            },
+            alone: Some(output_edge),
+            values: Vec::new(),
+        };
+        for &slew in sweep.slews_ps {
+            let ramp_ps = t.ramp_ps(slew, assertion)?;
+            for &load_ff in sweep.loads_ff {
+                let outcome = assert(
+                    job,
+                    &Assertion {
+                        clock: flop.clock,
+                        data: flop.data,
+                        output,
+                        clock_edge: flop.edge,
+                        output_edge,
+                        clock_at_ps: [init, returned],
+                        data_high,
+                        pin: reset.pin,
+                        active_high: reset.active_high,
+                        assert_at_ps,
+                        ramp_ps,
+                        horizon_ps: assert_at_ps + ramp_ps,
+                        clock_ramp_ps,
+                        load_ff,
+                        rise_v: volts(t.input_rise),
+                        fall_v: volts(t.input_fall),
+                        output_v: volts(if output_edge == Rise {
+                            t.output_rise
+                        } else {
+                            t.output_fall
+                        }),
+                        slew_from_v: volts(slew_from),
+                        slew_to_v: volts(slew_to),
+                    },
+                )?;
+                // The output must end at the reset level and have crossed
+                // both its thresholds there, or the pin did not assert it.
+                let switched = captured_ok(&outcome, output_edge, voltage);
+                let (delay_ps, slew_ps) = match (switched, outcome.delay_ps, outcome.slew_ps) {
+                    (true, Some(delay_ps), Some(slew_ps)) => (delay_ps, slew_ps),
+                    _ => {
+                        return Err(Error::NoAssertion {
+                            cell: cell.name.clone(),
+                            pin: reset.pin.to_string(),
+                            output: output.to_string(),
+                            edge: output_edge,
+                        });
+                    }
+                };
+                let slew_ps = slew_ps / t.slew.derate;
+                if !delay_ps.is_finite() || !slew_ps.is_finite() || slew_ps <= 0.0 {
+                    return Err(Error::Measurement(format!(
+                        "{}/{output} {output_edge} when {} asserts: delay {delay_ps} ps, \
+                         slew {slew_ps} ps",
+                        cell.name, reset.pin
+                    )));
+                }
+                timing.values.push(Measurement {
+                    delay_ps,
+                    slew_ps,
+                    charge_fc: 0.0,
+                    supply_fc: 0.0,
+                    rest_ps: [0.0; 2],
+                });
+            }
+        }
+        timings.push(timing);
+    }
+    Ok(timings)
+}
+
 /// Write the tables of one flip-flop and record what its searches took.
 pub(crate) fn characterize(
     job: &Job<'_>,
@@ -647,6 +801,7 @@ pub(crate) fn characterize(
             related: flop.clock,
             sense: TimingSense::NonUnate,
             timing_type: arc_type(flop.edge),
+            alone: None,
             values: Vec::new(),
         };
         for &clock_slew in sweep.slews_ps {
@@ -714,6 +869,12 @@ pub(crate) fn characterize(
             }
         }
         timings.push(timing);
+    }
+
+    // Tables of the reset pin's assertion to each output, with the clock at
+    // rest after the initializing capture.
+    if let Some(reset) = &flop.reset {
+        timings.extend(assertion_tables(job, &flop, reset)?);
     }
 
     // Setup and hold tables, searched over the first output at the smallest

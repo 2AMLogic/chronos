@@ -192,14 +192,18 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    when no bracket exists; with one asynchronous clear or preset pin, the
    pin is held inactive for those and gets recovery and removal tables over
    clock and release slews from the same bisection, judged by the captured
-   level, with the table of its release edge alone. Its tests compare a
+   level, with the table of its release edge alone, and its assertion gives
+   each output a `clear` or `preset` arc with the delay and transition of
+   the edge it drives alone, over assertion slew and load. Its tests compare a
    controlled source with an RC ramp response, an inverter and a NAND2 with
    separate transistor decks, and STA on the resulting library with ngspice
    on a three-cell chain; the flip-flop tests check every reported margin,
    recovery and removal included, with hand-written decks one resolution on
    either side and time a two-stage pipeline, and a reset flip-flop, with
-   the library. The crate README records the grid, measurements and
-   reproducing command.
+   the library; every delay and transition from the assertion of its pin is
+   checked against a hand-written deck of its own, and the library times a
+   path from the pin through each arc. The crate README records the grid,
+   measurements and reproducing command.
 
 Also true on `main`:
 
@@ -241,8 +245,9 @@ The four timing exceptions of plan step 4 are implemented, and so is the
 effective capacitance of plan step 5 (#161), with the cell's own transition
 in its driver (#171). The default wire model has been weighed against it
 and stays Elmore. The `clear` and `preset` arcs of plan step 3 are timed
-(#172); what remains there is to characterize them (plan step 6) and to
-let the black-box model extract a register that has one.
+(#172) and characterized for a flip-flop with one asynchronous pin (#188);
+what remains there is to let the black-box model extract a register that
+has one.
 
 ## Next
 
@@ -260,8 +265,9 @@ The rest of plan step 5, each with a differential comparison:
 - **Extend the cell characterizer** (plan step 6) beyond combinational
   cells, flip-flops and latches to the leakage and internal power of
   flip-flops and latches, which depend on the stored state (combinational
-  cells have theirs, #174), to latches with clear or preset and to the
-  propagation arcs from a clear or preset pin
+  cells have theirs, #174), to latches with clear or preset and to registers
+  with both a clear and a preset, whose arcs to the outputs a flip-flop with
+  one of them has (#188)
   ([`README.md` §Why build this](README.md#why-build-this), item 2).
 - **In-process multi-corner STA**: all PVT/RC corners over one compiled timing
   graph (README §Why build this, item 1). The plan has no step for it.

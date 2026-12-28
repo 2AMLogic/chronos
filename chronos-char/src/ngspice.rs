@@ -4,13 +4,14 @@
 //! stdin.
 
 use super::{
-    identifier, other, Capture, Corner, Error, Measurement, Outcome, Reset, Simulator, Stimulus,
+    identifier, other, Assertion, Capture, Corner, Error, Measurement, Outcome, Reset, Simulator,
+    Stimulus,
 };
 use chronos::liberty::{Cell, Direction};
 use chronos::sta::Transition::{self, Fall, Rise};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::fmt::Write;
+use std::fmt::{Debug, Write};
 use std::io::Write as _;
 use std::process::{Command, Output, Stdio};
 
@@ -254,23 +255,15 @@ impl<'a> Ngspice<'a> {
         if c.load_ff > 0.0 {
             writeln!(deck, "C{prefix}load {output} 0 {}f", c.load_ff).unwrap();
         }
-        write!(deck, "X{prefix}cell").unwrap();
-        for (j, pin) in cell.pins.iter().enumerate() {
-            if pin.name == c.clock {
-                write!(deck, " {clock}").unwrap();
-            } else if pin.name == c.data {
-                write!(deck, " {data}").unwrap();
-            } else if pin.name == c.output {
-                write!(deck, " {output}").unwrap();
-            } else if c.reset.is_some_and(|r| r.pin().0 == pin.name) {
-                write!(deck, " {reset}").unwrap();
-            } else if pin.direction == Direction::Output {
-                write!(deck, " {prefix}unused{j}").unwrap();
-            } else {
-                deck.push_str(" 0");
-            }
-        }
-        writeln!(deck, " {supply} 0 {}", cell.name).unwrap();
+        instance(
+            &mut deck,
+            cell,
+            prefix,
+            c.clock,
+            c.data,
+            c.output,
+            c.reset.as_ref().map(|reset| reset.pin().0),
+        );
         // Each target is the first output crossing after the clock returned,
         // long after the initializing capture settled.
         let clock_v = if c.clock_edge == Rise {
@@ -334,6 +327,115 @@ impl<'a> Ngspice<'a> {
         Ok(deck)
     }
 
+    // One assertion of the asynchronous pin, the clock at rest after the
+    // initializing capture. The delay runs from the crossing of the
+    // assertion to the output's.
+    fn assertion_body(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        a: &Assertion,
+        prefix: &str,
+    ) -> Result<String, Error> {
+        let volts = corner.voltage;
+        let [init, returned] = a.clock_at_ps;
+        let end = a.horizon_ps + self.settle_ps;
+        // Every ramp that the deck makes bounds the step.
+        let step = self
+            .step_ps
+            .min(a.clock_ramp_ps / 100.0)
+            .min(a.ramp_ps / 100.0);
+        let (inactive, active) = if a.clock_edge == Rise {
+            (0.0, volts)
+        } else {
+            (volts, 0.0)
+        };
+        // The fraction of a ramp before its crossing: the input threshold on
+        // a rise, its complement on a fall.
+        let lead = |edge: Transition| {
+            if edge == Rise {
+                a.rise_v / volts
+            } else {
+                1.0 - a.fall_v / volts
+            }
+        };
+        let supply = format!("{prefix}supply");
+        let clock = format!("{prefix}ck");
+        let data = format!("{prefix}d");
+        let output = format!("{prefix}q");
+        let reset = format!("{prefix}rst");
+        let mut deck = format!(
+            "chronos sequential characterization\n{}\n.temp {}\n.options reltol=1e-5\nV{prefix}dd {supply} 0 {volts}\n",
+            self.source, corner.temperature
+        );
+        let mut edges = vec![(0.0, inactive)];
+        for (at, edge, from, to) in [
+            (init, a.clock_edge, inactive, active),
+            (returned, other(a.clock_edge), active, inactive),
+        ] {
+            ramp(&mut edges, at, lead(edge), from, to, a.clock_ramp_ps);
+        }
+        writeln!(deck, "V{clock} {clock} 0 PWL({})", pwl(&clock, &edges)?).unwrap();
+        let level = if a.data_high { volts } else { 0.0 };
+        writeln!(deck, "V{data} {data} 0 {level}").unwrap();
+        // The pin asserts its reset at one rail, from the other over one ramp.
+        let assertion = if a.active_high { Rise } else { Fall };
+        let asserted = if a.active_high { volts } else { 0.0 };
+        let inactive = volts - asserted;
+        let mut points = vec![(0.0, inactive)];
+        ramp(
+            &mut points,
+            a.assert_at_ps,
+            lead(assertion),
+            inactive,
+            asserted,
+            a.ramp_ps,
+        );
+        writeln!(deck, "V{reset} {reset} 0 PWL({})", pwl(&reset, &points)?).unwrap();
+        if a.load_ff > 0.0 {
+            writeln!(deck, "C{prefix}load {output} 0 {}f", a.load_ff).unwrap();
+        }
+        instance(
+            &mut deck,
+            cell,
+            prefix,
+            a.clock,
+            a.data,
+            a.output,
+            Some(a.pin),
+        );
+        // Each target is the first output crossing of the edge the assertion
+        // drives, after the clock returned: the initializing capture took
+        // the output the other way, and nothing else moves it.
+        let reset_v = if assertion == Rise {
+            a.rise_v
+        } else {
+            a.fall_v
+        };
+        for (key, volts_at) in [
+            ("delay", a.output_v),
+            ("lo", a.slew_from_v),
+            ("hi", a.slew_to_v),
+        ] {
+            writeln!(
+                deck,
+                ".meas tran {key} TRIG v({reset}) VAL={reset_v} {assertion}=1 TARG v({output}) VAL={volts_at} {}=1 TD={returned}p",
+                a.output_edge
+            ).unwrap();
+        }
+        // The charge of the assertion covers its ramp through the end of the run.
+        writeln!(
+            deck,
+            ".meas tran q_r INTEG i(V{reset}) FROM={}p TO={end}p",
+            a.assert_at_ps - a.ramp_ps
+        )
+        .unwrap();
+        // The last solver point can fall just short of the stop time.
+        writeln!(deck, ".meas tran final FIND v({output}) AT={}p", end - step).unwrap();
+        writeln!(deck, ".tran {step}p {end}p 0 {step}p").unwrap();
+        Ok(deck)
+    }
+
     fn check(&self) -> Result<(), Error> {
         if !self.step_ps.is_finite()
             || self.step_ps <= 0.0
@@ -382,6 +484,38 @@ fn pwl(pin: &str, points: &[(f64, f64)]) -> Result<String, Error> {
         .map(|(at, volts)| format!("{at}p {volts}"))
         .collect::<Vec<_>>()
         .join(" "))
+}
+
+/// Append the instance of a sequential cell to `deck`: the Liberty pins
+/// `clock`, `data`, `output` and the asynchronous `reset` on the testbench
+/// nodes of `prefix`, every other output on a spare node and every other
+/// input grounded, then supply and ground.
+fn instance(
+    deck: &mut String,
+    cell: &Cell,
+    prefix: &str,
+    clock: &str,
+    data: &str,
+    output: &str,
+    reset: Option<&str>,
+) {
+    write!(deck, "X{prefix}cell").unwrap();
+    for (j, pin) in cell.pins.iter().enumerate() {
+        if pin.name == clock {
+            write!(deck, " {prefix}ck").unwrap();
+        } else if pin.name == data {
+            write!(deck, " {prefix}d").unwrap();
+        } else if pin.name == output {
+            write!(deck, " {prefix}q").unwrap();
+        } else if reset == Some(pin.name.as_str()) {
+            write!(deck, " {prefix}rst").unwrap();
+        } else if pin.direction == Direction::Output {
+            write!(deck, " {prefix}unused{j}").unwrap();
+        } else {
+            deck.push_str(" 0");
+        }
+    }
+    writeln!(deck, " {prefix}supply 0 {}", cell.name).unwrap();
 }
 
 fn unused_prefix(listing: &str) -> Result<String, Error> {
@@ -491,36 +625,42 @@ impl Simulator for Ngspice<'_> {
                 deck.push_str(".end\n");
                 let output = run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
                 let log = simulator_log(&output)?;
-                let interval = |key| measurement(&log, key).map(|seconds| seconds * 1e12);
-                let read = |key| {
-                    measurement(&log, key).ok_or_else(|| {
-                        Error::Measurement(format!("{} {c:?}: missing or invalid {key}", cell.name))
-                    })
-                };
-                let charge = |key: &str, present: bool| {
-                    if !present {
-                        // A source that does not switch has no charge.
-                        return Ok(0.0);
-                    }
-                    measurement(&log, key).map_or_else(
-                        || {
-                            Err(Error::Measurement(format!(
-                                "{} {c:?}: missing or invalid {key}",
-                                cell.name
-                            )))
-                        },
-                        |coulombs| Ok(coulombs * 1e15),
-                    )
-                };
-                let (lo, hi) = (interval("lo"), interval("hi"));
-                Ok(Outcome {
-                    delay_ps: interval("delay"),
-                    slew_ps: lo.zip(hi).map(|(lo, hi)| (hi - lo).abs()),
-                    final_v: read("final")?,
-                    clock_charge_fc: read("q_ck")? * 1e15,
-                    data_charge_fc: charge("q_d", c.data_at_ps.is_some())?,
-                    reset_charge_fc: charge("q_r", c.reset.is_some_and(|r| r.release().is_some()))?,
-                })
+                outcome(
+                    &log,
+                    cell,
+                    c,
+                    [
+                        true,
+                        c.data_at_ps.is_some(),
+                        c.reset.is_some_and(|r| r.release().is_some()),
+                    ],
+                )
+            })
+            .collect()
+    }
+
+    fn assert(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        assertions: &[Assertion],
+    ) -> Result<Vec<Outcome>, Error> {
+        identifier(&cell.name)?;
+        self.check()?;
+        let Some(first) = assertions.first() else {
+            return Ok(Vec::new());
+        };
+        let prefix = self.testbench_prefix(self.assertion_body(cell, corner, first, "probe_")?)?;
+        assertions
+            .iter()
+            .map(|a| {
+                let mut deck = self.assertion_body(cell, corner, a, &prefix)?;
+                deck.push_str(".end\n");
+                let output = run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
+                let log = simulator_log(&output)?;
+                // The clock only captures beforehand and the data never
+                // moves: the assertion alone has a charge.
+                outcome(&log, cell, a, [false, false, true])
             })
             .collect()
     }
@@ -579,6 +719,38 @@ fn measurement(log: &str, name: &str) -> Option<f64> {
         .parse::<f64>()
         .ok()?;
     (value.is_finite() && readings.next().is_none()).then_some(value)
+}
+
+/// The outcome one sequential deck's log states, for `deck`: its delay and
+/// slew intervals, its final level and, in femtocoulombs, the charges of
+/// the clock, data and reset sources among those that `switched` names. A
+/// source that did not switch has no charge.
+fn outcome(
+    log: &str,
+    cell: &Cell,
+    deck: impl Debug,
+    switched: [bool; 3],
+) -> Result<Outcome, Error> {
+    let interval = |key| measurement(log, key).map(|seconds| seconds * 1e12);
+    let read = |key: &str| {
+        measurement(log, key).ok_or_else(|| {
+            Error::Measurement(format!("{} {deck:?}: missing or invalid {key}", cell.name))
+        })
+    };
+    let charge = |key: &str, switched: bool| -> Result<f64, Error> {
+        // A source that does not switch has no charge.
+        Ok(if switched { read(key)? * 1e15 } else { 0.0 })
+    };
+    let [clock, data, reset] = switched;
+    let (lo, hi) = (interval("lo"), interval("hi"));
+    Ok(Outcome {
+        delay_ps: interval("delay"),
+        slew_ps: lo.zip(hi).map(|(lo, hi)| (hi - lo).abs()),
+        final_v: read("final")?,
+        clock_charge_fc: charge("q_ck", clock)?,
+        data_charge_fc: charge("q_d", data)?,
+        reset_charge_fc: charge("q_r", reset)?,
+    })
 }
 
 #[cfg(test)]

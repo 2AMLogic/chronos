@@ -15,7 +15,10 @@
 //! [`search`] finds by bisection. A clear or preset pin is held inactive for
 //! those tables; its recovery and removal tables over clock slew and release
 //! slew come from the same search. [`SetupHold`] states when a capture
-//! passes.
+//! passes. The assertion of the pin, once a capture has settled the state
+//! opposite to the reset state and the clock is at rest, gives each output a
+//! delay and slew table over assertion slew and load: a `clear` arc where
+//! the output falls and a `preset` arc where it rises.
 //!
 //! A cell with a `latch` group is a level-sensitive latch with one enable
 //! and one data input and no asynchronous pins. Its data-to-output tables
@@ -59,8 +62,9 @@ pub struct Sweep<'a> {
     pub corner: Corner,
     /// Input transitions in the library's slew convention, in ps. For a
     /// flip-flop they are the clock slews of every table, the data slews of
-    /// the setup and hold tables and the release slews of the recovery and
-    /// removal tables. For a latch they are the enable slews of every table
+    /// the setup and hold tables, the release slews of the recovery and
+    /// removal tables and the assertion slews of the tables from its clear
+    /// or preset pin. For a latch they are the enable slews of every table
     /// and the data slews of its setup and hold tables.
     pub slews_ps: &'a [f64],
     /// External capacitive loads in fF.
@@ -273,6 +277,53 @@ impl Reset<'_> {
     }
 }
 
+/// One assertion of the asynchronous clear or preset pin of a sequential
+/// cell, with the clock at rest: the deck of the delay from the pin to an
+/// output.
+///
+/// The clock rests at its inactive level, takes its active edge at
+/// `clock_at_ps[0]`, which captures `data_high`, and returns to the
+/// inactive level at `clock_at_ps[1]`, then rests again. The data holds
+/// `data_high` throughout. The pin rests at its inactive level until the
+/// threshold crossing `assert_at_ps` of its assertion, a ramp of `ramp_ps`
+/// ps, and holds asserted from then on. The output is left to settle past
+/// `horizon_ps` before its final level is read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Assertion<'a> {
+    pub clock: &'a str,
+    pub data: &'a str,
+    pub output: &'a str,
+    /// The clock edge that captures.
+    pub clock_edge: Transition,
+    /// The edge the output takes when the pin asserts.
+    pub output_edge: Transition,
+    /// The crossings of the initializing active clock edge and of the
+    /// inactive edge that follows it.
+    pub clock_at_ps: [f64; 2],
+    /// The level of the data throughout.
+    pub data_high: bool,
+    /// The asynchronous clear or preset pin, which asserts its reset while
+    /// high when `active_high` and while it is low otherwise.
+    pub pin: &'a str,
+    pub active_high: bool,
+    /// The crossing of the assertion, which enters the asserted level, and
+    /// the full rail-to-rail duration of its ramp, in ps.
+    pub assert_at_ps: f64,
+    pub ramp_ps: f64,
+    /// A time by which every ramp has ended.
+    pub horizon_ps: f64,
+    /// The full rail-to-rail duration of each clock ramp, in ps.
+    pub clock_ramp_ps: f64,
+    pub load_ff: f64,
+    /// The input threshold voltages of a rising and a falling crossing.
+    pub rise_v: f64,
+    pub fall_v: f64,
+    pub output_v: f64,
+    /// The first and last slew crossings in time order.
+    pub slew_from_v: f64,
+    pub slew_to_v: f64,
+}
+
 /// What one capture attempt produced.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Outcome {
@@ -286,14 +337,16 @@ pub struct Outcome {
     /// must be finite, or characterization fails.
     pub final_v: f64,
     /// Signed integral of the clock source current around the measured edge,
-    /// in femtocoulombs.
+    /// in femtocoulombs. Zero for an assertion, whose clock only captures
+    /// beforehand and then rests.
     pub clock_charge_fc: f64,
     /// Signed integral of the data source current around its first
     /// transition, in femtocoulombs, or zero when the data does not
     /// transition.
     pub data_charge_fc: f64,
-    /// Signed integral of the reset source current around its release, in
-    /// femtocoulombs, or zero when the pin does not release.
+    /// Signed integral of the reset source current around its release, or
+    /// around its assertion, in femtocoulombs, or zero when the pin does
+    /// neither.
     pub reset_charge_fc: f64,
 }
 
@@ -340,6 +393,22 @@ pub trait Simulator {
             "sequential cells need a simulator that captures them".into(),
         ))
     }
+
+    /// Simulate assertions of the asynchronous clear or preset pin of a
+    /// sequential cell. Return one outcome per assertion, in request order,
+    /// each delay measured from the crossing of the assertion to that of
+    /// the output edge. An assertion whose output never crosses is an
+    /// outcome without a delay, not an error.
+    fn assert(
+        &self,
+        _cell: &Cell,
+        _corner: Corner,
+        _assertions: &[Assertion],
+    ) -> Result<Vec<Outcome>, Error> {
+        Err(Error::Simulation(
+            "asynchronous pins need a simulator that asserts them".into(),
+        ))
+    }
 }
 
 /// Characterization is all-or-nothing. No missing measurement is interpolated.
@@ -380,6 +449,17 @@ pub enum Error {
         /// The output that followed the data.
         pin: String,
     },
+    /// The output of a flip-flop did not take the level its clear or preset
+    /// pin asserts, so no delay from the assertion can be measured.
+    NoAssertion {
+        cell: String,
+        /// The clear or preset pin.
+        pin: String,
+        /// The output that did not switch.
+        output: String,
+        /// The edge the output was to take.
+        edge: Transition,
+    },
 }
 
 impl fmt::Display for Error {
@@ -417,6 +497,15 @@ impl fmt::Display for Error {
             Self::Transparent { cell, pin } => write!(
                 f,
                 "{cell} stays transparent after its enable closes: {pin} followed the data"
+            ),
+            Self::NoAssertion {
+                cell,
+                pin,
+                output,
+                edge,
+            } => write!(
+                f,
+                "{cell}/{output} {edge}: the output did not take the reset level when {pin} asserted"
             ),
         }
     }
@@ -586,7 +675,12 @@ struct Timing<'a> {
     sense: TimingSense,
     /// The `timing_type` the group states.
     timing_type: &'static str,
-    // Pairs of output rise and fall in row-major order.
+    /// The one output edge the arc states, when it states one alone: the
+    /// edge a flip-flop's clear or preset pin drives its output to. The
+    /// group then states no table of the other edge.
+    alone: Option<Transition>,
+    // Pairs of output rise and fall in row-major order, or, when `alone`
+    // is set, that edge's measurement alone per point.
     values: Vec<Measurement>,
 }
 
@@ -672,7 +766,14 @@ fn condition(inputs: &[&str], mask: usize) -> String {
 /// inactive for all of these and gets recovery and removal tables over
 /// clock slew and release slew from the same search: the table of its
 /// release edge alone. Its input capacitance is the charge of its release
-/// in the settled reference of recovery. It gets no power group.
+/// in the settled reference of recovery. Its assertion, with the clock at
+/// rest after a capture of the state opposite to the reset state, gives
+/// each output a delay and slew table over assertion slew and load, the
+/// table of the output edge it drives alone: a `clear` arc where the output
+/// falls and a `preset` arc where it rises, `positive_unate` when the
+/// assertion and the output edge have the same direction and
+/// `negative_unate` otherwise. An output that does not take the reset level
+/// is [`Error::NoAssertion`]. It gets no power group.
 ///
 /// A cell with a `latch` group is a level-sensitive latch with one enable
 /// and one data input, each output equal to the state or its inverse and
@@ -803,6 +904,7 @@ impl Job<'_> {
                 related: input,
                 sense: arc.sense,
                 timing_type: "combinational",
+                alone: None,
                 values: Vec::new(),
             };
             let mut power = Power {
