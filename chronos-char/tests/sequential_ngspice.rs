@@ -1367,6 +1367,79 @@ fn check_opensta_hold_power(text: &str, lib: &Library) {
 }
 
 #[test]
+fn resting_leakage_requires_the_requested_bit_on_a_delayed_clock() {
+    if !installed() {
+        return;
+    }
+    // A high Q draws an extra 1 uA per volt, so the current independently
+    // identifies which bit DFFLATE held during the leakage window. Only
+    // its complement is visible to the characterizer.
+    let source = format!(
+        "{SOURCE}\n\
+         .subckt LATE_SENSE ck d qn v g\n\
+         Xff ck d q v g DFFLATE\n\
+         Gstate v g q g 1u\n\
+         Bqn qn g V=V(v,g)-V(q,g)\n\
+         .ends LATE_SENSE"
+    );
+    let skeleton = LATE
+        .replace("DFFLATE", "LATE_SENSE")
+        .replace("pin (Q)", "pin (QN)")
+        .replace("function : \"IQ\"", "function : \"IQN\"");
+    let lib = Library::from_ast(&parse(&skeleton).unwrap()).unwrap();
+    let cell = lib.cell("LATE_SENSE").unwrap();
+    let backend = Ngspice {
+        source: &source,
+        ..simulator()
+    };
+    let wrong_polarity = source.replace("V(v,g)-V(q,g)", "V(q,g)");
+    let broken = Ngspice {
+        source: &wrong_polarity,
+        settle_ps: 500.0,
+        ..backend
+    };
+    for state_high in [false, true] {
+        let state = Rest {
+            clock: "CK",
+            clock_edge: Rise,
+            data: "D",
+            clock_high: true,
+            data_high: !state_high,
+            state_high,
+            clock_ramp_ps: ramp(8.0),
+            data_ramp_ps: ramp(8.0),
+            reset: None,
+        };
+        let expected = if state_high {
+            SWEEP.corner.voltage * 1e-6
+        } else {
+            0.0
+        };
+        // At 150 ps the first attempt changes D before the internal clock
+        // closes. At 500 ps the first attempt already holds the right bit.
+        for settle_ps in [150.0, 500.0] {
+            let backend = Ngspice {
+                settle_ps,
+                ..backend
+            };
+            let currents = backend.resting(cell, SWEEP.corner, &[state]).unwrap();
+            assert!(
+                (currents[0] - expected).abs() < 1e-9,
+                "{state:?}: {currents:?}"
+            );
+        }
+
+        // A reversed output cannot be repaired by waiting. Its supply
+        // current is still finite and plausible.
+        let err = broken.resting(cell, SWEEP.corner, &[state]).unwrap_err();
+        assert!(
+            matches!(&err, Error::Measurement(s) if s.contains("LATE_SENSE/QN")),
+            "{err}"
+        );
+    }
+}
+
+#[test]
 fn resting_decks_drive_physical_clock_and_reset_levels() {
     if !installed() {
         return;

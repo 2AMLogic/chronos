@@ -276,8 +276,14 @@ asynchronous pin inactive and data stable around every measured edge.
   level, captures the same bit again. The data then takes its requested
   level. Each ramp ends at least `settle_ps` before the next
   starts. After `settle_ps` the cell rests for `rest_ps` (2 ns by default),
-  and supply current is averaged over the latter half. The current after
-  an edge takes about a nanosecond to settle in the MOS fixtures. A
+  and supply current is averaged over the latter half. Over that same
+  window, each output must stay at the rail its function predicts for
+  the requested bit, within 5 % of the supply voltage. If the measurement
+  fails, ngspice retries that state once with an extra `rest_ps` of settling
+  time between ramps and before sampling. This gives a delayed internal
+  clock more time to close before D changes. A second failure stops
+  characterization. The current after an edge takes about a nanosecond
+  to settle in the MOS fixtures. A
   `leakage_power` group per state holds that current times the supply
   under a `when` condition ANDing each input in pin order with the state
   variable or its inverse, e.g. `!CK&!D&!IQ` through `CK&D&IQ` for DFF.

@@ -259,7 +259,7 @@ pub(super) fn state_outputs<'a>(
     group: &str,
     variable1: &str,
     variable2: &str,
-    outputs: Vec<&'a Pin>,
+    outputs: impl IntoIterator<Item = &'a Pin>,
 ) -> Result<Vec<(&'a str, bool)>, Error> {
     outputs
         .into_iter()
@@ -481,8 +481,13 @@ pub(super) fn run(job: &Job<'_>, capture: &Capture<'_>) -> Result<Outcome, Error
 
 /// Whether a capture took: the output ended at the rail its edge goes to.
 pub(super) fn captured_ok(outcome: &Outcome, output_edge: Transition, voltage: f64) -> bool {
-    let rail = if output_edge == Rise { voltage } else { 0.0 };
-    (outcome.final_v - rail).abs() <= CAPTURE_TOLERANCE * voltage
+    at_rail(outcome.final_v, output_edge == Rise, voltage)
+}
+
+/// Whether an observed output voltage represents the expected logic level.
+pub(super) fn at_rail(observed: f64, high: bool, voltage: f64) -> bool {
+    let rail = if high { voltage } else { 0.0 };
+    (observed - rail).abs() <= CAPTURE_TOLERANCE * voltage
 }
 
 /// Whether the output stayed where it was, at the rail the capture's edge

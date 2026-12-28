@@ -3,6 +3,7 @@
 //! `.global` ones, cannot couple two measurements. Decks go to ngspice on
 //! stdin.
 
+use super::flop::{at_rail, state_outputs};
 use super::{
     identifier, other, Capture, Corner, Error, Measurement, Outcome, Reset, Rest, Simulator,
     Stimulus,
@@ -232,6 +233,7 @@ impl<'a> Ngspice<'a> {
         if let Some((_, high)) = r.reset {
             writeln!(deck, "V{reset} {reset} 0 {}", level(high)).unwrap();
         }
+        let mut outputs = Vec::new();
         write!(deck, "X{prefix}cell").unwrap();
         for (j, pin) in cell.pins.iter().enumerate() {
             if pin.name == r.clock {
@@ -241,16 +243,22 @@ impl<'a> Ngspice<'a> {
             } else if r.reset.is_some_and(|(name, _)| name == pin.name) {
                 write!(deck, " {reset}").unwrap();
             } else if pin.direction == Direction::Output {
-                write!(deck, " {prefix}unused{j}").unwrap();
+                let node = format!("{prefix}out{j}");
+                write!(deck, " {node}").unwrap();
+                outputs.push(node);
             } else {
                 deck.push_str(" 0");
             }
         }
         writeln!(deck, " {supply} 0 {}", cell.name).unwrap();
+        let window = format!("FROM={}p TO={until}p", until - self.rest_ps / 2.0);
+        for (i, node) in outputs.iter().enumerate() {
+            writeln!(deck, ".meas tran min{i} MIN v({node}) {window}").unwrap();
+            writeln!(deck, ".meas tran max{i} MAX v({node}) {window}").unwrap();
+        }
         writeln!(
             deck,
-            ".meas tran resting AVG i(V{prefix}dd) FROM={}p TO={until}p\n.tran {step}p {until}p 0 {step}p",
-            until - self.rest_ps / 2.0
+            ".meas tran resting AVG i(V{prefix}dd) {window}\n.tran {step}p {until}p 0 {step}p"
         )
         .unwrap();
         Ok(deck)
@@ -731,27 +739,78 @@ impl Simulator for Ngspice<'_> {
         let Some(first) = states.first() else {
             return Ok(Vec::new());
         };
+        let ff = cell.ff.as_ref().ok_or_else(|| {
+            Error::Invalid(format!(
+                "{}: expected a flip-flop for resting leakage",
+                cell.name
+            ))
+        })?;
+        let pins = cell
+            .pins
+            .iter()
+            .filter(|pin| pin.direction == Direction::Output);
+        let outputs = state_outputs(cell, "ff", &ff.variable1, &ff.variable2, pins)?;
+        if outputs.is_empty() {
+            return Err(Error::Invalid(format!(
+                "{}: no output shows the stored bit",
+                cell.name
+            )));
+        }
         let prefix = self.testbench_prefix(self.resting_body(cell, corner, first, "probe_")?)?;
+        // A delayed internal clock can still be open when D changes. On a
+        // failed measurement, allow one extra rest interval between ramps
+        // and before sampling, then require the same rail checks again.
+        let longer = Self {
+            settle_ps: self.settle_ps + self.rest_ps,
+            ..*self
+        };
         states
             .iter()
             .map(|r| {
-                let mut deck = self.resting_body(cell, corner, r, &prefix)?;
-                deck.push_str(".end\n");
-                let output = run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
-                let log = simulator_log(&output)?;
-                measurement(&log, "resting").map_or_else(
-                    || {
-                        Err(Error::Measurement(format!(
-                            "{} {r:?}: missing or invalid resting current",
-                            cell.name
-                        )))
-                    },
-                    // The supply current is negative while the source delivers.
-                    |amperes| Ok(-amperes),
-                )
+                let measure = |backend: &Self| {
+                    let mut deck = backend.resting_body(cell, corner, r, &prefix)?;
+                    deck.push_str(".end\n");
+                    let output =
+                        run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
+                    let log = simulator_log(&output)?;
+                    resting_current(&log, &cell.name, &outputs, r, corner.voltage)
+                };
+                match measure(self) {
+                    Err(Error::Measurement(_)) => measure(&longer),
+                    result => result,
+                }
             })
             .collect()
     }
+}
+
+// Check the state over the same window as the supply measurement. An output
+// that reaches its rail only at the end cannot validate the whole average.
+fn resting_current(
+    log: &str,
+    cell: &str,
+    outputs: &[(&str, bool)],
+    state: &Rest<'_>,
+    voltage: f64,
+) -> Result<f64, Error> {
+    let read = |key: &str| {
+        measurement(log, key).ok_or_else(|| {
+            Error::Measurement(format!("{cell} {state:?}: missing or invalid {key}"))
+        })
+    };
+    for (i, &(pin, inverting)) in outputs.iter().enumerate() {
+        let high = state.state_high != inverting;
+        let min = read(&format!("min{i}"))?;
+        let max = read(&format!("max{i}"))?;
+        if !at_rail(min, high, voltage) || !at_rail(max, high, voltage) {
+            let rail = if high { voltage } else { 0.0 };
+            return Err(Error::Measurement(format!(
+                "{cell}/{pin} {state:?}: measured {min}..{max} V during leakage, expected the {rail} V rail"
+            )));
+        }
+    }
+    // The supply current is negative while the source delivers.
+    Ok(-read("resting")?)
 }
 
 fn run(deck: &str) -> std::io::Result<Output> {
@@ -812,6 +871,35 @@ fn measurement(log: &str, name: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resting_current_requires_both_rails_over_the_entire_window() {
+        let state = Rest {
+            clock: "CK",
+            clock_edge: Rise,
+            clock_high: true,
+            data: "D",
+            data_high: false,
+            state_high: true,
+            clock_ramp_ps: 10.0,
+            data_ramp_ps: 10.0,
+            reset: None,
+        };
+        let read =
+            |log: &str| resting_current(log, "DFF", &[("Q", false), ("QN", true)], &state, 1.2);
+        let log = "min0 = 1.19\nmax0 = 1.21\nmin1 = -0.01\nmax1 = 0.01\nresting = -2e-9\n";
+        assert_eq!(read(log).unwrap(), 2e-9);
+        for (from, to) in [
+            ("min0 = 1.19", "min0 = 0.6"),
+            ("max1 = 0.01", "max1 = 0.6"),
+            ("min1 = -0.01", ""),
+        ] {
+            assert!(matches!(
+                read(&log.replace(from, to)),
+                Err(Error::Measurement(_))
+            ));
+        }
+    }
 
     #[test]
     fn a_ramp_must_have_distinct_breakpoints_at_its_scheduled_time() {

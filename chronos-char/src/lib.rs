@@ -372,7 +372,9 @@ pub trait Simulator {
 
     /// Bring a sequential cell to each resting state in `states` and find
     /// the current it then draws from the supply at rest, in amperes, one
-    /// per state in request order. The outputs carry no load.
+    /// per state in request order. The outputs carry no load. Verify that
+    /// they show the requested bit throughout the current measurement and
+    /// return a measurement error if the cell did not hold that bit.
     fn resting(
         &self,
         _cell: &Cell,
