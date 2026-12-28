@@ -12,6 +12,10 @@
 //!   `set_clock_uncertainty`, with `-setup` or `-hold`: each takes one
 //!   number and the clocks, or the ports the clocks are defined on, it
 //!   applies to;
+//! * `set_clock_transition`, with `-min`, `-max`, `-rise` and `-fall`, on
+//!   clocks: the transition of an ideal clock at the pins it reaches, zero
+//!   unless stated. `set_input_transition` on the source port of an ideal
+//!   clock does not state it;
 //! * `set_input_delay` and `set_output_delay`, with `-min` or `-max` and with
 //!   `-clock`, and `set_input_transition`, with `-min`, `-max`, `-rise` and
 //!   `-fall`;
@@ -22,7 +26,9 @@
 //!   to with `-from`, `-through` and `-to`;
 //! * `set_timing_derate`, with `-early` or `-late`, with `-clock` or
 //!   `-data`, with `-cell_delay` or `-net_delay`, and one number: the factor
-//!   the delays of the whole design are scaled by.
+//!   the delays of the whole design are scaled by;
+//! * `set_disable_timing`, which leaves timing out of the analysis, as
+//!   described below.
 //!
 //! Each command takes the objects it applies to from a query in brackets:
 //! `[get_ports ...]`, `[get_nets ...]`, `[get_clocks ...]`, `[all_inputs]` or
@@ -89,6 +95,33 @@
 //! [module documentation of `chronos::sta`](crate::sta) says how the analysis
 //! applies the factors.
 //!
+//! `set_disable_timing` takes one query, and its forms select:
+//!
+//! * `[get_cells u1]`: every delay arc of the instance, the clock-to-output,
+//!   `clear` and `preset` arcs included. Its setup, hold, recovery and
+//!   removal checks stay.
+//! * `-from A -to Z [get_cells u1]`: the delay arcs and the checks of `u1`
+//!   from its cell's pin `A` to its pin `Z`, in that direction only; a check
+//!   leads from its clock pin, so `-from CK -to D` removes the setup and hold
+//!   checks of a flip-flop. `-from` and `-to` come together.
+//! * `[get_pins u1/A]`: what leaves the pin, which is the delay arcs it is
+//!   the related pin of, the net edges it drives and the checks timed against
+//!   it. So an input pin of a gate loses the paths through it from that
+//!   input, and an output pin the paths it drives. A checked data pin, which
+//!   nothing leaves, keeps its check.
+//! * `[get_ports p]`: what leaves the port, so an input port launches no
+//!   path, and a clock port no clock. An output port drives nothing in the
+//!   module, so naming it changes nothing.
+//!
+//! On unannotated wires the pin and port forms match OpenSTA 3.1.0 for slews
+//! too. A disabled cell arc takes no part in slew calculation. A load of a
+//! disabled output pin still receives the driver's slew through its wire
+//! model, unless that dependency would close a loop. A load of a disabled
+//! input port receives no transition. A check whose clock
+//! is cut off by any of these is not made. A query may name several objects.
+//! The arcs still load their nets. Library cells and library pins cannot be
+//! named.
+//!
 //! Nothing here panics on input. What cannot be read is an [`SdcError`] with
 //! the span of the token at fault.
 
@@ -101,6 +134,7 @@ use std::fmt;
 use crate::liberty::Library;
 use crate::netlist::Netlist;
 
+pub use crate::graph::DisabledTiming;
 pub use crate::liberty::{Pos, Span};
 pub use model::{
     Bound, Checks, Clock, ClockLatency, Constraints, Delay, DelayDerate, Edge, Exception,
@@ -277,6 +311,16 @@ pub enum SdcErrorKind {
     },
     /// A timing exception has no start, through or end selector.
     MissingPathSelector,
+    /// A `set_disable_timing` whose two pins the cell joins by no delay arc
+    /// and no timing check in that direction.
+    NoTimingArc {
+        /// The name of the instance.
+        instance: String,
+        /// The pin `-from` names.
+        from: String,
+        /// The pin `-to` names.
+        to: String,
+    },
     /// A net bit that is not a port, where a port is needed.
     NotAPort {
         /// The net bit.
@@ -390,6 +434,10 @@ impl fmt::Display for SdcErrorKind {
             Self::AmbiguousPin { name } => {
                 write!(f, "pin name {name:?} matches multiple connections")
             }
+            Self::NoTimingArc { instance, from, to } => write!(
+                f,
+                "cell {instance:?} has no timing arc from pin {from:?} to pin {to:?}"
+            ),
             Self::MissingPathSelector => write!(f, "a timing exception needs a path selector"),
             Self::NotAPort { name } => write!(f, "{name:?} is not a port"),
             Self::NotAnInput { port } => write!(f, "port {port:?} is not an input"),

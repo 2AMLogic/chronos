@@ -230,6 +230,7 @@
 //!     wire_caps: Default::default(),
 //!     exceptions: Vec::new(),
 //!     derate: Default::default(),
+//!     disabled: Vec::new(),
 //! };
 //! let model = extract(&MacroRequest {
 //!     netlist: &netlist,
@@ -617,7 +618,7 @@ pub enum ModelError {
         /// `is -1 fF`.
         what: String,
     },
-    /// The constraints state a timing exception.
+    /// The constraints state a timing exception, or disable timing.
     TimingException {
         /// The command that stated it: `set_false_path`,
         /// `set_multicycle_path`, `set_max_delay` or `set_min_delay`.
@@ -1013,6 +1014,11 @@ impl<'a, 'lib> Block<'a, 'lib> {
         if let Some(exception) = constraints.exceptions.first() {
             return Err(ModelError::TimingException {
                 command: exception_command(exception),
+            });
+        }
+        if !constraints.disabled.is_empty() {
+            return Err(ModelError::TimingException {
+                command: "set_disable_timing",
             });
         }
         let mut clocks = constraints.clocks.iter();
@@ -1411,8 +1417,18 @@ impl<'a, 'lib> Block<'a, 'lib> {
         constraints.derate = Default::default();
         // Measure from the block port. The parent supplies the ideal network
         // estimate, while a propagated clock still times the internal tree.
+        // An ideal clock states its own transition: it is the one the
+        // parent will drive the block with, the clock slew of the sample.
+        let edges = crate::sdc::RiseFall {
+            rise: clock_slew,
+            fall: clock_slew,
+        };
         for clock in constraints.clocks.values_mut() {
             clock.latency = Default::default();
+            clock.transition = sta::Latency {
+                min: edges,
+                max: edges,
+            };
         }
         for (ai, input) in self.inputs.iter().enumerate() {
             let slew = if Some(ai) == self.clock_input {

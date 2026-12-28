@@ -13,12 +13,12 @@ use std::fmt::Write as _;
 use std::io::{self, Read};
 use std::process::ExitCode;
 
-use chronos::graph::{build, EdgeKind, TimingGraph, VertexId};
+use chronos::graph::{EdgeKind, TimingGraph, VertexId};
 use chronos::liberty::{parse as parse_library, Direction, Library, TimingSense};
 use chronos::netlist::{link, parse as parse_verilog, Design, Module, Netlist, Terminal};
 use chronos::sta::{
-    analyze, analyze_with_spef, Adjustment, Analysis, ClockLimits, LimitKind, LimitStatus, Path,
-    PathPoint, TimingConstraints, TimingResult, Transition,
+    analyze_and_build_graph, Adjustment, Analysis, AnalysisOptions, ClockLimits, LimitKind,
+    LimitStatus, Path, PathPoint, StaError, TimingConstraints, TimingResult, Transition,
 };
 use chronos::{sdc, spef};
 
@@ -380,8 +380,6 @@ pub fn run_sta_json(stdin_text: &str) -> Result<String, String> {
     let module = select_top_module(&design)?;
     let netlist = link(module, &library).map_err(|e| format!("[link] {e}"))?;
 
-    let graph = build(&netlist).map_err(|e| format!("[graph] {e}"))?;
-
     let sdc_parsed = sdc::parse(&req.sdc, &netlist, &library).map_err(|e| format!("[sdc] {e}"))?;
     let mut constraints =
         TimingConstraints::try_from(&sdc_parsed).map_err(|e| format!("[sdc] {e}"))?;
@@ -404,12 +402,16 @@ pub fn run_sta_json(stdin_text: &str) -> Result<String, String> {
         Some(spef::parse(&req.spef).map_err(|e| format!("[spef] {e}"))?)
     };
 
-    let timing: TimingResult = match &parsed_spef {
-        Some(s) => {
-            analyze_with_spef(&netlist, &constraints, s).map_err(|e| format!("[sta] {e}"))?
-        }
-        None => analyze(&netlist, &constraints).map_err(|e| format!("[sta] {e}"))?,
-    };
+    let (timing, graph) = analyze_and_build_graph(
+        &netlist,
+        &constraints,
+        parsed_spef.as_ref(),
+        &AnalysisOptions::default(),
+    )
+    .map_err(|e| match e {
+        StaError::Graph(error) => format!("[graph] {error}"),
+        _ => format!("[sta] {e}"),
+    })?;
 
     Ok(format_response(
         &library,
@@ -1207,6 +1209,44 @@ mod tests {
         s.push_str(spef);
         s.push('\n');
         s
+    }
+
+    #[test]
+    fn the_workbench_reports_the_paths_and_edges_of_the_cut_feedback_loop() {
+        let req = build_payload(
+            None,
+            include_str!("../../chronos-harness/tests/data/opensta/disable_timing/feedback.v"),
+            include_str!(
+                "../../chronos-harness/tests/data/opensta/disable_timing/feedback.cut.sdc"
+            ),
+            "",
+        );
+        let report: serde_json::Value = serde_json::from_str(&run_sta_json(&req).unwrap()).unwrap();
+        let paths = report["paths"].as_array().unwrap();
+        assert_eq!(paths.len(), 2);
+        for analysis in ["min", "max"] {
+            assert!(paths.iter().any(|p| p["analysis"] == analysis
+                && p["startpoint"] == "b"
+                && p["endpoint"] == "y"));
+        }
+        let graph = &report["graph"];
+        let id = |name| {
+            &graph["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|node| node["label"] == name)
+                .unwrap()["id"]
+        };
+        let has_arc = |from, to| {
+            graph["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["from"] == *id(from) && e["to"] == *id(to))
+        };
+        assert!(!has_arc("u2/A", "u2/ZN"));
+        assert!(has_arc("u2/B", "u2/ZN"));
     }
 
     #[test]

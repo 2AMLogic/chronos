@@ -22,12 +22,12 @@ use std::collections::BTreeMap;
 
 use chronos::liberty::{parse as parse_library, Library, TimingType};
 use chronos::netlist::{link, parse as parse_design, NetId, Netlist, Terminal};
-use chronos::sdc;
+use chronos::sdc::{self, RiseFall};
 use chronos::sdf::{self, SdfError};
 use chronos::spef;
 use chronos::sta::{
     analyze, analyze_with_spef, Adjustment, Analysis, Annotations, ArcDelays, CellAnnotations,
-    CheckValues, Clock, ClockPropagation, InputConstraint, InputReference, MinMax,
+    CheckValues, Clock, ClockPropagation, InputConstraint, InputReference, Latency, MinMax,
     OutputConstraint, Path, TimingConstraints, TimingResult, Transition, WireDelay,
 };
 
@@ -99,6 +99,7 @@ fn combinational(inputs: &[&str], outputs: &[&str]) -> TimingConstraints {
     TimingConstraints {
         exceptions: Vec::new(),
         derate: Default::default(),
+        disabled: Vec::new(),
         clocks: [(
             "vclk".to_owned(),
             Clock {
@@ -898,13 +899,14 @@ fn an_arc_that_no_arrival_reaches_is_left_out() {
 /// `ff2`; `ff1` feeds `ff2` and `ff2` drives `dout`.
 const IDEAL: &str = "module top (clk, din, dout);\n  input clk, din;\n  output dout;\n  wire c, q;\n  BUF ckbuf (.A(clk), .Z(c));\n  DFF ff1 (.CK(c), .D(din), .Q(q));\n  DFF ff2 (.CK(c), .D(q), .Q(dout));\nendmodule\n";
 
-/// The constraints of `IDEAL`: an ideal 100 ps clock `clk` on its port with
-/// a 20 ps transition, `din` at 10 ps with a 10 ps transition, and `dout`
+/// The constraints of `IDEAL`: an ideal 100 ps clock `clk` with a 20 ps
+/// transition, on its port and at the clock pins, `din` at 10 ps with a 10 ps transition, and `dout`
 /// driving 3 fF.
 fn ideal_clock() -> TimingConstraints {
     TimingConstraints {
         exceptions: Vec::new(),
         derate: Default::default(),
+        disabled: Vec::new(),
         clocks: [(
             "clk".to_owned(),
             Clock {
@@ -912,6 +914,16 @@ fn ideal_clock() -> TimingConstraints {
                 waveform: vec![0.0, 50.0],
                 propagation: ClockPropagation::Ideal,
                 sources: vec!["clk".to_owned()],
+                transition: Latency {
+                    min: RiseFall {
+                        rise: 20.0,
+                        fall: 20.0,
+                    },
+                    max: RiseFall {
+                        rise: 20.0,
+                        fall: 20.0,
+                    },
+                },
                 ..Default::default()
             },
         )]

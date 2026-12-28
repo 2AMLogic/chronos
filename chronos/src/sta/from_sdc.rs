@@ -114,6 +114,7 @@ impl TryFrom<&Constraints<'_>> for TimingConstraints {
         let mut timing = Self {
             exceptions: sdc.exceptions.clone(),
             derate: sdc.derate,
+            disabled: sdc.disabled.clone(),
             ..Self::default()
         };
 
@@ -218,6 +219,7 @@ fn convert_clock(
             source: latency(clock.latency.source),
             network: latency(clock.latency.network),
         },
+        transition: latency(clock.transition),
         uncertainty: uncertainty(clock.uncertainty),
         port_uncertainty,
     })
