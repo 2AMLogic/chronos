@@ -2842,20 +2842,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 self.netlist,
                 self.graph,
                 spef,
+                wire,
                 |net| self.constraints.wire_caps.contains_key(net),
                 |load| self.terminal_cap(load),
                 self.wire_model,
             )?;
-            for (net, cap) in annotation.caps {
-                wire[net.0] = cap;
-            }
+            wire = annotation.caps;
             self.wires = annotation.wires;
-            if !annotation.pi.is_empty() {
-                self.pi.resize(self.netlist.nets.len(), None);
-            }
-            for (net, pi) in annotation.pi {
-                self.pi[net.0] = Some(pi);
-            }
+            self.pi = annotation.pi;
         }
         self.find_loads(&wire)?;
         self.arrivals = Vec::new();
