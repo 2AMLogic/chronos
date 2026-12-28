@@ -109,7 +109,8 @@ impl TryFrom<&Constraints<'_>> for TimingConstraints {
             ..Self::default()
         };
 
-        let nets = &sdc.netlist().nets;
+        let netlist = sdc.netlist();
+        let nets = &netlist.nets;
         let mut sources = HashSet::new();
         for clock in &sdc.clocks {
             let converted = convert_clock(clock, sdc, &mut sources)?;
@@ -127,7 +128,7 @@ impl TryFrom<&Constraints<'_>> for TimingConstraints {
         for (i, bit) in nets.iter().enumerate() {
             let id = NetId(i);
             let loads = sdc.loads(id).unwrap_or_default();
-            if let Some(wire) = loads.wire {
+            if let Some(wire) = loads.wire.filter(|_| netlist.wire_head(id) == Some(id)) {
                 timing.wire_caps.insert(bit.name.clone(), wire);
             }
             match sdc.port(id).map(|p| &p.output_delay) {

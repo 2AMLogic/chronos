@@ -2476,3 +2476,42 @@ fn a_non_finite_lumped_transition_reports_the_arc() {
         }
     );
 }
+
+#[test]
+fn an_alias_keeps_the_annotation_of_its_wire() {
+    let library = stdcells();
+    let source = include_str!("../../fixtures/rc_pipeline/rc_pipeline.v");
+    let aliased = source
+        .replace(
+            "wire ck, n1;",
+            "wire ck, n1, alias_tap;\n  assign alias_tap = tap;",
+        )
+        .replace(".A(tap)", ".A(alias_tap)");
+    assert_ne!(source, aliased);
+    let spef = spef::parse(include_str!("../../fixtures/rc_pipeline/rc_pipeline.spef")).unwrap();
+    let timed = |source: &str| {
+        let netlist = design(source, &library);
+        let constraints = sdc::parse(
+            include_str!("../../fixtures/rc_pipeline/rc_pipeline.sdc"),
+            &netlist,
+            &library,
+        )
+        .unwrap();
+        let constraints = TimingConstraints::try_from(&constraints).unwrap();
+        analyze_with_spef(&netlist, &constraints, &spef).unwrap()
+    };
+    let (plain, renamed) = (timed(source), timed(&aliased));
+    assert_eq!(plain.slacks, renamed.slacks);
+
+    let netlist = design(&aliased, &library);
+    let sdc = format!(
+        "{}\nset_load -wire_load 0 [get_nets alias_tap]",
+        include_str!("../../fixtures/rc_pipeline/rc_pipeline.sdc")
+    );
+    let parsed = sdc::parse(&sdc, &netlist, &library).unwrap();
+    let constraints = TimingConstraints::try_from(&parsed).unwrap();
+    assert_eq!(
+        refused(&netlist, &constraints, &spef),
+        AnnotationError::WireLoad { net: "tap".into() }
+    );
+}
