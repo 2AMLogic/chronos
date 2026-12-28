@@ -2262,3 +2262,30 @@ fn skeletons_outside_the_scope_are_refused() {
         assert_eq!(report.searches.len(), 2 * 2 * 9);
     }
 }
+
+/// The READMEs quote the recorded OpenSTA run, so their figures must be the
+/// ones in its transcript.
+#[test]
+fn the_readmes_quote_the_recorded_latch_power_readings() {
+    let readings: BTreeSet<u64> = include_str!("data/opensta/latch_power.txt")
+        .lines()
+        .filter_map(|line| line.strip_prefix("Sequential"))
+        .map(|columns| {
+            let internal = columns.split_whitespace().next().unwrap();
+            internal.parse::<f64>().unwrap().to_bits()
+        })
+        .collect();
+    // Held and data-toggling runs agree; the toggling output differs.
+    assert_eq!(readings.len(), 2);
+    for readme in [
+        include_str!("../README.md"),
+        include_str!("data/opensta/README.md"),
+    ] {
+        let quoted: BTreeSet<u64> = readme
+            .split_whitespace()
+            .filter_map(|word| word.parse::<f64>().ok())
+            .map(f64::to_bits)
+            .collect();
+        assert!(readings.is_subset(&quoted));
+    }
+}

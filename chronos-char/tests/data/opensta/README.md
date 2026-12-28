@@ -107,8 +107,8 @@ read without complaint.
 
 - A holding cycle reads 6.57023793e-06 W: the mean of the two stored
   bits' enable groups, each the sum of its opening and its closing edge
-  over the 2 ns period (the tables give 7.35260453e-06 and
-  5.78766013e-06 W). The bit is unknown to the program, so it weighs both
+  over the 2 ns period (the live test's tables give 7.35260453e-06 and
+  5.78766013e-06 W, whose mean is within 0.002 % of the reading). The bit is unknown to the program, so it weighs both
   groups equally, as it does a flip-flop's.
 - A `D` making one transition per cycle changes nothing: the same
   6.57023793e-06 W. The program attributes a latch output's switching to

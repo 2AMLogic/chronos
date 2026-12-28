@@ -1123,9 +1123,11 @@ impl Simulator for Ngspice<'_> {
             )));
         }
         // The edge that opens a latch, whose open rest stores its data.
+        // A cell with a flip-flop group takes the flip-flop's rests.
         let opening = cell
             .latches
             .first()
+            .filter(|_| cell.ff.is_none())
             .map(|latch| {
                 latch
                     .enable

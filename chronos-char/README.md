@@ -931,11 +931,13 @@ opening edge of LATH onto a high bit; the values are negative and written
 as measured. The two outputs of LATL share each event: a falling data
 costs 27.90 fJ through Q and 27.89 fJ through QN. With `OPENSTA_BIN`
 naming a `sta` executable, the same test links a LATH with a 2 ns clock
-at 8 ps slew and 2 fF on Q: with D held and Q at zero activity,
-`report_power` gives 6.57023702e-6 W, the mean of the two holding cycles
-the tables give, 7.35260453e-6 and 5.78766013e-6 W, to six digits; with D
-making one transition per cycle, the same; with Q making one,
-1.34620086e-5 W against the tables' 1.34717364e-5 W, within 0.1 %.
+at 8 ps slew and 2 fF on Q and checks `report_power`. The
+[recorded run](tests/data/opensta/latch_power.txt), on the library the
+`characterize` example writes, reads 6.57023793e-6 W with D held and Q at
+zero activity, within 0.002 % of the mean of the two holding cycles the
+test's tables give, 7.35260453e-6 and 5.78766013e-6 W; with D making one
+transition per cycle, the same; with Q making one, 1.34620132e-5 W against
+the tables' 1.34717364e-5 W, within 0.1 %.
 
 **Latches with a reset pin.** The [latch_reset.sp](tests/data/latch_reset.sp)
 cells take the reset transistors of the reset flip-flops on their storage
