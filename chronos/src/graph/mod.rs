@@ -541,7 +541,7 @@ fn enable_pin(expr: &Expr) -> Option<(&str, bool)> {
 
 /// What a timing group of a cell is in the graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Role {
+pub(crate) enum Role {
     /// A combinational delay arc, which an edge carries.
     Combinational,
     /// The clock-to-output arc of a sequential cell, which an edge carries.
@@ -557,7 +557,7 @@ impl Role {
     /// The role of a timing group with `timing_type`, or `None` for a group
     /// the graph does not read. A `clear` or `preset` arc is read when
     /// `clear_preset_arcs` says so.
-    fn of(timing_type: Option<TimingType>, clear_preset_arcs: bool) -> Option<Self> {
+    pub(crate) fn of(timing_type: Option<TimingType>, clear_preset_arcs: bool) -> Option<Self> {
         match timing_type {
             None
             | Some(

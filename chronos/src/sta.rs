@@ -477,7 +477,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use crate::graph::{
-    build_with, Edge, EdgeId, EdgeKind, GraphError, GraphOptions, LatchPins, TimingCheck,
+    build_with, Edge, EdgeId, EdgeKind, GraphError, GraphOptions, LatchPins, Role, TimingCheck,
     TimingGraph, Vertex, VertexId,
 };
 use crate::liberty::{
@@ -4511,20 +4511,18 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let table = table
             .as_ref()
             .ok_or_else(|| self.missing_table(v, arc, name))?;
-        let is_load = |variable, axis| match variable {
-            None | Some(Variable::InputNetTransition) => Ok(false),
-            Some(Variable::TotalOutputNetCapacitance) => Ok(true),
-            Some(variable) => {
+        let is_load = |variable, axis| {
+            delay_axis_is_load(variable).map_err(|variable| {
                 let (cell, pin, related_pin) = self.site(v, arc);
-                Err(StaError::DelayVariable {
+                StaError::DelayVariable {
                     cell,
                     pin,
                     related_pin,
                     table: name,
                     axis,
                     variable,
-                })
-            }
+                }
+            })
         };
         Ok(GateTable {
             table,
@@ -4559,20 +4557,20 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             }
             return Err(self.missing_table(v, arc, name));
         };
-        let along = |variable: Variable, axis: &'static str| match variable {
-            Variable::RelatedPinTransition => Ok(clock),
-            Variable::ConstrainedPinTransition => Ok(data),
-            variable => {
-                let (cell, pin, related_pin) = self.site(v, arc);
-                Err(StaError::ConstraintVariable {
-                    cell,
-                    pin,
-                    related_pin,
-                    table: name,
-                    axis,
-                    variable,
+        let along = |variable: Variable, axis: &'static str| {
+            constraint_axis_is_data(variable)
+                .map(|is_data| if is_data { data } else { clock })
+                .map_err(|variable| {
+                    let (cell, pin, related_pin) = self.site(v, arc);
+                    StaError::ConstraintVariable {
+                        cell,
+                        pin,
+                        related_pin,
+                        table: name,
+                        axis,
+                        variable,
+                    }
                 })
-            }
         };
         let x = table
             .variable_1()
@@ -5485,6 +5483,59 @@ fn constraint_name(edge: Transition) -> &'static str {
     match edge {
         Transition::Rise => "rise_constraint",
         Transition::Fall => "fall_constraint",
+    }
+}
+
+/// Whether an axis of a delay or transition table varies with the load rather
+/// than holding the input slew (or being absent). The error is a variable the
+/// analysis has no value for.
+fn delay_axis_is_load(variable: Option<Variable>) -> Result<bool, Variable> {
+    match variable {
+        None | Some(Variable::InputNetTransition) => Ok(false),
+        Some(Variable::TotalOutputNetCapacitance) => Ok(true),
+        Some(variable) => Err(variable),
+    }
+}
+
+/// Whether an axis of a constraint table holds the transition of the data pin
+/// rather than that of the clock pin. The error is a variable the analysis has
+/// no value for.
+fn constraint_axis_is_data(variable: Variable) -> Result<bool, Variable> {
+    match variable {
+        Variable::RelatedPinTransition => Ok(false),
+        Variable::ConstrainedPinTransition => Ok(true),
+        variable => Err(variable),
+    }
+}
+
+/// Whether the analysis has a value for every axis of the tables it reads from
+/// `arc`, with the `clear` and `preset` arcs timed. An arc the timing graph
+/// passes over asks for none.
+pub(crate) fn supports_coordinates(arc: &TimingArc) -> bool {
+    let supported = |tables: &[&Option<Table>], axis: fn(Variable) -> bool| {
+        tables.iter().copied().flatten().all(|table| {
+            [table.variable_1(), table.variable_2()]
+                .into_iter()
+                .flatten()
+                .all(axis)
+        })
+    };
+    match Role::of(arc.timing_type, true) {
+        None => true,
+        Some(Role::Check(_)) => {
+            supported(&[&arc.rise_constraint, &arc.fall_constraint], |variable| {
+                constraint_axis_is_data(variable).is_ok()
+            })
+        }
+        Some(_) => supported(
+            &[
+                &arc.cell_rise,
+                &arc.cell_fall,
+                &arc.rise_transition,
+                &arc.fall_transition,
+            ],
+            |variable| delay_axis_is_load(Some(variable)).is_ok(),
+        ),
     }
 }
 
