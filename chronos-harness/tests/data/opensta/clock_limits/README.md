@@ -51,7 +51,8 @@ were taken with the oracle's removal off and are compared with
   network: `*.ideal.txt` states the widths of the propagated clock.
   `chronos::sta` keeps an ideal clock ideal, as in its setup and hold checks:
   no delay through the network, the stated network latency in its place, and
-  the transition of the source. The two agree on the pins on the port.
+  the transition `set_clock_transition` states, else zero. The two agree on
+  the pins on the port.
 - **Forms.** The oracle reads the pin attributes and the two timing groups. It
   listed no violation of a limit stated by the pin groups `min_pulse_width`
   and `minimum_period`, which `chronos::sta` reads.

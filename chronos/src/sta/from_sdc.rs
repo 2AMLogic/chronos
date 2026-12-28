@@ -284,6 +284,7 @@ fn convert_clock(
             source: latency(clock.latency.source),
             network: latency(clock.latency.network),
         },
+        transition: latency(clock.transition),
         uncertainty: uncertainty(clock.uncertainty),
         port_uncertainty,
     })

@@ -763,6 +763,7 @@ fn constraints_can_be_built_in_rust_without_a_file() -> R<()> {
         sources: vec![in1],
         propagated: true,
         latency: ClockLatency::default(),
+        transition: Default::default(),
         uncertainty: MinMax::default(),
     })?;
     sdc.set_input_delay(in1, Some(Bound::Min), at(-1.5, Some("in1")))?;
@@ -3162,7 +3163,7 @@ fn a_latency_or_uncertainty_needs_a_clock_on_a_port_and_a_number() -> R<()> {
 }
 
 #[test]
-fn latency_and_uncertainty_flags_are_errors_at_the_token_at_fault() -> R<()> {
+fn clock_command_errors_point_at_the_token_at_fault() -> R<()> {
     let library = stdcells()?;
     let netlist = chain("reg_to_reg", &library)?;
     let prefix = "create_clock -name clk -period 100 [get_ports clk]\n";
@@ -3336,6 +3337,15 @@ fn latency_and_uncertainty_flags_are_errors_at_the_token_at_fault() -> R<()> {
             "set_clock_latency 6 [get_pins u1/A]",
             query_for("a query for pins"),
             "[get_pins u1/A]",
+            0,
+        ),
+        (
+            "set_clock_transition 6 [get_ports clk]",
+            unexpected(
+                "a query for clocks, such as [get_clocks ...]",
+                "a query for ports or nets",
+            ),
+            "[get_ports clk]",
             0,
         ),
     ] {

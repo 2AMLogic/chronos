@@ -1390,8 +1390,18 @@ impl<'a, 'lib> Block<'a, 'lib> {
         let mut constraints = reference.clone();
         // Measure from the block port. The parent supplies the ideal network
         // estimate, while a propagated clock still times the internal tree.
+        // An ideal clock states its own transition: it is the one the
+        // parent will drive the block with, the clock slew of the sample.
+        let edges = crate::sdc::RiseFall {
+            rise: clock_slew,
+            fall: clock_slew,
+        };
         for clock in constraints.clocks.values_mut() {
             clock.latency = Default::default();
+            clock.transition = sta::Latency {
+                min: edges,
+                max: edges,
+            };
         }
         for (ai, input) in self.inputs.iter().enumerate() {
             let slew = if Some(ai) == self.clock_input {

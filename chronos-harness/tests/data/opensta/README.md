@@ -179,6 +179,25 @@ The launch and capture waveforms must trace to the same source for credit.
 The latch cases compare data-controlled and enable-controlled departures.
 The test runs the program again whenever it is installed.
 
+## Ideal clock transition and pin capacitance per edge
+
+`ideal_clock.txt`, `ideal_clock.clock_transition.txt` and `edge_load.txt` are
+for the hand-written fixtures under `../../../../chronos/tests/fixtures/sta/`,
+which `tests/clock_and_load_sta.rs` compares by the slack of every endpoint.
+They were written with the `sta` executable of OpenSTA 3.1.0 as the public
+`openroad/orfs` image ships it, run as an external program in a container,
+from the harness's directory:
+
+```sh
+F=../chronos/tests/fixtures/sta
+cargo run -p chronos-harness --example sta_report -- --top ideal_clock \
+  --lib $F/ideal_clock.lib --verilog $F/ideal_clock.v --sdc $F/ideal_clock.sdc --raw
+```
+
+gives `ideal_clock.txt`; `--sdc $F/ideal_clock.transition.sdc` gives
+`ideal_clock.clock_transition.txt`, and the three `edge_load` files with
+`--top edge_load` give `edge_load.txt`.
+
 ## The clear and preset arcs
 
 `clear_preset/` is a small design of the harness's own, written like the

@@ -1,8 +1,6 @@
 # An ideal master and propagated generated clocks.
 
 create_clock -name clk -period 100 -waveform {0 30} [get_ports clk]
-# Zero: OpenSTA 3.1.0 gives an ideal clock no transition at the register
-# clock pins, where chronos keeps the one of the source port.
 set_input_transition 0 [get_ports clk]
 set_input_transition 20 [get_ports din]
 set_input_delay 50 -clock clk [get_ports din]

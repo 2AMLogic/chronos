@@ -578,6 +578,27 @@ fn inverted_divider_reports_paths_in_the_cycle_of_the_wrapped_edge() -> R<()> {
 }
 
 #[test]
+fn an_ideal_generated_clock_uses_its_stated_transition_at_registers() -> R<()> {
+    let verilog = fs::read_to_string(data("divider.v"))?;
+    let text = fs::read_to_string(data("ideal.sdc"))?;
+    let report = analyze_text(
+        &verilog,
+        &format!("{text}\nset_clock_transition 21 [get_clocks div2]"),
+    )?;
+    // OpenSTA 3.1.0 uses the stated transition for both the launch and
+    // capture registers in the divided domain.
+    assert_times(
+        path(&report, "ffg2/D", Analysis::Min)?,
+        [53.26, 3.404, 49.856],
+    );
+    assert_times(
+        path(&report, "ffg2/D", Analysis::Max)?,
+        [57.18, 188.49, 131.31],
+    );
+    Ok(())
+}
+
+#[test]
 fn rust_stated_latency_overrides_only_the_selected_bound_and_edge() -> R<()> {
     let library = design::library()?;
     let verilog = fs::read_to_string(data("divider.v"))?;
