@@ -19,6 +19,8 @@ arcs, and matches the five fixtures without parasitics
 moves its capture edge, and `set_max_delay` and `set_min_delay` replace the
 clock requirement with a delay bound. The harness compares all four against
 OpenSTA on [43 constraint cases](fixtures/README.md#timing-exceptions).
+A `set_disable_timing` leaves arcs out of the timing graph, which also cuts a
+combinational loop.
 The SDC reader models clocks, I/O delays and timing
 exceptions. The SPEF reader computes Elmore delays and estimates delay and
 slew from two moments. STA uses the extracted net load and, by default, the
@@ -44,8 +46,9 @@ delay and finds setup and hold times by bisection, each capture judged by the
 captured level and a stated rise of the clock-to-output delay, and, for a
 flip-flop with an asynchronous clear or preset pin, recovery and removal
 times, judged by the captured level, and the leakage of every resting
-state and the energy of the clock edges of a flip-flop, in power groups
-conditional on the stored bit. For a cell with a `latch` group it
+state, the energy of the clock edges of a flip-flop, and that of the data,
+clear and preset edges that move no output, in power groups conditional on
+the stored bit. For a cell with a `latch` group it
 measures data-to-output and enable-to-output delay against hand-written decks
 and finds setup and hold times against the closing edge of the enable, judged
 by the captured level alone, and writes the leakage of every resting state,
@@ -53,8 +56,8 @@ the energy of both enable edges conditional on the stored bit, and the
 energy of the data through the open latch. The example includes an inverter,
 a NAND2, four D flip-flops, two D latches and a comparison of STA with a
 whole-chain simulation; the tests check the power tables against
-ideal-switch fixtures and read them back with OpenSTA. Power from a
-flip-flop's data or asynchronous pin transitions, and from data or
+ideal-switch fixtures and read them back with OpenSTA. The power of an output
+switched by a flip-flop's clear or preset, and of a latch's data or
 asynchronous pin transitions that change no output, remain future work.
 
 The `chronos macro-model` command writes a black-box Liberty timing model of a
@@ -95,7 +98,8 @@ parasitics. Building both in one clean-room Rust workspace gives us:
    required/slack propagation, and setup/hold checks.
 4. **SDC exception and constraint evaluation.** `create_clock`,
    `set_input_delay`, `set_output_delay`, `set_false_path`,
-   `set_multicycle_path`, `set_max_delay`, and `set_min_delay`.
+   `set_multicycle_path`, `set_max_delay`, `set_min_delay`, and
+   `set_disable_timing`.
 5. **SPEF parasitic delay calculation.** IEEE 1481 SPEF ingestion (pairing with
    [pex](https://github.com/2AMLogic/pex)), Elmore and reduced-order RC tree
    delay/slew propagation, and SDF emission for

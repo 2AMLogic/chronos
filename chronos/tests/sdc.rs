@@ -18,9 +18,9 @@ use std::path::Path;
 use chronos::liberty::{parse as parse_library, Library, Pos, Span};
 use chronos::netlist::{link, parse as parse_netlist, NetId, Netlist, Terminal};
 use chronos::sdc::{
-    parse as parse_sdc, Bound, Checks, Clock, ClockLatency, Constraints, Delay, Edge, Exception,
-    FalsePath, Latency, LoadKind, Loads, MinMax, MulticyclePath, PathDelayBound, PathObjects,
-    Reference, RiseFall, SdcErrorKind, Selector,
+    parse as parse_sdc, Bound, Checks, Clock, ClockLatency, Constraints, Delay, DisabledTiming,
+    Edge, Exception, FalsePath, Latency, LoadKind, Loads, MinMax, MulticyclePath, PathDelayBound,
+    PathObjects, Reference, RiseFall, SdcErrorKind, Selector,
 };
 use common::{end, pos_at, span_of, text_at, within};
 
@@ -3162,7 +3162,7 @@ fn a_latency_or_uncertainty_needs_a_clock_on_a_port_and_a_number() -> R<()> {
 }
 
 #[test]
-fn latency_and_uncertainty_flags_are_errors_at_the_token_at_fault() -> R<()> {
+fn clock_command_errors_point_at_the_token_at_fault() -> R<()> {
     let library = stdcells()?;
     let netlist = chain("reg_to_reg", &library)?;
     let prefix = "create_clock -name clk -period 100 [get_ports clk]\n";
@@ -3338,6 +3338,15 @@ fn latency_and_uncertainty_flags_are_errors_at_the_token_at_fault() -> R<()> {
             "[get_pins u1/A]",
             0,
         ),
+        (
+            "set_clock_transition 6 [get_ports clk]",
+            unexpected(
+                "a query for clocks, such as [get_clocks ...]",
+                "a query for ports or nets",
+            ),
+            "[get_ports clk]",
+            0,
+        ),
     ] {
         let line_break = if command.ends_with('\n') { "" } else { "\n" };
         let src = format!("{prefix}{command}{line_break}");
@@ -3371,6 +3380,109 @@ fn latency_and_uncertainty_flags_are_errors_at_the_token_at_fault() -> R<()> {
         if !needle.is_empty() {
             assert_eq!(text_at(&src, error.span)?, needle, "{command:?}: {error}");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn set_disable_timing_selects_instances_arcs_pins_and_ports() -> R<()> {
+    let library = stdcells()?;
+    let netlist = linked(
+        "module top(input a, input b, output y);
+         NAND2 u1(.A(a), .B(b), .ZN(y)); endmodule",
+        &library,
+    )?;
+    let sdc = parse_sdc(
+        "set_disable_timing [get_cells u1]
+         set_disable_timing -to ZN -from A [get_cells u1]
+         set_disable_timing [get_pins {u1/B u1/ZN}]
+         set_disable_timing [get_ports a]
+         set_disable_timing [get_ports a]",
+        &netlist,
+        &library,
+    )?;
+    let pin = |pin| DisabledTiming::Terminal(Terminal::Pin { instance: 0, pin });
+    assert_eq!(
+        sdc.disabled,
+        [
+            DisabledTiming::Instance(0),
+            DisabledTiming::Arc {
+                instance: 0,
+                from: "A".to_owned(),
+                to: "ZN".to_owned()
+            },
+            pin(1),
+            pin(2),
+            DisabledTiming::Terminal(Terminal::Port(net_id(&netlist, "a"))),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn set_disable_timing_names_what_it_cannot_select() -> R<()> {
+    let library = stdcells()?;
+    let netlist = linked(
+        "module top(input a, input b, output y);
+         NAND2 u1(.A(a), .B(b), .ZN(y)); endmodule",
+        &library,
+    )?;
+    let no_arc = |from: &str, to: &str| SdcErrorKind::NoTimingArc {
+        instance: "u1".to_owned(),
+        from: from.to_owned(),
+        to: to.to_owned(),
+    };
+    let unknown_pin = |name: &str| SdcErrorKind::UnknownPin {
+        name: name.to_owned(),
+    };
+    for (command, kind) in [
+        (
+            "set_disable_timing [get_cells u9]",
+            SdcErrorKind::UnknownCell { name: "u9".into() },
+        ),
+        ("set_disable_timing [get_pins u1/C]", unknown_pin("u1/C")),
+        ("set_disable_timing [get_ports p]", unknown_port("p")),
+        (
+            "set_disable_timing -from C -to ZN [get_cells u1]",
+            unknown_pin("u1/C"),
+        ),
+        (
+            "set_disable_timing -from A -to Q [get_cells u1]",
+            unknown_pin("u1/Q"),
+        ),
+        (
+            "set_disable_timing -from ZN -to A [get_cells u1]",
+            no_arc("ZN", "A"),
+        ),
+        (
+            "set_disable_timing -from A -to B [get_cells u1]",
+            no_arc("A", "B"),
+        ),
+        (
+            "set_disable_timing -from A [get_cells u1]",
+            unexpected("-to with -from", "'-from'"),
+        ),
+        (
+            "set_disable_timing -to ZN [get_cells u1]",
+            unexpected("-from with -to", "'-to'"),
+        ),
+        (
+            "set_disable_timing -from A -to ZN [get_pins u1/A]",
+            unexpected("a query for cells with -from and -to", "a query for pins"),
+        ),
+        (
+            "set_disable_timing [get_nets a]",
+            unexpected(
+                "a query for cells, pins or ports, such as [get_cells ...]",
+                "a query for ports or nets",
+            ),
+        ),
+    ] {
+        assert_eq!(
+            refused(command, &netlist, &library)?.kind,
+            kind,
+            "{command}"
+        );
     }
     Ok(())
 }

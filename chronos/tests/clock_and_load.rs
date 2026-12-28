@@ -106,15 +106,7 @@ fn set_clock_transition_keeps_its_analyses_and_edges_apart() {
     // is told of 20 ps: the early slacks stay those of a 0 ps transition.
     let commands = format!("{CLOCK_SDC}set_clock_transition -max -rise 20 [get_clocks ck]\n");
     let result = time(CLOCK_LIB, CLOCK_V, &commands, None);
-    let max = |endpoint: &str| {
-        result
-            .paths
-            .iter()
-            .find(|p| p.endpoint == endpoint && p.analysis == Analysis::Max)
-            .unwrap()
-            .slack
-    };
-    assert!((max("q") - 56.6).abs() < 1e-9, "{}", max("q"));
+    slacks(&result, &[("q", 56.6, 34.4)]);
 }
 
 #[test]

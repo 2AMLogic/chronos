@@ -426,6 +426,36 @@ pub struct Rest<'a> {
     pub resets: Vec<(&'a str, bool)>,
 }
 
+/// One input of a sequential cell moving away from a resting state and back
+/// while the cell holds its stored bit and every output: the deck of the
+/// internal energy of the input's own edges.
+///
+/// The cell is brought to `from` as for a resting measurement. `pin`, the
+/// data pin or an asynchronous pin, then takes the other level over a ramp
+/// of `ramps_ps[0]` ps, rests, and returns over a ramp of `ramps_ps[1]` ps.
+/// Every other input keeps its level. Each edge is followed by a rest of at
+/// least `settle_ps`, and every output carries `load_ff`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Toggle<'a> {
+    pub from: Rest<'a>,
+    pub pin: &'a str,
+    pub ramps_ps: [f64; 2],
+    pub settle_ps: f64,
+    pub load_ff: f64,
+}
+
+/// What one [`Toggle`] drew from the supply, for its first edge and then its
+/// return edge.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Toggled {
+    /// Charge in femtocoulombs, positive when the cell consumes, from the
+    /// start of each ramp to the start of the next one, or to the end of the
+    /// run. It still holds the leakage current of the rest in `rest_ps`.
+    pub supply_fc: [f64; 2],
+    /// How long the cell rested after each ramp within its window, in ps.
+    pub rest_ps: [f64; 2],
+}
+
 /// Simulate independent transitions. Return one measurement per stimulus,
 /// in request order, or an error if any measurement cannot be made.
 pub trait Simulator {
@@ -478,6 +508,21 @@ pub trait Simulator {
         _states: &[Rest<'_>],
     ) -> Result<Vec<f64>, Error> {
         Err(Error::RestingUnsupported)
+    }
+
+    /// Simulate isolated input edges of a sequential cell, one outcome per
+    /// toggle in request order. The outputs must show the levels of the
+    /// starting state before the first edge and after each edge, and never
+    /// change logic level in between; return a measurement error otherwise.
+    fn toggle(
+        &self,
+        _cell: &Cell,
+        _corner: Corner,
+        _toggles: &[Toggle<'_>],
+    ) -> Result<Vec<Toggled>, Error> {
+        Err(Error::Simulation(
+            "power tables need a simulator that toggles the input pins".into(),
+        ))
     }
 
     /// Simulate clocked captures of a sequential cell. Return one outcome
@@ -829,11 +874,12 @@ struct Timing<'a> {
 }
 
 /// One `internal_power` group: on the output of an arc, with its input as
-/// the related pin. The internal energy in femtojoules of the rising and
+/// the related pin, or on an input pin that is its own related pin. The internal energy in femtojoules of the rising and
 /// the falling output edge at each grid point, in the order of
 /// [`Timing::values`]. A flip-flop's clock-pin groups and a latch's
 /// enable-pin groups name the stored bit, and the released reset when
-/// there is one, in `when`.
+/// there is one, in `when`; those of a flip-flop's data, clear and preset
+/// pins name every other input and the stored bit.
 struct Power<'a> {
     pin: &'a str,
     related: &'a str,

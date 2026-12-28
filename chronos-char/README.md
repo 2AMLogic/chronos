@@ -7,8 +7,9 @@ the leakage of every input state and the internal energy of every arc, and
 for flip-flops clock-to-output delay and slew, setup and hold times and,
 for a flip-flop with an asynchronous clear, a preset or both, the delay and
 transition from each pin's assertion to each output and its recovery and
-removal times, besides the leakage of every resting state of a flip-flop
-and the energy of its clock edges. For a latch it measures data-to-output
+removal times, besides the leakage of every resting state of a flip-flop,
+the energy of its clock edges and that of the data, clear and preset edges
+that move no output. For a latch it measures data-to-output
 and enable-to-output delay and transition and setup and hold times against
 the closing edge of the enable, the same assertion, recovery and removal
 tables for an asynchronous clear or preset pin, the leakage of every
@@ -387,8 +388,34 @@ asynchronous pins inactive and data stable around every measured edge.
   energy allocation is calibrated with equal simultaneous loads; a
   two-dimensional Liberty table cannot describe arbitrary combinations
   of different output loads.
-- **Scope.** The clock power groups cover the inactive-reset case. Data
-  and asynchronous pin transition energies have no separate groups.
+- **Data, clear and preset edges.** An edge of one of these pins that
+  leaves the stored bit and every output where they were has an
+  `internal_power` group on the switching pin, with the pin as its own
+  `related_pin`. The `when` names every other input in pin order and the
+  stored bit (`!CK&RN&!IQ` on D, `!CK&!D&!IQ` on RN), so each covered edge
+  selects exactly one group; `rise_power` and `fall_power` are the physical
+  edges of the pin. The data moves from the level of the stored bit and
+  back, with the clock at either level, with the asynchronous pins released
+  and in each realizable asserted combination. A clear or preset pin asserts
+  and releases, with the clock and data at either level, only where the
+  asserted state is realizable with the same bit and every output at the
+  same level: in a dual-control cell that includes an edge of one pin while
+  the other holds the state both force. An edge that changes the bit or an
+  output selects no group.
+- **Their decks.** One deck per group and grid point brings the cell to the
+  starting state as a resting-state deck does, moves the pin over a ramp of
+  the table's slew, rests, and moves it back. Each rest is at least 2 ns of
+  settled time plus `settle_ps`. Each output carries the table's load and
+  must be within 5 % of its rail before the first edge and after each edge,
+  and stay on its side of half the supply in between. The supply is
+  integrated from each ramp's start to the next ramp's start or the end of
+  the run; initialization is outside both windows. The energy is that charge
+  times the supply less the leakage of the state the edge rests in, with no
+  load deducted. It is signed: a rising D with the clock low reads about
+  −4.5 fJ on `DFFRN` and the fall 18.9 fJ.
+- **Scope.** The clock power groups cover the inactive-reset case. No
+  energy is stated for an asynchronous assertion that switches an output,
+  for simultaneous input transitions or for clock edges during reset.
 
 ## Latches
 
@@ -555,11 +582,11 @@ every energy.
   includes data toggling against a closed latch, or for an output edge
   that clear or preset causes.
 
-Minimum pulse width, scan cells, the energy of a flip-flop's data pin, a
-latch the engine reads as transparent when it has a `clear` or `preset`
-(its data-to-output arc is timed as combinational), conditional timing
-groups, current-source models and a capsaicin backend are outside this
-implementation.
+Minimum pulse width, scan cells, the energy of a flip-flop's output
+switching by clear or preset, a latch the engine reads as transparent when
+it has a `clear` or `preset` (its data-to-output arc is timed as
+combinational), conditional timing groups, current-source models and a
+capsaicin backend are outside this implementation.
 
 ## Reproduce the comparisons
 
@@ -782,7 +809,39 @@ states, allowing 2 % for table evaluation and report precision.
 
 The test also reports the same DFF with D and Q each making one
 transition per clock at 50 % duty, and requires the clock groups' mean
-plus one Q edge per cycle, within 2 %.
+plus one Q edge and one D edge per cycle, within 2 %.
+
+**Flip-flop input edges.** The [waveform
+test](tests/sequential_ngspice.rs) characterizes `DFFRN` and runs one
+longer hand-written deck: D rises and falls, RN asserts and releases while
+Q is low, D rises, CK captures it and CK returns, each edge followed by the
+rest the characterization used (2150 ps after an input edge). It adds the
+seven selected table entries, the leakage of each rest from the library's
+own `leakage_power` groups and C·V² for the rising Q, and compares that sum
+with the supply integral over the whole window, which must agree within
+0.5 % (`WAVEFORM_TOLERANCE`). Recorded with ngspice-47 on an Intel Xeon
+Platinum 8488C (x86-64 Linux), at 1.2 V and 25 °C, from
+
+```sh
+cargo test -p chronos-char --test sequential_ngspice input_edges_and_a_capture_match_an_independent_supply_integral -- --nocapture
+```
+
+| Slew, load | Window (ps) | Restored tables (fJ) | Raw integral (fJ) | Difference (fJ) |
+|---|---:|---:|---:|---:|
+| 8 ps, 2 fF | 15965 | 66.8399 | 66.8398 | +0.0001 |
+| 8 ps, 8 fF | 15965 | 75.6619 | 75.6618 | +0.0001 |
+| 32 ps, 2 fF | 16160 | 63.1282 | 63.1290 | −0.0008 |
+| 32 ps, 8 fF | 16160 | 71.9496 | 71.9503 | −0.0007 |
+
+With OpenSTA present the same test links `DFFRN` and fails on any error or
+warning. With OpenSTA 3.1.0 we observed that an input-pin group counts as
+the pin's transition density times the sum, over its groups, of the
+probability of the `when` times the mean of `rise_power` and `fall_power`.
+It takes the probability of the stored bit from the data pin's duty, not
+from any activity set on Q, and treats it as independent of the clock and
+data. An edge the conditions do not cover contributes nothing. The test
+requires the data and clear contributions, each a difference of two
+reports, to agree with that rule within 2 %.
 
 **Assertion to output.** The same two cells and settings give each output
 its arc from the assertion of the pin: `DFFRN` a `clear` arc to Q,

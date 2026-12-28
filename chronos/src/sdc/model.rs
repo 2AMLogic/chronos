@@ -20,6 +20,7 @@
 //!
 //! Nothing here panics on input.
 
+use crate::graph::{DisabledTiming, Role};
 use crate::liberty::Direction;
 use crate::netlist::{NetId, Netlist, Terminal};
 
@@ -433,6 +434,9 @@ pub struct Constraints<'n> {
     /// The timing exceptions, in the order their commands were read. Which
     /// of them applies where they overlap is not decided here.
     pub exceptions: Vec<Exception>,
+    /// What `set_disable_timing` leaves out of the timing graph, each entry
+    /// once, in the order it was first named.
+    pub disabled: Vec<DisabledTiming>,
 }
 
 impl<'n> Constraints<'n> {
@@ -449,6 +453,7 @@ impl<'n> Constraints<'n> {
             ports,
             net_loads: vec![Loads::default(); netlist.nets.len()],
             exceptions: Vec::new(),
+            disabled: Vec::new(),
         }
     }
 
@@ -780,6 +785,54 @@ impl<'n> Constraints<'n> {
     pub fn set_false_path(&mut self, exception: FalsePath) -> Result<(), SdcErrorKind> {
         self.check_path(&exception.path)?;
         self.exceptions.push(Exception::FalsePath(exception));
+        Ok(())
+    }
+
+    /// Adds what a `set_disable_timing` command selects.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::UnknownCell`], [`SdcErrorKind::UnknownPin`] or
+    /// [`SdcErrorKind::UnknownPort`] for an object the netlist does not have,
+    /// and [`SdcErrorKind::NoTimingArc`] when the cell has no delay arc and
+    /// no timing check from the one pin to the other.
+    pub fn set_disable_timing(&mut self, disable: DisabledTiming) -> Result<(), SdcErrorKind> {
+        match &disable {
+            DisabledTiming::Instance(instance) => {
+                self.check_objects(&PathObjects::Cells(vec![*instance]))?
+            }
+            DisabledTiming::Arc { instance, from, to } => {
+                self.check_objects(&PathObjects::Cells(vec![*instance]))?;
+                let instance = &self.netlist.instances[*instance];
+                for pin in [from, to] {
+                    if instance.cell.pin(pin).is_none() {
+                        return Err(SdcErrorKind::UnknownPin {
+                            name: format!("{}/{pin}", instance.name),
+                        });
+                    }
+                }
+                let timed = instance.cell.pin(to).is_some_and(|pin| {
+                    pin.timing.iter().any(|arc| {
+                        arc.related_pin.as_ref() == Some(from)
+                            && Role::of(arc.timing_type, true).is_some()
+                    })
+                });
+                if !timed {
+                    return Err(SdcErrorKind::NoTimingArc {
+                        instance: instance.name.to_owned(),
+                        from: from.clone(),
+                        to: to.clone(),
+                    });
+                }
+            }
+            DisabledTiming::Terminal(Terminal::Port(net)) => {
+                self.check_objects(&PathObjects::Ports(vec![*net]))?
+            }
+            DisabledTiming::Terminal(pin) => self.check_objects(&PathObjects::Pins(vec![*pin]))?,
+        }
+        if !self.disabled.contains(&disable) {
+            self.disabled.push(disable);
+        }
         Ok(())
     }
 

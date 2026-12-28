@@ -6,7 +6,7 @@
 use super::flop::{at_rail, control_pins, named_pin, resets, state_outputs, ResetPin};
 use super::{
     flop, identifier, other, ramp_lead, Assertion, Capture, Corner, Error, Measurement, Outcome,
-    Reset, Rest, Simulator, Stimulus,
+    Reset, Rest, Simulator, Stimulus, Toggle, Toggled,
 };
 use chronos::liberty::{Cell, Direction};
 use chronos::sta::Transition::{self, Fall, Rise};
@@ -202,6 +202,7 @@ impl<'a> Ngspice<'a> {
         cell: &Cell,
         corner: Corner,
         r: &Rest<'_>,
+        toggle: Option<&Toggle<'_>>,
         prefix: &str,
     ) -> Result<String, Error> {
         let volts = corner.voltage;
@@ -250,10 +251,31 @@ impl<'a> Ngspice<'a> {
         } else {
             returned + r.clock_ramp_ps / 2.0
         };
-        let until = last + self.settle_ps + self.rest_ps;
+        let rested = last + self.settle_ps + self.rest_ps;
         let mut step = self.step_ps.min(r.clock_ramp_ps / 100.0);
         if steps {
             step = step.min(r.data_ramp_ps / 100.0);
+        }
+        // A toggle follows the resting state: the start and end of each of
+        // its two ramps.
+        let mut until = rested;
+        let mut ramps = [(0.0, 0.0); 2];
+        if let Some(toggle) = toggle {
+            for (window, ramp_ps) in ramps.iter_mut().zip(toggle.ramps_ps) {
+                *window = (until, until + ramp_ps);
+                until += ramp_ps + toggle.settle_ps + self.settle_ps;
+                step = step.min(ramp_ps / 100.0);
+            }
+        }
+        // The source of the toggled pin leaves `from` and returns to it.
+        let toggled = |points: &mut Vec<(f64, f64)>, from: f64| {
+            let to = volts - from;
+            for ((start, end), (from, to)) in ramps.into_iter().zip([(from, to), (to, from)]) {
+                points.extend([(start, from), (end, to)]);
+            }
+        };
+        if toggle.is_some_and(|toggle| toggle.pin == r.data) {
+            toggled(&mut transitions, data_to);
         }
         let supply = format!("{prefix}supply");
         let clock = format!("{prefix}ck");
@@ -262,6 +284,10 @@ impl<'a> Ngspice<'a> {
             "chronos resting-state characterization\n{}\n.temp {}\nV{prefix}dd {supply} 0 {volts}\n",
             self.source, corner.temperature
         );
+        // The charge of one edge is a few femtocoulombs.
+        if toggle.is_some() {
+            deck.push_str(".options reltol=1e-5\n");
+        }
         writeln!(
             deck,
             "V{clock} {clock} 0 PWL({})\nV{data} {data} 0 PWL({})",
@@ -275,8 +301,15 @@ impl<'a> Ngspice<'a> {
             .enumerate()
             .map(|(index, &(name, high))| (name, reset_node(prefix, index), high))
             .collect();
-        for (_, node, high) in &resets {
-            writeln!(deck, "V{node} {node} 0 {}", level(*high)).unwrap();
+        for (name, node, high) in &resets {
+            let waveform = if toggle.is_some_and(|toggle| toggle.pin == *name) {
+                let mut points = vec![(0.0, level(*high))];
+                toggled(&mut points, level(*high));
+                format!("PWL({})", pwl(node, &points)?)
+            } else {
+                level(*high).to_string()
+            };
+            writeln!(deck, "V{node} {node} 0 {waveform}").unwrap();
         }
         let nodes: Vec<_> = resets
             .iter()
@@ -300,6 +333,35 @@ impl<'a> Ngspice<'a> {
             }
         }
         writeln!(deck, " {supply} 0 {}", cell.name).unwrap();
+        if let Some(toggle) = toggle {
+            for (i, node) in outputs.iter().enumerate() {
+                if toggle.load_ff > 0.0 {
+                    writeln!(deck, "C{prefix}load{i} {node} 0 {}f", toggle.load_ff).unwrap();
+                }
+                // The level before the first edge and after each of the
+                // two, and the excursion from the first edge on.
+                let [(first, _), (second, _)] = ramps;
+                let last = until - step;
+                writeln!(
+                    deck,
+                    ".meas tran before{i} FIND v({node}) AT={first}p\n\
+                     .meas tran between{i} FIND v({node}) AT={second}p\n\
+                     .meas tran after{i} FIND v({node}) AT={last}p\n\
+                     .meas tran min{i} MIN v({node}) FROM={first}p TO={until}p\n\
+                     .meas tran max{i} MAX v({node}) FROM={first}p TO={until}p"
+                )
+                .unwrap();
+            }
+            let [(first, _), (second, _)] = ramps;
+            writeln!(
+                deck,
+                ".meas tran e_out INTEG i(V{prefix}dd) FROM={first}p TO={second}p\n\
+                 .meas tran e_back INTEG i(V{prefix}dd) FROM={second}p TO={until}p\n\
+                 .tran {step}p {until}p 0 {step}p"
+            )
+            .unwrap();
+            return Ok(deck);
+        }
         let window = format!("FROM={}p TO={until}p", until - self.rest_ps / 2.0);
         for (i, node) in outputs.iter().enumerate() {
             writeln!(deck, ".meas tran min{i} MIN v({node}) {window}").unwrap();
@@ -1087,124 +1149,9 @@ impl Simulator for Ngspice<'_> {
         let Some(first) = states.first() else {
             return Ok(Vec::new());
         };
-        // A flip-flop, or a latch with the enable as the clock of its
-        // resting decks and its opening edge as the active one.
-        let (group, variable1, variable2, clear, preset, var1, var2) = match cell.ff.as_ref() {
-            Some(ff) => (
-                "ff",
-                &ff.variable1,
-                &ff.variable2,
-                &ff.clear,
-                &ff.preset,
-                ff.clear_preset_var1,
-                ff.clear_preset_var2,
-            ),
-            None => match cell.latches.as_slice() {
-                [latch] => (
-                    "latch",
-                    &latch.variable1,
-                    &latch.variable2,
-                    &latch.clear,
-                    &latch.preset,
-                    latch.clear_preset_var1,
-                    latch.clear_preset_var2,
-                ),
-                _ => {
-                    return Err(Error::Invalid(format!(
-                        "{}: expected a flip-flop or a latch for resting leakage",
-                        cell.name
-                    )))
-                }
-            },
-        };
-        let pins = cell
-            .pins
-            .iter()
-            .filter(|pin| pin.direction == Direction::Output);
-        let resets = resets(cell, clear.as_ref(), preset.as_ref(), var1, var2)?;
-        let outputs = state_outputs(cell, group, variable1, variable2, resets.both, pins)?;
-        if outputs.is_empty() {
-            return Err(Error::Invalid(format!(
-                "{}: no output shows the stored bit",
-                cell.name
-            )));
-        }
-        // The edge that opens a latch, whose open rest stores its data.
-        // A cell with a flip-flop group takes the flip-flop's rests.
-        let opening = cell
-            .latches
-            .first()
-            .filter(|_| cell.ff.is_none())
-            .map(|latch| {
-                latch
-                    .enable
-                    .as_ref()
-                    .and_then(named_pin)
-                    .map(|(_, inverted)| !inverted)
-                    .ok_or_else(|| {
-                        Error::Invalid(format!(
-                            "{}: expected enable to name one enable pin",
-                            cell.name
-                        ))
-                    })
-            })
-            .transpose()?;
-        // The level each output must show in a resting state: the stored
-        // bit, or, with every asynchronous pin asserted, the level the
-        // group states for both together.
-        let controls = Controls::new(cell)?;
-        let requests: Vec<_> = states
-            .iter()
-            .map(|r| {
-                controls.check_rest(r)?;
-                let both = resets
-                    .both
-                    .filter(|_| controls.pins.iter().all(|pin| r.resets.contains(pin)));
-                if let Some((forced, _)) = both.filter(|&(first, _)| first != r.state_high) {
-                    return Err(Error::Invalid(format!(
-                        "{}: asserted clear and preset force {} to {forced}, requested {}",
-                        cell.name, variable1, r.state_high
-                    )));
-                }
-                // An asserted pin holds a latch at its reset state at either
-                // enable level: a pin alone forces the bit to its reset
-                // state, and both to the level the group states for the
-                // first variable. An open latch with no pin asserted stores
-                // its data.
-                if let Some(rises) = opening {
-                    let asserted: Vec<&ResetPin<'_>> = resets
-                        .iter()
-                        .filter(|reset| {
-                            r.resets
-                                .iter()
-                                .any(|&(pin, high)| pin == reset.pin && high == reset.active_high)
-                        })
-                        .collect();
-                    let forced = match asserted.as_slice() {
-                        [] => None,
-                        [one] => Some(one.state_high),
-                        _ => resets.both.map(|(first, _)| first),
-                    };
-                    if asserted.is_empty() && r.clock_high == rises && r.data_high != r.state_high {
-                        return Err(Error::Invalid(format!(
-                            "{}: an open latch stores its data, requested {} {} with D {}",
-                            cell.name, variable1, r.state_high, r.data_high
-                        )));
-                    }
-                    if forced.is_some_and(|forced| forced != r.state_high) {
-                        let pins: Vec<&str> = asserted.iter().map(|reset| reset.pin).collect();
-                        return Err(Error::Invalid(format!(
-                            "{}: {} asserted holds the latch state at {}",
-                            cell.name,
-                            pins.join(" and "),
-                            forced.expect("a forced state")
-                        )));
-                    }
-                }
-                Ok((r, both.is_some()))
-            })
-            .collect::<Result<_, Error>>()?;
-        let prefix = self.testbench_prefix(self.resting_body(cell, corner, first, "probe_")?)?;
+        let requests = resting_requests(cell, states.iter())?;
+        let prefix =
+            self.testbench_prefix(self.resting_body(cell, corner, first, None, "probe_")?)?;
         // A delayed internal clock can still be open when D changes. On a
         // failed measurement, allow one extra rest interval between ramps
         // and before sampling, then require the same rail checks again.
@@ -1214,19 +1161,9 @@ impl Simulator for Ngspice<'_> {
         };
         requests
             .into_iter()
-            .map(|(r, both_asserted)| {
-                let expected: Vec<_> = outputs
-                    .iter()
-                    .map(|output| {
-                        let high = match output.both_high {
-                            Some(high) if both_asserted => high,
-                            _ => r.state_high != output.inverting,
-                        };
-                        (output.pin, high)
-                    })
-                    .collect();
+            .map(|(r, expected)| {
                 let measure = |backend: &Self| {
-                    let log = execute(backend.resting_body(cell, corner, r, &prefix)?)?;
+                    let log = execute(backend.resting_body(cell, corner, r, None, &prefix)?)?;
                     resting_current(&log, &cell.name, &expected, r, corner.voltage)
                 };
                 match measure(self) {
@@ -1236,6 +1173,216 @@ impl Simulator for Ngspice<'_> {
             })
             .collect()
     }
+
+    fn toggle(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        toggles: &[Toggle<'_>],
+    ) -> Result<Vec<Toggled>, Error> {
+        identifier(&cell.name)?;
+        self.check()?;
+        let Some(first) = toggles.first() else {
+            return Ok(Vec::new());
+        };
+        if cell.ff.is_none() {
+            return Err(Error::Invalid(format!(
+                "{}: expected a flip-flop for input toggles",
+                cell.name
+            )));
+        }
+        let requests = resting_requests(cell, toggles.iter().map(|toggle| &toggle.from))?;
+        for toggle in toggles {
+            let r = &toggle.from;
+            if toggle.pin != r.data && !r.resets.iter().any(|&(pin, _)| pin == toggle.pin) {
+                return Err(Error::Invalid(format!(
+                    "{}: {} is neither the data nor an asynchronous pin of the state",
+                    cell.name, toggle.pin
+                )));
+            }
+            if !toggle
+                .ramps_ps
+                .iter()
+                .chain([&toggle.settle_ps])
+                .all(|ps| ps.is_finite() && *ps > 0.0)
+                || !toggle.load_ff.is_finite()
+                || toggle.load_ff < 0.0
+            {
+                return Err(Error::Invalid(format!("{}: {toggle:?}", cell.name)));
+            }
+        }
+        let prefix = self.testbench_prefix(self.resting_body(
+            cell,
+            corner,
+            &first.from,
+            Some(first),
+            "probe_",
+        )?)?;
+        // As for a resting state, allow a delayed internal clock one extra
+        // rest interval before giving up.
+        let longer = Self {
+            settle_ps: self.settle_ps + self.rest_ps,
+            ..*self
+        };
+        toggles
+            .iter()
+            .zip(requests)
+            .map(|(toggle, (r, expected))| {
+                let measure = |backend: &Self| {
+                    let log =
+                        execute(backend.resting_body(cell, corner, r, Some(toggle), &prefix)?)?;
+                    toggled_charges(&log, &cell.name, &expected, toggle, corner.voltage).map(
+                        |supply_fc| Toggled {
+                            supply_fc,
+                            // Each window runs from the start of its ramp.
+                            rest_ps: [toggle.settle_ps + backend.settle_ps; 2],
+                        },
+                    )
+                };
+                match measure(self) {
+                    Err(Error::Measurement(_)) => measure(&longer),
+                    result => result,
+                }
+            })
+            .collect()
+    }
+}
+
+/// A resting state with the level each output must show in it.
+type Expected<'r, 'c, 'p> = (&'r Rest<'p>, Vec<(&'c str, bool)>);
+
+/// Check each resting state of a flip-flop or latch and find the level each output
+/// must show in it.
+fn resting_requests<'r, 'c, 'p: 'r>(
+    cell: &'c Cell,
+    states: impl Iterator<Item = &'r Rest<'p>>,
+) -> Result<Vec<Expected<'r, 'c, 'p>>, Error> {
+    // A flip-flop, or a latch with the enable as the clock of its
+    // resting decks and its opening edge as the active one.
+    let (group, variable1, variable2, clear, preset, var1, var2) = match cell.ff.as_ref() {
+        Some(ff) => (
+            "ff",
+            &ff.variable1,
+            &ff.variable2,
+            &ff.clear,
+            &ff.preset,
+            ff.clear_preset_var1,
+            ff.clear_preset_var2,
+        ),
+        None => match cell.latches.as_slice() {
+            [latch] => (
+                "latch",
+                &latch.variable1,
+                &latch.variable2,
+                &latch.clear,
+                &latch.preset,
+                latch.clear_preset_var1,
+                latch.clear_preset_var2,
+            ),
+            _ => {
+                return Err(Error::Invalid(format!(
+                    "{}: expected a flip-flop or a latch for resting leakage",
+                    cell.name
+                )))
+            }
+        },
+    };
+    let pins = cell
+        .pins
+        .iter()
+        .filter(|pin| pin.direction == Direction::Output);
+    let resets = resets(cell, clear.as_ref(), preset.as_ref(), var1, var2)?;
+    let outputs = state_outputs(cell, group, variable1, variable2, resets.both, pins)?;
+    if outputs.is_empty() {
+        return Err(Error::Invalid(format!(
+            "{}: no output shows the stored bit",
+            cell.name
+        )));
+    }
+    // The edge that opens a latch, whose open rest stores its data.
+    // A cell with a flip-flop group takes the flip-flop's rests.
+    let opening = cell
+        .latches
+        .first()
+        .filter(|_| cell.ff.is_none())
+        .map(|latch| {
+            latch
+                .enable
+                .as_ref()
+                .and_then(named_pin)
+                .map(|(_, inverted)| !inverted)
+                .ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "{}: expected enable to name one enable pin",
+                        cell.name
+                    ))
+                })
+        })
+        .transpose()?;
+    // The level each output must show in a resting state: the stored
+    // bit, or, with every asynchronous pin asserted, the level the
+    // group states for both together.
+    let controls = Controls::new(cell)?;
+    states
+        .map(|r| {
+            controls.check_rest(r)?;
+            let both = resets
+                .both
+                .filter(|_| controls.pins.iter().all(|pin| r.resets.contains(pin)));
+            if let Some((forced, _)) = both.filter(|&(first, _)| first != r.state_high) {
+                return Err(Error::Invalid(format!(
+                    "{}: asserted clear and preset force {} to {forced}, requested {}",
+                    cell.name, variable1, r.state_high
+                )));
+            }
+            // An asserted pin holds a latch at its reset state at either
+            // enable level: a pin alone forces the bit to its reset
+            // state, and both to the level the group states for the
+            // first variable. An open latch with no pin asserted stores
+            // its data.
+            if let Some(rises) = opening {
+                let asserted: Vec<&ResetPin<'_>> = resets
+                    .iter()
+                    .filter(|reset| {
+                        r.resets
+                            .iter()
+                            .any(|&(pin, high)| pin == reset.pin && high == reset.active_high)
+                    })
+                    .collect();
+                let forced = match asserted.as_slice() {
+                    [] => None,
+                    [one] => Some(one.state_high),
+                    _ => resets.both.map(|(first, _)| first),
+                };
+                if asserted.is_empty() && r.clock_high == rises && r.data_high != r.state_high {
+                    return Err(Error::Invalid(format!(
+                        "{}: an open latch stores its data, requested {} {} with D {}",
+                        cell.name, variable1, r.state_high, r.data_high
+                    )));
+                }
+                if forced.is_some_and(|forced| forced != r.state_high) {
+                    let pins: Vec<&str> = asserted.iter().map(|reset| reset.pin).collect();
+                    return Err(Error::Invalid(format!(
+                        "{}: {} asserted holds the latch state at {}",
+                        cell.name,
+                        pins.join(" and "),
+                        forced.expect("a forced state")
+                    )));
+                }
+            }
+            let expected = outputs
+                .iter()
+                .map(|output| {
+                    let high = match output.both_high {
+                        Some(high) if both.is_some() => high,
+                        _ => r.state_high != output.inverting,
+                    };
+                    (output.pin, high)
+                })
+                .collect();
+            Ok((r, expected))
+        })
+        .collect()
 }
 
 // Check the state over the same window as the supply measurement: each
@@ -1266,6 +1413,42 @@ fn resting_current(
     }
     // The supply current is negative while the source delivers.
     Ok(-read("resting")?)
+}
+
+// The supply charges of a toggle, in fC. Each output must show its level
+// before the first edge and after each edge, and stay on that side of half
+// the supply in between, or the edge did not hold it.
+fn toggled_charges(
+    log: &str,
+    cell: &str,
+    outputs: &[(&str, bool)],
+    toggle: &Toggle<'_>,
+    voltage: f64,
+) -> Result<[f64; 2], Error> {
+    let read = |key: &str| {
+        measurement(log, key).ok_or_else(|| {
+            Error::Measurement(format!("{cell} {toggle:?}: missing or invalid {key}"))
+        })
+    };
+    for (i, &(pin, high)) in outputs.iter().enumerate() {
+        let edge = if high { Rise } else { Fall };
+        for key in ["before", "between", "after"] {
+            let reading = read(&format!("{key}{i}"))?;
+            if !at_rail(reading, edge, voltage) {
+                return Err(Error::Measurement(format!(
+                    "{cell}/{pin} {toggle:?}: the output did not hold, {reading} V {key} the edges"
+                )));
+            }
+        }
+        let worst = read(&format!("{}{i}", if high { "min" } else { "max" }))?;
+        if (worst > voltage / 2.0) != high {
+            return Err(Error::Measurement(format!(
+                "{cell}/{pin} {toggle:?}: the output did not hold, it reached {worst} V"
+            )));
+        }
+    }
+    // The supply current is negative while the source delivers.
+    Ok([-read("e_out")? * 1e15, -read("e_back")? * 1e15])
 }
 
 fn execute(mut deck: String) -> Result<String, Error> {

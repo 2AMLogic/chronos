@@ -44,6 +44,83 @@ fn parasitics(nets: &str) -> Spef {
     spef::parse(&format!("{HEADER}{nets}")).unwrap()
 }
 
+#[test]
+fn a_disabled_driver_still_supplies_the_extracted_slew_to_its_receiver() {
+    let mut library = stdcells();
+    let nand = library
+        .cells
+        .iter_mut()
+        .find(|cell| cell.name == "NAND2")
+        .unwrap();
+    let input = nand.pins.iter_mut().find(|pin| pin.name == "A").unwrap();
+    input.rise_capacitance = Some(3.0);
+    input.fall_capacitance = Some(1.0);
+    let netlist = design(
+        "module top(input d, input x, output y);
+         wire n, m; BUF u(.A(d), .Z(n)); NAND2 g(.A(n), .B(x), .ZN(m));
+         BUF outbuf(.A(m), .Z(y)); endmodule",
+        &library,
+    );
+    let spef = parasitics(
+        "*D_NET n 2\n*CONN\n*I u:Z O\n*I g:A I\n*CAP\n1 g:A 2\n*RES\n1 u:Z g:A 25\n*END\n",
+    );
+    let timed = |wire_model, commands: &str| {
+        let sdc = format!(
+            "create_clock -name v -period 45
+             set_input_delay 1 -clock v [get_ports x]
+             set_input_transition 1 [get_ports x]
+             set_output_delay 1 -clock v [get_ports y]
+             {commands}"
+        );
+        let constraints =
+            TimingConstraints::try_from(&sdc::parse(&sdc, &netlist, &library).unwrap()).unwrap();
+        let options = AnalysisOptions {
+            wire_model,
+            ..Default::default()
+        };
+        analyze_with_options(&netlist, &constraints, Some(&spef), &options).unwrap()
+    };
+    for model in [
+        WireModel::TwoMoment,
+        WireModel::TwoMomentRamp,
+        WireModel::EffectiveCapacitanceRampWire,
+    ] {
+        let control = timed(model, "");
+        let disable = "set_disable_timing [get_pins u/Z]";
+        let cut = timed(model, disable);
+        let slew =
+            |result: &TimingResult, pin| result.slews.iter().find(|s| s.pin == pin).unwrap().slew;
+        assert!(slew(&control, "g/A") > slew(&control, "u/Z"));
+        let setup = path(&control, "y", Analysis::Max);
+        assert_eq!(setup.startpoint, "x");
+        if model == WireModel::TwoMoment {
+            assert!(setup.slack < 0.0, "{setup:?}");
+            // Even when the driver has the latest timed arrival, only its
+            // electrical transition may cross the disabled net edge.
+            let delay = "set_input_delay 200 -clock v [get_ports d]
+                         set_input_transition 0 [get_ports d]";
+            let active = timed(model, delay);
+            assert_eq!(path(&active, "y", Analysis::Max).startpoint, "d");
+            let wire = &active.annotations.wires[0];
+            // The 25 kilohm line sees 5 fF rising and 3 fF falling at g/A.
+            near(wire.rise.max.unwrap(), 125.0 * 2.0_f64.ln());
+            near(wire.fall.max.unwrap(), 75.0 * 2.0_f64.ln());
+            // The rise sets the worst 10–90 % slew, including across the cut edge.
+            near(
+                slew(&cut, "g/A"),
+                slew(&cut, "u/Z").hypot(125.0 * 9.0_f64.ln()),
+            );
+            assert_eq!(
+                timed(model, &format!("{delay}\n{disable}")).paths,
+                cut.paths
+            );
+        }
+        near(slew(&cut, "g/A"), slew(&control, "g/A"));
+        assert_eq!(cut.paths, control.paths);
+        assert!(cut.annotations.wires.is_empty());
+    }
+}
+
 /// Two inverters in a row: `a -> u1 -> n -> u2 -> b`.
 const CHAIN: &str = "module top (a, b);\n  input a;\n  output b;\n  wire n;\n  INV u1 (.A(a), .ZN(n));\n  INV u2 (.A(n), .ZN(b));\nendmodule\n";
 
@@ -86,6 +163,7 @@ fn combinational(inputs: &[&str], outputs: &[&str]) -> TimingConstraints {
             .collect(),
         wire_caps: BTreeMap::new(),
         exceptions: Vec::new(),
+        disabled: Vec::new(),
     }
 }
 
@@ -279,6 +357,7 @@ fn sequential(propagation: ClockPropagation) -> TimingConstraints {
         .into(),
         wire_caps: BTreeMap::new(),
         exceptions: Vec::new(),
+        disabled: Vec::new(),
     }
 }
 

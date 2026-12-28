@@ -9,12 +9,14 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
-use crate::graph::{EdgeKind, TimingGraph};
+use crate::graph::TimingGraph;
 use crate::netlist::{bit_name, NetId, Netlist, Terminal};
 use crate::spef::names::unescaped;
 use crate::spef::{
     Connection, ConnectionKind, Header, NameDelimiters, PiModel, Spef, TreeDelay, TreeError,
 };
+
+use super::{Transition, EDGES_BY_INDEX};
 
 /// How the wire of a net bit with extracted parasitics acts on an edge that
 /// crosses it.
@@ -96,18 +98,17 @@ pub(super) struct Annotation {
     /// of each wire. Each annotated wire counts its `*CAP` records once,
     /// with coupling capacitances counted at their full value.
     pub caps: Vec<Option<f64>>,
-    /// The wire along each edge of the graph that is an annotated net bit,
-    /// from its driver to the load the edge ends at; `None` along every
-    /// other edge.
-    pub wires: Vec<Option<Wire>>,
+    /// The wire response for each transition at each annotated receiver vertex,
+    /// even when its net edge is disabled.
+    pub wire_to: Vec<[Option<Wire>; 2]>,
     /// Under [`WireModel::EffectiveCapacitance`],
     /// [`WireModel::EffectiveCapacitanceRamp`] and
     /// [`WireModel::EffectiveCapacitanceRampWire`], the pi model of the
     /// admittance each annotated net bit with a driver presents at the
-    /// driver's node, the capacitance of every load terminal included, by
-    /// [`NetId`]; empty under the other models and when no block has a
-    /// driver.
-    pub pi: Vec<Option<PiModel>>,
+    /// driver's node, including the capacitance of every load terminal, by
+    /// transition and [`NetId`]. Empty under the other models and when no
+    /// block has a driver.
+    pub pi: [Vec<Option<PiModel>>; 2],
 }
 
 /// Matches the blocks of `spef` to the net bits of `netlist`, whose timing
@@ -116,8 +117,8 @@ pub(super) struct Annotation {
 /// `wire` holds the explicit capacitance in fF of each wire at its first
 /// net bit. [`Annotation::caps`] adds the extracted totals in the same slots
 /// and leaves other wires' loads as they were. `terminal_cap` gives each load
-/// terminal's capacitance in fF: that of a pin or the pin load of an output
-/// port. The tree of a block is rooted at the driver
+/// terminal's capacitance in fF for the current transition: that of a pin
+/// or the pin load of an output port. The tree of a block is rooted at the driver
 /// of its net bit, with the capacitance of every load terminal added at
 /// its node. A block is refused when one of those capacitances is negative
 /// or not finite.
@@ -138,7 +139,7 @@ pub(super) fn annotate(
     graph: &TimingGraph<'_>,
     spef: &Spef,
     wire: Vec<Option<f64>>,
-    terminal_cap: impl Fn(Terminal) -> f64,
+    terminal_cap: impl Fn(Terminal, Transition) -> f64,
     model: WireModel,
 ) -> Result<Annotation, AnnotationError> {
     let names = Names::of(netlist, &spef.header);
@@ -150,8 +151,8 @@ pub(super) fn annotate(
         .collect();
     let mut annotation = Annotation {
         caps: wire,
-        wires: vec![None; graph.edges.len()],
-        pi: Vec::new(),
+        wire_to: vec![[None; 2]; graph.vertices.len()],
+        pi: Default::default(),
     };
     let mut annotated = HashSet::new();
     for block in &spef.nets {
@@ -172,9 +173,13 @@ pub(super) fn annotate(
         if annotation.caps[head.0].is_some() {
             return Err(AnnotationError::WireLoad { net: net() });
         }
-        // Each load of the wire, with the net bit it is tied to.
-        let loads: Vec<_> = netlist.wire_loads(id).collect();
-        let load_set: HashSet<Terminal> = loads.iter().map(|&(_, load)| load).collect();
+        // Count each terminal once across the aliases of the wire.
+        let mut load_set = HashSet::new();
+        let loads: Vec<_> = netlist
+            .wire_loads(id)
+            .map(|(_, load)| load)
+            .filter(|load| load_set.insert(*load))
+            .collect();
 
         // The node of each terminal of the net bit, as the block names it.
         let mut nodes: HashMap<Terminal, &str> = HashMap::new();
@@ -209,58 +214,53 @@ pub(super) fn annotate(
                     pin: netlist.name(terminal),
                 })
         };
-        // A terminal the netlist lists twice among the loads charges the
-        // net bit once, as it does in the lumped load.
-        let mut pin_caps = Vec::with_capacity(loads.len());
-        let mut counted = HashSet::new();
-        for &(_, load) in &loads {
-            let at = node(load)?;
-            if counted.insert(load) {
-                pin_caps.push((at, terminal_cap(load)));
-            }
-        }
+        let receivers = loads
+            .into_iter()
+            .map(|load| Ok((load, node(load)?, vertices.get(&load).copied())))
+            .collect::<Result<Vec<_>, AnnotationError>>()?;
         annotation.caps[head.0] = Some(block.total_cap_ff());
 
         let driver = bit.driver.map(node).transpose()?;
         let not_a_tree = |error| AnnotationError::NotATree { net: net(), error };
-        let (wires, pi): (BTreeMap<_, Wire>, _) = match model {
-            WireModel::Elmore
-            | WireModel::EffectiveCapacitance
-            | WireModel::EffectiveCapacitanceRamp => block
-                .elmore_delays(
+        let mut pin_caps = Vec::with_capacity(receivers.len());
+        for to in EDGES_BY_INDEX {
+            pin_caps.clear();
+            pin_caps.extend(
+                receivers
+                    .iter()
+                    .map(|&(load, node, _)| (node, terminal_cap(load, to))),
+            );
+            let (wires, pi): (BTreeMap<_, Wire>, _) = match model {
+                WireModel::Elmore
+                | WireModel::EffectiveCapacitance
+                | WireModel::EffectiveCapacitanceRamp => block.elmore_delays(
                     driver,
                     &pin_caps,
                     names.delimiters,
                     model != WireModel::Elmore,
                     Wire::Elmore,
-                )
-                .map_err(not_a_tree)?,
-            WireModel::TwoMoment => block
-                .two_moment_delays(driver, &pin_caps, names.delimiters, false, Wire::Step)
-                .map_err(not_a_tree)?,
-            WireModel::TwoMomentRamp => block
-                .two_moment_delays(driver, &pin_caps, names.delimiters, false, Wire::Ramp)
-                .map_err(not_a_tree)?,
-            WireModel::EffectiveCapacitanceRampWire => block
-                .two_moment_delays(driver, &pin_caps, names.delimiters, true, Wire::Ramp)
-                .map_err(not_a_tree)?,
-        };
-        if let Some(pi) = pi {
-            if annotation.pi.is_empty() {
-                annotation.pi.resize(netlist.nets.len(), None);
+                ),
+                WireModel::TwoMoment => {
+                    block.two_moment_delays(driver, &pin_caps, names.delimiters, false, Wire::Step)
+                }
+                WireModel::TwoMomentRamp => {
+                    block.two_moment_delays(driver, &pin_caps, names.delimiters, false, Wire::Ramp)
+                }
+                WireModel::EffectiveCapacitanceRampWire => {
+                    block.two_moment_delays(driver, &pin_caps, names.delimiters, true, Wire::Ramp)
+                }
             }
-            for alias in aliases {
-                annotation.pi[alias.0] = Some(pi);
+            .map_err(not_a_tree)?;
+            if let Some(pi) = pi {
+                let models = &mut annotation.pi[to.index()];
+                models.resize(netlist.nets.len(), None);
+                for alias in aliases {
+                    models[alias.0] = Some(pi);
+                }
             }
-        }
-        for &(alias, load) in &loads {
-            let (Some(&wire), Some(&vertex)) = (wires.get(node(load)?), vertices.get(&load)) else {
-                // An undriven net or the driver itself (an `inout` load).
-                continue;
-            };
-            for &edge in &graph.vertices[vertex].fanin {
-                if graph.edges[edge.0].kind == EdgeKind::Net(alias) {
-                    annotation.wires[edge.0] = Some(wire);
+            for &(_, node, vertex) in &receivers {
+                if let (Some(&wire), Some(vertex)) = (wires.get(node), vertex) {
+                    annotation.wire_to[vertex][to.index()] = Some(wire);
                 }
             }
         }

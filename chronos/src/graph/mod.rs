@@ -60,10 +60,16 @@
 //! holds, so the data pin launches through the data-to-output arc when the
 //! enable rises for `enable : "E"`, and when it falls for `enable : "E'"`.
 //!
+//! Arcs that the constraints disable ([`DisabledTiming`], `set_disable_timing`
+//! in SDC) are left out before the graph is levelized ([`build_without`]), so
+//! a cycle that such an arc closes is no loop. A vertex whose transition
+//! still reaches the loads of a disabled pin is levelized before them where
+//! that closes no cycle.
+//!
 //! Nothing here panics on input. A netlist that cannot give a graph is a
 //! [`GraphError`].
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 
 use crate::liberty::{Direction, Expr, TimingArc, TimingSense, TimingType};
@@ -204,7 +210,50 @@ pub fn build_with<'lib>(
     netlist: &Netlist<'lib>,
     options: &GraphOptions,
 ) -> Result<TimingGraph<'lib>, GraphError> {
-    Builder::new(netlist, *options).run()
+    build_without(netlist, options, &[])
+}
+
+/// [`build_with`], leaving out what `disabled` names: each edge and each
+/// check that one of its entries selects, as [`DisabledTiming`] states. An
+/// entry that selects nothing in `netlist` leaves the graph as it is.
+///
+/// # Errors
+///
+/// Returns the errors of [`build_with`]. A cycle through an edge that is left
+/// out is no [`GraphError::Loop`].
+pub fn build_without<'lib>(
+    netlist: &Netlist<'lib>,
+    options: &GraphOptions,
+    disabled: &[DisabledTiming],
+) -> Result<TimingGraph<'lib>, GraphError> {
+    Builder::new(netlist, *options, disabled).run()
+}
+
+/// Timing that a graph leaves out, as `set_disable_timing` selects it. The
+/// objects are named by their place in the netlist.
+///
+/// Only the timing is left out: a pin still loads the net it is on.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum DisabledTiming {
+    /// Every delay arc of an instance, by its index in
+    /// [`Netlist::instances`]. Its timing checks stay.
+    Instance(usize),
+    /// Every delay arc and every timing check of one instance from its cell's
+    /// pin `from` to its pin `to`. The arc of a check leads from the related
+    /// pin, the clock, to the checked pin.
+    Arc {
+        /// The instance, by its index in [`Netlist::instances`].
+        instance: usize,
+        /// The related pin of the arc.
+        from: String,
+        /// The pin the arc sits on.
+        to: String,
+    },
+    /// Everything that leaves a port bit or an instance pin: the net edges it
+    /// drives, the delay arcs it is the related pin of and the checks that
+    /// are timed against it. What leads to it stays, so a checked data pin
+    /// keeps its check and an output port its path, as in OpenSTA 3.1.0.
+    Terminal(Terminal),
 }
 
 /// A vertex of a [`TimingGraph`]: its index among its `vertices`.
@@ -228,6 +277,9 @@ pub struct TimingGraph<'lib> {
     /// Every vertex once, by level and, within a level, by index. Every edge
     /// leads from an earlier vertex to a later one.
     pub order: Vec<VertexId>,
+    /// The edges that [`DisabledTiming`] left out: what tells a clock that
+    /// was cut off on purpose from one that never reached a pin.
+    pub(crate) removed: Vec<Edge<'lib>>,
 }
 
 impl TimingGraph<'_> {
@@ -243,11 +295,15 @@ impl TimingGraph<'_> {
     /// out, since the analysis iterates over those; a cycle that remains is
     /// combinational and is returned.
     fn levelize(&mut self) -> Option<Vec<VertexId>> {
-        if let Some(cycle) = self.place(false) {
-            if !self.edges.iter().any(|edge| self.latch_arc(edge).is_some()) {
+        // A disabled pin is placed before the loads its transition reaches,
+        // unless that would close the cycle that disabling it cut.
+        if let Some(cycle) = self.order_vertices() {
+            // A cycle with only timing predecessors survives every slew cut.
+            if !cycle.iter().any(|v| self.vertices[v.0].slew_from.is_some()) {
                 return Some(cycle);
             }
-            if let Some(cycle) = self.place(true) {
+            self.drop_cyclic_slews();
+            if let Some(cycle) = self.order_vertices() {
                 return Some(cycle);
             }
         }
@@ -266,18 +322,82 @@ impl TimingGraph<'_> {
         None
     }
 
+    /// Forgets each [`Vertex::slew_from`] that would close a cycle: one whose
+    /// driver the load already leads to, along the edges other than the
+    /// data-to-output arcs of latches and the transitions kept so far. Every
+    /// other load still receives the transition of its disabled driver.
+    fn drop_cyclic_slews(&mut self) {
+        let mut kept = vec![Vec::new(); self.vertices.len()];
+        for v in 0..self.vertices.len() {
+            let Some(from) = self.vertices[v].slew_from else {
+                continue;
+            };
+            let mut seen = vec![false; self.vertices.len()];
+            let mut pending = vec![VertexId(v)];
+            let mut cyclic = false;
+            while let Some(at) = pending.pop() {
+                if at == from {
+                    cyclic = true;
+                    break;
+                }
+                if std::mem::replace(&mut seen[at.0], true) {
+                    continue;
+                }
+                let fanout = self.vertices[at.0]
+                    .fanout
+                    .iter()
+                    .map(|&e| &self.edges[e.0])
+                    .filter(|edge| self.latch_arc(edge).is_none())
+                    .map(|edge| edge.to);
+                pending.extend(fanout.chain(kept[at.0].iter().copied()));
+            }
+            if cyclic {
+                self.vertices[v].slew_from = None;
+            } else {
+                kept[from.0].push(VertexId(v));
+            }
+        }
+    }
+
+    /// Places the vertices, leaving the latch arcs out if a cycle needs it.
+    fn order_vertices(&mut self) -> Option<Vec<VertexId>> {
+        let cycle = self.place(false)?;
+        if !self.edges.iter().any(|edge| self.latch_arc(edge).is_some()) {
+            return Some(cycle);
+        }
+        self.place(true)
+    }
+
+    /// All predecessors counted for levelization, including a disabled pin
+    /// whose electrical transition the receiver still needs.
+    fn predecessors(
+        &self,
+        v: VertexId,
+        skip_latch_arcs: bool,
+    ) -> impl Iterator<Item = VertexId> + '_ {
+        let vertex = &self.vertices[v.0];
+        vertex
+            .fanin
+            .iter()
+            .map(|&e| &self.edges[e.0])
+            .filter(move |edge| !(skip_latch_arcs && self.latch_arc(edge).is_some()))
+            .map(|edge| edge.from)
+            .chain(vertex.slew_from)
+    }
+
     /// Kahn's algorithm over the fan-in edges, leaving the data-to-output
     /// arcs of latches out when `skip_latch_arcs`. Returns the vertices of a
     /// cycle where any stay unplaced.
     fn place(&mut self, skip_latch_arcs: bool) -> Option<Vec<VertexId>> {
+        // The loads that wait for the transition of a disabled pin.
+        let mut waiting = vec![Vec::new(); self.vertices.len()];
+        for (v, vertex) in self.vertices.iter().enumerate() {
+            if let Some(from) = vertex.slew_from {
+                waiting[from.0].push(v);
+            }
+        }
         let mut unplaced_fanin: Vec<usize> = (0..self.vertices.len())
-            .map(|v| {
-                self.vertices[v]
-                    .fanin
-                    .iter()
-                    .filter(|&&e| !(skip_latch_arcs && self.latch_arc(&self.edges[e.0]).is_some()))
-                    .count()
-            })
+            .map(|v| self.predecessors(VertexId(v), skip_latch_arcs).count())
             .collect();
         let mut queue: VecDeque<(VertexId, usize)> = unplaced_fanin
             .iter()
@@ -285,22 +405,22 @@ impl TimingGraph<'_> {
             .filter(|(_, &fanin)| fanin == 0)
             .map(|(v, _)| (VertexId(v), 0))
             .collect();
-        let mut placed = 0;
         while let Some((v, level)) = queue.pop_front() {
             self.vertices[v.0].level = level;
-            placed += 1;
-            for &e in &self.vertices[v.0].fanout {
-                if skip_latch_arcs && self.latch_arc(&self.edges[e.0]).is_some() {
-                    continue;
-                }
-                let to = self.edges[e.0].to.0;
+            let fanout = self.vertices[v.0]
+                .fanout
+                .iter()
+                .map(|&e| &self.edges[e.0])
+                .filter(|edge| !(skip_latch_arcs && self.latch_arc(edge).is_some()))
+                .map(|edge| edge.to.0);
+            for to in fanout.chain(waiting[v.0].iter().copied()) {
                 unplaced_fanin[to] -= 1;
                 if unplaced_fanin[to] == 0 {
                     queue.push_back((VertexId(to), level + 1));
                 }
             }
         }
-        (placed != self.vertices.len()).then(|| self.cycle(&unplaced_fanin, skip_latch_arcs))
+        self.cycle(&unplaced_fanin, skip_latch_arcs)
     }
 
     /// The latch whose data-to-output arc `edge` is: `edge` is then a delay
@@ -324,33 +444,21 @@ impl TimingGraph<'_> {
     /// among unplaced vertices. An unplaced vertex keeps an unplaced fan-in
     /// vertex, so the walk meets its own path; the path from there on is the
     /// cycle, backwards.
-    fn cycle(&self, pending: &[usize], skip_latch_arcs: bool) -> Vec<VertexId> {
+    fn cycle(&self, pending: &[usize], skip_latch_arcs: bool) -> Option<Vec<VertexId>> {
         let unplaced = |&v: &VertexId| pending[v.0] > 0;
+        let mut v = VertexId(pending.iter().position(|&n| n > 0)?);
         let mut at = vec![usize::MAX; self.vertices.len()];
         let mut path: Vec<VertexId> = Vec::new();
-        let mut v = (0..self.vertices.len())
-            .map(VertexId)
-            .find(unplaced)
-            .unwrap_or(VertexId(0));
         loop {
             if at[v.0] != usize::MAX {
                 let mut cycle = path[at[v.0]..].to_vec();
                 cycle.reverse();
-                return turned(cycle);
+                return Some(turned(cycle));
             }
             at[v.0] = path.len();
             path.push(v);
-            let from = self.vertices[v.0]
-                .fanin
-                .iter()
-                .map(|&e| &self.edges[e.0])
-                .filter(|edge| !(skip_latch_arcs && self.latch_arc(edge).is_some()))
-                .map(|edge| edge.from)
-                .find(unplaced);
-            let Some(from) = from else { break };
-            v = from;
+            v = self.predecessors(v, skip_latch_arcs).find(unplaced)?;
         }
-        turned(path)
     }
 }
 
@@ -371,6 +479,12 @@ pub struct Vertex<'lib> {
     pub latch: Option<LatchPins>,
     /// The checks on the pin, in the order the cell states them.
     pub checks: Vec<TimingCheck<'lib>>,
+    /// Whether the net edge to this pin was left out, its driver being
+    /// disabled: the pin is no root of delay calculation.
+    pub(crate) net_cut: bool,
+    /// The disabled output pin that drives the net of this pin. Its
+    /// transition still reaches this pin, though no arrival does.
+    pub(crate) slew_from: Option<VertexId>,
     /// 0 for a vertex that no edge leads to, else one above the highest level
     /// among its fan-in.
     pub level: usize,
@@ -402,6 +516,8 @@ impl Vertex<'_> {
             clock: false,
             latch: None,
             checks: Vec::new(),
+            net_cut: false,
+            slew_from: None,
             level: 0,
             fanin: Vec::new(),
             fanout: Vec::new(),
@@ -600,6 +716,7 @@ impl Role {
 struct Builder<'net, 'lib> {
     netlist: &'net Netlist<'lib>,
     options: GraphOptions,
+    disabled: HashSet<&'net DisabledTiming>,
     /// The vertex of each port bit, by net bit. A net bit that is not a port
     /// holds the number of port bits before it, which nothing looks up: a
     /// terminal is a port exactly when a port declaration covers its net bit.
@@ -611,16 +728,22 @@ struct Builder<'net, 'lib> {
 }
 
 impl<'net, 'lib> Builder<'net, 'lib> {
-    fn new(netlist: &'net Netlist<'lib>, options: GraphOptions) -> Self {
+    fn new(
+        netlist: &'net Netlist<'lib>,
+        options: GraphOptions,
+        disabled: &'net [DisabledTiming],
+    ) -> Self {
         Self {
             netlist,
             options,
+            disabled: disabled.iter().collect(),
             port_vertex: Vec::new(),
             first_pin: Vec::new(),
             graph: TimingGraph {
                 vertices: Vec::new(),
                 edges: Vec::new(),
                 order: Vec::new(),
+                removed: Vec::new(),
             },
         }
     }
@@ -673,8 +796,24 @@ impl<'net, 'lib> Builder<'net, 'lib> {
             let Some(driver) = bit.driver else {
                 continue;
             };
+            let disabled = self.disabled.contains(&DisabledTiming::Terminal(driver));
             for load in &bit.loads {
                 if *load == driver {
+                    continue;
+                }
+                if disabled {
+                    let to = self.vertex_of(*load);
+                    // A pin passes its transition on, a port does not, as in
+                    // OpenSTA 3.1.0.
+                    let from = matches!(driver, Terminal::Pin { .. });
+                    let from = from.then(|| self.vertex_of(driver));
+                    let vertex = &mut self.graph.vertices[to.0];
+                    (vertex.net_cut, vertex.slew_from) = (true, from);
+                    self.graph.removed.push(Edge {
+                        from: self.vertex_of(driver),
+                        to,
+                        kind: EdgeKind::Net(NetId(net)),
+                    });
                     continue;
                 }
                 let kind = EdgeKind::Net(NetId(net));
@@ -682,6 +821,32 @@ impl<'net, 'lib> Builder<'net, 'lib> {
                 self.add_edge(from, to, kind);
             }
         }
+    }
+
+    /// Whether the arc of `role` from `related` to `pin` of the instance at
+    /// `index` is disabled, `from` being the vertex of `related`.
+    fn is_disabled(
+        &self,
+        index: usize,
+        related: &str,
+        pin: &str,
+        from: VertexId,
+        role: Role,
+    ) -> bool {
+        if self.disabled.is_empty() {
+            return false;
+        }
+        let whole = !matches!(role, Role::Check(_))
+            && self.disabled.contains(&DisabledTiming::Instance(index));
+        whole
+            || self.disabled.contains(&DisabledTiming::Arc {
+                instance: index,
+                from: related.to_owned(),
+                to: pin.to_owned(),
+            })
+            || self.disabled.contains(&DisabledTiming::Terminal(
+                self.graph.vertices[from.0].terminal,
+            ))
     }
 
     fn add_arcs(&mut self) -> Result<(), GraphError> {
@@ -788,6 +953,16 @@ impl<'net, 'lib> Builder<'net, 'lib> {
         let (Some(from), Some(to)) = (from, to) else {
             return Ok(());
         };
+        if self.is_disabled(index, related, pin, from, role) {
+            if !matches!(role, Role::Check(_)) {
+                let kind = EdgeKind::Arc {
+                    sense: arc.timing_sense,
+                    arc,
+                };
+                self.graph.removed.push(Edge { from, to, kind });
+            }
+            return Ok(());
+        }
         match role {
             Role::Combinational | Role::ClockToOutput | Role::ClearPreset => self.add_edge(
                 from,
