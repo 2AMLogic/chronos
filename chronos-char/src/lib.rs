@@ -189,9 +189,10 @@ pub fn internal_energy(
 /// `data_at_ps` and returns at the second when there is one, or holds it
 /// throughout when `data_at_ps` is `None`. An asynchronous clear or preset
 /// pin, when `reset` names one, is driven as that says: inactive, asserted
-/// throughout, or asserted until a release. Every clock ramp takes
-/// `clock_ramp_ps` and every data ramp `data_ramp_ps`. The output is left to
-/// settle past `horizon_ps` before its final level is read.
+/// throughout, or asserted until a release. Active clock ramps take
+/// `clock_ramp_ps`, the return takes `clock_return_ramp_ps`, and data ramps
+/// take `data_ramp_ps`. The output is left to settle past `horizon_ps`
+/// before its final level is read.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Capture<'a> {
     pub clock: &'a str,
@@ -218,8 +219,12 @@ pub struct Capture<'a> {
     /// Full rail-to-rail durations, in ps. The data's is unread when the
     /// data holds its level.
     pub clock_ramp_ps: f64,
+    pub clock_return_ramp_ps: f64,
     pub data_ramp_ps: f64,
     pub load_ff: f64,
+    /// Load every output equally for cell-wide energy measurements. Timing
+    /// captures load only the observed output.
+    pub load_all_outputs: bool,
     /// The input threshold voltages of a rising and a falling crossing.
     pub rise_v: f64,
     pub fall_v: f64,
@@ -321,8 +326,7 @@ pub struct Rest<'a> {
     pub clock_edge: Transition,
     /// The data pin.
     pub data: &'a str,
-    /// The level the clock rests at: the active level, the one the
-    /// capturing edge arrives at, or the inactive level.
+    /// The physical level the clock rests at, independent of its active edge.
     pub clock_high: bool,
     /// The level the data pin rests at.
     pub data_high: bool,
@@ -331,8 +335,8 @@ pub struct Rest<'a> {
     /// The durations in ps of the ramps that bring the cell to the state.
     pub clock_ramp_ps: f64,
     pub data_ramp_ps: f64,
-    /// The asynchronous clear or preset pin of the cell, held inactive
-    /// throughout, when it has one.
+    /// The asynchronous clear or preset pin and its physical level (high
+    /// if true), held throughout the measurement, when the cell has one.
     pub reset: Option<(&'a str, bool)>,
 }
 
@@ -751,18 +755,16 @@ fn condition(inputs: &[&str], mask: usize) -> String {
 /// release edge alone. Its input capacitance is the charge of its release
 /// in the settled reference of recovery.
 ///
-/// Its power is measured with the data stable and the clear or preset pin
-/// inactive. A `leakage_power` group per level of the clock and data pins
-/// and stored bit, eight for a flip-flop without a reset pin, holds the
-/// current of that resting state under a `when` condition naming the three.
-/// The clock pin gets one `internal_power` group per stored bit, with the
-/// energy of each clock edge while the output holds, and each output one
-/// per stored bit with the energy of the capture beyond that hold, on the
-/// one edge the capture gives it. Each pin also gets a group without a
-/// `when`, holding the mean over the stored bit. Every energy follows
-/// [`internal_energy`]: the supply charge around the edge, less the
-/// leakage of the rest that follows it, less C·V² for a rising loaded
-/// output.
+/// Leakage is measured for every realizable combination of clock, data,
+/// clear or preset level and stored bit. A `leakage_power` group holds
+/// each resting state. Clock energy is measured with data stable around
+/// the edges and reset inactive. The clock pin gets one `internal_power`
+/// group per stored bit, with each holding edge's energy. Each output
+/// gets its equal share of the capture energy beyond that hold, on the
+/// edge the capture gives it. The power decks load all outputs equally at
+/// the table load. Every energy follows [`internal_energy`]: supply charge
+/// around the edge, less the leakage of the rest that follows it, less
+/// C·V² for each rising loaded output.
 ///
 /// A cell with a `latch` group is a level-sensitive latch with one enable
 /// and one data input, each output equal to the state or its inverse and

@@ -182,7 +182,7 @@ impl<'a> Ngspice<'a> {
         let (data_from, data_to) = (level(r.state_high), level(r.data_high));
         let init = LEAD_IN_PS + r.clock_ramp_ps / 2.0;
         let returned = init + spacing;
-        let rest_active = r.clock_high;
+        let rest_active = r.clock_high == (r.clock_edge == Rise);
         let again = returned + spacing;
         let mut edges = vec![(0.0, inactive)];
         ramp(&mut edges, init, 0.5, inactive, active, r.clock_ramp_ps);
@@ -230,9 +230,8 @@ impl<'a> Ngspice<'a> {
             pwl(&data, &transitions)?
         )
         .unwrap();
-        if let Some((_, active_high)) = r.reset {
-            let inactive = if active_high { 0.0 } else { volts };
-            writeln!(deck, "V{reset} {reset} 0 {inactive}").unwrap();
+        if let Some((_, high)) = r.reset {
+            writeln!(deck, "V{reset} {reset} 0 {}", level(high)).unwrap();
         }
         write!(deck, "X{prefix}cell").unwrap();
         for (j, pin) in cell.pins.iter().enumerate() {
@@ -273,6 +272,7 @@ impl<'a> Ngspice<'a> {
         let step = self
             .step_ps
             .min(c.clock_ramp_ps / 100.0)
+            .min(c.clock_return_ramp_ps / 100.0)
             .min(if c.data_at_ps.is_some() {
                 c.data_ramp_ps / 100.0
             } else {
@@ -294,12 +294,18 @@ impl<'a> Ngspice<'a> {
             self.source, corner.temperature
         );
         let mut edges = vec![(0.0, inactive)];
-        for (at, edge, from, to) in [
-            (init, c.clock_edge, inactive, active),
-            (returned, other(c.clock_edge), active, inactive),
-            (measured, c.clock_edge, inactive, active),
+        for (at, edge, from, to, width) in [
+            (init, c.clock_edge, inactive, active, c.clock_ramp_ps),
+            (
+                returned,
+                other(c.clock_edge),
+                active,
+                inactive,
+                c.clock_return_ramp_ps,
+            ),
+            (measured, c.clock_edge, inactive, active, c.clock_ramp_ps),
         ] {
-            ramp(&mut edges, at, lead(edge), from, to, c.clock_ramp_ps);
+            ramp(&mut edges, at, lead(edge), from, to, width);
         }
         let first = if c.data_high { Transition::Fall } else { Rise };
         let (from, to) = if c.data_high {
@@ -361,8 +367,18 @@ impl<'a> Ngspice<'a> {
             };
             writeln!(deck, "V{reset} {reset} 0 {waveform}").unwrap();
         }
-        if c.load_ff > 0.0 {
-            writeln!(deck, "C{prefix}load {output} 0 {}f", c.load_ff).unwrap();
+        for (j, pin) in cell.pins.iter().enumerate() {
+            if c.load_ff > 0.0
+                && pin.direction == Direction::Output
+                && (pin.name == c.output || c.load_all_outputs)
+            {
+                let node = if pin.name == c.output {
+                    output.clone()
+                } else {
+                    format!("{prefix}unused{j}")
+                };
+                writeln!(deck, "C{prefix}load{j} {node} 0 {}f", c.load_ff).unwrap();
+            }
         }
         write!(deck, "X{prefix}cell").unwrap();
         for (j, pin) in cell.pins.iter().enumerate() {
@@ -510,7 +526,7 @@ struct SupplyWindows {
 fn supply_windows(c: &Capture<'_>, volts: f64, end: f64) -> SupplyWindows {
     let [_, returned, measured] = c.clock_at_ps;
     let lead = |edge: Transition| lead(edge, c.rise_v, c.fall_v, volts);
-    let returned_from = returned - lead(other(c.clock_edge)) * c.clock_ramp_ps;
+    let returned_from = returned - lead(other(c.clock_edge)) * c.clock_return_ramp_ps;
     let measured_from = measured - lead(c.clock_edge) * c.clock_ramp_ps;
     let next = c
         .data_at_ps
@@ -527,7 +543,7 @@ fn supply_windows(c: &Capture<'_>, volts: f64, end: f64) -> SupplyWindows {
         .filter(|&at| at > returned_from)
         .map(|at| at.min(end))
         .min_by(f64::total_cmp);
-    let returned_end = returned + (1.0 - lead(other(c.clock_edge))) * c.clock_ramp_ps;
+    let returned_end = returned + (1.0 - lead(other(c.clock_edge))) * c.clock_return_ramp_ps;
     SupplyWindows {
         returned: next.map(|next| (returned_from, next)),
         returned_rest: next.map_or(0.0, |next| next - returned_end),

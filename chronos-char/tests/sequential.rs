@@ -204,18 +204,22 @@ impl Fake {
     /// The supply charges and rests of a hold or a toggle, from the rule:
     /// the energy of each edge plus the leakage of its rest, and the load
     /// of a rising output.
-    fn supply(corner: Corner, c: &Capture) -> ([f64; 2], [f64; 2]) {
+    fn supply(cell: &Cell, corner: Corner, c: &Capture) -> ([f64; 2], [f64; 2]) {
         let volts = corner.voltage;
         let stored = Self::stored(c);
         let (active, after_high) = match Self::deck(c) {
             Deck::Hold => (HOLD[stored], stored),
             Deck::Step => {
-                let rising = c.output_edge == Rise;
-                let load = if rising {
-                    c.load_ff * volts * volts
-                } else {
-                    0.0
-                };
+                assert!(c.load_all_outputs);
+                let rising = cell
+                    .pins
+                    .iter()
+                    .filter(|p| {
+                        p.direction == Direction::Output
+                            && captured(c.data_high, inverting(cell, &p.name)) == Rise
+                    })
+                    .count();
+                let load = rising as f64 * c.load_ff * volts * volts;
                 (HOLD[stored] + CAPTURE[stored] + load, 1 - stored)
             }
             deck => panic!("a hold or a toggle, not {deck:?}: {c:?}"),
@@ -227,8 +231,16 @@ impl Fake {
         };
         (
             [
-                (RETURN[stored] + rest(false, stored != 0, stored != 0, REST_PS[0])) / volts,
-                (active + rest(true, after_high != 0, after_high != 0, REST_PS[1])) / volts,
+                (RETURN[stored] + rest(c.clock_edge == Fall, stored != 0, stored != 0, REST_PS[0]))
+                    / volts,
+                (active
+                    + rest(
+                        c.clock_edge == Rise,
+                        after_high != 0,
+                        after_high != 0,
+                        REST_PS[1],
+                    ))
+                    / volts,
             ],
             REST_PS,
         )
@@ -295,7 +307,18 @@ impl Simulator for Fake {
                 let [init, returned, measured] = c.clock_at_ps;
                 let active = c.clock_edge == Rise;
                 let init = endpoints(init, active, c.clock_ramp_ps);
-                let returned = endpoints(returned, !active, c.clock_ramp_ps);
+                let returned = endpoints(returned, !active, c.clock_return_ramp_ps);
+                let return_edge = if active { Fall } else { Rise };
+                if c.load_all_outputs {
+                    assert!(
+                        (c.clock_return_ramp_ps / ramp(1.0, return_edge)
+                            - c.clock_ramp_ps / ramp(1.0, c.clock_edge))
+                        .abs()
+                            < 1e-9
+                    );
+                } else {
+                    assert_eq!(c.clock_return_ramp_ps, c.clock_ramp_ps);
+                }
                 let measured = endpoints(measured, active, c.clock_ramp_ps);
                 assert!(
                     0.0 < init.0 && init.1 < returned.0 && returned.1 < measured.0,
@@ -331,12 +354,18 @@ impl Simulator for Fake {
                 let horizon = c.horizon_ps - c.clock_at_ps[2];
                 assert!(c.horizon_ps >= data_end, "horizon inside a ramp: {c:?}");
                 let point = format!(
-                    "{} {} {} {} {}",
-                    cell.name, c.output, c.clock_ramp_ps, c.data_ramp_ps, c.load_ff
+                    "{} {} {} {} {} {}",
+                    cell.name,
+                    c.output,
+                    c.clock_ramp_ps,
+                    c.data_ramp_ps,
+                    c.load_ff,
+                    c.load_all_outputs
                 );
                 let first_horizon = *self.horizons.borrow_mut().entry(point).or_insert(horizon);
                 assert!((horizon - first_horizon).abs() < 1e-9, "{c:?}");
                 let deck = Self::deck(c);
+                assert_eq!(c.load_all_outputs, !matches!(deck, Deck::Trial(..)));
                 // A hold keeps its level, a toggle captures the other bit
                 // and a trial passes from its threshold on.
                 let inverting = inverting(cell, c.output);
@@ -358,7 +387,7 @@ impl Simulator for Fake {
                 let switching = !matches!(deck, Deck::Hold);
                 let (supply_fc, rest_ps) = match deck {
                     Deck::Trial(..) => ([0.0; 2], [0.0; 2]),
-                    Deck::Hold | Deck::Step => Self::supply(corner, c),
+                    Deck::Hold | Deck::Step => Self::supply(cell, corner, c),
                 };
                 Ok(Outcome {
                     delay_ps: (switching && pass).then_some(settled),
@@ -545,10 +574,10 @@ fn tables_timing_types_and_run_report() {
     assert_eq!(dff.pin("D").unwrap().capacitance, Some(ramp(40.0, Rise)));
     // The runs reported per table point add up to the captures the stand-in
     // saw, besides the settled captures of the clock-to-output grid and,
-    // per grid point, the two holds and the two toggles of each output.
+    // per grid point, the two holds and the two cell-wide toggles.
     let points = SWEEP.slews_ps.len() * SWEEP.loads_ff.len();
     let settled = 3 * points * 2;
-    let power = 2 * points * 2 + (1 + 2) * points * 2;
+    let power = 2 * points * 4;
     assert_eq!(
         report.searches.iter().map(|s| s.runs).sum::<usize>() + settled + power,
         fake.calls.get()
@@ -977,71 +1006,44 @@ fn condition_text(cell: &Cell, ck: bool, d: bool, iq: bool) -> String {
 fn clock_and_output_power_groups_follow_the_energies_and_split_each_edge_once() {
     let text = characterize(LIB, &SWEEP, &Fake::new()).unwrap();
     let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
-    let mean = |values: [f64; 2]| (values[0] + values[1]) / 2.0;
     for (cell, rising) in [("DFF", true), ("DFFN", false)] {
-        // The clock pin: a group per stored bit with the energy of each
-        // edge while the output holds, and the mean of the two as default.
-        // The rising edge is the active one of DFF and the return of DFFN.
+        let outputs = if rising { &["Q"][..] } else { &["Q", "QN"][..] };
         let clock = groups(&lib, cell, "CK");
+        // Only the two complementary conditions may contribute to a
+        // holding edge; an unconditional group would be additive.
         assert_eq!(
             clock.iter().map(|(when, _)| *when).collect::<Vec<_>>(),
-            vec![None, Some("!IQ"), Some("IQ")]
+            vec![Some("!IQ"), Some("IQ")]
         );
-        for (group, (rise, fall)) in clock.iter().zip([
-            (
-                if rising { mean(HOLD) } else { mean(RETURN) },
-                if rising { mean(RETURN) } else { mean(HOLD) },
-            ),
-            (
-                if rising { HOLD[0] } else { RETURN[0] },
-                if rising { RETURN[0] } else { HOLD[0] },
-            ),
-            (
-                if rising { HOLD[1] } else { RETURN[1] },
-                if rising { RETURN[1] } else { HOLD[1] },
-            ),
-        ]) {
+        for (q, group) in clock.iter().enumerate() {
+            let (rise, fall) = if rising {
+                (HOLD[q], RETURN[q])
+            } else {
+                (RETURN[q], HOLD[q])
+            };
             assert_eq!(group.1.related_pin.as_deref(), Some("CK"));
             assert_eq!(power_table(&group.1.rise_power), vec![rise; 6], "{cell}");
             assert_eq!(power_table(&group.1.fall_power), vec![fall; 6], "{cell}");
         }
-        // Each output: a group per stored bit with the capture beyond the
-        // hold, on the one edge the stored bit gives it, and a default with
-        // both edges rebased on the mean hold.
-        for (pin, inverting) in [("Q", false), ("QN", true)] {
-            if cell == "DFF" && pin == "QN" {
-                continue;
-            }
+        for &pin in outputs {
+            let inverting = pin == "QN";
             let output = groups(&lib, cell, pin);
             assert_eq!(
                 output.iter().map(|(when, _)| *when).collect::<Vec<_>>(),
-                vec![None, Some("!IQ"), Some("IQ")]
+                vec![Some("!IQ"), Some("IQ")]
             );
-            let (rise_from, fall_from) = if inverting { (1, 0) } else { (0, 1) };
-            let default = &output[0].1;
-            assert_eq!(default.related_pin.as_deref(), Some("CK"));
-            assert_eq!(
-                power_table(&default.rise_power),
-                vec![HOLD[rise_from] + CAPTURE[rise_from] - mean(HOLD); 6]
-            );
-            assert_eq!(
-                power_table(&default.fall_power),
-                vec![HOLD[fall_from] + CAPTURE[fall_from] - mean(HOLD); 6]
-            );
-            for q in 0..2 {
-                let group = &output[q + 1].1;
+            for (q, (_, group)) in output.iter().enumerate() {
                 assert_eq!(group.related_pin.as_deref(), Some("CK"));
-                let edge = if (q != 1) != inverting {
-                    &group.rise_power
+                let (edge, other) = if (q == 0) != inverting {
+                    (&group.rise_power, &group.fall_power)
                 } else {
-                    &group.fall_power
+                    (&group.fall_power, &group.rise_power)
                 };
-                let other = if (q != 1) != inverting {
-                    &group.fall_power
-                } else {
-                    &group.rise_power
-                };
-                assert_eq!(power_table(edge), vec![CAPTURE[q]; 6], "{cell}/{pin} {q}");
+                assert_eq!(
+                    power_table(edge),
+                    vec![CAPTURE[q] / outputs.len() as f64; 6],
+                    "{cell}/{pin} {q}"
+                );
                 assert!(other.is_none(), "{cell}/{pin}: one edge per stored bit");
             }
         }
@@ -1074,8 +1076,10 @@ fn clock_and_output_power_groups_follow_the_energies_and_split_each_edge_once() 
             assert_eq!(active, HOLD[q], "{cell}: the active edge holding");
             let ret = table(select("CK", stored), !rising);
             assert_eq!(ret, RETURN[q], "{cell}: the return edge at the stored bit");
-            let output = if cell == "DFF" { "Q" } else { "QN" };
-            let capture = table(select(output, stored), (q == 0) != (output == "QN"));
+            let capture: f64 = outputs
+                .iter()
+                .map(|output| table(select(output, stored), (q == 0) != (*output == "QN")))
+                .sum();
             assert_eq!(capture, CAPTURE[q]);
             assert_eq!(
                 active + ret,
@@ -1087,6 +1091,29 @@ fn clock_and_output_power_groups_follow_the_energies_and_split_each_edge_once() 
                 HOLD[q] + CAPTURE[q] + RETURN[1 - q],
                 "{cell}: a cycle capturing onto the stored bit {q}"
             );
+        }
+    }
+}
+
+#[test]
+fn a_capture_subtracts_every_rising_load_before_dividing_its_energy() {
+    // DFF with two copies of the same output. Both loads rise from IQ=0.
+    let skeleton = LIB.replacen(
+        "pin (Q) { direction : output; function : \"IQ\"; }",
+        "pin (Q) { direction : output; function : \"IQ\"; } pin (QN) { direction : output; function : \"IQ\"; }",
+        1,
+    );
+    let text = characterize(&skeleton, &SWEEP, &Fake::new()).unwrap();
+    let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
+    for output in ["Q", "QN"] {
+        let groups = groups(&lib, "DFF", output);
+        for (q, (_, group)) in groups.iter().enumerate() {
+            let table = if q == 0 {
+                &group.rise_power
+            } else {
+                &group.fall_power
+            };
+            assert_eq!(power_table(table), vec![CAPTURE[q] / 2.0; 6]);
         }
     }
 }

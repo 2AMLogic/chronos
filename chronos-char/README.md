@@ -263,68 +263,58 @@ behind it, the settled reference plus the trials of the search.
 
 ### Power of a flip-flop
 
-The power of a flip-flop depends on its stored bit, so every group that
-measures an edge states the bit it holds for. The clear or preset pin rests
-inactive throughout, and the data is stable around every edge measured.
+The power of a flip-flop depends on its stored bit. Leakage includes
+asserted clear and preset states. Clock energy is measured with the
+asynchronous pin inactive and data stable around every measured edge.
 
-- **Leakage.** Every resting state has its own deck: the clock and the data
-  at either level with either stored bit, eight for a flip-flop without a
-  reset pin. An initializing capture stores the bit, the clock returns and,
-  when the state rests at the active level, captures the same bit again,
-  since at that level the stored bit follows the data; the data then takes
-  its level, which the cell holds the stored bit against. After
-  `settle_ps` the cell rests `rest_ps`, 2 ns by default, and the supply
-  current is averaged over the latter half. The current after an edge
-  takes about a nanosecond to settle: the return edge leaves the slave's
-  node above the supply and its charge flows back for some 300 ps, and
-  ngspice's recovered source current carries a step-to-step ripple of
-  about 100 nA that only a long window averages out. One `leakage_power`
-  group per state holds that current times the supply under a `when`
-  condition that ANDs each input in pin order at its level, the clear or
-  preset pin at its inactive one, with the state variable or its inverse:
-  `!CK&!D&!IQ` through `CK&D&IQ` for the DFF. Every combination of pin
-  levels and stored bit selects exactly one group, and the largest of them
-  is the cell's `cell_leakage_power`.
-- **Clock energy.** At every grid point a deck per stored bit holds the
-  output through the active edge, with the data at the stored bit from the
-  start, and a deck per output and stored bit captures the other bit onto
-  it: the data steps a settled margin before the active edge, at the
-  clock's slew, and holds. The observed output carries the load. The
-  inactive edge that returns the clock is read in the hold decks, where it
-  comes with the data at the stored bit. The supply current is integrated
-  over two windows: from the start of the return ramp to the start of the
-  next ramp of the deck, and from the start of the measured ramp to the end
-  of the run. An edge's energy is the charge of its window times the
-  supply, less the leakage of the rest that follows its ramp, read from
-  the groups above with the clock at the level the edge leaves it and the
-  data settled, less C·V² for the observed output of a capture that rises
-  and nothing for a fall: the [`internal_energy`](src/lib.rs) of a
-  combinational arc, with no rest before the ramp. The hold decks must
-  keep the output at its rail and the captures must reach the opposite
-  one, or characterization fails with a measurement error.
-- **The groups.** The clock pin states one `internal_power` group per
-  stored bit, `when : "!IQ"` and `when : "IQ"`, with the energy of the
-  active edge while the output holds and that of the return edge, each on
-  the clock as its related pin. Each output states one per stored bit with
-  the capture's energy **beyond the hold of that bit**, on the one edge the
-  bit gives it: `!IQ` a `rise_power` of Q and a `fall_power` of QN, `IQ`
-  the other way round. So a tool that knows the state accounts each clock
-  edge once. A cycle holding IQ = q reads the clock pin's group of q, rise
-  and fall. A cycle capturing onto q reads the active edge through the
-  clock pin's group of q, the capture through the output's group of q, and
-  the return edge through the clock pin's group of the new bit. Each pin
-  also states a group without a `when` for a tool that cannot evaluate
-  the state: the clock pin's holds the mean of the two, and an output's
-  rebases both its edges on the mean hold, so that the pair still sums to
-  the capture's energy. The stored bit is kept because the edges depend on
-  it: for the DFF below the active edge reads −4.75 fJ holding 0 and
-  −1.14 fJ holding 1, and the return edge 26.43 and 23.49 fJ, so the
-  larger of each would overestimate a cycle holding 0 by 17 %, while the
-  means come within 2 %. Every table is over clock slew and load in
-  `power_slew_load`, like a combinational arc's.
-- **Not measured.** The energy of the data pin's own transitions, which a
-  capture deck makes while the clock is inactive, is left to the data pin's
-  driver: no group sits on the data pin.
+- **Leakage.** Every realizable resting state has its own deck. The clock
+  and data can each rest at either physical level, with either stored bit
+  while the reset pin is inactive. This gives eight states without a reset
+  and twelve with one: four additional input combinations with the pin
+  asserted and the bit forced by clear or preset. An initializing capture
+  stores the bit, the clock returns and, for a requested active clock
+  level, captures the same bit again. The data then takes its requested
+  level. After `settle_ps` the cell rests for `rest_ps` (2 ns by default),
+  and supply current is averaged over the latter half. The current after
+  an edge takes about a nanosecond to settle in the MOS fixtures. A
+  `leakage_power` group per state holds that current times the supply
+  under a `when` condition ANDing each input in pin order with the state
+  variable or its inverse, e.g. `!CK&!D&!IQ` through `CK&D&IQ` for DFF.
+  Each realizable combination selects exactly one group, and the largest
+  value is the cell's `cell_leakage_power`.
+- **Clock energy.** At every grid point there are four decks: a hold and
+  a capture for each stored bit. Every output carries the table's load.
+  A hold keeps data at the stored bit from the start. A capture steps data
+  to the other bit a settled margin before the measured clock edge.
+  The active and return ramps each use their own threshold window at the
+  table's clock slew. The power decks use at least 2 ns for the settled
+  margin so delayed charge returning to the supply is included in the
+  energy. Chosen timing-search margins still follow `SetupHold`.
+  Supply current is integrated from the start of the return ramp to the
+  start of the next ramp, and from the start of the measured ramp to the
+  end of the run. The energy of an edge is the charge times the supply,
+  less the leakage of the physical state over the rest after its ramp,
+  less C·V² for **each** loaded output that rises and zero for each that
+  falls. This uses the same [`internal_energy`](src/lib.rs) calculation
+  as a combinational arc, with no rest before the ramp.
+- **The groups.** The clock pin has two `internal_power` groups, one per
+  stored bit (`when : "!IQ"` and `when : "IQ"`), containing both holding
+  clock edges. The additional cell-wide capture energy, above the hold
+  energy of the old bit, is divided equally among the output pins. Each
+  output group states only its corresponding edge, e.g. `!IQ` selects
+  Q's rise and QN's fall. Summing all selected output shares and the
+  active clock group gives the capture energy once. A whole holding
+  cycle uses both clock edges for the same state; a changing cycle uses
+  the old state's active edge and output groups, then the new state's
+  return edge. The two complementary conditions alone cover the clock,
+  including a held output with zero activity in OpenSTA's `report_power`.
+  An extra unconditional mean would contribute a second clock cycle in
+  that consumer. Tables use the `power_slew_load` grid. The multi-output
+  energy allocation is calibrated with equal simultaneous loads; a
+  two-dimensional Liberty table cannot describe arbitrary combinations
+  of different output loads.
+- **Scope.** The clock power groups cover the inactive-reset case. Data
+  and asynchronous pin transition energies have no separate groups.
 
 ## Latches
 
@@ -505,67 +495,77 @@ while the reset holds, so its release may follow the clock edge and still
 capture: a negative recovery time with a positive removal time. For cells
 without a clear or preset, the written library is byte for byte what it
 was before these tables were added. The reset cells get the flip-flop
-power below as well, with the pin inactive; their stand-in tests check
-the decks' shapes and count their runs.
+power below as well, including leakage at both reset levels. Their
+stand-in tests check the decks, select the leakage groups and count runs.
 
-**Flip-flop power.** The same parameters, cells, grid and settings, with
-`rest_ps` at its 2 ns default. The stand-in tests run without ngspice:
-a rule gives the leakage of every resting state, the hold and return
-energies by stored bit and a capture's energy beyond the hold, with the
-load's C·V² added to a rising capture's charge and the leakage of each
-rest to both edges. Read back with `chronos::liberty`, the eight
-`leakage_power` groups select exactly one value for each combination of
-CK, D and IQ, including D different from IQ, and `cell_leakage_power` is
-the largest; each clock and output group states its condition, its
-related pin and the rule's energies at every grid point, at both loads
-alike since the load's share left the rise; and each cycle sums once: a
-hold cycle to the hold and return energies of its bit, a capture cycle to
-the hold, the capture and the return energy of the new bit. A simulator
-that measures no resting state, a wrong count of currents, a non-finite
-current or supply charge, a negative rest and an output that moves when
-it should hold are errors. The [live test](tests/sequential_ngspice.rs)
-records every deck and checks each written value against the rule applied
-to it, selects the leakage of each of the eight states by condition, and
-checks the load's share at two loads: a rising capture at 8 ps draws
-8.80 fJ more from the supply at 8 fF than at 2 fF against the 6 fF × 1.2²
-= 8.64 fJ of the load (1.9 %; the output stage's short-circuit current
-grows with its load), and after the correction the internal energies read
-10.60 and 10.77 fJ (1.5 %). The cells leak 14.5 to 18.8 pW, gmin through
-their junctions, the same whatever the stored bit. For the DFF at 8 ps
-and 2 fF the tables read:
+**Flip-flop power.** The same fixtures, voltage, temperature, slew and
+load grid, with `rest_ps` at 2 ns. The stand-in tests check the eight
+leakage conditions of DFF and DFFN and the twelve of each reset cell.
+They also check the physical clock levels, asymmetric slew windows,
+related pins, both holding edges, and the sum over all outputs at each
+grid point. The live test `resting_decks_drive_physical_clock_and_reset_levels`
+uses voltage-controlled supply current probes in the MOS reset cells to
+distinguish the requested physical levels. The independent
+`asymmetric_clock_ramps_measure_their_own_supply_windows` test checks
+the analytically known integral of a clock-dependent supply current over
+10 ps and 20 ps ramps and the exact post-ramp rests.
 
-| Group | `when` | 8 ps, 2 fF | 32 ps, 2 fF |
-|---|---|---:|---:|
-| CK `rise_power` (the active edge) | `!IQ` / `IQ` | −4.76 / −1.14 fJ | −5.85 / −1.78 fJ |
-| CK `fall_power` (the return edge) | `!IQ` / `IQ` | 26.43 / 23.49 fJ | 25.73 / 22.91 fJ |
-| Q `rise_power` from `!IQ` | `!IQ` | 15.36 fJ | 15.69 fJ |
-| Q `fall_power` from `IQ` | `IQ` | 11.34 fJ | 10.89 fJ |
+The [live cycle test](tests/sequential_ngspice.rs) records the cell-wide
+decks, independently derives the written powers, and checks the load
+correction. At 8 ps a DFF rising capture draws 8.8008 fJ more at 8 fF
+than at 2 fF, against 6 fF × 1.2² = 8.64 fJ. The internal energies are
+10.6066 and 10.7674 fJ after the correction. With both outputs loaded,
+a DFFN capture raising QN draws 9.0713 fJ more at 8 fF per pin than at
+2 fF per pin, and its internal energies are 34.6441 and 35.0754 fJ.
+The residual reflects load-dependent internal switching. A DFFN capture
+raising Q at 8 ps and 2 fF on each output draws 41.1137 fJ in total;
+its clock group and both output groups together account for 38.2337 fJ
+after the rising load and the negligible resting leakage are deducted.
 
-Then a hand-written deck of one cycle, with the characterizer's timeline,
-integrates the supply from the capture's ramp to 400 ps after the return
-edge, with the data settled 250 ps before the capture and held, and the
-test compares it with the sum of the selected groups, less the leakage of
-the deck's three rests and the load's energy, read from the library. The
-tolerance is 0.5 % of the integral: the return edge after a falling
-capture reads up to 0.3 % below its value after a hold, the history of the
-capture's relaxation; halving the solver's step moved an edge integral by
-0.02 %; and the leakage of the rests is picowatts over a nanosecond. The
-record for ngspice-47 on the same host:
+A hand-written deck integrates the raw supply energy over a full capture
+and return cycle, with the same physical rest intervals and loads as
+the measured windows. At 8 ps, the capture rests for 2155 ps and the
+return for 2990 ps. At 32 ps they rest for 2170 and 2960 ps. The test
+restores the leakage of each physical rest and the C·V² of each rising
+load to the sum of the selected groups. It checks the capture alone
+within 0.1 % and the cycle within 0.5 % of the raw integral. The latter
+allows solver and residual history differences between a return after
+a hold and after a change of state. The shorter original power windows
+left up to about 0.89 fJ of history dependence on the DFFN return edge;
+the 2 ns settled margin allows that charge to relax.
 
-| Cycle of DFF | Slew, load | Tables (fJ) | Deck (fJ) | Difference (fJ) |
-|---|---|---:|---:|---:|
-| Q rises, then the return edge | 8 ps, 2 fF | 34.0921 | 34.0896 | +0.0025 |
-| Q falls, then the return edge | 8 ps, 2 fF | 36.5447 | 36.6277 | −0.0830 |
-| Q rises, then the return edge | 8 ps, 8 fF | 34.2530 | 34.2512 | +0.0018 |
-| Q falls, then the return edge | 8 ps, 8 fF | 36.7275 | 36.8105 | −0.0830 |
-| Q rises, then the return edge | 32 ps, 2 fF | 32.7198 | 32.7386 | −0.0188 |
-| Q falls, then the return edge | 32 ps, 2 fF | 34.7544 | 34.8535 | −0.0991 |
-| Q rises, then the return edge | 32 ps, 8 fF | 32.8875 | 32.9076 | −0.0200 |
-| Q falls, then the return edge | 32 ps, 8 fF | 34.9068 | 35.0060 | −0.0992 |
+The following record is for ngspice-47 on an AMD RYZEN AI MAX+ 395
+(x86-64 Linux), at 1.2 V and 25 °C, from
 
-The largest difference is 0.28 % of its integral. Characterizing both
-cells with power took 37 to 54 s on this host, the 16 resting decks of
-2.6 ns and the 40 power decks included.
+```sh
+cargo test -p chronos-char --test sequential_ngspice mos_flip_flop_power_reads_back_and_a_cycle_matches_an_independent_deck -- --nocapture
+```
+
+| Cell | Captured IQ | Slew, load per output | Restored tables (fJ) | Raw integral (fJ) | Difference (fJ) |
+|---|---:|---|---:|---:|---:|
+| DFF | 1 | 8 ps, 2 fF | 36.9746 | 36.9745 | +0.0001 |
+| DFF | 0 | 8 ps, 2 fF | 36.6311 | 36.6311 | +0.0000 |
+| DFF | 1 | 8 ps, 8 fF | 45.7758 | 45.7758 | −0.0000 |
+| DFF | 0 | 8 ps, 8 fF | 36.8136 | 36.8135 | +0.0001 |
+| DFF | 1 | 32 ps, 2 fF | 35.6183 | 35.6184 | −0.0001 |
+| DFF | 0 | 32 ps, 2 fF | 34.8521 | 34.8522 | −0.0001 |
+| DFF | 1 | 32 ps, 8 fF | 44.4274 | 44.4274 | +0.0000 |
+| DFF | 0 | 32 ps, 8 fF | 35.0047 | 35.0047 | −0.0000 |
+| DFFN | 1 | 8 ps, 2 fF | 35.9850 | 35.9850 | +0.0000 |
+| DFFN | 0 | 8 ps, 2 fF | 36.9488 | 36.9488 | −0.0000 |
+| DFFN | 1 | 8 ps, 8 fF | 45.0516 | 45.0516 | −0.0000 |
+| DFFN | 0 | 8 ps, 8 fF | 46.0201 | 46.0201 | −0.0000 |
+| DFFN | 1 | 32 ps, 2 fF | 34.2566 | 34.2566 | −0.0000 |
+| DFFN | 0 | 32 ps, 2 fF | 35.0383 | 35.0382 | +0.0001 |
+| DFFN | 1 | 32 ps, 8 fF | 43.3047 | 43.3048 | −0.0000 |
+| DFFN | 0 | 32 ps, 8 fF | 44.1092 | 44.1092 | −0.0000 |
+
+When `OPENSTA_BIN` names a `sta` executable (or `sta` is on PATH),
+the same test links a DFF with a 2 ns clock at 8 ps slew, 2 fF output
+load, constant D and zero Q activity. Its sequential internal power
+must be within the measured hold-cycle powers for the two stored
+states, allowing 2 % for table evaluation and report precision.
+OpenSTA 3.2.0 on the same host reported 1.08 × 10⁻⁵ W.
 
 **Power.** The [switch fixture](tests/data/power.sp) is an inverter
 `SINV` of ideal voltage-controlled switches with 10 fF inside at its

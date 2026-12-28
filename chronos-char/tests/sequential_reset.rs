@@ -8,7 +8,9 @@
 
 mod common;
 
-use chronos::liberty::{parse, Cell, Library, Table, TimingArc, TimingSense, TimingType, Variable};
+use chronos::liberty::{
+    parse, Cell, Expr, Library, Table, TimingArc, TimingSense, TimingType, Variable,
+};
 use chronos::sta::Transition::{self, Fall, Rise};
 use chronos_char::search;
 use chronos_char::{
@@ -318,13 +320,17 @@ impl Simulator for Fake {
             .iter()
             .map(|r| {
                 let reset = r.reset.expect("the reset pin is driven");
-                assert_eq!((reset.0, reset.1), (flop.pin, flop.active_high));
+                assert_eq!(reset.0, flop.pin);
+                if reset.1 == flop.active_high {
+                    assert_eq!(r.state_high, flop.state_high);
+                }
                 assert_eq!((r.clock, r.data), ("CK", "D"));
                 assert_eq!(r.clock_edge == Rise, flop.rising);
                 1e-9 * (1.0
                     + 2.0 * u8::from(r.clock_high) as f64
                     + 3.0 * u8::from(r.data_high) as f64
-                    + 4.0 * u8::from(r.state_high) as f64)
+                    + 4.0 * u8::from(r.state_high) as f64
+                    + 8.0 * u8::from(reset.1) as f64)
             })
             .collect())
     }
@@ -363,15 +369,20 @@ impl Simulator for Fake {
                 let [init, returned, measured] = c.clock_at_ps;
                 let active = c.clock_edge == Rise;
                 let init = endpoints(init, active, c.clock_ramp_ps);
-                let returned = endpoints(returned, !active, c.clock_ramp_ps);
+                let returned = endpoints(returned, !active, c.clock_return_ramp_ps);
                 let measured_ramp = endpoints(measured, active, c.clock_ramp_ps);
                 assert!(
                     0.0 < init.0 && init.1 < returned.0 && returned.1 < measured_ramp.0,
                     "overlapping clock ramps: {c:?}"
                 );
                 let point = format!(
-                    "{} {} {} {} {}",
-                    cell.name, c.output, c.clock_ramp_ps, c.data_ramp_ps, c.load_ff
+                    "{} {} {} {} {} {}",
+                    cell.name,
+                    c.output,
+                    c.clock_ramp_ps,
+                    c.data_ramp_ps,
+                    c.load_ff,
+                    c.load_all_outputs
                 );
                 let outcome = match (c.data_at_ps, reset) {
                     // The reset inactive and the data at the stored bit
@@ -717,7 +728,7 @@ fn reset_tables_timing_types_and_run_report() {
     // per grid point, the two holds and the two toggles of each output.
     let points = SWEEP.slews_ps.len() * SWEEP.loads_ff.len();
     let settled: usize = FLOPS.iter().map(|f| f.outputs).sum::<usize>() * points * 2;
-    let power: usize = FLOPS.iter().map(|f| 2 + 2 * f.outputs).sum::<usize>() * points;
+    let power = FLOPS.len() * 4 * points;
     assert_eq!(
         report.searches.iter().map(|s| s.runs).sum::<usize>() + settled + power,
         fake.calls.get()
@@ -928,4 +939,64 @@ fn unsupported_resets_are_refused_before_capture() {
         Err(Error::Liberty(_))
     ));
     assert_eq!(fake.calls.get(), 0);
+}
+
+#[test]
+fn leakage_groups_cover_asserted_and_inactive_clear_and_preset_states() {
+    let text = characterize(LIB, &SWEEP, &Fake::new()).unwrap();
+    let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
+    for flop in &FLOPS {
+        let cell = lib.cell(flop.cell).unwrap();
+        assert_eq!(cell.leakage_power.len(), 12);
+        let mut largest = 0.0_f64;
+        for ck in [false, true] {
+            for d in [false, true] {
+                for reset in [false, true] {
+                    for iq in [false, true] {
+                        let selected: Vec<_> = cell
+                            .leakage_power
+                            .iter()
+                            .filter(|group| {
+                                Expr::parse(group.when.as_deref().unwrap()).unwrap().eval(
+                                    &|name: &str| {
+                                        Some(match name {
+                                            "CK" => ck,
+                                            "D" => d,
+                                            "IQ" => iq,
+                                            name if name == flop.pin => reset,
+                                            other => panic!("unexpected variable {other}"),
+                                        })
+                                    },
+                                )
+                            })
+                            .collect();
+                        if reset == flop.active_high && iq != flop.state_high {
+                            assert!(
+                                selected.is_empty(),
+                                "unrealizable {flop_cell} CK={ck} D={d} reset={reset} IQ={iq}",
+                                flop_cell = flop.cell
+                            );
+                        } else {
+                            assert_eq!(
+                                selected.len(),
+                                1,
+                                "{} CK={ck} D={d} reset={reset} IQ={iq}",
+                                flop.cell
+                            );
+                            let expected = 1e-9
+                                * (1.0
+                                    + 2.0 * f64::from(u8::from(ck))
+                                    + 3.0 * f64::from(u8::from(d))
+                                    + 4.0 * f64::from(u8::from(iq))
+                                    + 8.0 * f64::from(u8::from(reset)))
+                                * SWEEP.corner.voltage;
+                            assert!((selected[0].value - expected).abs() < 1e-12 * expected);
+                            largest = largest.max(expected);
+                        }
+                    }
+                }
+            }
+        }
+        assert!((cell.cell_leakage_power.unwrap() - largest).abs() < 1e-12 * largest);
+    }
 }

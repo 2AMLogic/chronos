@@ -260,7 +260,7 @@ impl Fake {
         let [init, returned, _] = c.clock_at_ps;
         let active = c.clock_edge == Rise;
         let init = endpoints(init, active, c.clock_ramp_ps);
-        let returned = endpoints(returned, !active, c.clock_ramp_ps);
+        let returned = endpoints(returned, !active, c.clock_return_ramp_ps);
         assert!(
             0.0 < init.0 && init.1 < returned.0,
             "overlapping clock ramps: {c:?}"
