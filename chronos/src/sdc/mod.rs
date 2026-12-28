@@ -55,7 +55,8 @@
 //! which the setup and recovery checks pay, and `min` the hold uncertainty,
 //! which the hold and removal checks pay. On a port, the uncertainty is
 //! paid by checks whose capture clock reaches them from that port. The
-//! port replaces both clock margins, with zero for an omitted margin.
+//! port overrides each margin it states, including an explicit zero. An
+//! omitted margin comes from the clock regardless of command order.
 //! Other source ports and I/O delays keep their own applicable margins.
 //! The uncertainty between two clocks,
 //! written with `-from` or `-to`, is not read.

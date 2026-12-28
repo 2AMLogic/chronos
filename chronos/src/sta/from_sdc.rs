@@ -199,7 +199,12 @@ fn convert_clock(
             .port(id)
             .filter(|p| p.clock_uncertainty != MinMax::default())
         {
-            port_uncertainty.insert(bit.name.clone(), uncertainty(port.clock_uncertainty));
+            // Resolve each margin before converting an absent value to zero.
+            let margins = MinMax {
+                max: port.clock_uncertainty.max.or(clock.uncertainty.max),
+                min: port.clock_uncertainty.min.or(clock.uncertainty.min),
+            };
+            port_uncertainty.insert(bit.name.clone(), uncertainty(margins));
         }
     }
     Ok(Clock {

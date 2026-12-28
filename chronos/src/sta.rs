@@ -307,11 +307,13 @@
 //! of a check is that of the clock that captures it; the one of an output
 //! delay is that of the clock it references. A command naming neither
 //! `-setup` nor `-hold` states both. On a port, the command stands for the
-//! clocks defined on the port: a latency is the clock's own, and an
-//! uncertainty is kept apart ([`Clock::port_uncertainty`]) and paid by the
-//! checks captured from that port in place of the clock's own, for setup
-//! and hold alike, where the input and output delays that reference the clock
-//! keep the clock's own. An uncertainty of zero adds no term. A path delay
+//! clocks defined on the port. A latency belongs to the clock. A port
+//! uncertainty overrides only the stated margins for checks captured from
+//! that port ([`Clock::port_uncertainty`]). Each omitted margin and both
+//! I/O margins come from the clock. OpenSTA 3.1.0 instead clears an omitted
+//! port margin at register checks (see the mixed case in
+//! `chronos-harness/tests/data/opensta/README.md`).
+//! An uncertainty of zero adds no term. A path delay
 //! bound keeps the capture latency and the uncertainty of its clock:
 //! [`Adjustment::MaxDelay`] or [`Adjustment::MinDelay`] comes first, then
 //! the uncertainty, then the check.
@@ -1212,9 +1214,9 @@ pub struct Clock {
     /// What `set_clock_uncertainty` states on the clock: the margin its
     /// checks give up.
     pub uncertainty: Uncertainty,
-    /// Setup and hold margins by source port. A capture launched from a
-    /// listed port uses both margins here, including zero. Other captures
-    /// and I/O references use [`Clock::uncertainty`].
+    /// Effective setup and hold margins by source port. SDC conversion
+    /// fills each omitted margin from [`Clock::uncertainty`] and preserves
+    /// explicit zeroes. I/O references use the clock's own margins.
     pub port_uncertainty: BTreeMap<String, Uncertainty>,
 }
 

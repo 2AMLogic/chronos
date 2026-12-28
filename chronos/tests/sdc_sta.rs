@@ -1044,6 +1044,33 @@ fn recovery_pays_the_setup_uncertainty_and_removal_the_hold_uncertainty() {
     slack(&hold, "dout", Analysis::Min, 76.775 - 7.0);
 }
 
+#[test]
+fn recovery_and_removal_inherit_only_the_omitted_port_margin() {
+    let baseline = async_reset("");
+    let clock = "set_clock_uncertainty 5 [get_clocks clk]";
+    let setup = async_reset(&format!(
+        "{clock}\nset_clock_uncertainty -setup 9 [get_ports clk]"
+    ));
+    against_baseline(&baseline, &setup, none, |path| match path.analysis {
+        Analysis::Max if path.endpoint == "dout" => -5.0,
+        Analysis::Max => -9.0,
+        Analysis::Min => 5.0,
+    });
+    slack(&setup, "ff1/RN", Analysis::Min, -1.7125 - 5.0);
+
+    // An explicit zero wins even when the clock command comes last.
+    let hold = async_reset(&format!(
+        "set_clock_uncertainty -hold 0 [get_ports clk]\n{clock}"
+    ));
+    against_baseline(&baseline, &hold, none, |path| match path.analysis {
+        Analysis::Max => -5.0,
+        Analysis::Min if path.endpoint == "dout" => 5.0,
+        Analysis::Min => 0.0,
+    });
+    slack(&hold, "ff1/RN", Analysis::Max, -2.7125 - 5.0);
+    slack(&hold, "ff1/RN", Analysis::Min, -1.7125);
+}
+
 const TWO_CLOCKS: &str = "module top(input clk1, input clk2, input din, output dout);
     wire q; DFF ff1(.CK(clk1), .D(din), .Q(q)); DFF ff2(.CK(clk2), .D(q), .Q(dout)); endmodule";
 
@@ -1123,9 +1150,8 @@ fn an_uncertainty_on_a_port_reaches_the_checks_its_clock_captures_alone() {
     slack(&port, "ff1/D", Analysis::Min, 45.0);
     slack(&port, "ff2/D", Analysis::Max, 56.05);
 
-    // One stated on the port takes the place of the clock's own at every
-    // check the clock captures, setup and hold alike; the output delay
-    // that references the clock keeps the clock's own.
+    // The port overrides setup alone. Hold still comes from the clock,
+    // as do both margins for the output delay.
     let both = time_design(
         TWO_CLOCKS,
         &format!(
@@ -1135,7 +1161,7 @@ fn an_uncertainty_on_a_port_reaches_the_checks_its_clock_captures_alone() {
     against_baseline(&baseline, &both, none, |path| {
         match (path.endpoint.as_str(), path.analysis) {
             ("ff2/D", Analysis::Max) => -9.0,
-            ("ff2/D", Analysis::Min) => 0.0,
+            ("ff2/D", Analysis::Min) => 7.0,
             ("dout", Analysis::Max) => -5.0,
             ("dout", Analysis::Min) => 7.0,
             _ => 0.0,
@@ -1146,8 +1172,8 @@ fn an_uncertainty_on_a_port_reaches_the_checks_its_clock_captures_alone() {
         Adjustment::SetupUncertainty(9.0)
     );
     assert_eq!(
-        slack(&both, "ff2/D", Analysis::Min, 25.7).adjustments.len(),
-        1
+        slack(&both, "ff2/D", Analysis::Min, 25.7 - 7.0).adjustments[0],
+        Adjustment::HoldUncertainty(7.0)
     );
     slack(&both, "dout", Analysis::Max, 59.0 - 5.0);
     slack(&both, "dout", Analysis::Min, 48.0 - 7.0);

@@ -80,6 +80,31 @@ two registers as clock reconvergence pessimism, which `chronos::sta` does
 not model. Like the other captures, these files hold only `CHRONOS_*` lines
 and data the program derived from the inputs.
 
+**Mixed clock and port margins.** Chronos resolves setup and hold independently.
+OpenSTA 3.1.0 clears the omitted margin at register checks when the port
+specifies only one. Reproduce from the repository root with the same binary:
+
+```sh
+mkdir -p target
+sed '/^set_clock_uncertainty/d' \
+  fixtures/async_reset/clocks/port_uncertainty.sdc > target/mixed.sdc
+cat >> target/mixed.sdc <<'SDC'
+set_clock_uncertainty 5 [get_clocks clk]
+set_clock_uncertainty -setup 9 [get_ports clk]
+SDC
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- \
+  --lib fixtures/chronos_test_stdcells.lib --verilog fixtures/async_reset/async_reset.v \
+  --sdc target/mixed.sdc --top async_reset --raw
+```
+
+With 5 ps on the clock and a 9 ps setup override on the port, the OpenSTA
+removal path at `ff1/RN` goes directly from `clock reconvergence pessimism`
+to `library removal time` and reports `-1.7125   slack (VIOLATED)`. The
+early output path at `dout` still shows `5.0000    9.0000   clock uncertainty`.
+Chronos keeps the 5 ps hold margin on both paths, giving removal slack of
+−6.7125 ps. The mixed cases in `chronos/tests/sdc_sta.rs` check this
+per-margin rule independently of the four matching reports.
+
 `rc_pipeline` has a SPEF file, which the run reads with `read_spef` and no
 options. It was captured twice, once per delay calculator set with
 `set_delay_calculator`:

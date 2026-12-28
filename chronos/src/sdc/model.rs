@@ -211,9 +211,8 @@ pub struct PortConstraints {
     pub input_transition: RiseFall<MinMax<f64>>,
     /// `set_clock_uncertainty` on the port, which has to be the source of a
     /// clock: the setup uncertainty in `max` and the hold uncertainty in
-    /// `min`. Checks captured from this port pay it in place of the clock's
-    /// own uncertainty; the input and output delays referencing the clock
-    /// do not.
+    /// `min`. Checks captured from this port use each stated margin and
+    /// inherit the other from the clock. I/O delays use the clock's margins.
     pub clock_uncertainty: MinMax<f64>,
 }
 
