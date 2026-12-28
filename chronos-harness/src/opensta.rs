@@ -85,6 +85,8 @@ pub struct StaRun {
     preset_clear_arcs: bool,
     sdf: Option<PathBuf>,
     write_sdf: Option<PathBuf>,
+    clock_limits: bool,
+    no_crpr: bool,
     digits: u32,
 }
 
@@ -102,6 +104,8 @@ impl StaRun {
             preset_clear_arcs: false,
             sdf: None,
             write_sdf: None,
+            clock_limits: false,
+            no_crpr: false,
             digits: DEFAULT_TIME_DIGITS,
         }
     }
@@ -202,6 +206,23 @@ impl StaRun {
         self
     }
 
+    /// Has the run report the minimum pulse width and minimum period checks
+    /// that fail, instead of reporting paths, for [`parse_clock_limits`] to
+    /// read. The program lists violations alone, so a limit it lists no row
+    /// for passes or is one it does not check.
+    pub fn clock_limits(mut self) -> Self {
+        self.clock_limits = true;
+        self
+    }
+
+    /// Has the program give back no clock reconvergence pessimism, which it
+    /// does by default and `chronos::sta` does not model. The run prints the
+    /// setting on a [`CRPR_LINE`] of its own.
+    pub fn without_crpr(mut self) -> Self {
+        self.no_crpr = true;
+        self
+    }
+
     /// Number of decimals the report and the SDF file print; at least 1.
     pub fn digits(mut self, digits: u32) -> Self {
         self.digits = digits.max(1);
@@ -219,7 +240,14 @@ impl StaRun {
 
     fn command_file_from(&self, base: &Path) -> String {
         let mut tcl = self.setup_tcl(base);
-        if self.write_sdf.is_none() {
+        if self.clock_limits {
+            for flag in ["-min_pulse_width", "-min_period"] {
+                tcl.push_str(&format!(
+                    "report_check_types {flag} -violators -digits {}\n",
+                    self.digits
+                ));
+            }
+        } else if self.write_sdf.is_none() {
             tcl.push_str(&self.clock_report_tcl());
             tcl.push_str(&format!(
                 "report_checks -path_delay min_max -format full_clock_expanded \
@@ -269,6 +297,11 @@ impl StaRun {
             tcl.push_str(&format!(
                 "read_spef {}\n",
                 tcl_word(&base.join(sdf).to_string_lossy())
+            ));
+        }
+        if self.no_crpr {
+            tcl.push_str(&format!(
+                "set sta_crpr_enabled 0\nputs \"{CRPR_LINE}\\t$sta_crpr_enabled\"\n"
             ));
         }
         if self.preset_clear_arcs {
@@ -581,6 +614,21 @@ impl OpenSta {
         Ok(output)
     }
 
+    /// Runs a [`StaRun::clock_limits`] run and returns the program's stdout,
+    /// for [`parse_clock_limits`] to read. Paths resolve as for
+    /// [`Self::report`].
+    pub fn clock_limits_raw(&self, run: &StaRun) -> Result<String, OracleError> {
+        let output = self.with_command_file(run, Command::output)?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if !output.status.success() {
+            return Err(OracleError::Failed {
+                status: output.status,
+                stderr: tail(&stdout, 2000),
+            });
+        }
+        Ok(stdout.into_owned())
+    }
+
     /// Runs the same command file as [`Self::report`] and returns the exit
     /// status of the program, which alone says whether the run succeeded.
     /// What the program prints is not captured: its stdout and stderr are
@@ -887,6 +935,54 @@ fn violator(line: &str, kind: LimitKind) -> Option<Violator> {
     })
 }
 
+/// A row of the program's pulse width or period violation tables.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OracleLimit {
+    /// The pin, as `instance/pin`.
+    pub pin: String,
+    /// `high_pulse`, `low_pulse` or `period`, as [`crate::report::LimitRow`]
+    /// names them.
+    pub kind: &'static str,
+    /// The least width or period, in ps.
+    pub required_ps: f64,
+    /// The width or period found, in ps.
+    pub actual_ps: f64,
+    /// The slack the program prints.
+    pub slack_ps: f64,
+}
+
+/// Reads the violation tables of a [`StaRun::clock_limits`] run: rows of a
+/// pin, `(high)` or `(low)`, the required and the actual width and the slack,
+/// and rows of a pin, the period, the minimum period and the slack. Other
+/// lines are passed over.
+pub fn parse_clock_limits(text: &str) -> Vec<OracleLimit> {
+    text.lines()
+        .filter(|line| line.trim_end().ends_with("(VIOLATED)"))
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pin = fields.next()?.to_owned();
+            let second = fields.next()?;
+            let (kind, first) = match second {
+                "(high)" => ("high_pulse", None),
+                "(low)" => ("low_pulse", None),
+                number => ("period", Some(number.parse::<f64>().ok()?)),
+            };
+            let mut numbers = first
+                .into_iter()
+                .chain(fields.filter_map(|field| field.parse::<f64>().ok()));
+            let (a, b, slack_ps) = (numbers.next()?, numbers.next()?, numbers.next()?);
+            let (required_ps, actual_ps) = if kind == "period" { (b, a) } else { (a, b) };
+            Some(OracleLimit {
+                pin,
+                kind,
+                required_ps,
+                actual_ps,
+                slack_ps,
+            })
+        })
+        .collect()
+}
+
 /// The last `limit` characters of a text.
 fn tail(text: &str, limit: usize) -> String {
     let start = text
@@ -973,6 +1069,10 @@ pub fn diagnostic_record(line: &str) -> Option<(&'static str, &str)> {
     };
     Some((kind, code))
 }
+
+/// Starts the line a [`StaRun::without_crpr`] run prints its
+/// `sta_crpr_enabled` setting on.
+pub const CRPR_LINE: &str = "CHRONOS_CRPR";
 
 /// The marker a run prints before the name of the delay calculator it was
 /// told to use.

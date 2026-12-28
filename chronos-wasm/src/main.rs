@@ -17,8 +17,8 @@ use chronos::graph::{build, EdgeKind, TimingGraph, VertexId};
 use chronos::liberty::{parse as parse_library, Direction, Library, TimingSense};
 use chronos::netlist::{link, parse as parse_verilog, Design, Module, Netlist, Terminal};
 use chronos::sta::{
-    analyze, analyze_with_spef, Adjustment, Analysis, Path, PathPoint, TimingConstraints,
-    TimingResult, Transition,
+    analyze, analyze_with_spef, Adjustment, Analysis, ClockLimits, LimitKind, LimitStatus, Path,
+    PathPoint, TimingConstraints, TimingResult, Transition,
 };
 use chronos::{sdc, spef};
 
@@ -488,10 +488,15 @@ fn format_response(
 
     let wns_ps = wns_setup.min(wns_hold);
     let tns_ps = tns_setup + tns_hold;
-    let status = if paths.is_empty() {
-        "UNCONSTRAINED"
-    } else if wns_ps < 0.0 {
+    // Pulse width and period limits count with or without a timed path. A
+    // known violation comes before a limit that was not checked.
+    let limits = timing.clock_limits.status();
+    let status = if wns_ps < 0.0 || limits == LimitStatus::Violated {
         "VIOLATED"
+    } else if limits == LimitStatus::Unchecked {
+        "UNCHECKED"
+    } else if paths.is_empty() && limits == LimitStatus::NoLimits {
+        "UNCONSTRAINED"
     } else {
         "MET"
     };
@@ -649,6 +654,7 @@ fn format_response(
             .is_some_and(|(_, c)| c.propagation == chronos::sta::ClockPropagation::Propagated),
     );
     j.field_f64("wns_ps", wns_ps);
+    write_clock_limits(&mut j, &timing.clock_limits);
     j.field_f64("tns_ps", tns_ps);
     j.field_f64("wns_setup_ps", wns_setup);
     j.field_f64("tns_setup_ps", tns_setup);
@@ -940,6 +946,53 @@ fn write_stage(j: &mut JsonWriter, s: &EnrichedStage) {
     j.end_obj();
 }
 
+/// The `clock_limits` object of the summary: whether the design has pulse
+/// width or period limits and how they came out, each check, and each limit
+/// that was not checked.
+fn write_clock_limits(j: &mut JsonWriter, limits: &ClockLimits) {
+    let kind = |kind| match kind {
+        LimitKind::HighPulse => "high_pulse",
+        LimitKind::LowPulse => "low_pulse",
+        LimitKind::Period => "period",
+    };
+    j.key("clock_limits");
+    j.begin_obj();
+    j.field_str(
+        "status",
+        match limits.status() {
+            LimitStatus::NoLimits => "no_limits",
+            LimitStatus::Violated => "violated",
+            LimitStatus::Unchecked => "unchecked",
+            LimitStatus::Met => "met",
+        },
+    );
+    j.key("checks");
+    j.begin_arr();
+    for check in &limits.checks {
+        j.begin_obj();
+        j.field_str("pin", &check.pin);
+        j.field_str("clock", &check.clock);
+        j.field_str("kind", kind(check.kind));
+        j.field_f64("required_ps", check.required);
+        j.field_f64("actual_ps", check.actual);
+        j.field_f64("slack_ps", check.slack);
+        j.end_obj();
+    }
+    j.end_arr();
+    j.key("unchecked");
+    j.begin_arr();
+    for limit in &limits.unchecked {
+        j.begin_obj();
+        j.field_str("pin", &limit.pin);
+        j.field_opt_str("clock", limit.clock.as_deref());
+        j.field_str("kind", kind(limit.kind));
+        j.field_str("reason", &limit.reason.to_string());
+        j.end_obj();
+    }
+    j.end_arr();
+    j.end_obj();
+}
+
 /// Minimal, dependency-free RFC 8259 JSON serializer.
 struct JsonWriter {
     buf: String,
@@ -1167,6 +1220,49 @@ mod tests {
         serde_json::from_str::<serde_json::Value>(&met_json).expect("valid RFC 8259 JSON");
         assert!(met_json.contains("\"status\":\"MET\""), "{met_json}");
         assert!(met_json.contains("\"wns_ps\":0"), "{met_json}");
+    }
+
+    #[test]
+    fn an_unchecked_or_broken_limit_shows_in_the_status() {
+        // `A` of the first cell, `INV`.
+        let library = LIBERTY.replacen("pin ( A ) {", "pin ( A ) { min_period : 100;", 1);
+        assert_ne!(library, LIBERTY);
+        let status = |sdc: &str| {
+            let request = build_payload(
+                Some(230.0),
+                include_str!("../../fixtures/inv_chain/inv_chain.v"),
+                sdc,
+                "",
+            )
+            .replace(LIBERTY, &library);
+            let report: serde_json::Value =
+                serde_json::from_str(&run_sta_json(&request).unwrap()).unwrap();
+            report["status"].as_str().unwrap().to_owned()
+        };
+        // The clock of the fixture is virtual: it reaches no pin.
+        assert_eq!(
+            status(include_str!("../../fixtures/inv_chain/inv_chain.sdc")),
+            "UNCHECKED"
+        );
+        // Limits alone, with no timed path: checked, then broken.
+        let limits_only = |period: u32| {
+            let request = build_payload(
+                None,
+                "module top (clk);\n  input clk;\n  wire w;\n  \
+                 INV i (.A(clk), .ZN(w));\nendmodule\n",
+                &format!(
+                    "create_clock -name clk -period {period} [get_ports clk]\nset_input_transition 5 [get_ports clk]\n"
+                ),
+                "",
+            )
+            .replace(LIBERTY, &library);
+            let report: serde_json::Value =
+                serde_json::from_str(&run_sta_json(&request).unwrap()).unwrap();
+            assert!(report["paths"].as_array().unwrap().is_empty());
+            report["status"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(limits_only(230), "MET");
+        assert_eq!(limits_only(90), "VIOLATED");
     }
 
     #[test]
