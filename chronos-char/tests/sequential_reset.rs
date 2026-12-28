@@ -21,7 +21,7 @@ use chronos::sta::Transition::{self, Fall, Rise};
 use chronos_char::search;
 use chronos_char::{
     characterize, characterize_with_report, Assertion, Capture, Check, Corner, Error, Limits,
-    Measurement, Outcome, Rest, SetupHold, Simulator, Stimulus, Sweep,
+    Measurement, Outcome, Rest, SetupHold, Simulator, Stimulus, Sweep, Toggle, Toggled,
 };
 use std::cell::{Cell as Count, RefCell};
 use std::collections::BTreeMap;
@@ -444,7 +444,79 @@ fn captured(data_high: bool, inverting: bool) -> Transition {
     }
 }
 
+/// The leakage the stand-in draws in a resting state, in amperes.
+fn current(flop: &Flop, r: &Rest<'_>) -> f64 {
+    1e-9 * (1.0
+        + 2.0 * u8::from(r.clock_high) as f64
+        + 3.0 * u8::from(r.data_high) as f64
+        + 4.0 * u8::from(r.state_high) as f64
+        + flop
+            .pins
+            .iter()
+            .enumerate()
+            .map(|(i, pin)| {
+                let high = r
+                    .resets
+                    .iter()
+                    .find(|(name, _)| *name == pin.name)
+                    .unwrap()
+                    .1;
+                (8 << i) as f64 * u8::from(high) as f64
+            })
+            .sum::<f64>())
+}
+
+/// The energy of an input edge in the stand-in, in fJ, by the switching
+/// pin and the levels of every input and the stored bit before the edge.
+fn edge_energy(pin: &str, levels: &BTreeMap<&str, bool>, state: bool) -> f64 {
+    let pins = ["CK", "D", "RN", "P", "PD", "CDN", "R"];
+    let code: usize = pins
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| levels.get(*name) == Some(&true))
+        .map(|(i, _)| 1 << i)
+        .sum();
+    let pin = pins.iter().position(|&name| name == pin).unwrap();
+    (1000 * pin + 2 * code + usize::from(state)) as f64 / 16.0
+}
+
+const TOGGLE_REST_PS: f64 = 250.0;
+
 impl Simulator for Fake {
+    fn toggle(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        toggles: &[Toggle<'_>],
+    ) -> Result<Vec<Toggled>, Error> {
+        let flop = Flop::get(&cell.name);
+        let volts = corner.voltage;
+        Ok(toggles
+            .iter()
+            .map(|t| {
+                let mut state = t.from.clone();
+                let supply_fc = [0, 1].map(|_| {
+                    let mut levels: BTreeMap<&str, bool> = state.resets.iter().copied().collect();
+                    levels.insert("CK", state.clock_high);
+                    levels.insert("D", state.data_high);
+                    let energy = edge_energy(t.pin, &levels, state.state_high);
+                    if t.pin == "D" {
+                        state.data_high = !state.data_high;
+                    } else {
+                        let reset = state.resets.iter_mut().find(|r| r.0 == t.pin).unwrap();
+                        reset.1 = !reset.1;
+                    }
+                    (energy + 1000.0 * volts * current(flop, &state) * TOGGLE_REST_PS) / volts
+                });
+                assert_eq!(state, t.from);
+                Toggled {
+                    supply_fc,
+                    rest_ps: [TOGGLE_REST_PS; 2],
+                }
+            })
+            .collect())
+    }
+
     fn simulate(&self, _: &Cell, _: Corner, _: &[Stimulus]) -> Result<Vec<Measurement>, Error> {
         panic!("a flip-flop has no combinational stimuli")
     }
@@ -483,24 +555,7 @@ impl Simulator for Fake {
                 }
                 assert_eq!((r.clock, r.data), ("CK", "D"));
                 assert_eq!(r.clock_edge == Rise, flop.rising);
-                1e-9 * (1.0
-                    + 2.0 * u8::from(r.clock_high) as f64
-                    + 3.0 * u8::from(r.data_high) as f64
-                    + 4.0 * u8::from(r.state_high) as f64
-                    + flop
-                        .pins
-                        .iter()
-                        .enumerate()
-                        .map(|(i, pin)| {
-                            let high = r
-                                .resets
-                                .iter()
-                                .find(|(name, _)| *name == pin.name)
-                                .unwrap()
-                                .1;
-                            (8 << i) as f64 * u8::from(high) as f64
-                        })
-                        .sum::<f64>())
+                current(flop, r)
             })
             .collect())
     }
@@ -1745,6 +1800,124 @@ fn clock_power_groups_are_selected_only_with_the_resets_released() {
                 assert_eq!(selected, expected, "{} levels={levels} IQ={iq}", flop.cell);
             }
         }
+    }
+}
+
+/// Every edge of D, clear and preset from every realizable state: one that
+/// keeps the stored bit and every output selects one group holding that
+/// edge's own energy, and one that changes either selects none.
+#[test]
+fn input_power_groups_select_one_value_for_each_holding_edge_and_no_other() {
+    let text = characterize(LIB, &SWEEP, &Fake::new()).unwrap();
+    let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
+    for flop in &FLOPS {
+        let cell = lib.cell(flop.cell).unwrap();
+        let mut inputs = vec!["CK", "D"];
+        inputs.extend(flop.pins.iter().map(|pin| pin.name));
+        // The stored bit the asserted pins force, if any.
+        let forced = |levels: &BTreeMap<&str, bool>| {
+            let asserted: Vec<_> = flop
+                .pins
+                .iter()
+                .filter(|pin| levels[pin.name] == pin.active_high)
+                .collect();
+            match asserted.as_slice() {
+                [] => None,
+                [pin] => Some(pin.state_high),
+                _ => Some(flop.both.unwrap().0),
+            }
+        };
+        // What each output shows: with both pins asserted the levels of the
+        // two state variables, else the bit.
+        let outputs = |levels: &BTreeMap<&str, bool>, state: bool| -> Vec<bool> {
+            let both = flop.both.filter(|_| {
+                flop.pins
+                    .iter()
+                    .all(|pin| levels[pin.name] == pin.active_high)
+            });
+            cell.pins
+                .iter()
+                .filter_map(|pin| pin.function.as_ref())
+                .map(|function| {
+                    function.eval(&|name: &str| {
+                        Some(match (both, name) {
+                            (Some((first, _)), "IQ") => first,
+                            (Some((_, second)), _) => second,
+                            (None, name) => state == (name == "IQ"),
+                        })
+                    })
+                })
+                .collect()
+        };
+        let (mut held, mut changed) = (0, 0);
+        for &pin in inputs.iter().filter(|&&pin| pin != "CK") {
+            let groups = &cell
+                .pins
+                .iter()
+                .find(|p| p.name == pin)
+                .unwrap()
+                .internal_power;
+            for code in 0..1 << inputs.len() {
+                let levels: BTreeMap<&str, bool> = inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &name)| (name, code & (1 << i) != 0))
+                    .collect();
+                for state in [false, true] {
+                    if forced(&levels).is_some_and(|bit| bit != state) {
+                        continue;
+                    }
+                    let mut after = levels.clone();
+                    *after.get_mut(pin).unwrap() ^= true;
+                    let after_state = forced(&after).unwrap_or(state);
+                    let holds = state == after_state
+                        && outputs(&levels, state) == outputs(&after, after_state);
+                    let selected: Vec<_> = groups
+                        .iter()
+                        .filter(|group| {
+                            Expr::parse(group.when.as_deref().unwrap()).unwrap().eval(
+                                &|name: &str| {
+                                    Some(match name {
+                                        "IQ" => state,
+                                        other => {
+                                            assert_ne!(other, pin, "a condition on itself");
+                                            levels[other]
+                                        }
+                                    })
+                                },
+                            )
+                        })
+                        .collect();
+                    let what = format!("{} {pin} from {levels:?} IQ={state}", flop.cell);
+                    if !holds {
+                        assert!(selected.is_empty(), "{what}");
+                        changed += 1;
+                        continue;
+                    }
+                    assert_eq!(selected.len(), 1, "{what}");
+                    held += 1;
+                    assert_eq!(selected[0].related_pin.as_deref(), Some(pin));
+                    let table = if levels[pin] {
+                        &selected[0].fall_power
+                    } else {
+                        &selected[0].rise_power
+                    };
+                    let expected = edge_energy(pin, &levels, state);
+                    for &slew in SWEEP.slews_ps {
+                        for &load in SWEEP.loads_ff {
+                            let found = table.as_ref().unwrap().eval(slew, load);
+                            assert!(
+                                (found - expected).abs() < 1e-9,
+                                "{what}: {found} vs {expected} fJ"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Eight data edges with the pins released, and more with them.
+        assert!(held > 8, "{}: {held}", flop.cell);
+        assert!(changed > 0, "{}", flop.cell);
     }
 }
 
