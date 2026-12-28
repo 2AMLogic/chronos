@@ -58,9 +58,9 @@
 use super::search::{self, Missing, SearchError};
 use super::write;
 use super::{
-    constraint_name, groups, identifier, internal_energy, other, ramp_lead, Assertion, Capture,
-    Check, Constraint, Error, Item, Job, Leakage, Measurement, Outcome, Power, Report, Reset, Rest,
-    SearchReport, Timing,
+    constraint_name, groups, internal_energy, other, partition_pins, ramp_lead, validate_cell,
+    Assertion, Capture, Check, Constraint, Error, Job, Leakage, Measurement, Outcome, Power,
+    Report, Reset, Rest, SearchReport, Timing,
 };
 use chronos::liberty::{Cell, ClearPreset, Direction, Expr, FlipFlop, Group, Pin, TimingSense};
 use chronos::sta::Transition::{self, Fall, Rise};
@@ -327,39 +327,7 @@ pub(super) fn control_pins(cell: &Cell) -> Result<Vec<(&str, bool)>, Error> {
 /// Read the flip-flop of a cell with an `ff` group: its clock and data pins,
 /// its clear and preset pins, and the outputs that show its state.
 pub(crate) fn plan<'a>(cell: &'a Cell, group: &Group, ff: &'a FlipFlop) -> Result<Flop<'a>, Error> {
-    for item in &group.items {
-        if let Item::Group(child) = item {
-            if !matches!(child.name, "pin" | "pg_pin" | "ff") {
-                return Err(Error::Invalid(format!(
-                    "unsupported {} group in {}",
-                    child.name, cell.name
-                )));
-            }
-        }
-    }
-    if groups(&group.items, "pin").any(|p| {
-        p.items
-            .iter()
-            .any(|item| matches!(item, Item::Attr(a) if a.name == "three_state"))
-    }) {
-        return Err(Error::Invalid(format!(
-            "three-state output in {}",
-            cell.name
-        )));
-    }
-    identifier(&cell.name)?;
-    // The writer emits no `pg_pin` groups, so a function of the supply pins
-    // would name pins the library does not declare.
-    if groups(&group.items, "ff").any(|g| {
-        g.items
-            .iter()
-            .any(|item| matches!(item, Item::Attr(a) if a.name == "power_down_function"))
-    }) {
-        return Err(Error::Invalid(format!(
-            "unsupported power_down_function in {}",
-            cell.name
-        )));
-    }
+    validate_cell(cell, group, Some("ff"))?;
     if ff.clocked_on_also.is_some() {
         return Err(Error::Invalid(format!(
             "unsupported clocked_on_also in {}",
@@ -387,16 +355,7 @@ pub(crate) fn plan<'a>(cell: &'a Cell, group: &Group, ff: &'a FlipFlop) -> Resul
         )));
     };
     let data = data.as_str();
-    let mut inputs = Vec::new();
-    let mut outputs = Vec::new();
-    for pin in &cell.pins {
-        identifier(&pin.name)?;
-        match pin.direction {
-            Direction::Input => inputs.push(pin.name.as_str()),
-            Direction::Output => outputs.push(pin),
-            _ => return Err(Error::Invalid(format!("unsupported pin {}", pin.name))),
-        }
-    }
+    let (inputs, outputs) = partition_pins(cell)?;
     if inputs.len() != 2 + resets.len()
         || !inputs.contains(&clock)
         || !inputs.contains(&data)
