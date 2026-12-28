@@ -10,27 +10,24 @@
 //! changes to the other level while the latch is closed, and the measured
 //! edge opens it again. The data then holds, since an open latch follows it.
 //!
-//! The setup and hold tables come from the search in [`super::search`]
-//! against the closing edge, with the closing edge as the bench's active
-//! edge: the latch rests open at the first data level, the data moves at a
-//! margin from the measured closing edge, and the latch stays closed after
-//! it. A trial passes when the output ends within 5 % of the supply at the
-//! rail of the level the data holds at the closing edge. That is judged by
-//! the level alone, as a recovery or removal trial is: the output follows
-//! the data while the latch is open, so a delay from the closing edge says
-//! nothing about the capture. The settled reference moves the data a
-//! settled margin before the closing edge and returns it a settled margin
-//! after. An output that ends at the returned level shows a latch that
-//! stays transparent, which is [`Error::Transparent`].
+//! The setup and hold tables come from the sweep shared with
+//! [`super::flop`], against the closing edge, with the closing edge as the
+//! bench's active edge: the latch rests open at the first data level, the
+//! data moves at a margin from the measured closing edge, and the latch
+//! stays closed after it. A trial passes when the output ends within 5 %
+//! of the supply at the rail of the level the data holds at the closing
+//! edge. That is judged by the level alone, as a recovery or removal trial
+//! is: the output follows the data while the latch is open, so a delay from
+//! the closing edge says nothing about the capture. The settled reference
+//! moves the data a settled margin before the closing edge and returns it a
+//! settled margin after. An output that ends at the returned level shows a
+//! latch that stays transparent, which is [`Error::Transparent`].
 
 use super::flop::{
-    arc_type, captured, captured_ok, check_type, kept, named_pin, run, state_outputs, Bench, Point,
-    Trial,
+    arc_type, captured_ok, kept, named_pin, run, setup_hold_tables, state_outputs, Bench, Trial,
 };
 use super::write;
-use super::{
-    groups, identifier, other, Check, Constraint, Error, Item, Job, Measurement, Report, Timing,
-};
+use super::{groups, identifier, other, Error, Item, Job, Measurement, Report, Timing};
 use chronos::liberty::{Cell, Direction, Expr, Group, Latch as LibertyLatch, TimingSense};
 use chronos::sta::Transition::{self, Fall, Rise};
 use std::collections::BTreeMap;
@@ -268,77 +265,41 @@ pub(crate) fn characterize(
     // Setup and hold tables against the closing edge, searched on the first
     // output at the smallest load of the sweep and judged by the level
     // alone.
-    let closing = other(latch.opening);
     let (observed, inverting) = latch.outputs[0];
-    let load_ff = sweep.loads_ff[0];
-    let mut constraints = Vec::new();
-    for check in [Check::Setup, Check::Hold] {
-        let (mut rise, mut fall) = (Vec::new(), Vec::new());
-        for edge in [Rise, Fall] {
-            let values = if edge == Rise { &mut rise } else { &mut fall };
-            // The constrained transition leaves the first data level in a
-            // setup trial and returns to it in a hold trial.
-            let data_high = match check {
-                Check::Setup => edge == Fall,
-                Check::Hold => edge == Rise,
-                _ => unreachable!("a data check"),
-            };
-            for &enable_slew in sweep.slews_ps {
-                let enable_ramp_ps = t.ramp_ps(enable_slew, closing)?;
-                for &data_slew in sweep.slews_ps {
-                    let point = Point {
-                        bench: Bench {
-                            clock: latch.enable,
-                            data: latch.data,
-                            output: observed,
-                            clock_edge: closing,
-                            clock_ramp_ps: enable_ramp_ps,
-                            data_ramp_ps: t.ramp_ps(data_slew, edge)?,
-                            load_ff,
-                            reset: None,
-                        },
-                        pin: latch.data,
-                        edge,
-                        clock_slew_ps: enable_slew,
-                        data_slew_ps: data_slew,
-                        data_high,
-                        output_edge: captured(data_high, inverting),
-                    };
-                    // The reference moves the data before the closing edge
-                    // and returns it after. The output must end at the
-                    // level the edge captured; ending at the returned level
-                    // is a latch that stays transparent.
-                    let reference = point.capture(job, Trial::Settled)?;
-                    if !captured_ok(&reference, point.output_edge, voltage) {
-                        if kept(&reference, point.output_edge, voltage) {
-                            return Err(Error::Transparent {
-                                cell: cell.name.clone(),
-                                pin: observed.to_string(),
-                            });
-                        }
-                        return Err(Error::Measurement(format!(
-                            "{}/{observed} {}: the output did not hold the level the closing edge \
-                             captured with the data settled",
-                            cell.name, point.output_edge
-                        )));
-                    }
-                    values.push(point.search(
-                        job,
-                        check,
-                        |outcome| captured_ok(outcome, point.output_edge, voltage),
-                        report,
-                    )?);
+    let constraints = setup_hold_tables(
+        job,
+        latch.enable,
+        latch.data,
+        other(latch.opening),
+        (observed, inverting),
+        None,
+        |check, point| {
+            // The reference moves the data before the closing edge and
+            // returns it after. The output must end at the level the edge
+            // captured; ending at the returned level is a latch that stays
+            // transparent.
+            let reference = point.capture(job, Trial::Settled)?;
+            if !captured_ok(&reference, point.output_edge, voltage) {
+                if kept(&reference, point.output_edge, voltage) {
+                    return Err(Error::Transparent {
+                        cell: cell.name.clone(),
+                        pin: observed.to_string(),
+                    });
                 }
+                return Err(Error::Measurement(format!(
+                    "{}/{observed} {}: the output did not hold the level the closing edge \
+                     captured with the data settled",
+                    cell.name, point.output_edge
+                )));
             }
-        }
-        constraints.push(Constraint {
-            pin: latch.data,
-            related: latch.enable,
-            timing_type: check_type(check, closing),
-            rise: Some(rise),
-            fall: Some(fall),
-        });
-    }
+            point.search(
+                job,
+                check,
+                |outcome| captured_ok(outcome, point.output_edge, voltage),
+                report,
+            )
+        },
+    )?;
 
     write::cell(
         text,
