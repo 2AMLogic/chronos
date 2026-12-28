@@ -391,14 +391,24 @@ enable's the largest charge through its source around the opening edge
 over the enable-to-output grid.
 
 **Timing a design with the library.** `chronos::sta` reads a latch by its
-timing groups alone, as it reads a flip-flop, and does no time borrowing.
-It times the data-to-output arc like any combinational arc, whatever the
-phase of the enable; it launches paths from the opening edge of the
-enable through the enable-to-output arc, as from a clock; and it checks
-setup and hold at the data pin against the closing edge. A path through
-the latch therefore cannot use the time the latch is open, and the engine
-does not model the latch closing: a transition at the data pin is timed
-through to the output whether the latch is open or closed.
+`latch` group as well as its timing groups: `enable` says which pin opens
+it and on which edge, `data_in` which pin is the data, and the output's
+`function` naming the state is what tells a tool the cell is a latch. The
+data pin is an endpoint checked for setup and hold against the closing edge
+of the enable, as before. The data-to-output arc is now crossed only when
+the latch is open: data reaching the pin while the latch is shut waits for
+the opening edge and launches there through the arc, and data reaching it
+while the latch is open launches on arrival and borrows the time since the
+opening edge from the logic behind the latch, after Sakallah, Mudge and
+Olukotun (ICCAD 1990); the most a latch lends is its open time less its
+setup time, and a report states what each latch lent and that limit. A path
+through a latch is captured on the edge that follows from that latch, and
+chains and loops of latches are timed by sweeping to a fixed point. The
+arcs the characterizer writes are the ones this needs: the data-to-output
+arc `combinational`, the enable-to-output arc on the opening edge, and the
+checks on the closing edge. The [sta module documentation](../chronos/src/sta.rs)
+states the model in full; [latches_sta.rs](../chronos-harness/tests/latches_sta.rs)
+compares it with OpenSTA.
 
 Minimum pulse width, the propagation arcs from a clear or preset pin to
 the outputs, a cell with both, latches with clear or preset, scan cells,

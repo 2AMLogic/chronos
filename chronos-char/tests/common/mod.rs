@@ -3,7 +3,7 @@
 //! time a flip-flop with an asynchronous reset pin the same way. Each test
 //! binary compiles the module and calls the helpers it needs.
 
-use chronos::liberty::{Library, Table, TimingType};
+use chronos::liberty::{Expr, Library, Table, TimingType};
 use chronos::sta::{self, Adjustment, Analysis, Transition};
 use chronos::{netlist, sdc};
 
@@ -316,7 +316,26 @@ pub fn latch_stages(lib: &Library, cell: &str, enable: &str, data: &str, outputs
             } else {
                 &arc.cell_fall
             };
-            let expected = stage(table, slew, load);
+            // A latch shut when the data reaches it holds the data for its
+            // opening edge, 500 ps into the period of 1000 ps for one that
+            // opens as the enable falls: the delay at its output is that
+            // wait and the arc's own.
+            let wait = match path.startpoint.as_str() {
+                "din" => {
+                    let opens_at_fall = matches!(
+                        &lib.cell(cell).unwrap().latches[0].enable,
+                        Some(Expr::Not(_))
+                    );
+                    let at_data = path
+                        .points
+                        .iter()
+                        .find(|p| p.pin == format!("lat/{data}"))
+                        .map_or(0.0, |p| p.arrival);
+                    (f64::from(opens_at_fall) * 500.0 - at_data).max(0.0)
+                }
+                _ => 0.0,
+            };
+            let expected = wait + stage(table, slew, load);
             assert!(
                 (stage_pin.delay - expected).abs() < 1e-9,
                 "{cell}/{pin} {analysis:?} {edge:?} from {}: {} vs {expected} ps",
