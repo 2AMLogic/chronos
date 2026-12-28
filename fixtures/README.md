@@ -330,8 +330,10 @@ prints the JSON report parsed from the oracle's text, which is how the
 `golden.json` files of the fixtures without parasitics were produced and how
 to reproduce them. An `.sdc` file under a fixture's `exceptions/` directory
 in place of the fixture name runs one exception case, and one under its
-`clocks/` directory a clock latency and uncertainty case. `chronos_report` takes `--wire-model two-moment` for the
-report of `chronos::sta` under its other wire model. A fixture with a SPEF file is run with it, and
+`clocks/` directory a clock latency and uncertainty case. `chronos_report` takes `--wire-model <model>`
+(`two-moment`, `two-moment-ramp`, `effective-capacitance`,
+`effective-capacitance-ramp` or `effective-capacitance-ramp-wire`) for the
+report of `chronos::sta` under another wire model. A fixture with a SPEF file is run with it, and
 `--delay-calculator <name>` sets the oracle's delay calculator. The harness
 tests do the same comparison automatically whenever `OPENSTA_BIN` is set or
 `sta` is on `PATH`, and skip with a message otherwise. The committed reports

@@ -1,7 +1,12 @@
 //! The effective capacitance a driver sees behind a resistive net: the load
 //! the delay and the transition tables of the driver are read at under
-//! [`WireModel::EffectiveCapacitance`](super::WireModel::EffectiveCapacitance)
-//! and [`WireModel::EffectiveCapacitanceRamp`](super::WireModel::EffectiveCapacitanceRamp).
+//! [`WireModel::EffectiveCapacitance`](super::WireModel::EffectiveCapacitance),
+//! [`WireModel::EffectiveCapacitanceRamp`](super::WireModel::EffectiveCapacitanceRamp)
+//! and
+//! [`WireModel::EffectiveCapacitanceRampWire`](super::WireModel::EffectiveCapacitanceRampWire).
+//! The last two share the fit: the ramp it gives the source, and the loads it
+//! reads the tables at, are the same under both, and only the wire behind the
+//! driver differs.
 //!
 //! # Model
 //!
@@ -83,6 +88,26 @@
 //! transition table, which an ideal clock may traverse, gives a step, and
 //! then the loads are those of the step model.
 //!
+//! ## The edge at the root of the wire
+//!
+//! `Tr` is the ramp of the source *behind* `Rd`, not the waveform at the
+//! pin of the driver: the driver's resistance and the near capacitance of the
+//! pi smooth it, and the 20–80 % transition at the root is longer than
+//! `0.6 Tr`. Under [`WireModel::EffectiveCapacitanceRampWire`] the wire is
+//! driven by the slew the model states at the driver, the transition table at
+//! `Cs`, which `through` turns into a linear edge of the full swing as under
+//! [`WireModel::TwoMomentRamp`](super::WireModel::TwoMomentRamp). That is
+//! the transition ngspice measures at the root of the real tree within 0.6 %
+//! (`ngspice_measures_the_fitted_sources_at_the_roots_of_their_trees` in
+//! `chronos-harness/tests/spef_sta.rs`), it is the slew the report states at
+//! the driver and the next cell reads, and a wire without resistance then
+//! hands it on unchanged, as a lump does. Driven by `Tr` instead, a receiver
+//! at the end of such a wire would switch faster than its own driver pin.
+//! Where the fit gives a step the wire is driven the same way, by the
+//! transition the table states at the loads of the step; an arc without a
+//! transition table gives no slew, and only an ideal clock, which ignores
+//! its wires, traverses one.
+//!
 //! # Iteration
 //!
 //! `Rd` is read at the load the driver is taken to see, which is what is
@@ -115,8 +140,13 @@
 //! # Failure policy
 //!
 //! Where the model gives no load the net is timed at its **total
-//! capacitance**, as under [`WireModel::Elmore`](super::WireModel::Elmore):
-//! the STA caller takes the fallback for every [`SolveError`] of the fitted
+//! capacitance**: under [`WireModel::EffectiveCapacitance`] and
+//! [`WireModel::EffectiveCapacitanceRamp`] as under
+//! [`WireModel::Elmore`](super::WireModel::Elmore), and under
+//! [`WireModel::EffectiveCapacitanceRampWire`] as under
+//! [`WireModel::TwoMomentRamp`](super::WireModel::TwoMomentRamp), whose
+//! wires the slew at the total still drives. The STA caller takes the
+//! fallback for every [`SolveError`] of the fitted
 //! solve, and for the step source when `Rd` is not a positive finite number,
 //! a delay table that does not rise with its load or has no load axis; when
 //! a crossing or slope is not finite, or the load-dependent change is too

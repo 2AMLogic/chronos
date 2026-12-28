@@ -4,23 +4,27 @@
 //! loads, wire delays, arrivals and slacks its `README.md` derives by hand,
 //! and against its `golden.json`: once under the default wire model, whose
 //! derivation is the golden report, once under the two-moment wire model,
-//! which degrades the slew along a wire, and once under the
+//! which degrades the slew along a wire, once under the
 //! effective-capacitance model, which loads each driver with less than its
-//! whole net, and once under the effective-capacitance model with the
+//! whole net, once under the effective-capacitance model with the
 //! source of each driver fitted to its own tables, a ramp in place of the
-//! step. The fixtures that state `set_load` wire loads are analyzed once
+//! step, and once under that fitted source with the wire timed by the ramp
+//! model. The fixtures that state `set_load` wire loads are analyzed once
 //! more with those loads turned into a SPEF file whose resistances are all
 //! zero, which must change nothing.
 //!
 //! The analysis is then compared with the OpenSTA oracle. No delay
 //! calculator of that program uses the wire model of `chronos::sta`, so the
 //! two do not agree within [`TOLERANCE`], and the tolerance is not widened
-//! to make them: each test below states how far apart they are and why.
-//! The wires under the two-moment model and under the ramp model are also
-//! simulated by ngspice, each driven by a ramp of the slew its driver has in
-//! that analysis, and so is the fitted source of each driver of the
-//! effective-capacitance model with the ramp, into the tree it drives; those
-//! tests skip when ngspice is not installed.
+//! to make them: each test below states how far apart they are and why,
+//! and one test states the largest arrival, slew and slack difference of
+//! every wire model from each captured report. The wires under the
+//! two-moment model and under the ramp model are also simulated by ngspice,
+//! each driven by a ramp of the slew its driver has in that analysis, and so
+//! is the fitted source of each driver of the effective-capacitance model
+//! with the ramp, into the tree it drives, at its root and, under the model
+//! that times the wire by the ramp, at every receiver; those tests skip
+//! when ngspice is not installed.
 
 use std::error::Error;
 use std::fmt::Write as _;
@@ -39,7 +43,7 @@ use chronos_harness::report::{Analysis, PathPoint, PathReport, TimingReport, Tra
 
 #[path = "../../chronos/tests/common/rc_pipeline_drivers.rs"]
 mod rc_pipeline_drivers;
-use rc_pipeline_drivers::{Fitted, FITTED};
+use rc_pipeline_drivers::{Fitted, FITTED, WIRED, WIRED_WIRES};
 
 type R<T> = Result<T, Box<dyn Error>>;
 
@@ -328,10 +332,13 @@ fn a_spef_of_zero_resistances_equals_the_wire_loads_of_a_lumped_fixture() -> R<(
 
             // The effective-capacitance models read their tables at the total
             // capacitance of a net without resistance, so they change nothing
-            // either, the back-annotation included.
+            // either, the back-annotation included; the one whose wire is
+            // timed by the ramp model finds no moments in such a wire and
+            // hands the slew on unchanged, so neither does it.
             for wire_model in [
                 sta::WireModel::EffectiveCapacitance,
                 sta::WireModel::EffectiveCapacitanceRamp,
+                sta::WireModel::EffectiveCapacitanceRampWire,
             ] {
                 let options = sta::AnalysisOptions {
                     wire_model,
@@ -1102,12 +1109,16 @@ fn ramp_deck(
 /// crossing at the root, and `s_root`, the time between its 20 % and 80 %
 /// crossings; the first is what the model states as the driver's delay, since
 /// the fit puts that crossing at the tabulated delay from the moment the arc
-/// is launched.
+/// is launched. For each name in `loads` it records `d_<load>`, the time
+/// from that crossing at the root to the 50 % crossing at the load, and
+/// `s_<load>`, the time between the 20 % and 80 % crossings at the load: the
+/// wire delay and the slew the ramp model states there.
 fn fitted_deck(
     net: &spef::Net,
     netlist: &Netlist<'_>,
     constraints: &TimingConstraints,
     fitted: Fitted,
+    loads: &[&str],
 ) -> String {
     let (resistors, capacitors, resistance, capacitance) =
         elements(net, netlist, constraints, "root");
@@ -1135,6 +1146,15 @@ fn fitted_deck(
          .meas tran s_root TRIG v(root) VAL=0.2 RISE=1 TARG v(root) VAL=0.8 RISE=1"
     )
     .unwrap();
+    for load in loads {
+        let load = node(load);
+        writeln!(
+            deck,
+            ".meas tran d_{load} TRIG v(root) VAL=0.5 RISE=1 TARG v({load}) VAL=0.5 RISE=1\n\
+             .meas tran s_{load} TRIG v({load}) VAL=0.2 RISE=1 TARG v({load}) VAL=0.8 RISE=1"
+        )
+        .unwrap();
+    }
     deck.push_str(".end\n");
     deck
 }
@@ -2049,6 +2069,304 @@ fn the_fitted_effective_capacitance_model_differs_from_both_oracle_reports_by_th
     Ok(())
 }
 
+/// OpenSTA 3.1.0 `dmp_ceff_elmore` minus the fitted model whose wire is
+/// timed by the ramp model, in ps.
+const WIRED_RECORDED: [Recorded; 8] = [
+    ("dout", Analysis::Min, -0.2087, 0.0, -0.2087),
+    ("dout", Analysis::Max, -0.2087, 0.0, 0.2087),
+    ("ff1/D", Analysis::Min, 0.0, -0.2442, 0.2442),
+    ("ff1/D", Analysis::Max, 0.0, -0.2442, -0.2442),
+    ("ff2/D", Analysis::Min, -1.1987, -0.6741, -0.5246),
+    ("ff2/D", Analysis::Max, -1.1616, -0.8792, 0.2824),
+    ("tap", Analysis::Min, -1.2058, 0.0, -1.2058),
+    ("tap", Analysis::Max, -1.2058, 0.0, 1.2058),
+];
+
+/// OpenSTA 3.1.0 `lumped_cap` minus the same model, in ps.
+const WIRED_AGAINST_LUMPED: [Recorded; 8] = [
+    ("dout", Analysis::Min, -9.1305, 0.0, -9.1305),
+    ("dout", Analysis::Max, -9.1305, 0.0, 9.1305),
+    ("ff1/D", Analysis::Min, 0.0, -4.9401, 4.9401),
+    ("ff1/D", Analysis::Max, 0.0, -4.9401, -4.9401),
+    ("ff2/D", Analysis::Min, -19.0966, -8.5130, -10.5836),
+    ("ff2/D", Analysis::Max, -19.1027, -7.4462, 11.6565),
+    ("tap", Analysis::Min, -14.9159, 0.0, -14.9159),
+    ("tap", Analysis::Max, -14.9159, 0.0, 14.9159),
+];
+
+/// The cell delay and the slew at the output of `ff2/Q` under the same
+/// model, in ps: `dout` has no SPEF block, so the flop reads its tables at
+/// the lumped 12 fF, at the 21.0124 ps its clock pin has.
+const WIRED_LUMPED: [(&str, Transition, f64, f64); 2] = [
+    ("ff2/Q", Transition::Rise, 38.5037, 20.2025),
+    ("ff2/Q", Transition::Fall, 35.5037, 20.2025),
+];
+
+/// The wire delay the back-annotation states from the driver of the net
+/// bit to the pin `load`, for `edge` under `analysis`.
+#[track_caller]
+fn annotated_wire(
+    netlist: &Netlist<'_>,
+    result: &TimingResult,
+    load: &str,
+    edge: Transition,
+    analysis: Analysis,
+) -> f64 {
+    let wire = result
+        .annotations
+        .wires
+        .iter()
+        .find(|wire| netlist.report_name(wire.load) == load)
+        .unwrap_or_else(|| panic!("no annotated wire to {load}"));
+    let delays = match edge {
+        Transition::Rise => wire.rise,
+        Transition::Fall => wire.fall,
+    };
+    match analysis {
+        Analysis::Min => delays.min,
+        Analysis::Max => delays.max,
+    }
+    .unwrap_or_else(|| panic!("no {edge} wire delay to {load} under {analysis}"))
+}
+
+#[test]
+fn rc_pipeline_under_the_fitted_model_with_ramp_wires_matches_its_hand_derivation() -> R<()> {
+    rc_pipeline_netlist(
+        sta::WireModel::EffectiveCapacitanceRampWire,
+        |netlist, result, report| -> R<()> {
+            report.validate()?;
+            assert_eq!(result.paths.len(), 8, "one path per endpoint and analysis");
+
+            // The loads are the totals, as under every model that reads a
+            // driver at an effective capacitance: the model moves no
+            // capacitance. The wires, wherever a path meets them on the edge
+            // it times, and the drivers at their fitted loads.
+            let mut met = Vec::new();
+            let mut driven = Vec::new();
+            for path in &report.paths {
+                for (pin, load) in LOADS {
+                    for point in points(path, pin) {
+                        let cap = point.cap_ff.expect("a driver states its load");
+                        assert!((cap - load).abs() <= TOLERANCE.ff, "{pin}: {cap} fF");
+                    }
+                }
+                for (_, edge, load, _, delay, slew) in WIRED_WIRES {
+                    for point in points(path, load).filter(|point| point.transition == edge) {
+                        near(point.delay_ps, delay, load);
+                        near(point.slew_ps.unwrap(), slew, load);
+                        if !met.contains(&(load, edge)) {
+                            met.push((load, edge));
+                        }
+                    }
+                }
+                for (pin, edge, delay, slew, _, _, _) in WIRED {
+                    for point in points(path, pin).filter(|point| point.transition == edge) {
+                        near(point.delay_ps, delay, pin);
+                        near(point.slew_ps.unwrap(), slew, pin);
+                        if !driven.contains(&(pin, edge)) {
+                            driven.push((pin, edge));
+                        }
+                    }
+                }
+                for (pin, edge, delay, slew) in WIRED_LUMPED {
+                    for point in points(path, pin).filter(|point| point.transition == edge) {
+                        near(point.delay_ps, delay, pin);
+                        near(point.slew_ps.unwrap(), slew, pin);
+                    }
+                }
+            }
+            // Every driver edge of `WIRED` is on a path, and so are eight
+            // of the ten wire ends of `WIRED_WIRES`: the falling edges of
+            // the clock net, which no path times, are the other two.
+            assert_eq!(driven.len(), WIRED.len(), "{driven:?}");
+            assert_eq!(met.len(), 8, "{met:?}");
+
+            // The path that fails setup at ff2/D: the clock buffer switches
+            // at its fitted delay and the wire to ff1/CK hands its slew on,
+            // slowed by the wire.
+            let setup = path(report, "ff2/D", Analysis::Max);
+            for (pin, transition, arrival) in [
+                ("clk", Transition::Rise, 0.0),
+                ("ckbuf/Z", Transition::Rise, 23.4304),
+                ("ff1/CK", Transition::Rise, 29.4401),
+                ("ff1/Q", Transition::Fall, 61.4471),
+                ("u1/A", Transition::Fall, 68.8173),
+                ("u1/ZN", Transition::Rise, 100.7098),
+                ("ff2/D", Transition::Rise, 107.9477),
+            ] {
+                let point = setup.points.iter().find(|point| point.pin == pin);
+                let point = point.unwrap_or_else(|| panic!("no point {pin}"));
+                assert_eq!(point.transition, transition, "{pin}");
+                near(point.arrival_ps, arrival, pin);
+            }
+            let captured = setup.capture_points.last().ok_or("a capture network")?;
+            assert_eq!(captured.pin, "ff2/CK");
+            near(captured.arrival_ps, 80.0 + 32.6518, "the capture edge");
+
+            // Arrival, required time and slack of every endpoint.
+            for (endpoint, analysis, arrival, required, slack) in [
+                ("dout", Analysis::Max, 71.1555, 75.0, 3.8445),
+                ("dout", Analysis::Min, 68.1555, -2.0, 70.1555),
+                ("tap", Analysis::Max, 75.4409, 75.0, -0.4409),
+                ("tap", Analysis::Min, 72.4409, -2.0, 74.4409),
+                ("ff1/D", Analysis::Max, 40.0, 96.4401, 56.4401),
+                ("ff1/D", Analysis::Min, 40.0, 34.4401, 5.5599),
+                ("ff2/D", Analysis::Max, 107.9477, 99.9062, -8.0415),
+                ("ff2/D", Analysis::Min, 103.1116, 36.629, 66.4826),
+            ] {
+                let path = path(report, endpoint, analysis);
+                near(path.arrival_ps, arrival, endpoint);
+                near(path.required_ps, required, endpoint);
+                near(path.slack_ps, slack, endpoint);
+            }
+            near(report.worst_negative_slack_ps, -8.0415, "WNS");
+            near(report.total_negative_slack_ps, -8.4824, "TNS");
+
+            // A back-annotation states the delay the forward sweep gave,
+            // for the arcs of the fitted drivers and for the wires behind
+            // them alike, on every edge a path was timed on.
+            for (instance, from, to, pin, edge, endpoint) in [
+                ("ckbuf", "A", "Z", "ckbuf/Z", Transition::Rise, "dout"),
+                ("ff1", "CK", "Q", "ff1/Q", Transition::Rise, "tap"),
+                ("ff1", "CK", "Q", "ff1/Q", Transition::Fall, "tap"),
+                ("u1", "A", "ZN", "u1/ZN", Transition::Rise, "ff2/D"),
+                ("u1", "A", "ZN", "u1/ZN", Transition::Fall, "ff2/D"),
+                ("ff2", "CK", "Q", "ff2/Q", Transition::Rise, "dout"),
+            ] {
+                let analysis = if matches!(
+                    (pin, edge),
+                    ("ff1/Q", Transition::Fall) | ("u1/ZN", Transition::Fall)
+                ) {
+                    Analysis::Min
+                } else {
+                    Analysis::Max
+                };
+                let path = path(report, endpoint, analysis);
+                let point = points(path, pin)
+                    .find(|point| point.transition == edge)
+                    .unwrap_or_else(|| panic!("no {edge} at {pin}"));
+                let stated = annotated(netlist, result, instance, from, to, edge, analysis);
+                assert!(
+                    (stated - point.delay_ps).abs() <= 1e-9,
+                    "{instance}: {stated} annotated, {} propagated",
+                    point.delay_ps
+                );
+            }
+            for (_, edge, load, _, delay, _) in WIRED_WIRES {
+                for analysis in [Analysis::Min, Analysis::Max] {
+                    near(
+                        annotated_wire(netlist, result, load, edge, analysis),
+                        delay,
+                        &format!("the wire to {load} {edge} under {analysis}"),
+                    );
+                }
+            }
+            Ok(())
+        },
+    )??;
+    Ok(())
+}
+
+#[test]
+fn the_fitted_model_with_ramp_wires_differs_from_both_oracle_reports_by_the_recorded_amounts(
+) -> R<()> {
+    // Reproduce with `cargo test --locked -p chronos-harness --test spef_sta`.
+    let (_, native) = rc_pipeline_with(sta::WireModel::EffectiveCapacitanceRampWire)?;
+    for (calculator, recorded) in [
+        ("dmp_ceff_elmore", &WIRED_RECORDED),
+        ("lumped_cap", &WIRED_AGAINST_LUMPED),
+    ] {
+        let oracle = oracle(calculator)?;
+        check_recorded(&native, &oracle, recorded, calculator);
+        // The same pins, on the same edges, with the same loads and fanouts.
+        for ours in &native.paths {
+            let theirs = path(&oracle, &ours.endpoint, ours.analysis);
+            for (side, ours_pins, their_pins) in [
+                ("launch", &ours.points, &theirs.points),
+                ("capture", &ours.capture_points, &theirs.capture_points),
+            ] {
+                let what = format!("{calculator} {} {} {side}", ours.endpoint, ours.analysis);
+                assert_eq!(ours_pins.len(), their_pins.len(), "{what}");
+                for (point, reference) in ours_pins.iter().zip(their_pins) {
+                    assert_eq!(
+                        (&point.pin, point.transition, point.fanout),
+                        (&reference.pin, reference.transition, reference.fanout),
+                        "{what}"
+                    );
+                    if let (Some(ours), Some(theirs)) = (point.cap_ff, reference.cap_ff) {
+                        assert!((ours - theirs).abs() <= TOLERANCE.ff, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    // The clock buffer is the fitted driver, within a quarter of a ps of the
+    // oracle in delay and 1.2 ps in slew, as under the fitted model without
+    // the ramp wire; and its wire to ff2/CK is within 0.6 ps of the oracle's,
+    // where the Elmore delay was 1.0 ps away.
+    let oracle = oracle("dmp_ceff_elmore")?;
+    let at = |report: &TimingReport, pin: &str| -> (f64, f64) {
+        let point = report
+            .paths
+            .iter()
+            .flat_map(|path| points(path, pin))
+            .next()
+            .ok_or_else(|| format!("no point {pin}"))
+            .unwrap();
+        (point.delay_ps, point.slew_ps.unwrap())
+    };
+    let (ours, theirs) = (at(&native, "ckbuf/Z"), at(&oracle, "ckbuf/Z"));
+    assert!(
+        (ours.0 - theirs.0).abs() < 0.25,
+        "{ours:?} against {theirs:?}"
+    );
+    assert!(
+        (ours.1 - theirs.1).abs() < 1.2,
+        "{ours:?} against {theirs:?}"
+    );
+    for (load, _) in [("ff1/CK", ()), ("ff2/CK", ())] {
+        let ours = at(&native, load).0;
+        let theirs = at(&oracle, load).0;
+        assert!(
+            (ours - theirs).abs() < 0.6,
+            "{load}: {ours} against {theirs}"
+        );
+    }
+    // The receivers see the oracle's slews nearer than the fitted model
+    // without the ramp wire, which handed the drivers' slews on unchanged:
+    // no receiver is more than 2.21 ps from the oracle, where the slews
+    // passed on were up to 5.25 ps away.
+    let (_, fitted) = rc_pipeline_with(sta::WireModel::EffectiveCapacitanceRamp)?;
+    for (_, edge, load, ..) in WIRED_WIRES {
+        let Some(theirs) = oracle
+            .paths
+            .iter()
+            .flat_map(|path| points(path, load))
+            .find(|point| point.transition == edge)
+        else {
+            continue;
+        };
+        let slew = |report: &TimingReport| {
+            report
+                .paths
+                .iter()
+                .flat_map(|path| points(path, load))
+                .find(|point| point.transition == edge)
+                .map(|point| point.slew_ps.unwrap())
+        };
+        let (Some(ours), Some(before)) = (slew(&native), slew(&fitted)) else {
+            continue;
+        };
+        assert!(
+            (ours - theirs.slew_ps.unwrap()).abs() <= (before - theirs.slew_ps.unwrap()).abs(),
+            "{load} {edge}: {ours} against {}, was {before}",
+            theirs.slew_ps.unwrap()
+        );
+    }
+    Ok(())
+}
+
 /// The widest arrival difference from the default calculator of the oracle
 /// over the endpoints of `rc_pipeline`, under each wire model.
 #[test]
@@ -2060,6 +2378,7 @@ fn the_widest_arrival_difference_of_every_wire_model_is_the_recorded_one() -> R<
     let (_, ramp) = rc_pipeline_with(sta::WireModel::TwoMomentRamp)?;
     let (_, ceff) = rc_pipeline_with(sta::WireModel::EffectiveCapacitance)?;
     let (_, fitted) = rc_pipeline_with(sta::WireModel::EffectiveCapacitanceRamp)?;
+    let (_, wired) = rc_pipeline_with(sta::WireModel::EffectiveCapacitanceRampWire)?;
     for (native, recorded, widest, what) in [
         (&elmore, &RECORDED, 4.2899, "Elmore"),
         (&step, &TWO_MOMENT_RECORDED, 1.1927, "the step model"),
@@ -2075,6 +2394,12 @@ fn the_widest_arrival_difference_of_every_wire_model_is_the_recorded_one() -> R<
             &FITTED_RECORDED,
             1.8438,
             "the effective capacitance behind the fitted ramp",
+        ),
+        (
+            &wired,
+            &WIRED_RECORDED,
+            1.2058,
+            "the fitted ramp behind the ramp-driven wire",
         ),
     ] {
         near(
@@ -2154,7 +2479,7 @@ fn ngspice_measures_the_fitted_sources_at_the_roots_of_their_trees() -> R<()> {
                     .iter()
                     .find(|block| block.name == net)
                     .ok_or_else(|| format!("the SPEF file has no net {net}"))?;
-                let deck = fitted_deck(block, netlist, &constraints, fitted);
+                let deck = fitted_deck(block, netlist, &constraints, fitted, &[]);
                 let text = scratch.run(&ngspice, &format!("fitted{index}.cir"), &deck)?;
                 let simulated_delay = measurement(&text, "t_root")?;
                 let simulated_slew = measurement(&text, "s_root")?;
@@ -2200,5 +2525,235 @@ fn ngspice_measures_the_fitted_sources_at_the_roots_of_their_trees() -> R<()> {
             Ok(())
         },
     )?;
+    Ok(())
+}
+
+/// The slew at the driver of the wire to `load` on the edge `edge`, and the
+/// delay and the slew at the load, as `report` states them on a path that
+/// times that edge there.
+fn wire_timed(report: &TimingReport, load: &str, edge: Transition) -> Option<(f64, f64, f64)> {
+    report
+        .paths
+        .iter()
+        .flat_map(|path| [&path.points, &path.capture_points])
+        .flat_map(|points| points.windows(2))
+        .find(|pair| pair[1].pin == load && pair[1].transition == edge)
+        .map(|pair| {
+            (
+                pair[0].slew_ps.unwrap(),
+                pair[1].delay_ps,
+                pair[1].slew_ps.unwrap(),
+            )
+        })
+}
+
+/// What ngspice-47 measured at each receiver of an annotated net of
+/// `rc_pipeline` behind the fitted source of its driver, as the deck of
+/// [`fitted_deck`] states it with the source of [`WIRED`]: the driver and its
+/// edge, the receiver, the delay from the 50 % crossing at the root to that
+/// at the receiver, and the 20–80 % transition there, in ps. The clock
+/// buffer drives both edges with the same source, so its rising source
+/// stands for its falling edge too; the two edges of `ff1/Q` differ in the
+/// start of their source alone, which moves the whole response and neither
+/// the delay nor the transition.
+const WIRED_SIMULATED: [(&str, Transition, &str, f64, f64); 8] = [
+    ("ckbuf/Z", Transition::Rise, "ff1/CK", 5.807, 22.5564),
+    ("ckbuf/Z", Transition::Rise, "ff2/CK", 9.0125, 24.5673),
+    ("ff1/Q", Transition::Rise, "u1/A", 7.0331, 25.2243),
+    ("ff1/Q", Transition::Rise, "tap", 10.7485, 27.701),
+    ("ff1/Q", Transition::Fall, "u1/A", 7.0331, 25.2243),
+    ("ff1/Q", Transition::Fall, "tap", 10.7485, 27.701),
+    ("u1/ZN", Transition::Rise, "ff2/D", 7.0719, 21.5864),
+    ("u1/ZN", Transition::Fall, "ff2/D", 7.1347, 21.2129),
+];
+
+/// The widest relative error the test allows between the wire of the fitted
+/// model with ramp wires and the simulated response to the fitted source, at
+/// every receiver of `rc_pipeline`. With ngspice-47 the delay is 1.8 to
+/// 4.8 % high and the slew 6.8 to 16.1 % low: the root of a fitted source
+/// is not a linear edge, and its tail, which the far capacitance of the pi
+/// gives it, stretches the transition at every load beyond what a linear
+/// edge of the stated slew produces.
+const WIRED_DELAY_ERROR: f64 = 0.05;
+const WIRED_SLEW_ERROR: f64 = 0.17;
+
+#[test]
+fn ngspice_agrees_with_the_fitted_model_with_ramp_wires_on_the_wires_of_rc_pipeline() -> R<()> {
+    // Reproduce with `cargo test -p chronos-harness --test spef_sta ngspice -- --nocapture`.
+    let Some((ngspice, version)) = ngspice() else {
+        eprintln!(
+            "skipping: ngspice is not on PATH, so the wires of rc_pipeline were not simulated behind their fitted sources"
+        );
+        return Ok(());
+    };
+    eprintln!("simulating with {version}");
+    let (_, native) = rc_pipeline_with(sta::WireModel::EffectiveCapacitanceRampWire)?;
+    let scratch = Scratch::new()?;
+    let spef = spef::parse(&std::fs::read_to_string(
+        RC_PIPELINE.spef().ok_or("the fixture has parasitics")?,
+    )?)?;
+    let library = design::library()?;
+    let nets = [("ckbuf/Z", "ck"), ("ff1/Q", "tap"), ("u1/ZN", "n1")];
+    let receivers = |net: &str| -> Vec<&'static str> {
+        match net {
+            "ck" => vec!["ff1/CK", "ff2/CK"],
+            "tap" => vec!["u1/A", "tap"],
+            _ => vec!["ff2/D"],
+        }
+    };
+    design::with_design(
+        &RC_PIPELINE,
+        &library,
+        RC_PIPELINE.sdc(),
+        |netlist, constraints| {
+            for (index, (pin, edge, _, _, _, _, fitted)) in WIRED.into_iter().enumerate() {
+                let net = nets
+                    .iter()
+                    .find(|&&(driver, _)| driver == pin)
+                    .ok_or_else(|| format!("no annotated net is driven by {pin}"))?
+                    .1;
+                let block = spef
+                    .nets
+                    .iter()
+                    .find(|block| block.name == net)
+                    .ok_or_else(|| format!("the SPEF file has no net {net}"))?;
+                let loads = receivers(net);
+                let deck = fitted_deck(block, netlist, &constraints, fitted, &loads);
+                let text = scratch.run(&ngspice, &format!("wired{index}.cir"), &deck)?;
+                for load in &loads {
+                    let (driver, delay, slew) =
+                        wire_timed(&native, load, edge).ok_or("no timed wire")?;
+                    let simulated_delay = measurement(&text, &format!("d_{}", node(load)))?;
+                    let simulated_slew = measurement(&text, &format!("s_{}", node(load)))?;
+                    let (_, _, _, recorded_delay, recorded_slew) = *WIRED_SIMULATED
+                        .iter()
+                        .find(|&&(at, on, receiver, ..)| {
+                            at == pin && on == edge && receiver == *load
+                        })
+                        .ok_or("a recorded receiver")?;
+                    let delay_error = delay / simulated_delay - 1.0;
+                    let slew_error = slew / simulated_slew - 1.0;
+                    eprintln!(
+                        "{net} driven as {pin} {edge:?}: driver slew {driver:.4} ps; to {load}: \
+                         delay {delay:.4} against {simulated_delay:.4} ps ({:+.2} %); \
+                         slew {slew:.4} against {simulated_slew:.4} ps ({:+.2} %)",
+                        100.0 * delay_error,
+                        100.0 * slew_error
+                    );
+                    for (measured, recorded, what) in [
+                        (simulated_delay, recorded_delay, "the delay"),
+                        (simulated_slew, recorded_slew, "the slew"),
+                    ] {
+                        assert!(
+                            (measured / recorded - 1.0).abs() < 0.02,
+                            "{pin} {edge:?} to {load}: simulated {what} {measured}, recorded {recorded}"
+                        );
+                    }
+                    assert!(
+                        delay_error.abs() <= WIRED_DELAY_ERROR,
+                        "{pin} {edge:?} to {load}: delay error {delay_error:+.4}"
+                    );
+                    assert!(
+                        slew_error.abs() <= WIRED_SLEW_ERROR,
+                        "{pin} {edge:?} to {load}: slew error {slew_error:+.4}"
+                    );
+                }
+            }
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// The largest difference between a wire model of `chronos::sta` and each
+/// captured report of OpenSTA 3.1.0 over the eight paths of `rc_pipeline`:
+/// the arrival at the endpoint, the slew at any pin of the path, launch and
+/// capture alike, and the slack, in ps. The first triple is against
+/// `dmp_ceff_elmore`, its default calculator, the second against
+/// `lumped_cap`.
+const LARGEST: [(sta::WireModel, [f64; 3], [f64; 3]); 6] = [
+    (
+        sta::WireModel::Elmore,
+        [4.2899, 7.1494, 4.2899],
+        [21.5, 0.0, 18.0],
+    ),
+    (
+        sta::WireModel::TwoMoment,
+        [1.1927, 1.9206, 0.8178],
+        [17.0587, 5.2288, 13.5472],
+    ),
+    (
+        sta::WireModel::TwoMomentRamp,
+        [3.6672, 3.6318, 3.4713],
+        [21.6083, 3.5176, 17.1814],
+    ),
+    (
+        sta::WireModel::EffectiveCapacitance,
+        [7.6604, 5.7913, 6.8948],
+        [11.0161, 1.3581, 9.9359],
+    ),
+    (
+        sta::WireModel::EffectiveCapacitanceRamp,
+        [1.8438, 5.2539, 1.8438],
+        [19.0513, 2.1367, 15.5539],
+    ),
+    (
+        sta::WireModel::EffectiveCapacitanceRampWire,
+        [1.2058, 2.2025, 1.2058],
+        [19.1027, 4.9469, 14.9159],
+    ),
+];
+
+/// The largest absolute difference of arrival, slew and slack between the
+/// paths of `native` and those of `oracle`, in ps.
+fn largest(native: &TimingReport, oracle: &TimingReport) -> [f64; 3] {
+    let mut widest = [0.0_f64; 3];
+    for ours in &native.paths {
+        let (ours_pin, ours_edge) = (&ours.endpoint, ours.analysis);
+        let theirs = path(oracle, &ours.endpoint, ours.analysis);
+        widest[0] = widest[0].max((ours.arrival_ps - theirs.arrival_ps).abs());
+        widest[2] = widest[2].max((ours.slack_ps - theirs.slack_ps).abs());
+        for (ours, theirs) in [
+            (&ours.points, &theirs.points),
+            (&ours.capture_points, &theirs.capture_points),
+        ] {
+            assert_eq!(ours.len(), theirs.len(), "{} {}", ours_pin, ours_edge);
+            for (ours, theirs) in ours.iter().zip(theirs) {
+                if let (Some(ours), Some(theirs)) = (ours.slew_ps, theirs.slew_ps) {
+                    widest[1] = widest[1].max((ours - theirs).abs());
+                }
+            }
+        }
+    }
+    widest
+}
+
+#[test]
+fn the_largest_differences_of_every_wire_model_from_both_oracle_reports_are_the_recorded_ones(
+) -> R<()> {
+    // Reproduce with `cargo test --locked -p chronos-harness --test spef_sta`.
+    for (index, calculator) in ["dmp_ceff_elmore", "lumped_cap"].into_iter().enumerate() {
+        let oracle = oracle(calculator)?;
+        for (wire_model, against_default, against_lumped) in LARGEST {
+            let (_, native) = rc_pipeline_with(wire_model)?;
+            let recorded = if index == 0 {
+                against_default
+            } else {
+                against_lumped
+            };
+            let widest = largest(&native, &oracle);
+            for (what, measured, recorded) in [
+                ("the arrival", widest[0], recorded[0]),
+                ("the slew", widest[1], recorded[1]),
+                ("the slack", widest[2], recorded[2]),
+            ] {
+                near(
+                    measured,
+                    recorded,
+                    &format!("{wire_model:?} against {calculator}: {what}"),
+                );
+            }
+        }
+    }
     Ok(())
 }

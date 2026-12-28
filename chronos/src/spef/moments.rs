@@ -193,20 +193,30 @@ impl Net {
     /// The two-moment estimates of [`Net::two_moment_delays_ps`] for the tree
     /// rooted at the connection `driver`, whatever direction the file states
     /// for it, with the node naming rules [`Net::elmore_delays`] describes.
-    /// `wrap` turns the estimate at a load into the caller's value. With no
-    /// driver, the network is validated only.
+    /// `wrap` turns the estimate at a load into the caller's value. With `pi`
+    /// set, the second element is the pi model of the driving-point
+    /// admittance, from the same tree ([`Net::driving_point_pi`] states the
+    /// model); without it none is formed. With no driver, the network is
+    /// validated only: there are no delays and no pi.
     pub(crate) fn two_moment_delays<'a, T>(
         &'a self,
         driver: Option<&str>,
         pin_caps_ff: &[(&'a str, f64)],
         delimiters: NameDelimiters,
+        pi: bool,
         wrap: impl FnMut(TreeDelay) -> T,
-    ) -> Result<BTreeMap<String, T>, TreeError> {
+    ) -> Result<(BTreeMap<String, T>, Option<PiModel>), TreeError> {
         let tree = Tree::rooted(self, driver, pin_caps_ff, delimiters)?;
         if driver.is_none() {
-            return Ok(BTreeMap::new());
+            return Ok((BTreeMap::new(), None));
         }
-        load_delays(&tree, wrap)
+        let delays = load_delays(&tree, wrap)?;
+        let pi = if pi {
+            Some(tree.driving_point_pi(&tree.first_moments_ps()?)?)
+        } else {
+            None
+        };
+        Ok((delays, pi))
     }
 
     /// The pi model of the driving-point admittance at the connection

@@ -12,8 +12,9 @@
 //! file against the numbers derived by hand in the fixture's `README.md`.
 //!
 //! `--wire-model` is `elmore`, the default, `two-moment`,
-//! `two-moment-ramp`, `effective-capacitance` or
-//! `effective-capacitance-ramp` (`chronos::sta::WireModel`), and matters to
+//! `two-moment-ramp`, `effective-capacitance`,
+//! `effective-capacitance-ramp` or `effective-capacitance-ramp-wire`
+//! (`chronos::sta::WireModel`), and matters to
 //! a fixture with parasitics alone. The slews are those of the fixture
 //! library, between its own thresholds.
 
@@ -35,9 +36,10 @@ fn main() -> ExitCode {
                 "two-moment-ramp" => WireModel::TwoMomentRamp,
                 "effective-capacitance" => WireModel::EffectiveCapacitance,
                 "effective-capacitance-ramp" => WireModel::EffectiveCapacitanceRamp,
+                "effective-capacitance-ramp-wire" => WireModel::EffectiveCapacitanceRampWire,
                 _ => {
                     eprintln!(
-                        "unknown wire model {model:?}: elmore, two-moment, two-moment-ramp, effective-capacitance or effective-capacitance-ramp"
+                        "unknown wire model {model:?}: elmore, two-moment, two-moment-ramp, effective-capacitance, effective-capacitance-ramp or effective-capacitance-ramp-wire"
                     );
                     return ExitCode::from(2);
                 }
