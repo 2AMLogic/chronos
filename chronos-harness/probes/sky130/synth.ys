@@ -1,0 +1,19 @@
+# Maps sky130_block.v to the SKY130 HD standard cells with Yosys, for the
+# probe of chronos-harness (probes/sky130/README.md). The Liberty file is
+# the one scripts/sky130-probe.sh fetches and checks by SHA-256 into
+# target/pdk/ under the repository root, which is where this script reads
+# it from: nothing of the PDK is in this repository. scripts/sky130-probe.sh
+# synth runs it from the repository root and records the cell count that
+# `stat` prints; the log of the checked-in netlist is synth.log beside it.
+#
+# The lpflow_* cells are the isolation and level-shifter cells of the
+# library's low-power flow, which abc would otherwise pick for their AND
+# and OR functions; they are left out of the mapping, as a logic flow does.
+
+read_verilog chronos-harness/probes/sky130/sky130_block.v
+synth -top chronos_sky130_block -flatten
+dfflibmap -liberty target/pdk/sky130_fd_sc_hd__tt_025C_1v80.lib -dont_use sky130_fd_sc_hd__lpflow_*
+abc -liberty target/pdk/sky130_fd_sc_hd__tt_025C_1v80.lib -dont_use sky130_fd_sc_hd__lpflow_*
+opt_clean -purge
+stat -liberty target/pdk/sky130_fd_sc_hd__tt_025C_1v80.lib
+write_verilog -noattr chronos-harness/probes/sky130/sky130_block_netlist.v

@@ -692,6 +692,65 @@ fn retains_signed_clock_uncertainty_in_the_required_time_breakdown() {
     }
 }
 
+/// A `clock reconvergence pessimism` row is an adjustment with the sign of
+/// its analysis, after the uncertainty and before the check. The program
+/// prints the row on every check, zero where it gives nothing back, and a
+/// zero row adds no term, as a chronos report states none.
+#[test]
+fn reads_the_clock_reconvergence_pessimism_row_when_it_is_not_zero() {
+    let report = parse_report(SIMPLE_PATHS).unwrap();
+    for analysis in [Analysis::Min, Analysis::Max] {
+        assert!(
+            path(&report, "out1", analysis)
+                .adjustments
+                .iter()
+                .all(|term| term.label != "clock reconvergence pessimism"),
+            "{analysis}: a zero row adds no term"
+        );
+    }
+    // The late path of the hand-written report, given 4 ps back: the terms
+    // after the row and the required time move with it.
+    let credited = SIMPLE_PATHS
+        .replacen(
+            "   0.00   10.00   clock reconvergence pessimism\n  -2.00    8.00   clock uncertainty\n  -1.00    7.00   output external delay\n           7.00   data required time\n---------------------------------------------------------\n           7.00   data required time\n          -7.00   data arrival time\n---------------------------------------------------------\n           0.00   slack (MET)",
+            "   4.00   14.00   clock reconvergence pessimism\n  -2.00   12.00   clock uncertainty\n  -1.00   11.00   output external delay\n          11.00   data required time\n---------------------------------------------------------\n          11.00   data required time\n          -7.00   data arrival time\n---------------------------------------------------------\n           4.00   slack (MET)",
+            1,
+        )
+        .replacen(
+            "   0.00    0.00   clock network delay (ideal)\n   2.00    2.00   clock uncertainty\n  -3.00   -1.00   output external delay\n          -1.00   data required time\n---------------------------------------------------------\n          -1.00   data required time",
+            "   0.00    0.00   clock network delay (ideal)\n  -4.00   -4.00   clock reconvergence pessimism\n   2.00   -2.00   clock uncertainty\n  -3.00   -5.00   output external delay\n          -5.00   data required time\n---------------------------------------------------------\n          -5.00   data required time",
+            1,
+        )
+        .replacen("           8.00   slack (MET)", "          12.00   slack (MET)", 1);
+    assert_ne!(credited, SIMPLE_PATHS);
+    assert!(credited.matches("clock reconvergence pessimism").count() == 2);
+    let report = parse_report(&credited).unwrap();
+    report.validate().unwrap();
+    for (analysis, credit, uncertainty, external_delay, required, slack) in [
+        (Analysis::Max, 4.0, -2.0, -1.0, 11.0, 4.0),
+        (Analysis::Min, -4.0, 2.0, -3.0, -5.0, 12.0),
+    ] {
+        let path = path(&report, "out1", analysis);
+        assert_eq!(
+            path.adjustments
+                .iter()
+                .map(|term| (term.label.as_str(), term.delay_ps))
+                .collect::<Vec<_>>(),
+            [
+                ("clock reconvergence pessimism", credit),
+                ("clock uncertainty", uncertainty),
+                ("output external delay", external_delay)
+            ],
+            "{analysis}"
+        );
+        assert_eq!(path.required_ps, required, "{analysis}");
+        assert_eq!(path.slack_ps, slack, "{analysis}");
+    }
+    // A capture reference counts the clock rows before the credit alone.
+    let max = path(&report, "out1", Analysis::Max);
+    assert_eq!(max.capture_reference.unwrap().latency_ps, 0.0);
+}
+
 #[test]
 fn rejects_a_report_truncated_before_its_last_slack() {
     let text = captured("inv_chain");
@@ -1662,4 +1721,68 @@ fn the_live_oracle_reads_generated_wide_and_error_named_clocks() {
         out.report,
         parse_report(&captured("inv_chain").replace("vclk", "ErrorClk")).unwrap()
     );
+}
+
+#[test]
+fn the_command_file_reads_the_lef_files_before_the_libraries() {
+    let tcl = StaRun::new("block")
+        .lef("tech.lef")
+        .lef("cells lef[1].lef")
+        .liberty("cells.lib")
+        .verilog("block.v")
+        .sdc("block.sdc")
+        .command_file();
+    let lines: Vec<&str> = tcl.lines().collect();
+    let at = |line: &str| {
+        lines
+            .iter()
+            .position(|l| *l == line)
+            .unwrap_or_else(|| panic!("no line {line:?} in\n{tcl}"))
+    };
+    let tech = at(r#"read_lef "tech.lef""#);
+    let cells = at(r#"read_lef "cells lef\[1].lef""#);
+    let liberty = at(r#"read_liberty "cells.lib""#);
+    let verilog = at(r#"read_verilog "block.v""#);
+    assert!(tech < cells && cells < liberty && liberty < verilog);
+    // A run without a LEF file reads none, as the `sta` program cannot.
+    assert!(!StaRun::new("block")
+        .liberty("cells.lib")
+        .command_file()
+        .contains("read_lef"));
+}
+
+#[test]
+fn a_diagnostic_record_is_a_whole_word_and_keeps_its_bracketed_code() {
+    use chronos_harness::opensta::diagnostic_record;
+
+    assert_eq!(diagnostic_record("ErrorClk 100.000000 0.000000"), None);
+    assert_eq!(diagnostic_record("WarningNet 1.0"), None);
+    assert_eq!(
+        diagnostic_record("[WARNING ODB-0176] message"),
+        Some(("warning", "[WARNING ODB-0176]"))
+    );
+    assert_eq!(
+        diagnostic_record("  [ERROR STA-0001] message"),
+        Some(("error", "[ERROR STA-0001]"))
+    );
+    assert_eq!(
+        diagnostic_record("Error: no such file"),
+        Some(("error", "Error: no such file"))
+    );
+}
+
+#[test]
+fn report_rows_that_start_with_a_name_are_not_records() {
+    let text = "\
+Clock                   Period          Waveform
+----------------------------------------------------
+Error                 100.0000      0.0000   50.0000
+Error.bus             100.0000      0.0000   50.0000
+                                                 Error.n (net)
+Error: after the table
+";
+    let records: Vec<_> = chronos_harness::opensta::diagnostic_records(text)
+        .map(|(kind, _, line)| (kind, line))
+        .collect();
+    assert_eq!(records, [("error", "Error: after the table")]);
 }

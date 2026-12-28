@@ -30,7 +30,7 @@ use chronos_harness::compare::{compare, Tolerance};
 use chronos_harness::design;
 use chronos_harness::fixtures::{self, Fixture};
 use chronos_harness::opensta::{parse_report, OpenSta, ParseError, StaRun};
-use chronos_harness::report::TimingReport;
+use chronos_harness::report::{Analysis as ReportAnalysis, TimingReport};
 
 type R<T> = Result<T, Box<dyn Error>>;
 
@@ -531,6 +531,215 @@ fn recovery_pays_the_setup_uncertainty_and_removal_the_hold_uncertainty() -> R<(
     Ok(())
 }
 
+/// The `clock reconvergence pessimism` rows the oracle prints for the paths
+/// `startpoint` launches under `path_type`, with the delay they print.
+fn credit_rows(text: &str, startpoint: &str, path_type: &str) -> Vec<f64> {
+    let mut rows = Vec::new();
+    let mut inside = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with("Startpoint:") {
+            inside = line.starts_with(&format!("Startpoint: {startpoint} "));
+        } else if inside && line.starts_with("Path Type:") {
+            inside = line.ends_with(path_type);
+        } else if inside && line.starts_with("slack") {
+            inside = false;
+        } else if inside && line.ends_with("clock reconvergence pessimism") {
+            rows.push(line.split_whitespace().next().unwrap().parse().unwrap());
+        }
+    }
+    rows
+}
+
+/// The credit a path states in ps, positive where it relaxes its check.
+fn credit_of(path: &Path) -> f64 {
+    path.adjustments
+        .iter()
+        .filter(|adjustment| {
+            matches!(
+                adjustment,
+                Adjustment::SetupReconvergence(_) | Adjustment::HoldReconvergence(_)
+            )
+        })
+        .map(|adjustment| adjustment.signed())
+        .sum::<f64>()
+        * if path.analysis == Analysis::Max {
+            1.0
+        } else {
+            -1.0
+        }
+}
+
+fn reported<'a>(
+    report: &'a TimingReport,
+    endpoint: &str,
+    analysis: ReportAnalysis,
+) -> &'a chronos_harness::report::PathReport {
+    report
+        .paths
+        .iter()
+        .find(|path| path.endpoint == endpoint && path.analysis == analysis)
+        .unwrap_or_else(|| panic!("no {analysis:?} path to {endpoint}"))
+}
+
+/// A source latency that differs early from late is paid twice over at a
+/// check between two registers, once on the late launch and once on the
+/// early capture, and the difference is given back to the check as clock
+/// reconvergence pessimism, after the uncertainty and before the check: the
+/// slack of `reg_to_reg` is that of its baseline again. The path from `din`
+/// and the path to `dout` have a clock network on one side alone and keep
+/// paying it. Without the option the check pays the difference, and the
+/// comparison with the oracle fails.
+#[test]
+fn the_difference_of_an_early_and_a_late_source_latency_is_given_back() -> R<()> {
+    let fixture = &fixtures::ALL[2];
+    let sdc = case(fixture, "source_latency_early_late")?;
+    let text = captured(fixture, "source_latency_early_late")?;
+    let (result, native) = differential(
+        fixture,
+        "source_latency_early_late",
+        &sdc,
+        parse_report(&text),
+    )?;
+    let (early, late, setup, hold) = (8.0, 12.0, 5.0, 7.0);
+    let credit = late - early;
+    // The late analysis launches ff1 from the late source and captures ff2
+    // on the early edge a period later: the baseline slack of 11.6325 ps is
+    // paid the difference twice over and given it back once.
+    let max = path(&result, "ff2/D", Analysis::Max);
+    assert_eq!(max.startpoint, "ff1");
+    near(point(max, false, "clk").arrival, late, "launch source");
+    near(
+        point(max, true, "clk").arrival,
+        100.0 + early,
+        "capture source",
+    );
+    near(max.arrival, late + 102.79, "arrival");
+    near(max.capture, 100.0 + early + 26.3, "capture");
+    assert_eq!(
+        max.adjustments,
+        [
+            Adjustment::SetupUncertainty(setup),
+            Adjustment::SetupReconvergence(credit),
+            Adjustment::Setup(11.8775)
+        ]
+    );
+    near(
+        max.required,
+        max.capture - setup + credit - 11.8775,
+        "required",
+    );
+    near(max.slack, 11.6325 - setup, "slack");
+    let min = path(&result, "ff2/D", Analysis::Min);
+    near(point(min, false, "clk").arrival, early, "launch source");
+    near(point(min, true, "clk").arrival, late, "capture source");
+    near(min.arrival, early + 98.465, "arrival");
+    near(min.capture, late + 26.3, "capture");
+    assert_eq!(
+        min.adjustments,
+        [
+            Adjustment::HoldUncertainty(hold),
+            Adjustment::HoldReconvergence(credit),
+            Adjustment::Hold(3.551)
+        ]
+    );
+    near(min.slack, 68.614 - hold, "slack");
+    // The oracle states the credit with the sign of its analysis, after the
+    // uncertainty and before the check.
+    assert_eq!(
+        credit_rows(&text, "ff1", "max"),
+        [credit],
+        "the oracle states the setup credit"
+    );
+    assert_eq!(
+        credit_rows(&text, "ff1", "min"),
+        [-credit],
+        "the oracle states the hold credit"
+    );
+    assert_eq!(
+        reported(&native, "ff2/D", ReportAnalysis::Max)
+            .adjustments
+            .iter()
+            .map(|adjustment| adjustment.label.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "clock uncertainty",
+            "clock reconvergence pessimism",
+            "library setup time"
+        ]
+    );
+    // The input and the output path count the late source once against the
+    // early capture, or the other way round, and are given nothing back:
+    // the baseline slacks of 59.7, 25.725 and 81.275 ps lose the difference
+    // and the uncertainty.
+    for (endpoint, analysis, before, uncertainty) in [
+        ("ff1/D", Analysis::Max, 59.7, setup),
+        ("dout", Analysis::Max, 25.725, setup),
+        ("dout", Analysis::Min, 81.275, hold),
+    ] {
+        let path = path(&result, endpoint, analysis);
+        assert_eq!(
+            credit_of(path),
+            0.0,
+            "{endpoint} {analysis}: nothing is given back"
+        );
+        near(
+            path.slack,
+            before - uncertainty - credit,
+            &format!("{endpoint} {analysis}"),
+        );
+    }
+    for (startpoint, analysis) in [
+        ("din", "max"),
+        ("din", "min"),
+        ("ff2", "max"),
+        ("ff2", "min"),
+    ] {
+        assert_eq!(
+            credit_rows(&text, startpoint, analysis),
+            [0.0],
+            "{startpoint} {analysis}: the oracle states no credit"
+        );
+    }
+
+    // Without the option the check pays the difference: its setup slack is
+    // 4 ps worse, and the report no longer matches the oracle's.
+    let library = design::library()?;
+    let (constraints, uncredited) =
+        design::with_design(fixture, &library, &sdc, |netlist, constraints| {
+            let result = sta::analyze_with_options(
+                netlist,
+                &constraints,
+                None,
+                &sta::AnalysisOptions {
+                    clock_reconvergence: false,
+                    ..sta::AnalysisOptions::default()
+                },
+            )?;
+            Ok((constraints, result))
+        })?;
+    let max = path(&uncredited, "ff2/D", Analysis::Max);
+    assert_eq!(
+        credit_of(max),
+        0.0,
+        "nothing is given back without the option"
+    );
+    near(
+        max.slack,
+        11.6325 - setup - credit,
+        "slack without the credit",
+    );
+    let uncredited = TimingReport::from_sta(fixture.top(), &constraints, &uncredited);
+    let differences = compare(&uncredited, &parse_report(&text)?, TOLERANCE);
+    assert!(
+        differences
+            .iter()
+            .any(|difference| { format!("{difference:?}").contains("reconvergence") }),
+        "the uncredited report differs from the oracle on the credit: {differences}"
+    );
+    Ok(())
+}
+
 /// An uncertainty stated on the port of a clock is paid by the checks the
 /// clock captures and by no output delay: `dout` is the control, and keeps
 /// the baseline required time, while the four checks of the registers give
@@ -623,7 +832,7 @@ fn the_clock_cases_match_the_captured_oracle_reports() -> R<()> {
             count += 1;
         }
     }
-    assert_eq!(count, 5, "one captured report per case");
+    assert_eq!(count, 7, "one captured report per case");
     Ok(())
 }
 

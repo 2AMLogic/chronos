@@ -748,9 +748,8 @@ fn the_derate_cases_match_the_captured_oracle_reports() -> R<()> {
 
 /// Checks that the oracle gives no clock reconvergence credit on any path of
 /// a report: the row is 0.0000 wherever it states one. The cases have one
-/// clock whose source latency is the same early and late, so the credit,
-/// which `chronos::sta` does not model, is zero, and the comparison stands
-/// on its own.
+/// clock whose source latency is the same early and late and whose launch
+/// and capture paths share no cell, so the credit is zero.
 fn no_clock_reconvergence_credit(text: &str, case: &str) -> R<()> {
     let mut rows = 0;
     for line in text.lines() {

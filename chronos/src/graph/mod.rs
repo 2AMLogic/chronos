@@ -16,8 +16,21 @@
 //! pin. The related pin of a check or of a clock-to-output arc is the clock
 //! pin of a sequential cell. Timing starts at an input port and at such a
 //! clock pin, and ends at an output port and at a pin with a check; an
-//! `inout` port is both. Any other timing group — a three-state arc, a clock
-//! period or path check — is passed over: it is neither an edge nor a check.
+//! `inout` port is both.
+//!
+//! Any other timing group is passed over: it is neither an edge nor a check.
+//! That is every `three_state_*` arc, `three_state_enable` and
+//! `three_state_disable` included; the non-sequential checks
+//! `non_seq_setup_rising` and `non_seq_hold_rising`, which a cell states
+//! between two of its own pins, such as the set and the reset of a
+//! flip-flop; and `min_pulse_width`, `minimum_period`,
+//! `max_clock_tree_path`, `min_clock_tree_path` and the `nochange_*` checks.
+//! OpenSTA 3.1.0 differs: it times a `three_state_enable` and a
+//! `three_state_disable` arc as a delay from the enable pin to the output,
+//! and a `non_seq_*` arc as a setup or hold check between its two pins when
+//! the related pin carries a clock. A path through such an arc, or a
+//! violation of such a check, that OpenSTA reports is therefore absent from
+//! the analysis here.
 //!
 //! The levels follow Kahn's algorithm (A. B. Kahn, "Topological sorting of
 //! large networks", Communications of the ACM 5(11), 1962). A vertex that no
@@ -528,7 +541,7 @@ fn enable_pin(expr: &Expr) -> Option<(&str, bool)> {
 
 /// What a timing group of a cell is in the graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Role {
+pub(crate) enum Role {
     /// A combinational delay arc, which an edge carries.
     Combinational,
     /// The clock-to-output arc of a sequential cell, which an edge carries.
@@ -544,7 +557,7 @@ impl Role {
     /// The role of a timing group with `timing_type`, or `None` for a group
     /// the graph does not read. A `clear` or `preset` arc is read when
     /// `clear_preset_arcs` says so.
-    fn of(timing_type: Option<TimingType>, clear_preset_arcs: bool) -> Option<Self> {
+    pub(crate) fn of(timing_type: Option<TimingType>, clear_preset_arcs: bool) -> Option<Self> {
         match timing_type {
             None
             | Some(
@@ -850,8 +863,12 @@ mod tests {
                 ThreeStateDisable,
                 ThreeStateDisableRise,
                 ThreeStateDisableFall,
+                ThreeStateEnable,
                 NonUnate,
+                NonSeqSetupRising,
+                NonSeqHoldRising,
                 MinimumPeriod,
+                MinPulseWidth,
                 MaxClockTreePath,
                 MinClockTreePath,
                 NochangeHighHigh,
@@ -859,7 +876,11 @@ mod tests {
                 NochangeLowHigh,
                 NochangeLowLow,
             ] {
-                assert_eq!(Role::of(Some(passed), clear_preset_arcs), None);
+                assert_eq!(
+                    Role::of(Some(passed), clear_preset_arcs),
+                    None,
+                    "{passed:?}"
+                );
             }
         }
         // A clear or preset arc is a delay arc of its own kind, or nothing.

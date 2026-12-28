@@ -4,8 +4,9 @@ use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse as parse_design};
 use chronos::sdc;
 use chronos::sta::{
-    analyze, Adjustment, Analysis, ClockPropagation, InputConstraint, InputReference,
-    SdcConversionError as Error, StaError, TimingConstraints, TimingResult, Transition,
+    analyze, analyze_with_options, Adjustment, Analysis, AnalysisOptions, ClockPropagation,
+    InputConstraint, InputReference, SdcConversionError as Error, StaError, TimingConstraints,
+    TimingResult, Transition,
 };
 
 const DESIGN: &str = "module top(input a, input clk, output b);
@@ -294,13 +295,19 @@ fn a_bound_alone_times_only_its_analysis_and_matching_path() {
 }
 
 fn time_design(verilog: &str, sdc: &str) -> TimingResult {
+    time_design_with(verilog, sdc, &AnalysisOptions::default())
+}
+
+fn time_design_with(verilog: &str, sdc: &str, options: &AnalysisOptions) -> TimingResult {
     let library = stdcells();
     let design = parse_design(verilog).unwrap();
     let netlist = link(&design.modules[0], &library).unwrap();
     let constraints = sdc::parse(sdc, &netlist, &library).unwrap();
-    analyze(
+    analyze_with_options(
         &netlist,
         &TimingConstraints::try_from(&constraints).unwrap(),
+        None,
+        options,
     )
     .unwrap()
 }
@@ -1197,10 +1204,16 @@ fn an_uncertainty_on_a_port_reaches_the_checks_its_clock_captures_alone() {
 
 /// The constraints of `reg_to_reg`, propagated, and the commands that follow.
 fn propagated(commands: &str) -> TimingResult {
+    propagated_with(commands, &AnalysisOptions::default())
+}
+
+/// [`propagated`] under `options`.
+fn propagated_with(commands: &str, options: &AnalysisOptions) -> TimingResult {
     let sdc = include_str!("../../fixtures/reg_to_reg/reg_to_reg.sdc");
-    time_design(
+    time_design_with(
         include_str!("../../fixtures/reg_to_reg/reg_to_reg.v"),
         &format!("{sdc}\n{commands}\n"),
+        options,
     )
 }
 
@@ -1288,16 +1301,33 @@ fn source_latency_can_select_both_operating_condition_and_arrival() {
 }
 
 #[test]
+fn a_reversed_source_latency_adds_no_reconvergence_credit() {
+    let timing = propagated("set_clock_latency -source -early 20 [get_clocks clk]");
+    // This ordering already improves both slacks by 20 ps.
+    let setup = slack(&timing, "ff2/D", Analysis::Max, 11.6325 + 20.0);
+    assert_eq!(setup.adjustments, [Adjustment::Setup(11.8775)]);
+    let hold = slack(&timing, "ff2/D", Analysis::Min, 68.614 + 20.0);
+    assert_eq!(hold.adjustments, [Adjustment::Hold(3.551)]);
+}
+
+#[test]
 fn early_and_late_source_latencies_reach_the_launch_and_the_capture_apart() {
     let baseline = propagated("");
-    let latency = propagated(
-        "set_clock_latency -source -min 6 [get_clocks clk]\nset_clock_latency -source -max 9 [get_clocks clk]",
-    );
+    let early_late =
+        "set_clock_latency -source -min 6 [get_clocks clk]\nset_clock_latency -source -max 9 [get_clocks clk]";
     // The late analysis launches 9 ps late and captures 6 ps late; the early
-    // analysis the other way round. Neither gives the difference back.
+    // analysis the other way round. Without the credit nothing is given
+    // back, and every path pays the difference of 3 ps.
+    let uncredited = propagated_with(
+        early_late,
+        &AnalysisOptions {
+            clock_reconvergence: false,
+            ..AnalysisOptions::default()
+        },
+    );
     against_baseline(
         &baseline,
-        &latency,
+        &uncredited,
         |path| match path.analysis {
             Analysis::Max => 9.0,
             Analysis::Min => 6.0,
@@ -1307,16 +1337,43 @@ fn early_and_late_source_latencies_reach_the_launch_and_the_capture_apart() {
             Analysis::Min => 9.0,
         },
     );
-    let to_d = slack(&latency, "ff2/D", Analysis::Max, 11.6325 - 3.0);
+    let to_d = slack(&uncredited, "ff2/D", Analysis::Max, 11.6325 - 3.0);
     near_pair(
         [at_pin(to_d, false, "clk"), at_pin(to_d, true, "clk")],
         [9.0, 106.0],
     );
-    let to_d = slack(&latency, "ff2/D", Analysis::Min, 68.614 - 3.0);
+    let to_d = slack(&uncredited, "ff2/D", Analysis::Min, 68.614 - 3.0);
     near_pair(
         [at_pin(to_d, false, "clk"), at_pin(to_d, true, "clk")],
         [6.0, 9.0],
     );
+    slack(&uncredited, "dout", Analysis::Max, 25.725 - 3.0);
+    slack(&uncredited, "dout", Analysis::Min, 81.275 - 3.0);
+
+    // With the credit the check between the two registers gets the 3 ps
+    // difference of the source port back, as a term of its own before its
+    // check: its slack is that of the baseline again. The input and the
+    // output path have a clock network on one side alone and keep paying it.
+    let latency = propagated(early_late);
+    let to_d = slack(&latency, "ff2/D", Analysis::Max, 11.6325);
+    assert_eq!(
+        to_d.adjustments,
+        [
+            Adjustment::SetupReconvergence(3.0),
+            Adjustment::Setup(11.8775)
+        ]
+    );
+    near_pair(
+        [at_pin(to_d, false, "clk"), at_pin(to_d, true, "clk")],
+        [9.0, 106.0],
+    );
+    let to_d = slack(&latency, "ff2/D", Analysis::Min, 68.614);
+    assert_eq!(
+        to_d.adjustments,
+        [Adjustment::HoldReconvergence(3.0), Adjustment::Hold(3.551)]
+    );
+    slack(&latency, "ff1/D", Analysis::Max, 59.7 - 3.0);
+    slack(&latency, "ff1/D", Analysis::Min, 22.3 - 3.0);
     slack(&latency, "dout", Analysis::Max, 25.725 - 3.0);
     slack(&latency, "dout", Analysis::Min, 81.275 - 3.0);
 
@@ -1591,16 +1648,23 @@ fn a_timing_derate_scales_the_delays_before_the_worst_path_is_selected() {
     // A late clock factor of 1.5 moves the register path to 21.8 * 1.5 +
     // 46.48 = 79.18 ps, past the input path, which pays no clock stage: the
     // worst path is found among the derated delays, and is the register
-    // path, timed with the scaled clock and unscaled data stages.
+    // path, timed with the scaled clock and unscaled data stages. The clock
+    // reconvergence credit is off here, as both registers share ckbuf.
     let constraints = sdc::parse(
         &format!("{sdc}\nset_timing_derate -late -clock -cell_delay 1.5"),
         &netlist,
         &library,
     )
     .unwrap();
-    let derated = analyze(
+    let uncredited = AnalysisOptions {
+        clock_reconvergence: false,
+        ..AnalysisOptions::default()
+    };
+    let derated = analyze_with_options(
         &netlist,
         &TimingConstraints::try_from(&constraints).unwrap(),
+        None,
+        &uncredited,
     )
     .unwrap();
     let derated_worst = worst(&derated);
@@ -1620,6 +1684,18 @@ fn a_timing_derate_scales_the_delays_before_the_worst_path_is_selected() {
         );
     }
     assert!((point(derated_worst, "ff1/CK").arrival - 32.7).abs() < 1e-9);
+
+    // With the credit, on by default, the register path is given the 10.9 ps
+    // the derate parts the two arrivals at ckbuf/Z by back, and the input
+    // path is the worst again, with the 34.29 ps of slack OpenSTA 3.1.0
+    // states for it.
+    let credited = analyze(
+        &netlist,
+        &TimingConstraints::try_from(&constraints).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(worst(&credited).startpoint, "in2");
+    assert!((worst(&credited).slack - 34.29).abs() < 1e-9);
 
     // A factor that is not positive is refused, naming what it scales.
     let mut invalid = TimingConstraints::try_from(&constraints).unwrap();

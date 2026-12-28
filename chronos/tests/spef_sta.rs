@@ -1875,11 +1875,11 @@ fn the_slope_of_a_table_is_read_along_its_load_axis_whichever_axis_that_is() {
     };
     assert_eq!(
         rise(&straight),
-        chronos::liberty::Variable::InputNetTransition
+        Some(chronos::liberty::Variable::InputNetTransition)
     );
     assert_eq!(
         rise(&swapped),
-        chronos::liberty::Variable::TotalOutputNetCapacitance
+        Some(chronos::liberty::Variable::TotalOutputNetCapacitance)
     );
     let straight = effective_capacitance(&straight, &design(CHAIN, &straight), &constraints, &spef);
     let swapped = effective_capacitance(&swapped, &design(CHAIN, &swapped), &constraints, &spef);
@@ -2038,6 +2038,56 @@ fn table_1d(variable: Variable, axis: [f64; 2], values: [f64; 2]) -> Table {
     Table::One {
         variable_1: variable,
         table: chronos::nldm::Table1d::new(axis.into(), values.into()).unwrap(),
+    }
+}
+
+#[test]
+fn delay_and_transition_tables_require_coordinates_available_to_sta() {
+    for (name, axis) in [
+        ("cell_rise", "variable_2"),
+        ("rise_transition", "variable_1"),
+    ] {
+        let mut library = stdcells();
+        let arc = &mut library.cells[1].pins[1].timing[0];
+        if name == "cell_rise" {
+            arc.cell_rise = Some(Table::Two {
+                variable_1: Variable::InputNetTransition,
+                variable_2: Variable::NormalizedVoltage,
+                table: chronos::nldm::Table2d::new(
+                    vec![5.0, 50.0],
+                    vec![0.0, 1.0],
+                    vec![10.0, 20.0, 10.0, 20.0],
+                )
+                .unwrap(),
+            });
+        } else {
+            arc.rise_transition = Some(table_1d(
+                Variable::NormalizedVoltage,
+                [0.0, 1.0],
+                [10.0, 20.0],
+            ));
+        }
+        let netlist = design(
+            "module top (input a, output b); BUF u (.A(a), .Z(b)); endmodule",
+            &library,
+        );
+        let mut constraints = combinational(&["a"], &["b"]);
+        for load in [1.0, 10.0] {
+            constraints.outputs.get_mut("b").unwrap().pin_load = load;
+            let error = analyze(&netlist, &constraints)
+                .expect_err("STA has no voltage fraction for this axis");
+            assert_eq!(
+                error,
+                StaError::DelayVariable {
+                    cell: "BUF".into(),
+                    pin: "u.Z".into(),
+                    related_pin: "A".into(),
+                    table: name,
+                    axis,
+                    variable: Variable::NormalizedVoltage,
+                }
+            );
+        }
     }
 }
 
@@ -2344,6 +2394,63 @@ fn ideal_clock_sdf_delay_is_independent_of_the_transition_table() {
         [1.0, 13.0],
     )));
     assert_eq!(missing, present);
+}
+
+#[test]
+fn ideal_clock_annotation_checks_the_axes_of_the_tables_it_uses() {
+    let mut library = stdcells();
+    let voltage = table_1d(Variable::NormalizedVoltage, [0.0, 1.0], [10.0, 20.0]);
+    library.cells[1].pins[1].timing[0].rise_transition = Some(voltage.clone());
+    let constraints = sequential(ClockPropagation::Ideal);
+    let netlist = design(PIPELINE, &library);
+    let spef = parasitics(CLOCK_NET);
+    let mut lump = spef.clone();
+    for resistor in &mut lump.nets[0].resistors {
+        resistor.ohms = 0.0;
+    }
+    let error = |name| StaError::DelayVariable {
+        cell: "BUF".into(),
+        pin: "ckbuf.Z".into(),
+        related_pin: "A".into(),
+        table: name,
+        axis: "variable_1",
+        variable: Variable::NormalizedVoltage,
+    };
+
+    // An ideal clock keeps its source slew. Only fitting the buffer to its
+    // resistive net requires a lookup in the transition table.
+    effective_capacitance(&library, &netlist, &constraints, &spef);
+    for wire_model in [
+        WireModel::EffectiveCapacitanceRamp,
+        WireModel::EffectiveCapacitanceRampWire,
+    ] {
+        let options = AnalysisOptions {
+            wire_model,
+            ..Default::default()
+        };
+        analyze_with_options(&netlist, &constraints, None, &options).unwrap();
+        analyze_with_options(&netlist, &constraints, Some(&lump), &options).unwrap();
+        assert_eq!(
+            analyze_with_options(&netlist, &constraints, Some(&spef), &options).unwrap_err(),
+            error("rise_transition")
+        );
+    }
+    // A scalar delay provides no driver resistance for the fit.
+    library.cells[1].pins[1].timing[0].cell_rise = Some(Table::Scalar(10.0));
+    let netlist = design(PIPELINE, &library);
+    let options = AnalysisOptions {
+        wire_model: WireModel::EffectiveCapacitanceRamp,
+        ..Default::default()
+    };
+    analyze_with_options(&netlist, &constraints, Some(&spef), &options).unwrap();
+
+    // Back-annotation reads the delay even on an ideal clock.
+    library.cells[1].pins[1].timing[0].cell_rise = Some(voltage);
+    let netlist = design(PIPELINE, &library);
+    assert_eq!(
+        analyze(&netlist, &constraints).unwrap_err(),
+        error("cell_rise")
+    );
 }
 
 #[test]

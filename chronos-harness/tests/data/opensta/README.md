@@ -60,6 +60,8 @@ OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fi
 OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fixtures/inv_chain/clocks/latency_uncertainty.sdc --raw
 OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fixtures/async_reset/clocks/uncertainty.sdc --raw
 OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fixtures/async_reset/clocks/port_uncertainty.sdc --raw
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fixtures/reg_to_reg/clocks/source_latency_early_late.sdc --raw
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fixtures/async_reset/clocks/source_latency_early_late.sdc --raw
 ```
 
 | File | Case |
@@ -68,17 +70,24 @@ OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fi
 | `inv_chain.latency_uncertainty.txt` | a virtual clock whose source and network latency and uncertainties its input and output delays pay |
 | `async_reset.uncertainty.txt` | the recovery and removal checks pay the setup and the hold uncertainty |
 | `async_reset.port_uncertainty.txt` | the uncertainties stated on the clock's port reach its checks and not its output delay |
+| `reg_to_reg.source_latency_early_late.txt` | a propagated clock whose source latency is 8 ps early and 12 ps late: the check between the two registers is given the 4 ps back, the input and the output path are not |
+| `async_reset.source_latency_early_late.txt` | the same with 4 ps early and 7 ps late, where no reported path has a clock network on both sides: nothing is given back |
 
 The reports state the latency in `clock source latency` and `clock network
-delay` rows and the uncertainty in a `clock uncertainty` row with the sign
-of its analysis, which the adapter reads as an adjustment. `tests/clocks_sta.rs`
+delay` rows, the uncertainty in a `clock uncertainty` row and the credit
+in a `clock reconvergence pessimism` row, each with the sign of its
+analysis, which the adapter reads as an adjustment. `tests/clocks_sta.rs`
 compares the analysis of each case with its file within 0.0001 ps, and
 checks the rows and the terms of the path by hand. The source latency of
-the `reg_to_reg` case is the same early and late: OpenSTA 3.1.0 gives the
-difference of an early and a late source latency back at a check between
-two registers as clock reconvergence pessimism, which `chronos::sta` does
-not model. Like the other captures, these files hold only `CHRONOS_*` lines
-and data the program derived from the inputs.
+the `reg_to_reg.latency_uncertainty` case is the same early and late; the
+`source_latency_early_late` cases state one that differs, which OpenSTA
+3.1.0 gives back at a check between two registers as clock reconvergence
+pessimism, as `chronos::sta` does
+([Clock reconvergence pessimism](#clock-reconvergence-pessimism)). The
+program prints the row on every check, zero where it gives nothing back;
+the adapter keeps a zero row as no term, since a chronos report states
+none for a zero credit. Like the other captures, these files hold only
+`CHRONOS_*` lines and data the program derived from the inputs.
 
 **Mixed clock and port margins.** Chronos resolves setup and hold independently.
 OpenSTA 3.1.0 clears the omitted margin at register checks when the port
@@ -135,6 +144,42 @@ source or repository. `tests/opensta.rs` and `tests/spef_sta.rs` parse these
 files to check the adapter and the analysis without needing the program
 installed.
 
+## Clock reconvergence pessimism
+
+`clock_tree/` is a design of the harness's own, for
+`tests/clock_tree_sta.rs`: registers on the branches of a propagated clock
+whose source latency differs early from late, with its netlist, four
+constraint files, a `README.md` deriving the numbers and the rule of the
+credit, and a capture per file, each compared with `chronos::sta` within
+0.0001 ps:
+
+```sh
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- \
+  --top clock_tree --lib fixtures/chronos_test_stdcells.lib \
+  --verilog chronos-harness/tests/data/opensta/clock_tree/clock_tree.v \
+  --sdc chronos-harness/tests/data/opensta/clock_tree/clock_tree.sdc --raw
+```
+
+| File | Case |
+|---|---|
+| `clock_tree/clock_tree.txt` | the rising edge of `clk` 8 ps early and 12 ps late, the falling edge 8 ps |
+| `clock_tree/clock_tree.both_edges.txt` | either edge 8 ps early and 12 ps late |
+| `clock_tree/clock_tree.rise_5_fall_2.txt` | a difference of 5 ps on the rising edge and 2 ps on the falling edge |
+| `clock_tree/clock_tree.rise_2_fall_5.txt` | 2 ps on the rising edge and 5 ps on the falling edge |
+| `clock_tree/clock_tree.derated.txt` | the latencies of the first under cell derates of 1.2 late and 0.9 early |
+
+The captures state the credit in a `clock reconvergence pessimism` row,
+compared term for term. OpenSTA 3.1.0 names the clock behind the inverter
+of the clock tree `clk'`, a derived clock of its own, where `chronos::sta`
+times that branch on the falling edge of `clk` and names `clk`: the test
+reads the captures with `clk'` as `clk`, the difference between the two's
+reports of the design, as the `README.md` of the design sets out. The
+captures credit the inverted branch against its source. The mux cases in
+the same directory compare independent sources that meet on a common net.
+The launch and capture waveforms must trace to the same source for credit.
+The latch cases compare data-controlled and enable-controlled departures.
+The test runs the program again whenever it is installed.
+
 ## Timing derates
 
 `reg_to_reg.<case>.txt` is the run of a derate case under
@@ -172,11 +217,12 @@ a per-object list and a zero or a negative factor without an error;
 are not derated here and a delay cannot change sign under a margin. A flag
 stated twice is an error here and not there.
 
-The cases have one clock whose source latency is the same early and late,
-so every path of every report states `clock reconvergence pessimism` as
-0.0000: the credit, which `chronos::sta` does not model, is zero on the
-compared paths and nothing in the reference is switched off. The test
-checks the row on every path.
+The `reg_to_reg` cases have one clock whose source latency is the same
+early and late, and its launch and capture paths share no cell, so every
+path of every report states `clock reconvergence pessimism` as 0.0000: the
+credit is zero on the compared paths and nothing in the reference is
+switched off. The test checks the row on every path. `clock_tree` with a
+derate, below, compares a credit that the derate makes nonzero.
 
 `wire.spef` extracts `n1` with a 10 fF wire capacitance at `ubuf/A` behind
 0.25 ohm. The program times the wire by its Elmore delay, 0.003 ps, and

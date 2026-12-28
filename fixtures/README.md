@@ -122,11 +122,14 @@ with OpenSTA 3.1.0 in the same way as the exception cases, by
 | `inv_chain/clocks/latency_uncertainty.sdc` | a virtual clock with 6 ps early and 9 ps late of source latency, 3 ps of network latency, and both uncertainties, which the input and the output delay pay |
 | `async_reset/clocks/uncertainty.sdc` | a propagated clock with 4 ps of source latency and both uncertainties, which the recovery and the removal check pay like setup and hold |
 | `async_reset/clocks/port_uncertainty.sdc` | the same stated on the clock's port: the checks pay it and the output delay of `dout` does not |
+| `reg_to_reg/clocks/source_latency_early_late.sdc` | a source latency of 8 ps early and 12 ps late on the rising edge, which the check from `ff1` to `ff2` is given back as clock reconvergence pessimism, and the input and the output path are not |
+| `async_reset/clocks/source_latency_early_late.sdc` | 4 ps early and 7 ps late, where the reset paths and the output path alone are reported and nothing is given back |
 
 The source latency of `reg_to_reg/clocks/latency_uncertainty.sdc` is the
-same early and late because OpenSTA 3.1.0 gives the difference of an early
-and a late source latency back at a check between two registers, as clock
-reconvergence pessimism, which `chronos::sta` does not model.
+same early and late. The `source_latency_early_late` cases state one that
+differs: OpenSTA 3.1.0 gives the difference back at a check between two
+registers as clock reconvergence pessimism, as `chronos::sta` does by
+default (`AnalysisOptions::clock_reconvergence`).
 
 ## Timing derates
 
@@ -149,8 +152,8 @@ fixture's own constraints and the derate commands, compared with OpenSTA
 behind a resistance of 0.25 ohm, so `u1` drives 12.0 fF and the wire delays
 `ubuf/A` by 0.003 ps. OpenSTA 3.1.0 times a driver into the whole
 capacitance of its net only while the resistance of the wire is a fraction
-of an ohm, and above it with an effective capacitance that `chronos::sta`
-does not model
+of an ohm, and above it with an effective capacitance that the analysis
+does not apply by default
 ([`rc_pipeline/README.md`](rc_pipeline/README.md#comparison-with-opensta));
 the wire stays below, so the two agree nominally within the tolerance and
 the comparison shows the derate of the wire alone. The three `wire` cases
@@ -399,7 +402,9 @@ in place of the fixture name runs one exception case, and one under its
 `clocks/` directory a clock latency and uncertainty case. `chronos_report` takes `--wire-model <model>`
 (`two-moment`, `two-moment-ramp`, `effective-capacitance`,
 `effective-capacitance-ramp` or `effective-capacitance-ramp-wire`) for the
-report of `chronos::sta` under another wire model. A fixture with a SPEF file is run with it, and
+report of `chronos::sta` under another wire model, and
+`--no-clock-reconvergence` for the report without the clock reconvergence
+pessimism given back to the checks between registers. A fixture with a SPEF file is run with it, and
 `--delay-calculator <name>` sets the oracle's delay calculator. The harness
 tests do the same comparison automatically whenever `OPENSTA_BIN` is set or
 `sta` is on `PATH`, and skip with a message otherwise. The committed reports

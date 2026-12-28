@@ -234,6 +234,13 @@ const ASYNC_CASE: Case = Case {
     shared: &["clk"],
 };
 
+/// The name of the module the parent Verilog of `case` declares, which is the
+/// design to link. It need not be `parent_` and the name of the block.
+fn parent_top(case: &Case) -> R<&'static str> {
+    let source = parse_verilog(case.parent)?;
+    Ok(source.modules.first().ok_or("no parent module")?.name)
+}
+
 /// The block port a parent port drives or is driven by: `din0` is `din`, and
 /// a shared port is itself.
 fn block_port(case: &Case, port: &str) -> String {
@@ -2163,7 +2170,18 @@ fn external_clock_latency_is_excluded_from_liberty_and_retained_in_hidden_checks
             };
             assert_eq!(check.endpoint, before.endpoint);
             assert!((check.arrival_ps - before.arrival_ps - launch).abs() < 1e-9);
-            assert!((check.required_ps - before.required_ps - capture).abs() < 1e-9);
+            // A check between two registers on a propagated clock is given
+            // the difference of the late and the early source latency back,
+            // as `chronos::sta` gives it, so its required time moves by the
+            // capture latency and by the credit: its slack does not move.
+            let credited = propagation == ClockPropagation::Propagated && check.endpoint == "ff2/D";
+            let credit = if credited { late - early } else { 0.0 };
+            let required = capture
+                + match check.analysis {
+                    Analysis::Max => credit,
+                    Analysis::Min => -credit,
+                };
+            assert!((check.required_ps - before.required_ps - required).abs() < 1e-9);
         }
     }
     Ok(())
@@ -2327,15 +2345,15 @@ fn opensta_times_the_reset_views(
 ) -> R<()> {
     let driven = driven_clocked(case, block, 20.0, 20.0, "dout", 10.0);
     let constraints = parent_constraints(case, block, &driven);
-    let top = format!("parent_{}", case.top);
-    let verilog = dir.join(&top);
+    let top = parent_top(case)?;
+    let verilog = dir.join(top);
     std::fs::write(&verilog, case.parent)?;
     for view in &model.views {
         let path = dir.join(view.file_name());
         std::fs::write(&path, &view.liberty)?;
         let sdc = dir.join(format!("{top}_{}.sdc", view.analysis));
         std::fs::write(&sdc, parent_sdc(&constraints))?;
-        let run = chronos_harness::opensta::StaRun::new(&top)
+        let run = chronos_harness::opensta::StaRun::new(top)
             .liberty(&path)
             .verilog(&verilog)
             .sdc(&sdc)
@@ -2345,7 +2363,7 @@ fn opensta_times_the_reset_views(
         let source = parse_verilog(case.parent)?;
         let parent = link(&source.modules[0], &view.library)?;
         let result = time(&parent, &constraints, None)?;
-        let report = chronos_harness::report::TimingReport::from_sta(&top, &constraints, &result);
+        let report = chronos_harness::report::TimingReport::from_sta(top, &constraints, &result);
         let differences = chronos_harness::compare::compare(
             &report,
             &oracle.report,

@@ -42,6 +42,10 @@ pub enum Quantity {
     Resistance,
     /// Power.
     Power,
+    /// A ratio of two like quantities, such as the `normalized_voltage` axis
+    /// of a template: it is written in no unit, and no library unit scales
+    /// it.
+    Dimensionless,
 }
 
 /// How many canonical units one unit of a library holds: `mantissa × 10^exponent`.
@@ -82,6 +86,7 @@ impl Units {
             Quantity::Current => self.current,
             Quantity::Resistance => self.resistance,
             Quantity::Power => self.power,
+            Quantity::Dimensionless => Scale::IDENTITY,
         }
     }
 
@@ -228,6 +233,8 @@ impl Quantity {
             Self::Current => &["a", "amp"],
             Self::Resistance => &["ohm"],
             Self::Power => &["w", "watt"],
+            // No unit attribute states it, so no unit names it.
+            Self::Dimensionless => &[],
         }
     }
 
