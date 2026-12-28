@@ -1,0 +1,7 @@
+create_clock -name clk -period 100 [get_ports clk]
+set_propagated_clock [get_clocks clk]
+set_input_transition 20 [get_ports {clk d a b}]
+set_input_delay 5 -clock clk [get_ports a]
+set_input_delay 1 -clock clk [get_ports {d b}]
+set_output_delay 1 -clock clk [get_ports {y z q w}]
+set_disable_timing -from CK -to Q [get_cells ff1]
