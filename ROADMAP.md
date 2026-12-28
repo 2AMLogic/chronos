@@ -112,8 +112,21 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    other periods and four multicycle paths agrees with the oracle within
    1e-4 ps
    ([`chronos-harness/tests/multi_period_sta.rs`](chronos-harness/tests/multi_period_sta.rs)).
-   The uncertainty between two clocks, clock reconvergence pessimism and
-   variation derates are not modeled.
+   A check between two registers on a propagated clock is given the clock
+   reconvergence pessimism of its launch and capture clock paths back: the
+   lesser of the differences of the late and the early clock arrival at
+   the last common pin on the edge each path has there, a term of the path
+   after the uncertainty ([`Adjustment`](chronos/src/sta.rs)), with the
+   worst path to an endpoint chosen once it is paid
+   (`AnalysisOptions::clock_reconvergence`). Nothing is given back under an
+   ideal clock, between independent clock sources, or on a path with a
+   clock network on one side alone. Multiple waveforms at one launch pin
+   retain their own credit. Data passing an open latch starts a new setup
+   path at its D pin. Seven cases under the
+   `clocks/` directories and the branching clock of
+   [`chronos-harness/tests/clock_tree_sta.rs`](chronos-harness/tests/clock_tree_sta.rs)
+   agree with OpenSTA 3.1.0 within 1e-4 ps. The uncertainty between two
+   clocks and variation derates are not modeled.
 5. **SPEF net load and wire delay in the analysis.** `chronos::spef`
    parses `*D_NET` blocks and computes Elmore tree delays (#41, #52).
    `chronos::sta::analyze_with_spef` matches the nets of a SPEF file to the
@@ -338,7 +351,18 @@ plan step 5 as the README states it. The next work is the first item of
   Today both JSON schemas live in the harness crate.
 - **Open-PDK regression libraries** fetched by pinned reference, which
   [`CONTRIBUTING.md`](CONTRIBUTING.md) permits; today the tree holds one
-  one-cell IHP sg13g2 excerpt.
+  one-cell IHP sg13g2 excerpt. The first step is taken as an opt-in probe
+  outside CI (#216): `scripts/sky130-probe.sh` fetches the full
+  `sky130_fd_sc_hd__tt_025C_1v80.lib` by pinned reference and SHA-256, and
+  times a 1102-cell block of the repository's own with `chronos::sta` and
+  with OpenSTA 3.1.0 as separate engines
+  ([`chronos-harness/probes/sky130/README.md`](chronos-harness/probes/sky130/README.md)).
+  `chronos::sta` stops at the Liberty model, on `normalized_voltage`, four
+  `timing_type` values and the scalar template the format defines (#218),
+  and the Verilog reader stops on the constant pin connection and the
+  `assign` statements of the netlist (#219);
+  OpenSTA times the 888 endpoints. Comparing the two engines' slacks waits
+  on those; #220 takes the differences.
 
 ## Blocked and waiting
 
