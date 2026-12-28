@@ -23,13 +23,49 @@ Yosys again first.
 
 ## Result
 
-On 2026-12-28 at `11e65a5`, with the Liberty and netlist fixes for #218
-and #219, Chronos timed **888 endpoints** (444 each under min and max) on
-the checked-in netlist and SDC with the unmodified Liberty file. The worst
-negative slack was −2019.589901 ps and the total negative slack was
-−12971.622552 ps. `RUSTUP_TOOLCHAIN=1.99.0 bash scripts/sky130-probe.sh`
-verified all three PDK hashes. OpenSTA was unavailable on this host, so
-the run produced no per-endpoint slack comparison.
+On 2026-12-28, with the fixes of #220 on top of `3e24f82`, both engines timed
+the checked-in netlist and SDC with the unmodified Liberty file: corner
+`tt_025C_1v80`, no SPEF, 888 endpoints (444 each under `min` and `max`), all
+matched, none on one side alone. The reference is OpenSTA 3.1.0 embedded in
+the host's `openroad` ([the engines](#the-engines)).
+
+| Analysis | Matched | Max abs diff | Median abs diff | Above 0.01 ps |
+|---|---|---|---|---|
+| `min` | 444 | 0.004888 ps | 0.000060 ps | 0 |
+| `max` | 444 | 0.007579 ps | 0.001753 ps | 0 |
+
+| Engine | Worst negative slack | Total negative slack |
+|---|---|---|
+| `chronos::sta` | −1978.548048 ps | −12575.761561 ps |
+| OpenSTA 3.1.0 | −1978.548828 ps | −12575.771852 ps |
+
+`RUSTUP_TOOLCHAIN=1.101.0 scripts/sky130-probe.sh` reproduces it, on one AWS
+dispatch worker (Linux 7.0.0-1021-aws x86_64, Intel Xeon Platinum 8488C,
+16 CPUs visible).
+
+### The differences that were found
+
+Before those fixes the two engines matched all 888 endpoints but agreed on
+none within 0.01 ps: the maximum difference was 56.809728 ps under `min`
+and 130.235501 ps under `max`. There were two causes, both in `chronos`.
+
+* **The transition of an ideal clock.** `chronos` gave the clock pins the
+  150 ps that `set_input_transition` states on the port `clk`, and read
+  every check and every clock-to-output arc at it. An ideal clock takes no
+  transition from its port: it is zero unless `set_clock_transition` states
+  one, which the oracle reports at each `CLK` pin. This was the removal
+  time of the 184 flip-flops behind the reset synchroniser: the table is
+  indexed by the `CLK` transition as well as the `RESET_B` one. The
+  difference is in the SDC semantics, not in the Liberty text.
+* **The capacitance of each edge.** `chronos` loaded a net with the
+  `capacitance` of its pins on both edges. Liberty states `rise_capacitance`
+  and `fall_capacitance` as the load while the signal rises and falls, so
+  the reset synchroniser's net is 723.009 fF on its rising edge, not
+  715.456 fF.
+
+`chronos/tests/clock_and_load.rs` isolates each on a hand-written library, and
+`chronos-harness/tests/clock_and_load_sta.rs` compares the same fixtures
+with OpenSTA.
 
 ## Inputs
 
@@ -197,8 +233,3 @@ target/release/examples/sky130_probe \
     --sdc chronos-harness/probes/sky130/sky130_block.sdc \
     --top chronos_sky130_block --out target/sky130-probe --no-oracle
 ```
-
-## Follow-ups
-
-#220 tracks comparing the per-endpoint slacks with both engines on the
-checked-in block.

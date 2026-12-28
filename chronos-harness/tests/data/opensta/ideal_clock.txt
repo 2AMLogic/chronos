@@ -1,0 +1,284 @@
+CHRONOS_DESIGN	ideal_clock
+CHRONOS_CLOCK	ck	100.000000
+CHRONOS_SOURCE	ck	ck
+Clock                   Period          Waveform
+----------------------------------------------------
+ck                    100.0000      0.0000   50.0000
+Startpoint: rn (input port clocked by ck)
+Endpoint: ff1 (removal check against rising-edge clock ck)
+Path Group: asynchronous
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock ck (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                             30.0000   30.0000 ^ input external delay
+     2    4.0000   10.0000    0.0000   30.0000 ^ rn (in)
+                                                 rn (net)
+                   10.0000    0.0000   30.0000 ^ ff1/RN (DFFR)
+                                       30.0000   data arrival time
+
+                    0.0000    0.0000    0.0000   clock ck (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              0.0000    0.0000   clock reconvergence pessimism
+                                        0.0000 ^ ff1/CK (DFFR)
+                              5.0000    5.0000   library removal time
+                                        5.0000   data required time
+-------------------------------------------------------------------------------------
+                                        5.0000   data required time
+                                      -30.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       25.0000   slack (MET)
+
+
+Startpoint: rn (input port clocked by ck)
+Endpoint: ff2 (removal check against rising-edge clock ck)
+Path Group: asynchronous
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock ck (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                             30.0000   30.0000 ^ input external delay
+     2    4.0000   10.0000    0.0000   30.0000 ^ rn (in)
+                                                 rn (net)
+                   10.0000    0.0000   30.0000 ^ ff2/RN (DFFR)
+                                       30.0000   data arrival time
+
+                    0.0000    0.0000    0.0000   clock ck (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              0.0000    0.0000   clock reconvergence pessimism
+                                        0.0000 ^ ff2/CK (DFFR)
+                              5.0000    5.0000   library removal time
+                                        5.0000   data required time
+-------------------------------------------------------------------------------------
+                                        5.0000   data required time
+                                      -30.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       25.0000   slack (MET)
+
+
+Startpoint: ff1 (rising edge-triggered flip-flop clocked by ck)
+Endpoint: ff2 (rising edge-triggered flip-flop clocked by ck)
+Path Group: ck
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock ck (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                    0.0000    0.0000    0.0000 ^ ff1/CK (DFFR)
+     1    2.0000   11.0000   23.2000   23.2000 v ff1/Q (DFFR)
+                                                 q1 (net)
+                   11.0000    0.0000   23.2000 v ff2/D (DFFR)
+                                       23.2000   data arrival time
+
+                    0.0000    0.0000    0.0000   clock ck (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              0.0000    0.0000   clock reconvergence pessimism
+                                        0.0000 ^ ff2/CK (DFFR)
+                              4.1000    4.1000   library hold time
+                                        4.1000   data required time
+-------------------------------------------------------------------------------------
+                                        4.1000   data required time
+                                      -23.2000   data arrival time
+-------------------------------------------------------------------------------------
+                                       19.1000   slack (MET)
+
+
+Startpoint: d (input port clocked by ck)
+Endpoint: ff1 (rising edge-triggered flip-flop clocked by ck)
+Path Group: ck
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock ck (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                             30.0000   30.0000 ^ input external delay
+     1    2.0000   10.0000    0.0000   30.0000 ^ d (in)
+                                                 d (net)
+                   10.0000    0.0000   30.0000 ^ ff1/D (DFFR)
+                                       30.0000   data arrival time
+
+                    0.0000    0.0000    0.0000   clock ck (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              0.0000    0.0000   clock reconvergence pessimism
+                                        0.0000 ^ ff1/CK (DFFR)
+                              4.0000    4.0000   library hold time
+                                        4.0000   data required time
+-------------------------------------------------------------------------------------
+                                        4.0000   data required time
+                                      -30.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       26.0000   slack (MET)
+
+
+Startpoint: ff2 (rising edge-triggered flip-flop clocked by ck)
+Endpoint: q (output port clocked by ck)
+Path Group: ck
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock ck (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                    0.0000    0.0000    0.0000 ^ ff2/CK (DFFR)
+     1    4.0000   12.0000   24.4000   24.4000 v ff2/Q (DFFR)
+                                                 q (net)
+                   12.0000    0.0000   24.4000 v q (out)
+                                       24.4000   data arrival time
+
+                    0.0000    0.0000    0.0000   clock ck (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              0.0000    0.0000   clock reconvergence pessimism
+                            -10.0000  -10.0000   output external delay
+                                      -10.0000   data required time
+-------------------------------------------------------------------------------------
+                                      -10.0000   data required time
+                                      -24.4000   data arrival time
+-------------------------------------------------------------------------------------
+                                       34.4000   slack (MET)
+
+
+Startpoint: rn (input port clocked by ck)
+Endpoint: ff1 (recovery check against rising-edge clock ck)
+Path Group: asynchronous
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock ck (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                             30.0000   30.0000 ^ input external delay
+     2    4.0000   10.0000    0.0000   30.0000 ^ rn (in)
+                                                 rn (net)
+                   10.0000    0.0000   30.0000 ^ ff1/RN (DFFR)
+                                       30.0000   data arrival time
+
+                    0.0000  100.0000  100.0000   clock ck (rise edge)
+                              0.0000  100.0000   clock network delay (ideal)
+                              0.0000  100.0000   clock reconvergence pessimism
+                                      100.0000 ^ ff1/CK (DFFR)
+                            -11.0000   89.0000   library recovery time
+                                       89.0000   data required time
+-------------------------------------------------------------------------------------
+                                       89.0000   data required time
+                                      -30.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       59.0000   slack (MET)
+
+
+Startpoint: rn (input port clocked by ck)
+Endpoint: ff2 (recovery check against rising-edge clock ck)
+Path Group: asynchronous
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock ck (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                             30.0000   30.0000 ^ input external delay
+     2    4.0000   10.0000    0.0000   30.0000 ^ rn (in)
+                                                 rn (net)
+                   10.0000    0.0000   30.0000 ^ ff2/RN (DFFR)
+                                       30.0000   data arrival time
+
+                    0.0000  100.0000  100.0000   clock ck (rise edge)
+                              0.0000  100.0000   clock network delay (ideal)
+                              0.0000  100.0000   clock reconvergence pessimism
+                                      100.0000 ^ ff2/CK (DFFR)
+                            -11.0000   89.0000   library recovery time
+                                       89.0000   data required time
+-------------------------------------------------------------------------------------
+                                       89.0000   data required time
+                                      -30.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       59.0000   slack (MET)
+
+
+Startpoint: d (input port clocked by ck)
+Endpoint: ff1 (rising edge-triggered flip-flop clocked by ck)
+Path Group: ck
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock ck (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                             30.0000   30.0000 ^ input external delay
+     1    2.0000   10.0000    0.0000   30.0000 ^ d (in)
+                                                 d (net)
+                   10.0000    0.0000   30.0000 ^ ff1/D (DFFR)
+                                       30.0000   data arrival time
+
+                    0.0000  100.0000  100.0000   clock ck (rise edge)
+                              0.0000  100.0000   clock network delay (ideal)
+                              0.0000  100.0000   clock reconvergence pessimism
+                                      100.0000 ^ ff1/CK (DFFR)
+                            -10.0000   90.0000   library setup time
+                                       90.0000   data required time
+-------------------------------------------------------------------------------------
+                                       90.0000   data required time
+                                      -30.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       60.0000   slack (MET)
+
+
+Startpoint: ff2 (rising edge-triggered flip-flop clocked by ck)
+Endpoint: q (output port clocked by ck)
+Path Group: ck
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock ck (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                    0.0000    0.0000    0.0000 ^ ff2/CK (DFFR)
+     1    4.0000   12.0000   27.4000   27.4000 ^ ff2/Q (DFFR)
+                                                 q (net)
+                   12.0000    0.0000   27.4000 ^ q (out)
+                                       27.4000   data arrival time
+
+                    0.0000  100.0000  100.0000   clock ck (rise edge)
+                              0.0000  100.0000   clock network delay (ideal)
+                              0.0000  100.0000   clock reconvergence pessimism
+                            -10.0000   90.0000   output external delay
+                                       90.0000   data required time
+-------------------------------------------------------------------------------------
+                                       90.0000   data required time
+                                      -27.4000   data arrival time
+-------------------------------------------------------------------------------------
+                                       62.6000   slack (MET)
+
+
+Startpoint: ff1 (rising edge-triggered flip-flop clocked by ck)
+Endpoint: ff2 (rising edge-triggered flip-flop clocked by ck)
+Path Group: ck
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock ck (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                    0.0000    0.0000    0.0000 ^ ff1/CK (DFFR)
+     1    2.0000   11.0000   26.2000   26.2000 ^ ff1/Q (DFFR)
+                                                 q1 (net)
+                   11.0000    0.0000   26.2000 ^ ff2/D (DFFR)
+                                       26.2000   data arrival time
+
+                    0.0000  100.0000  100.0000   clock ck (rise edge)
+                              0.0000  100.0000   clock network delay (ideal)
+                              0.0000  100.0000   clock reconvergence pessimism
+                                      100.0000 ^ ff2/CK (DFFR)
+                            -10.2000   89.8000   library setup time
+                                       89.8000   data required time
+-------------------------------------------------------------------------------------
+                                       89.8000   data required time
+                                      -26.2000   data arrival time
+-------------------------------------------------------------------------------------
+                                       63.6000   slack (MET)
+
+

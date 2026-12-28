@@ -12,6 +12,10 @@
 //!   `set_clock_uncertainty`, with `-setup` or `-hold`: each takes one
 //!   number and the clocks, or the ports the clocks are defined on, it
 //!   applies to;
+//! * `set_clock_transition`, with `-min`, `-max`, `-rise` and `-fall`, on
+//!   clocks: the transition of an ideal clock at the pins it reaches, zero
+//!   unless stated. `set_input_transition` on the source port of an ideal
+//!   clock does not state it;
 //! * `set_input_delay` and `set_output_delay`, with `-min` or `-max` and with
 //!   `-clock`, and `set_input_transition`, with `-min`, `-max`, `-rise` and
 //!   `-fall`;

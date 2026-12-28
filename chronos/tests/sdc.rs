@@ -762,6 +762,7 @@ fn constraints_can_be_built_in_rust_without_a_file() -> R<()> {
         sources: vec![in1],
         propagated: true,
         latency: ClockLatency::default(),
+        transition: Default::default(),
         uncertainty: MinMax::default(),
     })?;
     sdc.set_input_delay(in1, Some(Bound::Min), at(-1.5, Some("in1")))?;

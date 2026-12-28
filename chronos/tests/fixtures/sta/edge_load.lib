@@ -1,0 +1,60 @@
+/* edge_load.lib
+ *
+ * An inverter whose input pin loads its net with 4 fF while the net rises,
+ * 2 fF while it falls and a nominal 3 fF:
+ *   delay rise/fall = 20 + 0.4 * s + 0.8 * load / 15 + 0.3 * s + 0.6 * load
+ *   transition      = 10 + 0.2 * s + 0.5 * load
+ * Written for this repository; every number is arbitrary. MIT licensed, like
+ * the rest of the repository.
+ */
+library ( "edge_load" ) {
+  delay_model : "table_lookup";
+  time_unit : "1ps";
+  capacitive_load_unit ( 1, ff );
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  pulling_resistance_unit ( 1, kohm );
+  leakage_power_unit : "1nW";
+  input_threshold_pct_rise : 50.0;
+  input_threshold_pct_fall : 50.0;
+  output_threshold_pct_rise : 50.0;
+  output_threshold_pct_fall : 50.0;
+  slew_lower_threshold_pct_rise : 20.0;
+  slew_upper_threshold_pct_rise : 80.0;
+  slew_lower_threshold_pct_fall : 20.0;
+  slew_upper_threshold_pct_fall : 80.0;
+  slew_derate_from_library : 1.0;
+  lu_table_template ( delay ) {
+    variable_1 : input_net_transition;
+    variable_2 : total_output_net_capacitance;
+    index_1 ( "5.0, 50.0" );
+    index_2 ( "1.0, 20.0" );
+  }
+  lu_table_template ( check ) {
+    variable_1 : related_pin_transition;
+    variable_2 : constrained_pin_transition;
+    index_1 ( "5.0, 50.0" );
+    index_2 ( "5.0, 50.0" );
+  }
+  cell ( INV ) {
+    pin ( A ) {
+      direction : "input";
+      capacitance : 3.0;
+      rise_capacitance : 4.0;
+      fall_capacitance : 2.0;
+    }
+    pin ( ZN ) {
+      direction : "output";
+      function : "!A";
+      timing () {
+        related_pin : "A";
+        timing_type : combinational;
+        timing_sense : negative_unate;
+        cell_rise ( delay ) { values ( "22.8, 38", "40.8, 56" ); }
+        cell_fall ( delay ) { values ( "17.1, 28.5", "30.6, 42" ); }
+        rise_transition ( delay ) { values ( "11.5, 21", "20.5, 30" ); }
+        fall_transition ( delay ) { values ( "11.5, 21", "20.5, 30" ); }
+      }
+    }
+  }
+}

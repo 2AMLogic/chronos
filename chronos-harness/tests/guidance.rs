@@ -420,7 +420,10 @@ fn a_register_keeps_its_clock_slew_at_data_reconvergence() -> R<()> {
     // The extra 1.5 fF on n adds 0.75 ps to both physical slews. The
     // register's propagated waveform comes from clk alone, while the
     // buffer's data delay uses the slower of clk and din.
-    for (mode, clock_slew) in [("", 5.0), ("set_propagated_clock [get_clocks ck]", 12.75)] {
+    for (mode, clock_slew) in [
+        ("set_clock_transition 5 [get_clocks ck]", 5.0),
+        ("set_propagated_clock [get_clocks ck]", 12.75),
+    ] {
         let constraints = TimingConstraints::try_from(&sdc::parse(
             &format!("{RECONVERGE_SDC}{mode}\n"),
             &netlist,
@@ -449,6 +452,7 @@ fn a_register_keeps_its_clock_slew_at_data_reconvergence() -> R<()> {
 
 const INDEPENDENT_SDC: &str = "create_clock -name ck -period 100 [get_ports clk]\n\
     set_input_transition 20 [get_ports clk]\n\
+    set_clock_transition 20 [get_clocks ck]\n\
     set_load 110 [get_nets trunk]\n\
     set_input_delay 2 -clock ck [get_ports din]\n\
     set_input_transition 10 [get_ports din]\n\

@@ -18,12 +18,12 @@ use std::collections::BTreeMap;
 
 use chronos::liberty::{parse as parse_library, Library, SlewThresholds, Table, Variable};
 use chronos::netlist::{link, parse as parse_design, Netlist};
-use chronos::sdc;
+use chronos::sdc::{self, RiseFall};
 use chronos::spef::{self, PiModel, Spef, TreeError};
 use chronos::sta::{
     analyze, analyze_with_options, analyze_with_spef, Analysis, AnalysisOptions, AnnotationError,
-    Clock, ClockPropagation, InputConstraint, InputReference, MinMax, OutputConstraint, Path,
-    PathPoint, StaError, TimingConstraints, TimingResult, Transition, WireDelay, WireModel,
+    Clock, ClockPropagation, InputConstraint, InputReference, Latency, MinMax, OutputConstraint,
+    Path, PathPoint, StaError, TimingConstraints, TimingResult, Transition, WireDelay, WireModel,
 };
 
 const TOL: f64 = 1e-9;
@@ -247,6 +247,17 @@ fn sequential(propagation: ClockPropagation) -> TimingConstraints {
                 waveform: vec![0.0, 50.0],
                 propagation,
                 sources: vec!["clk".to_owned()],
+                // The transition at the clock pins of an ideal network.
+                transition: Latency {
+                    min: RiseFall {
+                        rise: 20.0,
+                        fall: 20.0,
+                    },
+                    max: RiseFall {
+                        rise: 20.0,
+                        fall: 20.0,
+                    },
+                },
                 ..Default::default()
             },
         )]
@@ -688,7 +699,11 @@ fn a_pin_capacitance_that_is_negative_or_not_finite_is_refused() {
         let mut library = stdcells();
         let inv = library.cells.iter_mut().find(|cell| cell.name == "INV");
         let pin = inv.unwrap().pins.iter_mut().find(|pin| pin.name == "A");
-        pin.unwrap().capacitance = Some(capacitance);
+        let pin = pin.unwrap();
+        // The load of each edge, and the nominal one.
+        pin.capacitance = Some(capacitance);
+        pin.rise_capacitance = Some(capacitance);
+        pin.fall_capacitance = Some(capacitance);
         let netlist = design(CHAIN, &library);
         let constraints = combinational(&["a"], &["b"]);
         let spef = parasitics(&chain_net("*I u1:ZN O\n*I u\\2:A I\n"));

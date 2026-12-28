@@ -415,7 +415,7 @@ impl<'a, 'n> Reader<'a, 'n> {
             "set_false_path" | "set_multicycle_path" | "set_max_delay" | "set_min_delay" => {
                 self.exception(sdc, name, args, end)
             }
-            "set_clock_latency" | "set_clock_uncertainty" => {
+            "set_clock_latency" | "set_clock_uncertainty" | "set_clock_transition" => {
                 self.clock_command(sdc, name, args, end)
             }
             _ => Err(unknown_command(name)),
@@ -547,6 +547,7 @@ impl<'a, 'n> Reader<'a, 'n> {
             sources: sources.iter().map(|&(net, _)| net).collect(),
             propagated: false,
             latency: ClockLatency::default(),
+            transition: Default::default(),
             uncertainty: MinMax::default(),
         };
         let span_of = |kind: &SdcErrorKind| match kind {
@@ -740,8 +741,8 @@ impl<'a, 'n> Reader<'a, 'n> {
         Ok(())
     }
 
-    /// Reads `set_clock_latency` and `set_clock_uncertainty`, which share one
-    /// shape: flags without values, one number and one query for the clocks,
+    /// Reads `set_clock_latency`, `set_clock_uncertainty` and
+    /// `set_clock_transition`, which share one shape: flags without values, one number and one query for the clocks,
     /// or for the ports the clocks are defined on, that the command applies
     /// to. The uncertainty between two clocks, which `-from` or `-to`
     /// writes, is not read.
@@ -753,6 +754,7 @@ impl<'a, 'n> Reader<'a, 'n> {
         end: Token<'a>,
     ) -> Result<(), SdcError> {
         let latency = command.text == "set_clock_latency";
+        let transition = command.text == "set_clock_transition";
         const CONDITIONS: &str = "-min and -max";
         const VARIATIONS: &str = "-early and -late";
         let mut condition = None;
@@ -766,6 +768,7 @@ impl<'a, 'n> Reader<'a, 'n> {
             match arg {
                 Arg::Flag(flag) => {
                     if !latency
+                        && !transition
                         && matches!(
                             flag.text,
                             "-from" | "-rise_from" | "-fall_from" | "-to" | "-rise_to" | "-fall_to"
@@ -796,10 +799,26 @@ impl<'a, 'n> Reader<'a, 'n> {
                         (true, "-late") => {
                             one_of(&mut variation, *flag, command.text, VARIATIONS, Bound::Max)?
                         }
+                        (false, "-min") if transition => {
+                            one_of(&mut condition, *flag, command.text, CONDITIONS, Bound::Min)?
+                        }
+                        (false, "-max") if transition => {
+                            one_of(&mut condition, *flag, command.text, CONDITIONS, Bound::Max)?
+                        }
+                        (false, "-rise") if transition => {
+                            once(&mut edges, Edge::Rise, command, *flag)?
+                        }
+                        (false, "-fall") if transition => {
+                            once(&mut edges, Edge::Fall, command, *flag)?
+                        }
                         (true, "-rise") => once(&mut edges, Edge::Rise, command, *flag)?,
                         (true, "-fall") => once(&mut edges, Edge::Fall, command, *flag)?,
-                        (false, "-setup") => once(&mut checks, Checks::Setup, command, *flag)?,
-                        (false, "-hold") => once(&mut checks, Checks::Hold, command, *flag)?,
+                        (false, "-setup") if !transition => {
+                            once(&mut checks, Checks::Setup, command, *flag)?
+                        }
+                        (false, "-hold") if !transition => {
+                            once(&mut checks, Checks::Hold, command, *flag)?
+                        }
                         _ => return Err(unknown_flag(command.text, *flag)),
                     }
                 }
@@ -814,6 +833,7 @@ impl<'a, 'n> Reader<'a, 'n> {
         // A setup uncertainty is the late one and a hold uncertainty the
         // early one; a latency names its analyses itself.
         let bound = match (latency, checks.as_slice()) {
+            _ if transition => condition.map(|(_, bound)| bound),
             (true, _) => latency_bound(source.is_some(), condition, variation)?,
             (false, [Checks::Setup]) => Some(Bound::Max),
             (false, [Checks::Hold]) => Some(Bound::Min),
@@ -827,11 +847,13 @@ impl<'a, 'n> Reader<'a, 'n> {
             PathObjects::Clocks(clocks) => clocks.iter().try_for_each(|clock| {
                 if latency {
                     sdc.set_clock_latency(clock, source.is_some(), bound, edge, value)
+                } else if transition {
+                    sdc.set_clock_transition(clock, bound, edge, value)
                 } else {
                     sdc.set_clock_uncertainty(clock, bound, value)
                 }
             }),
-            PathObjects::Ports(ports) => ports.iter().try_for_each(|&port| {
+            PathObjects::Ports(ports) if !transition => ports.iter().try_for_each(|&port| {
                 if latency {
                     // The port stands for the clocks defined on it.
                     let clocks: Vec<String> = sdc
