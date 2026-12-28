@@ -76,6 +76,7 @@ impl std::error::Error for ParseError {}
 #[derive(Debug, Clone)]
 pub struct StaRun {
     top: String,
+    lef: Vec<PathBuf>,
     liberty: Vec<PathBuf>,
     verilog: Vec<PathBuf>,
     sdc: Option<PathBuf>,
@@ -92,6 +93,7 @@ impl StaRun {
     pub fn new(top: impl Into<String>) -> Self {
         Self {
             top: top.into(),
+            lef: Vec::new(),
             liberty: Vec::new(),
             verilog: Vec::new(),
             sdc: None,
@@ -124,6 +126,14 @@ impl StaRun {
     /// Name of the top-level module.
     pub fn top(&self) -> &str {
         &self.top
+    }
+
+    /// Adds a LEF file to read before the Liberty libraries, as OpenROAD
+    /// needs a technology and its cells to link a design. The `sta`
+    /// program reads no LEF file, so a run with one is for OpenROAD alone.
+    pub fn lef(mut self, path: impl Into<PathBuf>) -> Self {
+        self.lef.push(path.into());
+        self
     }
 
     /// Adds a Liberty library to read before linking.
@@ -198,11 +208,11 @@ impl StaRun {
         self
     }
 
-    /// The Tcl commands the run consists of: read, link, constrain, read
-    /// the parasitics, choose the delay calculator, search the `clear` and
-    /// `preset` arcs and read an SDF file if the run has them, then report
-    /// every endpoint's worst early and late path in ps and fF, or write
-    /// the run's SDF file.
+    /// The Tcl commands the run consists of: read the LEF files, read,
+    /// link, constrain, read the parasitics, choose the delay calculator,
+    /// search the `clear` and `preset` arcs and read an SDF file if the
+    /// run has them, then report every endpoint's worst early and late
+    /// path in ps and fF, or write the run's SDF file.
     pub fn command_file(&self) -> String {
         self.command_file_from(Path::new(""))
     }
@@ -221,15 +231,21 @@ impl StaRun {
         tcl
     }
 
-    /// The commands a run starts with: read, link, constrain, read the
-    /// parasitics, choose the delay calculator, search the `clear` and
-    /// `preset` arcs and read an SDF file if the run has them, then write
-    /// its SDF file if it has one.
+    /// The commands a run starts with: read the LEF files, read, link,
+    /// constrain, read the parasitics, choose the delay calculator, search
+    /// the `clear` and `preset` arcs and read an SDF file if the run has
+    /// them, then write its SDF file if it has one.
     fn setup_tcl(&self, base: &Path) -> String {
         let mut tcl = format!(
             "set top {}\nputs \"CHRONOS_DESIGN\\t$top\"\n",
             tcl_word(&self.top)
         );
+        for lef in &self.lef {
+            tcl.push_str(&format!(
+                "read_lef {}\n",
+                tcl_word(&base.join(lef).to_string_lossy())
+            ));
+        }
         for lib in &self.liberty {
             tcl.push_str(&format!(
                 "read_liberty {}\n",
@@ -480,7 +496,7 @@ impl OpenSta {
                 stderr: tail(diagnostic, 2000),
             });
         }
-        let (errors, warnings) = diagnostics(stdout.lines().chain(stderr.lines()));
+        let (errors, warnings) = diagnostics(&stdout, &stderr);
         let report = parse_report(&stdout)?;
         Ok(OracleOutput {
             report,
@@ -503,7 +519,7 @@ impl OpenSta {
         let output = self.guidance_output(run, pins, nets)?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let (errors, warnings) = diagnostics(stdout.lines().chain(stderr.lines()));
+        let (errors, warnings) = diagnostics(&stdout, &stderr);
         let guidance = match parse_guidance_queries(&stdout, pins, nets) {
             Ok(guidance) => guidance,
             Err(error) if errors.is_empty() && warnings.is_empty() => return Err(error.into()),
@@ -880,21 +896,48 @@ fn tail(text: &str, limit: usize) -> String {
     text[start..].to_string()
 }
 
-fn diagnostics<'a>(lines: impl Iterator<Item = &'a str>) -> (Vec<String>, Vec<String>) {
+fn diagnostics(stdout: &str, stderr: &str) -> (Vec<String>, Vec<String>) {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
-    for line in lines {
-        let line = line.trim();
-        // A diagnostic record starts with its kind as a word of its own. A
-        // report line that merely starts with a clock or net named `ErrorClk`
-        // is not one.
-        if is_diagnostic(line, "Error") {
-            errors.push(line.to_string());
-        } else if is_diagnostic(line, "Warning") {
-            warnings.push(line.to_string());
+    for (kind, _, line) in diagnostic_records(stdout).chain(diagnostic_records(stderr)) {
+        match kind {
+            "error" => errors.push(line.to_string()),
+            _ => warnings.push(line.to_string()),
         }
     }
     (errors, warnings)
+}
+
+/// The error and warning records of one output stream of the program, each
+/// as its kind and code of [`diagnostic_record`] and the trimmed line. The
+/// rows of a report that start with a name of the design are not records,
+/// whatever the name: those of the clock table, where a clock may be named
+/// `Error` or `Error.bus`, and the `(net)` rows of a path.
+pub fn diagnostic_records(text: &str) -> impl Iterator<Item = (&'static str, &str, &str)> {
+    let mut clocks: Vec<Clock> = Vec::new();
+    let mut in_clock_table = false;
+    text.lines().filter_map(move |raw| {
+        let line = raw.trim();
+        if in_clock_table {
+            if is_separator(line) || matches!(parse_clock_row(line, &mut clocks), Ok(true)) {
+                return None;
+            }
+            in_clock_table = false;
+        }
+        if is_clock_table_header(line) {
+            in_clock_table = true;
+        }
+        if line.ends_with(" (net)") {
+            return None;
+        }
+        diagnostic_record(line).map(|(kind, code)| (kind, code, line))
+    })
+}
+
+/// True when `line` is the header of the table `report_clock_properties`
+/// prints.
+fn is_clock_table_header(line: &str) -> bool {
+    line.starts_with("Clock") && line.contains("Period") && line.contains("Waveform")
 }
 
 /// True when `line` begins with `kind` as a whole word, as a diagnostic
@@ -902,6 +945,33 @@ fn diagnostics<'a>(lines: impl Iterator<Item = &'a str>) -> (Vec<String>, Vec<St
 fn is_diagnostic(line: &str, kind: &str) -> bool {
     line.strip_prefix(kind)
         .is_some_and(|rest| rest.starts_with(|c: char| !c.is_alphanumeric() && c != '_'))
+}
+
+/// Recognizes an error or warning record in a line the program printed, and
+/// returns its kind, `"error"` or `"warning"`, with its code. The code of a
+/// bracketed record is the whole bracket, such as `[WARNING ODB-0176]`; a
+/// record without one is its own code. The kind is a word of its own, so
+/// `ErrorClk` is not a record. This reads one line by itself; use
+/// [`diagnostic_records`] on the output of a run, which leaves out the
+/// report rows that a name alone would make look like records.
+pub fn diagnostic_record(line: &str) -> Option<(&'static str, &str)> {
+    let line = line.trim();
+    let (word, bracketed) = match line.strip_prefix('[') {
+        Some(rest) => (rest, true),
+        None => (line, false),
+    };
+    let kind = if is_diagnostic(word, if bracketed { "ERROR" } else { "Error" }) {
+        "error"
+    } else if is_diagnostic(word, if bracketed { "WARNING" } else { "Warning" }) {
+        "warning"
+    } else {
+        return None;
+    };
+    let code = match line.find(']') {
+        Some(end) if bracketed => &line[..=end],
+        _ => line,
+    };
+    Some((kind, code))
 }
 
 /// The marker a run prints before the name of the delay calculator it was
@@ -938,7 +1008,7 @@ pub fn parse_report(text: &str) -> Result<TimingReport, ParseError> {
             }
             in_clock_table = false;
         }
-        if line.starts_with("Clock") && line.contains("Period") && line.contains("Waveform") {
+        if is_clock_table_header(line) {
             in_clock_table = true;
         } else if let Some(name) = line.strip_prefix(DESIGN_LINE) {
             design = name.trim().to_string();
