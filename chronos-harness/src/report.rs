@@ -116,6 +116,12 @@ pub struct PathPoint {
     /// Absent when the producer did not report this breakdown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock_latency_ps: Option<f64>,
+    /// Factor `set_timing_derate` scaled the delay of this stage by, when a
+    /// factor other than 1 did; `delay_ps` is the scaled increment. Absent
+    /// when no derate scaled the stage and in the reports of the oracle,
+    /// whose rows state the scaled increment alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derate: Option<f64>,
     /// Slew at the pin in ps.
     pub slew_ps: Option<f64>,
     /// Total capacitance in fF of the net the pin drives, if it drives one.
@@ -563,6 +569,7 @@ fn sta_point(point: &sta::PathPoint) -> PathPoint {
         arrival_ps: point.arrival,
         delay_ps: point.delay,
         clock_latency_ps: Some(point.clock_latency),
+        derate: point.derate,
         slew_ps: Some(point.slew),
         cap_ff: point.cap,
         fanout: point.fanout,

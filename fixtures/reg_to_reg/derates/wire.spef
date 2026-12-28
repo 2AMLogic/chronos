@@ -1,0 +1,35 @@
+*SPEF "IEEE 1481-1999"
+*DESIGN "reg_to_reg"
+*DATE "synthetic"
+*VENDOR "chronos"
+*PROGRAM "written by hand"
+*VERSION "1"
+*DESIGN_FLOW "PIN_CAP NONE"
+*DIVIDER /
+*DELIMITER :
+*BUS_DELIMITER [ ]
+*T_UNIT 1 PS
+*C_UNIT 1 FF
+*R_UNIT 1 OHM
+*L_UNIT 1 HENRY
+
+// The companion parasitics of the derate cases of this directory: the net n1,
+// from u1/ZN to ubuf/A, with a wire capacitance of 10 fF at its far end behind
+// a resistance of 0.25 ohm. With BUF/A's 2.0 fF of pin capacitance from the
+// library, the wire has an Elmore delay of 0.25 ohm * 12.0 fF = 0.003 ps.
+//
+// Written by hand for this repository; no extraction tool produced it and
+// every value is arbitrary. MIT licensed, like the rest of the repository.
+
+*NAME_MAP
+*1 n1
+
+*D_NET *1 10
+*CONN
+*I u1:ZN O
+*I ubuf:A I
+*CAP
+1 ubuf:A 10
+*RES
+1 u1:ZN ubuf:A 0.25
+*END

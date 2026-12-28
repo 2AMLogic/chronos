@@ -163,6 +163,7 @@ fn combinational(inputs: &[&str], outputs: &[&str]) -> TimingConstraints {
             .collect(),
         wire_caps: BTreeMap::new(),
         exceptions: Vec::new(),
+        derate: Default::default(),
         disabled: Vec::new(),
     }
 }
@@ -357,6 +358,7 @@ fn sequential(propagation: ClockPropagation) -> TimingConstraints {
         .into(),
         wire_caps: BTreeMap::new(),
         exceptions: Vec::new(),
+        derate: Default::default(),
         disabled: Vec::new(),
     }
 }

@@ -422,8 +422,8 @@ function renderEndpoints(resp) {
   });
 }
 
-// Ideal clock latency is neither a wire nor a cell delay.
-function latencyNote(st) {
+function stageNote(st) {
+  if (Number.isFinite(st.derate)) return ` <small>derate ×${st.derate}</small>`;
   return st.clock_latency_ps ? ` <small>ideal latency +${fmtPs(st.clock_latency_ps)}</small>` : "";
 }
 
@@ -466,13 +466,13 @@ function renderPathTables(resp) {
     const roleLabel = st.segment === "clock_launch" ? "CLK" : "DAT";
     const roleCls = st.segment === "clock_launch" ? "role-clk" : "role-data";
 
-    const wireStr = st.wire_delay_ps > 0 ? `+${fmtPs(st.wire_delay_ps)}` : "0.00";
-    const wireStyle = st.wire_delay_ps > 0 ? ' style="color:var(--neon-orange)"' : ' style="color:var(--fog-400)"';
-    const cellStr = st.cell_delay_ps > 0 ? `+${fmtPs(st.cell_delay_ps)}` : "0.00";
-    const cellStyle = st.cell_delay_ps > 0 ? ' style="color:var(--fog-200)"' : ' style="color:var(--fog-400)"';
+    const wireStr = fmtPs(st.wire_delay_ps, st.wire_delay_ps > 0);
+    const wireStyle = st.wire_delay_ps !== 0 ? ' style="color:var(--neon-orange)"' : ' style="color:var(--fog-400)"';
+    const cellStr = fmtPs(st.cell_delay_ps, st.cell_delay_ps > 0);
+    const cellStyle = st.cell_delay_ps !== 0 ? ' style="color:var(--fog-200)"' : ' style="color:var(--fog-400)"';
 
     tr.innerHTML = [
-      `<td title="net: ${st.net_name ? escapeHtml(st.net_name) : "--"}"><strong>${escapeHtml(st.pin)}</strong>${latencyNote(st)}</td>`,
+      `<td title="net: ${st.net_name ? escapeHtml(st.net_name) : "--"}"><strong>${escapeHtml(st.pin)}</strong>${stageNote(st)}</td>`,
       `<td style="color:var(--fog-400)">${escapeHtml(st.cell_type)}</td>`,
       `<td><span class="role-badge ${roleCls}">${roleLabel}</span></td>`,
       `<td class="${edgeCls}">${edgeGlyph}</td>`,
@@ -494,10 +494,10 @@ function renderPathTables(resp) {
       const tr = document.createElement("tr");
       const edgeGlyph = st.transition === "rise" ? "^R" : "vF";
       const edgeCls = st.transition === "rise" ? "edge-rise" : "edge-fall";
-      const wireStr = st.wire_delay_ps > 0 ? `+${fmtPs(st.wire_delay_ps)}` : "0.00";
-      const cellStr = st.cell_delay_ps > 0 ? `+${fmtPs(st.cell_delay_ps)}` : "0.00";
+      const wireStr = fmtPs(st.wire_delay_ps, st.wire_delay_ps > 0);
+      const cellStr = fmtPs(st.cell_delay_ps, st.cell_delay_ps > 0);
       tr.innerHTML = [
-        `<td><strong>${escapeHtml(st.pin)}</strong>${latencyNote(st)}</td>`,
+        `<td><strong>${escapeHtml(st.pin)}</strong>${stageNote(st)}</td>`,
         `<td style="color:var(--fog-400)">${escapeHtml(st.cell_type)}</td>`,
         `<td><span class="role-badge role-clk">CAPT</span></td>`,
         `<td class="${edgeCls}">${edgeGlyph}</td>`,

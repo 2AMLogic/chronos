@@ -236,6 +236,7 @@ struct EnrichedStage {
     net_name: Option<String>,
     wire_delay_ps: f64,
     cell_delay_ps: f64,
+    derate: Option<f64>,
     /// Ideal clock network latency: neither a wire nor a cell delays it.
     clock_latency_ps: f64,
     slew_ps: f64,
@@ -341,6 +342,7 @@ fn enrich_points(
             net_name,
             wire_delay_ps,
             cell_delay_ps,
+            derate: pt.derate,
             clock_latency_ps: pt.clock_latency,
             slew_ps: pt.slew,
             cap_ff: pt.cap,
@@ -938,6 +940,10 @@ fn write_stage(j: &mut JsonWriter, s: &EnrichedStage) {
     j.field_opt_str("net_name", s.net_name.as_deref());
     j.field_f64("wire_delay_ps", s.wire_delay_ps);
     j.field_f64("cell_delay_ps", s.cell_delay_ps);
+    if let Some(factor) = s.derate {
+        j.key("derate");
+        j.val_exact_f64(factor);
+    }
     j.field_f64("clock_latency_ps", s.clock_latency_ps);
     j.field_f64("slew_ps", s.slew_ps);
     j.field_opt_f64("cap_ff", s.cap_ff);
@@ -1086,14 +1092,22 @@ impl JsonWriter {
     }
 
     fn val_f64(&mut self, v: f64) {
+        let scaled = v * 1e6;
+        let rounded = if scaled.is_finite() {
+            scaled.round() / 1e6
+        } else {
+            v
+        };
+        self.val_exact_f64(if rounded == 0.0 { 0.0 } else { rounded });
+    }
+
+    fn val_exact_f64(&mut self, v: f64) {
         if !v.is_finite() {
             self.val_null();
             return;
         }
         self.pre_value();
-        let rounded = (v * 1e6).round() / 1e6;
-        let clean = if rounded == 0.0 { 0.0 } else { rounded };
-        let _ = write!(self.buf, "{clean}");
+        let _ = write!(self.buf, "{v}");
     }
 
     fn field_str(&mut self, k: &str, v: &str) {
@@ -1328,6 +1342,57 @@ mod tests {
         assert_eq!(launch["input_delay_ps"].as_f64(), Some(50.0));
         assert_eq!(capture["edge_ps"].as_f64(), Some(100.0));
         assert_eq!(capture["latency_ps"].as_f64(), Some(9.0));
+    }
+
+    #[test]
+    fn path_stages_report_the_factor_that_scaled_each_increment() {
+        let sdc = format!(
+            "{}\nset_timing_derate -early -clock -cell_delay 0.90000001",
+            include_str!("../../fixtures/reg_to_reg/derates/late_cell.sdc")
+        );
+        let request = build_payload(
+            None,
+            include_str!("../../fixtures/reg_to_reg/reg_to_reg.v"),
+            &sdc,
+            "",
+        );
+        let report: serde_json::Value =
+            serde_json::from_str(&run_sta_json(&request).unwrap()).unwrap();
+        let setup = report["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["analysis"] == "max" && p["endpoint"] == "ff2/D")
+            .unwrap();
+        for (trace, pin, factor, delay) in [
+            ("stages", "ff1/Q", 1.1, 32.2025),
+            ("capture_stages", "ckbuf2/Z", 0.90000001, 23.67),
+        ] {
+            let stages = setup[trace].as_array().unwrap();
+            let stage = stages.iter().find(|s| s["pin"] == pin).unwrap();
+            assert_eq!(stage["derate"].as_f64(), Some(factor));
+            assert!((stage["cell_delay_ps"].as_f64().unwrap() - delay).abs() < 1e-9);
+            assert!(stages[0].get("derate").is_none());
+        }
+    }
+
+    #[test]
+    fn large_finite_derates_produce_valid_json_until_timing_overflows() {
+        let report = |factor| {
+            let sdc = format!(
+                "{}\nset_timing_derate -late -data -cell_delay {factor}",
+                include_str!("../../fixtures/reg_to_reg/reg_to_reg.sdc")
+            );
+            run_sta_json(&build_payload(
+                None,
+                include_str!("../../fixtures/reg_to_reg/reg_to_reg.v"),
+                &sdc,
+                "",
+            ))
+        };
+        let valid: serde_json::Value = serde_json::from_str(&report("1e303").unwrap()).unwrap();
+        assert!(valid["summary"]["worst_setup_slack_ps"].as_f64().unwrap() < -1e303);
+        assert!(report("1e308").unwrap_err().contains("scaled delay"));
     }
 
     #[test]

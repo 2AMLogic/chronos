@@ -11,7 +11,9 @@
 //! other as it was, and a delay of zero is a value, not the absence of one.
 //! A clock latency is kept apart by analysis and by the edge of the clock's
 //! source in the same way ([`Latency`]), and an uncertainty by the check
-//! that pays it.
+//! that pays it. A timing derate is a factor for each analysis, for the
+//! clock and the data paths and for the cell and the net delays
+//! ([`TimingDerate`]); one that no command sets is 1.0, not unset.
 //!
 //! The methods that change the constraints are the ones the reader uses, so
 //! constraints built in Rust without a file follow the same rules. Each
@@ -110,6 +112,117 @@ pub struct ClockLatency {
     /// clock pays in place of the delay of its network, and a propagated
     /// clock does not: its timed network takes the place of it.
     pub network: Latency,
+}
+
+/// What `set_timing_derate` states for the design: a factor for the early
+/// and for the late analysis, for the delays of the clock paths and for
+/// those of the data paths. A factor is dimensionless, and every one is
+/// 1.0 until a command sets it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimingDerate {
+    /// The factors of the early analysis, which `-early` states.
+    pub early: PathDerate,
+    /// The factors of the late analysis, which `-late` states.
+    pub late: PathDerate,
+}
+
+impl Default for TimingDerate {
+    /// No factor set: 1.0 everywhere.
+    fn default() -> Self {
+        Self {
+            early: PathDerate::default(),
+            late: PathDerate::default(),
+        }
+    }
+}
+
+impl TimingDerate {
+    /// Sets the factors on the analyses `bound` names, or on both where it
+    /// is `None`: on the paths `clock` and `data` name, and on the delays
+    /// `cell` and `net` name. Where neither path is named, both are; where
+    /// neither kind of delay is named, both are. A later setting replaces
+    /// what an earlier one set there and leaves the rest.
+    pub fn set(
+        &mut self,
+        bound: Option<Bound>,
+        clock: bool,
+        data: bool,
+        cell: bool,
+        net: bool,
+        factor: f64,
+    ) {
+        let (clock, data) = if clock || data {
+            (clock, data)
+        } else {
+            (true, true)
+        };
+        let (cell, net) = if cell || net {
+            (cell, net)
+        } else {
+            (true, true)
+        };
+        for analysis in [Bound::Min, Bound::Max]
+            .into_iter()
+            .filter(|analysis| bound.is_none_or(|bound| bound == *analysis))
+        {
+            let paths = match analysis {
+                Bound::Min => &mut self.early,
+                Bound::Max => &mut self.late,
+            };
+            for (named, path) in [(clock, &mut paths.clock), (data, &mut paths.data)] {
+                if named {
+                    if cell {
+                        path.cell = factor;
+                    }
+                    if net {
+                        path.net = factor;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The factors of one analysis: for the delays of the clock network and
+/// for those of the data paths.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PathDerate {
+    /// `-clock`: the cell and the net delays of the clock network, from a
+    /// clock's source port to the clock pins of the registers.
+    pub clock: DelayDerate,
+    /// `-data`: the cell and the net delays of the data paths, the
+    /// clock-to-output arcs of the registers included.
+    pub data: DelayDerate,
+}
+
+impl Default for PathDerate {
+    /// No factor set: 1.0 everywhere.
+    fn default() -> Self {
+        Self {
+            clock: DelayDerate::default(),
+            data: DelayDerate::default(),
+        }
+    }
+}
+
+/// The factors for the cell delays and for the net delays of the paths a
+/// derate names.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DelayDerate {
+    /// `-cell_delay`: the delay arcs of the cells.
+    pub cell: f64,
+    /// `-net_delay`: the wires of the nets with extracted parasitics.
+    pub net: f64,
+}
+
+impl Default for DelayDerate {
+    /// No factor set: 1.0 for each.
+    fn default() -> Self {
+        Self {
+            cell: 1.0,
+            net: 1.0,
+        }
+    }
 }
 
 /// An input or an output delay: a time relative to a clock edge. An input
@@ -360,8 +473,8 @@ pub enum Exception {
 /// use chronos::liberty::{parse as parse_library, Library};
 /// use chronos::netlist::{link, parse, NetId};
 /// use chronos::sdc::{
-///     Bound, Checks, Clock, Constraints, Delay, Exception, LoadKind, Loads, MulticyclePath,
-///     Path, PathObjects, SdcErrorKind, Selector,
+///     Bound, Checks, Clock, Constraints, Delay, DelayDerate, Exception, LoadKind, Loads,
+///     MulticyclePath, Path, PathObjects, PathDerate, SdcErrorKind, Selector, TimingDerate,
 /// };
 ///
 /// let library_src = r#"
@@ -384,6 +497,22 @@ pub enum Exception {
 /// let delay = Delay { value: 50.0, clock: Some("clk".to_owned()) };
 /// sdc.set_input_delay(NetId(0), Some(Bound::Max), delay)?;
 /// sdc.set_load(NetId(2), LoadKind::Wire, 4.0)?;
+/// // A derate is a factor of the late clock cells alone; the rest stays 1.0.
+/// sdc.set_timing_derate(Some(Bound::Max), true, false, true, false, 1.1)?;
+/// assert_eq!(
+///     sdc.derate,
+///     TimingDerate {
+///         early: PathDerate::default(),
+///         late: PathDerate {
+///             clock: DelayDerate { cell: 1.1, net: 1.0 },
+///             data: DelayDerate::default(),
+///         },
+///     }
+/// );
+/// assert_eq!(
+///     sdc.set_timing_derate(None, false, false, false, false, 0.0),
+///     Err(SdcErrorKind::InvalidDerate { text: "0".to_owned() })
+/// );
 /// // An exception names its path by the objects a query resolves to, and is
 /// // kept in the order it was added.
 /// let from = Selector {
@@ -434,6 +563,9 @@ pub struct Constraints<'n> {
     /// The timing exceptions, in the order their commands were read. Which
     /// of them applies where they overlap is not decided here.
     pub exceptions: Vec<Exception>,
+    /// What `set_timing_derate` states for the design: 1.0 everywhere until
+    /// a command sets a factor.
+    pub derate: TimingDerate,
     /// What `set_disable_timing` leaves out of the timing graph, each entry
     /// once, in the order it was first named.
     pub disabled: Vec<DisabledTiming>,
@@ -453,6 +585,7 @@ impl<'n> Constraints<'n> {
             ports,
             net_loads: vec![Loads::default(); netlist.nets.len()],
             exceptions: Vec::new(),
+            derate: TimingDerate::default(),
             disabled: Vec::new(),
         }
     }
@@ -673,6 +806,34 @@ impl<'n> Constraints<'n> {
             .and_then(Option::as_mut)
             .ok_or(SdcErrorKind::NotAPort { name })?;
         constraints.clock_uncertainty.set(bound, value);
+        Ok(())
+    }
+
+    /// Sets what `set_timing_derate` states for the design: the factor
+    /// `factor` on the analyses `bound` names, or on both, for the paths
+    /// `clock` and `data` name and the delays `cell` and `net` name, as
+    /// [`TimingDerate::set`] places it. A later command replaces what an
+    /// earlier one set there and leaves the rest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::InvalidDerate`] for a factor that is not
+    /// finite or not positive.
+    pub fn set_timing_derate(
+        &mut self,
+        bound: Option<Bound>,
+        clock: bool,
+        data: bool,
+        cell: bool,
+        net: bool,
+        factor: f64,
+    ) -> Result<(), SdcErrorKind> {
+        if !factor.is_finite() || factor <= 0.0 {
+            return Err(SdcErrorKind::InvalidDerate {
+                text: factor.to_string(),
+            });
+        }
+        self.derate.set(bound, clock, data, cell, net, factor);
         Ok(())
     }
 
