@@ -100,6 +100,18 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    directories of `reg_to_reg`, `inv_chain` and `async_reset` agree with
    OpenSTA 3.1.0 within 1e-4 ps
    ([`chronos-harness/tests/clocks_sta.rs`](chronos-harness/tests/clocks_sta.rs)).
+   A check between clocks of two periods pairs their edges over the common
+   period of the two: setup and recovery the closest launch and capture
+   edges, hold and removal the matching pair, as OpenSTA 3.1.0 does; a data
+   arrival keeps the period of its launch clock, so paths launched by
+   clocks that share a phase but not a period never merge. Two clocks with
+   no common period within 1000 cycles of either are a
+   `StaError::NoCommonPeriod`, and a latch is timed within one period, a
+   `StaError::LatchClockPeriod` otherwise. A design of the harness's own
+   with the ratios 1:2, 2:1 and 2:3, I/O delays against virtual clocks of
+   other periods and four multicycle paths agrees with the oracle within
+   1e-4 ps
+   ([`chronos-harness/tests/multi_period_sta.rs`](chronos-harness/tests/multi_period_sta.rs)).
    A check between two registers on a propagated clock is given the clock
    reconvergence pessimism of its launch and capture clock paths back: the
    lesser of the differences of the late and the early clock arrival at

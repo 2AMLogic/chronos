@@ -249,6 +249,36 @@ OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- \
 
 The test runs the program again whenever it is installed.
 
+## Clocks of two periods
+
+`multi_period/` is a design of the harness's own, registers between clocks
+of periods in the ratios 1:2, 2:1 and 2:3, with an input delay and two
+output delays against virtual clocks of other periods and two waveforms
+that do not start at zero. Its cells are those of
+`fixtures/chronos_test_stdcells.lib`; its netlist, constraints and a
+`README.md` deriving the numbers sit beside the captures, four of which add
+a multicycle path between two of the clocks. `tests/multi_period_sta.rs`
+loads it, analyzes it through `chronos::sta` and compares the report with
+each capture within 0.0001 ps. Reproduce the capture of the design's own
+constraints with
+
+```sh
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- \
+  --top multi_period --lib fixtures/chronos_test_stdcells.lib \
+  --verilog chronos-harness/tests/data/opensta/multi_period/multi_period.v \
+  --sdc chronos-harness/tests/data/opensta/multi_period/multi_period.sdc --raw
+```
+
+| File | Case |
+|---|---|
+| `multi_period/multi_period.txt` | the design's own constraints |
+| `multi_period/multi_period.multicycle_setup_2.txt` | `set_multicycle_path -setup 2 -end` on the 1:2 path |
+| `multi_period/multi_period.multicycle_setup_2_start.txt` | `-setup 2 -start` |
+| `multi_period/multi_period.multicycle_hold_1.txt` | `-hold 1`, naming neither `-start` nor `-end` |
+| `multi_period/multi_period.multicycle_setup_2_hold_1.txt` | `-setup 2 -start` and `-hold 1 -end` |
+
+The test runs the program again on every case whenever it is installed.
+
 ## Minimum pulse width and minimum period
 
 `clock_limits/` holds designs of the harness's own, their libraries and
