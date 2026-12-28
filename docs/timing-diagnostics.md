@@ -89,6 +89,10 @@ A stage is a cell arc and the wire its output drives:
 | `clock_latency_ps` | ideal clock network latency paid here |
 | `arrival_ps` | arrival at the end of the stage |
 
+Under `set_timing_derate`, `cell_delay_ps` and `wire_delay_ps` are the scaled
+delays, so the parts add up as without a derate. A stage does not state the
+factor. A latch wait is not scaled.
+
 ## How the parts add up
 
 Within 1e-6 ps (`SUM_TOLERANCE_PS`):

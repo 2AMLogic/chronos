@@ -93,6 +93,7 @@
 //!
 //! let constraints = TimingConstraints {
 //!     exceptions: Vec::new(),
+//!     derate: Default::default(),
 //!     disabled: Vec::new(),
 //!     clocks: [(
 //!         "vclk".to_owned(),

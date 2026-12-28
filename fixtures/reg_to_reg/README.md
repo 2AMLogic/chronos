@@ -82,3 +82,44 @@ For `ff2/D` the other edge gives a setup slack of 18.733 ps and a hold slack
 of 71.939 ps; only the worse of the two is reported per analysis.
 
 Every check meets, so the worst and the total negative slack are both 0 ps.
+
+## Derates
+
+The `derates/` directory states `set_timing_derate` on top of these
+constraints, one case per file, and `../README.md#timing-derates` lists
+them. A factor scales the incremental delay of each stage before the worst
+path is chosen: a late factor the launch clock and the data stages of a
+setup check, an early factor its capture clock, and a hold check exchanges
+early and late. The clock edges, the input and output delays, the slews and
+the values of the checks are not scaled.
+
+With every late cell delay at 1.1 (`late_cell.sdc`), the setup check at
+`ff2/D` launches at 22.7 * 1.1 = 24.97 ps, arrives at 24.97 + 1.1 * 80.09 =
+113.069 ps, and captures at the early clock pin, 126.3 ps: a slack of 1.3535
+ps where the baseline has 11.6325. The hold check arrives on early delays
+and captures at 26.3 * 1.1 = 28.93 ps: 98.465 - (28.93 + 3.551) = 65.984
+ps. The input `din` has to stay 50 - (24.97 + 5.0) = 20.03 ps past the late
+clock pin of `ff1`, and `dout` leaves at (26.3 + 37.975) * 1.1 = 70.7025 ps
+for a slack of 19.2975 ps.
+
+With every early cell delay at 0.9 (`early_cell.sdc`), the setup check
+captures at 100 + 26.3 * 0.9 = 123.67 ps for a slack of 9.0025 ps, and the
+hold check launches at 20.43 ps and arrives at 20.43 + 0.9 * 75.765 =
+88.6185 ps for a slack of 58.7675 ps.
+
+`clock_cell.sdc` and `data_cell.sdc` scale the clock network and the data
+paths alone, late by 1.1: slacks of 9.3625 and 3.6235 ps at `ff2/D`, where
+the other stages keep the baseline increments. `repeated.sdc` gives the
+late clock cells 1.2, the late data cells 1.1, the early clock cells 0.9
+and the early data cells 0.95, with slacks of -3.5465 and 57.29575 ps.
+
+`wire.spef` extracts `n1` for the `wire` cases, which leave its `set_load`
+out: `u1` drives the 10 fF of the wire and the 2.0 fF of `BUF/A`, 12.0 fF,
+so its rising delay is 20 + 0.40 * 15.25 + 0.8 * 12.0 = 35.7 ps and its
+transition 19.05 ps, the wire takes 0.25 ohm * 12.0 fF = 0.003 ps, and
+`ubuf` delays 14 + 0.30 * 19.05 + 0.6 * 5.0 = 22.715 ps: the setup check
+arrives at 110.393 ps for a slack of 3.8295 ps, and `ff2/D` sees a 16.31 ps
+transition and a hold time of 3.631 ps. With the net delay at 1.2 late and
+0.8 early (`wire_net.sdc`) the wire takes 0.0036 and 0.0024 ps and nothing
+else moves; with the cells at 1.1 late (`wire_cell.sdc`) the wire keeps its
+0.003 ps.

@@ -15,6 +15,7 @@ use chronos::diagnostics::{
 use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse, Netlist};
 use chronos::sdc;
+use chronos::spef;
 use chronos::sta::{self, Analysis, AnalysisOptions, TimingConstraints, TimingResult};
 use chronos_harness::design;
 use chronos_harness::diagnostics::{DiagnosticsReport, SCHEMA_VERSION};
@@ -219,6 +220,58 @@ fn every_breakdown_of_every_corpus_case_adds_up() -> R<()> {
     Ok(())
 }
 
+#[test]
+fn every_derated_breakdown_adds_up_and_agrees_with_the_oracle() -> R<()> {
+    let fixture = fixtures::by_name("reg_to_reg").ok_or("no reg_to_reg")?;
+    let library = design::library()?;
+    let directory = fixture.dir().join("derates");
+    let mut cases = 0;
+    for entry in fs::read_dir(&directory)? {
+        let sdc = entry?.path();
+        if sdc.extension().is_none_or(|extension| extension != "sdc") {
+            continue;
+        }
+        let case = sdc.file_stem().and_then(|s| s.to_str()).ok_or("no name")?;
+        // The cases named `wire*` read the parasitics beside them.
+        let parasitics = if case.starts_with("wire") {
+            let text = fs::read_to_string(directory.join("wire.spef"))?;
+            Some(spef::parse(&text)?)
+        } else {
+            None
+        };
+        let oracle = parse_report(&fs::read_to_string(harness_file(&format!(
+            "reg_to_reg.{case}.txt"
+        )))?)?;
+        design::with_design(fixture, &library, &sdc, |netlist, constraints| {
+            let result = sta::analyze_with_options(
+                netlist,
+                &constraints,
+                parasitics.as_ref(),
+                &AnalysisOptions::default(),
+            )?;
+            let of = diagnostics(netlist, &result, &all_paths())?;
+            check_all(&result, &of);
+            for (of, analysis) in [
+                (&of.setup, ReportAnalysis::Max),
+                (&of.hold, ReportAnalysis::Min),
+            ] {
+                for path in &of.worst_paths {
+                    let expected = oracle
+                        .paths
+                        .iter()
+                        .find(|p| p.endpoint == path.endpoint && p.analysis == analysis)
+                        .ok_or("the oracle has no such path")?;
+                    agrees_with(path, expected);
+                }
+            }
+            Ok(())
+        })?;
+        cases += 1;
+    }
+    assert!(cases > 0, "no derate case");
+    Ok(())
+}
+
 /// Compares the data and capture stages and the totals of `path` with the
 /// oracle's report of the same endpoint.
 #[track_caller]
@@ -409,6 +462,28 @@ fn a_wait_at_a_shut_latch_is_apart_from_the_arc_delay() -> R<()> {
             assert_eq!(stage.pin, "l1/Q");
             assert_eq!(stage.latch_wait_ps, Some(5.0));
             assert_eq!(stage.cell_delay_ps, Some(1.0));
+            Ok(())
+        },
+    )?;
+    // A derate scales the delay of the arc, and the parts still add up.
+    let derated = format!("{sdc}\nset_timing_derate -early -cell_delay 0.5\n");
+    with_analysis(
+        &liberty,
+        &read("latches.v")?,
+        "latches",
+        &derated,
+        |netlist, result| {
+            let of = diagnostics(netlist, result, &all_paths())?;
+            check_all(result, &of);
+            let stage = of
+                .hold
+                .worst_paths
+                .iter()
+                .flat_map(|path| &path.stages)
+                .find(|stage| stage.pin == "l1/Q" && stage.latch_wait_ps.is_some())
+                .ok_or("nothing waited")?;
+            assert_eq!(stage.latch_wait_ps, Some(5.0));
+            assert_eq!(stage.cell_delay_ps, Some(0.5));
             Ok(())
         },
     )

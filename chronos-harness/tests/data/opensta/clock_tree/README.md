@@ -210,6 +210,12 @@ has 2 ps and the rising 5 ps, and the check from `ff_b` gets 2; in
 `rise_2_fall_5` the falling edge has 5 ps, and the check from `ff_b` still
 gets 2.
 
+`clock_tree.derated.sdc` is `clock_tree.sdc` with `set_timing_derate` of
+1.2 late and 0.9 early on the cells. The arrivals the credit is read from
+are the derated ones, so the common part of the clock network pays apart
+early from late beyond the source latency, and both `chronos::sta` and the
+captured report give the whole difference back.
+
 ## The captures
 
 `clock_tree.txt` and `clock_tree.<variant>.txt` are what OpenSTA 3.1.0
