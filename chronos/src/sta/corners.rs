@@ -8,8 +8,8 @@
 //! library of the first corner, and shared with every other corner through
 //! [`CornerGraph::rebind`]: the cells of each library must agree
 //! with the first on the pins and the arcs that give the graph its shape,
-//! and may differ in every table and every capacitance, which is what a
-//! corner changes. A library that disagrees is a [`CornerError::Topology`]
+//! and may differ in every table, every capacitance and the order of their
+//! declarations. A library that disagrees is a [`CornerError::Topology`]
 //! naming the corner and the cell.
 //!
 //! Each corner is then analyzed exactly as
@@ -32,9 +32,9 @@ use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::graph::{CornerGraph, GraphError, GraphOptions, TopologyError};
+use crate::graph::{relink, CornerGraph, GraphError, GraphOptions, RelinkError, TopologyError};
 use crate::liberty::Library;
-use crate::netlist::{link, LinkError, Module};
+use crate::netlist::{link, LinkError, Module, Netlist};
 use crate::spef::Spef;
 
 use super::{
@@ -55,21 +55,26 @@ pub struct Corner<'lib> {
     /// net bits it annotates take their load and their delay from. `None`
     /// where every net is a lumped capacitance.
     pub spef: Option<&'lib Spef>,
-    /// How this corner is analyzed. [`AnalysisOptions::clear_preset_arcs`]
-    /// must be the same at every corner, since it changes the timing graph;
-    /// the other options may differ.
+    /// How this corner is analyzed. The options may differ between corners,
+    /// except that [`AnalysisOptions::clear_preset_arcs`] may only where it
+    /// leaves the timing graph as it is: where no instantiated cell states a
+    /// `clear` or `preset` arc.
     pub options: AnalysisOptions,
 }
 
 impl<'lib> Corner<'lib> {
     /// The corner `name`, at the library `library`, with no parasitics and
-    /// the default options.
+    /// the default options, except that the slew thresholds are those of
+    /// `library`. Set [`options`](Self::options) to override them.
     pub fn new(name: impl Into<String>, library: &'lib Library) -> Self {
         Self {
             name: name.into(),
             library,
             spef: None,
-            options: AnalysisOptions::default(),
+            options: AnalysisOptions {
+                slew_thresholds: library.slew_thresholds,
+                ..AnalysisOptions::default()
+            },
         }
     }
 }
@@ -96,7 +101,7 @@ impl<'lib> Corner<'lib> {
 /// Returns a [`CornerError::NoCorners`] for no corner, a
 /// [`CornerError::DuplicateCorner`] for two of one name, and a
 /// [`CornerError::GraphOptions`] for a corner whose
-/// [`AnalysisOptions::clear_preset_arcs`] is not that of the first corner.
+/// [`AnalysisOptions::clear_preset_arcs`] changes the timing graph.
 /// A [`CornerError::Link`] names a corner whose library does not link
 /// against the module; a [`CornerError::Graph`] is the first corner's graph
 /// refused; a [`CornerError::Topology`] names a corner whose cells do not
@@ -215,9 +220,35 @@ pub fn analyze_corners<'lib>(
     constraints: &TimingConstraints,
     corners: &[Corner<'lib>],
 ) -> Result<MultiCornerResult, CornerError> {
-    let [first, others @ ..] = corners else {
-        return Err(CornerError::NoCorners);
-    };
+    let first = validate(corners)?;
+    let netlist = link(module, first.library).map_err(|error| CornerError::Link {
+        corner: first.name.clone(),
+        error: Box::new(error),
+    })?;
+    analyze_bound(netlist, constraints, corners)
+}
+
+/// [`analyze_corners`] for a module that is already linked. The instances,
+/// connections and nets of `netlist` are bound to the cells of each corner's
+/// library; the library it was linked against need not be a corner's.
+///
+/// # Errors
+///
+/// Returns the errors of [`analyze_corners`]. A corner whose library lacks a
+/// cell is a [`CornerError::Link`]; one whose cell lacks a connected pin, or
+/// gives it another direction, is a [`CornerError::Topology`].
+pub fn analyze_linked_corners(
+    netlist: &Netlist<'_>,
+    constraints: &TimingConstraints,
+    corners: &[Corner<'_>],
+) -> Result<MultiCornerResult, CornerError> {
+    let first = validate(corners)?;
+    analyze_bound(bind(netlist, first)?, constraints, corners)
+}
+
+/// The first of `corners`, once there is one and no two share a name.
+fn validate<'a, 'lib>(corners: &'a [Corner<'lib>]) -> Result<&'a Corner<'lib>, CornerError> {
+    let first = corners.first().ok_or(CornerError::NoCorners)?;
     for (index, corner) in corners.iter().enumerate() {
         if corners[..index]
             .iter()
@@ -228,54 +259,79 @@ pub fn analyze_corners<'lib>(
             });
         }
     }
-    let graph_options = GraphOptions {
-        clear_preset_arcs: first.options.clear_preset_arcs,
-    };
-    if let Some(corner) = others
-        .iter()
-        .find(|corner| corner.options.clear_preset_arcs != first.options.clear_preset_arcs)
-    {
-        return Err(CornerError::GraphOptions {
-            corner: corner.name.clone(),
-        });
-    }
+    Ok(first)
+}
 
-    let link_corner = |corner: &Corner<'lib>| {
-        link(module, corner.library).map_err(|error| CornerError::Link {
+fn bind<'lib>(netlist: &Netlist<'_>, corner: &Corner<'lib>) -> Result<Netlist<'lib>, CornerError> {
+    let name = || corner.name.clone();
+    relink(netlist, corner.library).map_err(|error| match error {
+        RelinkError::Link(error) => CornerError::Link {
+            corner: name(),
+            error,
+        },
+        RelinkError::Topology(error) => CornerError::Topology {
+            corner: name(),
+            error,
+        },
+    })
+}
+
+fn graph_options(corner: &Corner<'_>) -> GraphOptions {
+    GraphOptions {
+        clear_preset_arcs: corner.options.clear_preset_arcs,
+    }
+}
+
+/// The analysis of the validated `corners`, `netlist` being linked against
+/// the library of the first.
+fn analyze_bound<'lib>(
+    netlist: Netlist<'lib>,
+    constraints: &TimingConstraints,
+    corners: &[Corner<'lib>],
+) -> Result<MultiCornerResult, CornerError> {
+    let mut results = Vec::with_capacity(corners.len());
+    let mut bound: Option<CornerGraph<'lib>> = None;
+    let mut first = Some(netlist);
+    for corner in corners {
+        let options = graph_options(corner);
+        let bound = match &mut bound {
+            Some(bound) => {
+                let netlist = bind(bound.netlist(), corner)?;
+                if let Err(error) = bound.rebind_with(netlist.clone(), options) {
+                    // The option is at fault where the cells agree without
+                    // the change to it.
+                    let corner = corner.name.clone();
+                    return Err(
+                        if options != bound.options() && bound.rebind(netlist).is_ok() {
+                            CornerError::GraphOptions { corner }
+                        } else {
+                            CornerError::Topology { corner, error }
+                        },
+                    );
+                }
+                bound
+            }
+            None => {
+                let netlist = first.take().expect("taken by the first corner alone");
+                bound.insert(CornerGraph::build(netlist, options)?)
+            }
+        };
+        let (result, checks) = analyze_with_checks(
+            bound.netlist(),
+            bound.graph(),
+            constraints,
+            corner.spef,
+            &corner.options,
+        )
+        .map_err(|error| CornerError::Analysis {
             corner: corner.name.clone(),
             error: Box::new(error),
-        })
-    };
-    let mut bound = CornerGraph::build(link_corner(first)?, graph_options)?;
-    let analyze =
-        |bound: &CornerGraph<'lib>, corner: &Corner<'lib>| -> Result<CornerResult, CornerError> {
-            let (result, checks) = analyze_with_checks(
-                bound.netlist(),
-                bound.graph(),
-                constraints,
-                corner.spef,
-                &corner.options,
-            )
-            .map_err(|error| CornerError::Analysis {
-                corner: corner.name.clone(),
-                error: Box::new(error),
-            })?;
-            Ok(CornerResult {
-                name: corner.name.clone(),
-                result,
-                checks,
-            })
-        };
-    let mut results = Vec::with_capacity(corners.len());
-    results.push(analyze(&bound, first)?);
-    for corner in others {
-        bound
-            .rebind(link_corner(corner)?)
-            .map_err(|error| CornerError::Topology {
-                corner: corner.name.clone(),
-                error,
-            })?;
-        results.push(analyze(&bound, corner)?);
+        })?;
+        results.push(CornerResult {
+            name: corner.name.clone(),
+            result,
+            checks,
+        });
     }
     Ok(MultiCornerResult {
         merged: MergedView::over(&results),
@@ -299,7 +355,7 @@ pub struct MultiCornerResult {
 pub struct CornerResult {
     /// The name of the corner.
     pub name: String,
-    /// The analysis of the corner, as [`analyze_with_options`] returns it.
+    /// The analysis of the corner, as [`analyze_with_options`](super::analyze_with_options) returns it.
     pub result: TimingResult,
     /// The least slack at each endpoint under each kind of check and each
     /// analysis, before the worst of an analysis is kept in
@@ -395,8 +451,7 @@ pub enum CornerError {
         name: String,
     },
     /// The corner states another [`AnalysisOptions::clear_preset_arcs`]
-    /// than the first corner, which gives its timing graph edges the first
-    /// corner's has not, or the other way round.
+    ///
     GraphOptions {
         /// The name of the corner.
         corner: String,
@@ -434,7 +489,7 @@ impl fmt::Display for CornerError {
             Self::DuplicateCorner { name } => write!(f, "two corners are named {name:?}"),
             Self::GraphOptions { corner } => write!(
                 f,
-                "corner {corner:?} states another clear_preset_arcs than the first corner, \
+                "corner {corner:?} states another clear_preset_arcs than the corner before it, \
                  which gives its timing graph another topology"
             ),
             Self::Link { corner, error } => write!(

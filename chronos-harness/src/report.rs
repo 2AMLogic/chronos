@@ -304,19 +304,19 @@ impl MergedReport {
         timing: &sta::MultiCornerResult,
         limit: usize,
     ) -> Self {
-        let mut endpoints: Vec<&str> = Vec::new();
+        // The rows are sorted by endpoint, so each endpoint is one run.
+        let mut endpoint_count = 0;
+        let mut previous = None;
+        let mut rows = Vec::new();
         for row in &timing.merged.rows {
-            if !endpoints.contains(&row.endpoint.as_str()) {
-                endpoints.push(&row.endpoint);
+            if previous != Some(&row.endpoint) {
+                previous = Some(&row.endpoint);
+                endpoint_count += 1;
             }
-        }
-        let kept = &endpoints[..limit.min(endpoints.len())];
-        let rows = timing
-            .merged
-            .rows
-            .iter()
-            .filter(|row| kept.contains(&row.endpoint.as_str()))
-            .map(|row| MergedRow {
+            if endpoint_count > limit {
+                continue;
+            }
+            rows.push(MergedRow {
                 endpoint: row.endpoint.clone(),
                 check: row.check.into(),
                 analysis: match row.analysis {
@@ -325,8 +325,8 @@ impl MergedReport {
                 },
                 slack_ps: row.slack,
                 corner: row.corner.clone(),
-            })
-            .collect();
+            });
+        }
         let mut corners: Vec<String> = timing
             .corners
             .iter()
@@ -336,9 +336,9 @@ impl MergedReport {
         Self {
             design: design.into(),
             corners,
-            endpoint_count: endpoints.len(),
+            endpoint_count,
             rows,
-            truncated: kept.len() < endpoints.len(),
+            truncated: endpoint_count > limit,
         }
     }
 

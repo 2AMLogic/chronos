@@ -250,14 +250,11 @@ fn the_merged_view_of_async_reset_agrees_with_three_opensta_reports() -> R<()> {
         // gives it is the winner wherever the captures tell the corners
         // apart.
         for row in &report.rows {
-            // The oracle names a register by its instance, where a row
-            // names the pin: ff1 for ff1/D and for ff1/RN.
-            let instance = row.endpoint.split('/').next().unwrap_or(&row.endpoint);
             let at = |checks: &[chronos_harness::opensta::OracleCheck]| {
                 checks
                     .iter()
                     .find(|check| {
-                        check.endpoint == instance
+                        check.endpoint == row.endpoint
                             && check.check == row.check
                             && check.analysis == row.analysis
                     })
@@ -355,5 +352,34 @@ fn the_merged_view_of_async_reset_agrees_with_three_opensta_reports() -> R<()> {
         );
         Ok(())
     })?;
+    Ok(())
+}
+
+#[test]
+fn the_checks_of_a_capture_keep_full_pins_whatever_the_clock_is_named() -> R<()> {
+    let text = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data/opensta/corners/async_reset.typical.txt"),
+    )?;
+    let checks = parse_checks(&text)?;
+    assert_eq!(checks.len(), 8);
+
+    let renamed = parse_checks(&text.replace("clk", "recovery_clk"))?;
+    let kinds = |checks: &[chronos_harness::opensta::OracleCheck]| {
+        checks.iter().map(|check| check.check).collect::<Vec<_>>()
+    };
+    assert_eq!(kinds(&renamed), kinds(&checks));
+
+    // Two pins of one instance stay apart.
+    let two = parse_checks(&text.replace("ff1/RN", "ff1/D2"))?;
+    assert!(two.iter().any(|check| check.endpoint == "ff1/D"));
+    assert!(two.iter().any(|check| check.endpoint == "ff1/D2"));
+
+    // A capture cut off before its last slack is refused.
+    let cut = &text[..text.trim_end().rfind('\n').unwrap()];
+    let cut = &cut[..cut
+        .rfind("slack")
+        .map_or(cut.len(), |at| cut[..at].rfind('\n').unwrap())];
+    assert!(parse_checks(cut).is_err());
     Ok(())
 }

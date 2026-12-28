@@ -467,14 +467,15 @@
 //! [`analyze_corners`] times one module under one set of constraints at
 //! several corners, each with a Liberty library of its own and, optionally,
 //! a SPEF file and analysis options ([`Corner`]). The module is linked
-//! against each library; the timing graph is built and levelized once, from
-//! the first corner. [`CornerGraph::rebind`](crate::graph::CornerGraph::rebind)
+//! against each library (or an already linked netlist bound to each,
+//! [`analyze_linked_corners`]); the timing graph is built and levelized once,
+//! from the first corner. [`CornerGraph::rebind`](crate::graph::CornerGraph::rebind)
 //! updates the arc references in place for each subsequent library. A
 //! difference in pins, delay arcs, checks or `latch` groups produces a
 //! [`CornerError`] naming the corner and the cell. The
-//! tables and the capacitances may differ, since they are what a corner
-//! changes. [`AnalysisOptions::clear_preset_arcs`] must be the same at every
-//! corner, as it changes the graph.
+//! tables, the capacitances and the order of declarations may differ.
+//! [`AnalysisOptions::clear_preset_arcs`] may differ between corners only
+//! where it leaves the graph as it is.
 //!
 //! Each corner is analyzed as [`analyze_with_options`] analyzes it and its
 //! [`TimingResult`] is the same. Beside the least-slack path of an analysis,
@@ -512,7 +513,8 @@ mod from_sdc;
 mod parasitics;
 mod slew;
 pub use corners::{
-    analyze_corners, Corner, CornerError, CornerResult, MergedRow, MergedView, MultiCornerResult,
+    analyze_corners, analyze_linked_corners, Corner, CornerError, CornerResult, MergedRow,
+    MergedView, MultiCornerResult,
 };
 pub use from_sdc::SdcConversionError;
 use parasitics::Wire;
@@ -10280,6 +10282,77 @@ mod tests {
                     arc: 1,
                 },
             }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_linked_netlist_is_bound_to_each_corner_and_names_an_incompatible_cell() -> R<()> {
+        let flop = flipflop("DFF", "rising_edge", "setup_rising", "hold_rising", "c");
+        let typical = library_with(CONSTRAINT_TEMPLATES, &flop)?;
+        let module = &parse(ONE_FLOP)?.modules[0];
+        let constraints = sequential(ClockPropagation::Ideal);
+        let netlist = link(module, &typical)?;
+        let corners = [Corner::new("typical", &typical)];
+        assert_eq!(
+            analyze_linked_corners(&netlist, &constraints, &corners)?,
+            analyze_corners(module, &constraints, &corners)?
+        );
+
+        // D as an output is reported at the cell, not as a net's two drivers.
+        let other = library_with(
+            CONSTRAINT_TEMPLATES,
+            &flop.replace(
+                "pin (D) {\n      direction : input;",
+                "pin (D) {\n      direction : output;",
+            ),
+        )?;
+        let corners = [
+            Corner::new("typical", &typical),
+            Corner::new("slow", &other),
+        ];
+        let expected = CornerError::Topology {
+            corner: "slow".to_owned(),
+            error: TopologyError::Pins {
+                cell: "DFF".to_owned(),
+                pin: "D".to_owned(),
+            },
+        };
+        for error in [
+            analyze_corners(module, &constraints, &corners),
+            analyze_linked_corners(&netlist, &constraints, &corners),
+        ] {
+            assert_eq!(error.unwrap_err(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_option_that_changes_no_arc_may_differ_between_corners() -> R<()> {
+        let typical = library_with(
+            CONSTRAINT_TEMPLATES,
+            &flipflop("DFF", "rising_edge", "setup_rising", "hold_rising", "c"),
+        )?;
+        let module = &parse(ONE_FLOP)?.modules[0];
+        let constraints = sequential(ClockPropagation::Ideal);
+        let mut slow = Corner::new("slow", &typical);
+        slow.options.clear_preset_arcs = false;
+        let timing = analyze_corners(
+            module,
+            &constraints,
+            &[Corner::new("typical", &typical), slow],
+        )?;
+        assert_eq!(timing.corners[0].result, timing.corners[1].result);
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_corner_takes_the_slew_thresholds_of_its_library() -> R<()> {
+        let mut library = library(&inverter())?;
+        library.slew_thresholds.lower_rise = 20.0;
+        assert_eq!(
+            Corner::new("typical", &library).options.slew_thresholds,
+            library.slew_thresholds
         );
         Ok(())
     }

@@ -22,7 +22,7 @@
 use std::error::Error;
 use std::path::PathBuf;
 
-use chronos::liberty::{parse as parse_library, Item, Library, Value, ValueKind};
+use chronos::liberty::{parse as parse_library, Item, Library};
 use chronos::spef::{parse as parse_spef, Spef};
 use chronos::sta::{AnalysisOptions, Corner};
 
@@ -200,7 +200,8 @@ pub struct LoadedCorner {
     pub library: Library,
     /// The parasitics, for a fixture with a SPEF file.
     pub spef: Option<Spef>,
-    /// The options of the analysis: the defaults.
+    /// The options of the analysis: the defaults, with the slew thresholds
+    /// of the library.
     pub options: AnalysisOptions,
 }
 
@@ -212,11 +213,16 @@ impl LoadedCorner {
             Some(path) => Some(parse_spef(&std::fs::read_to_string(path)?)?),
             None => None,
         };
+        let library = Library::from_ast(&parse_library(&source)?)?;
+        let options = AnalysisOptions {
+            slew_thresholds: library.slew_thresholds,
+            ..AnalysisOptions::default()
+        };
         Ok(Self {
             name: corner.name.to_owned(),
-            library: Library::from_ast(&parse_library(&source)?)?,
+            library,
             spef,
-            options: AnalysisOptions::default(),
+            options,
         })
     }
 
@@ -246,7 +252,7 @@ pub fn load(fixture: &Fixture) -> Result<Vec<LoadedCorner>, Box<dyn Error>> {
 /// layout, and a scaled number is written with at most six decimals.
 pub fn scale_library(source: &str, scale: LibraryScale) -> Result<String, Box<dyn Error>> {
     let mut edits = Vec::new();
-    scale_items(&parse_library(source)?.items, scale, &mut edits);
+    scale_items(&parse_library(source)?.items, scale, &mut edits)?;
     Ok(apply(source, &mut edits))
 }
 
@@ -254,18 +260,18 @@ fn scale_items<'a>(
     items: &[Item<'a>],
     scale: LibraryScale,
     edits: &mut Vec<(usize, usize, String)>,
-) {
+) -> Result<(), Box<dyn Error>> {
     for item in items {
         match item {
             Item::Group(group) => match group.name {
                 "library" | "cell" | "pin" | "timing" => {
-                    scale_items(&group.items, scale, edits);
+                    scale_items(&group.items, scale, edits)?;
                 }
                 "cell_rise" | "cell_fall" | "rise_transition" | "fall_transition" => {
-                    scale_values(&group.items, scale.delay, edits);
+                    scale_values(&group.items, scale.delay, edits)?;
                 }
                 "rise_constraint" | "fall_constraint" => {
-                    scale_values(&group.items, scale.constraint, edits);
+                    scale_values(&group.items, scale.constraint, edits)?;
                 }
                 _ => {}
             },
@@ -275,20 +281,23 @@ fn scale_items<'a>(
                     "capacitance" | "rise_capacitance" | "fall_capacitance"
                 ) =>
             {
-                if let Ok(value) = attr.value.unquoted().trim().parse::<f64>() {
-                    edits.push((
-                        attr.value.span.start.offset,
-                        attr.value.span.end.offset,
-                        number(value * scale.capacitance),
-                    ));
-                }
+                edits.push((
+                    attr.value.span.start.offset,
+                    attr.value.span.end.offset,
+                    scaled(attr.value.unquoted().trim(), scale.capacitance)?,
+                ));
             }
             _ => {}
         }
     }
+    Ok(())
 }
 
-fn scale_values(items: &[Item<'_>], factor: f64, edits: &mut Vec<(usize, usize, String)>) {
+fn scale_values(
+    items: &[Item<'_>],
+    factor: f64,
+    edits: &mut Vec<(usize, usize, String)>,
+) -> Result<(), Box<dyn Error>> {
     for item in items {
         let Item::ComplexAttr(attr) = item else {
             continue;
@@ -297,32 +306,47 @@ fn scale_values(items: &[Item<'_>], factor: f64, edits: &mut Vec<(usize, usize, 
             continue;
         }
         for value in &attr.values {
-            let Some(scaled) = scale_row(value, factor) else {
-                continue;
-            };
-            edits.push((value.span.start.offset, value.span.end.offset, scaled));
+            edits.push((
+                value.span.start.offset,
+                value.span.end.offset,
+                scale_row(value.text, factor)?,
+            ));
         }
     }
+    Ok(())
 }
 
-/// The `values` row `value` with each of its numbers multiplied by
-/// `factor`, as the quoted word it was written as; `None` for a row that
-/// states a number that is not one.
-fn scale_row(value: &Value<'_>, factor: f64) -> Option<String> {
-    let numbers = value
-        .unquoted()
-        .split(',')
-        .map(|number| number.trim().parse::<f64>().ok())
-        .collect::<Option<Vec<f64>>>()?;
-    let row = numbers
-        .iter()
-        .map(|value| number(value * factor))
-        .collect::<Vec<_>>()
-        .join(", ");
-    Some(match value.kind {
-        ValueKind::Word => row,
-        ValueKind::String => format!("\"{row}\""),
-    })
+/// The `values` row `text`, quotes included, with each of its numbers
+/// multiplied by `factor`. As the Liberty reader has it, commas, white space
+/// and a `\` that ends its line separate the numbers; they are kept.
+fn scale_row(text: &str, factor: f64) -> Result<String, Box<dyn Error>> {
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let continuation = c == '\\' && matches!(chars.peek(), Some((_, '\n' | '\r')));
+        if c == ',' || c == '"' || c.is_whitespace() || continuation {
+            if start < at {
+                out.push_str(&scaled(&text[start..at], factor)?);
+            }
+            out.push(c);
+            start = at + c.len_utf8();
+        }
+    }
+    if start < text.len() {
+        out.push_str(&scaled(&text[start..], factor)?);
+    }
+    Ok(out)
+}
+
+/// The number `text` multiplied by `factor`.
+fn scaled(text: &str, factor: f64) -> Result<String, Box<dyn Error>> {
+    let value = text
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+        .ok_or_else(|| format!("cannot scale {text:?}: not a finite number"))?;
+    Ok(number(value * factor))
 }
 
 /// `source`, a SPEF file, with every resistance and every capacitance
@@ -330,45 +354,88 @@ fn scale_row(value: &Value<'_>, factor: f64) -> Option<String> {
 /// records of each net, and the total capacitance on its `*D_NET` line.
 /// The rest of the file is as written.
 pub fn scale_spef(source: &str, scale: SpefScale) -> Result<String, Box<dyn Error>> {
-    let mut out = String::with_capacity(source.len());
+    // The reader refuses a value it cannot read, so none is left unscaled.
+    parse_spef(source)?;
+    let mut edits = Vec::new();
     let mut factor = None;
-    for line in source.lines() {
-        let trimmed = line.trim_start();
-        let scaled = match trimmed.split_whitespace().next() {
-            Some("*CAP") => {
-                factor = Some(scale.capacitance);
-                line.to_owned()
-            }
-            Some("*RES") => {
-                factor = Some(scale.resistance);
-                line.to_owned()
-            }
-            Some("*D_NET") => scale_last(line, scale.capacitance)?,
-            Some(word) if word.starts_with('*') => {
-                factor = None;
-                line.to_owned()
-            }
-            Some(_) => match factor {
-                Some(factor) if !trimmed.starts_with("//") => scale_last(line, factor)?,
-                _ => line.to_owned(),
-            },
-            None => line.to_owned(),
+    for record in spef_records(source) {
+        let Some(&(start, key)) = record.first() else {
+            continue;
         };
-        out.push_str(&scaled);
-        out.push('\n');
+        let factor = match key {
+            "*CAP" => {
+                factor = Some(scale.capacitance);
+                continue;
+            }
+            "*RES" => {
+                factor = Some(scale.resistance);
+                continue;
+            }
+            "*D_NET" => scale.capacitance,
+            _ if key.bytes().all(|b| b.is_ascii_digit()) => match factor {
+                Some(factor) => factor,
+                None => continue,
+            },
+            _ => {
+                if key.starts_with('*') {
+                    factor = None;
+                }
+                continue;
+            }
+        };
+        let &(at, value) = record
+            .last()
+            .filter(|_| record.len() > 1)
+            .ok_or_else(|| format!("a record without a value at byte {start}"))?;
+        edits.push((at, at + value.len(), scaled(value, factor)?));
     }
-    Ok(out)
+    Ok(apply(source, &mut edits))
 }
 
-fn scale_last(line: &str, factor: f64) -> Result<String, Box<dyn Error>> {
-    let value = line
-        .trim_end()
-        .rsplit_once(char::is_whitespace)
-        .map(|(_, value)| value)
-        .ok_or_else(|| format!("a record without a value: {line:?}"))?;
-    let scaled = number(value.parse::<f64>()? * factor);
-    let end = line.trim_end().len();
-    Ok(format!("{}{scaled}", &line[..end - value.len()]))
+/// The words of each record of a SPEF file, each with its byte offset,
+/// comments left out. As the SPEF reader has it, a record ends at the end of
+/// its line, or at a `/* */` comment that runs on to another.
+fn spef_records(source: &str) -> Vec<Vec<(usize, &str)>> {
+    let bytes = source.as_bytes();
+    let mut records = vec![Vec::new()];
+    let mut at = 0;
+    while at < bytes.len() {
+        let rest = &source[at..];
+        if rest.starts_with("//") {
+            at += rest.find('\n').unwrap_or(rest.len());
+        } else if rest.starts_with("/*") {
+            let end = rest.find("*/").map_or(rest.len(), |end| end + 2);
+            if rest[..end].contains('\n') {
+                records.push(Vec::new());
+            }
+            at += end;
+        } else if bytes[at] == b'\n' || bytes[at] == b'\r' {
+            records.push(Vec::new());
+            at += 1;
+        } else if bytes[at].is_ascii_whitespace() {
+            at += 1;
+        } else {
+            let start = at;
+            let quoted = bytes[at] == b'"';
+            at += usize::from(quoted);
+            while at < bytes.len() {
+                let byte = bytes[at];
+                if byte == b'\n'
+                    || byte == b'\r'
+                    || (quoted && byte == b'"')
+                    || (!quoted && byte.is_ascii_whitespace())
+                {
+                    break;
+                }
+                at += if byte == b'\\' { 2 } else { 1 };
+            }
+            at = (at + usize::from(quoted)).min(bytes.len());
+            if let Some(record) = records.last_mut() {
+                record.push((start, &source[start..at]));
+            }
+        }
+    }
+    records
 }
 
 /// A factor of the shared file's numbers as a percentage, `125 %`.
@@ -460,6 +527,38 @@ fn compare_lines(a: &str, b: &str) -> Result<(), usize> {
 #[cfg(test)]
 mod tests {
     use super::compare_lines;
+
+    use super::{scale_row, scale_spef, SpefScale};
+
+    #[test]
+    fn numbers_are_scaled_however_they_are_separated() {
+        assert_eq!(
+            scale_row("\"22.8 38.0,4.0, \\\n 2.0\"", 2.0).unwrap(),
+            "\"45.6 76.0,8.0, \\\n 4.0\""
+        );
+        assert!(scale_row("\"22.8 x\"", 2.0).is_err());
+    }
+
+    #[test]
+    fn a_comment_is_not_taken_for_a_spef_value() {
+        let fixture = crate::fixtures::by_name("rc_pipeline").unwrap();
+        let source = std::fs::read_to_string(fixture.spef().unwrap()).unwrap();
+        let scale = SpefScale {
+            resistance: 2.0,
+            capacitance: 1.0,
+        };
+        let plain = scale_spef(&source, scale).unwrap();
+        let resistor = source
+            .lines()
+            .skip_while(|line| line.trim() != "*RES")
+            .nth(1)
+            .unwrap();
+        for comment in [" // resistor 1", " /* 1 */"] {
+            let commented = source.replacen(resistor, &format!("{resistor}{comment}"), 1);
+            let scaled = scale_spef(&commented, scale).unwrap();
+            assert_eq!(scaled.replacen(comment, "", 1), plain);
+        }
+    }
 
     #[test]
     fn fixture_comparison_reports_the_first_missing_or_different_line() {

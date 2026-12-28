@@ -112,8 +112,8 @@ pub struct CornerDesign<'a> {
 }
 
 /// The fixture at its three corners, as [`CornerDesign`] states them, for
-/// `with` to examine. The analysis is `chronos::sta::analyze_corners` on the
-/// fixture's module under its constraints; nothing here computes timing.
+/// `with` to examine. The analysis is `chronos::sta::analyze_linked_corners` on the
+/// fixture's netlist under its constraints; nothing here computes timing.
 pub fn with_corners<T>(
     fixture: &Fixture,
     with: impl FnOnce(&CornerDesign<'_>) -> Result<T, Box<dyn Error>>,
@@ -129,7 +129,7 @@ pub fn with_corners<T>(
     let constraints =
         TimingConstraints::try_from(&sdc::parse(&source, &typical, &loaded[0].library)?)?;
     let corners: Vec<sta::Corner<'_>> = loaded.iter().map(LoadedCorner::corner).collect();
-    let timing = sta::analyze_corners(module, &constraints, &corners)?;
+    let timing = sta::analyze_linked_corners(&typical, &constraints, &corners)?;
     with(&CornerDesign {
         module,
         constraints,
