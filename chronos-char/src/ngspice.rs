@@ -5,14 +5,14 @@
 
 use super::flop::{at_rail, state_outputs};
 use super::{
-    identifier, other, Capture, Corner, Error, Measurement, Outcome, Reset, Rest, Simulator,
-    Stimulus,
+    flop, identifier, other, ramp_lead, Assertion, Capture, Corner, Error, Measurement, Outcome,
+    Reset, Rest, Simulator, Stimulus,
 };
 use chronos::liberty::{Cell, Direction};
 use chronos::sta::Transition::{self, Fall, Rise};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::fmt::Write;
+use std::fmt::{Debug, Write};
 use std::io::Write as _;
 use std::process::{Command, Output, Stdio};
 
@@ -22,6 +22,14 @@ use std::process::{Command, Output, Stdio};
 /// nothing stands in for it, in steps of a tenth of it.
 const LEAD_IN_PS: f64 = 10.0;
 const OPERATING_POINT_PS: f64 = 1.0;
+
+// Measurement names for crossing each assertion threshold in the output
+// direction and in the opposite direction.
+const ASSERTION_CROSSINGS: [(&str, &str); 3] = [
+    ("delay", "delay_back"),
+    ("lo", "lo_back"),
+    ("hi", "hi_back"),
+];
 
 /// The ngspice backend. Use only trusted SPICE input, including any files
 /// referenced by `.include`. Subcircuit terminals are in Liberty pin order
@@ -291,7 +299,7 @@ impl<'a> Ngspice<'a> {
         } else {
             (volts, 0.0)
         };
-        let lead = |edge: Transition| lead(edge, c.rise_v, c.fall_v, volts);
+        let lead = |edge| ramp_lead(edge, c.rise_v, c.fall_v, volts);
         let supply = format!("{prefix}supply");
         let clock = format!("{prefix}ck");
         let data = format!("{prefix}d");
@@ -387,23 +395,15 @@ impl<'a> Ngspice<'a> {
                 writeln!(deck, "C{prefix}load{j} {node} 0 {}f", c.load_ff).unwrap();
             }
         }
-        write!(deck, "X{prefix}cell").unwrap();
-        for (j, pin) in cell.pins.iter().enumerate() {
-            if pin.name == c.clock {
-                write!(deck, " {clock}").unwrap();
-            } else if pin.name == c.data {
-                write!(deck, " {data}").unwrap();
-            } else if pin.name == c.output {
-                write!(deck, " {output}").unwrap();
-            } else if c.reset.is_some_and(|r| r.pin().0 == pin.name) {
-                write!(deck, " {reset}").unwrap();
-            } else if pin.direction == Direction::Output {
-                write!(deck, " {prefix}unused{j}").unwrap();
-            } else {
-                deck.push_str(" 0");
-            }
-        }
-        writeln!(deck, " {supply} 0 {}", cell.name).unwrap();
+        instance(
+            &mut deck,
+            cell,
+            prefix,
+            c.clock,
+            c.data,
+            c.output,
+            c.reset.as_ref().map(|reset| reset.pin().0),
+        );
         // Each target is the first output crossing after the clock returned,
         // long after the initializing capture settled.
         let clock_v = if c.clock_edge == Rise {
@@ -479,6 +479,110 @@ impl<'a> Ngspice<'a> {
         Ok(deck)
     }
 
+    // One assertion of the asynchronous pin, the clock at rest after the
+    // initializing capture. The delay runs from the crossing of the
+    // assertion to the output's.
+    fn assertion_body(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        a: &Assertion,
+        prefix: &str,
+    ) -> Result<String, Error> {
+        let volts = corner.voltage;
+        let [init, returned] = a.clock_at_ps;
+        let end = a.horizon_ps + self.settle_ps;
+        // Every ramp that the deck makes bounds the step.
+        let step = self
+            .step_ps
+            .min(a.clock_ramp_ps / 100.0)
+            .min(a.ramp_ps / 100.0);
+        let (inactive, active) = if a.clock_edge == Rise {
+            (0.0, volts)
+        } else {
+            (volts, 0.0)
+        };
+        let lead = |edge| ramp_lead(edge, a.rise_v, a.fall_v, volts);
+        let supply = format!("{prefix}supply");
+        let clock = format!("{prefix}ck");
+        let data = format!("{prefix}d");
+        let output = format!("{prefix}q");
+        let reset = format!("{prefix}rst");
+        let mut deck = format!(
+            "chronos sequential characterization\n{}\n.temp {}\n.options reltol=1e-5\nV{prefix}dd {supply} 0 {volts}\n",
+            self.source, corner.temperature
+        );
+        let mut edges = vec![(0.0, inactive)];
+        for (at, edge, from, to) in [
+            (init, a.clock_edge, inactive, active),
+            (returned, other(a.clock_edge), active, inactive),
+        ] {
+            ramp(&mut edges, at, lead(edge), from, to, a.clock_ramp_ps);
+        }
+        writeln!(deck, "V{clock} {clock} 0 PWL({})", pwl(&clock, &edges)?).unwrap();
+        let level = if a.data_high { volts } else { 0.0 };
+        writeln!(deck, "V{data} {data} 0 {level}").unwrap();
+        // The pin asserts its reset at one rail, from the other over one ramp.
+        let assertion = if a.active_high { Rise } else { Fall };
+        let asserted = if a.active_high { volts } else { 0.0 };
+        let inactive = volts - asserted;
+        let mut points = vec![(0.0, inactive)];
+        ramp(
+            &mut points,
+            a.assert_at_ps,
+            lead(assertion),
+            inactive,
+            asserted,
+            a.ramp_ps,
+        );
+        writeln!(deck, "V{reset} {reset} 0 PWL({})", pwl(&reset, &points)?).unwrap();
+        let assert_start = points[1].0;
+        if a.load_ff > 0.0 {
+            writeln!(deck, "C{prefix}load {output} 0 {}f", a.load_ff).unwrap();
+        }
+        instance(
+            &mut deck,
+            cell,
+            prefix,
+            a.clock,
+            a.data,
+            a.output,
+            Some(a.pin),
+        );
+        // Search from the start of the assertion ramp. Each time is
+        // relative to the input crossing, so it can be negative. Use the
+        // last crossings in both directions to distinguish the transition
+        // into the reset state from earlier excursions.
+        let reset_v = if assertion == Rise {
+            a.rise_v
+        } else {
+            a.fall_v
+        };
+        let thresholds = [a.output_v, a.slew_from_v, a.slew_to_v];
+        for ((forward, backward), volts_at) in ASSERTION_CROSSINGS.into_iter().zip(thresholds) {
+            for (key, edge) in [(forward, a.output_edge), (backward, other(a.output_edge))] {
+                writeln!(
+                    deck,
+                    ".meas tran {key} TRIG v({reset}) VAL={reset_v} {assertion}=1 TARG v({output}) VAL={volts_at} {edge}=LAST TD={assert_start}p"
+                ).unwrap();
+            }
+        }
+        writeln!(
+            deck,
+            ".meas tran q_r INTEG i(V{reset}) FROM={assert_start}p TO={end}p"
+        )
+        .unwrap();
+        writeln!(
+            deck,
+            ".meas tran initial FIND v({output}) AT={assert_start}p"
+        )
+        .unwrap();
+        // The last solver point can fall just short of the stop time.
+        writeln!(deck, ".meas tran final FIND v({output}) AT={}p", end - step).unwrap();
+        writeln!(deck, ".tran {step}p {end}p 0 {step}p").unwrap();
+        Ok(deck)
+    }
+
     fn check(&self) -> Result<(), Error> {
         if !self.step_ps.is_finite()
             || self.step_ps <= 0.0
@@ -506,16 +610,6 @@ impl<'a> Ngspice<'a> {
     }
 }
 
-/// The fraction of a ramp before its crossing: the input threshold on a
-/// rise, its complement on a fall.
-fn lead(edge: Transition, rise_v: f64, fall_v: f64, volts: f64) -> f64 {
-    if edge == Rise {
-        rise_v / volts
-    } else {
-        1.0 - fall_v / volts
-    }
-}
-
 /// The supply windows of a capture, in ps, around the inactive edge that
 /// returns the clock and around the measured edge, with the rests that end
 /// them. A window runs from the start of its edge's ramp to the start of the
@@ -532,7 +626,7 @@ struct SupplyWindows {
 
 fn supply_windows(c: &Capture<'_>, volts: f64, end: f64) -> SupplyWindows {
     let [_, returned, measured] = c.clock_at_ps;
-    let lead = |edge: Transition| lead(edge, c.rise_v, c.fall_v, volts);
+    let lead = |edge: Transition| ramp_lead(edge, c.rise_v, c.fall_v, volts);
     let returned_from = returned - lead(other(c.clock_edge)) * c.clock_return_ramp_ps;
     let measured_from = measured - lead(c.clock_edge) * c.clock_ramp_ps;
     let next = c
@@ -582,6 +676,38 @@ fn pwl(pin: &str, points: &[(f64, f64)]) -> Result<String, Error> {
         .map(|(at, volts)| format!("{at}p {volts}"))
         .collect::<Vec<_>>()
         .join(" "))
+}
+
+/// Append the instance of a sequential cell to `deck`: the Liberty pins
+/// `clock`, `data`, `output` and the asynchronous `reset` on the testbench
+/// nodes of `prefix`, every other output on a spare node and every other
+/// input grounded, then supply and ground.
+fn instance(
+    deck: &mut String,
+    cell: &Cell,
+    prefix: &str,
+    clock: &str,
+    data: &str,
+    output: &str,
+    reset: Option<&str>,
+) {
+    write!(deck, "X{prefix}cell").unwrap();
+    for (j, pin) in cell.pins.iter().enumerate() {
+        if pin.name == clock {
+            write!(deck, " {prefix}ck").unwrap();
+        } else if pin.name == data {
+            write!(deck, " {prefix}d").unwrap();
+        } else if pin.name == output {
+            write!(deck, " {prefix}q").unwrap();
+        } else if reset == Some(pin.name.as_str()) {
+            write!(deck, " {prefix}rst").unwrap();
+        } else if pin.direction == Direction::Output {
+            write!(deck, " {prefix}unused{j}").unwrap();
+        } else {
+            deck.push_str(" 0");
+        }
+    }
+    writeln!(deck, " {prefix}supply 0 {}", cell.name).unwrap();
 }
 
 fn unused_prefix(listing: &str) -> Result<String, Error> {
@@ -691,44 +817,76 @@ impl Simulator for Ngspice<'_> {
                 deck.push_str(".end\n");
                 let output = run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
                 let log = simulator_log(&output)?;
-                let interval = |key| measurement(&log, key).map(|seconds| seconds * 1e12);
-                let read = |key| {
-                    measurement(&log, key).ok_or_else(|| {
-                        Error::Measurement(format!("{} {c:?}: missing or invalid {key}", cell.name))
-                    })
-                };
-                let charge = |key: &str, present: bool| {
-                    if !present {
-                        // A source that does not switch has no charge.
-                        return Ok(0.0);
-                    }
-                    measurement(&log, key).map_or_else(
-                        || {
-                            Err(Error::Measurement(format!(
-                                "{} {c:?}: missing or invalid {key}",
-                                cell.name
-                            )))
-                        },
-                        |coulombs| Ok(coulombs * 1e15),
-                    )
-                };
-                let (lo, hi) = (interval("lo"), interval("hi"));
                 let supply = supply_windows(c, corner.voltage, c.horizon_ps + self.settle_ps);
                 let (return_fc, return_rest) = match supply.returned {
-                    Some(_) => (read("e_ret")?, supply.returned_rest),
+                    Some(_) => (
+                        measurement(&log, "e_ret").ok_or_else(|| {
+                            Error::Measurement(format!(
+                                "{} {c:?}: missing or invalid e_ret",
+                                cell.name
+                            ))
+                        })?,
+                        supply.returned_rest,
+                    ),
                     None => (0.0, 0.0),
                 };
+                let measured_fc = measurement(&log, "e_ck").ok_or_else(|| {
+                    Error::Measurement(format!("{} {c:?}: missing or invalid e_ck", cell.name))
+                })?;
                 Ok(Outcome {
-                    delay_ps: interval("delay"),
-                    slew_ps: lo.zip(hi).map(|(lo, hi)| (hi - lo).abs()),
-                    final_v: read("final")?,
-                    clock_charge_fc: read("q_ck")? * 1e15,
-                    data_charge_fc: charge("q_d", c.data_at_ps.is_some())?,
-                    reset_charge_fc: charge("q_r", c.reset.is_some_and(|r| r.release().is_some()))?,
                     // The supply current is negative while the source delivers.
-                    supply_fc: [-return_fc * 1e15, -read("e_ck")? * 1e15],
+                    supply_fc: [-return_fc * 1e15, -measured_fc * 1e15],
                     rest_ps: [return_rest, supply.measured_rest],
+                    ..outcome(
+                        &log,
+                        cell,
+                        c,
+                        [
+                            true,
+                            c.data_at_ps.is_some(),
+                            c.reset.is_some_and(|r| r.release().is_some()),
+                        ],
+                    )?
                 })
+            })
+            .collect()
+    }
+
+    fn assert(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        assertions: &[Assertion],
+    ) -> Result<Vec<Outcome>, Error> {
+        identifier(&cell.name)?;
+        self.check()?;
+        let Some(first) = assertions.first() else {
+            return Ok(Vec::new());
+        };
+        let prefix = self.testbench_prefix(self.assertion_body(cell, corner, first, "probe_")?)?;
+        assertions
+            .iter()
+            .map(|a| {
+                let mut deck = self.assertion_body(cell, corner, a, &prefix)?;
+                deck.push_str(".end\n");
+                let output = run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
+                let log = simulator_log(&output)?;
+                let initial_v = measurement(&log, "initial").ok_or_else(|| {
+                    Error::Measurement(format!(
+                        "{} {a:?}: missing or invalid initial voltage",
+                        cell.name
+                    ))
+                })?;
+                // The clock only captures beforehand and the data never
+                // moves: the assertion alone has a charge.
+                let mut reading = outcome(&log, cell, a, [false, false, true])?;
+                if !flop::at_rail(initial_v, other(a.output_edge), corner.voltage)
+                    || assertion_has_reversal(&log)
+                {
+                    reading.delay_ps = None;
+                    reading.slew_ps = None;
+                }
+                Ok(reading)
             })
             .collect()
     }
@@ -800,9 +958,10 @@ fn resting_current(
     };
     for (i, &(pin, inverting)) in outputs.iter().enumerate() {
         let high = state.state_high != inverting;
+        let edge = if high { Rise } else { Fall };
         let min = read(&format!("min{i}"))?;
         let max = read(&format!("max{i}"))?;
-        if !at_rail(min, high, voltage) || !at_rail(max, high, voltage) {
+        if !at_rail(min, edge, voltage) || !at_rail(max, edge, voltage) {
             let rail = if high { voltage } else { 0.0 };
             return Err(Error::Measurement(format!(
                 "{cell}/{pin} {state:?}: measured {min}..{max} V during leakage, expected the {rail} V rail"
@@ -868,6 +1027,54 @@ fn measurement(log: &str, name: &str) -> Option<f64> {
     (value.is_finite() && readings.next().is_none()).then_some(value)
 }
 
+// A reverse crossing after the first selected crossing invalidates the
+// measurement. ngspice omits thresholds without a reverse crossing.
+fn assertion_has_reversal(log: &str) -> bool {
+    let first = ASSERTION_CROSSINGS
+        .iter()
+        .filter_map(|(forward, _)| measurement(log, forward))
+        .reduce(f64::min);
+    first.is_some_and(|first| {
+        ASSERTION_CROSSINGS
+            .iter()
+            .any(|(_, backward)| measurement(log, backward).is_some_and(|reverse| reverse >= first))
+    })
+}
+
+/// The outcome one sequential deck's log states, for `deck`: its delay and
+/// slew intervals, its final level and, in femtocoulombs, the charges of
+/// the clock, data and reset sources among those that `switched` names. A
+/// source that did not switch has no charge.
+fn outcome(
+    log: &str,
+    cell: &Cell,
+    deck: impl Debug,
+    switched: [bool; 3],
+) -> Result<Outcome, Error> {
+    let interval = |key| measurement(log, key).map(|seconds| seconds * 1e12);
+    let read = |key: &str| {
+        measurement(log, key).ok_or_else(|| {
+            Error::Measurement(format!("{} {deck:?}: missing or invalid {key}", cell.name))
+        })
+    };
+    let charge = |key: &str, switched: bool| -> Result<f64, Error> {
+        // A source that does not switch has no charge.
+        Ok(if switched { read(key)? * 1e15 } else { 0.0 })
+    };
+    let [clock, data, reset] = switched;
+    let (lo, hi) = (interval("lo"), interval("hi"));
+    Ok(Outcome {
+        delay_ps: interval("delay"),
+        slew_ps: lo.zip(hi).map(|(lo, hi)| (hi - lo).abs()),
+        final_v: read("final")?,
+        clock_charge_fc: charge("q_ck", clock)?,
+        data_charge_fc: charge("q_d", data)?,
+        reset_charge_fc: charge("q_r", reset)?,
+        supply_fc: [0.0; 2],
+        rest_ps: [0.0; 2],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -899,6 +1106,20 @@ mod tests {
                 Err(Error::Measurement(_))
             ));
         }
+    }
+
+    #[test]
+    fn a_partial_rebound_can_split_the_last_forward_crossings() {
+        // The rebound recrosses the delay threshold alone, leaving the
+        // first slew crossing on an earlier edge.
+        let crossings = "lo = -4e-12\ndelay_back = 5e-12\ndelay = 20e-12\nhi = 30e-12\n";
+        assert!(assertion_has_reversal(crossings));
+
+        // If the output also recrossed the first slew threshold, all
+        // three final forward crossings belong to the later transition.
+        let crossings =
+            "delay_back = 5e-12\nlo_back = 6e-12\nlo = 15e-12\ndelay = 20e-12\nhi = 30e-12\n";
+        assert!(!assertion_has_reversal(crossings));
     }
 
     #[test]

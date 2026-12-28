@@ -178,6 +178,7 @@ pub(crate) fn characterize(
                 TimingSense::PositiveUnate
             },
             timing_type: "combinational",
+            alone: None,
             values: Vec::new(),
         };
         for value in job.simulated(latch.data, output, &points)? {
@@ -198,6 +199,7 @@ pub(crate) fn characterize(
             related: latch.enable,
             sense: TimingSense::NonUnate,
             timing_type: arc_type(latch.opening),
+            alone: None,
             values: Vec::new(),
         };
         for &enable_slew in sweep.slews_ps {

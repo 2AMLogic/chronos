@@ -6,6 +6,7 @@
 
 use super::{groups, Constraint, Leakage, Power, Sweep, Thresholds, Timing};
 use chronos::liberty::{Cell, Direction, Group, Item, TimingSense};
+use chronos::sta::Transition::{Fall, Rise};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
@@ -227,17 +228,23 @@ fn timing(out: &mut String, arc: &Timing, columns: usize) {
         arc.related, arc.timing_type
     )
     .unwrap();
+    // An arc that states one edge alone holds that edge's measurement per
+    // point, where another holds a rise and a fall pair.
+    let paired = arc.alone.is_none();
     for (name, edge, slew) in [
-        ("cell_rise", 0, false),
-        ("cell_fall", 1, false),
-        ("rise_transition", 0, true),
-        ("fall_transition", 1, true),
+        ("cell_rise", Rise, false),
+        ("cell_fall", Fall, false),
+        ("rise_transition", Rise, true),
+        ("fall_transition", Fall, true),
     ] {
+        if arc.alone.is_some_and(|alone| alone != edge) {
+            continue;
+        }
         let values: Vec<_> = arc
             .values
             .iter()
-            .skip(edge)
-            .step_by(2)
+            .skip(usize::from(paired && edge == Fall))
+            .step_by(if paired { 2 } else { 1 })
             .map(|m| if slew { m.slew_ps } else { m.delay_ps })
             .collect();
         writeln!(
