@@ -5,11 +5,11 @@ use std::fmt;
 
 use crate::liberty::Direction;
 use crate::netlist::{NetId, Netlist};
-use crate::sdc::{self, Constraints, Delay, MinMax, PortConstraints};
+use crate::sdc::{self, Constraints, Delay, MinMax, PortConstraints, RiseFall};
 
 use super::{
-    Analysis, Clock, ClockPropagation, InputConstraint, InputReference, OutputConstraint,
-    TimingConstraints,
+    Analysis, Clock, ClockLatency, ClockPropagation, InputConstraint, InputReference, Latency,
+    OutputConstraint, TimingConstraints, Uncertainty,
 };
 
 /// Why an SDC constraint cannot be expressed in the analysis model.
@@ -52,6 +52,8 @@ pub enum SdcConversionError {
     InvalidClockSource { clock: String, port: String },
     /// A source port can launch only one clock.
     SharedClockSource { clock: String, port: String },
+    /// A clock uncertainty on a port that sources no clock.
+    PortWithoutClock { port: String },
 }
 
 impl fmt::Display for SdcConversionError {
@@ -73,6 +75,7 @@ impl fmt::Display for SdcConversionError {
             Self::DuplicateClock { clock } => write!(f, "clock {clock:?} is defined twice"),
             Self::InvalidClockSource { clock, port } => write!(f, "clock {clock:?} needs an input port as its source, got {port:?}"),
             Self::SharedClockSource { clock, port } => write!(f, "the source {port:?} of clock {clock:?} is already in use"),
+            Self::PortWithoutClock { port } => write!(f, "the clock uncertainty on {port:?} needs a clock defined on the port"),
         }
     }
 }
@@ -117,6 +120,28 @@ impl TryFrom<&Constraints<'_>> for TimingConstraints {
                     clock: clock.name.clone(),
                 });
             }
+        }
+
+        // An uncertainty stated on a port is paid by the checks of the
+        // clock the port sources.
+        for (i, bit) in nets.iter().enumerate() {
+            let id = NetId(i);
+            let Some(port) = sdc
+                .port(id)
+                .filter(|port| port.clock_uncertainty != MinMax::default())
+            else {
+                continue;
+            };
+            let Some(clock) = sdc.clocks_from(id).next() else {
+                return Err(SdcConversionError::PortWithoutClock {
+                    port: bit.name.clone(),
+                });
+            };
+            let clock = timing
+                .clocks
+                .get_mut(&clock.name)
+                .expect("every clock is converted");
+            clock.port_uncertainty = uncertainty(port.clock_uncertainty);
         }
 
         for (i, bit) in nets.iter().enumerate() {
@@ -196,7 +221,35 @@ fn convert_clock(
             ClockPropagation::Ideal
         },
         sources: ports,
+        latency: ClockLatency {
+            source: latency(clock.latency.source),
+            network: latency(clock.latency.network),
+        },
+        uncertainty: uncertainty(clock.uncertainty),
+        port_uncertainty: Uncertainty::default(),
     })
+}
+
+/// A latency of the SDC model in the units of the analysis: zero where no
+/// command stated one.
+fn latency(latency: sdc::Latency) -> Latency {
+    let edges = |values: Option<RiseFall<Option<f64>>>| RiseFall {
+        rise: values.and_then(|values| values.rise).unwrap_or_default(),
+        fall: values.and_then(|values| values.fall).unwrap_or_default(),
+    };
+    Latency {
+        min: edges(latency.0.min),
+        max: edges(latency.0.max),
+    }
+}
+
+/// An uncertainty of the SDC model: its late bound is the setup uncertainty
+/// and its early bound the hold uncertainty, zero where none is stated.
+fn uncertainty(uncertainty: MinMax<f64>) -> Uncertainty {
+    Uncertainty {
+        setup: uncertainty.max.unwrap_or_default(),
+        hold: uncertainty.min.unwrap_or_default(),
+    }
 }
 
 fn output(

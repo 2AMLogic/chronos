@@ -87,7 +87,21 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    it the analysis returns `StaError::ArrivalBudget`, which names the
    vertex, and drops no path (#113).
    `chronos-harness/examples/exception_growth.rs` times the chain that
-   grows.
+   grows. `chronos::sdc` reads `set_clock_latency` and
+   `set_clock_uncertainty`, on a clock or on the port it is defined on
+   (#183). A source latency moves every register clock pin and every I/O
+   delay that counts from the clock; an ideal clock pays its network latency
+   at its registers' clock pins and in its I/O delays, where a propagated
+   clock times its network instead. The setup uncertainty lowers the
+   required time of a setup, a recovery check and the late analysis of an
+   output, the hold uncertainty raises that of a hold, a removal check and
+   the early analysis of an output, each stated as a term of the path
+   ([`Adjustment`](chronos/src/sta.rs)). Four cases under the `clocks/`
+   directories of `reg_to_reg`, `inv_chain` and `async_reset` agree with
+   OpenSTA 3.1.0 within 1e-4 ps
+   ([`chronos-harness/tests/clocks_sta.rs`](chronos-harness/tests/clocks_sta.rs)).
+   The uncertainty between two clocks, clock reconvergence pessimism and
+   variation derates are not modeled.
 5. **SPEF net load and wire delay in the analysis.** `chronos::spef`
    parses `*D_NET` blocks and computes Elmore tree delays (#41, #52).
    `chronos::sta::analyze_with_spef` matches the nets of a SPEF file to the

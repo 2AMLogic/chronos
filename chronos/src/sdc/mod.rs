@@ -7,6 +7,11 @@
 //!
 //! * `create_clock -name <name> -period <value> [-waveform {<rise> <fall>}]`,
 //!   on ports or on no port for a virtual clock, and `set_propagated_clock`;
+//! * `set_clock_latency`, with `-source`, with `-min` or `-max` (written
+//!   `-early` or `-late` in SDC) and with `-rise` or `-fall`, and
+//!   `set_clock_uncertainty`, with `-setup` or `-hold`: each takes one
+//!   number and the clocks, or the ports the clocks are defined on, it
+//!   applies to;
 //! * `set_input_delay` and `set_output_delay`, with `-min` or `-max` and with
 //!   `-clock`, and `set_input_transition`, with `-min`, `-max`, `-rise` and
 //!   `-fall`;
@@ -37,6 +42,23 @@
 //! constraints can be built in Rust without a file, through the methods the
 //! reader uses.
 //!
+//! `set_clock_latency` states one latency per command: `-source` makes it
+//! the latency from the clock's source, without it the latency of the
+//! clock's network. `-min` and `-max` name the early and the late analysis
+//! (`-early` and `-late` are the same flags), `-rise` and `-fall` the edges
+//! of the clock's source, and a command that names neither sets both. A
+//! later command replaces what an earlier one set on the analyses and the
+//! edges it names and leaves the rest. The objects are clocks, or the ports
+//! the clocks are defined on, in which case the command applies to those
+//! clocks; a port no clock is defined on is an error. An uncertainty
+//! without `-setup` or `-hold` is both: `max` is the setup uncertainty,
+//! which the setup and recovery checks pay, and `min` the hold uncertainty,
+//! which the hold and removal checks pay. On a port, the uncertainty is
+//! paid by the checks the clock of the port captures, in place of the
+//! clock's own; the input and output delays that reference the clock pay
+//! the clock's uncertainty alone. The uncertainty between two clocks,
+//! written with `-from` or `-to`, is not read.
+//!
 //! Nothing here panics on input. What cannot be read is an [`SdcError`] with
 //! the span of the token at fault.
 
@@ -51,9 +73,9 @@ use crate::netlist::Netlist;
 
 pub use crate::liberty::{Pos, Span};
 pub use model::{
-    Bound, Checks, Clock, Constraints, Delay, Edge, Exception, FalsePath, LoadKind, Loads, MinMax,
-    MulticyclePath, Path, PathDelayBound, PathObjects, PortConstraints, Reference, RiseFall,
-    Selector,
+    Bound, Checks, Clock, ClockLatency, Constraints, Delay, Edge, Exception, FalsePath, Latency,
+    LoadKind, Loads, MinMax, MulticyclePath, Path, PathDelayBound, PathObjects, PortConstraints,
+    Reference, RiseFall, Selector,
 };
 
 /// Parses an SDC file into the constraints it puts on `netlist`, with the
@@ -68,7 +90,9 @@ pub use model::{
 /// finite decimal, a name that matches no port, net bit, clock, cell or pin,
 /// a clock defined twice or without a positive period, a waveform that is not
 /// a pair, an exception that names no path or whose multiplier is not a
-/// positive integer, or a port without the direction its constraint needs.
+/// positive integer, a port without the direction its constraint needs, a
+/// port that is not the source of a clock where `set_clock_latency` or
+/// `set_clock_uncertainty` needs one, or the uncertainty between two clocks.
 /// The input is never panicked on.
 ///
 /// # Examples
@@ -236,6 +260,16 @@ pub enum SdcErrorKind {
         /// The port.
         port: String,
     },
+    /// A port that is not the source of a clock, where a command needs one.
+    NotAClockSource {
+        /// The port.
+        port: String,
+    },
+    /// The uncertainty between two clocks, which the reader does not take.
+    InterclockUncertainty {
+        /// The command, as written.
+        command: String,
+    },
     /// A clock with the name of one defined before it.
     DuplicateClock {
         /// The name, as written.
@@ -314,6 +348,13 @@ impl fmt::Display for SdcErrorKind {
             Self::NotAPort { name } => write!(f, "{name:?} is not a port"),
             Self::NotAnInput { port } => write!(f, "port {port:?} is not an input"),
             Self::NotAnOutput { port } => write!(f, "port {port:?} is not an output"),
+            Self::NotAClockSource { port } => {
+                write!(f, "port {port:?} is not the source of a clock")
+            }
+            Self::InterclockUncertainty { command } => write!(
+                f,
+                "{command} between two clocks, with -from or -to, is not supported"
+            ),
             Self::DuplicateClock { name } => write!(f, "clock {name:?} is defined twice"),
             Self::InvalidPeriod { text } => {
                 write!(f, "a clock period is finite and positive, not {text}")

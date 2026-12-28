@@ -9,6 +9,9 @@
 //! The early and the late bound of a constraint are kept apart, and each stays
 //! unset until a command sets it. A command that names one bound leaves the
 //! other as it was, and a delay of zero is a value, not the absence of one.
+//! A clock latency is kept apart by analysis and by the edge of the clock's
+//! source in the same way ([`Latency`]), and an uncertainty by the check
+//! that pays it.
 //!
 //! The methods that change the constraints are the ones the reader uses, so
 //! constraints built in Rust without a file follow the same rules. Each
@@ -38,6 +41,13 @@ pub struct Clock {
     /// Whether the clock travels through the clock network, as
     /// `set_propagated_clock` says, or reaches every source at its edge.
     pub propagated: bool,
+    /// What `set_clock_latency` states for the clock.
+    pub latency: ClockLatency,
+    /// `set_clock_uncertainty` on the clock itself: the setup uncertainty in
+    /// `max` and the hold uncertainty in `min`. The checks it captures pay
+    /// it, and so do the input and output delays that reference it, unless a
+    /// source port of the clock states one ([`Constraints::set_port_clock_uncertainty`]).
+    pub uncertainty: MinMax<f64>,
 }
 
 impl Clock {
@@ -50,8 +60,50 @@ impl Clock {
             waveform: [0.0, period / 2.0],
             sources: Vec::new(),
             propagated: false,
+            latency: ClockLatency::default(),
+            uncertainty: MinMax::default(),
         }
     }
+}
+
+/// A clock latency in picoseconds for each analysis and each edge of the
+/// clock's source, as `set_clock_latency` states it. Each of the four
+/// values stays unset until a command sets it.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Latency(pub MinMax<RiseFall<Option<f64>>>);
+
+impl Latency {
+    /// Sets the values that `bound` and `edge` name to `value`, leaving the
+    /// others as they were; `None` names both analyses, or both edges.
+    pub fn set(&mut self, bound: Option<Bound>, edge: Option<Edge>, value: f64) {
+        for analysis in [Bound::Min, Bound::Max]
+            .into_iter()
+            .filter(|analysis| bound.is_none_or(|bound| bound == *analysis))
+        {
+            let values = match analysis {
+                Bound::Min => self.0.min.get_or_insert_with(RiseFall::default),
+                Bound::Max => self.0.max.get_or_insert_with(RiseFall::default),
+            };
+            if edge != Some(Edge::Fall) {
+                values.rise = Some(value);
+            }
+            if edge != Some(Edge::Rise) {
+                values.fall = Some(value);
+            }
+        }
+    }
+}
+
+/// What `set_clock_latency` states for a clock.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ClockLatency {
+    /// `-source`: the latency from the clock's source to where the clock is
+    /// defined. Every clock pays it.
+    pub source: Latency,
+    /// Without `-source`: the latency of the clock network, which an ideal
+    /// clock pays in place of the delay of its network, and a propagated
+    /// clock does not: its timed network takes the place of it.
+    pub network: Latency,
 }
 
 /// An input or an output delay: a time relative to a clock edge. An input
@@ -156,6 +208,12 @@ pub struct PortConstraints {
     /// `set_input_transition`: the transition at the port, in picoseconds,
     /// for each edge and each analysis.
     pub input_transition: RiseFall<MinMax<f64>>,
+    /// `set_clock_uncertainty` on the port, which has to be the source of a
+    /// clock: the setup uncertainty in `max` and the hold uncertainty in
+    /// `min`. The checks that clock captures pay it in place of the clock's
+    /// own uncertainty; the input and output delays referencing the clock
+    /// do not.
+    pub clock_uncertainty: MinMax<f64>,
 }
 
 /// The objects a query names, resolved at once against the netlist the
@@ -469,6 +527,113 @@ impl<'n> Constraints<'n> {
                 name: name.to_owned(),
             })?;
         clock.propagated = true;
+        Ok(())
+    }
+
+    /// The clocks the port of net bit `port` is a source of, in the order
+    /// they were defined.
+    pub fn clocks_from(&self, port: NetId) -> impl Iterator<Item = &Clock> {
+        self.clocks
+            .iter()
+            .filter(move |clock| clock.sources.contains(&port))
+    }
+
+    /// Sets a latency of the clock called `name`: its source latency when
+    /// `source`, else its network latency, on the analyses `bound` names and
+    /// the edges `edge` names, or on all of them. A later command replaces
+    /// what an earlier one set there and leaves the rest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::UnknownClock`] when no clock has the name and
+    /// [`SdcErrorKind::NotANumber`] for a latency that is not finite.
+    pub fn set_clock_latency(
+        &mut self,
+        name: &str,
+        source: bool,
+        bound: Option<Bound>,
+        edge: Option<Edge>,
+        value: f64,
+    ) -> Result<(), SdcErrorKind> {
+        let value = finite(value)?;
+        let clock = self
+            .clocks
+            .iter_mut()
+            .find(|clock| clock.name == name)
+            .ok_or_else(|| SdcErrorKind::UnknownClock {
+                name: name.to_owned(),
+            })?;
+        let latency = if source {
+            &mut clock.latency.source
+        } else {
+            &mut clock.latency.network
+        };
+        latency.set(bound, edge, value);
+        Ok(())
+    }
+
+    /// Sets the uncertainty of the clock called `name` on the checks `bound`
+    /// names, or on both: `max` is the setup uncertainty and `min` the hold
+    /// uncertainty. A later command replaces what an earlier one set there.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::UnknownClock`] when no clock has the name and
+    /// [`SdcErrorKind::NotANumber`] for an uncertainty that is not finite.
+    pub fn set_clock_uncertainty(
+        &mut self,
+        name: &str,
+        bound: Option<Bound>,
+        value: f64,
+    ) -> Result<(), SdcErrorKind> {
+        let value = finite(value)?;
+        let clock = self
+            .clocks
+            .iter_mut()
+            .find(|clock| clock.name == name)
+            .ok_or_else(|| SdcErrorKind::UnknownClock {
+                name: name.to_owned(),
+            })?;
+        clock.uncertainty.set(bound, value);
+        Ok(())
+    }
+
+    /// Sets the uncertainty of the port of net bit `port` on the checks
+    /// `bound` names, or on both. The port has to be the source of a clock:
+    /// the checks that clock captures pay the uncertainty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::NotAClockSource`] when no clock is defined on
+    /// the port, [`SdcErrorKind::NotANumber`] for an uncertainty that is not
+    /// finite, and [`SdcErrorKind::NotAPort`] for a net bit that is not a
+    /// port.
+    pub fn set_port_clock_uncertainty(
+        &mut self,
+        port: NetId,
+        bound: Option<Bound>,
+        value: f64,
+    ) -> Result<(), SdcErrorKind> {
+        let value = finite(value)?;
+        let name = self
+            .netlist
+            .nets
+            .get(port.0)
+            .filter(|bit| bit.port.is_some())
+            .ok_or_else(|| SdcErrorKind::NotAPort {
+                name: format!("net bit #{}", port.0),
+            })?
+            .name
+            .to_owned();
+        if self.clocks_from(port).next().is_none() {
+            return Err(SdcErrorKind::NotAClockSource { port: name });
+        }
+        let constraints = self
+            .ports
+            .get_mut(port.0)
+            .and_then(Option::as_mut)
+            .ok_or(SdcErrorKind::NotAPort { name })?;
+        constraints.clock_uncertainty.set(bound, value);
         Ok(())
     }
 

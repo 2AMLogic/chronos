@@ -750,6 +750,8 @@ fn format_response(
                 Adjustment::Hold(_) => ("hold", "library hold time"),
                 Adjustment::Recovery(_) => ("recovery", "library recovery time"),
                 Adjustment::Removal(_) => ("removal", "library removal time"),
+                Adjustment::SetupUncertainty(_) => ("clock_uncertainty", "clock uncertainty"),
+                Adjustment::HoldUncertainty(_) => ("clock_uncertainty", "clock uncertainty"),
             };
             j.begin_obj();
             j.field_str("kind", kind);

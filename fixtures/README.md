@@ -108,6 +108,25 @@ of the same analysis) and a `README.md` deriving the expected numbers by
 hand. A fixture with extracted parasitics also holds `<name>.spef`
 (IEEE 1481), written by hand like the rest.
 
+## Clock latency and uncertainty
+
+Three fixtures carry a `clocks/` directory with one constraint file per
+case, each the fixture's own constraints and a few lines more, compared
+with OpenSTA 3.1.0 in the same way as the exception cases, by
+`chronos-harness/tests/clocks_sta.rs` within 0.0001 ps:
+
+| Case | States |
+|---|---|
+| `reg_to_reg/clocks/latency_uncertainty.sdc` | a propagated clock with 8 ps of source latency on its rising edge and 5 ps on its falling edge, a 3 ps network latency that the timed network takes the place of, 5 ps of setup uncertainty and 7 ps of hold uncertainty, on the clock |
+| `inv_chain/clocks/latency_uncertainty.sdc` | a virtual clock with 6 ps early and 9 ps late of source latency, 3 ps of network latency, and both uncertainties, which the input and the output delay pay |
+| `async_reset/clocks/uncertainty.sdc` | a propagated clock with 4 ps of source latency and both uncertainties, which the recovery and the removal check pay like setup and hold |
+| `async_reset/clocks/port_uncertainty.sdc` | the same stated on the clock's port: the checks pay it and the output delay of `dout` does not |
+
+The source latency of `reg_to_reg/clocks/latency_uncertainty.sdc` is the
+same early and late because OpenSTA 3.1.0 gives the difference of an early
+and a late source latency back at a check between two registers, as clock
+reconvergence pessimism, which `chronos::sta` does not model.
+
 ## Units
 
 Times are picoseconds and capacitances femtofarads everywhere: in the cell
@@ -309,7 +328,8 @@ OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- <f
 prints the JSON report parsed from the oracle's text, which is how the
 `golden.json` files of the fixtures without parasitics were produced and how
 to reproduce them. An `.sdc` file under a fixture's `exceptions/` directory
-in place of the fixture name runs one exception case. `chronos_report` takes `--wire-model two-moment` for the
+in place of the fixture name runs one exception case, and one under its
+`clocks/` directory a clock latency and uncertainty case. `chronos_report` takes `--wire-model two-moment` for the
 report of `chronos::sta` under its other wire model. A fixture with a SPEF file is run with it, and
 `--delay-calculator <name>` sets the oracle's delay calculator. The harness
 tests do the same comparison automatically whenever `OPENSTA_BIN` is set or

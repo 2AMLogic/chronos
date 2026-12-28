@@ -163,7 +163,7 @@
 //! let constraints = TimingConstraints {
 //!     clocks: [(
 //!         "vclk".to_owned(),
-//!         Clock { period: 100.0, waveform: vec![0.0, 50.0], propagation: ClockPropagation::Ideal, sources: Vec::new() },
+//!         Clock { period: 100.0, waveform: vec![0.0, 50.0], propagation: ClockPropagation::Ideal, sources: Vec::new(), ..Default::default() },
 //!     )].into(),
 //!     inputs: [(
 //!         "a".to_owned(),

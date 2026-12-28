@@ -138,7 +138,7 @@ use crate::sta::{Analysis, TimingConstraints, TimingResult};
 /// let constraints = TimingConstraints {
 ///     clocks: [("vclk".to_owned(), Clock {
 ///         period: 100.0, waveform: vec![0.0, 50.0],
-///         propagation: ClockPropagation::Ideal, sources: Vec::new(),
+///         propagation: ClockPropagation::Ideal, sources: Vec::new(), ..Default::default()
 ///     })].into(),
 ///     inputs: [("a".to_owned(), InputConstraint {
 ///         arrival_min: 10.0, arrival_max: 10.0, transition_rise: 10.0, transition_fall: 10.0,
