@@ -640,9 +640,8 @@ impl<'a> Ngspice<'a> {
     // Looking for an unused prefix also keeps generated instance and device
     // names clear of the model, without a second implementation of SPICE syntax.
     fn testbench_prefix(&self, mut probe: String) -> Result<String, Error> {
-        probe.push_str(".control\nlisting deck\nquit\n.endc\n.end\n");
-        let output = run(&probe).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
-        let log = simulator_log(&output)?;
+        probe.push_str(".control\nlisting deck\nquit\n.endc\n");
+        let log = execute(probe)?;
         unused_prefix(&log)
     }
 }
@@ -906,10 +905,7 @@ impl Simulator for Ngspice<'_> {
         points
             .iter()
             .map(|p| {
-                let mut deck = self.deck_body(cell, corner, p, &prefix);
-                deck.push_str(".end\n");
-                let output = run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
-                let log = simulator_log(&output)?;
+                let log = execute(self.deck_body(cell, corner, p, &prefix))?;
                 let read = |key| {
                     measurement(&log, key).ok_or_else(|| {
                         Error::Measurement(format!("{} {p:?}: missing or invalid {key}", cell.name))
@@ -936,10 +932,7 @@ impl Simulator for Ngspice<'_> {
         states
             .iter()
             .map(|high| {
-                let mut deck = self.leakage_body(cell, corner, high, &prefix);
-                deck.push_str(".end\n");
-                let output = run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
-                let log = simulator_log(&output)?;
+                let log = execute(self.leakage_body(cell, corner, high, &prefix))?;
                 measurement(&log, "leakage").map_or_else(
                     || {
                         Err(Error::Measurement(format!(
@@ -983,10 +976,7 @@ impl Simulator for Ngspice<'_> {
         requests
             .into_iter()
             .map(|(c, index)| {
-                let mut deck = self.capture_body(cell, corner, c, &controls, index, &prefix)?;
-                deck.push_str(".end\n");
-                let output = run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
-                let log = simulator_log(&output)?;
+                let log = execute(self.capture_body(cell, corner, c, &controls, index, &prefix)?)?;
                 let supply = supply_windows(c, corner.voltage, c.horizon_ps + self.settle_ps);
                 let (return_fc, return_rest) = match supply.returned {
                     Some(_) => (
@@ -1044,10 +1034,8 @@ impl Simulator for Ngspice<'_> {
         requests
             .into_iter()
             .map(|(a, primary)| {
-                let mut deck = self.assertion_body(cell, corner, a, &controls, primary, &prefix)?;
-                deck.push_str(".end\n");
-                let output = run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
-                let log = simulator_log(&output)?;
+                let log =
+                    execute(self.assertion_body(cell, corner, a, &controls, primary, &prefix)?)?;
                 let initial_v = measurement(&log, "initial").ok_or_else(|| {
                     Error::Measurement(format!(
                         "{} {a:?}: missing or invalid initial voltage",
@@ -1140,11 +1128,7 @@ impl Simulator for Ngspice<'_> {
                     })
                     .collect();
                 let measure = |backend: &Self| {
-                    let mut deck = backend.resting_body(cell, corner, r, &prefix)?;
-                    deck.push_str(".end\n");
-                    let output =
-                        run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
-                    let log = simulator_log(&output)?;
+                    let log = execute(backend.resting_body(cell, corner, r, &prefix)?)?;
                     resting_current(&log, &cell.name, &expected, r, corner.voltage)
                 };
                 match measure(self) {
@@ -1184,6 +1168,12 @@ fn resting_current(
     }
     // The supply current is negative while the source delivers.
     Ok(-read("resting")?)
+}
+
+fn execute(mut deck: String) -> Result<String, Error> {
+    deck.push_str(".end\n");
+    let output = run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
+    Ok(simulator_log(&output)?.into_owned())
 }
 
 fn run(deck: &str) -> std::io::Result<Output> {
