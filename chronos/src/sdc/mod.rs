@@ -70,12 +70,13 @@
 //! * `-invert`: the waveform above, `{a b}` of period `P`, becomes
 //!   `{b a+P}`.
 //!
-//! The generated clock starts at its port or pin, and neither the master nor
-//! data passes beyond that point. Where the master is propagated, the source
-//! latency of the generated clock is the master's source latency plus the
-//! delay of the path from the master's source to that port or pin, through
-//! the divider's clock-to-output arc, taken early and late for each edge. It
-//! is paid whether or not the generated clock is itself propagated. As in
+//! The generated clock starts at its port or pin, where incoming waveforms
+//! and data paths stop. An input delay relative to another clock can still
+//! launch data at a generated clock's input port. Where the master is
+//! propagated, the source latency of the generated clock is the master's
+//! source latency plus the delay of the path through the named `-source`
+//! terminal to the generated clock's port or pin, taken early and late for
+//! each edge. Both ideal and propagated generated clocks pay it. As in
 //! OpenSTA 3.1.0, an ideal master gives none, not even its own source
 //! latency. `set_clock_latency -source` on the generated clock replaces it.
 //! An ideal generated clock has a transition of zero; a propagated one takes

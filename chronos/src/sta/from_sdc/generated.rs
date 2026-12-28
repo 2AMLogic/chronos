@@ -3,8 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::graph::{build, EdgeKind, TimingGraph, VertexId};
-use crate::liberty::TimingType;
+use crate::graph::{build_unlevelized, EdgeKind, GraphOptions, Role, TimingGraph, VertexId};
 use crate::netlist::{Netlist, Terminal};
 use crate::sdc::{self, ClockRatio, Constraints, GeneratedClock};
 
@@ -19,31 +18,38 @@ pub(super) fn convert(
     clocks: &mut BTreeMap<String, Clock>,
 ) -> Result<(), SdcConversionError> {
     let netlist = sdc.netlist();
-    let graph = build(netlist).map_err(|error| SdcConversionError::ClockGraph {
+    // Finding a master only walks nets and combinational arcs. The timing
+    // sweep will levelize its own graph with the caller's analysis options.
+    let graph = build_unlevelized(
+        netlist,
+        &GraphOptions {
+            clear_preset_arcs: false,
+        },
+        &sdc.disabled,
+    )
+    .map_err(|error| SdcConversionError::ClockGraph {
         reason: error.to_string(),
     })?;
-    let vertices: BTreeMap<String, VertexId> = graph
+    let vertices: BTreeMap<Terminal, VertexId> = graph
         .vertices
         .iter()
         .enumerate()
-        .map(|(v, vertex)| (netlist.report_name(vertex.terminal), VertexId(v)))
+        .map(|(v, vertex)| (vertex.terminal, VertexId(v)))
         .collect();
-    let vertex = |clock: &str, terminal: Terminal| {
-        vertices
-            .get(&netlist.report_name(terminal))
-            .copied()
-            .ok_or_else(|| SdcConversionError::MissingMaster {
+    let vertex = |clock: &str, role, terminal: Terminal| {
+        vertices.get(&terminal).copied().ok_or_else(|| {
+            SdcConversionError::InvalidGeneratedTerminal {
                 clock: clock.to_owned(),
-            })
+                role,
+                terminal,
+            }
+        })
     };
 
-    // The vertex each clock starts at.
-    let mut starts: BTreeMap<VertexId, &str> = BTreeMap::new();
-    for (name, clock) in clocks.iter() {
-        for port in &clock.sources {
-            if let Some(&at) = vertices.get(port) {
-                starts.insert(at, name);
-            }
+    let mut starts: BTreeMap<Terminal, &str> = BTreeMap::new();
+    for clock in sdc.clocks.iter().filter(|clock| clock.generated.is_none()) {
+        for &port in &clock.sources {
+            starts.insert(Terminal::Port(port), &clock.name);
         }
     }
     let mut targets = Vec::new();
@@ -51,19 +57,19 @@ pub(super) fn convert(
         let Some(derived) = &clock.generated else {
             continue;
         };
-        let target = vertex(&clock.name, derived.target)?;
-        if starts.insert(target, &clock.name).is_some() {
+        vertex(&clock.name, "target", derived.target)?;
+        let source = vertex(&clock.name, "-source", derived.source)?;
+        if starts.insert(derived.target, &clock.name).is_some() {
             return Err(SdcConversionError::SharedGeneratedSource {
                 clock: clock.name.clone(),
                 pin: netlist.report_name(derived.target),
             });
         }
-        targets.push((clock, derived));
+        targets.push((clock, derived, source));
     }
 
     let mut pending = Vec::new();
-    for (clock, derived) in targets {
-        let source = vertex(&clock.name, derived.source)?;
+    for (clock, derived, source) in targets {
         let master = master(&graph, &starts, source, &clock.name, derived)?;
         pending.push((clock, derived, master));
     }
@@ -101,7 +107,7 @@ pub(super) fn convert(
 /// leads back to from there, through nets and combinational arcs.
 fn master(
     graph: &TimingGraph<'_>,
-    starts: &BTreeMap<VertexId, &str>,
+    starts: &BTreeMap<Terminal, &str>,
     source: VertexId,
     clock: &str,
     derived: &GeneratedClock,
@@ -114,21 +120,17 @@ fn master(
             continue;
         }
         // Another clock takes over where it starts.
-        if let Some(&name) = starts.get(&v) {
+        let at = &graph.vertices[v.0];
+        if let Some(&name) = starts.get(&at.terminal) {
             reached.insert(name);
             continue;
         }
-        for edge in &graph.vertices[v.0].fanin {
+        for edge in &at.fanin {
             let edge = &graph.edges[edge.0];
             let passes = match &edge.kind {
-                EdgeKind::Arc { arc, .. } => matches!(
-                    arc.timing_type,
-                    None | Some(
-                        TimingType::Combinational
-                            | TimingType::CombinationalRise
-                            | TimingType::CombinationalFall
-                    )
-                ),
+                EdgeKind::Arc { arc, .. } => {
+                    Role::of(arc.timing_type, false) == Some(Role::Combinational)
+                }
                 _ => true,
             };
             if passes && graph.latch_arc(edge).is_none() {
@@ -205,6 +207,7 @@ fn derive(
         port_uncertainty: BTreeMap::new(),
         generated: Some(GeneratedSource {
             master: master.to_owned(),
+            source: netlist.report_name(derived.source),
             stated_latency: clock.latency.source,
         }),
     }

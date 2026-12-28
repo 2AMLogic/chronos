@@ -476,10 +476,11 @@
 //!
 //! A clock with a [`Clock::generated`] master, as SDC
 //! `create_generated_clock` defines one, starts at a port or pin inside the
-//! design. Its master's waveform and any data stop there. Where the master
-//! is propagated the analysis computes the source latency of the generated
-//! clock, the delay from the master's source through the divider, and pays
-//! it as a stated source latency is paid. An ideal generated clock has a
+//! design. Incoming waveforms and data paths stop there. An input delay
+//! referenced to another clock can launch its own data path at a generated
+//! clock's input port. Where the master is propagated, the analysis computes
+//! the source latency along the master's path through the named `-source`
+//! terminal to the generated clock. An ideal generated clock has a
 //! transition of zero, a propagated one the transition at its pin, and a
 //! path from the pin itself times the generated clock as data. The waveform
 //! rules and the commands read are those of [`crate::sdc`].
@@ -1554,6 +1555,9 @@ pub struct Clock {
 pub struct GeneratedSource {
     /// The name of the master clock.
     pub master: String,
+    /// The port or `instance/pin` named by `-source`. The master's path to
+    /// the generated clock's origin must pass through this terminal.
+    pub source: String,
     /// The source latency `set_clock_latency -source` states on the
     /// generated clock. Each value stated here replaces the computed one.
     pub stated_latency: crate::sdc::Latency,
@@ -1575,13 +1579,20 @@ impl Default for Clock {
 }
 
 impl Clock {
-    /// The time in ps of the first edge of `edge` in a cycle, as the
-    /// waveform states it: `None` where the waveform states no falling edge.
+    /// The timing phase of an edge, or `None` when it is absent. A
+    /// generated clock may declare an edge in the next cycle (inversion
+    /// appends the next rise as its fall). Timing uses its equivalent
+    /// phase in cycle zero.
     fn edge(&self, edge: Transition) -> Option<f64> {
-        match edge {
+        let phase = match edge {
             Transition::Rise => self.waveform.first().copied(),
             Transition::Fall => self.waveform.get(1).copied(),
-        }
+        }?;
+        Some(if self.generated.is_some() {
+            phase.rem_euclid(self.period)
+        } else {
+            phase
+        })
     }
 
     /// The latency in ps of the edge `edge` under `analysis` where the clock
@@ -2353,6 +2364,8 @@ const ANALYSES: [Analysis; 2] = [Analysis::Min, Analysis::Max];
 pub enum StaError {
     /// A generated clock derives from a clock the constraints do not have.
     UnknownMasterClock { clock: String, master: String },
+    /// A generated clock's selected master terminal is absent from the netlist.
+    UnknownGeneratedMasterSource { clock: String, pin: String },
     /// A generated clock derives from itself, through its masters.
     GeneratedClockLoop { clock: String },
     /// A generated clock starts at exactly one port or pin.
@@ -2612,6 +2625,10 @@ impl fmt::Display for StaError {
             Self::UnknownMasterClock { clock, master } => write!(
                 f,
                 "generated clock {clock:?} derives from undefined clock {master:?}"
+            ),
+            Self::UnknownGeneratedMasterSource { clock, pin } => write!(
+                f,
+                "generated clock {clock:?} names unknown master source {pin:?}"
             ),
             Self::GeneratedClockLoop { clock } => {
                 write!(f, "generated clock {clock:?} is in a loop of generated clocks")
@@ -4002,11 +4019,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     clock: name.clone(),
                     port: port.clone(),
                 };
-                // A generated clock starts inside the design, or at any
-                // port, with no constraint of its own there.
+                // A generated clock may start inside the design. At an
+                // input port, an input transition supplies the physical slew.
                 let (vertex, input_delay, slew) = if clock.generated.is_some() {
                     let vertex = self.pin_or_port(port).ok_or_else(unknown)?;
-                    (vertex, [0.0; 2], [0.0; 2])
+                    let slew = constraints.inputs.get(port).map_or([0.0; 2], |input| {
+                        [input.transition_rise, input.transition_fall]
+                    });
+                    (vertex, [0.0; 2], slew)
                 } else {
                     let (vertex, _) = self
                         .port(port)
@@ -4362,15 +4382,21 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             }
         }
         let bounds = self.has_delay_bounds;
-        let inputs_at_clock_ports = self.clock_port_inputs.iter().enumerate();
-        for (v, start) in self.starts.iter().enumerate().chain(inputs_at_clock_ports) {
+        let primary_starts = self
+            .starts
+            .iter()
+            .enumerate()
+            .filter(|&(v, _)| self.generated_at(VertexId(v)).is_none());
+        for (v, start) in primary_starts.chain(self.clock_port_inputs.iter().enumerate()) {
             let Some(start) = start else { continue };
-            let v = VertexId(v);
-            // A generated clock starts where the sweep reaches its pin.
-            if self.generated_at(v).is_none() {
-                let at = &mut arrivals[v.0];
-                self.offer_start(v, *start, start.slew, at, analysis, selected_source)?;
-            }
+            self.offer_start(
+                VertexId(v),
+                *start,
+                start.slew,
+                &mut arrivals[v],
+                analysis,
+                selected_source,
+            )?;
         }
         for &v in &self.graph.order {
             let mut candidates = Vec::new();
@@ -4475,12 +4501,13 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 }
             }
             if let Some((mut start, launch)) = generated {
-                if self.launches[launch].clock.propagation == ClockPropagation::Propagated {
-                    start.slew = physical[v.0].map(|slew| slew.unwrap_or(0.0));
-                }
-                // Data takes the physical transition at the pin.
-                let data = EDGES_BY_INDEX
-                    .map(|edge| physical[v.0][edge.index()].unwrap_or(start.slew[edge.index()]));
+                // Data takes the physical transition at the pin, and so
+                // does the waveform of a propagated generated clock.
+                let data = physical[v.0].map(|slew| slew.unwrap_or(0.0));
+                start.slew = match self.launches[launch].clock.propagation {
+                    ClockPropagation::Propagated => data,
+                    ClockPropagation::Ideal => [0.0; 2],
+                };
                 let at = &mut arrivals[v.0];
                 self.offer_start(v, start, data, at, analysis, selected_source)?;
             }

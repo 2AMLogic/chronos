@@ -226,7 +226,29 @@ pub fn build_without<'lib>(
     options: &GraphOptions,
     disabled: &[DisabledTiming],
 ) -> Result<TimingGraph<'lib>, GraphError> {
-    Builder::new(netlist, *options, disabled).run()
+    let mut graph = build_unlevelized(netlist, options, disabled)?;
+    if let Some(cycle) = graph.levelize() {
+        let cycle = cycle
+            .into_iter()
+            .map(|v| netlist.name(graph.vertices[v.0].terminal))
+            .collect();
+        return Err(GraphError::Loop { cycle });
+    }
+    Ok(graph)
+}
+
+/// The graph's connectivity for traversals that do not need a timing order.
+pub(crate) fn build_unlevelized<'lib>(
+    netlist: &Netlist<'lib>,
+    options: &GraphOptions,
+    disabled: &[DisabledTiming],
+) -> Result<TimingGraph<'lib>, GraphError> {
+    let mut builder = Builder::new(netlist, *options, disabled);
+    builder.add_vertices();
+    builder.add_net_edges();
+    builder.add_arcs()?;
+    builder.add_latches();
+    Ok(builder.graph)
 }
 
 /// Timing that a graph leaves out, as `set_disable_timing` selects it. The
@@ -746,21 +768,6 @@ impl<'net, 'lib> Builder<'net, 'lib> {
                 removed: Vec::new(),
             },
         }
-    }
-
-    fn run(mut self) -> Result<TimingGraph<'lib>, GraphError> {
-        self.add_vertices();
-        self.add_net_edges();
-        self.add_arcs()?;
-        self.add_latches();
-        if let Some(cycle) = self.graph.levelize() {
-            let cycle = cycle
-                .into_iter()
-                .map(|v| self.netlist.name(self.graph.vertices[v.0].terminal))
-                .collect();
-            return Err(GraphError::Loop { cycle });
-        }
-        Ok(self.graph)
     }
 
     fn add_vertices(&mut self) {

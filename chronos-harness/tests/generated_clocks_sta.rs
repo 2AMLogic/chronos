@@ -19,13 +19,14 @@ use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
 
-use chronos::netlist::{link, parse};
+use chronos::graph::GraphError;
+use chronos::netlist::{link, parse, NetId, Terminal};
 use chronos::sdc;
-use chronos::sta::{self, TimingConstraints};
+use chronos::sta::{self, AnalysisOptions, SdcConversionError, TimingConstraints};
 use chronos_harness::design;
 use chronos_harness::fixtures;
 use chronos_harness::opensta::{parse_report, OpenSta, StaRun};
-use chronos_harness::report::TimingReport;
+use chronos_harness::report::{Analysis, PathReport, TimingReport};
 
 type R<T> = Result<T, Box<dyn Error>>;
 
@@ -49,15 +50,22 @@ fn data(file: &str) -> PathBuf {
 }
 
 fn analyze(case: &str) -> R<TimingReport> {
-    let library = design::library()?;
     let source = fs::read_to_string(data("divider.v"))?;
-    let parsed = parse(&source)?;
-    let module = parsed.module("divider").ok_or("no module")?;
-    let netlist = link(module, &library)?;
     let text = fs::read_to_string(data(&format!("{case}.sdc")))?;
-    let constraints = TimingConstraints::try_from(&sdc::parse(&text, &netlist, &library)?)?;
+    analyze_text(&source, &text)
+}
+
+fn analyze_text(verilog: &str, text: &str) -> R<TimingReport> {
+    let library = design::library()?;
+    let parsed = parse(verilog)?;
+    let netlist = link(&parsed.modules[0], &library)?;
+    let constraints = TimingConstraints::try_from(&sdc::parse(text, &netlist, &library)?)?;
     let result = sta::analyze(&netlist, &constraints)?;
-    Ok(TimingReport::from_sta("divider", &constraints, &result))
+    Ok(TimingReport::from_sta(
+        &netlist.module,
+        &constraints,
+        &result,
+    ))
 }
 
 /// Slack, arrival and required time by endpoint and analysis.
@@ -329,6 +337,328 @@ fn the_analysis_refuses_a_generated_clock_without_a_master_and_a_loop() -> R<()>
             .expect_err(master)
             .to_string();
         assert!(error.contains(expected), "{master}: {error}");
+    }
+    Ok(())
+}
+
+fn path<'a>(report: &'a TimingReport, endpoint: &str, analysis: Analysis) -> R<&'a PathReport> {
+    report
+        .paths
+        .iter()
+        .find(|path| path.endpoint == endpoint && path.analysis == analysis)
+        .ok_or_else(|| format!("no {analysis} path to {endpoint}").into())
+}
+
+#[track_caller]
+fn assert_times(path: &PathReport, [arrival, required, slack]: [f64; 3]) {
+    for (found, expected) in [
+        (path.arrival_ps, arrival),
+        (path.required_ps, required),
+        (path.slack_ps, slack),
+    ] {
+        assert!(
+            (found - expected).abs() <= TOLERANCE_PS,
+            "{path:?}: {found} != {expected}"
+        );
+    }
+}
+
+#[test]
+fn insertion_delay_passes_through_the_selected_master_terminal() -> R<()> {
+    let verilog = r"
+        module top (clk, d, s, q);
+          input clk, d, s;
+          output q;
+          wire short_path, stage, long_path, g;
+          BUF short_buf (.A(clk), .Z(short_path));
+          BUF long_buf1 (.A(clk), .Z(stage));
+          BUF long_buf2 (.A(stage), .Z(long_path));
+          MUX2 mux (.A(short_path), .B(long_path), .S(s), .Z(g));
+          DFF capture (.CK(g), .D(d), .Q(q));
+        endmodule
+    ";
+    // OpenSTA 3.1.0 reports different early and late insertion delays
+    // when only the -source pin changes.
+    for (pin, min, max) in [
+        ("A", [69.975, -12.0, 81.975], [73.875, 88.0, 14.125]),
+        ("B", [89.375, -12.0, 101.375], [93.275, 88.0, -5.275]),
+    ] {
+        let text = format!(
+            "create_clock -name clk -period 100 [get_ports clk]\n\
+             set_input_transition 20 [get_ports clk]\n\
+             create_generated_clock -name g -source [get_pins mux/{pin}] \
+                 -divide_by 1 [get_pins mux/Z]\n\
+             set_propagated_clock [get_clocks {{clk g}}]\n\
+             set_output_delay 12 -clock clk [get_ports q]"
+        );
+        let report = analyze_text(verilog, &text)?;
+        assert_times(path(&report, "q", Analysis::Min)?, min);
+        assert_times(path(&report, "q", Analysis::Max)?, max);
+    }
+    Ok(())
+}
+
+#[test]
+fn clock_reconvergence_uses_the_path_through_the_selected_master_terminal() -> R<()> {
+    let verilog = r"
+        module top (a, b, d, s, q);
+          input a, b, d, s;
+          output q;
+          wire short_path, stage, long_path, g, data;
+          BUF short_buf (.A(a), .Z(short_path));
+          BUF long_buf1 (.A(b), .Z(stage));
+          BUF long_buf2 (.A(stage), .Z(long_path));
+          MUX2 mux (.A(short_path), .B(long_path), .S(s), .Z(g));
+          DFF launch (.CK(a), .D(d), .Q(data));
+          DFF capture (.CK(g), .D(data), .Q(q));
+        endmodule
+    ";
+    for (pin, credit, min, max) in [
+        ("A", 4.0, [34.2, 53.25, -19.05], [41.2, 142.0, 100.8]),
+        ("B", 0.0, [34.2, 76.65, -42.45], [41.2, 157.4, 116.2]),
+    ] {
+        let text = format!(
+            "create_clock -name clk -period 100 [get_ports {{a b}}]\n\
+             set_input_transition 20 [get_ports {{a b d}}]\n\
+             set_input_delay 20 -clock clk [get_ports d]\n\
+             create_generated_clock -name g -source [get_pins mux/{pin}] \
+                 -divide_by 1 [get_pins mux/Z]\n\
+             set_propagated_clock [get_clocks {{clk g}}]\n\
+             set_clock_latency -source -early 5 [get_clocks clk]\n\
+             set_clock_latency -source -late 9 [get_clocks clk]\n\
+             set_output_delay 12 -clock clk [get_ports q]"
+        );
+        let report = analyze_text(verilog, &text)?;
+        for (analysis, expected) in [(Analysis::Min, min), (Analysis::Max, max)] {
+            let path = path(&report, "capture/D", analysis)?;
+            // In OpenSTA 3.1.0 the generated path shares the launch
+            // clock's source port only when the mux selects -source A.
+            assert_times(path, expected);
+            let found = path
+                .adjustments
+                .iter()
+                .find(|a| a.label == "clock reconvergence pessimism");
+            assert_eq!(
+                found.map_or(0.0, |a| a.delay_ps.abs()),
+                credit,
+                "{pin} {analysis}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_generated_clock_input_port_can_launch_data_and_set_its_transition() -> R<()> {
+    let verilog = r"
+        module top (clk, din, q);
+          input clk, din;
+          output q;
+          BUF buffer (.A(din), .Z(q));
+        endmodule
+    ";
+    let text = "create_clock -name clk -period 100 [get_ports clk]\n\
+                set_input_transition 0 [get_ports clk]\n\
+                create_generated_clock -name g -source [get_ports clk] \
+                    -divide_by 2 [get_ports din]\n\
+                set_output_delay 12 -clock clk [get_ports q]\n";
+    let delayed = analyze_text(
+        verilog,
+        &format!(
+            "{text}set_input_transition 0 [get_ports din]\n\
+                         set_input_delay 120 -clock clk [get_ports din]"
+        ),
+    )?;
+    // OpenSTA 3.1.0 keeps the clock path for hold and the data path for setup.
+    // The two clock edges tie on hold slack, so check the delay from the edge.
+    let hold = path(&delayed, "q", Analysis::Min)?;
+    let reference = hold.launch_reference.ok_or("no hold launch reference")?;
+    assert!((hold.arrival_ps - reference.edge_ps - 14.0).abs() <= TOLERANCE_PS);
+    assert!((hold.slack_ps - 26.0).abs() <= TOLERANCE_PS);
+    let setup = path(&delayed, "q", Analysis::Max)?;
+    assert_times(setup, [134.0, 88.0, -46.0]);
+    assert_eq!(
+        setup
+            .launch_reference
+            .ok_or("no input reference")?
+            .input_delay_ps,
+        120.0
+    );
+
+    let transition_only = analyze_text(
+        verilog,
+        &format!("{text}set_input_transition 20 [get_ports din]"),
+    )?;
+    for (analysis, slack) in [(Analysis::Min, 32.0), (Analysis::Max, 68.0)] {
+        let path = path(&transition_only, "q", analysis)?;
+        let reference = path.launch_reference.ok_or("no clock launch reference")?;
+        assert!((path.arrival_ps - reference.edge_ps - 20.0).abs() <= TOLERANCE_PS);
+        assert!((path.slack_ps - slack).abs() <= TOLERANCE_PS);
+    }
+    Ok(())
+}
+
+#[test]
+fn master_discovery_does_not_levelize_an_unrelated_clear_loop() -> R<()> {
+    let library = design::library()?;
+    let parsed = parse(
+        r"
+        module top (clk, d, q);
+          input clk, d;
+          output q;
+          wire g;
+          BUF clkbuf (.A(clk), .Z(g));
+          DFFRN ff (.CK(g), .D(d), .RN(q), .Q(q));
+        endmodule
+        ",
+    )?;
+    let netlist = link(&parsed.modules[0], &library)?;
+    let text = "create_clock -name clk -period 100 [get_ports clk]\n\
+                set_input_transition 0 [get_ports {clk d}]\n\
+                set_input_delay 20 -clock clk [get_ports d]\n\
+                set_output_delay 12 -clock clk [get_ports q]\n\
+                create_generated_clock -name g -source [get_pins clkbuf/A] \
+                    -divide_by 1 [get_pins clkbuf/Z]\n";
+    let constraints = TimingConstraints::try_from(&sdc::parse(text, &netlist, &library)?)?;
+    let result = sta::analyze_with_options(
+        &netlist,
+        &constraints,
+        None,
+        &AnalysisOptions {
+            clear_preset_arcs: false,
+            ..AnalysisOptions::default()
+        },
+    )?;
+    assert!(result
+        .paths
+        .iter()
+        .any(|path| path.endpoint == "ff/D" && path.clock == "g"));
+    assert!(matches!(
+        sta::analyze(&netlist, &constraints),
+        Err(sta::StaError::Graph(GraphError::Loop { .. }))
+    ));
+
+    // If SDC cuts the master's path to -source, there is no master there.
+    let cut = format!("{text}set_disable_timing [get_ports clk]\n");
+    let error = TimingConstraints::try_from(&sdc::parse(&cut, &netlist, &library)?).unwrap_err();
+    assert_eq!(
+        error,
+        SdcConversionError::MissingMaster { clock: "g".into() }
+    );
+    Ok(())
+}
+
+#[test]
+fn inverted_divider_reports_paths_in_the_cycle_of_the_wrapped_edge() -> R<()> {
+    let verilog = fs::read_to_string(data("divider.v"))?;
+    let text = fs::read_to_string(data("propagated.sdc"))?.replace(
+        "-divide_by 2 [get_pins ffdiv/Q]",
+        "-divide_by 2 -invert [get_pins ffdiv/Q]",
+    );
+    let report = analyze_text(&verilog, &text)?;
+    assert_eq!(
+        report
+            .clocks
+            .iter()
+            .find(|c| c.name == "div2")
+            .ok_or("no div2")?
+            .waveform_ps,
+        [100.0, 200.0]
+    );
+    // OpenSTA 3.1.0 uses the falling edge at 0 ps for the max path.
+    assert_times(
+        path(&report, "ffdiv/D", Analysis::Max)?,
+        [95.010, 121.955, 26.945],
+    );
+    assert_times(
+        path(&report, "ffdiv/D", Analysis::Min)?,
+        [190.820, 137.058, 53.762],
+    );
+    Ok(())
+}
+
+#[test]
+fn rust_stated_latency_overrides_only_the_selected_bound_and_edge() -> R<()> {
+    let library = design::library()?;
+    let verilog = fs::read_to_string(data("divider.v"))?;
+    let parsed = parse(&verilog)?;
+    let netlist = link(&parsed.modules[0], &library)?;
+    let text = fs::read_to_string(data("propagated.sdc"))?;
+    let mut constraints = TimingConstraints::try_from(&sdc::parse(&text, &netlist, &library)?)?;
+    let baseline = sta::analyze(&netlist, &constraints)?;
+    constraints
+        .clocks
+        .get_mut("div2")
+        .and_then(|clock| clock.generated.as_mut())
+        .ok_or("no div2")?
+        .stated_latency
+        .set(Some(sdc::Bound::Max), Some(sdc::Edge::Fall), 100.0);
+    let result = sta::analyze(&netlist, &constraints)?;
+    let native = TimingReport::from_sta("divider", &constraints, &result);
+    let sdc = analyze_text(
+        &verilog,
+        &format!("{text}\nset_clock_latency -source -late -fall 100 [get_clocks div2]"),
+    )?;
+    assert_eq!(native.paths, sdc.paths);
+    let setup = path(&native, "ffdiv/D", Analysis::Max)?;
+    assert_eq!(
+        setup
+            .launch_reference
+            .ok_or("no launch reference")?
+            .latency_ps,
+        100.0
+    );
+    let before = TimingReport::from_sta("divider", &constraints, &baseline);
+    assert_eq!(
+        path(&native, "ffdiv/D", Analysis::Min)?,
+        path(&before, "ffdiv/D", Analysis::Min)?
+    );
+    assert_eq!(
+        path(&native, "ffg2/D", Analysis::Max)?,
+        path(&before, "ffg2/D", Analysis::Max)?
+    );
+    Ok(())
+}
+
+#[test]
+fn rust_generated_terminals_outside_the_netlist_are_typed_errors() -> R<()> {
+    let library = design::library()?;
+    let verilog = fs::read_to_string(data("divider.v"))?;
+    let parsed = parse(&verilog)?;
+    let netlist = link(&parsed.modules[0], &library)?;
+    let clk = Terminal::Port(NetId(0));
+    let din = Terminal::Port(NetId(1));
+    for terminal in [
+        Terminal::Port(NetId(usize::MAX)),
+        Terminal::Pin {
+            instance: usize::MAX,
+            pin: 0,
+        },
+        Terminal::Pin {
+            instance: 0,
+            pin: usize::MAX,
+        },
+    ] {
+        for (role, source, target) in [("-source", terminal, din), ("target", clk, terminal)] {
+            let mut constraints = sdc::parse(MASTER, &netlist, &library)?;
+            let mut clock = sdc::Clock::new("g", 0.0);
+            clock.generated = Some(sdc::GeneratedClock {
+                source,
+                target,
+                master: None,
+                ratio: sdc::ClockRatio::Divide(2),
+                invert: false,
+            });
+            constraints.create_clock(clock)?;
+            assert_eq!(
+                TimingConstraints::try_from(&constraints).unwrap_err(),
+                SdcConversionError::InvalidGeneratedTerminal {
+                    clock: "g".into(),
+                    role,
+                    terminal
+                }
+            );
+        }
     }
     Ok(())
 }

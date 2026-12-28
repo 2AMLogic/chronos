@@ -4,10 +4,11 @@
 //! The master's waveform reaches that pin through its clock network and the
 //! divider, whose clock-to-output arc turns it into a signal the sweep
 //! times as data. [`Analyzer::source_path`] therefore follows the netlist
-//! on its own: from the arrivals of the master's waveform on, through every
-//! arc to the pin, the worst of them under each analysis. The analysis is
-//! run again with the latency found until it no longer changes, which takes
-//! one more run for each clock in a chain of generated clocks.
+//! on its own: from the master's waveform through the named `-source`
+//! terminal and on to the pin, keeping the worst path under each analysis.
+//! The analysis is run again with the latency found until it no longer
+//! changes, which takes one more run for each clock in a chain of generated
+//! clocks.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -89,13 +90,10 @@ pub(super) fn resolve<'c>(
                 (Analysis::Min, stated.min, &mut clock.latency.source.min),
                 (Analysis::Max, stated.max, &mut clock.latency.source.max),
             ] {
-                let found = found[analysis.index()];
-                if stated.and_then(|stated| stated.rise).is_none() {
-                    values.rise = found[Transition::Rise.index()].unwrap_or_default();
-                }
-                if stated.and_then(|stated| stated.fall).is_none() {
-                    values.fall = found[Transition::Fall.index()].unwrap_or_default();
-                }
+                let [rise, fall] = found[analysis.index()];
+                let stated = stated.unwrap_or_default();
+                values.rise = stated.rise.or(rise).unwrap_or_default();
+                values.fall = stated.fall.or(fall).unwrap_or_default();
             }
         }
         if next == *resolved {
@@ -165,6 +163,12 @@ impl Analyzer<'_, '_> {
         let Some(source) = &self.launches[launch].clock.generated else {
             return Ok(());
         };
+        let through = self.pin_or_port(&source.source).ok_or_else(|| {
+            StaError::UnknownGeneratedMasterSource {
+                clock: self.launches[launch].name.to_owned(),
+                pin: source.source.clone(),
+            }
+        })?;
         let masters: Vec<usize> = (0..self.launches.len())
             .filter(|&at| self.launches[at].name == source.master)
             .collect();
@@ -180,7 +184,7 @@ impl Analyzer<'_, '_> {
         }
         let mut reached = Vec::new();
         for analysis in ANALYSES {
-            reached.push(self.reach(launch, &source.master, analysis)?);
+            reached.push(self.reach(launch, &source.master, through, analysis)?);
         }
         let target = self.launches[launch].port;
         let mut path = SourcePath::default();
@@ -212,9 +216,7 @@ impl Analyzer<'_, '_> {
                         }
                         From::Waveform(clock, source_edge) => {
                             let waveform = (clock, source_edge);
-                            self.waveform_path(
-                                analysis, here, waveform, &masters, paths, &mut pins,
-                            );
+                            self.waveform_path(analysis, here, waveform, paths, &mut pins);
                             break;
                         }
                     }
@@ -235,7 +237,6 @@ impl Analyzer<'_, '_> {
         analysis: Analysis,
         (v, edge): (VertexId, Transition),
         (master, source_edge): (usize, Transition),
-        masters: &[usize],
         paths: &[SourcePath],
         pins: &mut Vec<(VertexId, f64)>,
     ) {
@@ -253,10 +254,8 @@ impl Analyzer<'_, '_> {
             pins.push((at.0, self.spread_at(at)));
         }
         if let Some(&(_, first_edge, _)) = chain.first() {
-            if masters.contains(&master) {
-                let before = &paths[master].pins[analysis.index()][first_edge.index()];
-                pins.extend(before.iter().rev());
-            }
+            let before = &paths[master].pins[analysis.index()][first_edge.index()];
+            pins.extend(before.iter().rev());
         }
     }
 
@@ -288,38 +287,38 @@ impl Analyzer<'_, '_> {
         pins
     }
 
-    /// Where the path of the master called `master` reaches each pin on the
-    /// way to the source of the generated clock of `launch`.
+    /// Where the master reaches each pin between its selected terminal
+    /// `through` and the point where the generated clock starts. The clock
+    /// waveforms already timed at `through` are the only seeds.
     fn reach(
         &self,
         launch: usize,
         master: &str,
+        through: VertexId,
         analysis: Analysis,
     ) -> Result<Vec<[Option<Reached>; 2]>, StaError> {
         let target = self.launches[launch].port;
         let mut reached: Vec<[Option<Reached>; 2]> = vec![[None; 2]; self.graph.vertices.len()];
-        for &v in &self.graph.order {
-            for to in EDGES_BY_INDEX {
-                // At the source itself the generated clock has taken the
-                // place of its master.
-                let waveform = self.arrivals[analysis.index()][v.0]
-                    .on_edge(to)
-                    .filter(|_| v != target)
-                    .filter_map(|arrival| {
-                        let (clock, source_edge) = arrival.tag.clock()?;
-                        let at = &self.launches[clock];
-                        (at.name == master).then_some(())?;
-                        Some(Reached {
-                            latency: arrival.time - at.clock.edge(source_edge)?,
-                            slew: arrival.slew,
-                            from: From::Waveform(clock, source_edge),
-                        })
+        reached[through.0] = EDGES_BY_INDEX.map(|edge| {
+            self.arrivals[analysis.index()][through.0]
+                .on_edge(edge)
+                .filter_map(|arrival| {
+                    let (clock, source_edge) = arrival.tag.clock()?;
+                    let at = &self.launches[clock];
+                    (at.name == master).then_some(())?;
+                    Some(Reached {
+                        latency: arrival.time - at.clock.edge(source_edge)?,
+                        slew: arrival.slew,
+                        from: From::Waveform(clock, source_edge),
                     })
-                    .reduce(|kept, next| worse(analysis, kept, next));
-                if waveform.is_some() {
-                    reached[v.0][to.index()] = waveform;
-                    continue;
-                }
+                })
+                .reduce(|kept, next| worse(analysis, kept, next))
+        });
+        for &v in &self.graph.order {
+            if v == through {
+                continue;
+            }
+            for to in EDGES_BY_INDEX {
                 let mut worst: Option<Reached> = None;
                 for &e in &self.graph.vertices[v.0].fanin {
                     let edge = &self.graph.edges[e.0];
@@ -337,10 +336,9 @@ impl Analyzer<'_, '_> {
                         let Some((delay, out)) = allow_missing_table(timing)? else {
                             continue;
                         };
-                        let slew = self.physical_slews[analysis.index()][v.0][to.index()];
                         let next = Reached {
                             latency: source.latency + delay,
-                            slew: slew.unwrap_or(out),
+                            slew: out,
                             from: From::Pin(edge.from, from),
                         };
                         worst = Some(worst.map_or(next, |kept| worse(analysis, kept, next)));
