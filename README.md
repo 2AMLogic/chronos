@@ -83,7 +83,9 @@ parasitics. Building both in one clean-room Rust workspace gives us:
    internal energy, leakage).
 3. **Structured JSON timing paths.** Emit machine-readable slack histograms,
    critical-path breakdowns, and pin-load/slew diagnostics directly to agents
-   and [klayout-tools](https://github.com/2AMLogic/klayout-tools).
+   and [klayout-tools](https://github.com/2AMLogic/klayout-tools). The
+   histograms and breakdowns are in
+   [`docs/timing-diagnostics.md`](docs/timing-diagnostics.md).
 
 ## The plan
 
