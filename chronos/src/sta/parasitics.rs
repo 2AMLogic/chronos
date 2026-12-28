@@ -92,11 +92,10 @@ pub(super) enum Wire {
 
 /// What the `*D_NET` blocks of a SPEF file give the analysis.
 pub(super) struct Annotation {
-    /// The wire capacitance in fF of each net bit, by [`NetId`]: the vector
-    /// the annotation was given, with the extracted capacitance of every
-    /// annotated net bit in its slot: every `*CAP` record of its block once,
-    /// a coupling capacitor at its full value.
-    pub caps: Vec<f64>,
+    /// Explicit or extracted wire capacitances in fF, at the first [`NetId`]
+    /// of each wire. Each annotated wire counts its `*CAP` records once,
+    /// with coupling capacitances counted at their full value.
+    pub caps: Vec<Option<f64>>,
     /// The wire along each edge of the graph that is an annotated net bit,
     /// from its driver to the load the edge ends at; `None` along every
     /// other edge.
@@ -114,13 +113,11 @@ pub(super) struct Annotation {
 /// Matches the blocks of `spef` to the net bits of `netlist`, whose timing
 /// graph is `graph`, and times each wire under `model`.
 ///
-/// `wire` holds the wire capacitance in fF of each net bit of `netlist`, by
-/// [`NetId`], before the annotation; the [`Annotation::caps`] returned is
-/// this vector with the extracted total of each annotated net bit in its
-/// slot. `wire_loads` holds the net bits with a wire capacitance in the
-/// constraints, by name, and `terminal_cap` gives the capacitance in fF
-/// with which a load terminal charges its net bit: that of a pin, or the
-/// pin load of an output port. The tree of a block is rooted at the driver
+/// `wire` holds the explicit capacitance in fF of each wire at its first
+/// net bit. [`Annotation::caps`] adds the extracted totals in the same slots
+/// and leaves other wires' loads as they were. `terminal_cap` gives each load
+/// terminal's capacitance in fF: that of a pin or the pin load of an output
+/// port. The tree of a block is rooted at the driver
 /// of its net bit, with the capacitance of every load terminal added at
 /// its node. A block is refused when one of those capacitances is negative
 /// or not finite.
@@ -140,8 +137,7 @@ pub(super) fn annotate(
     netlist: &Netlist<'_>,
     graph: &TimingGraph<'_>,
     spef: &Spef,
-    wire: Vec<f64>,
-    wire_loads: impl Fn(&str) -> bool,
+    wire: Vec<Option<f64>>,
     terminal_cap: impl Fn(Terminal) -> f64,
     model: WireModel,
 ) -> Result<Annotation, AnnotationError> {
@@ -169,25 +165,15 @@ pub(super) fn annotate(
         // Net bits that assignments join are one wire, whichever of their
         // names the file uses.
         let aliases = netlist.aliases(id);
-        if !annotated.insert(aliases[0]) {
+        let head = aliases[0];
+        if !annotated.insert(head) {
             return Err(AnnotationError::DuplicateNet { net: net() });
         }
-        if aliases
-            .iter()
-            .any(|alias| wire_loads(&netlist.nets[alias.0].name))
-        {
+        if annotation.caps[head.0].is_some() {
             return Err(AnnotationError::WireLoad { net: net() });
         }
         // Each load of the wire, with the net bit it is tied to.
-        let loads: Vec<(NetId, Terminal)> = aliases
-            .iter()
-            .flat_map(|&alias| {
-                netlist.nets[alias.0]
-                    .loads
-                    .iter()
-                    .map(move |&load| (alias, load))
-            })
-            .collect();
+        let loads: Vec<_> = netlist.wire_loads(id).collect();
         let load_set: HashSet<Terminal> = loads.iter().map(|&(_, load)| load).collect();
 
         // The node of each terminal of the net bit, as the block names it.
@@ -233,11 +219,7 @@ pub(super) fn annotate(
                 pin_caps.push((at, terminal_cap(load)));
             }
         }
-        // The analysis totals the bits of a wire, so one of them holds it.
-        for alias in aliases {
-            annotation.caps[alias.0] = 0.0;
-        }
-        annotation.caps[id.0] = block.total_cap_ff();
+        annotation.caps[head.0] = Some(block.total_cap_ff());
 
         let driver = bit.driver.map(node).transpose()?;
         let not_a_tree = |error| AnnotationError::NotATree { net: net(), error };

@@ -141,6 +141,29 @@ impl<'lib> Netlist<'lib> {
         &self.wires[self.wire_of[net.0]]
     }
 
+    /// The first net bit of a wire, used as its identity.
+    pub(crate) fn wire_head(&self, net: NetId) -> Option<NetId> {
+        self.wire_of.get(net.0).map(|&wire| self.wires[wire][0])
+    }
+
+    /// All the wires, with the names of each wire in netlist order.
+    pub(crate) fn wires(&self) -> impl Iterator<Item = &[NetId]> {
+        self.wires.iter().map(Vec::as_slice)
+    }
+
+    /// Every terminal loading the wire, with the net bit it is tied to.
+    pub(crate) fn wire_loads(
+        &self,
+        net: NetId,
+    ) -> impl Iterator<Item = (NetId, Terminal)> + Clone + '_ {
+        self.aliases(net).iter().flat_map(|&alias| {
+            self.nets[alias.0]
+                .loads
+                .iter()
+                .map(move |&load| (alias, load))
+        })
+    }
+
     /// How a terminal is named in a diagnostic: the port for a port bit,
     /// `instance.pin` for an instance pin.
     pub fn name(&self, terminal: Terminal) -> String {

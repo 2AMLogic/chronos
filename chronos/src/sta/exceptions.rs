@@ -24,7 +24,9 @@
 //!   by its connection: a connection of an instance, the port, or any pin of
 //!   the cell. A `-through` stage naming a cell is the exception: it matches
 //!   only the pins the cell drives, so a path that ends at an input of the
-//!   cell does not pass through it. `-rise_from`, `-rise_through`, `-rise_to` and their `-fall_`
+//!   cell does not pass through it. A `-through` net selector matches and
+//!   compares by physical wire, so any alias can name its wire.
+//!   `-rise_from`, `-rise_through`, `-rise_to` and their `-fall_`
 //!   forms match the rising or the falling edge at that pin. At the clock pin
 //!   of a register the edge is the edge that launches the path.
 //! * `-from` and `-to` can also name clocks. `-from` a clock matches the paths
@@ -353,17 +355,19 @@ impl Exceptions {
             {
                 return Err(unsupported("-through naming a clock".to_owned()));
             }
+            let path = wire_selectors(netlist, path);
             if let Effect::Delay(analysis, _) = effect {
-                replace_members(&mut entries, path, analysis);
+                replace_members(&mut entries, &path, analysis);
             }
+            let rank = rank(&path);
             entries.push(Entry {
-                path: path.clone(),
+                path,
                 effect,
                 source,
                 replaced: false,
                 offset: 0,
                 bits: 0,
-                rank: rank(path),
+                rank,
             });
         }
         let mut bits = 0;
@@ -603,18 +607,32 @@ pub(super) fn matches_stage(
     edge_matches(selector, edge) && matches_through(netlist, &selector.objects, pin)
 }
 
+/// Use the same identity for matching a through-stage and comparing it with
+/// another exception. Endpoint selectors keep the original port identities.
+pub(super) fn wire_selectors(netlist: &Netlist<'_>, path: &Path) -> Path {
+    let mut path = path.clone();
+    for selector in &mut path.through {
+        if let PathObjects::Nets(nets) = &mut selector.objects {
+            *nets = nets
+                .iter()
+                .filter_map(|&net| netlist.wire_head(net))
+                .collect();
+            nets.sort_unstable();
+            nets.dedup();
+        }
+    }
+    path
+}
+
 /// Whether the objects of a selector are those of the pin `terminal`, whatever
 /// the edge: its connection, its port, or its cell.
-pub(super) fn matches_pin(
-    netlist: &Netlist<'_>,
-    objects: &PathObjects,
-    terminal: Terminal,
-) -> bool {
+fn matches_pin(netlist: &Netlist<'_>, objects: &PathObjects, terminal: Terminal) -> bool {
     match objects {
         PathObjects::Pins(pins) => pins.contains(&terminal),
-        // A net is its wire, under every name the assignments give it.
+        // Through-stage net selectors contain sorted wire heads.
         PathObjects::Nets(nets) => net_of(netlist, terminal)
-            .is_some_and(|net| netlist.aliases(net).iter().any(|name| nets.contains(name))),
+            .and_then(|net| netlist.wire_head(net))
+            .is_some_and(|head| nets.binary_search(&head).is_ok()),
         PathObjects::Ports(ports) => {
             matches!(terminal, Terminal::Port(net) if ports.contains(&net))
         }

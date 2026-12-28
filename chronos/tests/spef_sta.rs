@@ -2393,4 +2393,16 @@ fn an_alias_keeps_the_annotation_of_its_wire() {
     };
     let (plain, renamed) = (timed(source), timed(&aliased));
     assert_eq!(plain.slacks, renamed.slacks);
+
+    let netlist = design(&aliased, &library);
+    let sdc = format!(
+        "{}\nset_load -wire_load 0 [get_nets alias_tap]",
+        include_str!("../../fixtures/rc_pipeline/rc_pipeline.sdc")
+    );
+    let parsed = sdc::parse(&sdc, &netlist, &library).unwrap();
+    let constraints = TimingConstraints::try_from(&parsed).unwrap();
+    assert_eq!(
+        refused(&netlist, &constraints, &spef),
+        AnnotationError::WireLoad { net: "tap".into() }
+    );
 }

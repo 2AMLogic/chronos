@@ -372,14 +372,13 @@ impl Constant {
 
     /// Bit `index`, counting from the right, of the constant extended to a
     /// wider net: beyond its width, the leftmost bit of a signed literal and
-    /// 0 for any other. A leftmost `x` or `z` extends as itself.
+    /// 0 for an unsigned literal.
     fn extended_bit(&self, index: usize) -> Constant {
         let last = self.width - 1;
         let within = u32::try_from(index)
             .ok()
             .filter(|&index| index < self.width);
-        let extends = self.signed || (self.unknown >> last) & 1 == 1;
-        let from = within.or(extends.then_some(last));
+        let from = within.or(self.signed.then_some(last));
         let bit = |mask: u128| from.map_or(0, |index| (mask >> index) & 1);
         Constant {
             width: 1,

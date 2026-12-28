@@ -2,6 +2,7 @@
 
 use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse as parse_design};
+use chronos::pnr_guidance::{guidance, GuidanceOptions};
 use chronos::sdc;
 use chronos::sta::{
     analyze, Adjustment, Analysis, ClockPropagation, InputConstraint, InputReference,
@@ -1787,6 +1788,139 @@ fn aliased_ports_are_timed_and_each_output_takes_its_own_delay() {
     );
     let y1 = slack(&alone, "y1", Analysis::Max, 95.0 - 32.8);
     assert_eq!(y1.points[2].cap, Some(1.0));
+}
+
+const ALIASED_CHAIN: &str = "module top (input a, output y);
+    wire n, middle, sink;
+    INV u1 (.A(a), .ZN(n));
+    INV u2 (.A(sink), .ZN(y));
+    assign middle = n, sink = middle;
+    endmodule";
+
+const ALIASED_CHAIN_SDC: &str = "create_clock -name v -period 100
+    set_input_delay 0 -clock v [get_ports a]
+    set_input_transition 5 [get_ports a]
+    set_output_delay 0 -clock v [get_ports y]";
+
+#[test]
+fn a_later_delay_bound_replaces_an_earlier_bound_on_an_alias() {
+    let result = time_design(
+        ALIASED_CHAIN,
+        &format!(
+            "{ALIASED_CHAIN_SDC}
+            set_max_delay 1 -through [get_nets {{n middle}}]
+            set_max_delay 100 -through [get_nets sink]
+            set_min_delay 100 -through [get_nets sink]
+            set_min_delay 1 -through [get_nets middle]"
+        ),
+    );
+    assert!(result.unmatched.is_empty());
+    let max = slack(&result, "y", Analysis::Max, 57.5);
+    assert_eq!(max.adjustments[0], Adjustment::MaxDelay(100.0));
+    let min = result
+        .paths
+        .iter()
+        .find(|p| p.analysis == Analysis::Min)
+        .unwrap();
+    assert_eq!(min.adjustments[0], Adjustment::MinDelay(1.0));
+}
+
+#[test]
+fn delay_bound_replacement_keeps_aliased_output_ports_distinct() {
+    let result = time_design(
+        "module top (input a, output y, output z);
+        BUF u (.A(a), .Z(y));
+        assign z = y;
+        endmodule",
+        "set_max_delay 1 -to [get_nets y]
+        set_max_delay 100 -to [get_nets z]",
+    );
+    assert!(result.unmatched.is_empty());
+    let bound = |endpoint| {
+        &result
+            .paths
+            .iter()
+            .find(|p| p.endpoint == endpoint)
+            .unwrap()
+            .adjustments[0]
+    };
+    assert_eq!(bound("y"), &Adjustment::MaxDelay(1.0));
+    assert_eq!(bound("z"), &Adjustment::MaxDelay(100.0));
+}
+
+#[test]
+fn wire_loads_replace_each_other_across_aliases() {
+    let library = stdcells();
+    let design = parse_design(ALIASED_CHAIN).unwrap();
+    let netlist = link(&design.modules[0], &library).unwrap();
+    for commands in [
+        "set_load -wire_load 6 [get_nets {n middle sink}]",
+        "set_load -wire_load 4 [get_nets n]\nset_load -wire_load 6 [get_nets middle]",
+        "set_load -wire_load 4 [get_nets sink]\nset_load -wire_load 6 [get_nets n]",
+    ] {
+        let source = format!("{ALIASED_CHAIN_SDC}\n{commands}");
+        let sdc = sdc::parse(&source, &netlist, &library).unwrap();
+        let constraints = TimingConstraints::try_from(&sdc).unwrap();
+        let result = analyze(&netlist, &constraints).unwrap();
+        for name in ["n", "middle", "sink"] {
+            let load = result.loads.iter().find(|load| load.name == name).unwrap();
+            assert_eq!((load.cap_ff, load.fanout), (8.0, 1), "{commands}: {name}");
+        }
+        assert_eq!(constraints.wire_caps.len(), 1, "{commands}");
+    }
+}
+
+#[test]
+fn direct_wire_loads_on_aliases_must_agree() {
+    let library = stdcells();
+    let design = parse_design(ALIASED_CHAIN).unwrap();
+    let netlist = link(&design.modules[0], &library).unwrap();
+    let mut constraints = TimingConstraints {
+        wire_caps: [("n".into(), 6.0), ("sink".into(), 6.0)].into(),
+        ..TimingConstraints::default()
+    };
+    let timing = analyze(&netlist, &constraints).unwrap();
+    let load = timing.loads.iter().find(|load| load.name == "n").unwrap();
+    assert_eq!(load.cap_ff, 8.0);
+
+    constraints.wire_caps.insert("sink".into(), 10.0);
+    assert_eq!(
+        analyze(&netlist, &constraints),
+        Err(StaError::ConflictingWireLoads {
+            wire: "n".into(),
+            first: 6.0,
+            second: 10.0,
+        })
+    );
+}
+
+#[test]
+fn guidance_reports_the_physical_sinks_of_every_alias() {
+    let library = stdcells();
+    let design = parse_design(ALIASED_CHAIN).unwrap();
+    let netlist = link(&design.modules[0], &library).unwrap();
+    let sdc = sdc::parse(ALIASED_CHAIN_SDC, &netlist, &library).unwrap();
+    let constraints = TimingConstraints::try_from(&sdc).unwrap();
+    let timing = analyze(&netlist, &constraints).unwrap();
+    let guidance = guidance(
+        &netlist,
+        &library,
+        &constraints,
+        &timing,
+        &GuidanceOptions::default(),
+    )
+    .unwrap();
+    for name in ["n", "middle", "sink"] {
+        let net = guidance
+            .nets
+            .iter()
+            .find(|net| net.net_name == name)
+            .unwrap();
+        assert_eq!((net.sink_count, net.total_load_ff), (1, 2.0), "{name}");
+        assert_eq!(net.worst_sink_slew_ps, Some(12.0), "{name}");
+        assert_eq!(net.max_slew_limit_ps, Some(100.0), "{name}");
+        assert_eq!(net.slew_slack_ps, Some(88.0), "{name}");
+    }
 }
 
 #[test]

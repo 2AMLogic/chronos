@@ -104,7 +104,8 @@ impl Analyzer<'_, '_> {
         if !clock_only_outputs.is_empty() {
             for exception in &self.constraints.exceptions {
                 if let Exception::MaxDelay(bound) | Exception::MinDelay(bound) = exception {
-                    self.mark_bounded_outputs(&bound.path, &clock_only_outputs, &mut uses);
+                    let path = exceptions::wire_selectors(self.netlist, &bound.path);
+                    self.mark_bounded_outputs(&path, &clock_only_outputs, &mut uses);
                 }
             }
         }

@@ -2152,8 +2152,10 @@ fn constants_are_sized_to_the_bits_they_tie() -> R<()> {
         ("2'b10", "0010"),
         ("6'b110101", "0101"),
         ("2'sb10", "1110"),
-        ("1'bx", "xxxx"),
-        ("2'bz", "xxxx"),
+        ("1'bx", "000x"),
+        ("2'bz", "00xx"),
+        ("2'bx1", "00x1"),
+        ("2'sbx1", "xxx1"),
         ("{2'bx, 2'b1}", "xx01"),
         ("{4'hx}", "xxxx"),
         ("{4'dz}", "xxxx"),
@@ -2175,8 +2177,19 @@ fn constants_are_sized_to_the_bits_they_tie() -> R<()> {
         assert_eq!(found, expected, "{literal}");
     }
     // A second assignment that agrees with a bit is no second driver.
-    let src = "module m (output [1:0] y);\n  assign y = 2'b10;\n  assign y[0] = 1'b0;\nendmodule\n";
-    linked(src, &library)?;
+    for literal in ["2'b10", "2'bx1"] {
+        let src = format!(
+            "module m (output [3:0] y);
+            assign y = {literal};
+            assign y[3] = 1'b0;
+            endmodule"
+        );
+        linked(&src, &library)?;
+    }
+    linked(
+        "module m (output [1:0] y); assign y = 2'b10; assign y[0] = 1'b0; endmodule",
+        &library,
+    )?;
     assert!(parse("module m ();\n  assign p = 4'd1x;\nendmodule\n").is_err());
     Ok(())
 }

@@ -51,6 +51,7 @@
 //! The nets are listed by name. With [`max_nets`](GuidanceOptions::max_nets)
 //! the most critical ones come first, by criticality and then by name, and
 //! the list is cut to that many; the summary says how many there are.
+//! Every name of a wire reports the same guidance over its driver and sinks.
 //!
 //! [`cell_groups`] clusters the cells of a library that a sizing pass can
 //! choose between: the cells whose pins have the same names and directions,
@@ -224,14 +225,12 @@ pub fn guidance(
         .map(|slew| (slew.pin.as_str(), slew.slew))
         .collect();
     let mut nets = Vec::with_capacity(netlist.nets.len());
-    for (bit, load) in netlist.nets.iter().zip(&result.loads) {
+    for aliases in netlist.wires() {
+        let head = aliases[0];
+        let (bit, load) = (&netlist.nets[head.0], &result.loads[head.0]);
         let name = |terminal| netlist.report_name(terminal);
-        let pins = || {
-            bit.driver
-                .iter()
-                .chain(&bit.loads)
-                .map(|terminal| name(*terminal))
-        };
+        let loads = || netlist.wire_loads(head).map(|(_, terminal)| terminal);
+        let pins = || bit.driver.into_iter().chain(loads()).map(name);
         let worst = |analysis: usize| {
             pins()
                 .filter_map(|pin| slacks.get(pin.as_str()).and_then(|at| at[analysis]))
@@ -250,10 +249,10 @@ pub fn guidance(
             .filter(|pin| matches!(pin.direction, Direction::Output | Direction::Inout));
         let max_cap_limit_ff = drives.and_then(|pin| library.max_capacitance(pin));
         let cap_slack_ff = max_cap_limit_ff.map(|limit| limit - load.cap_ff);
-        let sinks = bit.loads.iter().map(|load| {
+        let sinks = loads().map(|load| {
             (
-                slews.get(name(*load).as_str()).copied(),
-                pin_of(*load).and_then(|pin| library.max_transition(pin)),
+                slews.get(name(load).as_str()).copied(),
+                pin_of(load).and_then(|pin| library.max_transition(pin)),
             )
         });
         let worst_sink_slew_ps = sinks.clone().filter_map(|(slew, _)| slew).reduce(f64::max);
@@ -264,9 +263,13 @@ pub fn guidance(
         let slew_slack_ps = sinks
             .filter_map(|(slew, limit)| Some(limit? - slew?))
             .reduce(f64::min);
-        nets.push(NetGuidance {
-            net_name: bit.name.clone(),
-            driver_pin: bit.driver.map(name),
+        let driver_pin = bit.driver.map(name);
+        let criticality = setup
+            .zip(reference)
+            .map(|(slack, reference)| criticality(slack, reference, options.criticality_exponent));
+        nets.extend(aliases.iter().map(|net| NetGuidance {
+            net_name: netlist.nets[net.0].name.clone(),
+            driver_pin: driver_pin.clone(),
             sink_count: load.fanout,
             total_load_ff: load.cap_ff,
             max_cap_limit_ff,
@@ -276,10 +279,8 @@ pub fn guidance(
             slew_slack_ps,
             worst_setup_slack_ps: setup,
             worst_hold_slack_ps: hold,
-            criticality: setup.zip(reference).map(|(slack, reference)| {
-                criticality(slack, reference, options.criticality_exponent)
-            }),
-        });
+            criticality,
+        }));
     }
     let net_count = nets.len();
     let nets_truncated = options.max_nets.is_some_and(|max| nets.len() > max);
