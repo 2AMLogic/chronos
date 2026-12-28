@@ -161,7 +161,7 @@ fn analysis_checks_the_output_pin_load_from_sdc() {
 }
 
 #[test]
-fn io_delays_need_a_clock_with_its_rising_edge_at_zero() {
+fn io_delays_need_a_clock_and_count_from_its_rising_edge() {
     for (port, command) in [("a", "set_input_delay"), ("b", "set_output_delay")] {
         assert_eq!(
             convert(&format!("{command} 1 [get_ports {port}]")),
@@ -170,17 +170,24 @@ fn io_delays_need_a_clock_with_its_rising_edge_at_zero() {
                 command
             })
         );
+        // A clock whose rising edge is not at zero is accepted: the
+        // analysis keeps the edge where the waveform puts it.
+        let transition = if command == "set_input_delay" {
+            "set_input_transition 1 [get_ports a]\n"
+        } else {
+            ""
+        };
         let commands = format!(
             "create_clock -name shifted -period 100 -waveform {{5 55}}
-            {command} 1 -clock shifted [get_ports {port}]"
+            {transition}{command} 1 -clock shifted [get_ports {port}]"
         );
-        assert_eq!(
-            convert(&commands),
-            Err(Error::ShiftedClock {
-                port: port.into(),
-                clock: "shifted".into()
-            })
-        );
+        let c = convert(&commands).unwrap();
+        assert_eq!(c.clocks["shifted"].waveform, [5.0, 55.0]);
+        if command == "set_input_delay" {
+            assert_eq!(c.inputs["a"].reference, InputReference::clock("shifted"));
+        } else {
+            assert_eq!(c.outputs["b"].clock, "shifted");
+        }
     }
 }
 
@@ -203,14 +210,23 @@ fn output_min_and_max_must_share_the_same_clock() {
 }
 
 #[test]
-fn input_delay_cannot_lose_a_different_launch_period_or_waveform() {
-    for capture in [
-        "create_clock -name cap -period 50\nset_output_delay 1 -clock cap [get_ports b]",
-        "create_clock -name cap -period 100 -waveform {0 30} [get_ports clk]\nset_input_transition 1 [get_ports clk]",
-    ] {
-        let commands = format!("{capture}\nset_input_delay 1 -clock v [get_ports a]\nset_input_transition 1 [get_ports a]");
-        assert_eq!(convert(&commands), Err(Error::IncompatibleClocks { port: "a".into(), launch: "v".into(), capture: "cap".into() }));
-    }
+fn input_delay_cannot_lose_a_different_launch_period() {
+    let commands = "create_clock -name cap -period 50\nset_output_delay 1 -clock cap [get_ports b]\nset_input_delay 1 -clock v [get_ports a]\nset_input_transition 1 [get_ports a]";
+    assert_eq!(
+        convert(commands),
+        Err(Error::IncompatibleClocks {
+            port: "a".into(),
+            launch: "v".into(),
+            capture: "cap".into()
+        })
+    );
+}
+
+#[test]
+fn input_delay_may_use_a_clock_of_the_same_period_and_another_waveform() {
+    let commands = "create_clock -name cap -period 100 -waveform {0 30} [get_ports clk]\nset_input_transition 1 [get_ports clk]\nset_input_delay 1 -clock v [get_ports a]\nset_input_transition 1 [get_ports a]";
+    let c = convert(commands).unwrap();
+    assert_eq!(c.inputs["a"].reference, InputReference::clock("v"));
 }
 
 #[test]

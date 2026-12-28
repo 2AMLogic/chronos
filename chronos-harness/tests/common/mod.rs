@@ -56,6 +56,7 @@ pub fn sample() -> TimingReport {
             label: "output external delay".to_string(),
             delay_ps: -50.0,
         }],
+        borrows: Vec::new(),
     };
     let min = PathReport {
         analysis: Analysis::Min,
