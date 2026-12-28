@@ -101,7 +101,8 @@ impl std::error::Error for SdcConversionError {}
 ///
 /// Returns a [`SdcConversionError`] for partial bounds, unequal min/max
 /// slew on one edge and pin loads outside a timed output. Timing exceptions
-/// are carried over in command order for the analysis to apply.
+/// are carried over in command order for the analysis to apply, and so is
+/// what `set_timing_derate` states, as the factors themselves.
 /// I/O delays count from the rising edge of their clock, wherever the
 /// waveform puts it. Outputs need one clock for both bounds. Each input
 /// delay keeps its own reference clock, whatever its period: the analysis
@@ -112,6 +113,7 @@ impl TryFrom<&Constraints<'_>> for TimingConstraints {
     fn try_from(sdc: &Constraints<'_>) -> Result<Self, Self::Error> {
         let mut timing = Self {
             exceptions: sdc.exceptions.clone(),
+            derate: sdc.derate,
             disabled: sdc.disabled.clone(),
             ..Self::default()
         };

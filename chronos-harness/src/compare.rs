@@ -480,6 +480,11 @@ fn compare_points(
             if let (Some(a), Some(b)) = (x.clock_latency_ps, y.clock_latency_ps) {
                 note_number(out, field("clock_latency_ps"), a, b, tolerance.ps);
             }
+            // The oracle states no derate; where both reports do, the
+            // factors are the same number or the stages disagree.
+            if let (Some(a), Some(b)) = (x.derate, y.derate) {
+                note_number(out, field("derate"), a, b, 0.0);
+            }
             note_optional(out, field("slew_ps"), x.slew_ps, y.slew_ps, tolerance.ps);
             match (x.fanout, y.fanout) {
                 (Some(x), Some(y)) => {

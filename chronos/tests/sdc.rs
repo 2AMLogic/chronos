@@ -18,9 +18,10 @@ use std::path::Path;
 use chronos::liberty::{parse as parse_library, Library, Pos, Span};
 use chronos::netlist::{link, parse as parse_netlist, NetId, Netlist, Terminal};
 use chronos::sdc::{
-    parse as parse_sdc, Bound, Checks, Clock, ClockLatency, Constraints, Delay, DisabledTiming,
-    Edge, Exception, FalsePath, Latency, LoadKind, Loads, MinMax, MulticyclePath, PathDelayBound,
-    PathObjects, Reference, RiseFall, SdcErrorKind, Selector,
+    parse as parse_sdc, Bound, Checks, Clock, ClockLatency, Constraints, Delay, DelayDerate,
+    DisabledTiming, Edge, Exception, FalsePath, Latency, LoadKind, Loads, MinMax, MulticyclePath,
+    PathDelayBound, PathDerate, PathObjects, Reference, RiseFall, SdcErrorKind, Selector,
+    TimingDerate,
 };
 use common::{end, pos_at, span_of, text_at, within};
 
@@ -3381,6 +3382,292 @@ fn clock_command_errors_point_at_the_token_at_fault() -> R<()> {
             assert_eq!(text_at(&src, error.span)?, needle, "{command:?}: {error}");
         }
     }
+    Ok(())
+}
+
+/// The factors of both paths and both kinds of delay: `factor` everywhere.
+fn everywhere(factor: f64) -> PathDerate {
+    PathDerate {
+        clock: DelayDerate {
+            cell: factor,
+            net: factor,
+        },
+        data: DelayDerate {
+            cell: factor,
+            net: factor,
+        },
+    }
+}
+
+#[test]
+fn a_timing_derate_sets_what_it_names_and_leaves_the_rest() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("reg_to_reg", &library)?;
+    // A command that names neither path sets both, and one that names
+    // neither kind of delay sets both, as OpenSTA 3.1.0 does.
+    let sdc = parse_sdc("set_timing_derate -late 1.1", &netlist, &library)?;
+    assert_eq!(
+        sdc.derate,
+        TimingDerate {
+            early: PathDerate::default(),
+            late: everywhere(1.1),
+        }
+    );
+    let sdc = parse_sdc(
+        "set_timing_derate -early -clock -net_delay 0.9",
+        &netlist,
+        &library,
+    )?;
+    assert_eq!(
+        sdc.derate,
+        TimingDerate {
+            early: PathDerate {
+                clock: DelayDerate {
+                    cell: 1.0,
+                    net: 0.9
+                },
+                data: DelayDerate::default(),
+            },
+            late: PathDerate::default(),
+        }
+    );
+    // The factor is dimensionless and read in any decimal form.
+    for text in ["1.1", "1.10", "1.1e0", "11e-1"] {
+        let sdc = parse_sdc(
+            &format!("set_timing_derate -late -data {text}"),
+            &netlist,
+            &library,
+        )?;
+        assert_eq!(
+            sdc.derate.late.data,
+            DelayDerate {
+                cell: 1.1,
+                net: 1.1
+            },
+            "{text}"
+        );
+    }
+
+    // Repeated settings coexist: a later command replaces what an earlier
+    // one set on the paths and kinds of delay it names, and leaves the rest.
+    let sdc = parse_sdc(
+        "set_timing_derate -late -cell_delay 1.1\nset_timing_derate -late -clock -cell_delay 1.2\nset_timing_derate -late -net_delay 1.3\nset_timing_derate -early -cell_delay 0.9\nset_timing_derate -early -data -cell_delay 0.95",
+        &netlist,
+        &library,
+    )?;
+    assert_eq!(
+        sdc.derate,
+        TimingDerate {
+            early: PathDerate {
+                clock: DelayDerate {
+                    cell: 0.9,
+                    net: 1.0
+                },
+                data: DelayDerate {
+                    cell: 0.95,
+                    net: 1.0
+                },
+            },
+            late: PathDerate {
+                clock: DelayDerate {
+                    cell: 1.2,
+                    net: 1.3
+                },
+                data: DelayDerate {
+                    cell: 1.1,
+                    net: 1.3
+                },
+            },
+        }
+    );
+
+    // Built in Rust, a setting for both analyses at once.
+    let mut sdc = Constraints::new(&netlist);
+    sdc.set_timing_derate(None, false, true, true, false, 1.05)?;
+    assert_eq!(
+        sdc.derate,
+        TimingDerate {
+            early: PathDerate {
+                clock: DelayDerate::default(),
+                data: DelayDerate {
+                    cell: 1.05,
+                    net: 1.0
+                },
+            },
+            late: PathDerate {
+                clock: DelayDerate::default(),
+                data: DelayDerate {
+                    cell: 1.05,
+                    net: 1.0
+                },
+            },
+        }
+    );
+    assert_eq!(
+        sdc.set_timing_derate(Some(Bound::Max), true, false, false, true, f64::NAN),
+        Err(SdcErrorKind::InvalidDerate {
+            text: "NaN".to_owned()
+        })
+    );
+    assert_eq!(
+        sdc.set_timing_derate(Some(Bound::Max), true, false, false, true, f64::INFINITY),
+        Err(SdcErrorKind::InvalidDerate {
+            text: "inf".to_owned()
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn a_timing_derate_refuses_what_it_does_not_read_at_the_argument() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("reg_to_reg", &library)?;
+    let unsupported = |what| SdcErrorKind::UnsupportedDerate {
+        command: "set_timing_derate".to_owned(),
+        what,
+    };
+    let unknown = |flag: &str| SdcErrorKind::UnknownFlag {
+        command: "set_timing_derate".to_owned(),
+        flag: flag.to_owned(),
+    };
+    for (command, kind, needle, nth) in [
+        // Exactly one of -early and -late, as OpenSTA 3.1.0 requires.
+        (
+            "set_timing_derate -late -early -cell_delay 1.1",
+            SdcErrorKind::Unexpected {
+                expected: "one of -early and -late, not both".to_owned(),
+                found: "'-early'".to_owned(),
+            },
+            "-early",
+            0,
+        ),
+        (
+            "set_timing_derate -late -cell_delay",
+            SdcErrorKind::Unexpected {
+                expected: "a derate factor".to_owned(),
+                found: "end of input".to_owned(),
+            },
+            "",
+            0,
+        ),
+        // The checks are not derated, and the factors are design-wide.
+        (
+            "set_timing_derate -late -cell_check 1.1",
+            unsupported("-cell_check"),
+            "-cell_check",
+            0,
+        ),
+        (
+            "set_timing_derate -late -cell_delay 1.1 [get_cells u1]",
+            unsupported("an object list"),
+            "[get_cells u1]",
+            0,
+        ),
+        (
+            "set_timing_derate -late [get_cells u1] 1.1",
+            unsupported("an object list"),
+            "[get_cells u1]",
+            0,
+        ),
+        (
+            "set_timing_derate -late -cell_delay 1.1 1.2",
+            unsupported("an object list"),
+            "1.2",
+            0,
+        ),
+        // A flag the command has no -min or -max, and no -static.
+        (
+            "set_timing_derate -max -cell_delay 1.1",
+            unknown("-max"),
+            "-max",
+            0,
+        ),
+        (
+            "set_timing_derate -late -static -cell_delay 1.1",
+            unknown("-static"),
+            "-static",
+            0,
+        ),
+        (
+            "set_timing_derate -late -cell_delay -cell_delay 1.1",
+            SdcErrorKind::DuplicateFlag {
+                command: "set_timing_derate".to_owned(),
+                flag: "-cell_delay".to_owned(),
+            },
+            "-cell_delay",
+            1,
+        ),
+        (
+            "set_timing_derate -late -cell_delay abc",
+            SdcErrorKind::NotANumber {
+                text: "abc".to_owned(),
+            },
+            "abc",
+            0,
+        ),
+        // A factor is positive: OpenSTA 3.1.0 takes a negative or a zero
+        // one, and a delay cannot change sign or vanish under a margin.
+        (
+            "set_timing_derate -late -cell_delay -0.5",
+            SdcErrorKind::InvalidDerate {
+                text: "-0.5".to_owned(),
+            },
+            "-0.5",
+            0,
+        ),
+        (
+            "set_timing_derate -early 0",
+            SdcErrorKind::InvalidDerate {
+                text: "0".to_owned(),
+            },
+            "0",
+            0,
+        ),
+    ] {
+        let error = refused(command, &netlist, &library)?;
+        assert_eq!(error.kind, kind, "{command:?}: {error}");
+        let expected = if needle.is_empty() {
+            end(command)
+        } else {
+            span_of(command, needle, nth)?
+        };
+        assert_eq!(error.span, expected, "{command:?}: {error}");
+        if !needle.is_empty() {
+            assert_eq!(
+                text_at(command, error.span)?,
+                needle,
+                "{command:?}: {error}"
+            );
+        }
+        assert_eq!(
+            error.to_string(),
+            format!("{}: {}", error.span.start, error.kind)
+        );
+    }
+
+    // Neither -early nor -late is refused at the end of the command, and a
+    // later command is checked like an earlier one.
+    for command in ["set_timing_derate -cell_delay 1.1", "set_timing_derate 1.1"] {
+        let error = refused(command, &netlist, &library)?;
+        assert!(
+            matches!(
+                &error.kind,
+                SdcErrorKind::Unexpected { expected, found }
+                    if expected == "-early or -late" && found == "end of input"
+            ),
+            "{command:?}: {error}"
+        );
+        assert_eq!(error.span, end(command), "{command:?}: {error}");
+    }
+    let src = "set_timing_derate -late -cell_delay 1.1\nset_timing_derate -early 0";
+    let error = refused(src, &netlist, &library)?;
+    assert_eq!(
+        error.kind,
+        SdcErrorKind::InvalidDerate {
+            text: "0".to_owned()
+        }
+    );
+    assert_eq!(text_at(src, error.span)?, "0");
     Ok(())
 }
 
