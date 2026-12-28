@@ -533,8 +533,8 @@ impl<'a> Ngspice<'a> {
         let level = if a.data_high { volts } else { 0.0 };
         writeln!(deck, "V{data} {data} 0 {level}").unwrap();
         // The pin asserts its reset at one rail, from the other over one
-        // ramp; a second pin asserting with it takes the same ramp, and every
-        // other asynchronous pin of the cell rests inactive.
+        // ramp. A second asserting pin crosses its own threshold at the
+        // same time. Every other asynchronous pin rests inactive.
         let assertion = if a.active_high { Rise } else { Fall };
         let asserted = if a.active_high { volts } else { 0.0 };
         let inactive = volts - asserted;
@@ -606,9 +606,17 @@ impl<'a> Ngspice<'a> {
             ".meas tran initial FIND v({output}) AT={assert_start}p"
         )
         .unwrap();
-        // The last solver point can fall just short of the stop time.
-        writeln!(deck, ".meas tran final FIND v({output}) AT={}p", end - step).unwrap();
-        writeln!(deck, ".tran {step}p {end}p 0 {step}p").unwrap();
+        // The last solver point can fall short of the stop time. For the
+        // simultaneous level check, allow the full settling interval and
+        // run one step past the sample. Single-pin arc decks keep their
+        // original measurement window.
+        let (sample, stop) = if a.asserted.is_some() {
+            (end, end + step)
+        } else {
+            (end - step, end)
+        };
+        writeln!(deck, ".meas tran final FIND v({output}) AT={sample}p").unwrap();
+        writeln!(deck, ".tran {step}p {stop}p 0 {step}p").unwrap();
         Ok(deck)
     }
 

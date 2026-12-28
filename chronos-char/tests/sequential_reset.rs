@@ -372,6 +372,7 @@ struct Fake {
     capture: Option<f64>,
     behaviour: Behaviour,
     fall_width_pct: f64,
+    input_thresholds_v: (f64, f64),
     calls: Count<usize>,
     /// The time from the measured edge to the horizon, by table point.
     horizons: RefCell<BTreeMap<String, f64>>,
@@ -383,6 +384,7 @@ impl Fake {
             capture: None,
             behaviour: Behaviour::Model,
             fall_width_pct: 70.0,
+            input_thresholds_v: (0.9, 0.6),
             calls: Count::new(0),
             horizons: RefCell::default(),
         }
@@ -524,7 +526,7 @@ impl Simulator for Fake {
                     output = c.output
                 );
                 assert_eq!(c.clock_edge == Rise, flop.rising);
-                assert_eq!((c.rise_v, c.fall_v), (0.9, 0.6));
+                assert_eq!((c.rise_v, c.fall_v), self.input_thresholds_v);
                 // A capture with no asynchronous part names no pin: every
                 // pin then rests inactive. One with a part names its pin.
                 let reset = c.reset;
@@ -725,7 +727,7 @@ impl Simulator for Fake {
                 self.calls.set(self.calls.get() + 1);
                 assert_eq!((a.clock, a.data), ("CK", "D"));
                 assert_eq!(a.clock_edge == Rise, flop.rising);
-                assert_eq!((a.rise_v, a.fall_v), (0.9, 0.6));
+                assert_eq!((a.rise_v, a.fall_v), self.input_thresholds_v);
                 let inverting = a.output == "QN";
                 let first = if flop.inverting { "QN" } else { "Q" };
                 assert!(
@@ -734,68 +736,6 @@ impl Simulator for Fake {
                     flop.cell,
                     output = a.output
                 );
-                if let Some((other, active_high)) = a.asserted {
-                    // Both pins assert on one ramp: the clear is the pin of
-                    // the deck and the preset the one beside it. The data
-                    // sits opposite to the state both hold, and every
-                    // output ends at the level its function gives on the
-                    // `clear_preset_var` values, which the stand-in reads
-                    // back from the group.
-                    let [clear, preset] = flop.pins else {
-                        panic!("both pins on {}", flop.cell)
-                    };
-                    assert_eq!(
-                        (a.pin, a.active_high),
-                        (clear.name, clear.active_high),
-                        "{a:?}"
-                    );
-                    assert_eq!(
-                        (other, active_high),
-                        (preset.name, preset.active_high),
-                        "{a:?}"
-                    );
-                    let ff = cell.ff.as_ref().unwrap();
-                    // An omitted value is the inverse of the other.
-                    let var2 = match ff.clear_preset_var2 {
-                        Some(ClearPreset::High) => true,
-                        Some(ClearPreset::Low) => false,
-                        None => ff.clear_preset_var1 != Some(ClearPreset::High),
-                        // The characterizer refuses these before any deck.
-                        _ => unreachable!(),
-                    };
-                    let var1 = match ff.clear_preset_var1 {
-                        Some(ClearPreset::High) => true,
-                        Some(ClearPreset::Low) => false,
-                        None => !var2,
-                        _ => unreachable!(),
-                    };
-                    assert!(flop.both.is_some(), "{}", flop.cell);
-                    assert_eq!(a.data_high, !var1, "{a:?}");
-                    let reset_high = if inverting { var2 } else { var1 };
-                    let expected = if self.behaviour == Behaviour::WrongBoth && inverting {
-                        !reset_high
-                    } else {
-                        reset_high
-                    };
-                    let level = |high: bool| if high { 1.0 } else { 0.0 };
-                    return Ok(Outcome {
-                        delay_ps: None,
-                        slew_ps: None,
-                        final_v: level(expected),
-                        clock_charge_fc: 0.0,
-                        data_charge_fc: 0.0,
-                        reset_charge_fc: RESET_CHARGE * a.ramp_ps,
-                        supply_fc: [0.0; 2],
-                        rest_ps: [0.0; 2],
-                    });
-                }
-                // The data sits at the value opposite to the reset state,
-                // and the output goes to that state, as its inversion shows
-                // it.
-                let pin = flop.find(a.pin);
-                assert_eq!(a.active_high, pin.active_high, "{a:?}");
-                assert_eq!(a.data_high, !pin.state_high, "{a:?}");
-                assert_eq!(a.output_edge == Rise, pin.state_high != inverting, "{a:?}");
                 // Reconstruct the PWL endpoints independently from the input
                 // threshold voltages.
                 let endpoints = |at: f64, rising: bool, width: f64| {
@@ -825,16 +765,76 @@ impl Simulator for Fake {
                 let [init, returned] = a.clock_at_ps;
                 let init = endpoints(init, flop.rising, a.clock_ramp_ps);
                 let returned = endpoints(returned, !flop.rising, a.clock_ramp_ps);
-                let assertion = other(pin.release());
-                let asserted = endpoints(a.assert_at_ps, assertion == Rise, a.ramp_ps);
-                assert!(
-                    0.0 < init.0
-                        && init.1 < returned.0
-                        && asserted.0 - returned.1 >= SETTINGS.settled_ps - 1e-9
-                        && asserted.1 <= a.horizon_ps + 1e-9,
-                    "ramps out of order: {a:?}"
-                );
+                assert!(0.0 < init.0 && init.1 < returned.0, "{a:?}");
+                for (pin, rising) in [(a.pin, a.active_high)].into_iter().chain(a.asserted) {
+                    let (start, end) = endpoints(a.assert_at_ps, rising, a.ramp_ps);
+                    assert!(
+                        start - returned.1 >= SETTINGS.settled_ps - 1e-9,
+                        "{pin} starts before the clock has settled: {a:?}"
+                    );
+                    assert!(
+                        end <= a.horizon_ps + 1e-9,
+                        "{pin} ends past the horizon: {a:?}"
+                    );
+                }
                 assert!(SWEEP.loads_ff.contains(&a.load_ff), "{a:?}");
+                if let Some((other, active_high)) = a.asserted {
+                    // Both pins cross together. Each output ends at its
+                    // declared level, regardless of the captured data.
+                    let [clear, preset] = flop.pins else {
+                        panic!("both pins on {}", flop.cell)
+                    };
+                    assert_eq!(
+                        (a.pin, a.active_high),
+                        (clear.name, clear.active_high),
+                        "{a:?}"
+                    );
+                    assert_eq!(
+                        (other, active_high),
+                        (preset.name, preset.active_high),
+                        "{a:?}"
+                    );
+                    let ff = cell.ff.as_ref().unwrap();
+                    // An omitted value is the inverse of the other.
+                    let var2 = match ff.clear_preset_var2 {
+                        Some(ClearPreset::High) => true,
+                        Some(ClearPreset::Low) => false,
+                        None => ff.clear_preset_var1 != Some(ClearPreset::High),
+                        // The characterizer refuses these before any deck.
+                        _ => unreachable!(),
+                    };
+                    let var1 = match ff.clear_preset_var1 {
+                        Some(ClearPreset::High) => true,
+                        Some(ClearPreset::Low) => false,
+                        None => !var2,
+                        _ => unreachable!(),
+                    };
+                    assert!(flop.both.is_some(), "{}", flop.cell);
+                    let reset_high = if inverting { var2 } else { var1 };
+                    let expected = if self.behaviour == Behaviour::WrongBoth && inverting {
+                        !reset_high
+                    } else {
+                        reset_high
+                    };
+                    let level = |high: bool| if high { 1.0 } else { 0.0 };
+                    return Ok(Outcome {
+                        delay_ps: None,
+                        slew_ps: None,
+                        final_v: level(expected),
+                        clock_charge_fc: 0.0,
+                        data_charge_fc: 0.0,
+                        reset_charge_fc: RESET_CHARGE * a.ramp_ps,
+                        supply_fc: [0.0; 2],
+                        rest_ps: [0.0; 2],
+                    });
+                }
+                // The data sits at the value opposite to the reset state,
+                // and the output goes to that state, as its inversion shows
+                // it.
+                let pin = flop.find(a.pin);
+                assert_eq!(a.active_high, pin.active_high, "{a:?}");
+                assert_eq!(a.data_high, !pin.state_high, "{a:?}");
+                assert_eq!(a.output_edge == Rise, pin.state_high != inverting, "{a:?}");
                 let (ramp_ps, load_ff) = (a.ramp_ps, a.load_ff);
                 let level = |high: bool| if high { 1.0 } else { 0.0 };
                 let reset_high = pin.state_high != inverting;
@@ -1217,7 +1217,10 @@ fn reset_tables_timing_types_and_run_report() {
         .map(|f| f.outputs * f.pins.len())
         .sum::<usize>()
         * grid;
-    let both: usize = FLOPS.iter().map(|f| f.both.map_or(0, |_| f.outputs)).sum();
+    let both: usize = FLOPS
+        .iter()
+        .map(|f| f.both.map_or(0, |_| 2 * f.outputs))
+        .sum();
     let power = FLOPS.len() * 4 * grid;
     assert_eq!(
         report.searches.iter().map(|s| s.runs).sum::<usize>() + settled + asserted + both + power,
@@ -1392,6 +1395,26 @@ fn the_assertion_ramp_starts_after_the_clock_settles_with_unequal_slew_windows()
 }
 
 #[test]
+fn simultaneous_assertion_allows_for_the_later_end_of_the_preset_ramp() {
+    // At 5 % the falling clear crosses late in its ramp and the rising
+    // preset crosses early. The preset is still moving after the clear ends.
+    let skeleton = LIB
+        .replace(
+            "input_threshold_pct_rise : 90",
+            "input_threshold_pct_rise : 5",
+        )
+        .replace(
+            "input_threshold_pct_fall : 60",
+            "input_threshold_pct_fall : 5",
+        );
+    let simulator = Fake {
+        input_thresholds_v: (0.05, 0.05),
+        ..Fake::new()
+    };
+    characterize(&skeleton, &SWEEP, &simulator).unwrap();
+}
+
+#[test]
 fn an_output_that_does_not_take_the_reset_level_is_a_typed_error() {
     // The first cell and output of the skeleton, on the assertion at the
     // first slew and load of the grid: the output never crosses when the
@@ -1492,9 +1515,8 @@ fn unsupported_resets_are_refused_before_capture() {
 
 #[test]
 fn unsupported_clear_preset_values_are_refused_before_capture() {
-    // Each edit breaks DFFRP, a cell with both pins, so only its two decks
-    // for the both-asserted check are missing from the count: the cells
-    // before it are characterized first.
+    // The cells preceding DFFRP are characterized before its invalid
+    // declaration is encountered.
     let edits = [
         // A value that states no level for an output to be checked at.
         ("clear_preset_var1 : L;", "clear_preset_var1 : N;"),

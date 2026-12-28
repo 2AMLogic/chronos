@@ -33,9 +33,9 @@
 //! margin before the edge must capture, or characterization fails.
 //!
 //! A cell with both pins states what its two state variables are while both
-//! assert. Before any table, both assert on one ramp and each output must
-//! end at the level its function gives on those two values, which need not
-//! be complements, or characterization fails with [`Error::ResetLevels`].
+//! assert. Before any table, the bench captures each data level and asserts
+//! both pins together. Each output must settle at the level its function
+//! gives on the two declared values. A mismatch is [`Error::ResetLevels`].
 //!
 //! The power comes from decks with the data stable. The leakage of every
 //! resting state, by clock, data and asynchronous pin levels and the stored
@@ -1023,7 +1023,7 @@ struct Asserting<'a> {
     /// The crossings of the initializing active clock edge and of the
     /// inactive edge that follows it.
     clock_at_ps: [f64; 2],
-    /// The time the assertion ramp starts, a settled margin after the clock
+    /// The earliest assertion ramp starts a settled margin after the clock
     /// reaches its inactive rail.
     assert_start: f64,
 }
@@ -1064,21 +1064,20 @@ impl<'a> Asserting<'a> {
         })
     }
 
-    /// The deck of one assertion of `reset`, which enters its asserted level
-    /// at the crossing `assert_at_ps` over `ramp_ps` ps, on `output` with
-    /// `load_ff`, and the time by which every ramp has ended.
+    /// Build the assertion on a loaded output, with an optional second pin
+    /// crossing its assertion threshold at the same time.
     #[allow(clippy::too_many_arguments)]
     fn deck<'b>(
         &'b self,
         job: &Job<'_>,
         reset: &'b ResetPin<'b>,
-        asserted: Option<(&'b str, bool)>,
+        second: Option<&'b ResetPin<'b>>,
         output: &'b Output<'b>,
         output_edge: Transition,
         data_high: bool,
         slew: f64,
         load_ff: f64,
-    ) -> Result<(Assertion<'b>, f64), Error> {
+    ) -> Result<Assertion<'b>, Error> {
         let t = job.thresholds;
         let voltage = job.sweep.corner.voltage;
         let volts = |percent: f64| percent * voltage / 100.0;
@@ -1086,50 +1085,51 @@ impl<'a> Asserting<'a> {
         let assertion = reset.assertion_edge();
         let (slew_from, slew_to) = t.slew_window(output_edge);
         let ramp_ps = t.ramp_ps(slew, assertion)?;
-        let assert_at_ps =
-            self.assert_start + ramp_lead(assertion, rise_v, fall_v, voltage) * ramp_ps;
-        let horizon_ps = self.assert_start + ramp_ps;
+        // Both ramps have the same duration. The one with more time before
+        // its threshold starts first, and their ends are as far apart as
+        // their starts.
+        let lead = |pin: &ResetPin<'_>| ramp_lead(pin.assertion_edge(), rise_v, fall_v, voltage);
+        let first_lead = lead(reset);
+        let second_lead = second.map_or(first_lead, lead);
+        let assert_at_ps = self.assert_start + first_lead.max(second_lead) * ramp_ps;
+        let horizon_ps = self.assert_start + (first_lead - second_lead).abs() * ramp_ps + ramp_ps;
         if !horizon_ps.is_finite() {
             return Err(Error::Invalid(
                 "assertion timeline exceeds finite time".into(),
             ));
         }
-        Ok((
-            Assertion {
-                clock: self.clock,
-                data: self.data,
-                output: output.pin,
-                clock_edge: self.clock_edge,
-                output_edge,
-                clock_at_ps: self.clock_at_ps,
-                data_high,
-                pin: reset.pin,
-                active_high: reset.active_high,
-                asserted,
-                assert_at_ps,
-                ramp_ps,
-                horizon_ps,
-                clock_ramp_ps: self.clock_ramp_ps,
-                load_ff,
-                rise_v,
-                fall_v,
-                output_v: volts(if output_edge == Rise {
-                    t.output_rise
-                } else {
-                    t.output_fall
-                }),
-                slew_from_v: volts(slew_from),
-                slew_to_v: volts(slew_to),
-            },
+        Ok(Assertion {
+            clock: self.clock,
+            data: self.data,
+            output: output.pin,
+            clock_edge: self.clock_edge,
+            output_edge,
+            clock_at_ps: self.clock_at_ps,
+            data_high,
+            pin: reset.pin,
+            active_high: reset.active_high,
+            asserted: second.map(|pin| (pin.pin, pin.active_high)),
+            assert_at_ps,
+            ramp_ps,
             horizon_ps,
-        ))
+            clock_ramp_ps: self.clock_ramp_ps,
+            load_ff,
+            rise_v,
+            fall_v,
+            output_v: volts(if output_edge == Rise {
+                t.output_rise
+            } else {
+                t.output_fall
+            }),
+            slew_from_v: volts(slew_from),
+            slew_to_v: volts(slew_to),
+        })
     }
 }
 
-/// Check a cell with both a clear and a preset: both assert on one ramp,
-/// and each output must end at the level its function gives on the
-/// `clear_preset_var` values, at the fastest slew and smallest load of the
-/// sweep. A disagreement is [`Error::ResetLevels`], which names the pins.
+/// Assert clear and preset together after capturing each data level, at the
+/// fastest slew and smallest load of the sweep. Every output must reach its
+/// declared level in both cases or the check returns [`Error::ResetLevels`].
 pub(super) fn both_asserted<'a>(
     job: &Job<'_>,
     clock: &'a str,
@@ -1147,28 +1147,28 @@ pub(super) fn both_asserted<'a>(
     for output in outputs {
         let high = output.both_high.expect("both pins");
         let output_edge = if high { Rise } else { Fall };
-        // The capture stores the state opposite to the one both pins hold,
-        // as for the assertion of one pin.
-        let (assertion, _) = bench.deck(
-            job,
-            clear,
-            Some((preset.pin, preset.active_high)),
-            output,
-            output_edge,
-            !resets.both.expect("both pins").0,
-            job.sweep.slews_ps[0],
-            job.sweep.loads_ff[0],
-        )?;
-        let outcome = assert(job, &assertion)?;
-        if !at_rail(outcome.final_v, output_edge, voltage) {
-            return Err(Error::ResetLevels {
-                cell: cell.name.clone(),
-                clear: clear.pin.to_string(),
-                preset: preset.pin.to_string(),
-                output: output.pin.to_string(),
-                edge: output_edge,
-                reading: outcome.final_v,
-            });
+        for data_high in [false, true] {
+            let assertion = bench.deck(
+                job,
+                clear,
+                Some(preset),
+                output,
+                output_edge,
+                data_high,
+                job.sweep.slews_ps[0],
+                job.sweep.loads_ff[0],
+            )?;
+            let outcome = assert(job, &assertion)?;
+            if !at_rail(outcome.final_v, output_edge, voltage) {
+                return Err(Error::ResetLevels {
+                    cell: cell.name.clone(),
+                    clear: clear.pin.to_string(),
+                    preset: preset.pin.to_string(),
+                    output: output.pin.to_string(),
+                    edge: output_edge,
+                    reading: outcome.final_v,
+                });
+            }
         }
     }
     Ok(())
@@ -1226,7 +1226,7 @@ pub(super) fn assertion_tables<'a>(
             for &load_ff in sweep.loads_ff {
                 // The other asynchronous pin, when the cell has one, rests
                 // inactive: the deck does not name it.
-                let (deck, _) = bench.deck(
+                let deck = bench.deck(
                     job,
                     reset,
                     None,

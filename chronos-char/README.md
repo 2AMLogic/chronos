@@ -182,13 +182,15 @@ simulation; so are `clocked_on_also`, `power_down_function`, a `latch`
 group beside the `ff` group, further inputs and timing groups in the
 skeleton.
 
-Before any table, a cell with both pins asserts them together, on one ramp
-after the initializing capture, in one deck per output, and each output
-must end within 5 % of the supply at the level its `function` gives on the
-two attribute values, read from the function itself rather than from
-"state or inverse": with `L`, `L` both outputs end low. A disagreement is
-`Error::ResetLevels`, which names the cell, both pins, the output and the
-level it was to take, and no library is written.
+Before any table, the bench captures D low and D high in separate runs for
+each output. After the clock settles, clear and preset assert with ramps
+of equal duration that cross their respective input thresholds at the same
+time. The settling interval starts when the later ramp ends. From either
+captured state, the output must reach the rail given by its `function` on
+the two attribute values, with a tolerance of 5 % of the supply voltage.
+For example, with `L`, `L` the outputs `IQ` and `IQN` must both end low.
+A disagreement raises `Error::ResetLevels` with the cell, both pins, the
+output and its expected level.
 
 Every capture deck gives the clock an initializing edge, a return to its
 inactive level, and a measured edge. The data holds one level until the

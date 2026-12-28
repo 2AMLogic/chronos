@@ -312,14 +312,13 @@ fn reset_passes(check: Check, edge: Transition, margin: f64) -> bool {
 
 /// How the stand-in's latches answer a capture against the closing edge of
 /// their enable: by the thresholds, or never closing, so that the output
-/// follows the data through and after the edge; and, with both pins
-/// asserted, whether the inverting output follows `clear_preset_var2` or
-/// the inverse of the first value.
+/// follows the data through and after the edge. A faulty QN can also
+/// retain the captured level while both pins assert.
 #[derive(Clone, Copy, PartialEq)]
 enum Behaviour {
     Model,
     Open,
-    WrongBoth,
+    HoldsQn,
 }
 
 struct Fake {
@@ -488,8 +487,8 @@ impl Fake {
             let reference = measured - first_at == second_at - measured;
             let ends_high = match self.behaviour {
                 Behaviour::Open => c.data_high,
-                Behaviour::Model | Behaviour::WrongBoth if margin >= limit => captured,
-                Behaviour::Model | Behaviour::WrongBoth => !captured,
+                Behaviour::Model | Behaviour::HoldsQn if margin >= limit => captured,
+                Behaviour::Model | Behaviour::HoldsQn => !captured,
             };
             (
                 ends_high,
@@ -618,9 +617,8 @@ impl Simulator for Fake {
     }
 
     // An assertion deck opens the latch on its initializing edge and closes
-    // it on the return; the data sits opposite to the reset state. With a
-    // second pin asserting on the same ramp, each output ends at the level
-    // its function gives on the `clear_preset_var` values.
+    // it on the return. When both pins assert, a working output reaches
+    // its declared level from either captured data level.
     fn assert(
         &self,
         cell: &Cell,
@@ -668,11 +666,10 @@ impl Simulator for Fake {
                         None => !var2,
                         _ => unreachable!(),
                     };
-                    assert_eq!(a.data_high, !var1, "{a:?}");
                     let correct = if inverting { var2 } else { var1 };
                     assert_eq!(a.output_edge == Rise, correct, "{a:?}");
-                    let expected = if self.behaviour == Behaviour::WrongBoth && inverting {
-                        !var1
+                    let expected = if self.behaviour == Behaviour::HoldsQn && inverting {
+                        !a.data_high
                     } else {
                         correct
                     };
@@ -958,7 +955,7 @@ fn tables_timing_types_and_run_report() {
     // stimuli the stand-in saw besides the searches: per output, a
     // stimulus and a capture at every slew, load and output edge; per reset
     // pin, an assertion per output and grid point; and per cell with both
-    // pins, one deck per output for the both-asserted check.
+    // pins, a deck per output and initial data level for the both-asserted check.
     let every: Vec<&Latch> = LATCHES.iter().chain(&RESET_LATCHES).collect();
     let grid = SWEEP.slews_ps.len() * SWEEP.loads_ff.len();
     let bench: usize = every.iter().map(|l| l.outputs.len()).sum::<usize>() * grid * 2 * 2
@@ -969,7 +966,7 @@ fn tables_timing_types_and_run_report() {
             * grid
         + every
             .iter()
-            .map(|l| usize::from(l.both.is_some()) * l.outputs.len())
+            .map(|l| usize::from(l.both.is_some()) * l.outputs.len() * 2)
             .sum::<usize>();
     assert_eq!(
         report.searches.iter().map(|s| s.runs).sum::<usize>() + bench,
@@ -1164,21 +1161,32 @@ fn latches_with_clear_and_preset_get_the_tables_of_a_flip_flop() {
             * SWEEP.slews_ps.len()
             * SWEEP.slews_ps.len()
     );
-    // A stand-in whose inverting output disagrees with clear_preset_var2
-    // when both assert is refused with the typed error naming the pins.
-    let err = characterize(LIB, &SWEEP, &Fake::new(Behaviour::WrongBoth)).unwrap_err();
-    assert!(
-        matches!(
-            &err,
-            Error::ResetLevels { cell, clear, preset, output, edge: Fall, reading: 1.0 }
-                if cell == "LATLRP" && clear == "RN" && preset == "P" && output == "QN"
-        ),
-        "{err:?}"
-    );
-    assert_eq!(
-        err.to_string(),
-        "LATLRP/QN: ends at 1 V with RN and P asserted, where its clear_preset_var levels make it fall"
-    );
+}
+
+#[test]
+fn simultaneous_assertion_rejects_qn_that_retains_the_captured_value() {
+    let low = alone("LATLRP");
+    let high = low
+        .replace("clear_preset_var1 : L;", "clear_preset_var1 : H;")
+        .replace("clear_preset_var2 : L;", "clear_preset_var2 : H;");
+    // Q and QN must reach the same rail. QN instead keeps !D, so
+    // exactly one of the two initial data levels exposes the fault.
+    for (skeleton, edge, wrong_rail) in [(low, Fall, 1.0), (high, Rise, 0.0)] {
+        let err = characterize(&skeleton, &SWEEP, &Fake::new(Behaviour::HoldsQn)).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                Error::ResetLevels { cell, clear, preset, output, edge: expected, reading }
+                    if cell == "LATLRP" && clear == "RN" && preset == "P" && output == "QN"
+                        && *expected == edge && *reading == wrong_rail
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            format!("LATLRP/QN: ends at {wrong_rail} V with RN and P asserted, where its clear_preset_var levels make it {edge}")
+        );
+    }
 }
 
 #[test]

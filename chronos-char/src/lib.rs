@@ -324,8 +324,9 @@ pub struct Assertion<'a> {
     pub pin: &'a str,
     pub active_high: bool,
     /// The other asynchronous pin of a cell with both a clear and a preset,
-    /// which asserts its reset on the same ramp: the pin, and whether it
-    /// asserts while high. `None` leaves every other pin inactive.
+    /// given by name and active polarity. Its ramp has the same rail-to-rail
+    /// duration and threshold crossing time as the first pin's ramp.
+    /// `None` leaves every other pin inactive.
     pub asserted: Option<(&'a str, bool)>,
     /// The crossing of the assertion, which enters the asserted level, and
     /// the full rail-to-rail duration of its ramp, in ps.
@@ -913,9 +914,9 @@ fn condition(inputs: &[&str], mask: usize) -> String {
 /// variables are while both assert in `clear_preset_var1` and
 /// `clear_preset_var2`: each `L` or `H`, and one alone means the other
 /// variable is its inverse. A `N`, `T` or `X` value states no level and is
-/// refused. Before any table, both pins assert together in one deck per
-/// output, and each output must end at the level its function gives on
-/// those two values, or characterization fails with [`Error::ResetLevels`].
+/// refused. Before any table, the bench captures each data level and asserts
+/// both pins together. In each case every output must settle at the level
+/// its function gives on those two values. A mismatch is [`Error::ResetLevels`].
 ///
 /// Leakage is measured for every realizable combination of clock, data,
 /// clear and preset levels and stored bit: with the pins inactive, with one
