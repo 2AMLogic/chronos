@@ -5,8 +5,9 @@ each cell into one Liberty library for a supply voltage and temperature.
 It measures input capacitance, combinational delay and output transition,
 the leakage of every input state and the internal energy of every arc, and
 for flip-flops clock-to-output delay and slew, setup and hold times and,
-for a flip-flop with an asynchronous clear or preset pin, its recovery and
-removal times. For a latch it measures data-to-output and enable-to-output
+for a flip-flop with an asynchronous clear or preset pin, the delay and
+transition from its assertion to each output and its recovery and removal
+times. For a latch it measures data-to-output and enable-to-output
 delay and transition and setup and hold times against the closing edge of
 the enable.
 Only this crate starts the simulator. The timing engine consumes the
@@ -26,10 +27,10 @@ The arguments are the skeleton, supply in V, temperature in °C, input
 slews in ps, loads in fF, and one or more SPICE files in inclusion order.
 Both axes need at least two finite, strictly increasing points. Slews must
 be positive. Loads can start at zero. For a flip-flop the slews are the
-clock slews of every table, the data slews of the setup and hold tables and
-the release slews of the recovery and removal tables; for a latch, the
-enable slews of every table and the data slews of its setup and hold
-tables.
+clock slews of every table, the data slews of the setup and hold tables,
+the release slews of the recovery and removal tables and the assertion
+slews of the tables from its clear or preset pin; for a latch, the enable
+slews of every table and the data slews of its setup and hold tables.
 The library goes to stdout and, for every setup, hold, recovery and removal
 table point, the
 margin found and the number of simulator runs behind it go to stderr, so
@@ -237,6 +238,37 @@ active-high one, over the clock slews in rows and the release slews in
 columns. The pin's capacitance is the charge of its release in the
 reference of recovery. The same `SetupHold` settings govern the search.
 
+**Assertion to output.** The same pin, asserted, gives each output a
+delay and a transition table over assertion slew and output load: the grid
+of the clock-to-output tables with the assertion in place of the measured
+edge. Each deck captures the data at the value opposite to the reset
+state, so that every output settles opposite to its reset level, and lets
+the clock return to its inactive level at the slowest slew of the sweep.
+A settled margin after the clock reaches its inactive rail, the assertion
+ramp starts. At that point the output must be at the opposite rail, within
+5 % of the supply voltage. The delay runs from the input threshold crossing
+to the output threshold crossing, and the transition is the time between the
+output slew thresholds, stated with the library's derate. The ngspice
+backend searches from the start of the assertion ramp for the last crossing
+of each threshold toward the reset rail. A reverse crossing through any
+threshold after the first selected crossing makes the measurement ambiguous.
+An output crossing before the input threshold gives a negative delay. The
+output must cross all three thresholds on one transition and finish at its
+reset rail within the same tolerance, or characterization fails with
+`Error::NoAssertion`, which names the cell, the pin, the output and the edge
+it was to take. The arc sits on the output with the pin as its related pin.
+A falling output gets a `clear` arc and a rising output gets a `preset` arc.
+This rule applies to inverting outputs too, so one preset pin gives a
+`preset` arc to Q and a `clear` arc to QN.
+It is `positive_unate` when the assertion and the output edge have the same
+direction and `negative_unate` when they differ, and states the tables of
+that edge alone: `cell_rise` and `rise_transition` for a rising output,
+`cell_fall` and `fall_transition` for a falling one. `chronos::sta` times
+a path from the pin through the arc as through any delay arc; the
+transition it leaves at the output is the arc's table at the assertion
+slew and the load where that is the worst of the arcs reaching the output
+on that edge under the analysis, as for every pin.
+
 **The search.** [`search::find`](src/search.rs) takes a closure from a
 margin to the verdict of its trial and knows nothing about circuits. It
 starts from a bracket of 0 to 32 ps, tries both ends, moves an end with
@@ -339,10 +371,10 @@ checks on the closing edge. The [sta module documentation](../chronos/src/sta.rs
 states the model in full; [latches_sta.rs](../chronos-harness/tests/latches_sta.rs)
 compares it with OpenSTA.
 
-Minimum pulse width, the propagation arcs from a clear or preset pin to
-the outputs, a cell with both, latches with clear or preset, scan cells,
-flip-flop and latch power, conditional timing groups, current-source models
-and a capsaicin backend are outside this implementation.
+Minimum pulse width, a cell with both a clear and a preset, latches with
+clear or preset, scan cells, flip-flop and latch power, conditional timing
+groups, current-source models and a capsaicin backend are outside this
+implementation.
 
 ## Reproduce the comparisons
 
@@ -425,7 +457,18 @@ both attributes and both clock edges without ngspice, with a capture that
 turns on at a known release time and is late for a while after, the search
 alone, the typed error naming the pin, references that do not hold, and
 refusal of both attributes together, of one naming anything but one pin of
-the cell, and of `clocked_on_also`. The [live
+the cell, and of `clocked_on_also`. Its assertion switches every output to
+the reset state after a delay and with a transition of their own, which the
+test reads back from the file with the related pin, the sense and the tables
+of the driven edge alone, and an output that does not switch, or stops short
+of the reset level, is the typed `NoAssertion` error naming the cell, the
+pin, the output and the edge. A design with each library is timed with
+`chronos::sta`: the path from the pin to each output port takes the
+assertion edge and the edge the arc drives, its output stage has the delay
+of the arc's table at the transition of the pin and the 4 fF load of the
+port under both analyses, and the transition at the output is the arc's own
+under `Max`, where the stand-in makes it the largest, and the
+clock-to-output arc's under `Min`. The [live
 test](tests/sequential_ngspice.rs) confirms every one of the 16 recovery
 and removal points with three hand-written decks at one resolution on
 either side of the reported margin, by the level alone, and reads both
@@ -444,6 +487,46 @@ while the reset holds, so its release may follow the clock edge and still
 capture: a negative recovery time with a positive removal time. For cells
 without a clear or preset, the written library is byte for byte what it
 was before these tables were added.
+
+**Assertion to output.** The same two cells and settings give each output
+its arc from the assertion of the pin: `DFFRN` a `clear` arc to Q,
+`positive_unate`, and `DFFNP` a `preset` arc to Q, `positive_unate`, and a
+`clear` arc to QN, `negative_unate`. The [live
+test](tests/sequential_ngspice.rs) compares the delay and the transition of
+every output at all four corners of the grid with a hand-written deck of
+its own: the clock captures at 100 ps and returns at 400 ps, the data sits
+at the level opposite to the reset state, and the reset pin asserts with a
+ramp centred on its 50 % crossing at 1000 ps, measured with `when` at the
+same 50 % and 10–90 % thresholds on the same load. Each must agree within
+0.1 ps (`ASSERTION_TOLERANCE_PS`). The largest difference measured is
+0.028 ps. It also times a design with the library through `chronos::sta`
+as the stand-in test does, where the arc's own transition is the worst at
+QN under `Max` and at Q under `Min`, and refuses a skeleton whose `clear`
+states the polarity opposite to its subcircuit with the measurement error
+of the clock-to-output capture, so that no library is written. To
+reproduce, with ngspice on `PATH`:
+
+```sh
+cargo test -p chronos-char --test sequential_ngspice mos_reset_flip_flops_assert -- --nocapture
+```
+
+The record for ngspice-47 on the same host, the characterizer's table and
+the hand-written deck in ps:
+
+| Cell | Arc | Slew (ps) | Load (fF) | Delay | Hand-written | Transition | Hand-written |
+|---|---|---:|---:|---:|---:|---:|---:|
+| DFFRN | clear, Q fall | 8 | 2 | 42.614 | 42.610 | 23.618 | 23.620 |
+| DFFRN | clear, Q fall | 8 | 8 | 53.330 | 53.330 | 39.397 | 39.400 |
+| DFFRN | clear, Q fall | 32 | 2 | 51.040 | 51.040 | 23.654 | 23.650 |
+| DFFRN | clear, Q fall | 32 | 8 | 61.774 | 61.770 | 39.416 | 39.410 |
+| DFFNP | preset, Q rise | 8 | 2 | 31.119 | 31.130 | 27.955 | 27.960 |
+| DFFNP | preset, Q rise | 8 | 8 | 43.747 | 43.760 | 49.981 | 49.980 |
+| DFFNP | preset, Q rise | 32 | 2 | 38.373 | 38.380 | 28.014 | 28.020 |
+| DFFNP | preset, Q rise | 32 | 8 | 51.155 | 51.160 | 50.009 | 50.010 |
+| DFFNP | clear, QN fall | 8 | 2 | 29.855 | 29.870 | 35.854 | 35.850 |
+| DFFNP | clear, QN fall | 8 | 8 | 38.712 | 38.740 | 51.838 | 51.820 |
+| DFFNP | clear, QN fall | 32 | 2 | 37.161 | 37.170 | 37.717 | 37.700 |
+| DFFNP | clear, QN fall | 32 | 8 | 45.954 | 45.970 | 53.113 | 53.090 |
 
 **Power.** The [switch fixture](tests/data/power.sp) is an inverter
 `SINV` of ideal voltage-controlled switches with 10 fF inside at its

@@ -1,10 +1,12 @@
 //! Flip-flops with an asynchronous clear or preset against a stand-in
-//! simulator whose recovery and removal thresholds are known: both reset
-//! polarities, both attributes and both clock edges. The reset pin is held
-//! inactive for the clock-to-output, setup and hold tables. A release just
-//! early enough captures late, which still passes recovery: both checks are
-//! judged by the level alone, so they read the one boundary of the stand-in
-//! from either side.
+//! simulator whose recovery and removal thresholds and assertion delays are
+//! known: both reset polarities, both attributes and both clock edges. The
+//! reset pin is held inactive for the clock-to-output, setup and hold
+//! tables. A release just early enough captures late, which still passes
+//! recovery: both checks are judged by the level alone, so they read the one
+//! boundary of the stand-in from either side. Its assertion switches every
+//! output to the reset state after a delay and with a transition of their
+//! own, and an output that does not switch is a typed error naming the pin.
 
 mod common;
 
@@ -12,8 +14,8 @@ use chronos::liberty::{parse, Cell, Library, Table, TimingArc, TimingSense, Timi
 use chronos::sta::Transition::{self, Fall, Rise};
 use chronos_char::search;
 use chronos_char::{
-    characterize, characterize_with_report, Capture, Check, Corner, Error, Limits, Measurement,
-    Outcome, Reset, SetupHold, Simulator, Stimulus, Sweep,
+    characterize, characterize_with_report, Assertion, Capture, Check, Corner, Error, Limits,
+    Measurement, Outcome, Reset, SetupHold, Simulator, Stimulus, Sweep,
 };
 use std::cell::{Cell as Count, RefCell};
 use std::collections::BTreeMap;
@@ -110,8 +112,16 @@ const DATA_THRESHOLDS: [[f64; 2]; 2] = [[20.0, 15.0], [-5.0, 3.0]];
 const CAPTURE: [f64; 2] = [10.0, 18.0];
 
 // The reset pin's source delivers this many femtocoulombs per ps of its
-// release ramp.
+// release ramp, and per ps of its assertion ramp.
 const RESET_CHARGE: f64 = 3.0;
+
+// The delay and the transition, in ps and before the library's derate, the
+// stand-in reports for an assertion, by the ramp of its slew in ps and the
+// load in fF: a delay apart from a capture's, and a transition longer than
+// any capture's at any ramp of the grid, so that it is the largest at an
+// output under `Max`, and the one there, whatever the clock's slew.
+const ASSERTED_DELAY: f64 = 30.0;
+const ASSERTED_SLEW: f64 = 200.0;
 
 /// One flip-flop of the skeleton: its reset pin and polarity, the state the
 /// reset holds, its clock edge, and whether its first output inverts.
@@ -187,6 +197,14 @@ fn index(edge: Transition) -> usize {
     usize::from(edge == Fall)
 }
 
+fn other(edge: Transition) -> Transition {
+    if edge == Rise {
+        Fall
+    } else {
+        Rise
+    }
+}
+
 fn data_threshold(check: Check, edge: Transition) -> f64 {
     DATA_THRESHOLDS[usize::from(check == Check::Hold)][index(edge)]
 }
@@ -223,19 +241,24 @@ fn settled_delay(clock_ramp_ps: f64, data_ramp_ps: f64, load_ff: f64) -> f64 {
 }
 
 /// How the stand-in's flip-flops answer a reset: by the thresholds; never
-/// capturing, so that the settled release of recovery fails; or capturing
-/// with the reset asserted, so that the reference of removal fails.
+/// capturing, so that the settled release of recovery fails; capturing
+/// with the reset asserted, so that the reference of removal fails; or,
+/// when the pin asserts, never switching the output, or switching it only
+/// part of the way to the reset level.
 #[derive(Clone, Copy, PartialEq)]
 enum Behaviour {
     Model,
     NeverCaptures,
     CapturesAsserted,
+    NeverAsserts,
+    WeakAssertion,
 }
 
 struct Fake {
     /// Overrides the capture margin of every release edge when set.
     capture: Option<f64>,
     behaviour: Behaviour,
+    fall_width_pct: f64,
     calls: Count<usize>,
     /// The time from the measured edge to the horizon, by table point.
     horizons: RefCell<BTreeMap<String, f64>>,
@@ -246,6 +269,7 @@ impl Fake {
         Self {
             capture: None,
             behaviour: Behaviour::Model,
+            fall_width_pct: 70.0,
             calls: Count::new(0),
             horizons: RefCell::default(),
         }
@@ -391,10 +415,14 @@ impl Simulator for Fake {
                         let late = lead.is_some_and(|lead| lead >= capture);
                         let settled = settled_delay(c.clock_ramp_ps, c.data_ramp_ps, c.load_ff);
                         // A late capture arrives at twice the settled delay.
+                        // The assertion behaviours capture as the model does.
                         let captured = match self.behaviour {
                             Behaviour::NeverCaptures => None,
                             Behaviour::CapturesAsserted if lead.is_none() => Some(settled),
-                            Behaviour::CapturesAsserted | Behaviour::Model => {
+                            Behaviour::CapturesAsserted
+                            | Behaviour::Model
+                            | Behaviour::NeverAsserts
+                            | Behaviour::WeakAssertion => {
                                 if clean {
                                     Some(settled)
                                 } else if late {
@@ -430,6 +458,104 @@ impl Simulator for Fake {
             })
             .collect();
         Ok(outcomes)
+    }
+
+    fn assert(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        assertions: &[Assertion],
+    ) -> Result<Vec<Outcome>, Error> {
+        assert_eq!(corner, SWEEP.corner);
+        let flop = Flop::get(&cell.name);
+        assertions
+            .iter()
+            .map(|a| {
+                self.calls.set(self.calls.get() + 1);
+                assert_eq!((a.clock, a.data), ("CK", "D"));
+                assert_eq!(a.clock_edge == Rise, flop.rising);
+                assert_eq!((a.pin, a.active_high), (flop.pin, flop.active_high));
+                assert_eq!((a.rise_v, a.fall_v), (0.9, 0.6));
+                // The data sits at the value opposite to the reset state,
+                // and the output goes to that state, as its inversion shows
+                // it.
+                let inverting = a.output == "QN";
+                assert!(flop.inverting || a.output == "Q");
+                assert_eq!(a.data_high, !flop.state_high, "{a:?}");
+                assert_eq!(a.output_edge == Rise, flop.state_high != inverting, "{a:?}");
+                // Reconstruct the PWL endpoints independently from the input
+                // threshold voltages.
+                let endpoints = |at: f64, rising: bool, width: f64| {
+                    assert!(width > 0.0);
+                    let lead = if rising {
+                        a.rise_v / corner.voltage
+                    } else {
+                        1.0 - a.fall_v / corner.voltage
+                    };
+                    let start = at - lead * width;
+                    (start, start + width)
+                };
+                // The clock initializes and returns at the slowest slew of
+                // the sweep, and rests; the pin then asserts, leaving the
+                // inactive level on the edge opposite to its release, with
+                // the ramp of its own slew.
+                let clock_width_pct = if flop.rising {
+                    60.0
+                } else {
+                    self.fall_width_pct
+                };
+                assert_eq!(
+                    a.clock_ramp_ps,
+                    40.0 * 0.8 * 100.0 / clock_width_pct,
+                    "{a:?}"
+                );
+                let [init, returned] = a.clock_at_ps;
+                let init = endpoints(init, flop.rising, a.clock_ramp_ps);
+                let returned = endpoints(returned, !flop.rising, a.clock_ramp_ps);
+                let assertion = other(flop.release());
+                let asserted = endpoints(a.assert_at_ps, assertion == Rise, a.ramp_ps);
+                assert!(
+                    0.0 < init.0
+                        && init.1 < returned.0
+                        && asserted.0 - returned.1 >= SETTINGS.settled_ps - 1e-9
+                        && asserted.1 <= a.horizon_ps + 1e-9,
+                    "ramps out of order: {a:?}"
+                );
+                assert!(SWEEP.loads_ff.contains(&a.load_ff), "{a:?}");
+                let (ramp_ps, load_ff) = (a.ramp_ps, a.load_ff);
+                let level = |high: bool| if high { 1.0 } else { 0.0 };
+                let reset_high = flop.state_high != inverting;
+                let charge_fc = RESET_CHARGE * ramp_ps;
+                Ok(match self.behaviour {
+                    // The output stays where the capture left it.
+                    Behaviour::NeverAsserts => Outcome {
+                        delay_ps: None,
+                        slew_ps: None,
+                        final_v: level(!reset_high),
+                        clock_charge_fc: 0.0,
+                        data_charge_fc: 0.0,
+                        reset_charge_fc: charge_fc,
+                    },
+                    // The output crosses and stops halfway.
+                    Behaviour::WeakAssertion => Outcome {
+                        delay_ps: Some(ASSERTED_DELAY + ramp_ps + load_ff),
+                        slew_ps: Some(ASSERTED_SLEW + ramp_ps + load_ff),
+                        final_v: 0.5,
+                        clock_charge_fc: 0.0,
+                        data_charge_fc: 0.0,
+                        reset_charge_fc: charge_fc,
+                    },
+                    _ => Outcome {
+                        delay_ps: Some(ASSERTED_DELAY + ramp_ps + load_ff),
+                        slew_ps: Some(ASSERTED_SLEW + ramp_ps + load_ff),
+                        final_v: level(reset_high),
+                        clock_charge_fc: 0.0,
+                        data_charge_fc: 0.0,
+                        reset_charge_fc: charge_fc,
+                    },
+                })
+            })
+            .collect()
     }
 }
 
@@ -583,10 +709,12 @@ fn reset_tables_timing_types_and_run_report() {
             }
         }
         let clock_edge = if flop.rising { Rise } else { Fall };
+        let mut outputs = Vec::new();
         for pin in cell.pins.iter().filter(|pin| pin.function.is_some()) {
+            outputs.push(pin.name.as_str());
             let inverting = pin.name == "QN";
             let arc = &pin.timing[0];
-            assert_eq!(pin.timing.len(), 1);
+            assert_eq!(pin.timing.len(), 2, "{}", flop.cell);
             assert_eq!(arc.related_pin.as_deref(), Some("CK"));
             assert_eq!(arc.timing_sense, Some(TimingSense::NonUnate));
             assert_eq!(
@@ -622,22 +750,118 @@ fn reset_tables_timing_types_and_run_report() {
                 }
             }
         }
+        // The assertion of the reset pin gives each output a second arc,
+        // from the pin, with the delay and transition of the edge to the
+        // reset state alone: a clear where the output falls and a preset
+        // where it rises, unate by the directions of the assertion and that
+        // edge. The assertion is the edge opposite to the release.
+        let assertion = other(release);
+        for pin in cell.pins.iter().filter(|pin| pin.function.is_some()) {
+            let inverting = pin.name == "QN";
+            let output_edge = if flop.state_high != inverting {
+                Rise
+            } else {
+                Fall
+            };
+            let arc = &pin.timing[1];
+            assert_eq!(arc.related_pin.as_deref(), Some(flop.pin), "{}", flop.cell);
+            assert_eq!(
+                arc.timing_type,
+                Some(if output_edge == Rise {
+                    TimingType::Preset
+                } else {
+                    TimingType::Clear
+                }),
+                "{}",
+                flop.cell
+            );
+            assert_eq!(
+                arc.timing_sense,
+                Some(if (assertion == Rise) == (output_edge == Rise) {
+                    TimingSense::PositiveUnate
+                } else {
+                    TimingSense::NegativeUnate
+                }),
+                "{}",
+                flop.cell
+            );
+            let (delay, transition, no_delay, no_transition) = if output_edge == Rise {
+                (
+                    &arc.cell_rise,
+                    &arc.rise_transition,
+                    &arc.cell_fall,
+                    &arc.fall_transition,
+                )
+            } else {
+                (
+                    &arc.cell_fall,
+                    &arc.fall_transition,
+                    &arc.cell_rise,
+                    &arc.rise_transition,
+                )
+            };
+            assert!(
+                no_delay.is_none() && no_transition.is_none(),
+                "{}/{}",
+                flop.cell,
+                pin.name
+            );
+            for table in [delay, transition] {
+                assert_eq!(
+                    (variables(table), axes(table)),
+                    (
+                        (
+                            Variable::InputNetTransition,
+                            Variable::TotalOutputNetCapacitance
+                        ),
+                        (SWEEP.slews_ps.to_vec(), SWEEP.loads_ff.to_vec())
+                    ),
+                    "{}/{}",
+                    flop.cell,
+                    pin.name
+                );
+            }
+            for &slew in SWEEP.slews_ps {
+                for &load in SWEEP.loads_ff {
+                    let ramp_ps = ramp(slew, assertion);
+                    assert_eq!(
+                        value(delay, slew, load),
+                        ASSERTED_DELAY + ramp_ps + load,
+                        "{}/{}",
+                        flop.cell,
+                        pin.name
+                    );
+                    assert_eq!(
+                        value(transition, slew, load),
+                        (ASSERTED_SLEW + ramp_ps + load) / 0.8,
+                        "{}/{}",
+                        flop.cell,
+                        pin.name
+                    );
+                }
+            }
+        }
         assert_eq!(
             cell.pin("CK").unwrap().capacitance,
             Some(2.0 * ramp(40.0, clock_edge))
         );
         assert_eq!(cell.pin("D").unwrap().capacitance, Some(ramp(40.0, Rise)));
-        // The engine reads the library and reports both checks on the pin.
+        // The engine reads the library, reports both checks on the pin and
+        // times a path from the pin through each of its assertion arcs, at
+        // the slowest and the fastest slew of the grid.
         common::reset_checks(&lib, flop.cell, flop.pin, flop.rising, release);
+        for slew in [SWEEP.slews_ps[0], SWEEP.slews_ps[SWEEP.slews_ps.len() - 1]] {
+            common::assertion_paths(&lib, flop.cell, flop.pin, &outputs, assertion, [slew, slew]);
+        }
     }
     // The runs reported per table point add up to the captures the stand-in
-    // saw, besides the settled captures of the clock-to-output grid.
-    let settled: usize = FLOPS.iter().map(|f| f.outputs).sum::<usize>()
-        * SWEEP.slews_ps.len()
-        * SWEEP.loads_ff.len()
-        * 2;
+    // saw, besides the settled captures of the clock-to-output grid and the
+    // assertions of the reset pin's.
+    let grid = SWEEP.slews_ps.len() * SWEEP.loads_ff.len();
+    let settled: usize = FLOPS.iter().map(|f| f.outputs).sum::<usize>() * grid * 2;
+    let asserted: usize = FLOPS.iter().map(|f| f.outputs).sum::<usize>() * grid;
     assert_eq!(
-        report.searches.iter().map(|s| s.runs).sum::<usize>() + settled,
+        report.searches.iter().map(|s| s.runs).sum::<usize>() + settled + asserted,
         fake.calls.get()
     );
     // Per cell: setup and hold over two data edges, recovery and removal
@@ -778,6 +1002,65 @@ fn reset_references_that_do_not_hold_are_measurement_errors() {
         matches!(&err, Error::Measurement(ref s)
             if s == "DFFRN/Q rise: the output did not hold the reset level with RN asserted"),
         "{err}"
+    );
+}
+
+#[test]
+fn the_assertion_ramp_starts_after_the_clock_settles_with_unequal_slew_windows() {
+    let skeleton = LIB
+        .replace(
+            "slew_lower_threshold_pct_fall : 15",
+            "slew_lower_threshold_pct_fall : 49.5",
+        )
+        .replace(
+            "slew_upper_threshold_pct_fall : 85",
+            "slew_upper_threshold_pct_fall : 50.5",
+        );
+    let simulator = Fake {
+        fall_width_pct: 1.0,
+        ..Fake::new()
+    };
+    characterize(&skeleton, &SWEEP, &simulator).unwrap();
+}
+
+#[test]
+fn an_output_that_does_not_take_the_reset_level_is_a_typed_error() {
+    // The first cell and output of the skeleton, on the assertion at the
+    // first slew and load of the grid: the output never crosses when the
+    // pin asserts, or crosses and stops short of the reset level. Either
+    // way the error names the cell, the pin, the output and its edge, after
+    // the clock-to-output tables took their course.
+    let expected = |err: &Error| {
+        matches!(
+            err,
+            Error::NoAssertion { cell, pin, output, edge: Fall }
+                if cell == "DFFRN" && pin == "RN" && output == "Q"
+        )
+    };
+    let err = characterize(LIB, &SWEEP, &Fake::behaving(Behaviour::NeverAsserts)).unwrap_err();
+    assert!(expected(&err), "{err}");
+    assert_eq!(
+        err.to_string(),
+        "DFFRN/Q fall: could not measure the output transition when RN asserted"
+    );
+    let err = characterize(LIB, &SWEEP, &Fake::behaving(Behaviour::WeakAssertion)).unwrap_err();
+    assert!(expected(&err), "{err}");
+    // A preset whose first output inverts fails on that output, QN, which
+    // the assertion of P should drive low: a clear arc of a preset pin.
+    let header = LIB.find("    cell (DFFRN) {").unwrap();
+    let first = LIB.find("    cell (DFFP) {").unwrap();
+    let after = LIB.find("    cell (DFFNPN) {").unwrap();
+    let preset = format!("{}{}}}", &LIB[..header], &LIB[first..after]);
+    assert!(preset.contains("cell (DFFP)") && !preset.contains("cell (DFFRN)"));
+    let err = characterize(&preset, &SWEEP, &Fake::behaving(Behaviour::NeverAsserts)).unwrap_err();
+    assert!(
+        matches!(&err, Error::NoAssertion { cell, pin, output, edge: Fall }
+            if cell == "DFFP" && pin == "P" && output == "QN"),
+        "{err}"
+    );
+    assert_eq!(
+        err.to_string(),
+        "DFFP/QN fall: could not measure the output transition when P asserted"
     );
 }
 
