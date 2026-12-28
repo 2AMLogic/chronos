@@ -592,6 +592,39 @@ fn ngspice_rejects_invalid_assertion_controls_before_simulation() {
             "{err}"
         );
     }
+    // The secondary preset needs its own source even when the request
+    // assigns another role to that same input.
+    let both = Assertion {
+        asserted: Some(("P", true)),
+        ..CLEAR_ASSERTION
+    };
+    for (clock, data, output, diagnostic) in [
+        ("CK", "P", "Q", "data shares asynchronous pin P"),
+        ("RN", "D", "Q", "clock shares asynchronous pin RN"),
+        ("CK", "D", "P", "output shares asynchronous pin P"),
+        ("D", "D", "Q", "clock and data share pin D"),
+        ("CK", "D", "D", "output pin D must have direction Output"),
+        (
+            "CK",
+            "MISSING",
+            "Q",
+            "data pin MISSING must have direction Input",
+        ),
+    ] {
+        let invalid = Assertion {
+            clock,
+            data,
+            output,
+            ..both
+        };
+        let err = backend
+            .assert(cell, SWEEP.corner, &[both, invalid])
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Invalid(detail) if detail.contains("DFFRP") && detail.contains(diagnostic)),
+            "{err}"
+        );
+    }
     // A caller can also supply a cell assembled in memory. The ff group
     // names RN, but the pin list has no terminal for the source to drive.
     let mut missing_input = cell.clone();
@@ -644,6 +677,18 @@ fn ngspice_rejects_invalid_capture_controls_before_simulation() {
         .unwrap_err();
     assert!(
         matches!(&err, Error::Invalid(detail) if detail.contains("DFFRP") && detail.contains("TYPO")),
+        "{err}"
+    );
+    // Even an implicitly inactive control must keep its terminal.
+    let invalid = Capture {
+        data: "RN",
+        ..capture
+    };
+    let err = backend
+        .capture(cell, SWEEP.corner, &[capture, invalid])
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Invalid(detail) if detail.contains("DFFRP") && detail.contains("RN")),
         "{err}"
     );
 }
@@ -747,6 +792,65 @@ fn ngspice_rejects_invalid_resting_controls_before_simulation() {
             "{err}"
         );
     }
+    let invalid = Rest {
+        clock: "P",
+        ..state.clone()
+    };
+    let err = backend
+        .resting(cell, SWEEP.corner, &[state, invalid])
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Invalid(detail) if detail.contains("clock shares asynchronous pin P")),
+        "{err}"
+    );
+}
+
+#[test]
+fn resting_with_both_controls_requires_the_declared_bit_and_output_levels() {
+    if !installed() {
+        return;
+    }
+    let lib = Library::from_ast(&parse(BOTH_SKELETON).unwrap()).unwrap();
+    let cell = lib.cell("DFFRP").unwrap();
+    let backend = Ngspice::new(BOTH_SOURCE);
+    let preset_wins = Rest {
+        clock: "CK",
+        data: "D",
+        clock_edge: Rise,
+        clock_high: false,
+        data_high: false,
+        state_high: true,
+        clock_ramp_ps: 10.0,
+        data_ramp_ps: 10.0,
+        resets: vec![("RN", false), ("P", true)],
+    };
+    let valid = std::slice::from_ref(&preset_wins);
+    let current = backend.resting(cell, SWEEP.corner, valid).unwrap();
+    assert!(matches!(&current[..], [amps] if amps.is_finite() && *amps > 0.0));
+
+    let impossible = Rest {
+        state_high: false,
+        ..preset_wins.clone()
+    };
+    let err = backend
+        .resting(cell, SWEEP.corner, &[impossible])
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Invalid(detail) if detail.contains("DFFRP") && detail.contains("IQ")),
+        "{err}"
+    );
+
+    // IQ still agrees with the requested bit, but the actual low QN
+    // disagrees with its output function when the declaration says H/H.
+    let high_high = BOTH_SKELETON.replace("clear_preset_var2 : L", "clear_preset_var2 : H");
+    let lib = Library::from_ast(&parse(&high_high).unwrap()).unwrap();
+    let err = backend
+        .resting(lib.cell("DFFRP").unwrap(), SWEEP.corner, valid)
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Measurement(detail) if detail.contains("DFFRP/QN")),
+        "{err}"
+    );
 }
 
 #[test]

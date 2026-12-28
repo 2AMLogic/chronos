@@ -38,7 +38,10 @@ const ASSERTION_CROSSINGS: [(&str, &str); 3] = [
 /// sequential batch, the backend checks that every declared `clear` and
 /// `preset` names its own input pin, and that each requested asynchronous
 /// control is one of them, with the declared polarity for a capture or
-/// assertion. Otherwise it returns [`Error::Invalid`].
+/// assertion. Clock, data, observed output and controls must have distinct
+/// terminals of the appropriate direction. When clear and preset are both
+/// asserted, a resting request must specify the forced value of the first
+/// state variable. Invalid requests return [`Error::Invalid`] before simulation.
 pub struct Ngspice<'a> {
     /// Model and subcircuit definitions, without a title, analyses or `.end`.
     pub source: &'a str,
@@ -759,6 +762,38 @@ impl<'a> Controls<'a> {
         })
     }
 
+    fn check_terminals(&self, clock: &str, data: &str, output: Option<&str>) -> Result<(), Error> {
+        let cell = self.cell;
+        if clock == data {
+            return Err(Error::Invalid(format!(
+                "{}: clock and data share pin {clock}",
+                cell.name
+            )));
+        }
+        let inputs = [
+            ("clock", clock, Direction::Input),
+            ("data", data, Direction::Input),
+        ];
+        for (role, name, direction) in inputs
+            .into_iter()
+            .chain(output.map(|pin| ("output", pin, Direction::Output)))
+        {
+            if self.pins.iter().any(|&(pin, _)| pin == name) {
+                return Err(Error::Invalid(format!(
+                    "{}: {role} shares asynchronous pin {name}",
+                    cell.name
+                )));
+            }
+            if cell.pin(name).is_none_or(|pin| pin.direction != direction) {
+                return Err(Error::Invalid(format!(
+                    "{}: {role} pin {name} must have direction {direction:?}",
+                    cell.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn index(&self, name: &str) -> Result<usize, Error> {
         self.pins
             .iter()
@@ -783,6 +818,7 @@ impl<'a> Controls<'a> {
     }
 
     fn assertion_index(&self, a: &Assertion<'_>) -> Result<usize, Error> {
+        self.check_terminals(a.clock, a.data, Some(a.output))?;
         let primary = self.active_index((a.pin, a.active_high))?;
         if let Some(second) = a.asserted {
             if second.0 == a.pin {
@@ -801,6 +837,7 @@ impl<'a> Controls<'a> {
     }
 
     fn check_rest(&self, r: &Rest<'_>) -> Result<(), Error> {
+        self.check_terminals(r.clock, r.data, None)?;
         for (i, &(name, _)) in r.resets.iter().enumerate() {
             self.index(name)?;
             if r.resets[..i].iter().any(|&(pin, _)| pin == name) {
@@ -929,6 +966,7 @@ impl Simulator for Ngspice<'_> {
         let requests: Vec<_> = captures
             .iter()
             .map(|c| {
+                controls.check_terminals(c.clock, c.data, Some(c.output))?;
                 let index = c
                     .reset
                     .map(|reset| controls.active_index(reset.pin()))
@@ -1064,20 +1102,22 @@ impl Simulator for Ngspice<'_> {
         // bit, or, with every asynchronous pin asserted, the level the
         // group states for both together.
         let controls = Controls::new(cell)?;
-        for r in states {
-            controls.check_rest(r)?;
-        }
-        let levels = |r: &Rest<'_>| {
-            let both =
-                resets.both.is_some() && controls.pins.iter().all(|pin| r.resets.contains(pin));
-            outputs
-                .iter()
-                .map(|output| match output.both_high {
-                    Some(high) if both => high,
-                    _ => r.state_high != output.inverting,
-                })
-                .collect::<Vec<_>>()
-        };
+        let requests: Vec<_> = states
+            .iter()
+            .map(|r| {
+                controls.check_rest(r)?;
+                let both = resets
+                    .both
+                    .filter(|_| controls.pins.iter().all(|pin| r.resets.contains(pin)));
+                if let Some((forced, _)) = both.filter(|&(first, _)| first != r.state_high) {
+                    return Err(Error::Invalid(format!(
+                        "{}: asserted clear and preset force {} to {forced}, requested {}",
+                        cell.name, ff.variable1, r.state_high
+                    )));
+                }
+                Ok((r, both.is_some()))
+            })
+            .collect::<Result<_, Error>>()?;
         let prefix = self.testbench_prefix(self.resting_body(cell, corner, first, "probe_")?)?;
         // A delayed internal clock can still be open when D changes. On a
         // failed measurement, allow one extra rest interval between ramps
@@ -1086,13 +1126,18 @@ impl Simulator for Ngspice<'_> {
             settle_ps: self.settle_ps + self.rest_ps,
             ..*self
         };
-        states
-            .iter()
-            .map(|r| {
+        requests
+            .into_iter()
+            .map(|(r, both_asserted)| {
                 let expected: Vec<_> = outputs
                     .iter()
-                    .zip(levels(r))
-                    .map(|(output, high)| (output.pin, high))
+                    .map(|output| {
+                        let high = match output.both_high {
+                            Some(high) if both_asserted => high,
+                            _ => r.state_high != output.inverting,
+                        };
+                        (output.pin, high)
+                    })
                     .collect();
                 let measure = |backend: &Self| {
                     let mut deck = backend.resting_body(cell, corner, r, &prefix)?;
