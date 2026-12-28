@@ -249,7 +249,6 @@ fn the_merged_view_of_async_reset_agrees_with_three_opensta_reports() -> R<()> {
         // merged slack is the least the captures state, and the corner that
         // gives it is the winner wherever the captures tell the corners
         // apart.
-        let mut distinguished = 0;
         for row in &report.rows {
             // The oracle names a register by its instance, where a row
             // names the pin: ff1 for ff1/D and for ff1/RN.
@@ -307,24 +306,23 @@ fn the_merged_view_of_async_reset_agrees_with_three_opensta_reports() -> R<()> {
                 least,
                 row.slack_ps
             );
-            if slacks
-                .iter()
-                .filter(|slack| **slack - least <= TOLERANCE)
-                .count()
-                == 1
-            {
-                distinguished += 1;
-                assert_eq!(
-                    CAPTURES[index], row.corner,
-                    "{} {}",
-                    row.endpoint, row.check
-                );
-            }
+            assert_eq!(
+                slacks
+                    .iter()
+                    .filter(|slack| **slack - least <= TOLERANCE)
+                    .count(),
+                1,
+                "ambiguous oracle winner for {} {} {}",
+                row.endpoint,
+                row.check,
+                row.analysis
+            );
+            assert_eq!(
+                CAPTURES[index], row.corner,
+                "{} {}",
+                row.endpoint, row.check
+            );
         }
-        assert!(
-            distinguished >= 6,
-            "{distinguished} rows tell the corners apart"
-        );
 
         // Setup and hold at ff1/D fail most at different corners.
         let winner = |check: CheckKind| {

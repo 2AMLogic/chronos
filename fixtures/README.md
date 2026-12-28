@@ -52,10 +52,10 @@ derived corners of `rc_pipeline`, the one fixture with a SPEF file. A test
 derives each file again and checks the committed text, so the two cannot
 drift apart.
 
-The corners share the pins and the arcs of their cells, so they give one
-timing graph, built and levelized once from the `typical` library and given
-to the others by `chronos::graph::rebind`; a library that disagreed on a pin
-or an arc would be refused by name. Each corner is analyzed exactly as
+The graph is built and levelized once from the `typical` library.
+`chronos::graph::CornerGraph::rebind` checks each subsequent library's pins
+and arcs and switches the graph to its timing tables in place.
+Each corner is analyzed exactly as
 `chronos::sta::analyze_with_options` analyzes it, and the merged view states,
 for every endpoint, kind of check and analysis, the least slack over the
 corners and the corner that gives it. Setup, hold, recovery and removal

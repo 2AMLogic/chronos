@@ -445,10 +445,28 @@ pub fn check_spef(corner: &FixtureCorner, fixture: &Fixture) -> Result<(), Strin
 /// The first line at which two texts differ, by content, ignoring the
 /// trailing newline of a file.
 fn compare_lines(a: &str, b: &str) -> Result<(), usize> {
-    for (index, (x, y)) in a.lines().zip(b.lines()).enumerate() {
-        if x != y {
-            return Err(index + 1);
+    let mut left = a.lines();
+    let mut right = b.lines();
+    let mut line = 1;
+    loop {
+        match (left.next(), right.next()) {
+            (Some(x), Some(y)) if x == y => line += 1,
+            (None, None) => return Ok(()),
+            _ => return Err(line),
         }
     }
-    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compare_lines;
+
+    #[test]
+    fn fixture_comparison_reports_the_first_missing_or_different_line() {
+        assert_eq!(compare_lines("one\ntwo\n", "one\n"), Err(2));
+        assert_eq!(compare_lines("one\n", "one\ntwo\n"), Err(2));
+        assert_eq!(compare_lines("", "\n"), Err(1));
+        assert_eq!(compare_lines("one", "two"), Err(1));
+        assert_eq!(compare_lines("one\n", "one"), Ok(()));
+    }
 }

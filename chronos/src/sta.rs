@@ -468,10 +468,10 @@
 //! several corners, each with a Liberty library of its own and, optionally,
 //! a SPEF file and analysis options ([`Corner`]). The module is linked
 //! against each library; the timing graph is built and levelized once, from
-//! the first corner, and every other corner takes its topology through
-//! [`rebind`](crate::graph::rebind), which refuses a library whose cells
-//! disagree with the first on their pins, their delay arcs, their checks or
-//! their `latch` groups by the corner and the cell ([`CornerError`]). The
+//! the first corner. [`CornerGraph::rebind`](crate::graph::CornerGraph::rebind)
+//! updates the arc references in place for each subsequent library. A
+//! difference in pins, delay arcs, checks or `latch` groups produces a
+//! [`CornerError`] naming the corner and the cell. The
 //! tables and the capacitances may differ, since they are what a corner
 //! changes. [`AnalysisOptions::clear_preset_arcs`] must be the same at every
 //! corner, as it changes the graph.
@@ -4689,7 +4689,6 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
 
     /// The least slack at an output, including the external delay when
     /// present. Without an output constraint only a matched bound can time it.
-    #[allow(clippy::too_many_arguments)]
     fn output_path(
         &self,
         endpoint: &Endpoint<'_>,
@@ -4722,15 +4721,18 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let Some((data, times)) = worst else {
             return Ok(None);
         };
-        checks.push(CheckSlack {
-            endpoint: endpoint.pin.clone(),
-            check: CheckKind::Output,
-            analysis,
-            slack: analysis.slack(times.arrival, times.required),
-        });
         let clock = output.map(|(constraint, _)| constraint.clock.as_str());
         let borrows = self.crossed_borrows(analysis, &data)?;
-        Ok(self.assemble(endpoint, analysis, clock, data, Vec::new(), times, borrows))
+        let path = self.assemble(endpoint, analysis, clock, data, Vec::new(), times, borrows);
+        if let Some(path) = &path {
+            checks.push(CheckSlack {
+                endpoint: path.endpoint.clone(),
+                check: CheckKind::Output,
+                analysis,
+                slack: path.slack,
+            });
+        }
+        Ok(path)
     }
 
     /// The arrival and the required time of every timed path to the output

@@ -44,18 +44,18 @@
 //! and its order — comes from the netlist and from what the cells state of
 //! their pins and their timing groups, never from a table or a
 //! capacitance. So one netlist linked against the libraries of several
-//! corners gives the same graph at each, and [`rebind`] gives the graph of
-//! the second library from the one built for the first without building or
-//! levelizing it again, after checking that the cells agree.
+//! corners can reuse a single [`CornerGraph`]. [`CornerGraph::rebind`] checks
+//! the cells for compatibility and replaces the Liberty arc references in place.
 //!
 //! Nothing here panics on input. A netlist that cannot give a graph is a
 //! [`GraphError`], and a library that cannot give the graph of another is a
 //! [`TopologyError`].
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::ptr;
 
-use crate::liberty::{Direction, Expr, Pin, TimingArc, TimingSense, TimingType};
+use crate::liberty::{Cell, Direction, Expr, Pin, TimingArc, TimingSense, TimingType};
 use crate::netlist::{NetId, Netlist, Terminal};
 use crate::sta::Transition;
 
@@ -609,7 +609,10 @@ impl<'net, 'lib> Builder<'net, 'lib> {
     }
 
     fn run(mut self) -> Result<TimingGraph<'lib>, GraphError> {
-        self.assemble()?;
+        self.add_vertices();
+        self.add_net_edges();
+        self.add_arcs()?;
+        self.add_latches();
         if let Some(cycle) = self.graph.levelize() {
             let cycle = cycle
                 .into_iter()
@@ -618,17 +621,6 @@ impl<'net, 'lib> Builder<'net, 'lib> {
             return Err(GraphError::Loop { cycle });
         }
         Ok(self.graph)
-    }
-
-    /// The vertices, the net edges, the arcs and the latches of the graph,
-    /// before any level is given: what does not depend on the order of the
-    /// vertices.
-    fn assemble(&mut self) -> Result<(), GraphError> {
-        self.add_vertices();
-        self.add_net_edges();
-        self.add_arcs()?;
-        self.add_latches();
-        Ok(())
     }
 
     fn add_vertices(&mut self) {
@@ -814,34 +806,14 @@ impl<'net, 'lib> Builder<'net, 'lib> {
     }
 }
 
-/// Gives the timing graph of `netlist` with the topology of `reference`, the
-/// graph of the same module linked against another library. The vertices,
-/// the edges, the checks, the levels and the order are those of
-/// `reference`; every delay arc and every check is the one the library of
-/// `netlist` states at the place the library of `reference_netlist` states
-/// it. Nothing is built or levelized again: a caller that times one netlist
-/// at several corners, each with a library of its own, builds the graph
-/// once with [`build_with`] and rebinds it to each library, as
-/// [`analyze_corners`](crate::sta::analyze_corners) does.
-///
-/// The cells the two netlists instantiate must agree on what gives the
-/// graph its shape: on their pins, by name, direction and order; on the
-/// delay arcs and the checks of each pin, by their number, their order,
-/// their related pin, their `timing_sense` and their `timing_type`, read
-/// as `options` reads them; and on their `latch` groups. Their tables and
-/// their capacitances may differ, since those are what a corner changes.
-///
-/// # Errors
-///
-/// Returns a [`TopologyError`] naming the cell at fault when a cell of the
-/// library of `netlist` differs from the one of `reference_netlist`, and a
-/// [`TopologyError::OtherNetlist`] when `netlist` is not the module
-/// `reference` was built from.
+/// One timing graph and its currently linked netlist. Each call to
+/// [`rebind`](Self::rebind) replaces the library data used by the graph,
+/// preserving its vertices, connectivity, levels and order.
 ///
 /// # Examples
 ///
 /// ```
-/// use chronos::graph::{build, rebind, EdgeKind, GraphOptions};
+/// use chronos::graph::{CornerGraph, EdgeKind, GraphOptions};
 /// use chronos::liberty::{parse as parse_library, Library};
 /// use chronos::netlist::{link, parse};
 ///
@@ -865,42 +837,77 @@ impl<'net, 'lib> Builder<'net, 'lib> {
 /// let module = &parse(src)?.modules[0];
 ///
 /// let first = link(module, &typical)?;
-/// let graph = build(&first)?;
-/// let second = link(module, &slow)?;
-/// let rebound = rebind(&first, &graph, &second, &GraphOptions::default())?;
+/// let mut corner = CornerGraph::build(first, GraphOptions::default())?;
+/// corner.rebind(link(module, &slow)?)?;
 ///
-/// // The topology is the one built once: the same vertices in the same order.
-/// assert_eq!(rebound.order, graph.order);
-/// assert_eq!(rebound.edges.len(), graph.edges.len());
 /// // The arc is the one the slow library states.
-/// let EdgeKind::Arc { arc, .. } = &rebound.edges[2].kind else {
+/// let EdgeKind::Arc { arc, .. } = &corner.graph().edges[2].kind else {
 ///     panic!("the last edge is the cell's arc")
 /// };
 /// let slow_arc = &slow.cell("INV").unwrap().pin("ZN").unwrap().timing[0];
 /// assert!(std::ptr::eq(*arc, slow_arc));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub fn rebind<'lib>(
-    reference_netlist: &Netlist<'_>,
-    reference: &TimingGraph<'_>,
-    netlist: &Netlist<'lib>,
-    options: &GraphOptions,
-) -> Result<TimingGraph<'lib>, TopologyError> {
-    if !same_module(reference_netlist, netlist) {
-        return Err(TopologyError::OtherNetlist);
+#[derive(Debug)]
+pub struct CornerGraph<'lib> {
+    netlist: Netlist<'lib>,
+    graph: TimingGraph<'lib>,
+    options: GraphOptions,
+}
+
+impl<'lib> CornerGraph<'lib> {
+    /// Builds and levelizes the graph for the first corner.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`build_with`].
+    pub fn build(netlist: Netlist<'lib>, options: GraphOptions) -> Result<Self, GraphError> {
+        let graph = build_with(&netlist, &options)?;
+        Ok(Self {
+            netlist,
+            graph,
+            options,
+        })
     }
-    check_cells(reference_netlist, netlist, options)?;
-    let mut builder = Builder::new(netlist, *options);
-    builder.assemble().map_err(|_| TopologyError::Shape)?;
-    let mut graph = builder.graph;
-    for (vertex, before) in graph.vertices.iter_mut().zip(&reference.vertices) {
-        vertex.level = before.level;
+
+    /// The netlist with the current corner's cells and pin capacitances.
+    pub fn netlist(&self) -> &Netlist<'lib> {
+        &self.netlist
     }
-    graph.order = reference.order.clone();
-    if !same_topology(reference, &graph) {
-        return Err(TopologyError::Shape);
+
+    /// The shared topology with the current corner's delay and check arcs.
+    pub fn graph(&self) -> &TimingGraph<'lib> {
+        &self.graph
     }
-    Ok(graph)
+
+    /// Binds the graph to the same module linked against another library.
+    /// Each cell must agree on pin names, directions and order, latch groups,
+    /// and the sequence of delay and check arcs read under the build options.
+    /// A matched arc has the same related pin, timing type and sense.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TopologyError::OtherNetlist`] for a different module or
+    /// connection, or a [`TopologyError`] naming the incompatible cell.
+    /// On error the graph still describes the previous corner.
+    pub fn rebind(&mut self, netlist: Netlist<'lib>) -> Result<(), TopologyError> {
+        let bindings = arc_bindings(&self.netlist, &netlist, &self.options)?;
+        // Every graph arc came from a timing group matched above. Only the
+        // library references change, even when an unused group shifts the
+        // index of a matched group in the new pin.
+        for edge in &mut self.graph.edges {
+            if let EdgeKind::Arc { arc, .. } = &mut edge.kind {
+                *arc = bindings[&ptr::from_ref(*arc)];
+            }
+        }
+        for vertex in &mut self.graph.vertices {
+            for check in &mut vertex.checks {
+                check.arc = bindings[&ptr::from_ref(check.arc)];
+            }
+        }
+        self.netlist = netlist;
+        Ok(())
+    }
 }
 
 /// Why a netlist cannot take the topology of a [`TimingGraph`] built from
@@ -910,9 +917,9 @@ pub enum TopologyError {
     /// The netlist is not the module the graph was built from: it has
     /// other nets or other instances.
     OtherNetlist,
-    /// A cell states other pins than the cell of the library the graph was
-    /// built from, by name, by direction or in their order. `pin` is the
-    /// first where the two differ: the one the cell states there, or the
+    /// A pin differs from the currently bound cell in name, direction or
+    /// order. `pin` is the first where the two differ: the one the cell
+    /// states there, or the
     /// one the other library states there when the cell states none.
     Pins {
         /// The name of the cell.
@@ -920,19 +927,17 @@ pub enum TopologyError {
         /// The first pin where the two cells differ.
         pin: String,
     },
-    /// A cell states no delay arc and no check where the library the graph
-    /// was built from states one.
+    /// The cell lacks a delay arc or check present in the bound library.
     MissingArc {
         /// The name of the cell.
         cell: String,
         /// The pin the timing group sits on.
         pin: String,
         /// Where the timing group is among the pin's `timing` groups, from
-        /// zero, in the library the graph was built from.
+        /// zero, in the currently bound library.
         arc: usize,
     },
-    /// A cell states a delay arc or a check where the library the graph was
-    /// built from states none.
+    /// The cell adds a delay arc or check absent from the bound library.
     ExtraArc {
         /// The name of the cell.
         cell: String,
@@ -942,9 +947,8 @@ pub enum TopologyError {
         /// zero, in the library of the cell.
         arc: usize,
     },
-    /// A delay arc or a check differs from the one at its place in the
-    /// library the graph was built from: in its related pin, in its
-    /// `timing_sense` or in its `timing_type`.
+    /// A matched delay arc or check differs in its related pin,
+    /// `timing_sense` or `timing_type`.
     Arc {
         /// The name of the cell.
         cell: String,
@@ -954,15 +958,11 @@ pub enum TopologyError {
         /// zero, in the library of the cell.
         arc: usize,
     },
-    /// The `latch` groups of a cell differ from those the library the graph
-    /// was built from states.
+    /// The `latch` groups differ from those in the bound library.
     Latch {
         /// The name of the cell.
         cell: String,
     },
-    /// The cells agree and yet the graph is another: the netlist gives
-    /// edges or checks the comparison of the cells did not account for.
-    Shape,
 }
 
 impl fmt::Display for TopologyError {
@@ -997,73 +997,85 @@ impl fmt::Display for TopologyError {
                 "the latch groups of cell {cell:?} differ from those the library of the graph \
                  states"
             ),
-            Self::Shape => f.write_str(
-                "the cells agree with the library of the graph, yet the netlist gives another \
-                 timing graph",
-            ),
         }
     }
 }
 
 impl std::error::Error for TopologyError {}
 
-/// Whether the two netlists are the same module linked against two
-/// libraries: the same ports and nets, and the same instances with the same
-/// connections. What the library adds, the direction of a pin and the
-/// driver and the loads of a net, is not looked at: [`check_cells`] is to
-/// say where that differs.
-fn same_module(a: &Netlist<'_>, b: &Netlist<'_>) -> bool {
-    a.module == b.module
-        && a.nets.len() == b.nets.len()
-        && a.nets
-            .iter()
-            .zip(&b.nets)
-            .all(|(x, y)| x.name == y.name && x.port == y.port)
-        && a.instances.len() == b.instances.len()
-        && a.instances.iter().zip(&b.instances).all(|(x, y)| {
-            x.name == y.name
-                && x.pins.len() == y.pins.len()
-                && x.pins
-                    .iter()
-                    .zip(&y.pins)
-                    .all(|(p, q)| p.pin.name == q.pin.name && p.net == q.net)
+/// Each instantiated cell type contributes its arc bindings once, even if
+/// many instances use the same timing table. Addresses identify individual
+/// timing groups, including groups with identical roles and different tables.
+type ArcBindings<'lib> = HashMap<*const TimingArc, &'lib TimingArc>;
+
+fn arc_bindings<'lib>(
+    reference: &Netlist<'_>,
+    netlist: &Netlist<'lib>,
+    options: &GraphOptions,
+) -> Result<ArcBindings<'lib>, TopologyError> {
+    if reference.module != netlist.module || reference.instances.len() != netlist.instances.len() {
+        return Err(TopologyError::OtherNetlist);
+    }
+    let mut bindings = HashMap::new();
+    let mut checked = HashSet::new();
+    for (before, instance) in reference.instances.iter().zip(&netlist.instances) {
+        if before.name != instance.name
+            || before.cell.name != instance.cell.name
+            || before.pins.len() != instance.pins.len()
+            || before
+                .pins
+                .iter()
+                .zip(&instance.pins)
+                .any(|(p, q)| p.pin.name != q.pin.name || p.net != q.net)
+        {
+            return Err(TopologyError::OtherNetlist);
+        }
+        if checked.insert((ptr::from_ref(before.cell), ptr::from_ref(instance.cell))) {
+            match_cell(before.cell, instance.cell, options, &mut bindings)?;
+        }
+    }
+    // Pin directions determine drivers and loads. Check the cells first so
+    // that a direction change is reported at the pin responsible.
+    if reference.nets.len() != netlist.nets.len()
+        || reference.nets.iter().zip(&netlist.nets).any(|(a, b)| {
+            a.name != b.name || a.port != b.port || a.driver != b.driver || a.loads != b.loads
         })
+    {
+        return Err(TopologyError::OtherNetlist);
+    }
+    Ok(bindings)
 }
 
-/// Whether every instantiated cell of `netlist` gives the graph the shape
-/// the cell of `reference` gives it: the checks of [`rebind`].
-fn check_cells(
-    reference: &Netlist<'_>,
-    netlist: &Netlist<'_>,
+fn match_cell<'lib>(
+    before: &Cell,
+    cell: &'lib Cell,
     options: &GraphOptions,
+    bindings: &mut ArcBindings<'lib>,
 ) -> Result<(), TopologyError> {
-    for (before, instance) in reference.instances.iter().zip(&netlist.instances) {
-        let (before, cell) = (&before.cell, &instance.cell);
-        for at in 0..before.pins.len().max(cell.pins.len()) {
-            let differs = match (before.pins.get(at), cell.pins.get(at)) {
-                (Some(a), Some(b)) => a.name != b.name || a.direction != b.direction,
-                _ => true,
-            };
-            if differs {
-                let pin = cell
-                    .pins
-                    .get(at)
-                    .or_else(|| before.pins.get(at))
-                    .map_or_default(|pin| pin.name.clone());
-                return Err(TopologyError::Pins {
-                    cell: cell.name.clone(),
-                    pin,
-                });
-            }
-        }
-        for (a, b) in before.pins.iter().zip(&cell.pins) {
-            check_arcs(a, b, options, &cell.name)?;
-        }
-        if before.latches != cell.latches {
-            return Err(TopologyError::Latch {
+    for at in 0..before.pins.len().max(cell.pins.len()) {
+        let differs = match (before.pins.get(at), cell.pins.get(at)) {
+            (Some(a), Some(b)) => a.name != b.name || a.direction != b.direction,
+            _ => true,
+        };
+        if differs {
+            let pin = cell
+                .pins
+                .get(at)
+                .or_else(|| before.pins.get(at))
+                .map_or_default(|pin| pin.name.clone());
+            return Err(TopologyError::Pins {
                 cell: cell.name.clone(),
+                pin,
             });
         }
+    }
+    for (a, b) in before.pins.iter().zip(&cell.pins) {
+        match_arcs(a, b, options, &cell.name, bindings)?;
+    }
+    if before.latches != cell.latches {
+        return Err(TopologyError::Latch {
+            cell: cell.name.clone(),
+        });
     }
     Ok(())
 }
@@ -1071,17 +1083,20 @@ fn check_cells(
 /// Whether the pin `pin` states the delay arcs and the checks that `before`
 /// states, as `options` reads them, in the same order and with the same
 /// identity.
-fn check_arcs(
+fn match_arcs<'lib>(
     before: &Pin,
-    pin: &Pin,
+    pin: &'lib Pin,
     options: &GraphOptions,
     cell: &str,
+    bindings: &mut ArcBindings<'lib>,
 ) -> Result<(), TopologyError> {
     let mut before_arcs = read_arcs(before, options.clear_preset_arcs);
     let mut arcs = read_arcs(pin, options.clear_preset_arcs);
     loop {
         match (before_arcs.next(), arcs.next()) {
-            (Some((_, a)), Some((_, b))) if same_arc(a, b) => {}
+            (Some((_, a)), Some((_, b))) if same_arc(a, b) => {
+                bindings.insert(ptr::from_ref(a), b);
+            }
             (Some(_), Some((at, _))) => {
                 return Err(TopologyError::Arc {
                     cell: cell.to_owned(),
@@ -1128,45 +1143,11 @@ fn same_arc(a: &TimingArc, b: &TimingArc) -> bool {
         && a.timing_type == b.timing_type
 }
 
-/// Whether two graphs have the same topology: the same vertices with the
-/// same directions, clock pins and latches, the same checks against the same
-/// pins, and the same edges between the same vertices, by what makes them.
-/// The arcs the edges and the checks carry are compared by what they state
-/// of themselves, never by their tables.
-fn same_topology(a: &TimingGraph<'_>, b: &TimingGraph<'_>) -> bool {
-    let same_checks = |a: &[TimingCheck<'_>], b: &[TimingCheck<'_>]| {
-        a.len() == b.len()
-            && a.iter()
-                .zip(b)
-                .all(|(x, y)| x.related == y.related && x.timing_type == y.timing_type)
-    };
-    let same_kind = |a: &EdgeKind<'_>, b: &EdgeKind<'_>| match (a, b) {
-        (EdgeKind::Net(x), EdgeKind::Net(y)) => x == y,
-        (EdgeKind::Arc { sense: x, arc: p }, EdgeKind::Arc { sense: y, arc: q }) => {
-            x == y && p.timing_type == q.timing_type
-        }
-        _ => false,
-    };
-    a.vertices.len() == b.vertices.len()
-        && a.edges.len() == b.edges.len()
-        && a.vertices.iter().zip(&b.vertices).all(|(x, y)| {
-            x.terminal == y.terminal
-                && x.direction == y.direction
-                && x.clock == y.clock
-                && x.latch == y.latch
-                && same_checks(&x.checks, &y.checks)
-        })
-        && a.edges
-            .iter()
-            .zip(&b.edges)
-            .all(|(x, y)| x.from == y.from && x.to == y.to && same_kind(&x.kind, &y.kind))
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        build, build_with, rebind, same_topology, EdgeKind, GraphOptions, Role, TimingType,
-        TopologyError, VertexId,
+        build, build_with, CornerGraph, EdgeKind, GraphOptions, Role, TimingType, TopologyError,
+        VertexId,
     };
     use crate::liberty::{parse as parse_library, Library, Table, TimingSense};
     use crate::netlist::{link, parse, Terminal};
@@ -1310,44 +1291,24 @@ mod tests {
             )
     }
 
-    fn levels(graph: &super::TimingGraph<'_>) -> Vec<usize> {
-        graph.vertices.iter().map(|vertex| vertex.level).collect()
-    }
-
     #[test]
     fn a_rebound_graph_shares_the_topology_and_reads_the_other_library() -> R<()> {
         let first = Library::from_ast(&parse_library(&with_arc("clear", "positive_unate"))?)?;
         let second = Library::from_ast(&parse_library(&scaled(1.25))?)?;
         let module = &parse(NETLIST)?.modules[0];
-        let reference_netlist = link(module, &first)?;
-        let reference = build_with(&reference_netlist, &GraphOptions::default())?;
+        let mut corner = CornerGraph::build(link(module, &first)?, GraphOptions::default())?;
+        let vertices = corner.graph().vertices.as_ptr();
+        let edges = corner.graph().edges.as_ptr();
+        let order = corner.graph().order.as_ptr();
+
         let netlist = link(module, &second)?;
-
-        let graph = rebind(
-            &reference_netlist,
-            &reference,
-            &netlist,
-            &GraphOptions::default(),
-        )?;
-
-        // The levels and the order are the reference's, not levelized again.
-        assert!(same_topology(&reference, &graph));
-        assert_eq!(graph.order, reference.order);
-        assert_eq!(levels(&graph), levels(&reference));
-        // Every arc is the one the second library states at its place.
-        for (edge, before) in graph.edges.iter().zip(&reference.edges) {
-            if let (EdgeKind::Arc { arc, .. }, EdgeKind::Arc { arc: other, .. }) =
-                (&edge.kind, &before.kind)
-            {
-                let pin = netlist.instances[0]
-                    .pins
-                    .iter()
-                    .find(|connection| connection.pin.timing.iter().any(|a| std::ptr::eq(a, *arc)))
-                    .expect("the pin stating the arc");
-                assert!(std::ptr::eq(*arc, &pin.pin.timing[0]));
-                assert!(!std::ptr::eq(*arc, *other));
-            }
-        }
+        let standalone = build(&netlist)?;
+        corner.rebind(netlist)?;
+        let graph = corner.graph();
+        assert_eq!(graph.vertices.as_ptr(), vertices);
+        assert_eq!(graph.edges.as_ptr(), edges);
+        assert_eq!(graph.order.as_ptr(), order);
+        assert_eq!(graph, &standalone);
         let EdgeKind::Arc { arc, .. } = &graph.edges[4].kind else {
             panic!("the last edge is the cell's arc")
         };
@@ -1356,7 +1317,10 @@ mod tests {
         };
         assert_eq!(table.eval(5.0), 25.0);
         // The pin capacitance the analysis reads is the second library's.
-        assert_eq!(netlist.instances[0].pins[1].pin.capacitance, Some(2.5));
+        assert_eq!(
+            corner.netlist().instances[0].pins[1].pin.capacitance,
+            Some(2.5)
+        );
         Ok(())
     }
 
@@ -1364,15 +1328,14 @@ mod tests {
     fn another_netlist_is_refused_before_its_cells() -> R<()> {
         let library = Library::from_ast(&parse_library(&with_arc("clear", "positive_unate"))?)?;
         let reference_netlist = link(&parse(NETLIST)?.modules[0], &library)?;
-        let reference = build(&reference_netlist)?;
-        let options = GraphOptions::default();
+        let mut graph = CornerGraph::build(reference_netlist, GraphOptions::default())?;
         for src in [
             "module top (ck, d, rn, q);\n  input ck, d, rn;\n  output q;\n  DFFRN ff1 (.CK(ck), .D(rn), .RN(d), .Q(q));\nendmodule\n",
             "module other (ck, d, rn, q);\n  input ck, d, rn;\n  output q;\n  DFFRN ff1 (.CK(ck), .D(d), .RN(rn), .Q(q));\nendmodule\n",
         ] {
             let netlist = link(&parse(src)?.modules[0], &library)?;
             assert_eq!(
-                rebind(&reference_netlist, &reference, &netlist, &options),
+                graph.rebind(netlist),
                 Err(TopologyError::OtherNetlist)
             );
         }
@@ -1383,9 +1346,6 @@ mod tests {
     fn a_cell_with_other_pins_is_refused_by_the_first_pin_that_differs() -> R<()> {
         let library = Library::from_ast(&parse_library(&with_arc("clear", "positive_unate"))?)?;
         let module = &parse(NETLIST)?.modules[0];
-        let reference_netlist = link(module, &library)?;
-        let reference = build(&reference_netlist)?;
-        let options = GraphOptions::default();
         let src = with_arc("clear", "positive_unate");
         // An extra pin, a pin with another direction, and the pins in
         // another order.
@@ -1409,10 +1369,11 @@ mod tests {
                 "RN",
             ),
         ] {
+            let mut graph = CornerGraph::build(link(module, &library)?, GraphOptions::default())?;
             let other = Library::from_ast(&parse_library(&src)?)?;
             let netlist = link(module, &other)?;
             assert_eq!(
-                rebind(&reference_netlist, &reference, &netlist, &options),
+                graph.rebind(netlist),
                 Err(TopologyError::Pins {
                     cell: "DFFRN".to_owned(),
                     pin: pin.to_owned(),
@@ -1433,10 +1394,7 @@ mod tests {
         let src = with_arc("clear", "positive_unate");
         let library = Library::from_ast(&parse_library(&src)?)?;
         let module = &parse(NETLIST)?.modules[0];
-        let reference_netlist = link(module, &library)?;
         let options = GraphOptions::default();
-        let reference = build_with(&reference_netlist, &options)?;
-        let q = |kind: fn(usize) -> TopologyError, at: usize| kind(at);
         let missing_arc = |arc: usize| TopologyError::MissingArc {
             cell: "DFFRN".to_owned(),
             pin: "Q".to_owned(),
@@ -1455,12 +1413,12 @@ mod tests {
         let extra = "        timing () {\n          related_pin : \"D\"; timing_sense : negative_unate;\n          cell_rise (t) { values ( \"20.0, 35.0\" ); }\n          cell_fall (t) { values ( \"20.0, 35.0\" ); }\n          rise_transition (t) { values ( \"10.0, 20.0\" ); }\n          fall_transition (t) { values ( \"10.0, 20.0\" ); }\n        }\n";
         for (src, expected) in [
             // No clear arc at all.
-            (src.replace(&clear_group(), ""), q(missing_arc, 0)),
+            (src.replace(&clear_group(), ""), missing_arc(0)),
             // A combinational arc after it, at the place the first library
             // states none.
             (
                 src.replace(&clear_group(), &format!("{}{extra}", clear_group())),
-                q(extra_arc, 1),
+                extra_arc(1),
             ),
             // Another sense, another type, another related pin.
             (
@@ -1468,27 +1426,27 @@ mod tests {
                     "positive_unate; timing_type : clear",
                     "negative_unate; timing_type : clear",
                 ),
-                q(other_arc, 0),
+                other_arc(0),
             ),
             (
                 src.replace("timing_type : clear", "timing_type : preset"),
-                q(other_arc, 0),
+                other_arc(0),
             ),
             (
                 src.replace(
                     "related_pin : \"RN\"; timing_sense",
                     "related_pin : \"D\"; timing_sense",
                 ),
-                q(other_arc, 0),
+                other_arc(0),
             ),
         ] {
+            let mut graph = CornerGraph::build(link(module, &library)?, options)?;
             let other = Library::from_ast(&parse_library(&src)?)?;
             let netlist = link(module, &other)?;
-            assert_eq!(
-                rebind(&reference_netlist, &reference, &netlist, &options),
-                Err(expected.clone()),
-                "{src}"
-            );
+            assert_eq!(graph.rebind(netlist), Err(expected), "{src}");
+            // A rejected binding leaves the graph usable at the previous corner.
+            assert_eq!(graph.graph(), &build(graph.netlist())?);
+            graph.rebind(link(module, &library)?)?;
         }
         Ok(())
     }
@@ -1506,30 +1464,24 @@ mod tests {
         )?)?;
         let netlist = link(module, &other)?;
         let options = GraphOptions::default();
-        let reference = build_with(&reference_netlist, &options)?;
-        let graph = rebind(&reference_netlist, &reference, &netlist, &options)?;
-        assert!(same_topology(&reference, &graph));
+        let mut graph = CornerGraph::build(reference_netlist, options)?;
+        graph.rebind(netlist)?;
+        let EdgeKind::Arc { arc, .. } = &graph.graph().edges[4].kind else {
+            panic!("expected the clear arc")
+        };
+        assert!(std::ptr::eq(
+            *arc,
+            &other.cell("DFFRN").unwrap().pin("Q").unwrap().timing[1]
+        ));
 
-        // Left out by the options, the clear arc is not read either: a
-        // library without it gives the same topology.
+        // A disabled clear arc can be absent altogether from the next library.
         let off = GraphOptions {
             clear_preset_arcs: false,
         };
-        let reference = build_with(&reference_netlist, &off)?;
+        let mut graph = CornerGraph::build(link(module, &library)?, off)?;
         let bare = Library::from_ast(&parse_library(&src.replace(&clear_group(), ""))?)?;
-        let netlist = link(module, &bare)?;
-        let graph = rebind(&reference_netlist, &reference, &netlist, &off)?;
-        assert_eq!(graph.edges.len(), 4);
-        assert!(same_topology(&reference, &graph));
-
-        // The options must be those the reference was built with: under
-        // the default ones the reference has the arc's edge, which the
-        // graph made under `off` lacks.
-        let reference = build_with(&reference_netlist, &GraphOptions::default())?;
-        assert_eq!(
-            rebind(&reference_netlist, &reference, &netlist, &off),
-            Err(TopologyError::Shape)
-        );
+        graph.rebind(link(module, &bare)?)?;
+        assert_eq!(graph.graph().edges.len(), 4);
         Ok(())
     }
 
@@ -1550,24 +1502,23 @@ mod tests {
         let library = Library::from_ast(&parse_library(&latch_library(one))?)?;
         let module = &parse(LATCH_NETLIST)?.modules[0];
         let reference_netlist = link(module, &library)?;
-        let options = GraphOptions::default();
-        let reference = build(&reference_netlist)?;
-        assert!(reference
+        let mut graph = CornerGraph::build(reference_netlist, GraphOptions::default())?;
+        assert!(graph
+            .graph()
             .vertices
             .iter()
             .any(|vertex| vertex.latch.is_some()));
 
-        // The same latch in another library gives the same topology.
         let netlist = link(module, &library)?;
-        let graph = rebind(&reference_netlist, &reference, &netlist, &options)?;
-        assert!(same_topology(&reference, &graph));
+        graph.rebind(netlist)?;
+        assert_eq!(graph.graph(), &build(graph.netlist())?);
 
         // Two `latch` groups are none the graph reads: the data-to-output
         // arc is a combinational arc, and the latch pins differ.
         let two = Library::from_ast(&parse_library(&latch_library(&format!("{one}{one}")))?)?;
         let netlist = link(module, &two)?;
         assert_eq!(
-            rebind(&reference_netlist, &reference, &netlist, &options),
+            graph.rebind(netlist),
             Err(TopologyError::Latch {
                 cell: "DLATCH".to_owned()
             })

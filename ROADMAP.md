@@ -67,10 +67,9 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    reset fed from the register's own output is a loop.
    The analysis runs at several corners over one timing topology
    (#196): `chronos::sta::analyze_corners` links the netlist against each
-   corner's library, builds and levelizes the graph once and gives its
-   topology to the other corners (`chronos::graph::rebind`), refusing a
-   library whose cells disagree on a pin or an arc by the corner and the
-   cell; each corner's result is that of a standalone run, and a merged view
+   corner's library. It builds and levelizes the graph once, then rebinds
+   its arcs in place at each corner. A pin or arc mismatch identifies the
+   corner and the cell. Each corner's result is that of a standalone run, and a merged view
    states the least slack and the winning corner per endpoint, kind of check
    and analysis, setup, hold, recovery and removal apart. Every fixture is
    timed at three corners, two of them derived from the shared files by

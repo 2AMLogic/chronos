@@ -6,7 +6,7 @@
 //! of another RC extraction and the options of its analysis
 //! ([`Corner`]). The timing graph is built and levelized once, from the
 //! library of the first corner, and shared with every other corner through
-//! [`rebind`](crate::graph::rebind): the cells of each library must agree
+//! [`CornerGraph::rebind`]: the cells of each library must agree
 //! with the first on the pins and the arcs that give the graph its shape,
 //! and may differ in every table and every capacitance, which is what a
 //! corner changes. A library that disagrees is a [`CornerError::Topology`]
@@ -32,9 +32,9 @@ use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::graph::{build_with, rebind, GraphError, GraphOptions, TimingGraph, TopologyError};
+use crate::graph::{CornerGraph, GraphError, GraphOptions, TopologyError};
 use crate::liberty::Library;
-use crate::netlist::{link, LinkError, Module, Netlist};
+use crate::netlist::{link, LinkError, Module};
 use crate::spef::Spef;
 
 use super::{
@@ -80,8 +80,8 @@ impl<'lib> Corner<'lib> {
 /// The module is linked against the library of every corner, since a linked
 /// netlist borrows the cells of the library it is linked against; the
 /// timing graph is made once, from the first corner, and every other corner
-/// takes its topology ([`rebind`](crate::graph::rebind)) after its cells
-/// have been checked against the first corner's. Each corner is analyzed
+/// takes its topology ([`CornerGraph::rebind`]) after its cells
+/// have been checked against the preceding corner's. Each corner is analyzed
 /// with its parasitics and its options as
 /// [`analyze_with_options`](super::analyze_with_options) would, so a
 /// corner's [`TimingResult`] is that of a standalone run. The constraints
@@ -240,47 +240,43 @@ pub fn analyze_corners<'lib>(
         });
     }
 
-    let netlists = corners
-        .iter()
-        .map(|corner| {
-            link(module, corner.library).map_err(|error| CornerError::Link {
+    let link_corner = |corner: &Corner<'lib>| {
+        link(module, corner.library).map_err(|error| CornerError::Link {
+            corner: corner.name.clone(),
+            error: Box::new(error),
+        })
+    };
+    let mut bound = CornerGraph::build(link_corner(first)?, graph_options)?;
+    let analyze =
+        |bound: &CornerGraph<'lib>, corner: &Corner<'lib>| -> Result<CornerResult, CornerError> {
+            let (result, checks) = analyze_with_checks(
+                bound.netlist(),
+                bound.graph(),
+                constraints,
+                corner.spef,
+                &corner.options,
+            )
+            .map_err(|error| CornerError::Analysis {
                 corner: corner.name.clone(),
                 error: Box::new(error),
+            })?;
+            Ok(CornerResult {
+                name: corner.name.clone(),
+                result,
+                checks,
             })
-        })
-        .collect::<Result<Vec<Netlist<'lib>>, _>>()?;
-    let reference = build_with(&netlists[0], &graph_options).map_err(CornerError::Graph)?;
-    let rebound = netlists[1..]
-        .iter()
-        .zip(others)
-        .map(|(netlist, corner)| {
-            rebind(&netlists[0], &reference, netlist, &graph_options).map_err(|error| {
-                CornerError::Topology {
-                    corner: corner.name.clone(),
-                    error,
-                }
-            })
-        })
-        .collect::<Result<Vec<TimingGraph<'lib>>, _>>()?;
-    let graphs = [reference].into_iter().chain(rebound);
-
-    let results = netlists
-        .iter()
-        .zip(graphs)
-        .zip(corners)
-        .map(|((netlist, graph), corner)| {
-            analyze_with_checks(netlist, &graph, constraints, corner.spef, &corner.options)
-                .map(|(result, checks)| CornerResult {
-                    name: corner.name.clone(),
-                    result,
-                    checks,
-                })
-                .map_err(|error| CornerError::Analysis {
-                    corner: corner.name.clone(),
-                    error: Box::new(error),
-                })
-        })
-        .collect::<Result<Vec<CornerResult>, _>>()?;
+        };
+    let mut results = Vec::with_capacity(corners.len());
+    results.push(analyze(&bound, first)?);
+    for corner in others {
+        bound
+            .rebind(link_corner(corner)?)
+            .map_err(|error| CornerError::Topology {
+                corner: corner.name.clone(),
+                error,
+            })?;
+        results.push(analyze(&bound, corner)?);
+    }
     Ok(MultiCornerResult {
         merged: MergedView::over(&results),
         corners: results,
@@ -412,7 +408,7 @@ pub enum CornerError {
         /// What the link refused.
         error: Box<LinkError>,
     },
-    /// The first corner has no timing graph: [`build_with`] refused it.
+    /// The first corner has no timing graph: [`CornerGraph::build`] refused it.
     Graph(GraphError),
     /// The cells of the corner's library do not give the timing graph of
     /// the first corner's.
