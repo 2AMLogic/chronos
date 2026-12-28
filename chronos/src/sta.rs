@@ -2474,6 +2474,25 @@ impl Arrivals {
             .filter_map(move |(_, slots)| slots[edge.index()])
     }
 
+    /// The clock that opens a latch in the data sweep, with its arrival.
+    fn opening_clock(&self, opens: Transition, analysis: Analysis) -> Option<(usize, Arrival)> {
+        let opening = worst_arrival(
+            self.on_edge(opens).filter(|at| at.tag.is_clock_network()),
+            analysis,
+        )?;
+        Some((opening.tag.clock()?.0, opening))
+    }
+
+    /// Arrival of a particular clock at this pin, retaining its identity
+    /// when looking up its opposite edge or switching sweeps for a check.
+    fn clock_from(&self, launch: usize, edge: Transition, analysis: Analysis) -> Option<Arrival> {
+        worst_arrival(
+            self.on_edge(edge)
+                .filter(|at| at.tag.clock().is_some_and(|(id, _)| id == launch)),
+            analysis,
+        )
+    }
+
     /// The worst arrival of the edge over all states.
     fn worst(&self, analysis: Analysis, edge: Transition) -> Option<Arrival> {
         worst_arrival(self.on_edge(edge), analysis)
@@ -2509,6 +2528,21 @@ fn worst_arrival(arrivals: impl Iterator<Item = Arrival>, analysis: Analysis) ->
     })
 }
 
+/// The open interval and margin of a latch in the setup capture sweep.
+#[derive(Debug, Clone, Copy)]
+struct LatchWindow {
+    width: f64,
+    uncertainty: f64,
+}
+
+impl LatchWindow {
+    /// Borrowed time and its limit on the cycle of this setup capture.
+    fn borrow(self, arrival: f64, capture: f64, setup: f64) -> (f64, f64) {
+        let borrowed = (arrival - (capture - self.width)).max(0.0);
+        (borrowed, self.width - setup - self.uncertainty)
+    }
+}
+
 /// An endpoint: an output port that is checked, or a pin with checks.
 struct Endpoint<'a> {
     /// The port, or `instance/pin`.
@@ -2528,16 +2562,15 @@ enum End<'a> {
 /// A capture clock edge a check on a pin is made against: the check, the
 /// edge of the clock, the arrival of the clock at the related pin with its
 /// clock and source edge, and the transition the check's tables read. Where
-/// the pin is the data pin of a latch and the check is made against its
-/// closing edge, `opening` is the arrival of the opening edge before it,
-/// under the same analysis. Only a delay bound times the check where no
+/// this is a latch setup check, `window` gives the open time and margin
+/// for the same capture. Only a delay bound times the check where no
 /// clock reaches the pin.
 #[derive(Debug, Clone, Copy)]
 struct CaptureEdge<'a, 'lib> {
     check: &'a TimingCheck<'lib>,
     clock_edge: Transition,
     clock: Option<(Arrival, Launch<'a>, Transition)>,
-    opening: Option<(Arrival, Launch<'a>)>,
+    window: Option<LatchWindow>,
     slew: f64,
 }
 
@@ -2567,8 +2600,6 @@ struct Crossing {
     /// The time of the opening edge in the clock's waveform: the phase of
     /// the path beyond the latch.
     phase: f64,
-    /// The arrival of the closing edge at the enable.
-    closing: Arrival,
 }
 
 /// When a path arrives at its endpoint and when it is required there, with
@@ -4084,23 +4115,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             return Ok(None);
         };
         let at_enable = &arrivals[latch.enable.0];
-        let Some(opening) = worst_arrival(
-            at_enable
-                .on_edge(latch.opens)
-                .filter(|arrival| arrival.tag.is_clock_network()),
-            analysis,
-        ) else {
+        let Some((launch, opening)) = at_enable.opening_clock(latch.opens, analysis) else {
             return Ok(None);
         };
-        let Some((launch, _)) = opening.tag.clock() else {
-            return Ok(None);
-        };
-        let Some(closing) = worst_arrival(
-            at_enable
-                .on_edge(latch.opens.opposite())
-                .filter(|arrival| arrival.tag.clock().is_some_and(|(at, _)| at == launch)),
-            analysis,
-        ) else {
+        let Some(closing) = at_enable.clock_from(launch, latch.opens.opposite(), analysis) else {
             return Ok(None);
         };
         let period = self.launches[launch].clock.period;
@@ -4119,28 +4137,28 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             waited: launch_at + delay - source.time,
             rebase,
             phase: self.phase(opening.tag).unwrap_or_default(),
-            closing,
         }))
     }
 
-    /// What the data arriving at the data pin of a latch at `arrival` borrows
-    /// from it under `Max`, and the latch's open time in ps: the time the
-    /// data came after the opening edge before the closing edge `capture`,
-    /// the one a setup check captures on, and the time from that opening
-    /// edge to this closing one. The data borrows nothing where it arrived
-    /// before the opening edge and waited for it, and more than the latch
-    /// can lend where it arrived after the closing edge: the setup check
-    /// there fails.
-    fn borrow(
+    /// The opening edge paired with this setup capture must belong to the
+    /// same clock, under the same (early) sweep as its closing edge.
+    fn latch_window(
         &self,
-        arrival: f64,
-        capture: f64,
-        opening: &Arrival,
-        closing: &Arrival,
-    ) -> (f64, f64) {
-        let period = self.period_of(closing.tag);
-        let width = (closing.time - opening.time).rem_euclid(period);
-        ((arrival - (capture - width)).max(0.0), width)
+        latch: LatchPins,
+        launch: usize,
+        closing: Arrival,
+    ) -> Option<LatchWindow> {
+        let capture = Analysis::Min;
+        let opening = self.arrivals[capture.index()][latch.enable.0].clock_from(
+            launch,
+            latch.opens,
+            capture,
+        )?;
+        let clock = self.launches[launch];
+        Some(LatchWindow {
+            width: (closing.time - opening.time).rem_euclid(clock.clock.period),
+            uncertainty: clock.uncertainty.setup,
+        })
     }
 
     /// The closing edge a setup check at a latch captures on, in the frame of
@@ -4153,42 +4171,15 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         closing.time + if later { 0.0 } else { period }
     }
 
-    /// The arrival of the `edge` of the clock at the enable of `latch`
-    /// under `analysis`, from the clock whose waveform `launch_of` carries.
-    fn latch_clock(
-        &self,
-        latch: LatchPins,
-        edge: Transition,
-        launch_of: ArrivalTag,
-        analysis: Analysis,
-    ) -> Result<Arrival, StaError> {
-        let launch = launch_of.clock().map(|(launch, _)| launch);
-        worst_arrival(
-            self.arrivals[analysis.index()][latch.enable.0]
-                .on_edge(edge)
-                .filter(|arrival| arrival.tag.is_clock_network())
-                .filter(|arrival| arrival.tag.clock().map(|(at, _)| at) == launch),
-            analysis,
-        )
-        .ok_or_else(|| StaError::NoCaptureClock {
-            pin: self
-                .netlist
-                .report_name(self.graph.vertices[latch.data.0].terminal),
-            clock_pin: self
-                .netlist
-                .report_name(self.graph.vertices[latch.enable.0].terminal),
-        })
-    }
-
     fn period_of(&self, tag: ArrivalTag) -> f64 {
         tag.clock()
             .map_or(0.0, |(launch, _)| self.launches[launch].clock.period)
     }
 
     /// What the path `data` borrows from each latch it goes through, in the
-    /// order a signal travels them, under `analysis`: the crossing the sweep
-    /// made at each, and for its limit the setup time the cell states at the
-    /// data pin, zero where it states none against the closing edge.
+    /// order a signal travels them. The data sweep selects the clock that
+    /// opened each latch. Its setup capture in the opposite sweep limits
+    /// the time the latch can lend, just as at a latch endpoint.
     fn crossed_borrows(
         &self,
         analysis: Analysis,
@@ -4198,7 +4189,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         if analysis != Analysis::Max {
             return Ok(borrows);
         }
-        for &(v, to, arrival) in data {
+        for &(v, _, arrival) in data {
             let Some(via) = arrival.via else {
                 continue;
             };
@@ -4213,64 +4204,61 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             else {
                 continue;
             };
-            let Some(crossing) = self.latch_crossing(
-                via.edge,
-                &source,
-                to,
-                analysis,
-                &self.arrivals[analysis.index()],
-            )?
+            let enable = latch.enable.0;
+            let Some((launch, _)) =
+                self.arrivals[analysis.index()][enable].opening_clock(latch.opens, analysis)
             else {
                 continue;
             };
-            let opening = self.latch_clock(latch, latch.opens, crossing.closing.tag, analysis)?;
-            let (borrowed, width) = self.borrow(
-                source.time,
-                self.latch_capture(&crossing.closing, self.phase(source.tag)),
-                &opening,
-                &crossing.closing,
-            );
-            let margin = crossing
-                .closing
-                .tag
-                .clock()
-                .map_or(0.0, |(launch, _)| self.launches[launch].uncertainty.setup);
-            let setup =
-                self.setup_time(latch.data, via.from, &crossing.closing, &source, analysis)?;
+            let capture = analysis.opposite();
+            let Some(closing) = self.arrivals[capture.index()][enable].clock_from(
+                launch,
+                latch.opens.opposite(),
+                capture,
+            ) else {
+                continue;
+            };
+            let Some(window) = self.latch_window(latch, launch, closing) else {
+                continue;
+            };
+            let setup = self.setup_time(latch, via.from, &closing, &source)?;
+            let capture_time = self.latch_capture(&closing, self.phase(source.tag));
+            let (borrowed, limit) = window.borrow(source.time, capture_time, setup);
             borrows.push(LatchBorrow {
                 pin: self
                     .netlist
                     .report_name(self.graph.vertices[latch.data.0].terminal),
                 borrowed,
-                limit: width - setup - margin,
+                limit,
             });
         }
         Ok(borrows)
     }
 
-    /// The setup time the cell states at the data pin `data` of a latch
+    /// The setup time the cell states at the data pin of `latch`
     /// against the closing edge of its enable, for the data edge `edge` and
     /// the slews of the data and of the closing edge; zero where the cell
     /// states no such check.
     fn setup_time(
         &self,
-        data: VertexId,
+        latch: LatchPins,
         edge: Transition,
         closing: &Arrival,
         source: &Arrival,
-        analysis: Analysis,
     ) -> Result<f64, StaError> {
-        let Some(latch) = self.graph.vertices[data.0].latch else {
-            return Ok(0.0);
-        };
-        let Some(check) = self.graph.vertices[data.0].checks.iter().find(|check| {
-            timed_under(check.timing_type, analysis)
-                && clock_edge_of(check.timing_type) == latch.opens.opposite()
-        }) else {
+        let Some(check) = self.graph.vertices[latch.data.0]
+            .checks
+            .iter()
+            .find(|check| {
+                check.related == latch.enable
+                    && timed_under(check.timing_type, Analysis::Max)
+                    && clock_edge_of(check.timing_type) == latch.opens.opposite()
+            })
+        else {
             return Ok(0.0);
         };
         Ok(self
-            .constraint(data, check, edge, closing.slew, source.slew)?
+            .constraint(latch.data, check, edge, closing.slew, source.slew)?
             .unwrap_or(0.0))
     }
 
@@ -4784,25 +4772,19 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     // The data pin of a latch captures on its closing edge;
                     // the opening edge before it says how late the data
                     // came, and how late it may come.
-                    let latch = self.graph.vertices[v.0]
+                    let window = self.graph.vertices[v.0]
                         .latch
-                        .filter(|latch| clock_edge == latch.opens.opposite());
-                    let opening = latch.and_then(|latch| {
-                        let opening = worst_arrival(
-                            capture[latch.enable.0]
-                                .on_edge(latch.opens)
-                                .filter(|arrival| {
-                                    arrival.tag.clock().is_some_and(|(at, _)| at == launch)
-                                }),
-                            analysis.opposite(),
-                        )?;
-                        Some((opening, self.launches[launch]))
-                    });
+                        .filter(|latch| {
+                            analysis == Analysis::Max
+                                && check.related == latch.enable
+                                && clock_edge == latch.opens.opposite()
+                        })
+                        .and_then(|latch| self.latch_window(latch, launch, clock));
                     captures.push(CaptureEdge {
                         check,
                         clock_edge,
                         clock: Some((clock, self.launches[launch], source_edge)),
-                        opening,
+                        window,
                         slew: clock.slew,
                     });
                 }
@@ -4818,7 +4800,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     check,
                     clock_edge,
                     clock: None,
-                    opening: None,
+                    window: None,
                     slew,
                 });
             }
@@ -4884,16 +4866,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                             check: check_adjustment(capture.check.timing_type, value),
                         },
                     );
-                    if analysis == Analysis::Max {
-                        times.borrow = capture.opening.and_then(|(opening, _)| {
-                            let (borrowed, width) =
-                                self.borrow(data.time, times.capture, &opening, &capture.clock?.0);
-                            let margin = capture
-                                .clock
-                                .map_or(0.0, |(_, launch, _)| launch.uncertainty.setup);
-                            Some((borrowed, width - value - margin))
-                        });
-                    }
+                    times.borrow = capture
+                        .window
+                        .map(|window| window.borrow(data.time, times.capture, value));
                     visit(tag, edge, data, capture, times);
                 }
             }

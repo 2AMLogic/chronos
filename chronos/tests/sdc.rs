@@ -2936,15 +2936,14 @@ fn a_latency_command_sets_the_analyses_and_edges_it_names() -> R<()> {
             network: unset,
         }
     );
-    // Without -source the latency is the network's, apart from the source's;
-    // -early and -late are -min and -max, and a command naming neither
-    // analysis sets both.
+    // Without -source the latency is the network's. A network latency can
+    // select an operating condition and an edge.
     assert_eq!(
         clock(
             "set_clock_latency -source 1 [get_clocks clk]\n\n\
              set_clock_latency 3 [get_clocks clk]\n\n\
              set_clock_latency -rise -fall 4 [get_clocks clk]\n\n\
-             set_clock_latency -early -fall 5 [get_clocks clk]"
+             set_clock_latency -min -fall 5 [get_clocks clk]"
         )??,
         ClockLatency {
             source: latency(both(1.0), both(1.0)),
@@ -3168,12 +3167,6 @@ fn latency_and_uncertainty_flags_are_errors_at_the_token_at_fault() -> R<()> {
     let interclock = || SdcErrorKind::InterclockUncertainty {
         command: "set_clock_uncertainty".to_owned(),
     };
-    let one_of = || {
-        unexpected(
-            "one of -min, -early, -max and -late, one of them, not both",
-            "'-max'",
-        )
-    };
     let query_for = |found: &str| {
         unexpected(
             "a query for clocks or ports, such as [get_clocks ...]",
@@ -3228,7 +3221,43 @@ fn latency_and_uncertainty_flags_are_errors_at_the_token_at_fault() -> R<()> {
         // Two analyses of one latency conflict, and a flag twice.
         (
             "set_clock_latency -source -min -max 6 [get_clocks clk]",
-            one_of(),
+            unexpected("one of -min and -max, not both", "'-max'"),
+            "-max",
+            0,
+        ),
+        (
+            "set_clock_latency -early 10 [get_clocks clk]",
+            unexpected("-source with -early or -late", "'-early'"),
+            "-early",
+            0,
+        ),
+        (
+            "set_clock_latency 10 [get_clocks clk] -late",
+            unexpected("-source with -early or -late", "'-late'"),
+            "-late",
+            0,
+        ),
+        (
+            "set_clock_latency -early -source -late 6 [get_clocks clk]",
+            unexpected("one of -early and -late, not both", "'-late'"),
+            "-late",
+            0,
+        ),
+        (
+            "set_clock_latency -early -early -source 6 [get_clocks clk]",
+            duplicate("set_clock_latency", "-early"),
+            "-early",
+            1,
+        ),
+        (
+            "set_clock_latency -source -min -late 6 [get_clocks clk]",
+            unexpected("a source latency for -min -early or -max -late", "'-late'"),
+            "-late",
+            0,
+        ),
+        (
+            "set_clock_latency -early -max -source 6 [get_clocks clk]",
+            unexpected("a source latency for -min -early or -max -late", "'-max'"),
             "-max",
             0,
         ),

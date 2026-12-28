@@ -108,10 +108,14 @@ pub struct PathPoint {
     pub transition: Transition,
     /// Arrival time at the pin in ps.
     pub arrival_ps: f64,
-    /// Signed delay in ps of the arc that produced this edge. Zero for the first pin
-    /// of a path. For a pin that only receives a net it is the delay of the
-    /// wire from the driver, zero where the net has no wire resistance.
+    /// Total signed increment in ps at this pin, including any ideal clock
+    /// latency applied here. Zero at the start of the trace.
     pub delay_ps: f64,
+    /// Portion of `delay_ps` due to ideal clock network latency. At a
+    /// receiving pin, subtract this from the total to obtain the wire delay.
+    /// Absent when the producer did not report this breakdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_latency_ps: Option<f64>,
     /// Slew at the pin in ps.
     pub slew_ps: Option<f64>,
     /// Total capacitance in fF of the net the pin drives, if it drives one.
@@ -159,7 +163,7 @@ pub struct BorrowReport {
     /// Time in ps the data came after the opening edge of the latch, and
     /// took from the logic behind it.
     pub borrowed_ps: f64,
-    /// The most in ps the latch can lend: its open time less its setup time.
+    /// The most in ps the latch can lend after setup time and setup uncertainty.
     pub limit_ps: f64,
 }
 
@@ -463,6 +467,7 @@ fn sta_point(point: &sta::PathPoint) -> PathPoint {
         transition,
         arrival_ps: point.arrival,
         delay_ps: point.delay,
+        clock_latency_ps: Some(point.clock_latency),
         slew_ps: Some(point.slew),
         cap_ff: point.cap,
         fanout: point.fanout,

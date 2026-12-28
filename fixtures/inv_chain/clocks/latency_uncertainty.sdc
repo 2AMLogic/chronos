@@ -12,8 +12,8 @@
 # analysis 7 ps of hold uncertainty.
 
 create_clock -name vclk -period 100 -waveform {0 50}
-set_clock_latency -source -min 6 [get_clocks vclk]
-set_clock_latency -source -max 9 [get_clocks vclk]
+set_clock_latency -source -min -early 6 [get_clocks vclk]
+set_clock_latency -source -max -late 9 [get_clocks vclk]
 set_clock_latency 3 [get_clocks vclk]
 set_clock_uncertainty -setup 5 [get_clocks vclk]
 set_clock_uncertainty -hold 7 [get_clocks vclk]

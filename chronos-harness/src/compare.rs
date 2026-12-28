@@ -413,6 +413,9 @@ fn compare_points(
                 tolerance.ps,
             );
             note_number(out, field("delay_ps"), x.delay_ps, y.delay_ps, tolerance.ps);
+            if let (Some(a), Some(b)) = (x.clock_latency_ps, y.clock_latency_ps) {
+                note_number(out, field("clock_latency_ps"), a, b, tolerance.ps);
+            }
             note_optional(out, field("slew_ps"), x.slew_ps, y.slew_ps, tolerance.ps);
             match (x.fanout, y.fanout) {
                 (Some(x), Some(y)) => {

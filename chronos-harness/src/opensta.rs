@@ -1484,6 +1484,9 @@ impl PathBuilder {
                 transition,
                 arrival_ps: time.ok_or(())?,
                 delay_ps: delay.unwrap_or(0.0),
+                // The oracle labels clock latency on a reference row.
+                // Its pin rows give only the total increment.
+                clock_latency_ps: None,
                 slew_ps: step.column(&self.layout.columns, "Slew"),
                 cap_ff: step.column(&self.layout.columns, "Cap"),
                 fanout: step

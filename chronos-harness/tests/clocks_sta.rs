@@ -301,6 +301,44 @@ fn latency_moves_both_references_and_uncertainty_the_required_time() -> R<()> {
     Ok(())
 }
 
+#[test]
+fn physical_clock_latency_round_trips_on_each_trace() -> R<()> {
+    let fixture = fixtures::by_name("reg_to_reg").ok_or("missing reg_to_reg")?;
+    let library = design::library()?;
+    let sdc = fs::read_to_string(fixture.sdc())?.replace(
+        "set_propagated_clock [get_clocks clk]",
+        "set_clock_latency 10 [get_clocks clk]",
+    );
+    let verilog = fs::read_to_string(fixture.verilog())?;
+    let design = chronos::netlist::parse(&verilog)?;
+    let netlist =
+        chronos::netlist::link(design.module(fixture.top()).ok_or("missing top")?, &library)?;
+    let constraints = TimingConstraints::try_from(&chronos::sdc::parse(&sdc, &netlist, &library)?)?;
+    let result = sta::analyze(&netlist, &constraints)?;
+    let native = TimingReport::from_sta(fixture.top(), &constraints, &result);
+    let report = TimingReport::from_json(&native.to_json()?)?;
+    let path = report
+        .paths
+        .iter()
+        .find(|p| p.endpoint == "ff2/D" && p.analysis == chronos_harness::report::Analysis::Max)
+        .ok_or("missing setup path")?;
+    for (points, pin) in [(&path.points, "ff1/CK"), (&path.capture_points, "ff2/CK")] {
+        let sink = points
+            .iter()
+            .find(|p| p.pin == pin)
+            .ok_or("missing clock pin")?;
+        assert_eq!(sink.clock_latency_ps, Some(10.0), "{pin}");
+        near(sink.delay_ps, 10.0, "total delay at the clock pin");
+        let latency: Option<f64> = points.iter().map(|p| p.clock_latency_ps).sum();
+        assert_eq!(
+            latency,
+            Some(10.0),
+            "network latency is paid once per trace"
+        );
+    }
+    Ok(())
+}
+
 /// A virtual clock has no network, so its network latency adds to its
 /// source latency at every input and output delay, under the ideal clock.
 #[test]

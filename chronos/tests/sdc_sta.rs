@@ -1268,6 +1268,26 @@ fn a_source_latency_moves_every_reference_of_the_clock_by_the_same_amount() {
 }
 
 #[test]
+fn source_latency_can_select_both_operating_condition_and_arrival() {
+    for (flags, setup, hold) in [
+        ("-source -min -early", 97.0, 5.0),
+        ("-late -max -source", 87.0, 15.0),
+        ("-early -source", 97.0, 5.0),
+        ("-source -late", 87.0, 15.0),
+    ] {
+        let timing = reg_to_reg(&format!("set_clock_latency {flags} 10 [get_clocks clk]"));
+        for (analysis, required) in [(Analysis::Max, setup), (Analysis::Min, hold)] {
+            let path = timing
+                .paths
+                .iter()
+                .find(|p| p.endpoint == "ff1/D" && p.analysis == analysis)
+                .unwrap();
+            assert_eq!(path.required, required, "{flags}, {analysis}");
+        }
+    }
+}
+
+#[test]
 fn early_and_late_source_latencies_reach_the_launch_and_the_capture_apart() {
     let baseline = propagated("");
     let latency = propagated(

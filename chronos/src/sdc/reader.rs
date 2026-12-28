@@ -753,8 +753,10 @@ impl<'a, 'n> Reader<'a, 'n> {
         end: Token<'a>,
     ) -> Result<(), SdcError> {
         let latency = command.text == "set_clock_latency";
-        const ANALYSES: &str = "-min, -early, -max and -late, one of them";
-        let mut bound: Option<(Token<'a>, Bound)> = None;
+        const CONDITIONS: &str = "-min and -max";
+        const VARIATIONS: &str = "-early and -late";
+        let mut condition = None;
+        let mut variation = None;
         let mut edges: Vec<Edge> = Vec::new();
         let mut checks: Vec<Checks> = Vec::new();
         let mut source: Option<Token<'a>> = None;
@@ -782,11 +784,17 @@ impl<'a, 'n> Reader<'a, 'n> {
                                 return Err(duplicate_flag(command.text, *flag));
                             }
                         }
-                        (true, "-min" | "-early") => {
-                            one_of(&mut bound, *flag, command.text, ANALYSES, Bound::Min)?
+                        (true, "-min") => {
+                            one_of(&mut condition, *flag, command.text, CONDITIONS, Bound::Min)?
                         }
-                        (true, "-max" | "-late") => {
-                            one_of(&mut bound, *flag, command.text, ANALYSES, Bound::Max)?
+                        (true, "-max") => {
+                            one_of(&mut condition, *flag, command.text, CONDITIONS, Bound::Max)?
+                        }
+                        (true, "-early") => {
+                            one_of(&mut variation, *flag, command.text, VARIATIONS, Bound::Min)?
+                        }
+                        (true, "-late") => {
+                            one_of(&mut variation, *flag, command.text, VARIATIONS, Bound::Max)?
                         }
                         (true, "-rise") => once(&mut edges, Edge::Rise, command, *flag)?,
                         (true, "-fall") => once(&mut edges, Edge::Fall, command, *flag)?,
@@ -806,7 +814,7 @@ impl<'a, 'n> Reader<'a, 'n> {
         // A setup uncertainty is the late one and a hold uncertainty the
         // early one; a latency names its analyses itself.
         let bound = match (latency, checks.as_slice()) {
-            (true, _) => bound.map(|(_, bound)| bound),
+            (true, _) => latency_bound(source.is_some(), condition, variation)?,
             (false, [Checks::Setup]) => Some(Bound::Max),
             (false, [Checks::Hold]) => Some(Bound::Min),
             (false, _) => None,
@@ -1018,6 +1026,35 @@ impl<'a, 'n> Reader<'a, 'n> {
             SdcError::new(span, kind)
         })
     }
+}
+
+/// Selects the sweeps to which a latency applies. Chronos pairs minimum
+/// conditions with early arrivals, and maximum conditions with late arrivals.
+fn latency_bound(
+    source: bool,
+    condition: Option<(Token<'_>, Bound)>,
+    variation: Option<(Token<'_>, Bound)>,
+) -> Result<Option<Bound>, SdcError> {
+    let Some((flag, arrival)) = variation else {
+        return Ok(condition.map(|(_, bound)| bound));
+    };
+    if !source {
+        return Err(unexpected("-source with -early or -late", flag));
+    }
+    if let Some((other, bound)) = condition {
+        if bound != arrival {
+            let last = if flag.span.start.offset > other.span.start.offset {
+                flag
+            } else {
+                other
+            };
+            return Err(unexpected(
+                "a source latency for -min -early or -max -late",
+                last,
+            ));
+        }
+    }
+    Ok(Some(arrival))
 }
 
 /// Takes the number of a command that takes one number and one query,

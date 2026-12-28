@@ -7,8 +7,8 @@
 //!
 //! * `create_clock -name <name> -period <value> [-waveform {<rise> <fall>}]`,
 //!   on ports or on no port for a virtual clock, and `set_propagated_clock`;
-//! * `set_clock_latency`, with `-source`, with `-min` or `-max` (written
-//!   `-early` or `-late` in SDC) and with `-rise` or `-fall`, and
+//! * `set_clock_latency`, with `-min` or `-max`, `-rise` or `-fall`,
+//!   and optionally `-source` with `-early` or `-late`, and
 //!   `set_clock_uncertainty`, with `-setup` or `-hold`: each takes one
 //!   number and the clocks, or the ports the clocks are defined on, it
 //!   applies to;
@@ -42,12 +42,19 @@
 //! constraints can be built in Rust without a file, through the methods the
 //! reader uses.
 //!
-//! `set_clock_latency` states one latency per command: `-source` makes it
-//! the latency from the clock's source, without it the latency of the
-//! clock's network. `-min` and `-max` name the early and the late analysis
-//! (`-early` and `-late` are the same flags), `-rise` and `-fall` the edges
-//! of the clock's source, and a command that names neither sets both. A
-//! later command replaces what an earlier one set on the analyses and the
+//! `set_clock_latency` sets network latency by default and source latency
+//! with `-source`. The operating condition (`-min` or `-max`) and source
+//! arrival (`-early` or `-late`) are independent qualifiers. A source
+//! arrival qualifier requires `-source`. See the
+//! [Vivado Tcl Command Reference (UG835), `set_clock_latency`](https://docs.amd.com/r/2023.2-English/ug835-vivado-tcl-commands/set_clock_latency).
+//!
+//! Chronos times early arrivals under the minimum condition and late
+//! arrivals under the maximum condition. Either qualifier alone selects
+//! its corresponding sweep, as do the pairs `-min -early` and `-max -late`.
+//! The reader reports `-min -late` and `-max -early` as unsupported.
+//! Omitting both qualifiers sets both sweeps. `-rise` and `-fall` select
+//! clock source edges and default to both. A later command replaces what
+//! an earlier one set on the analyses and the
 //! edges it names and leaves the rest. The objects are clocks, or the ports
 //! the clocks are defined on, in which case the command applies to those
 //! clocks; a port no clock is defined on is an error. An uncertainty

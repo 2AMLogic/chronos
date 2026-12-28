@@ -86,6 +86,24 @@ fn numbers_within_tolerance_match_and_beyond_do_not() {
 }
 
 #[test]
+fn clock_latency_is_compared_when_both_points_report_it() {
+    let mut a = common::sample();
+    let old = a.clone();
+    a.paths[1].points[1].clock_latency_ps = Some(4.0);
+    assert!(compare(&a, &old, TOL).is_empty());
+    let b = without(&a, |r| r.paths[1].points[1].clock_latency_ps = Some(2.0));
+    assert_findings_both_ways(
+        &a,
+        &b,
+        &[Difference::Number {
+            field: "path out1 max point u1/ZN clock_latency_ps".into(),
+            left: 4.0,
+            right: 2.0,
+        }],
+    );
+}
+
+#[test]
 fn non_finite_measurements_are_differences() {
     let a = common::sample();
     for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {

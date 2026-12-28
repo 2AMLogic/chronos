@@ -113,6 +113,7 @@ fn report(fixture: &Fixture, wire_model: WireModel) -> Result<TimingReport, Box<
 fn round_point(point: &mut PathPoint) {
     point.arrival_ps = rounded(point.arrival_ps);
     point.delay_ps = rounded(point.delay_ps);
+    point.clock_latency_ps = point.clock_latency_ps.map(rounded);
     point.slew_ps = point.slew_ps.map(rounded);
     point.cap_ff = point.cap_ff.map(rounded);
 }
