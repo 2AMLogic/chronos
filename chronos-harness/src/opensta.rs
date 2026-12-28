@@ -1072,6 +1072,10 @@ pub struct OracleCheck {
 ///
 /// Returns the errors of [`parse_report`], an incomplete path among them,
 /// and a [`ParseError::Incomplete`] for a path with no check term.
+///
+/// A latch path whose setup term appears only in the time borrowing
+/// section has no check term in the required-time adjustments. Use
+/// [`parse_report`] to read such paths.
 pub fn parse_checks(text: &str) -> Result<Vec<OracleCheck>, ParseError> {
     let mut checks = BTreeMap::new();
     for path in read_run(text)?.paths {

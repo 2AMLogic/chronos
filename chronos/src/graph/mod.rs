@@ -515,6 +515,63 @@ fn turned(mut cycle: Vec<VertexId>) -> Vec<VertexId> {
     cycle
 }
 
+/// Validate the related pin even when the instance omits an endpoint.
+fn related_pin<'a>(
+    instance: &CellInstance<'_>,
+    pin: &str,
+    arc: &'a TimingArc,
+) -> Result<&'a str, GraphError> {
+    let related = match &arc.related_pin {
+        Some(related) => related.as_str(),
+        None => {
+            return Err(GraphError::NoRelatedPin {
+                cell: instance.cell.name.clone(),
+                pin: pin.to_owned(),
+            })
+        }
+    };
+    if instance.cell.pin(related).is_none() {
+        return Err(GraphError::UnknownRelatedPin {
+            cell: instance.cell.name.clone(),
+            pin: pin.to_owned(),
+            related_pin: related.to_owned(),
+        });
+    }
+    Ok(related)
+}
+
+/// Resolve the latch roles using the instance's connected pins. Internal
+/// state names do not appear in the timing graph.
+fn latch_pins(instance: &CellInstance<'_>, first_pin: VertexId) -> Option<LatchPins> {
+    let [latch] = instance.cell.latches.as_slice() else {
+        return None;
+    };
+    if latch.clear.is_some() || latch.preset.is_some() || latch.enable_also.is_some() {
+        return None;
+    }
+    let (enable, inverted) = enable_pin(latch.enable.as_ref()?)?;
+    let Expr::Var(data) = latch.data_in.as_ref()? else {
+        return None;
+    };
+    Some(LatchPins {
+        data: connected_pin(instance, first_pin, data)?,
+        enable: connected_pin(instance, first_pin, enable)?,
+        opens: if inverted {
+            Transition::Fall
+        } else {
+            Transition::Rise
+        },
+    })
+}
+
+fn connected_pin(instance: &CellInstance<'_>, first_pin: VertexId, name: &str) -> Option<VertexId> {
+    instance
+        .pins
+        .iter()
+        .position(|connection| connection.pin.name == name)
+        .map(|pin| VertexId(first_pin.0 + pin))
+}
+
 /// The pin an `enable` expression names, and whether it is inverted: `E`
 /// opens the latch while high, `E'` or `!E` while low. `None` for any other
 /// expression.
@@ -685,40 +742,10 @@ impl<'net, 'lib> Builder<'net, 'lib> {
     /// [`GraphError::Loop`].
     fn add_latches(&mut self) {
         for (index, instance) in self.netlist.instances.iter().enumerate() {
-            let [latch] = instance.cell.latches.as_slice() else {
+            let Some(pins) = latch_pins(instance, self.first_pin[index]) else {
                 continue;
             };
-            if latch.clear.is_some() || latch.preset.is_some() || latch.enable_also.is_some() {
-                continue;
-            }
-            let Some(enable) = latch.enable.as_ref().and_then(enable_pin) else {
-                continue;
-            };
-            let Some(Expr::Var(data)) = latch.data_in.as_ref() else {
-                continue;
-            };
-            let first_pin = self.first_pin[index];
-            let connected = |name: &str| {
-                instance
-                    .pins
-                    .iter()
-                    .position(|connection| connection.pin.name == name)
-                    .map(|pin| VertexId(first_pin.0 + pin))
-            };
-            let (Some(enable_pin), Some(data_pin)) =
-                (connected(enable.0), connected(data.as_str()))
-            else {
-                continue;
-            };
-            let pins = LatchPins {
-                data: data_pin,
-                enable: enable_pin,
-                opens: if enable.1 {
-                    Transition::Fall
-                } else {
-                    Transition::Rise
-                },
-            };
+            let data_pin = pins.data;
             self.graph.vertices[data_pin.0].latch = Some(pins);
             for edge in self.graph.vertices[data_pin.0].fanout.clone() {
                 let to = self.graph.edges[edge.0].to;
@@ -737,32 +764,10 @@ impl<'net, 'lib> Builder<'net, 'lib> {
             return Ok(());
         };
         let instance = &self.netlist.instances[index];
-        let related = match &arc.related_pin {
-            Some(related) => related.as_str(),
-            None => {
-                return Err(GraphError::NoRelatedPin {
-                    cell: instance.cell.name.clone(),
-                    pin: pin.to_owned(),
-                })
-            }
-        };
-        if instance.cell.pin(related).is_none() {
-            return Err(GraphError::UnknownRelatedPin {
-                cell: instance.cell.name.clone(),
-                pin: pin.to_owned(),
-                related_pin: related.to_owned(),
-            });
-        }
+        let related = related_pin(instance, pin, arc)?;
         let first_pin = self.first_pin[index];
-        let connected = |name: &str| {
-            instance
-                .pins
-                .iter()
-                .position(|connection| connection.pin.name == name)
-                .map(|pin| VertexId(first_pin.0 + pin))
-        };
-        let from = connected(related);
-        let to = connected(pin);
+        let from = connected_pin(instance, first_pin, related);
+        let to = connected_pin(instance, first_pin, pin);
         if role.is_clocked() {
             if let Some(from) = from {
                 self.graph.vertices[from.0].clock = true;
@@ -882,7 +887,7 @@ impl<'lib> CornerGraph<'lib> {
 
     /// Binds the graph to the same module linked against another library.
     /// Each cell must agree on the names and directions of its pins, on its
-    /// latch groups, and on the delay and check arcs read under the build
+    /// connected latch roles, and on the delay and check arcs read under the build
     /// options: each pin must state the same related pins, timing types and
     /// senses, as often. The order in which a library declares its pins and
     /// `timing` groups may differ; the edges and checks take the order of the
@@ -1084,7 +1089,7 @@ pub enum TopologyError {
         /// zero, in the library of the cell.
         arc: usize,
     },
-    /// The `latch` groups differ from those in the bound library.
+    /// The connected latch pins or opening edge differ from the bound library.
     Latch {
         /// The name of the cell.
         cell: String,
@@ -1120,7 +1125,7 @@ impl fmt::Display for TopologyError {
             ),
             Self::Latch { cell } => write!(
                 f,
-                "the latch groups of cell {cell:?} differ from those the library of the graph \
+                "the latch roles of cell {cell:?} differ from those the library of the graph \
                  states"
             ),
         }
@@ -1167,11 +1172,26 @@ fn arc_bindings<'lib>(
         {
             return Err(TopologyError::OtherNetlist);
         }
+        // Connections vary even among instances of a single cell type.
+        // Compare vertex offsets relative to the same first pin.
+        if latch_pins(before, VertexId(0)) != latch_pins(instance, VertexId(0)) {
+            return Err(TopologyError::Latch {
+                cell: instance.cell.name.clone(),
+            });
+        }
+        if before_options.clear_preset_arcs != options.clear_preset_arcs {
+            let enabled = if options.clear_preset_arcs {
+                instance
+            } else {
+                before
+            };
+            check_disconnected_resets(enabled, options.clear_preset_arcs)?;
+        }
         if checked.insert((ptr::from_ref(before.cell), ptr::from_ref(instance.cell))) {
             match_cell(
                 before.cell,
                 instance.cell,
-                [before_options, options],
+                before_options.clear_preset_arcs && options.clear_preset_arcs,
                 &mut bindings,
             )?;
         }
@@ -1188,10 +1208,44 @@ fn arc_bindings<'lib>(
     Ok(bindings)
 }
 
+/// When the option differs, only the enabled corner can contribute a
+/// clear or preset edge. Once every instance passes this check, both
+/// libraries can omit those groups from the shared arc bindings.
+fn check_disconnected_resets(
+    instance: &CellInstance<'_>,
+    added: bool,
+) -> Result<(), TopologyError> {
+    for pin in &instance.cell.pins {
+        for (arc, group) in pin.timing.iter().enumerate() {
+            if !matches!(
+                group.timing_type,
+                Some(TimingType::Clear | TimingType::Preset)
+            ) {
+                continue;
+            }
+            if let Ok(name) = related_pin(instance, &pin.name, group) {
+                if connected_pin(instance, VertexId(0), name).is_none()
+                    || connected_pin(instance, VertexId(0), &pin.name).is_none()
+                {
+                    continue;
+                }
+            }
+            let cell = instance.cell.name.clone();
+            let pin = pin.name.clone();
+            return Err(if added {
+                TopologyError::ExtraArc { cell, pin, arc }
+            } else {
+                TopologyError::MissingArc { cell, pin, arc }
+            });
+        }
+    }
+    Ok(())
+}
+
 fn match_cell<'lib>(
     before: &Cell,
     cell: &'lib Cell,
-    [before_options, options]: [&GraphOptions; 2],
+    clear_preset_arcs: bool,
     bindings: &mut ArcBindings<'lib>,
 ) -> Result<(), TopologyError> {
     let differs = cell
@@ -1213,9 +1267,9 @@ fn match_cell<'lib>(
         let Some(other) = before.pin(&pin.name) else {
             continue;
         };
-        let mut unmatched: Vec<_> = read_arcs(other, before_options.clear_preset_arcs).collect();
+        let mut unmatched: Vec<_> = read_arcs(other, clear_preset_arcs).collect();
         let mut extra = None;
-        for (group, arc) in read_arcs(pin, options.clear_preset_arcs) {
+        for (group, arc) in read_arcs(pin, clear_preset_arcs) {
             // Arcs of one identity pair up in the order they are stated.
             match unmatched.iter().position(|(_, a)| same_arc(a, arc)) {
                 Some(found) => {
@@ -1237,11 +1291,6 @@ fn match_cell<'lib>(
             (None, Some(arc)) => return Err(TopologyError::ExtraArc { cell, pin, arc }),
             (None, None) => {}
         }
-    }
-    if before.latches != cell.latches {
-        return Err(TopologyError::Latch {
-            cell: cell.name.clone(),
-        });
     }
     Ok(())
 }
@@ -1352,6 +1401,31 @@ mod tests {
     }
 
     const NETLIST: &str = "module top (ck, d, rn, q);\n  input ck, d, rn;\n  output q;\n  DFFRN ff1 (.CK(ck), .D(d), .RN(rn), .Q(q));\nendmodule\n";
+
+    #[test]
+    fn clear_option_only_affects_connected_arcs() -> R<()> {
+        let on = GraphOptions {
+            clear_preset_arcs: true,
+        };
+        let off = GraphOptions {
+            clear_preset_arcs: false,
+        };
+        for kind in ["clear", "preset"] {
+            let library = Library::from_ast(&parse_library(&with_arc(kind, "positive_unate"))?)?;
+            for connection in [".RN(rn), ", ", .Q(q)"] {
+                let source = NETLIST.replace(connection, "");
+                assert_ne!(source, NETLIST);
+                let design = parse(&source)?;
+                let module = &design.modules[0];
+                let mut graph = CornerGraph::build(link(module, &library)?, on)?;
+                for options in [off, on] {
+                    graph.rebind_with(link(module, &library)?, options)?;
+                    assert_eq!(graph.graph(), &build_with(graph.netlist(), &options)?);
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_clear_or_preset_arc_is_an_edge_unless_the_options_leave_it_out() -> R<()> {
@@ -1638,7 +1712,7 @@ mod tests {
     const LATCH_NETLIST: &str = "module top (e, d, q);\n  input e, d;\n  output q;\n  DLATCH l1 (.E(e), .D(d), .Q(q));\nendmodule\n";
 
     #[test]
-    fn the_latch_groups_of_a_cell_must_agree() -> R<()> {
+    fn latch_roles_must_agree_independently_of_state_names() -> R<()> {
         let one = "      latch (IQ, IQN) { enable : \"E\"; data_in : \"D\"; }\n";
         let library = Library::from_ast(&parse_library(&latch_library(one))?)?;
         let module = &parse(LATCH_NETLIST)?.modules[0];
@@ -1650,9 +1724,17 @@ mod tests {
             .iter()
             .any(|vertex| vertex.latch.is_some()));
 
-        let netlist = link(module, &library)?;
-        graph.rebind(netlist)?;
+        let renamed = Library::from_ast(&parse_library(&latch_library(&one.replace("IQ", "ST")))?)?;
+        graph.rebind(link(module, &renamed)?)?;
         assert_eq!(graph.graph(), &build(graph.netlist())?);
+
+        let inverted = Library::from_ast(&parse_library(&latch_library(
+            &one.replace("\"E\"", "\"!E\""),
+        ))?)?;
+        assert!(matches!(
+            graph.rebind(link(module, &inverted)?),
+            Err(TopologyError::Latch { .. })
+        ));
 
         // Two `latch` groups are none the graph reads: the data-to-output
         // arc is a combinational arc, and the latch pins differ.
