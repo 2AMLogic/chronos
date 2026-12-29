@@ -1,3 +1,5 @@
+#![cfg(feature = "cli")]
+
 //! The `chronos` binary as a user runs it: `report`, `guidance` and `sdf`
 //! against the harness examples on the committed fixtures, its options, its
 //! exit status and its diagnostics.
@@ -5,8 +7,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use chronos_cli::report::{Analysis, TimingReport};
 use chronos_harness::fixtures::{self, Fixture};
+use chronos_harness::report::{Analysis, TimingReport};
 use serde_json::Value;
 
 const COMMANDS: [&str; 3] = ["report", "guidance", "sdf"];
@@ -125,6 +127,99 @@ fn a_negative_slack_is_a_result() {
     let output = Files::of(fixture("inv_chain")).run("report", &[]);
     let report = json(&stdout_of(output));
     assert_eq!(report["worst_negative_slack_ps"], -117.432);
+}
+
+#[test]
+fn total_negative_slack_sums_the_displayed_endpoints() {
+    let mut files = Files::of(fixture("comb_mux_adder"));
+    let sdc = std::fs::read_to_string(&files.sdc).unwrap();
+    files.sdc = write(
+        &scratch("slack"),
+        "fractional.sdc",
+        &sdc.replace("set_output_delay 60 ", "set_output_delay 60.00004 "),
+    );
+    let output = stdout_of(files.run("report", &[]));
+    let report = TimingReport::from_json(std::str::from_utf8(&output).unwrap()).unwrap();
+    report.validate().unwrap();
+    let negative: Vec<_> = report
+        .endpoints
+        .iter()
+        .map(|e| e.slack_ps)
+        .filter(|slack| *slack < 0.0)
+        .collect();
+    assert_eq!(negative, [-90.05, -106.2]);
+    assert_eq!(report.total_negative_slack_ps, -196.25);
+}
+
+#[test]
+fn latch_borrow_and_limit_use_four_decimals() {
+    let data =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../chronos-harness/tests/data/opensta/latches");
+    let sdc = std::fs::read_to_string(data.join("latches.sdc")).unwrap();
+    let sdc = sdc
+        .replace("set_input_delay 1 ", "set_input_delay 1.123456 ")
+        .replace("50 90", "50 90.123456");
+    let files = Files {
+        liberty: data.join("latches.lib"),
+        verilog: data.join("latches.v"),
+        sdc: write(&scratch("latches"), "latches.sdc", &sdc),
+        spef: None,
+    };
+    let output = stdout_of(files.run("report", &[]));
+    let report = TimingReport::from_json(std::str::from_utf8(&output).unwrap()).unwrap();
+    let borrow = report
+        .paths
+        .iter()
+        .flat_map(|path| &path.borrows)
+        .find(|borrow| borrow.pin == "l2/D")
+        .unwrap();
+    assert_eq!(borrow.borrowed_ps, 12.1235);
+    assert_eq!(borrow.limit_ps, 40.1235);
+}
+
+#[test]
+fn macro_model_runs_from_the_chronos_package() {
+    let out = scratch("macro-model");
+    let result = Command::new(env!("CARGO"))
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join(".."))
+        .args([
+            "run",
+            "-q",
+            "-p",
+            "chronos",
+            "--bin",
+            "chronos",
+            "--",
+            "macro-model",
+            "--liberty",
+            "fixtures/chronos_test_stdcells.lib",
+            "--verilog",
+            "fixtures/rc_pipeline/rc_pipeline.v",
+            "--sdc",
+            "fixtures/rc_pipeline/rc_pipeline.sdc",
+            "--spef",
+            "fixtures/rc_pipeline/rc_pipeline.spef",
+            "--slews",
+            "10,20,30,40",
+            "--loads",
+            "1,2,3,4,5,10",
+            "--out",
+        ])
+        .arg(&out)
+        .output()
+        .unwrap();
+    // Cargo can emit manifest warnings on stderr even with -q.
+    assert!(result.status.success(), "{result:?}");
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    for name in [
+        "rc_pipeline_min.lib",
+        "rc_pipeline_max.lib",
+        "rc_pipeline_summary.json",
+    ] {
+        let path = out.join(name);
+        assert!(stdout.lines().any(|line| line == text(&path)));
+        assert!(path.metadata().unwrap().len() > 0);
+    }
 }
 
 #[test]
@@ -281,6 +376,66 @@ fn semantic_and_io_errors_name_the_file_or_object() {
     let mut files = good();
     files.sdc = dir.join("absent.sdc");
     fails(files.run("report", &[]), &[text(&files.sdc)]);
+}
+
+#[test]
+fn negative_loads_name_the_sdc() {
+    let mut files = Files::of(fixture("inv_chain"));
+    let sdc = std::fs::read_to_string(&files.sdc).unwrap();
+    let dir = scratch("negative-load");
+    for (original, negative, object) in [
+        (
+            "set_load 4 [get_nets n1]",
+            "set_load -3 [get_nets n1]",
+            "n1",
+        ),
+        ("set_load -pin_load 10", "set_load -pin_load -3", "out1"),
+    ] {
+        files.sdc = write(&dir, "load.sdc", &sdc.replace(original, negative));
+        let expected = format!("chronos: {}: ", files.sdc.display());
+        for command in COMMANDS {
+            fails(
+                files.run(command, &[]),
+                &[&expected, object, "negative", "-3 fF"],
+            );
+        }
+    }
+}
+
+#[test]
+fn negative_pin_capacitance_names_liberty_when_the_source_is_unique() {
+    let mut files = Files::of(fixture("inv_chain"));
+    let dir = scratch("negative-pin");
+    let liberty = std::fs::read_to_string(&files.liberty).unwrap();
+    files.liberty = write(
+        &dir,
+        "pin.lib",
+        &liberty.replacen("capacitance : 2.0;", "capacitance : -3.0;", 1),
+    );
+    let expected = format!("chronos: {}: pin load at", files.liberty.display());
+    fails(files.run("report", &[]), &[&expected, "u1/A", "-3 fF"]);
+
+    let sdc = std::fs::read_to_string(&files.sdc).unwrap();
+    files.sdc = write(
+        &dir,
+        "port.sdc",
+        &sdc.replace("set_load -pin_load 10", "set_load -pin_load -3"),
+    );
+    fails(
+        files.run("report", &[]),
+        &["chronos: pin load at", "u1/A", "-3 fF"],
+    );
+}
+
+#[test]
+fn a_missing_capture_clock_names_the_check() {
+    let mut files = Files::of(fixture("reg_to_reg"));
+    files.sdc = write(&scratch("missing-clock"), "empty.sdc", "");
+    let output = files.run("report", &[]);
+    fails(
+        output,
+        &["chronos: no clock reaches", "clock pin of the check at"],
+    );
 }
 
 #[test]

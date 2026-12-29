@@ -230,7 +230,7 @@ slew as the library states it, and converts between these thresholds and the
 
 ## `golden.json`
 
-One JSON timing report in the schema of `chronos-harness/src/report.rs`: the
+One JSON timing report in the schema of `chronos/src/cli/report.rs`: the
 clocks, every endpoint's worst early and late path with its pins, arrival,
 slew, arc delay and required time, and the worst and total negative slack.
 
@@ -276,7 +276,7 @@ are in
 
 The JSON timing guidance that `chronos::pnr_guidance` makes of the analysis
 of the fixture, in the schema of
-[`../chronos-harness/src/guidance.rs`](../chronos-harness/src/guidance.rs):
+[`../chronos/src/cli/guidance.rs`](../chronos/src/cli/guidance.rs):
 for every net bit its load against the drive limit of its driver, the slew
 at its loads against their limits, the least setup and hold slack over the
 timed paths through it and its criticality, and for the design the worst and
@@ -380,7 +380,7 @@ split factors on extracted wires or non-unit factors on a sequential block.
 
 ```sh
 cargo test -p chronos-harness --test macro_model -- --nocapture
-cargo run -q -p chronos-cli -- macro-model --liberty fixtures/chronos_test_stdcells.lib \
+cargo run -q -p chronos --bin chronos -- macro-model --liberty fixtures/chronos_test_stdcells.lib \
   --verilog fixtures/rc_pipeline/rc_pipeline.v --sdc fixtures/rc_pipeline/rc_pipeline.sdc \
   --spef fixtures/rc_pipeline/rc_pipeline.spef --slews 10,20,30,40 --loads 1,2,3,4,5,10 --out build
 ```

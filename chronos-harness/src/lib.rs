@@ -26,4 +26,4 @@ pub mod fixtures;
 pub mod opensta;
 
 // The two formats are defined beside the `chronos` command that writes them.
-pub use chronos_cli::{guidance, report};
+pub use chronos::cli::{guidance, report};

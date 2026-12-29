@@ -9,4 +9,4 @@ authors.workspace = true
 publish = false
 
 [dependencies]
-chronos = { path = "../chronos" }
+chronos = { path = "../chronos", default-features = false }

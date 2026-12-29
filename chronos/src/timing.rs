@@ -4,11 +4,13 @@
 use std::io::Write;
 use std::path::PathBuf;
 
+use chronos::cli::guidance::GuidanceReport;
+use chronos::cli::report::TimingReport;
+use chronos::graph::GraphError;
 use chronos::pnr_guidance::{guidance, GuidanceOptions};
 use chronos::sdf;
-use chronos::sta::{self, AnalysisOptions, StaError, TimingResult, WireModel};
-use chronos_cli::guidance::GuidanceReport;
-use chronos_cli::report::TimingReport;
+use chronos::spef::TreeError;
+use chronos::sta::{self, AnalysisOptions, AnnotationError, StaError, TimingResult, WireModel};
 
 use crate::input::{named, Design, DesignFiles};
 
@@ -137,7 +139,8 @@ pub fn run(command: Command, args: &[String]) -> Result<(), String> {
     }
 }
 
-/// The analysis of the design, its errors naming the file they come from.
+/// Name the input when the error identifies one source. Otherwise keep the
+/// engine's diagnostic about the design object.
 fn analyze(
     files: &DesignFiles,
     design: &Design<'_>,
@@ -151,12 +154,28 @@ fn analyze(
     )
     .map_err(|error| {
         let path = match &error {
-            StaError::Annotation(_) => files.spef.as_ref().unwrap_or(&files.verilog),
-            StaError::MissingTable { .. }
+            StaError::Annotation(
+                AnnotationError::NotATree {
+                    error: TreeError::InvalidExtraCap { .. },
+                    ..
+                }
+                | AnnotationError::WireLoad { .. },
+            ) => None,
+            StaError::Annotation(_) => files.spef.as_ref(),
+            StaError::Graph(
+                GraphError::NoRelatedPin { .. } | GraphError::UnknownRelatedPin { .. },
+            )
+            | StaError::MissingTable { .. }
             | StaError::InvalidTransition { .. }
             | StaError::DelayVariable { .. }
-            | StaError::ConstraintVariable { .. } => &files.liberty,
-            StaError::UnknownInputPort { .. }
+            | StaError::ConstraintVariable { .. }
+            | StaError::SlewThresholds { .. } => Some(&files.liberty),
+            StaError::NegativeCapacitance { value, .. } => load_source(files, design, *value),
+            StaError::NoEdges { .. }
+            | StaError::NonPositivePeriod { .. }
+            | StaError::InvalidDerate { .. }
+            | StaError::ConflictingWireLoads { .. }
+            | StaError::UnknownInputPort { .. }
             | StaError::UnknownOutputPort { .. }
             | StaError::UnknownNet { .. }
             | StaError::UnknownClock { .. }
@@ -164,11 +183,39 @@ fn analyze(
             | StaError::UnconstrainedClockSource { .. }
             | StaError::SharedClockSource { .. }
             | StaError::UnsupportedException { .. }
-            | StaError::ExceptionBudget { .. } => &files.sdc,
-            _ => &files.verilog,
+            | StaError::ExceptionBudget { .. } => Some(&files.sdc),
+            _ => None,
         };
-        named(path)(error)
+        match path {
+            Some(path) => named(path)(error),
+            None => error.to_string(),
+        }
     })
+}
+
+/// A negative capacitance can come from a wire or port load in the SDC,
+/// or a receiver pin in Liberty. Both can state the same value.
+fn load_source<'a>(files: &'a DesignFiles, design: &Design<'_>, value: f64) -> Option<&'a PathBuf> {
+    let constraints = &design.constraints;
+    let sdc = constraints.wire_caps.values().any(|&cap| cap == value)
+        || constraints
+            .outputs
+            .values()
+            .any(|port| port.pin_load == value);
+    let liberty = design
+        .netlist
+        .instances
+        .iter()
+        .flat_map(|instance| &instance.pins)
+        .any(|pin| {
+            let pin = pin.pin;
+            [pin.capacitance, pin.rise_capacitance, pin.fall_capacitance].contains(&Some(value))
+        });
+    match (sdc, liberty) {
+        (true, false) => Some(&files.sdc),
+        (false, true) => Some(&files.liberty),
+        _ => None,
+    }
 }
 
 /// The text of the document of `command`, ending in a newline.

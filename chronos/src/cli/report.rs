@@ -10,7 +10,7 @@
 //! report always produces the same JSON text. Times are picoseconds and
 //! capacitances femtofarads, whatever units the source used.
 
-use chronos::sta;
+use crate::sta;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -427,13 +427,15 @@ impl TimingReport {
     /// a report of the oracle carries, in place. The clock definitions are
     /// left as the constraints state them.
     pub fn round(&mut self) {
-        self.worst_negative_slack_ps = rounded(self.worst_negative_slack_ps);
-        self.total_negative_slack_ps = rounded(self.total_negative_slack_ps);
         for endpoint in &mut self.endpoints {
             endpoint.slack_ps = rounded(endpoint.slack_ps);
             endpoint.arrival_ps = rounded(endpoint.arrival_ps);
             endpoint.required_ps = rounded(endpoint.required_ps);
         }
+        // The validator and readers sum the displayed slacks.
+        let (worst, total) = slack_totals(&self.endpoints);
+        self.worst_negative_slack_ps = worst;
+        self.total_negative_slack_ps = rounded(total);
         for path in &mut self.paths {
             path.slack_ps = rounded(path.slack_ps);
             path.arrival_ps = rounded(path.arrival_ps);
@@ -453,6 +455,10 @@ impl TimingReport {
                 point.clock_latency_ps = point.clock_latency_ps.map(rounded);
                 point.slew_ps = point.slew_ps.map(rounded);
                 point.cap_ff = point.cap_ff.map(rounded);
+            }
+            for borrow in &mut path.borrows {
+                borrow.borrowed_ps = rounded(borrow.borrowed_ps);
+                borrow.limit_ps = rounded(borrow.limit_ps);
             }
             for adjustment in &mut path.adjustments {
                 adjustment.delay_ps = rounded(adjustment.delay_ps);

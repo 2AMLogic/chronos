@@ -70,11 +70,11 @@ the checks the model hides. See
 
 ## Time a design
 
-The `chronos` command (package `chronos-cli`) times your own Liberty library,
+The `chronos` command times your own Liberty library,
 gate-level Verilog, SDC and, optionally, SPEF. From the repository root:
 
 ```sh
-cargo run -p chronos-cli -- report \
+cargo run -p chronos --bin chronos -- report \
   --liberty fixtures/chronos_test_stdcells.lib \
   --verilog fixtures/rc_pipeline/rc_pipeline.v \
   --sdc fixtures/rc_pipeline/rc_pipeline.sdc \
