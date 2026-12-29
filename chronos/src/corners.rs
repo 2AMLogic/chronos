@@ -3,8 +3,9 @@
 //!
 //! The corners are taken in the order of their names, whatever the order of
 //! the arguments, so the document and the diagnostics do not depend on it.
-//! The first of them is the one the netlist is linked against and the timing
-//! graph is built from.
+//! The first of them is the one the timing graph is built from. The Verilog
+//! file is linked against every library, since which instances are cells and
+//! which are modules, and so the hierarchy, depends on the library.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
@@ -15,7 +16,7 @@ use std::sync::Mutex;
 use chronos::cli::report::{CornerReport, MergedReport, TimingReport};
 use chronos::graph::GraphError;
 use chronos::liberty::Library;
-use chronos::netlist::parse as parse_verilog;
+use chronos::netlist::{parse as parse_verilog, Netlist};
 use chronos::spef::Spef;
 use chronos::sta::{self, AnalysisOptions, Corner, CornerError, StaError};
 
@@ -120,6 +121,19 @@ impl CornerFiles {
     }
 }
 
+/// Whether two elaborations of one Verilog file have the same top module and
+/// the same leaf instances, each of the same cell.
+fn same_instances(first: &Netlist<'_>, other: &Netlist<'_>) -> bool {
+    let cells = |netlist| {
+        let netlist: &Netlist<'_> = netlist;
+        netlist
+            .instances
+            .iter()
+            .map(|instance| (&instance.name, &instance.cell.name))
+    };
+    first.module == other.module && cells(first).eq(cells(other))
+}
+
 /// `work` of each of `items`, in their order, on up to `threads` threads.
 fn each<T: Sync, U: Send>(items: &[T], threads: usize, work: impl Fn(&T) -> U + Sync) -> Vec<U> {
     let threads = threads.min(items.len());
@@ -179,19 +193,30 @@ pub fn report(
     let netlist = link_source(&source, top, library, verilog)
         .map_err(|error| first.error(format!("{}: {error}", first.liberty.display())))?;
 
-    // One set of constraints serves every corner, so every library has to
-    // read the SDC file alike: its units and the cells it drives ports with.
+    // One set of constraints and one flat netlist serve every corner, so
+    // every library has to elaborate the Verilog file alike, and to read the
+    // SDC file alike: its units and the cells it drives ports with.
     let text = read(sdc)?;
     let constraints =
         read_constraints(&text, &netlist, library, sdc).map_err(|error| first.error(error))?;
     for (corner, (library, _)) in files.iter().zip(&read_corners).skip(1) {
+        let liberty = corner.liberty.display();
+        let linked = link_source(&source, top, library, verilog)
+            .map_err(|error| corner.error(format!("{liberty}: {error}")))?;
+        if !same_instances(&netlist, &linked) {
+            return Err(corner.error(format!(
+                "{liberty}: {} elaborates to other instances than with the library of \
+                 corner {:?} (a name is a cell of one library and a module in the other)",
+                verilog.display(),
+                first.name
+            )));
+        }
         let own =
-            read_constraints(&text, &netlist, library, sdc).map_err(|error| corner.error(error))?;
+            read_constraints(&text, &linked, library, sdc).map_err(|error| corner.error(error))?;
         if own != constraints {
             return Err(corner.error(format!(
-                "{}: reads {} otherwise than the library of corner {:?} does (other units, \
-                 or another pin order in a driving cell)",
-                corner.liberty.display(),
+                "{liberty}: reads {} otherwise than the library of corner {:?} does (other \
+                 units, or another pin order in a driving cell)",
                 sdc.display(),
                 first.name
             )));
@@ -253,6 +278,13 @@ pub fn report(
 
     let mut merged = MergedReport::from_sta(&netlist.module, &timing, usize::MAX);
     merged.round();
+    // JSON has no number for these: it would be written as `null`.
+    if let Some(row) = merged.rows.iter().find(|row| !row.slack_ps.is_finite()) {
+        return Err(format!(
+            "corner {:?}: the slack at {:?} is not a finite number",
+            row.corner, row.endpoint
+        ));
+    }
     if args.reports {
         for corner in &timing.corners {
             let mut report = TimingReport::from_sta(&netlist.module, &constraints, &corner.result);

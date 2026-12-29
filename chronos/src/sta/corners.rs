@@ -95,7 +95,7 @@ impl<'lib> Corner<'lib> {
 /// netlist borrows the cells of the library it is linked against; the
 /// timing graph is made once, from the first corner, and every other corner
 /// takes its topology ([`CornerGraph::rebind`]) after its cells
-/// have been checked against the preceding corner's. Each corner is analyzed
+/// have been checked against the first corner's. Each corner is analyzed
 /// with its parasitics and its options as
 /// [`analyze_with_options`](super::analyze_with_options) would, so a
 /// corner's [`TimingResult`] is that of a standalone run. The constraints
@@ -381,25 +381,36 @@ fn analyze_corner<'lib>(
     index: usize,
 ) -> Result<CornerResult, CornerError> {
     let corner = &corners[index];
-    let bound = match bound {
-        Some(bound) => bound,
-        None => bound.insert(CornerGraph::build_with_case(
+    let first_graph = || {
+        CornerGraph::build_with_case(
             netlist.clone(),
             graph_options(&corners[0]),
             &constraints.disabled,
             &constraints.case_values,
-        )?),
+        )
+    };
+    let bound = match bound {
+        Some(bound) => bound,
+        None => bound.insert(first_graph()?),
     };
     // A new graph is already that of the first corner.
     if index > 0 {
         let options = graph_options(corner);
         let netlist = bind(bound.netlist(), corner)?;
         if let Err(error) = bound.rebind_with(netlist.clone(), options) {
+            // The graph holds whichever corner this thread took last, and the
+            // diagnostic must not depend on that: it is stated against the
+            // first corner, on a graph of its own.
+            let mut reference = first_graph()?;
+            let error = reference
+                .rebind_with(netlist.clone(), options)
+                .err()
+                .unwrap_or(error);
             // The option is at fault where the cells agree without the change
             // to it.
             let corner = corner.name.clone();
             return Err(
-                if options != bound.options() && bound.rebind(netlist).is_ok() {
+                if options != reference.options() && reference.rebind(netlist).is_ok() {
                     CornerError::GraphOptions { corner }
                 } else {
                     CornerError::Topology { corner, error }

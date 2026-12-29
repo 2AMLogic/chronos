@@ -711,3 +711,165 @@ fn bad_corner_options_are_errors() {
         &["need --corner"],
     );
 }
+
+/// `report` of the files at two corners, `a` at `a` and `b` at `b`.
+fn two_corners(a: &Path, b: &Path, verilog: &Path, sdc: &Path, extra: &[&str]) -> Output {
+    let (a, b) = (format!("a={}", text(a)), format!("b={}", text(b)));
+    let mut args = vec!["report", "--corner", &a, "--corner", &b];
+    args.extend(["--verilog", text(verilog), "--sdc", text(sdc)]);
+    args.extend(extra);
+    chronos(&args)
+}
+
+#[test]
+fn a_corner_resolves_the_driving_cells_with_its_own_library() {
+    let dir = scratch("corner_driving_pin");
+    let data = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../chronos-harness/tests/data/opensta/driving_cell");
+    let cells = std::fs::read_to_string(data.join("driving_cell.lib")).expect("the cells");
+    // Corner `b` declares NAND2X/B ahead of NAND2X/A, the tables unchanged,
+    // so the default `-from_pin` of the driving cell is another one.
+    let nand = cells.find("cell ( NAND2X )").expect("the cell");
+    let at = |name: &str| nand + cells[nand..].find(name).expect("a pin");
+    let (a, b, zn) = (at("pin ( A )"), at("pin ( B )"), at("pin ( ZN )"));
+    let swapped = format!(
+        "{}{}{}{}",
+        &cells[..a],
+        &cells[b..zn],
+        &cells[a..b],
+        &cells[zn..]
+    );
+    let swapped = write(&dir, "swapped.lib", &swapped);
+    fails(
+        two_corners(
+            &data.join("driving_cell.lib"),
+            &swapped,
+            &data.join("driving_cell.v"),
+            &data.join("driving_cell.sdc"),
+            &["--corner-reports"],
+        ),
+        &["corner \"b\"", "swapped.lib", "pin order"],
+    );
+}
+
+#[test]
+fn a_corner_that_elaborates_another_hierarchy_is_an_error() {
+    let dir = scratch("corner_hierarchy");
+    let cells = std::fs::read_to_string(fixtures::cells()).expect("the cells");
+    // The corner `a` has no cell BUF, so the module of that name is used.
+    assert!(cells.contains("cell ( BUF )") || cells.contains("cell (BUF)"));
+    let without = cells
+        .replace("cell ( BUF )", "cell ( OTHER )")
+        .replace("cell (BUF)", "cell (OTHER)");
+    let without = write(&dir, "without.lib", &without);
+    let verilog = write(
+        &dir,
+        "top.v",
+        "module BUF (A, Z);\n  input A;\n  output Z;\n  wire n;\n  INV i1 (.A(A), .ZN(n));\n  \
+         INV i2 (.A(n), .ZN(Z));\nendmodule\nmodule top (din, dout);\n  input din;\n  \
+         output dout;\n  BUF u (.A(din), .Z(dout));\nendmodule\n",
+    );
+    let sdc = write(
+        &dir,
+        "top.sdc",
+        "create_clock -name vclk -period 100\nset_input_delay 0 -clock vclk [get_ports din]\n\
+         set_input_transition 10 [get_ports din]\nset_output_delay 0 -clock vclk [get_ports dout]\n",
+    );
+    for (a, b) in [
+        (without.as_path(), fixtures::cells()),
+        (fixtures::cells().as_path(), without.clone()),
+    ] {
+        fails(
+            two_corners(a, &b, &verilog, &sdc, &["--top", "top"]),
+            &["corner \"b\"", "top.v", "other instances"],
+        );
+    }
+}
+
+#[test]
+fn a_topology_mismatch_is_stated_against_the_first_corner_on_any_threads() {
+    let dir = scratch("corner_arc_order");
+    let [(_, cells, _), ..] = three_corners();
+    let text_of = std::fs::read_to_string(&cells).expect("the cells");
+    // The setup and hold groups of DFF/D.
+    let group = |kind: &str| {
+        let cell = text_of.find("cell ( DFF )").expect("the flip-flop");
+        let at = cell + text_of[cell..].find(kind).expect("a check");
+        let start = text_of[..at]
+            .rfind("timing ()")
+            .or_else(|| text_of[..at].rfind("timing()"));
+        let start = start.expect("a timing group");
+        let mut depth = 0;
+        let mut end = start;
+        for (index, byte) in text_of[start..].bytes().enumerate() {
+            match byte {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = start + index + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        start..end
+    };
+    let (setup, hold) = (
+        group("timing_type : setup_rising;"),
+        group("timing_type : hold_rising;"),
+    );
+    assert!(setup.end <= hold.start);
+    let reversed = format!(
+        "{}{}{}{}{}",
+        &text_of[..setup.start],
+        &text_of[hold.clone()],
+        &text_of[setup.end..hold.start],
+        &text_of[setup.clone()],
+        &text_of[hold.end..]
+    );
+    let without = format!("{}{}", &text_of[..hold.start], &text_of[hold.end..]);
+    let reversed = write(&dir, "reversed.lib", &reversed);
+    let without = write(&dir, "without_hold.lib", &without);
+    let fixture = fixture("rc_pipeline");
+    let (verilog, sdc) = (fixture.verilog(), fixture.sdc());
+    let third = format!("c={}", text(&without));
+    let run = |threads| {
+        let extra = ["--corner", third.as_str(), "--threads", threads];
+        let output = two_corners(&cells, &reversed, &verilog, &sdc, &extra);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let expected = run("1");
+    assert!(expected.contains("\"c\""), "{expected}");
+    for threads in ["2", "3", "8"] {
+        for _ in 0..5 {
+            assert_eq!(run(threads), expected, "at {threads} threads");
+        }
+    }
+}
+
+#[test]
+fn a_huge_slack_stays_a_number_in_the_merged_rows() {
+    let dir = scratch("corner_huge_slack");
+    let fixture = fixture("inv_chain");
+    let constraints = std::fs::read_to_string(fixture.sdc()).expect("the constraints");
+    let from = "set_output_delay 50 ";
+    assert!(constraints.contains(from));
+    let sdc = write(
+        &dir,
+        "huge.sdc",
+        &constraints.replace(from, "set_output_delay 1e305 "),
+    );
+    let cells = fixtures::cells();
+    for extra in [&[][..], &["--corner-reports"][..]] {
+        let output = two_corners(&cells, &cells, &fixture.verilog(), &sdc, extra);
+        let merged = json(&stdout_of(output));
+        let rows = merged["rows"].as_array().expect("rows");
+        assert!(rows.iter().all(|row| row["slack_ps"].is_f64()), "{merged}");
+        assert!(rows
+            .iter()
+            .any(|row| row["slack_ps"].as_f64() < Some(-1e304)));
+    }
+}
