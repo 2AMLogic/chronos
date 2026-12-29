@@ -618,6 +618,13 @@ impl OpenSta {
     /// for [`parse_clock_limits`] to read. Paths resolve as for
     /// [`Self::report`].
     pub fn clock_limits_raw(&self, run: &StaRun) -> Result<String, OracleError> {
+        self.report_raw(run)
+    }
+
+    /// Runs the same command file as [`Self::report`] and returns the
+    /// program's stdout as it came, for a capture. Paths resolve as for
+    /// [`Self::report`].
+    pub fn report_raw(&self, run: &StaRun) -> Result<String, OracleError> {
         let output = self.with_command_file(run, Command::output)?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         if !output.status.success() {

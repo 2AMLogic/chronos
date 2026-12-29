@@ -1,0 +1,552 @@
+CHRONOS_DESIGN	top
+CHRONOS_CLOCK	clka	100.000000
+CHRONOS_SOURCE	clka	clka
+CHRONOS_CLOCK	clkb	150.000000
+CHRONOS_SOURCE	clkb	clkb
+CHRONOS_CLOCK	gclk	0.000000
+CHRONOS_SOURCE	gclk	u_div/gck
+Clock                   Period          Waveform
+----------------------------------------------------
+clka                  100.0000      0.0000   50.0000
+clkb                  150.0000      0.0000   75.0000
+gclk                  200.0000      0.0000  100.0000 (generated)
+Startpoint: din[0] (input port clocked by clka)
+Endpoint: u_a/r0 (rising edge-triggered flip-flop clocked by clka)
+Path Group: clka
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock clka (rise edge)
+                              0.0000    0.0000   clock network delay (propagated)
+                             15.0000   15.0000 ^ input external delay
+     1    2.0000   20.0000    0.0000   15.0000 ^ din[0] (in)
+                                                 din[0] (net)
+                   20.0000    0.0000   15.0000 ^ u_a/r0/D (DFF)
+                                       15.0000   data arrival time
+
+                              0.0000    0.0000   clock clka (rise edge)
+                              0.0000    0.0000   clock source latency
+     3    4.5000   20.0000    0.0000    0.0000 ^ clka (in)
+                                                 clka (net)
+                   20.0000    0.0000    0.0000 ^ u_a/r0/CK (DFF)
+                              0.0000    0.0000   clock reconvergence pessimism
+                              5.0000    5.0000   library hold time
+                                        5.0000   data required time
+-------------------------------------------------------------------------------------
+                                        5.0000   data required time
+                                      -15.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       10.0000   slack (MET)
+
+
+Startpoint: din[1] (input port clocked by clka)
+Endpoint: u_a/r1 (rising edge-triggered flip-flop clocked by clka)
+Path Group: clka
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock clka (rise edge)
+                              0.0000    0.0000   clock network delay (propagated)
+                             15.0000   15.0000 ^ input external delay
+     1    2.0000   20.0000    0.0000   15.0000 ^ din[1] (in)
+                                                 din[1] (net)
+                   20.0000    0.0000   15.0000 ^ u_a/r1/D (DFF)
+                                       15.0000   data arrival time
+
+                              0.0000    0.0000   clock clka (rise edge)
+                              0.0000    0.0000   clock source latency
+     3    4.5000   20.0000    0.0000    0.0000 ^ clka (in)
+                                                 clka (net)
+                   20.0000    0.0000    0.0000 ^ u_a/r1/CK (DFF)
+                              0.0000    0.0000   clock reconvergence pessimism
+                              5.0000    5.0000   library hold time
+                                        5.0000   data required time
+-------------------------------------------------------------------------------------
+                                        5.0000   data required time
+                                      -15.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       10.0000   slack (MET)
+
+
+Startpoint: u_div/r (rising edge-triggered flip-flop clocked by clka)
+Endpoint: u_div/r (rising edge-triggered flip-flop clocked by clka)
+Path Group: clka
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock clka (rise edge)
+                              0.0000    0.0000   clock source latency
+     3    4.5000   20.0000    0.0000    0.0000 ^ clka (in)
+                                                 clka (net)
+                   20.0000    0.0000    0.0000 ^ u_div/r/CK (DFF)
+     2    4.0000   16.0000   33.4000   33.4000 ^ u_div/r/Q (DFF)
+                                                 u_div/q (net)
+                   16.0000    0.0000   33.4000 ^ u_div/i/A (INV)
+     1    2.0000   14.2000   21.0000   54.4000 v u_div/i/ZN (INV)
+                                                 u_div/nq (net)
+                   14.2000    0.0000   54.4000 v u_div/r/D (DFF)
+                                       54.4000   data arrival time
+
+                              0.0000    0.0000   clock clka (rise edge)
+                              0.0000    0.0000   clock source latency
+     3    4.5000   20.0000    0.0000    0.0000 ^ clka (in)
+                                                 clka (net)
+                   20.0000    0.0000    0.0000 ^ u_div/r/CK (DFF)
+                              0.0000    0.0000   clock reconvergence pessimism
+                              3.4200    3.4200   library hold time
+                                        3.4200   data required time
+-------------------------------------------------------------------------------------
+                                        3.4200   data required time
+                                      -54.4000   data arrival time
+-------------------------------------------------------------------------------------
+                                       50.9800   slack (MET)
+
+
+Startpoint: u_a/r0 (rising edge-triggered flip-flop clocked by clka)
+Endpoint: u_b/r0 (rising edge-triggered flip-flop clocked by clkb)
+Path Group: clkb
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock clka (rise edge)
+                              0.0000    0.0000   clock source latency
+     3    4.5000   20.0000    0.0000    0.0000 ^ clka (in)
+                                                 clka (net)
+                   20.0000    0.0000    0.0000 ^ u_a/r0/CK (DFF)
+     1    4.0000   16.0000   33.4000   33.4000 ^ u_a/r0/Q (DFF)
+                                                 u_a/n[0] (net)
+                   16.0000    0.0000   33.4000 ^ u_a/u0/A (INV)
+     2    4.0000   15.2000   22.2000   55.6000 v u_a/u0/ZN (INV)
+                                                 s[0] (net)
+                   15.2000    0.0000   55.6000 v u_b/r0/D (DFF)
+                                       55.6000   data arrival time
+
+                              0.0000    0.0000   clock clkb (rise edge)
+                              0.0000    0.0000   clock source latency
+     2    3.0000   20.0000    0.0000    0.0000 ^ clkb (in)
+                                                 clkb (net)
+                   20.0000    0.0000    0.0000 ^ u_b/r0/CK (DFF)
+                              0.0000    0.0000   clock reconvergence pessimism
+                              3.5200    3.5200   library hold time
+                                        3.5200   data required time
+-------------------------------------------------------------------------------------
+                                        3.5200   data required time
+                                      -55.6000   data arrival time
+-------------------------------------------------------------------------------------
+                                       52.0800   slack (MET)
+
+
+Startpoint: u_b/r1 (rising edge-triggered flip-flop clocked by clkb)
+Endpoint: dout[2] (output port clocked by clkb)
+Path Group: clkb
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock clkb (rise edge)
+                              0.0000    0.0000   clock source latency
+     2    3.0000   20.0000    0.0000    0.0000 ^ clkb (in)
+                                                 clkb (net)
+                   20.0000    0.0000    0.0000 ^ u_b/r1/CK (DFF)
+     1    2.0000   15.0000   32.2000   32.2000 ^ u_b/r1/Q (DFF)
+                                                 u_b/n[1] (net)
+                   15.0000    0.0000   32.2000 ^ u_b/u1/A (BUF)
+     1    2.0000   14.0000   19.7000   51.9000 ^ u_b/u1/Z (BUF)
+                                                 t[1] (net)
+                   14.0000    0.0000   51.9000 ^ u_mix/B (NAND2)
+     1    5.0000   15.3000   15.0000   66.9000 v u_mix/ZN (NAND2)
+                                                 dout[2] (net)
+                   15.3000    0.0000   66.9000 v dout[2] (out)
+                                       66.9000   data arrival time
+
+                              0.0000    0.0000   clock clkb (rise edge)
+                              0.0000    0.0000   clock network delay (propagated)
+                              0.0000    0.0000   clock reconvergence pessimism
+                             -8.0000   -8.0000   output external delay
+                                       -8.0000   data required time
+-------------------------------------------------------------------------------------
+                                       -8.0000   data required time
+                                      -66.9000   data arrival time
+-------------------------------------------------------------------------------------
+                                       74.9000   slack (MET)
+
+
+Startpoint: u_a/r1 (rising edge-triggered flip-flop clocked by clka)
+Endpoint: u_g/r0 (rising edge-triggered flip-flop clocked by gclk)
+Path Group: gclk
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock clka (rise edge)
+                              0.0000    0.0000   clock source latency
+     3    4.5000   20.0000    0.0000    0.0000 ^ clka (in)
+                                                 clka (net)
+                   20.0000    0.0000    0.0000 ^ u_a/r1/CK (DFF)
+     1    2.0000   15.0000   29.2000   29.2000 v u_a/r1/Q (DFF)
+                                                 u_a/n[1] (net)
+                   15.0000    0.0000   29.2000 v u_a/u1/A (BUF)
+     2    8.0000   17.0000   23.3000   52.5000 v u_a/u1/Z (BUF)
+                                                 s[1] (net)
+                   17.0000    0.0000   52.5000 v u_g/r0/D (DFF)
+                                       52.5000   data arrival time
+
+                              0.0000    0.0000   clock gclk (rise edge)
+                              0.0000    0.0000   clock source latency
+     3    4.5000   20.0000    0.0000    0.0000 ^ clka (in)
+                                                 clka (net)
+                   20.0000    0.0000    0.0000 ^ u_div/r/CK (DFF)
+     2    4.0000   16.0000   33.4000   33.4000 ^ u_div/r/Q (DFF)
+                                                 u_div/q (net)
+                   16.0000    0.0000   33.4000 ^ u_div/out/A (BUF)
+     2    6.0000   16.2000   22.4000   55.8000 ^ u_div/out/Z (BUF)
+                                                 gck (net)
+                   16.2000    0.0000   55.8000 ^ u_g/r0/CK (DFF)
+                              0.0000   55.8000   clock reconvergence pessimism
+                              3.7000   59.5000   library hold time
+                                       59.5000   data required time
+-------------------------------------------------------------------------------------
+                                       59.5000   data required time
+                                      -52.5000   data arrival time
+-------------------------------------------------------------------------------------
+                                       -7.0000   slack (VIOLATED)
+
+
+Startpoint: u_a/r0 (rising edge-triggered flip-flop clocked by clka)
+Endpoint: u_g/r1 (rising edge-triggered flip-flop clocked by gclk)
+Path Group: gclk
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock clka (rise edge)
+                              0.0000    0.0000   clock source latency
+     3    4.5000   20.0000    0.0000    0.0000 ^ clka (in)
+                                                 clka (net)
+                   20.0000    0.0000    0.0000 ^ u_a/r0/CK (DFF)
+     1    4.0000   16.0000   33.4000   33.4000 ^ u_a/r0/Q (DFF)
+                                                 u_a/n[0] (net)
+                   16.0000    0.0000   33.4000 ^ u_a/u0/A (INV)
+     2    4.0000   15.2000   22.2000   55.6000 v u_a/u0/ZN (INV)
+                                                 s[0] (net)
+                   15.2000    0.0000   55.6000 v u_g/r1/D (DFF)
+                                       55.6000   data arrival time
+
+                              0.0000    0.0000   clock gclk (rise edge)
+                              0.0000    0.0000   clock source latency
+     3    4.5000   20.0000    0.0000    0.0000 ^ clka (in)
+                                                 clka (net)
+                   20.0000    0.0000    0.0000 ^ u_div/r/CK (DFF)
+     2    4.0000   16.0000   33.4000   33.4000 ^ u_div/r/Q (DFF)
+                                                 u_div/q (net)
+                   16.0000    0.0000   33.4000 ^ u_div/out/A (BUF)
+     2    6.0000   16.2000   22.4000   55.8000 ^ u_div/out/Z (BUF)
+                                                 gck (net)
+                   16.2000    0.0000   55.8000 ^ u_g/r1/CK (DFF)
+                              0.0000   55.8000   clock reconvergence pessimism
+                              3.5200   59.3200   library hold time
+                                       59.3200   data required time
+-------------------------------------------------------------------------------------
+                                       59.3200   data required time
+                                      -55.6000   data arrival time
+-------------------------------------------------------------------------------------
+                                       -3.7200   slack (VIOLATED)
+
+
+Startpoint: u_div/r (rising edge-triggered flip-flop clocked by clka)
+Endpoint: u_div/r (rising edge-triggered flip-flop clocked by clka)
+Path Group: clka
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock clka (rise edge)
+                              0.0000    0.0000   clock source latency
+     3    4.5000   20.0000    0.0000    0.0000 ^ clka (in)
+                                                 clka (net)
+                   20.0000    0.0000    0.0000 ^ u_div/r/CK (DFF)
+     2    4.0000   16.0000   30.4000   30.4000 v u_div/r/Q (DFF)
+                                                 u_div/q (net)
+                   16.0000    0.0000   30.4000 v u_div/i/A (INV)
+     1    2.0000   14.2000   28.0000   58.4000 ^ u_div/i/ZN (INV)
+                                                 u_div/nq (net)
+                   14.2000    0.0000   58.4000 ^ u_div/r/D (DFF)
+                                       58.4000   data arrival time
+
+                            100.0000  100.0000   clock clka (rise edge)
+                              0.0000  100.0000   clock source latency
+     3    4.5000   20.0000    0.0000  100.0000 ^ clka (in)
+                                                 clka (net)
+                   20.0000    0.0000  100.0000 ^ u_div/r/CK (DFF)
+                              0.0000  100.0000   clock reconvergence pessimism
+                            -11.5500   88.4500   library setup time
+                                       88.4500   data required time
+-------------------------------------------------------------------------------------
+                                       88.4500   data required time
+                                      -58.4000   data arrival time
+-------------------------------------------------------------------------------------
+                                       30.0500   slack (MET)
+
+
+Startpoint: din[0] (input port clocked by clka)
+Endpoint: u_a/r0 (rising edge-triggered flip-flop clocked by clka)
+Path Group: clka
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock clka (rise edge)
+                              0.0000    0.0000   clock network delay (propagated)
+                             15.0000   15.0000 ^ input external delay
+     1    2.0000   20.0000    0.0000   15.0000 ^ din[0] (in)
+                                                 din[0] (net)
+                   20.0000    0.0000   15.0000 ^ u_a/r0/D (DFF)
+                                       15.0000   data arrival time
+
+                            100.0000  100.0000   clock clka (rise edge)
+                              0.0000  100.0000   clock source latency
+     3    4.5000   20.0000    0.0000  100.0000 ^ clka (in)
+                                                 clka (net)
+                   20.0000    0.0000  100.0000 ^ u_a/r0/CK (DFF)
+                              0.0000  100.0000   clock reconvergence pessimism
+                            -13.0000   87.0000   library setup time
+                                       87.0000   data required time
+-------------------------------------------------------------------------------------
+                                       87.0000   data required time
+                                      -15.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       72.0000   slack (MET)
+
+
+Startpoint: din[1] (input port clocked by clka)
+Endpoint: u_a/r1 (rising edge-triggered flip-flop clocked by clka)
+Path Group: clka
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock clka (rise edge)
+                              0.0000    0.0000   clock network delay (propagated)
+                             15.0000   15.0000 ^ input external delay
+     1    2.0000   20.0000    0.0000   15.0000 ^ din[1] (in)
+                                                 din[1] (net)
+                   20.0000    0.0000   15.0000 ^ u_a/r1/D (DFF)
+                                       15.0000   data arrival time
+
+                            100.0000  100.0000   clock clka (rise edge)
+                              0.0000  100.0000   clock source latency
+     3    4.5000   20.0000    0.0000  100.0000 ^ clka (in)
+                                                 clka (net)
+                   20.0000    0.0000  100.0000 ^ u_a/r1/CK (DFF)
+                              0.0000  100.0000   clock reconvergence pessimism
+                            -13.0000   87.0000   library setup time
+                                       87.0000   data required time
+-------------------------------------------------------------------------------------
+                                       87.0000   data required time
+                                      -15.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       72.0000   slack (MET)
+
+
+Startpoint: u_a/r0 (rising edge-triggered flip-flop clocked by clka)
+Endpoint: u_b/r0 (rising edge-triggered flip-flop clocked by clkb)
+Path Group: clkb
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                            100.0000  100.0000   clock clka (rise edge)
+                              0.0000  100.0000   clock source latency
+     3    4.5000   20.0000    0.0000  100.0000 ^ clka (in)
+                                                 clka (net)
+                   20.0000    0.0000  100.0000 ^ u_a/r0/CK (DFF)
+     1    4.0000   16.0000   30.4000  130.4000 v u_a/r0/Q (DFF)
+                                                 u_a/n[0] (net)
+                   16.0000    0.0000  130.4000 v u_a/u0/A (INV)
+     2    4.0000   15.2000   29.6000  160.0000 ^ u_a/u0/ZN (INV)
+                                                 s[0] (net)
+                   15.2000    0.0000  160.0000 ^ u_b/r0/D (DFF)
+                                      160.0000   data arrival time
+
+                            150.0000  150.0000   clock clkb (rise edge)
+                              0.0000  150.0000   clock source latency
+     2    3.0000   20.0000    0.0000  150.0000 ^ clkb (in)
+                                                 clkb (net)
+                   20.0000    0.0000  150.0000 ^ u_b/r0/CK (DFF)
+                              0.0000  150.0000   clock reconvergence pessimism
+                            -11.8000  138.2000   library setup time
+                                      138.2000   data required time
+-------------------------------------------------------------------------------------
+                                      138.2000   data required time
+                                     -160.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                      -21.8000   slack (VIOLATED)
+
+
+Startpoint: u_b/r0 (rising edge-triggered flip-flop clocked by clkb)
+Endpoint: dout[2] (output port clocked by clkb)
+Path Group: clkb
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock clkb (rise edge)
+                              0.0000    0.0000   clock source latency
+     2    3.0000   20.0000    0.0000    0.0000 ^ clkb (in)
+                                                 clkb (net)
+                   20.0000    0.0000    0.0000 ^ u_b/r0/CK (DFF)
+     1    2.0000   15.0000   32.2000   32.2000 ^ u_b/r0/Q (DFF)
+                                                 u_b/n[0] (net)
+                   15.0000    0.0000   32.2000 ^ u_b/u0/A (INV)
+     1    2.0000   14.0000   20.7000   52.9000 v u_b/u0/ZN (INV)
+                                                 t[0] (net)
+                   14.0000    0.0000   52.9000 v u_mix/A (NAND2)
+     1    5.0000   15.3000   19.2000   72.1000 ^ u_mix/ZN (NAND2)
+                                                 dout[2] (net)
+                   15.3000    0.0000   72.1000 ^ dout[2] (out)
+                                       72.1000   data arrival time
+
+                            150.0000  150.0000   clock clkb (rise edge)
+                              0.0000  150.0000   clock network delay (propagated)
+                              0.0000  150.0000   clock reconvergence pessimism
+                             -8.0000  142.0000   output external delay
+                                      142.0000   data required time
+-------------------------------------------------------------------------------------
+                                      142.0000   data required time
+                                      -72.1000   data arrival time
+-------------------------------------------------------------------------------------
+                                       69.9000   slack (MET)
+
+
+Startpoint: u_a/r0 (rising edge-triggered flip-flop clocked by clka)
+Endpoint: u_g/r1 (rising edge-triggered flip-flop clocked by gclk)
+Path Group: gclk
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                            100.0000  100.0000   clock clka (rise edge)
+                              0.0000  100.0000   clock source latency
+     3    4.5000   20.0000    0.0000  100.0000 ^ clka (in)
+                                                 clka (net)
+                   20.0000    0.0000  100.0000 ^ u_a/r0/CK (DFF)
+     1    4.0000   16.0000   30.4000  130.4000 v u_a/r0/Q (DFF)
+                                                 u_a/n[0] (net)
+                   16.0000    0.0000  130.4000 v u_a/u0/A (INV)
+     2    4.0000   15.2000   29.6000  160.0000 ^ u_a/u0/ZN (INV)
+                                                 s[0] (net)
+                   15.2000    0.0000  160.0000 ^ u_g/r1/D (DFF)
+                                      160.0000   data arrival time
+
+                            200.0000  200.0000   clock gclk (rise edge)
+                              0.0000  200.0000   clock source latency
+     3    4.5000   20.0000    0.0000  200.0000 ^ clka (in)
+                                                 clka (net)
+                   20.0000    0.0000  200.0000 ^ u_div/r/CK (DFF)
+     2    4.0000   16.0000   33.4000  233.4000 ^ u_div/r/Q (DFF)
+                                                 u_div/q (net)
+                   16.0000    0.0000  233.4000 ^ u_div/out/A (BUF)
+     2    6.0000   16.2000   22.4000  255.8000 ^ u_div/out/Z (BUF)
+                                                 gck (net)
+                   16.2000    0.0000  255.8000 ^ u_g/r1/CK (DFF)
+                              0.0000  255.8000   clock reconvergence pessimism
+                            -11.8000  244.0000   library setup time
+                                      244.0000   data required time
+-------------------------------------------------------------------------------------
+                                      244.0000   data required time
+                                     -160.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       84.0000   slack (MET)
+
+
+Startpoint: u_a/r1 (rising edge-triggered flip-flop clocked by clka)
+Endpoint: u_g/r0 (rising edge-triggered flip-flop clocked by gclk)
+Path Group: gclk
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                            100.0000  100.0000   clock clka (rise edge)
+                              0.0000  100.0000   clock source latency
+     3    4.5000   20.0000    0.0000  100.0000 ^ clka (in)
+                                                 clka (net)
+                   20.0000    0.0000  100.0000 ^ u_a/r1/CK (DFF)
+     1    2.0000   15.0000   32.2000  132.2000 ^ u_a/r1/Q (DFF)
+                                                 u_a/n[1] (net)
+                   15.0000    0.0000  132.2000 ^ u_a/u1/A (BUF)
+     2    8.0000   17.0000   23.3000  155.5000 ^ u_a/u1/Z (BUF)
+                                                 s[1] (net)
+                   17.0000    0.0000  155.5000 ^ u_g/r0/D (DFF)
+                                      155.5000   data arrival time
+
+                            200.0000  200.0000   clock gclk (rise edge)
+                              0.0000  200.0000   clock source latency
+     3    4.5000   20.0000    0.0000  200.0000 ^ clka (in)
+                                                 clka (net)
+                   20.0000    0.0000  200.0000 ^ u_div/r/CK (DFF)
+     2    4.0000   16.0000   33.4000  233.4000 ^ u_div/r/Q (DFF)
+                                                 u_div/q (net)
+                   16.0000    0.0000  233.4000 ^ u_div/out/A (BUF)
+     2    6.0000   16.2000   22.4000  255.8000 ^ u_div/out/Z (BUF)
+                                                 gck (net)
+                   16.2000    0.0000  255.8000 ^ u_g/r0/CK (DFF)
+                              0.0000  255.8000   clock reconvergence pessimism
+                            -12.2500  243.5500   library setup time
+                                      243.5500   data required time
+-------------------------------------------------------------------------------------
+                                      243.5500   data required time
+                                     -155.5000   data arrival time
+-------------------------------------------------------------------------------------
+                                       88.0500   slack (MET)
+
+
+Startpoint: u_g/r1 (rising edge-triggered flip-flop clocked by gclk)
+Endpoint: dout[1] (output port clocked by gclk)
+Path Group: gclk
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock gclk (rise edge)
+                              0.0000    0.0000   clock source latency
+     3    4.5000   20.0000    0.0000    0.0000 ^ clka (in)
+                                                 clka (net)
+                   20.0000    0.0000    0.0000 ^ u_div/r/CK (DFF)
+     2    4.0000   16.0000   33.4000   33.4000 ^ u_div/r/Q (DFF)
+                                                 u_div/q (net)
+                   16.0000    0.0000   33.4000 ^ u_div/out/A (BUF)
+     2    6.0000   16.2000   22.4000   55.8000 ^ u_div/out/Z (BUF)
+                                                 gck (net)
+                   16.2000    0.0000   55.8000 ^ u_g/r1/CK (DFF)
+     1    2.0000   14.2400   31.0600   86.8600 ^ u_g/r1/Q (DFF)
+                                                 u_g/n[1] (net)
+                   14.2400    0.0000   86.8600 ^ u_g/u1/A (BUF)
+     1    5.0000   15.3480   21.2720  108.1320 ^ u_g/u1/Z (BUF)
+                                                 dout[1] (net)
+                   15.3480    0.0000  108.1320 ^ dout[1] (out)
+                                      108.1320   data arrival time
+
+                            200.0000  200.0000   clock gclk (rise edge)
+                              0.0000  200.0000   clock source latency
+     3    4.5000   20.0000    0.0000  200.0000 ^ clka (in)
+                                                 clka (net)
+                   20.0000    0.0000  200.0000 ^ u_div/r/CK (DFF)
+     2    4.0000   16.0000   33.4000  233.4000 ^ u_div/r/Q (DFF)
+                                                 u_div/q (net)
+                   16.0000    0.0000  233.4000 ^ u_div/out/A (BUF)
+     2    6.0000   16.2000   22.4000  255.8000 ^ u_div/out/Z (BUF)
+                                                 gck (net)
+                              0.0000  255.8000   clock reconvergence pessimism
+                             -8.0000  247.8000   output external delay
+                                      247.8000   data required time
+-------------------------------------------------------------------------------------
+                                      247.8000   data required time
+                                     -108.1320   data arrival time
+-------------------------------------------------------------------------------------
+                                      139.6680   slack (MET)
+
+

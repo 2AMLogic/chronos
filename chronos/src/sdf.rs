@@ -37,6 +37,8 @@
 //!   check end that no arrival reaches is an empty triple, `()`, which
 //!   annotates nothing; an entry that states nothing at all is left out.
 //!   Every number is written with six decimals.
+//! * **Hierarchy.** An instance inside module instances is written as its
+//!   path, `u_sub/u_leaf`, the divider between two levels not escaped.
 //! * **Names.** An instance, a port, a pin and a hierarchical path are
 //!   written bare when each of their parts is a simple identifier: not
 //!   empty, starting with a letter, `_` or `$`, and made of letters, digits,
@@ -258,7 +260,7 @@ pub fn write(netlist: &Netlist<'_>, annotations: &Annotations) -> Result<String,
         out.push_str(&format!(
             " (CELL\n  (CELLTYPE {})\n  (INSTANCE {})\n",
             quoted(&instance.cell.name),
-            name(&bit_name(&instance.name, None))
+            instance_name(netlist, cell.instance, None)
         ));
         if !delays.is_empty() {
             out.push_str("  (DELAY\n   (ABSOLUTE\n");
@@ -408,19 +410,34 @@ fn terminal(netlist: &Netlist<'_>, terminal: Terminal) -> Result<String, SdfErro
                 .ok_or_else(|| unknown(format!("net bit {}", net.0)))?
                 .name,
         )),
-        Terminal::Pin { instance, pin } => {
+        Terminal::Pin {
+            instance: index,
+            pin,
+        } => {
             let instance = netlist
                 .instances
-                .get(instance)
-                .ok_or_else(|| unknown(format!("instance {instance}")))?;
+                .get(index)
+                .ok_or_else(|| unknown(format!("instance {index}")))?;
             let pin = instance
                 .pins
                 .get(pin)
                 .ok_or_else(|| unknown(format!("pin {pin} of instance {}", instance.name)))?;
-            let instance = bit_name(&instance.name, None);
-            Ok(path(&[instance.as_str(), pin.pin.name.as_str()]))
+            Ok(instance_name(netlist, index, Some(&pin.pin.name)))
         }
     }
+}
+
+/// The path of instance `instance`, and of its pin `pin` if one is given, as
+/// the file writes it.
+fn instance_name(netlist: &Netlist<'_>, instance: usize, pin: Option<&str>) -> String {
+    let parts: Vec<String> = netlist
+        .instance_path(instance)
+        .iter()
+        .map(|part| bit_name(part, None))
+        .collect();
+    let mut parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+    parts.extend(pin);
+    path(&parts)
 }
 
 #[cfg(test)]

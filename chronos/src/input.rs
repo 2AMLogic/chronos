@@ -7,7 +7,7 @@ use std::fmt::Display;
 use std::path::{Path, PathBuf};
 
 use chronos::liberty::{parse as parse_library, Library};
-use chronos::netlist::{link, parse as parse_verilog, Netlist};
+use chronos::netlist::{link_design, parse as parse_verilog, Netlist};
 use chronos::sdc;
 use chronos::spef::{self, Spef};
 use chronos::sta::TimingConstraints;
@@ -18,7 +18,8 @@ pub struct DesignFiles {
     pub verilog: PathBuf,
     pub sdc: PathBuf,
     pub spef: Option<PathBuf>,
-    /// The module to time; the first of the Verilog file without it.
+    /// The module to time; without it, the one that no module of the Verilog
+    /// file instantiates, or the first where none instantiates another.
     pub top: Option<String>,
 }
 
@@ -42,16 +43,18 @@ impl DesignFiles {
         let library = Library::from_ast(&library).map_err(located(&self.liberty))?;
         let verilog = read(&self.verilog)?;
         let source = parse_verilog(&verilog).map_err(located(&self.verilog))?;
-        let module = match &self.top {
-            Some(name) => source
-                .module(name)
-                .ok_or_else(|| format!("no module {name:?} in {}", self.verilog.display()))?,
-            None => source
-                .modules
-                .first()
-                .ok_or_else(|| format!("no module in {}", self.verilog.display()))?,
-        };
-        let netlist = link(module, &library).map_err(located(&self.verilog))?;
+        // Modules that do not instantiate one another are no hierarchy, and
+        // the first of them is timed.
+        let hierarchical = source
+            .modules
+            .iter()
+            .flat_map(|module| &module.instances)
+            .any(|instance| {
+                library.cell(instance.cell).is_none() && source.module(instance.cell).is_some()
+            });
+        let first = source.modules.first().filter(|_| !hierarchical);
+        let top = self.top.as_deref().or(first.map(|module| module.name));
+        let netlist = link_design(&source, top, &library).map_err(located(&self.verilog))?;
         let text = read(&self.sdc)?;
         let sdc = sdc::parse(&text, &netlist, &library).map_err(located(&self.sdc))?;
         let constraints = TimingConstraints::try_from(&sdc).map_err(named(&self.sdc))?;
