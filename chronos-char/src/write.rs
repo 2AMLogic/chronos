@@ -30,7 +30,8 @@ fn rows(values: &[f64], columns: usize) -> String {
 
 /// Everything measured for one cell, by pin.
 pub(super) struct Tables<'a> {
-    /// The input capacitance of each input pin, in fF.
+    /// The input capacitance of each input pin and the released capacitance
+    /// of a three-state output, in fF.
     pub caps: BTreeMap<&'a str, f64>,
     /// The delay and slew arcs, each on the output it sits on.
     pub timings: Vec<Timing<'a>>,
@@ -137,11 +138,19 @@ pub(super) fn cell(
             }
         } else {
             out.push_str("      direction : output;\n");
-            // Keep the original expression, including its quoting and precedence.
-            for item in &source.items {
-                if let Item::Attr(a) = item {
-                    if a.name == "function" {
-                        writeln!(out, "      function : {};", a.value.text).unwrap();
+            // A three-state output states what it loads a net with while
+            // released.
+            if let Some(cap) = caps.get(pin.name.as_str()) {
+                writeln!(out, "      capacitance : {cap:.16e};").unwrap();
+            }
+            // Keep the original expressions, including their quoting and
+            // precedence.
+            for name in ["function", "three_state"] {
+                for item in &source.items {
+                    if let Item::Attr(a) = item {
+                        if a.name == name {
+                            writeln!(out, "      {name} : {};", a.value.text).unwrap();
+                        }
                     }
                 }
             }
@@ -239,6 +248,8 @@ fn timing(out: &mut String, arc: &Timing, columns: usize) {
         ("rise_transition", Rise, true),
         ("fall_transition", Fall, true),
     ] {
+        // A released output has no transition of its own: its measured slew
+        // is zero, and OpenSTA warns when the tables are absent.
         if arc.alone.is_some_and(|alone| alone != edge) {
             continue;
         }

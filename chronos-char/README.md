@@ -17,6 +17,9 @@ tables for an asynchronous clear or preset pin, the leakage of every
 resting state, the energy of both enable edges and of an opening edge that
 changes the output, the energy of the data through the open latch, and
 that of the data, clear, preset and enable edges that move no output.
+For a tri-state buffer or inverter it also measures enable and disable
+delay and the capacitance of the released output (see [Three-state
+cells](#three-state-cells)).
 Only this crate starts the simulator. The timing engine consumes the
 result through its existing Liberty reader.
 
@@ -168,6 +171,70 @@ index columns. Leakage is written in nanowatts and energy in femtojoules,
 the units the header declares. A failed simulation, missing crossing,
 invalid measurement or input with no sensitized arc returns an error and
 no library.
+
+## Three-state cells
+
+A combinational cell with one output can give it a `three_state`
+condition of its inputs beside its `function`, as in
+[tristate.lib](tests/data/tristate.lib): the output is released while the
+condition is true. An input may appear in the condition alone, as the
+enable of the usual buffer and inverter does. The written output states
+both expressions. A flip-flop or latch with a three-state output, a
+condition naming anything but an input, a cell with several outputs, a
+condition that no input switches and a control that cannot enable the
+output at both levels are refused.
+
+- **Data arcs.** `combinational` tables and `internal_power` as above,
+  over the states in which the output is driven both before and after the
+  input switches. The output carries its load and no pull.
+- **The pull.** Each input that switches the condition gets a
+  `three_state_enable` and a `three_state_disable` arc. For these runs a
+  resistor of `Ngspice::pull_ohms`, 100 kΩ unless changed, joins the
+  output to one rail, beside the load. The disable delay depends on it,
+  and the written library does not record it. It must be weak against the
+  driver: the output has to start each release within 5 % of the supply of
+  the rail it drives, and each enable within 5 % of the pull's rail, or
+  characterization fails.
+- **Enable.** The output starts released at the rail opposite to the level
+  it is about to drive, held there by the pull. Delay and transition are
+  measured as for a data arc: `cell_rise` and `rise_transition` are Z to 1
+  from ground, `cell_fall` and `fall_transition` Z to 0 from the supply.
+- **Disable.** The output starts driven, with the pull to the opposite
+  rail. It **has let go when it has moved 10 % of the supply away from the
+  rail it drove**, toward the pull. The delay runs from the input threshold
+  crossing of the control to the last crossing of that level, so a pulse
+  coupled from the control edge does not end it early. A run that ends
+  with the output back on the driven side of that level is an error: a
+  longer `Ngspice::settle_ps` may reach the release. It includes the
+  time the pull takes to move the load and the cell's own capacitance, so
+  it grows with both. `cell_rise` is the release from 0, where the output
+  rises, and `cell_fall` the release from 1. A released output has no edge
+  of its own, so `rise_transition` and `fall_transition` hold zeros;
+  OpenSTA warns when they are absent.
+- **Sense.** An arc is `positive_unate` when the rising edge of its control
+  makes the event (enable or release), `negative_unate` when the falling
+  edge does, and `non_unate` when the side inputs decide. Each table point
+  keeps the largest delay over the side inputs, per output edge.
+- **Input capacitance**, enable pins included, is the largest over the data,
+  enable and disable runs, by the rule above.
+- **Disabled output capacitance** is written as the output pin's
+  `capacitance`: what a released cell adds to a shared net. The released
+  output is ramped from one rail to the other, over the full ramp of the
+  first input slew, and the charge of its source, integrated from time zero
+  through the ramp and settling time, is divided by the supply. The current
+  the source conducts before the ramp and after settling is subtracted
+  first, each over its side of the ramp's midpoint, so that leakage does
+  not count as capacitance. The largest magnitude over both edges and every
+  releasing input state is written.
+- **Enabled output capacitance is not written.** Liberty has no pin
+  attribute for a second, enabled-state capacitance. The driver's own
+  parasitic capacitance is already part of the delay and transition tables,
+  which are measured with the external load alone.
+- **Disabled leakage.** A releasing input state would leave the output
+  floating, so it is measured twice, with the output tied to ground and to
+  the supply, and the larger supply current is written. The holding
+  connection at the supply draws from the cell's supply source.
+- **Power.** Enable and disable edges have no `internal_power` group.
 
 ## Flip-flops
 
@@ -682,6 +749,15 @@ three grid points per cell, including both NAND inputs. The test checks
 all four tables at those points to 0.1 ps, checks that exchanging rise
 and fall fails that tolerance, reads back every table entry and pin
 capacitance, and compares two characterizations byte for byte.
+
+**Three-state cells.** A [buffer and an inverter](tests/data/tristate.sp)
+with the level-1 parameters, at 1.2 V and 25 °C over 4 and 16 ps by 1 and
+8 fF. The [hand deck](tests/data/tristate.cir) checks the 16 ps, 8 fF
+point of the buffer's data arc and of the enable and disable arcs of both
+cells to 0.5 ps, and the buffer's released capacitance and one disabled
+leakage state to 2 %. The test ([tristate.rs](tests/tristate.rs)) reads
+the library back with `chronos::liberty`; with an OpenSTA executable it
+also requires OpenSTA to read it without a warning or error.
 
 **Flip-flops.** [Original level-1 parameters](tests/data/models.sp) and
 the [flip-flops](tests/data/flops.sp), transmission-gate master-slave D

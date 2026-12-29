@@ -41,6 +41,13 @@
 //! the energy of the data through the open latch, from the runs of the
 //! data-to-output tables, on each output related to the data.
 //!
+//! A combinational cell with one output may give it a `three_state`
+//! condition. Its data arcs are measured with the output enabled, and each
+//! input of the condition that switches the output gets a
+//! `three_state_enable` and a `three_state_disable` arc against a resistive
+//! pull. The disabled states have their leakage measured with the output
+//! held at each rail, and the released output its capacitance.
+//!
 //! Every asynchronous pin of a cell rests at its inactive level in a deck
 //! that does not name it.
 //!
@@ -52,6 +59,7 @@ mod flop;
 mod latch;
 mod ngspice;
 pub mod search;
+mod tristate;
 mod write;
 
 pub use ngspice::Ngspice;
@@ -156,6 +164,9 @@ pub struct Stimulus<'a> {
     /// Full rail-to-rail duration, in ps.
     pub ramp_ps: f64,
     pub load_ff: f64,
+    /// The resistive pull on the output of a tri-state enable or disable
+    /// run, and `None` for an output that carries its load alone.
+    pub pull: Option<Pull>,
     /// Further output pins that each carry `load_ff` as well, for a reading
     /// of the whole cell's supply charge with all its outputs loaded.
     pub also_loaded: &'a [&'a str],
@@ -164,6 +175,34 @@ pub struct Stimulus<'a> {
     /// The first and last slew crossings in time order.
     pub slew_from_v: f64,
     pub slew_to_v: f64,
+}
+
+/// A resistor from a three-state output to one rail. The output must start
+/// within 5 % of the supply of the rail opposite to `output_edge`'s end: of
+/// the pull's rail before an enable and of the driven rail before a release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pull {
+    /// The resistor goes to the supply, and otherwise to ground.
+    pub to_supply: bool,
+    /// The run releases the output. Only the delay is measured, to the last
+    /// crossing of `output_v`, and `slew_ps` is zero. The run must end with
+    /// the output past `output_v`.
+    pub release: bool,
+}
+
+/// A released output has let go when it has moved this fraction of the
+/// supply from the rail it drove toward the pull's.
+const RELEASE_SWING: f64 = 0.1;
+
+/// An input state of a three-state cell that releases `output`, with the
+/// output held at one rail.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Held<'a> {
+    pub output: &'a str,
+    /// The inputs tied to the supply. Other inputs are grounded.
+    pub high: Vec<&'a str>,
+    /// The level the output is held at, or ramps to.
+    pub output_high: bool,
 }
 
 /// One transient measurement, before applying the library's slew derate.
@@ -491,6 +530,36 @@ pub trait Simulator {
     ) -> Result<Vec<f64>, Error> {
         Err(Error::Simulation(
             "power tables need a simulator that measures leakage".into(),
+        ))
+    }
+
+    /// The current each state with a released output draws from the supply
+    /// at its operating point, in amperes, one per state in request order,
+    /// the output tied to the rail the state names.
+    fn held_leakage(
+        &self,
+        _cell: &Cell,
+        _corner: Corner,
+        _states: &[Held<'_>],
+    ) -> Result<Vec<f64>, Error> {
+        Err(Error::Simulation(
+            "three-state cells need a simulator that holds a released output".into(),
+        ))
+    }
+
+    /// Ramp a released output to the rail each state names, from the other,
+    /// over `ramp_ps` ps, and return the charge its source delivers in
+    /// femtocoulombs, of either sign, one per state in request order. A
+    /// steady current the source conducts is not part of the charge.
+    fn held_charge(
+        &self,
+        _cell: &Cell,
+        _corner: Corner,
+        _ramp_ps: f64,
+        _states: &[Held<'_>],
+    ) -> Result<Vec<f64>, Error> {
+        Err(Error::Simulation(
+            "three-state cells need a simulator that drives a released output".into(),
         ))
     }
 
@@ -949,6 +1018,15 @@ fn identifier(name: &str) -> Result<(), Error> {
     }
 }
 
+/// The inputs that are high in the state `mask`.
+fn high_inputs<'a>(inputs: &[&'a str], mask: usize) -> Vec<&'a str> {
+    inputs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &pin)| (mask & (1 << i) != 0).then_some(pin))
+        .collect()
+}
+
 /// The `when` condition of an input state: each input, in pin order, or its
 /// inversion, ANDed. Bit i of `mask` says input i is high.
 fn condition(inputs: &[&str], mask: usize) -> String {
@@ -1149,11 +1227,9 @@ fn validate_cell(cell: &Cell, group: &Group, state: Option<&'static str>) -> Res
             }
         }
     }
-    if groups(&group.items, "pin").any(|p| {
-        p.items
-            .iter()
-            .any(|item| matches!(item, Item::Attr(a) if a.name == "three_state"))
-    }) {
+    // A sequential cell holds its state whether or not its output is
+    // driven, which no planner measures.
+    if state.is_some() && cell.pins.iter().any(|pin| pin.tristate) {
         return Err(Error::Invalid(format!(
             "three-state output in {}",
             cell.name
@@ -1218,10 +1294,17 @@ impl Job<'_> {
 
     fn characterize_combinational(&self, text: &mut String, group: &Group) -> Result<(), Error> {
         let cell = self.cell;
-        let arcs::Plan { inputs, arcs } = arcs::plan(cell, group)?;
+        let arcs::Plan {
+            inputs,
+            arcs,
+            three_state,
+        } = arcs::plan(cell, group)?;
         let volts = self.sweep.corner.voltage;
         // The leakage of each input state, by its mask: bit i is input i high.
-        let current = self.leakage(&inputs)?;
+        let current = match &three_state {
+            Some(t) => self.three_state_leakage(&inputs, t)?,
+            None => self.leakage(&inputs, |_| true)?,
+        };
         let mut caps = BTreeMap::new();
         let mut timings = Vec::new();
         let mut powers = Vec::new();
@@ -1295,6 +1378,9 @@ impl Job<'_> {
             timings.push(timing);
             powers.push(power);
         }
+        if let Some(t) = &three_state {
+            self.three_state_tables(&inputs, t, &mut caps, &mut timings)?;
+        }
         let leakage = Leakage {
             largest: current
                 .iter()
@@ -1325,17 +1411,13 @@ impl Job<'_> {
         Ok(())
     }
 
-    /// The current every input state draws from the supply, in amperes, by
-    /// the mask of the inputs that are high: bit i is input i.
-    fn leakage(&self, inputs: &[&str]) -> Result<Vec<f64>, Error> {
+    /// The current every input state that `wanted` names by its mask draws
+    /// from the supply, in amperes, in ascending mask order: bit i of the
+    /// mask says input i is high.
+    fn leakage(&self, inputs: &[&str], wanted: impl Fn(usize) -> bool) -> Result<Vec<f64>, Error> {
         let highs: Vec<Vec<&str>> = (0..1 << inputs.len())
-            .map(|mask| {
-                inputs
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, &pin)| (mask & (1 << i) != 0).then_some(pin))
-                    .collect()
-            })
+            .filter(|&mask| wanted(mask))
+            .map(|mask| high_inputs(inputs, mask))
             .collect();
         let states: Vec<&[&str]> = highs.iter().map(Vec::as_slice).collect();
         let amperes = self
@@ -1349,6 +1431,10 @@ impl Job<'_> {
                 amperes.len()
             )));
         }
+        self.finite_leakage(amperes)
+    }
+
+    fn finite_leakage(&self, amperes: Vec<f64>) -> Result<Vec<f64>, Error> {
         if let Some(bad) = amperes.iter().find(|a| !a.is_finite()) {
             return Err(Error::Measurement(format!(
                 "{}: leakage current {bad} A",
@@ -1404,10 +1490,12 @@ impl Job<'_> {
             .enumerate()
             .map(|(i, mut value)| {
                 value.slew_ps /= self.thresholds.slew.derate;
+                // A release has a delay alone.
+                let released = points[i].pull.is_some_and(|pull| pull.release);
                 if !(value.charge_fc / self.sweep.corner.voltage).is_finite()
                     || !value.delay_ps.is_finite()
                     || !value.slew_ps.is_finite()
-                    || value.slew_ps <= 0.0
+                    || (value.slew_ps <= 0.0 && !released)
                     || !value.supply_fc.is_finite()
                     || value
                         .rest_ps
@@ -1457,6 +1545,7 @@ impl Job<'_> {
                         output_edge,
                         ramp_ps,
                         load_ff,
+                        pull: None,
                         also_loaded: &[],
                         input_v: volts(if input_edge == Rise {
                             t.input_rise
