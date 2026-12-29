@@ -3,7 +3,7 @@
 
 mod common;
 
-use chronos::liberty::{parse, Cell, Library, Table, TimingSense, TimingType};
+use chronos::liberty::{parse, Cell, Expr, LibertyError, Library, Table, TimingSense, TimingType};
 use chronos::sta::Transition::{Fall, Rise};
 use chronos_char::{
     characterize, Corner, Error, Held, Ngspice, Pull, SetupHold, Simulator, Stimulus, Sweep,
@@ -110,6 +110,20 @@ fn tristate_tables_match_hand_written_decks() {
         let disable = arc(Some(TimingType::ThreeStateDisable));
         assert_eq!(disable.related_pin.as_deref(), Some(control));
         assert_ne!(disable.timing_sense, Some(on));
+        // The engine derives an unstated sense from the condition. The
+        // stated one must agree: a disable follows the control's polarity
+        // in the condition, and an enable opposes it.
+        let (positive, negative) = polarities(output.three_state.as_ref().unwrap(), control);
+        assert_ne!(positive, negative);
+        let sense = |rises| {
+            Some(if rises {
+                TimingSense::PositiveUnate
+            } else {
+                TimingSense::NegativeUnate
+            })
+        };
+        assert_eq!(disable.timing_sense, sense(positive));
+        assert_eq!(enable.timing_sense, sense(negative));
         close(&disable.cell_rise, &format!("{prefix}dis_r"));
         close(&disable.cell_fall, &format!("{prefix}dis_f"));
         for table in [&disable.rise_transition, &disable.fall_transition] {
@@ -118,6 +132,22 @@ fn tristate_tables_match_hand_written_decks() {
     }
     for line in ["function : \"A\";", "three_state : \"!EN\";"] {
         assert!(text.contains(line), "{line}");
+    }
+}
+
+/// Whether `pin` occurs plain and inverted in `expr`.
+fn polarities(expr: &Expr, pin: &str) -> (bool, bool) {
+    match expr {
+        Expr::Var(name) => (name == pin, false),
+        Expr::Not(inner) => {
+            let (positive, negative) = polarities(inner, pin);
+            (negative, positive)
+        }
+        Expr::And(terms) | Expr::Or(terms) => terms
+            .iter()
+            .map(|term| polarities(term, pin))
+            .fold((false, false), |a, b| (a.0 || b.0, a.1 || b.1)),
+        other => panic!("unexpected condition {other:?}"),
     }
 }
 
@@ -248,7 +278,7 @@ fn a_pull_that_overpowers_the_driver_is_refused() {
 }
 
 #[test]
-fn sequential_and_foreign_three_state_cells_are_refused() {
+fn sequential_three_state_cells_are_refused() {
     let ngspice = Ngspice::new("");
     let flop = include_str!("data/flops.lib").replacen(
         "function : \"IQ\";",
@@ -260,8 +290,7 @@ fn sequential_and_foreign_three_state_cells_are_refused() {
         "function : \"IQ\"; three_state : \"D\";",
         1,
     );
-    let foreign = SKELETON.replace("\"!EN\"", "\"!OE\"");
-    for skeleton in [flop, latch, foreign] {
+    for skeleton in [flop, latch] {
         assert!(skeleton.contains("three_state"));
         let result = characterize(&skeleton, &GRID, &ngspice);
         assert!(
@@ -269,6 +298,32 @@ fn sequential_and_foreign_three_state_cells_are_refused() {
             "{result:?}"
         );
     }
+}
+
+// The Liberty model resolves the names in a condition, so a name that is no
+// pin of the cell is refused before the characterizer sees the cell.
+#[test]
+fn a_three_state_condition_of_an_unknown_name_is_refused() {
+    let foreign = SKELETON.replace("\"!EN\"", "\"!OE\"");
+    let result = characterize(&foreign, &GRID, &Ngspice::new(""));
+    let Err(Error::Liberty(error)) = &result else {
+        panic!("{result:?}");
+    };
+    assert!(
+        matches!(&**error, LibertyError::UnknownName { text, .. } if text == "OE"),
+        "{error:?}"
+    );
+}
+
+// A name that is a pin but not an input passes the model.
+#[test]
+fn a_three_state_condition_of_an_output_is_refused() {
+    let own = SKELETON.replace("\"!EN\"", "\"!Y\"");
+    let result = characterize(&own, &GRID, &Ngspice::new(""));
+    assert!(
+        matches!(&result, Err(Error::Invalid(s)) if s.contains("three_state")),
+        "{result:?}"
+    );
 }
 
 #[test]

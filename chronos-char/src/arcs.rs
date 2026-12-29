@@ -1,7 +1,7 @@
 //! Discover the arcs and every side input assignment that sensitizes them.
 
-use super::{groups, partition_pins, validate_cell, Error};
-use chronos::liberty::{Cell, Expr, Group, Item, TimingSense};
+use super::{partition_pins, validate_cell, Error};
+use chronos::liberty::{Cell, Expr, Group, TimingSense};
 
 pub(crate) struct Plan<'a> {
     pub inputs: Vec<&'a str>,
@@ -54,14 +54,14 @@ pub(crate) fn plan<'a>(cell: &'a Cell, group: &Group) -> Result<Plan<'a>, Error>
         )));
     }
 
-    let condition = three_state(cell, group, &inputs)?;
+    let condition = three_state(cell, &inputs)?;
     if condition.is_some() && outputs.len() != 1 {
         return Err(Error::Invalid(format!(
             "expected one output beside a three_state condition in {}",
             cell.name
         )));
     }
-    let released = condition.as_ref().map(|c| truth_table(&inputs, c));
+    let released = condition.map(|c| truth_table(&inputs, c));
 
     let mut arcs = Vec::new();
     let mut switching = None;
@@ -127,34 +127,25 @@ pub(crate) fn plan<'a>(cell: &'a Cell, group: &Group) -> Result<Plan<'a>, Error>
     })
 }
 
-/// The `three_state` condition of the skeleton's output pin, which the
-/// engine's model keeps as a flag only.
-fn three_state(cell: &Cell, group: &Group, inputs: &[&str]) -> Result<Option<Expr>, Error> {
-    let invalid = || {
-        Error::Invalid(format!(
-            "expected one three_state condition of the inputs on an output of {}",
-            cell.name
-        ))
+/// The one `three_state` condition of a cell: on an output, and of the
+/// inputs alone. The model has parsed it and resolved its names against all
+/// the pins of the cell.
+fn three_state<'a>(cell: &'a Cell, inputs: &[&str]) -> Result<Option<&'a Expr>, Error> {
+    let mut pins = cell.pins.iter().filter(|pin| pin.tristate);
+    let Some(pin) = pins.next() else {
+        return Ok(None);
     };
-    let mut condition = None;
-    for (pin, source) in cell.pins.iter().zip(groups(&group.items, "pin")) {
-        for item in &source.items {
-            match item {
-                Item::Attr(a) if a.name == "three_state" => {
-                    let expr = Expr::parse(a.value.unquoted())
-                        .ok()
-                        .filter(|e| e.all_variables(&|name| inputs.contains(&name)))
-                        .ok_or_else(invalid)?;
-                    if inputs.contains(&pin.name.as_str()) || condition.replace(expr).is_some() {
-                        return Err(invalid());
-                    }
-                }
-                Item::ComplexAttr(a) if a.name == "three_state" => return Err(invalid()),
-                _ => {}
-            }
-        }
-    }
-    Ok(condition)
+    pin.three_state
+        .as_ref()
+        .filter(|c| c.all_variables(&|name| inputs.contains(&name)))
+        .filter(|_| !inputs.contains(&pin.name.as_str()) && pins.next().is_none())
+        .map(Some)
+        .ok_or_else(|| {
+            Error::Invalid(format!(
+                "expected one three_state condition of the inputs on an output of {}",
+                cell.name
+            ))
+        })
 }
 
 #[derive(Debug, PartialEq)]

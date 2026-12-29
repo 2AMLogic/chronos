@@ -1229,14 +1229,7 @@ fn validate_cell(cell: &Cell, group: &Group, state: Option<&'static str>) -> Res
     }
     // A sequential cell holds its state whether or not its output is
     // driven, which no planner measures.
-    if state.is_some()
-        && groups(&group.items, "pin").any(|p| {
-            p.items.iter().any(|item| {
-                matches!(item, Item::Attr(a) if a.name == "three_state")
-                    || matches!(item, Item::ComplexAttr(a) if a.name == "three_state")
-            })
-        })
-    {
+    if state.is_some() && cell.pins.iter().any(|pin| pin.tristate) {
         return Err(Error::Invalid(format!(
             "three-state output in {}",
             cell.name
