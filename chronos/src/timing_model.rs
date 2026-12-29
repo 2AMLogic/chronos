@@ -70,9 +70,13 @@
 //! being characterized separate from competing paths. All paths still
 //! contribute to the same slew extrema as in flat STA.
 //! Each sample starts at the block ports, with zero external input delay
-//! and zero clock latency from SDC. Propagated delays inside the block
-//! contribute to the sequential tables. Hidden checks use the original
-//! timing constraints.
+//! and zero clock latency from SDC, and with no driving cell: a
+//! `set_driving_cell` of the block's constraints drives no port of a sample,
+//! whose tables are indexed by the slew at the port, so the swept slew is the
+//! one at the port, neither altered by the cell nor combined with it.
+//! Propagated delays inside the block contribute to the sequential tables.
+//! Hidden checks use the original timing constraints, driving cells
+//! included.
 //!
 //! Liberty delay tables carry nominal increments. A parent applies its
 //! design-wide timing derate once to each macro arc. For a combinational
@@ -221,6 +225,7 @@
 //!         "a".to_owned(),
 //!         InputConstraint {
 //!             arrival_min: 10.0, arrival_max: 10.0, transition_rise: 20.0, transition_fall: 20.0,
+//!             driving_cell: Default::default(),
 //!             reference: InputReference::clock("vclk"),
 //!         },
 //!     )].into(),
@@ -1426,7 +1431,12 @@ impl<'a, 'lib> Block<'a, 'lib> {
     /// The constraints of one characterization: the block under the
     /// reference constraints, every input driving `data_slew` on both edges,
     /// or `clock_slew` at the clock port. All inputs start at zero and
-    /// every output is loaded as `loads` states.
+    /// every output is loaded as `loads` states. A `set_driving_cell` of the
+    /// reference constraints drives none of its ports here: the tables of
+    /// the model are indexed by the slew at the port, so the swept slew is
+    /// the one at the port, neither altered by the cell nor combined with it.
+    /// The reference analysis, which finds the checks the model hides, keeps
+    /// the driving cells.
     fn characterization(
         &self,
         reference: &TimingConstraints,
@@ -1465,6 +1475,7 @@ impl<'a, 'lib> Block<'a, 'lib> {
             (constraint.arrival_min, constraint.arrival_max) = (0.0, 0.0);
             constraint.reference = sta::InputReference::Unclocked;
             (constraint.transition_rise, constraint.transition_fall) = (slew, slew);
+            constraint.driving_cell = Default::default();
         }
         for output in &self.outputs {
             constraints

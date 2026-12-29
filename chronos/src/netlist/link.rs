@@ -115,6 +115,10 @@ pub struct Netlist<'lib> {
     /// declaration order, then every other bit in the order a connection or
     /// an assignment first names it.
     pub nets: Vec<BitNet>,
+    /// The library the module was linked against, which its cells come from.
+    /// A cell of it that no instance names can still matter: the driving
+    /// cell of an input port ([`chronos::sdc`](crate::sdc)).
+    pub library: &'lib Library,
     /// The wires: each the net bits the assignments join, by rising index.
     wires: Vec<Vec<NetId>>,
     /// The index in `wires` of the wire of each net bit.
@@ -1017,6 +1021,7 @@ impl<'a, 'lib> Linker<'a, 'lib> {
             module: self.module.name.to_owned(),
             instances: self.instances,
             nets: self.nets,
+            library: self.library,
             wires,
             wire_of,
         }

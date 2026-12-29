@@ -254,6 +254,40 @@ gives `ideal_clock.txt`; `--sdc $F/ideal_clock.transition.sdc` gives
 `ideal_clock.clock_transition.txt`, and the three `edge_load` files with
 `--top edge_load` give `edge_load.txt`.
 
+## Driving cells
+
+`driving_cell/` is a design of the harness's own, for `tests/driving_cell_sta.rs`:
+four inputs, each through one cell to a register, and a clock through a
+buffer, with a library whose `NAND2X` has two input pins of different arcs.
+Its six constraint files state a driving cell on the inputs in the ways
+`set_driving_cell` allows, and each is compared with the report of the `sta`
+executable of OpenSTA 3.1.0 within 0.0001 ps, except the ideal-clock case, whose
+slacks alone are compared: the two engines list the capture path of an ideal
+clock differently, as the cases above record. The
+[`README.md`](driving_cell/README.md) of the design derives the numbers at
+every port, states what the oracle does with the driving cell's own delay and
+which wire model the comparison with a SPEF file used, and gives the commands:
+
+```sh
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- --raw \
+    --top driving_cell --lib tests/data/opensta/driving_cell/driving_cell.lib \
+    --verilog tests/data/opensta/driving_cell/driving_cell.v \
+    --sdc tests/data/opensta/driving_cell/<case>.sdc [--spef tests/data/opensta/driving_cell/spef.spef]
+```
+
+| File | Case |
+|---|---|
+| `driving_cell/driving_cell.txt` | a buffer driving one input, the same buffer behind a larger load, an inverter with a nonzero input transition, and a cell of two inputs named without `-from_pin` |
+| `driving_cell/from_pin.txt` | the same with `-from_pin B`, the other arc |
+| `driving_cell/edges_bounds.txt` | `-rise`, `-fall`, `-min` and `-max` setting edges and analyses apart |
+| `driving_cell/clock.txt` | the clock propagated and driven by an inverter |
+| `driving_cell/clock_ideal.txt` | the clock ideal and driven by an inverter: no effect |
+| `driving_cell/spef.txt` | the net of one input extracted in `spef.spef`, read with `read_spef` |
+
+The test runs the program again on every case whenever it is installed. Like
+the other captures, these files hold only `CHRONOS_*` lines and data the
+program derived from the inputs.
+
 ## The clear and preset arcs
 
 `clear_preset/` is a small design of the harness's own, written like the

@@ -90,6 +90,13 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    [`chronos-harness/tests/case_analysis_sta.rs`](chronos-harness/tests/case_analysis_sta.rs).
    The [SDC module documentation](chronos/src/sdc/mod.rs) lists the known
    differences; `rise` and `fall` values are not read.
+   `chronos::sdc` reads `set_driving_cell` and `[all_clocks]` (#267): a
+   Liberty cell drives an input port, which pays the load-dependent delay of
+   the cell's arc and takes its transition at the load of its net, its edges
+   and analyses set apart by `-rise`, `-fall`, `-min` and `-max`, and a
+   propagated clock pays the cell where an ideal one does not, compared with
+   OpenSTA 3.1.0 within 1e-4 ps in
+   [`chronos-harness/tests/driving_cell_sta.rs`](chronos-harness/tests/driving_cell_sta.rs).
    The exception budget limits the bits of state along a path. Where paths
    reconverge, the states a vertex keeps double with every `-through`
    exception they branch on, so a vertex also keeps at most 8192 arrivals

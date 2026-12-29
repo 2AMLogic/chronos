@@ -16,8 +16,10 @@ __pycache__/
 *.fst
 *.raw
 *.spef
-# ...but the hand-written SPEF files of the fixture corpus are sources.
+# ...but the hand-written SPEF files of the fixture corpus, and of the
+# harness's own designs under chronos-harness/tests/data, are sources.
 !fixtures/**/*.spef
+!chronos-harness/tests/data/**/*.spef
 
 # Environment
 .env

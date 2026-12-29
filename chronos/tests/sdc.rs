@@ -19,9 +19,9 @@ use chronos::liberty::{parse as parse_library, Library, Pos, Span};
 use chronos::netlist::{link, parse as parse_netlist, NetId, Netlist, Terminal};
 use chronos::sdc::{
     parse as parse_sdc, Bound, Checks, Clock, ClockGroups, ClockLatency, Constraints, Delay,
-    DelayDerate, DisabledTiming, Edge, Exception, FalsePath, Latency, LoadKind, Loads, MinMax,
-    MulticyclePath, PathDelayBound, PathDerate, PathObjects, Reference, RiseFall, SdcErrorKind,
-    Selector, TimingDerate,
+    DelayDerate, DisabledTiming, DrivingCell, Edge, Exception, FalsePath, Latency, LoadKind, Loads,
+    MinMax, MulticyclePath, PathDelayBound, PathDerate, PathObjects, Reference, RiseFall,
+    SdcErrorKind, Selector, TimingDerate,
 };
 use common::{end, pos_at, span_of, text_at, within};
 
@@ -3917,5 +3917,393 @@ fn clock_group_errors_point_at_the_token_at_fault() -> R<()> {
             assert_eq!(error.span, span_of(&src, needle, nth)?, "{command}");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn set_driving_cell_is_read_for_each_edge_and_analysis_apart() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("reg_to_reg", &library)?;
+    let src = "
+        create_clock -name clk -period 100 [get_ports clk]
+        set_driving_cell -lib_cell BUF -pin Z [get_ports din]
+        set_driving_cell -lib_cell INV -pin ZN -rise -input_transition_rise 0.015 [get_ports din]
+        set_driving_cell -lib_cell NAND2 -from_pin B -min -fall [get_ports din]
+        set_driving_cell -lib_cell MUX2 -pin Z -max [get_ports clk]
+        set_propagated_clock [all_clocks]
+        set_clock_latency 5 [all_clocks]
+        set_clock_transition -fall [all_clocks] 0.5
+    ";
+    let sdc = parse_sdc(src, &netlist, &library)?;
+    let din = sdc.port(net_id(&netlist, "din")).expect("din is a port");
+    let cell = |edge, bound| {
+        sdc.port(net_id(&netlist, "din"))
+            .and_then(|port| port.driving_cell.get(edge, bound).cloned())
+    };
+    // The library states its numbers in ps and fF, which are the canonical ones.
+    let buf = DrivingCell {
+        lib_cell: "BUF".to_owned(),
+        pin: "Z".to_owned(),
+        from_pin: "A".to_owned(),
+        input_transition: RiseFall {
+            rise: 0.0,
+            fall: 0.0,
+        },
+    };
+    let inv = DrivingCell {
+        lib_cell: "INV".to_owned(),
+        pin: "ZN".to_owned(),
+        from_pin: "A".to_owned(),
+        input_transition: RiseFall {
+            rise: 0.015,
+            fall: 0.0,
+        },
+    };
+    let nand = DrivingCell {
+        lib_cell: "NAND2".to_owned(),
+        pin: "ZN".to_owned(),
+        from_pin: "B".to_owned(),
+        input_transition: RiseFall {
+            rise: 0.0,
+            fall: 0.0,
+        },
+    };
+    assert_eq!(cell(Edge::Rise, Bound::Min).as_ref(), Some(&inv));
+    assert_eq!(cell(Edge::Rise, Bound::Max).as_ref(), Some(&inv));
+    assert_eq!(cell(Edge::Fall, Bound::Min).as_ref(), Some(&nand));
+    assert_eq!(cell(Edge::Fall, Bound::Max).as_ref(), Some(&buf));
+    assert!(din.driving_cell.is_set());
+    assert_eq!(
+        din.input_transition,
+        RiseFall::<MinMax<f64>>::default(),
+        "no transition is stated"
+    );
+
+    // [all_clocks] names every clock defined so far.
+    let clk = sdc.clock("clk").expect("the clock");
+    assert!(clk.propagated);
+    assert_eq!(
+        clk.latency.network.0.max.map(|edges| edges.rise),
+        Some(Some(5.0))
+    );
+    assert_eq!(
+        clk.transition.0.max.map(|edges| edges.fall),
+        Some(Some(0.5))
+    );
+    assert_eq!(clk.transition.0.max.map(|edges| edges.rise), Some(None));
+
+    // -pin is the one output pin of the cell where the command names none;
+    // -from_pin is the first input pin of the cell that has an arc to it.
+    let src = "
+        create_clock -name clk -period 100 [get_ports clk]
+        set_driving_cell -lib_cell MUX2 [get_ports din]
+        set_driving_cell -lib_cell MUX2 -pin Z -from_pin S [get_ports clk]
+    ";
+    let sdc = parse_sdc(src, &netlist, &library)?;
+    for (port, from_pin) in [
+        (net_id(&netlist, "din"), "A"),
+        (net_id(&netlist, "clk"), "S"),
+    ] {
+        let found = sdc
+            .port(port)
+            .and_then(|port| port.driving_cell.get(Edge::Fall, Bound::Min))
+            .expect("a driving cell");
+        assert_eq!(
+            (found.pin.as_str(), found.from_pin.as_str()),
+            ("Z", from_pin)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn set_driving_cell_names_what_the_library_and_the_netlist_have() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("reg_to_reg", &library)?;
+    let (flag, pin, no_arc, not_port) = (
+        |flag: &str| SdcErrorKind::UnknownFlag {
+            command: "set_driving_cell".to_owned(),
+            flag: flag.to_owned(),
+        },
+        |cell: &str, pin: &str| SdcErrorKind::UnknownLibPin {
+            cell: cell.to_owned(),
+            pin: pin.to_owned(),
+        },
+        |cell: &str, pin: &str, from_pin: Option<&str>| SdcErrorKind::NoDrivingArc {
+            cell: cell.into(),
+            pin: pin.into(),
+            from_pin: from_pin.map(Into::into),
+        },
+        |name: &str| SdcErrorKind::NotAPort {
+            name: name.to_owned(),
+        },
+    );
+    let command = "set_driving_cell";
+    for (written, kind, needle, nth) in [
+        (
+            "set_driving_cell -lib_cell NOPE -pin Z [get_ports din]",
+            SdcErrorKind::UnknownLibCell {
+                name: "NOPE".to_owned(),
+            },
+            "NOPE",
+            0,
+        ),
+        (
+            "set_driving_cell -lib_cell BUF -pin Q [get_ports din]",
+            pin("BUF", "Q"),
+            "Q",
+            0,
+        ),
+        (
+            "set_driving_cell -lib_cell NAND2 -pin ZN -from_pin Q [get_ports din]",
+            pin("NAND2", "Q"),
+            "Q",
+            0,
+        ),
+        (
+            // The data pin of a flip-flop states checks, no delay arc.
+            "set_driving_cell -lib_cell DFF -pin D [get_ports din]",
+            no_arc("DFF", "D", None),
+            command,
+            0,
+        ),
+        (
+            "set_driving_cell -lib_cell DFF -pin Q -from_pin D [get_ports din]",
+            no_arc("DFF", "Q", Some("D")),
+            command,
+            0,
+        ),
+        (
+            "set_driving_cell -lib_cell BUF -pin Z [get_ports dout]",
+            SdcErrorKind::NotAnInput {
+                port: "dout".to_owned(),
+            },
+            "[get_ports dout]",
+            0,
+        ),
+        (
+            "set_driving_cell -lib_cell BUF -pin Z [get_pins u1/A]",
+            not_port("u1/A"),
+            "[get_pins u1/A]",
+            0,
+        ),
+        (
+            "set_driving_cell -lib_cell BUF -pin Z [get_nets n1]",
+            unexpected(
+                "a query for input ports, such as [get_ports ...]",
+                "a query for ports or nets",
+            ),
+            "[get_nets n1]",
+            0,
+        ),
+        (
+            "set_driving_cell -lib_cell BUF -pin Z [get_cells u1]",
+            unexpected(
+                "a query for input ports, such as [get_ports ...]",
+                "a query for cells",
+            ),
+            "[get_cells u1]",
+            0,
+        ),
+        (
+            "set_driving_cell -lib_cell BUF -lib_cell INV -pin Z [get_ports din]",
+            SdcErrorKind::DuplicateFlag {
+                command: command.to_owned(),
+                flag: "-lib_cell".to_owned(),
+            },
+            "-lib_cell",
+            1,
+        ),
+        (
+            "set_driving_cell -lib_cell BUF -pin Z -input_transition_rise fast [get_ports din]",
+            not_a_number("fast"),
+            "fast",
+            0,
+        ),
+        (
+            "set_driving_cell -lib_cell BUF -pin Z -input_transition_fall 1e [get_ports din]",
+            not_a_number("1e"),
+            "1e",
+            0,
+        ),
+        (
+            "set_driving_cell -lib_cell BUF -pin [get_ports din]",
+            unexpected("an output pin of the cell", "a query after -pin"),
+            "-pin",
+            0,
+        ),
+        (
+            "set_driving_cell -lib_cell BUF -pin Z BUF [get_ports din]",
+            unexpected("a flag, or a port query such as [get_ports ...]", "'BUF'"),
+            "BUF",
+            1,
+        ),
+        (
+            "set_driving_cell -lib_cell BUF -pin Z [get_ports din] [get_ports clk]",
+            unexpected("the ports the cell drives once", "a second query"),
+            "[get_ports clk]",
+            0,
+        ),
+        (
+            "set_driving_cell -lib_cell BUF -pin Z [get_ports din] 5",
+            unexpected("a flag, or a port query such as [get_ports ...]", "'5'"),
+            "5",
+            0,
+        ),
+    ] {
+        refused_command(&netlist, &library, written, kind, needle, nth)?;
+    }
+    // The options of the command that are not read are errors at themselves.
+    for name in ["-library", "-multiply_by", "-dont_scale", "-no_design_rule"] {
+        let written = format!("set_driving_cell -lib_cell BUF -pin Z {name} x [get_ports din]");
+        refused_command(&netlist, &library, &written, flag(name), name, 0)?;
+    }
+    // What is missing is at the end of the command.
+    for (written, expected) in [
+        (
+            "set_driving_cell -pin Z [get_ports din]",
+            "-lib_cell <cell>",
+        ),
+        (
+            "set_driving_cell -lib_cell BUF",
+            "a query for input ports, such as [get_ports ...]",
+        ),
+        (
+            "set_driving_cell -lib_cell BUF -from_pin",
+            "an input pin of the cell",
+        ),
+    ] {
+        let error = refused(
+            &format!("create_clock -name vclk -period 100\n{written}\n"),
+            &netlist,
+            &library,
+        )?;
+        assert_eq!(
+            error.kind,
+            unexpected(expected, "end of command"),
+            "{written}"
+        );
+    }
+    // [all_clocks] names no argument.
+    let error = refused(
+        "set_propagated_clock [all_clocks clk]\n",
+        &netlist,
+        &library,
+    )?;
+    assert_eq!(
+        error.kind,
+        unexpected(
+            "']' closing the query of 'all_clocks', which names no object",
+            "'clk'"
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn a_driving_cell_is_refused_without_the_pin_of_a_cell_of_several_outputs() -> R<()> {
+    let library = library(
+        "library (demo) { time_unit : \"1ns\"; capacitive_load_unit (1, pf); voltage_unit : \"1V\"; \
+         current_unit : \"1mA\"; pulling_resistance_unit (1, kohm); leakage_power_unit : \"1nW\"; \
+         lu_table_template (t) { variable_1 : input_net_transition; index_1 ( \"5, 50\" ); } \
+         cell (TWO) { pin (A) { direction : input; capacitance : 0.002; } \
+           pin (Z) { direction : output; function : \"A\"; timing () { related_pin : \"A\"; \
+             timing_sense : positive_unate; cell_rise (t) { values ( \"10, 20\" ); } \
+             cell_fall (t) { values ( \"10, 20\" ); } rise_transition (t) { values ( \"5, 9\" ); } \
+             fall_transition (t) { values ( \"5, 9\" ); } } } \
+           pin (ZN) { direction : output; function : \"A'\"; timing () { related_pin : \"A\"; \
+             timing_sense : negative_unate; cell_rise (t) { values ( \"12, 22\" ); } \
+             cell_fall (t) { values ( \"11, 21\" ); } rise_transition (t) { values ( \"5, 9\" ); } \
+             fall_transition (t) { values ( \"5, 9\" ); } } } } }",
+    )?;
+    let netlist = linked(
+        "module top (a, b);\n  input a;\n  output b;\n  TWO u1 (.A(a), .Z(b));\nendmodule\n",
+        &library,
+    )?;
+    let din = net_id(&netlist, "a");
+    let mut sdc = Constraints::new(&netlist);
+    let needed = SdcErrorKind::DrivingPinNeeded {
+        cell: "TWO".to_owned(),
+    };
+    assert_eq!(
+        sdc.set_driving_cell(
+            din,
+            None,
+            None,
+            "TWO",
+            None,
+            None,
+            RiseFall {
+                rise: 0.0,
+                fall: 0.0
+            }
+        ),
+        Err(needed.clone())
+    );
+    // The methods refuse what the reader refuses, and name the pin themselves.
+    assert_eq!(
+        sdc.set_driving_cell(
+            din,
+            None,
+            None,
+            "TWO",
+            Some("ZN"),
+            None,
+            RiseFall {
+                rise: 0.0,
+                fall: 0.0
+            }
+        ),
+        Ok(())
+    );
+    let found = sdc
+        .port(din)
+        .and_then(|port| port.driving_cell.get(Edge::Rise, Bound::Min).cloned());
+    assert_eq!(
+        found.map(|cell| (cell.pin, cell.from_pin)),
+        Some(("ZN".to_owned(), "A".to_owned()))
+    );
+    // An output port is no input.
+    let b = net_id(&netlist, "b");
+    assert_eq!(
+        sdc.set_driving_cell(
+            b,
+            None,
+            None,
+            "TWO",
+            Some("ZN"),
+            None,
+            RiseFall {
+                rise: 0.0,
+                fall: 0.0
+            }
+        ),
+        Err(SdcErrorKind::NotAnInput {
+            port: "b".to_owned()
+        })
+    );
+    // A transition that is not a number is refused, and sets nothing.
+    assert_eq!(
+        sdc.set_driving_cell(
+            din,
+            None,
+            None,
+            "TWO",
+            Some("Z"),
+            None,
+            RiseFall {
+                rise: f64::NAN,
+                fall: 0.0
+            }
+        ),
+        Err(not_a_number("NaN"))
+    );
+    assert_eq!(
+        sdc.port(din).and_then(|port| port
+            .driving_cell
+            .get(Edge::Rise, Bound::Max)
+            .map(|cell| cell.pin.as_str())),
+        Some("ZN")
+    );
     Ok(())
 }

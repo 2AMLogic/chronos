@@ -145,6 +145,7 @@ use crate::sta::{supports_coordinates, Analysis, TimingConstraints, TimingResult
 ///     })].into(),
 ///     inputs: [("a".to_owned(), InputConstraint {
 ///         arrival_min: 10.0, arrival_max: 10.0, transition_rise: 10.0, transition_fall: 10.0,
+///         driving_cell: Default::default(),
 ///         reference: InputReference::clock("vclk"),
 ///     })].into(),
 ///     outputs: [("b".to_owned(), OutputConstraint {

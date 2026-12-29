@@ -88,6 +88,7 @@ fn input(arrival: f64, transition: f64) -> InputConstraint {
         arrival_max: arrival,
         transition_rise: transition,
         transition_fall: transition,
+        driving_cell: Default::default(),
         reference: InputReference::Unclocked,
     }
 }

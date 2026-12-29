@@ -265,6 +265,7 @@ fn parent_constraints(case: &Case, block: &Block<'_>, driven: &Driven) -> Timing
                 arrival_max: given.arrival_max,
                 transition_rise: *slew,
                 transition_fall: *slew,
+                driving_cell: Default::default(),
                 reference: given.reference.clone(),
             },
         );
@@ -1248,6 +1249,7 @@ fn unsupported_constructs_are_refused() -> R<()> {
                     arrival_max: 0.0,
                     transition_rise: 20.0,
                     transition_fall: 20.0,
+                    driving_cell: Default::default(),
                     reference: InputReference::Unclocked,
                 },
             ),
@@ -1258,6 +1260,7 @@ fn unsupported_constructs_are_refused() -> R<()> {
                     arrival_max: 0.0,
                     transition_rise: 20.0,
                     transition_fall: 20.0,
+                    driving_cell: Default::default(),
                     reference: InputReference::Unclocked,
                 },
             ),
@@ -2492,5 +2495,63 @@ fn opensta_reads_the_views_of_a_block_with_a_reset() -> R<()> {
         opensta_times_the_reset_views(&sta, &dir, &case, &block, &model)?;
     }
     std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+/// A `set_driving_cell` of the block's constraints drives no port of a
+/// sample: every table is indexed by the swept slew at the port, so the
+/// views are those of the block without the command. The reference analysis,
+/// which finds the checks the model hides, keeps the cell: the path from
+/// the driven port arrives at the register by the delay of the cell later.
+#[test]
+fn a_driving_cell_drives_no_port_of_a_sample() -> R<()> {
+    let library = library()?;
+    let fixture = fixtures::by_name("reg_to_reg").ok_or("reg_to_reg")?;
+    let plain = block(fixture, &library)?;
+    let mut driven = block(fixture, &library)?;
+    let din = driven.constraints.inputs.get_mut("din").ok_or("din")?;
+    din.transition_rise = 0.0;
+    din.transition_fall = 0.0;
+    din.driving_cell.set(
+        None,
+        None,
+        sdc::DrivingCell {
+            lib_cell: "BUF".to_owned(),
+            pin: "Z".to_owned(),
+            from_pin: "A".to_owned(),
+            input_transition: sdc::RiseFall {
+                rise: 0.0,
+                fall: 0.0,
+            },
+        },
+    );
+    let grid = axes(&SEQ_SLEWS, &REG_LOADS);
+    let plain = extract_block(&plain, grid.clone(), Default::default())?;
+    let driven = extract_block(&driven, grid, Default::default())?;
+    for (plain, driven) in plain.views.iter().zip(&driven.views) {
+        assert_eq!(
+            plain.liberty, driven.liberty,
+            "the view states the block without the driving cell"
+        );
+    }
+    let arrival = |model: &MacroModel, analysis| {
+        model
+            .summary
+            .hidden_checks
+            .iter()
+            .find(|check| {
+                check.startpoint == "din" && check.endpoint == "ff1/D" && check.analysis == analysis
+            })
+            .map(|check| check.arrival_ps)
+            .ok_or("the check at ff1/D from din")
+    };
+    for analysis in [Analysis::Min, Analysis::Max] {
+        // BUF at the 2.0 fF of ff1/D: 0.6 * 2.0 ps, on both edges.
+        let moved = arrival(&driven, analysis)? - arrival(&plain, analysis)?;
+        assert!(
+            (moved - 1.2).abs() < 1e-9,
+            "{analysis}: the path moved by {moved}"
+        );
+    }
     Ok(())
 }
