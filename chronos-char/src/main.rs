@@ -98,14 +98,17 @@ fn includes(base: &Path, key: &str, paths: &[PathBuf]) -> Result<String> {
     let mut source = String::new();
     for (i, path) in paths.iter().enumerate() {
         let path = base.join(path);
-        let resolved = path
-            .canonicalize()
+        // Keep symlinks as spelled: ngspice looks up a nested include
+        // beside the path it was given, not beside the link's target.
+        let absolute = std::path::absolute(&path)
             .map_err(|e| format!("{key}[{i}] {}: {e}", path.display()))?;
-        if !resolved.is_file() {
+        let metadata =
+            fs::metadata(&absolute).map_err(|e| format!("{key}[{i}] {}: {e}", path.display()))?;
+        if !metadata.is_file() {
             return Err(format!("{key}[{i}] {} must name a file", path.display()).into());
         }
-        fs::File::open(&resolved).map_err(|e| format!("{key}[{i}] {}: {e}", path.display()))?;
-        let name = resolved
+        fs::File::open(&absolute).map_err(|e| format!("{key}[{i}] {}: {e}", path.display()))?;
+        let name = absolute
             .to_str()
             .filter(|s| !s.contains(['"', '\n', '\r']))
             .ok_or_else(|| {
@@ -168,6 +171,52 @@ impl Options {
     }
 }
 
+/// A temporary directory on the destination's filesystem. It is inside an
+/// existing destination, so that the destination's access restrictions cover
+/// the staged files, and beside a new one.
+fn staging(dest: &Path) -> std::io::Result<tempfile::TempDir> {
+    if dest.try_exists()? {
+        return tempfile::tempdir_in(dest);
+    }
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    tempfile::tempdir_in(parent)
+}
+
+/// Write every file, then move them into place. A new destination appears in
+/// one rename. An existing one is never replaced, as that would reset its
+/// permissions and fails for the current directory. Its files move one at a
+/// time in the given order, and are removed again if one cannot be moved.
+fn publish(dest: &Path, files: &[(String, String)]) -> Result<()> {
+    let existing = dest.try_exists()?;
+    let stage = staging(dest)?;
+    for (name, text) in files {
+        fs::write(stage.path().join(name), text)?;
+    }
+    if !existing {
+        fs::rename(stage.path(), dest)?;
+        return Ok(());
+    }
+    // Only the staging directory may be here: do not overwrite files that
+    // appeared during the simulations.
+    if fs::read_dir(dest)?.nth(1).is_some() {
+        return Err("no longer empty".into());
+    }
+    for (i, (name, _)) in files.iter().enumerate() {
+        if let Err(e) = fs::rename(stage.path().join(name), dest.join(name)) {
+            for (moved, _) in &files[..i] {
+                // Best effort: the rename error is the one to report.
+                let _ = fs::remove_file(dest.join(moved));
+            }
+            return Err(e.into());
+        }
+    }
+    Ok(())
+}
+
 fn run(opts: Options) -> Result<ExitCode> {
     let input = fs::read(&opts.request).map_err(|e| format!("{}: {e}", opts.request.display()))?;
     let mut de = serde_json::Deserializer::from_slice(&input);
@@ -185,20 +234,16 @@ fn run(opts: Options) -> Result<ExitCode> {
     if dest.try_exists()? && fs::read_dir(&dest)?.next().is_some() {
         return Err(format!("--out-dir {} must be new or empty", dest.display()).into());
     }
-    let parent = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
-    // Publish the summary and all its libraries together on the same filesystem.
-    let stage = tempfile::tempdir_in(parent)?;
+    // Fail on an unwritable destination before simulating.
+    drop(staging(&dest)?);
+    let mut files = Vec::new();
     let mut corners = Vec::new();
     let mut refusals = 0;
     for (c, source) in request.corners.iter().zip(sources) {
         let (liberty, reports) =
             skeleton.characterize_corner(&request.sweep(c), &source, opts.jobs)?;
         let file = format!("{}.lib", c.name);
-        fs::write(stage.path().join(&file), liberty)?;
+        files.push((file.clone(), liberty));
         let total: usize = reports.iter().map(|r| r.simulator_invocations).sum();
         refusals += reports
             .iter()
@@ -210,8 +255,8 @@ fn run(opts: Options) -> Result<ExitCode> {
         }));
     }
     let summary = serde_json::to_string_pretty(&json!({"corners": corners}))?;
-    fs::write(stage.path().join("summary.json"), format!("{summary}\n"))?;
-    fs::rename(stage.path(), &dest).map_err(|e| format!("--out-dir {}: {e}", dest.display()))?;
+    files.push(("summary.json".into(), format!("{summary}\n")));
+    publish(&dest, &files).map_err(|e| format!("--out-dir {}: {e}", dest.display()))?;
     if opts.strict && refusals > 0 {
         eprintln!(
             "{refusals} cell refusals (see {})",

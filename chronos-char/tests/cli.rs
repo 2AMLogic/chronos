@@ -362,3 +362,159 @@ fn two_corners_match_direct_characterization_and_time_a_design() {
         }
     }
 }
+
+/// PATH with the counting stand-in ahead of any installed ngspice.
+#[cfg(unix)]
+fn stand_in(dir: &Path) -> std::ffi::OsString {
+    use std::os::unix::fs::PermissionsExt;
+
+    let shim = dir.join("ngspice");
+    fs::write(&shim, include_str!("data/counting-ngspice.py")).unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::join_paths(
+        std::iter::once(dir.to_owned())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap()
+}
+
+/// The demo library's header and its inverter.
+#[cfg(unix)]
+fn inverter() -> String {
+    let demo = include_str!("data/demo.lib");
+    format!("{}}}\n", demo.split_once("  cell (NAND2)").unwrap().0)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cell_without_a_typed_model_is_refused_alone() {
+    let (root, request) = fixture();
+    let dir = root.path();
+    let library = inverter();
+    let library = library.trim_end().strip_suffix('}').unwrap();
+    fs::write(
+        dir.join("batch.lib"),
+        format!("{library}  cell (NAND2) {{ pin (A, B) {{ direction : input; }} }}\n}}\n"),
+    )
+    .unwrap();
+    let path = stand_in(dir);
+    for (dest, strict, code) in [("out", false, 0), ("strict", true, 2)] {
+        let mut cmd = command(dir, &request, dest);
+        cmd.env("PATH", &path)
+            .env("CHRONOS_CHAR_TEST_LOG", dir.join("log"));
+        if strict {
+            cmd.arg("--strict");
+        }
+        status(cmd.output().unwrap(), code);
+        let report = summary(&dir.join(dest));
+        for corner in report["corners"].as_array().unwrap() {
+            assert_eq!(corner["cells"][0]["status"], "completed");
+            let refused = &corner["cells"][1];
+            assert_eq!(refused["name"], "NAND2");
+            assert_eq!(refused["status"], "refused");
+            assert_eq!(refused["simulator_invocations"], 0);
+            let reason = refused["reason"].as_str().unwrap();
+            assert!(
+                reason.contains("pin group needs exactly one name"),
+                "{reason}"
+            );
+            let lib = fs::read_to_string(dir.join(dest).join(corner["library"].as_str().unwrap()))
+                .unwrap();
+            assert!(
+                lib.contains("cell (INV)") && !lib.contains("NAND2"),
+                "{lib}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_existing_output_directory_is_filled_in_place() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let (root, request) = fixture();
+    let dir = root.path();
+    fs::write(dir.join("batch.lib"), inverter()).unwrap();
+    let path = stand_in(dir);
+    let private = dir.join("private");
+    let current = dir.join("current");
+    for out in [&private, &current] {
+        fs::create_dir(out).unwrap();
+        fs::set_permissions(out, fs::Permissions::from_mode(0o700)).unwrap();
+        let before = fs::metadata(out).unwrap().ino();
+        let mut cmd = command(dir, &request, "unused");
+        // The later --out-dir wins: "." from inside the empty directory.
+        if out == &current {
+            cmd.current_dir(out).args(["--out-dir", "."]);
+        } else {
+            cmd.args(["--out-dir"]).arg(out);
+        }
+        cmd.env("PATH", &path)
+            .env("CHRONOS_CHAR_TEST_LOG", dir.join("log"));
+        status(cmd.output().unwrap(), 0);
+        let after = fs::metadata(out).unwrap();
+        assert_eq!(
+            (after.ino(), after.permissions().mode() & 0o777),
+            (before, 0o700)
+        );
+        let mut files = fs::read_dir(out)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        files.sort();
+        assert_eq!(files, ["nominal.lib", "summary.json", "warm.lib"]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn nested_includes_follow_the_requested_symlink() {
+    if !ngspice::installed("symlinked corner models") {
+        return;
+    }
+    let (root, mut request) = fixture();
+    let dir = root.path();
+    fs::write(dir.join("batch.lib"), inverter()).unwrap();
+    // One wrapper, linked into two corner directories. Its relative include
+    // must read the parameters beside the link, not those beside the target.
+    let models = include_str!("data/models.sp");
+    for (folder, kp) in [("shared", "183u"), ("fast", "260u"), ("slow", "120u")] {
+        let folder = dir.join(folder);
+        fs::create_dir(&folder).unwrap();
+        let params = models.replace("kp=183u", &format!("kp={kp}"));
+        fs::write(folder.join("params.sp"), params).unwrap();
+    }
+    fs::write(dir.join("shared/model.sp"), ".include \"params.sp\"\n").unwrap();
+    for (i, name) in ["fast", "slow"].into_iter().enumerate() {
+        std::os::unix::fs::symlink("../shared/model.sp", dir.join(name).join("model.sp")).unwrap();
+        request["corners"][i] = json!({
+            "name": name, "voltage": 1.2, "temperature": 25,
+            "model_files": [format!("{name}/model.sp")]
+        });
+    }
+    status(command(dir, &request, "out").output().unwrap(), 0);
+
+    let slews_ps = [8.0, 32.0];
+    let loads_ff = [2.0, 8.0];
+    let libraries = ["fast", "slow"].map(|name| {
+        let sweep = Sweep {
+            corner: Corner {
+                voltage: 1.2,
+                temperature: 25.0,
+            },
+            slews_ps: &slews_ps,
+            loads_ff: &loads_ff,
+            setup_hold: serde_json::from_value(request["setup_hold"].clone()).unwrap(),
+        };
+        let source = [format!("{name}/model.sp"), "cells.sp".into()]
+            .map(|f| format!(".include \"{}\"", dir.join(f).display()))
+            .join("\n");
+        let (expected, _) =
+            characterize_with_report(&inverter(), &sweep, &Ngspice::new(&source)).unwrap();
+        let actual = fs::read_to_string(dir.join("out").join(format!("{name}.lib"))).unwrap();
+        assert_eq!(actual, expected, "{name}");
+        actual
+    });
+    assert_ne!(libraries[0], libraries[1]);
+}

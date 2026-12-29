@@ -46,10 +46,14 @@ instructions.
 
 The command visits corners in request order. `--jobs N` lets up to N cells
 run concurrently within a corner and defaults to one. Use a new or empty
-output directory. The command publishes `<name>.lib` for each corner and
-`summary.json` together when the run finishes. The summary lists cells in
+output directory. The command writes `<name>.lib` for each corner and
+`summary.json` when the run finishes. A new directory appears with all of
+them at once. An existing directory keeps its permissions, and the files
+move into it one at a time, `summary.json` last. The summary lists cells in
 skeleton order with status `completed` or `refused` and a `reason` for each
-refusal. Only completed cells appear in the corresponding library.
+refusal. Only completed cells appear in the corresponding library. A syntax
+error, an error in the shared library model or a cell without a unique name
+fails the whole request instead.
 `simulator_invocations` counts processes started per cell and per corner,
 including model listings, leakage and transient measurements, constraint
 searches, retries and runs that failed.

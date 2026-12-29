@@ -1082,8 +1082,12 @@ pub fn characterize_with_report(
     simulator: &impl Simulator,
 ) -> Result<(String, Report), Error> {
     sweep.validate()?;
+    // Unlike the batch command, one unreadable cell fails the whole call.
+    let ast = chronos::liberty::parse(skeleton).map_err(LibertyError::from)?;
+    chronos::liberty::Library::from_ast(&ast)?;
     let skeleton = Skeleton::parse(skeleton)?;
-    simulator.validate_cells(&skeleton.library.cells)?;
+    let cells: Vec<Cell> = skeleton.cells().map(|(cell, _)| cell.clone()).collect();
+    simulator.validate_cells(&cells)?;
     let mut text = write::header(&skeleton.library.name, sweep, &skeleton.thresholds);
     let mut report = Report::default();
     for (cell, group) in skeleton.cells() {
