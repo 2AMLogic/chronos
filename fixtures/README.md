@@ -71,14 +71,16 @@ compared with three OpenSTA 3.1.0 reports of its corner libraries within
 ## Timing exceptions
 
 Three fixtures carry one more directory, `exceptions/`, with one constraint
-file per case. The 43 cases exercise false paths, multicycle paths and
+file per case. The 46 cases exercise false paths, multicycle paths and
 maximum and minimum delays, including combinations of those commands.
 `reg_to_reg/exceptions/` covers the multicycle conventions, the selectors
 (`-from` a clock, a cell, a port or a clock pin, `-through` in order and
-reversed, `-to` a pin, `-rise_from`, `-rise_to`), and each precedence rule;
+reversed, `-to` a pin, `-rise_from`, `-rise_to`, a `[list ...]` of a port and a
+cell), and each precedence rule;
 `false_reconverge/exceptions/` covers the false path by `-through` instead of
 `-from`, the same design without it, a multicycle path to a register and to an
-output port, and an exception that matches no path;
+output port, `[list ...]` selectors of `-through` and of `-to`, and an exception
+that matches no path;
 `async_reset/exceptions/` covers a false path and multicycle paths on the
 recovery and removal checks of a reset pin. Each case was run through
 OpenSTA 3.1.0; its raw report is committed under

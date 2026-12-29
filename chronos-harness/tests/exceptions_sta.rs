@@ -154,7 +154,7 @@ fn the_exception_cases_match_the_captured_oracle_reports() -> R<()> {
             count += 1;
         }
     }
-    assert_eq!(count, 43, "one captured report per case");
+    assert_eq!(count, 46, "one captured report per case");
     Ok(())
 }
 

@@ -31,6 +31,9 @@ drives an input port, which takes the load-dependent delay and the transition
 of the cell's arc at the load of its net, as OpenSTA 3.1.0 reads it, on
 [six cases](chronos-harness/tests/data/opensta/driving_cell/README.md)
 compared with the oracle, with the ideal-clock case compared by slack.
+It reads the forms `write_sdc` writes for these commands, checked on
+[seven captured files](fixtures/write_sdc/README.md). A port bound holds one
+delay, so an `-add_delay` for a second clock on it is an error.
 The SPEF reader computes Elmore delays and estimates delay and slew from
 two moments. STA uses the extracted net load and, by default, the
 Elmore wire delay, and reproduces the hand derivation of a sixth fixture

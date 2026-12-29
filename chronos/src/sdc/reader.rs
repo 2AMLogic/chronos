@@ -23,6 +23,20 @@
 //! matches nothing is an error at the name. A query for
 //! anything else is an unknown command.
 //!
+//! In a selector of a timing exception, `[list [query] ...]` names what its
+//! queries name together. A list holds queries only, and clocks are not mixed
+//! with other objects in one.
+//!
+//! `current_design` with the name of the linked design, and `set_units` with
+//! `-time` and `-capacitance` units that are the library's, are read and
+//! change nothing.
+//!
+//! `set_input_delay` and `set_output_delay` take the clock of `-clock` by
+//! name or as a query for one clock. With `-add_delay`, a delay for the clock
+//! a bound already has keeps the larger maximum and the smaller minimum; one
+//! for another clock is an error, as a bound holds one delay.
+//! `set_clock_uncertainty` takes a clock name in place of its query too.
+//!
 //! The timing exceptions — `set_false_path`, `set_multicycle_path`,
 //! `set_max_delay` and `set_min_delay` — name their paths with `-from`,
 //! `-through` and `-to`, each followed by a query, with `-rise_` or `-fall_`
@@ -66,7 +80,7 @@
 use std::collections::HashSet;
 
 use crate::graph::DisabledTiming;
-use crate::liberty::{Quantity, Span, Units};
+use crate::liberty::{units, Quantity, Span, Units};
 use crate::netlist::{HierarchicalPin, NetId, Netlist, Terminal};
 
 use super::lexer::{self, Token, TokenKind};
@@ -238,13 +252,16 @@ impl<'a, 'n> Reader<'a, 'n> {
                     args.push(Arg::Literal(token))
                 }
                 TokenKind::LBracket => {
-                    let query = self.query(token)?;
-                    let span = query.span;
                     let pin_use = PinUse::of(command, args.last());
-                    args.push(Arg::Query {
-                        objects: self.resolve(query, sdc, pin_use)?,
-                        span,
-                    });
+                    let (objects, span) = if self.opens_list() && is_selector(command, args.last())
+                    {
+                        self.list(token, sdc, pin_use)?
+                    } else {
+                        let query = self.query(token)?;
+                        let span = query.span;
+                        (self.resolve(query, sdc, pin_use)?, span)
+                    };
+                    args.push(Arg::Query { objects, span });
                 }
                 TokenKind::End | TokenKind::Eof => break token,
                 TokenKind::RBracket | TokenKind::RBrace => {
@@ -253,6 +270,53 @@ impl<'a, 'n> Reader<'a, 'n> {
             }
         };
         Ok((args, end))
+    }
+
+    /// Whether the query after a `[` is `list`.
+    fn opens_list(&self) -> bool {
+        self.tokens[self.next..]
+            .iter()
+            .find(|token| token.kind != TokenKind::End)
+            .is_some_and(|token| token.kind == TokenKind::Word && token.text == "list")
+    }
+
+    /// Reads `[list [query] ...]` from its opening `[`: the union of what the
+    /// queries name, each of which is read as it would be alone. A list holds
+    /// queries only, and no list.
+    fn list(
+        &mut self,
+        open: Token<'a>,
+        sdc: &Constraints<'n>,
+        pin_use: PinUse,
+    ) -> Result<(PathObjects, Span), SdcError> {
+        self.skip_ends();
+        self.bump();
+        let mut members = Vec::new();
+        let close = loop {
+            let mut token = self.bump_argument(false)?;
+            if token.kind == TokenKind::End {
+                self.skip_ends();
+                token = self.bump();
+                if !matches!(token.kind, TokenKind::RBracket | TokenKind::Eof) {
+                    return Err(unexpected("']' closing the list", token));
+                }
+            }
+            match token.kind {
+                TokenKind::LBracket => {
+                    let query = self.query(token)?;
+                    members.push(self.resolve(query, sdc, pin_use)?);
+                }
+                TokenKind::RBracket => break token,
+                TokenKind::Eof => return Err(unterminated("bracketed query", open, token)),
+                _ => return Err(unexpected("a query or ']'", token)),
+            }
+        };
+        let span = Span::new(open.span.start, close.span.end);
+        if members.is_empty() {
+            return Err(unexpected("a query in the list", close));
+        }
+        let objects = PathObjects::union(members).map_err(|kind| SdcError::new(span, kind))?;
+        Ok((objects, span))
     }
 
     /// Reads a query from its opening `[` through its closing bracket.
@@ -697,6 +761,8 @@ impl<'a, 'n> Reader<'a, 'n> {
         end: Token<'a>,
     ) -> Result<(), SdcError> {
         match name.text {
+            "current_design" => self.current_design(args, end),
+            "set_units" => self.set_units(name, args, end),
             "create_clock" => self.create_clock(sdc, name, args, end),
             "create_generated_clock" => self.create_generated_clock(sdc, name, args, end),
             "set_propagated_clock" => self.set_propagated_clock(sdc, name, args, end),
@@ -717,6 +783,88 @@ impl<'a, 'n> Reader<'a, 'n> {
             "set_clock_gating_check" => self.set_clock_gating_check(sdc, name, args, end),
             _ => Err(unknown_command(name)),
         }
+    }
+
+    /// Reads `current_design <top>`, which `write_sdc` opens a file with: it
+    /// has to name the linked design and changes nothing.
+    fn current_design(&self, args: Vec<Arg<'a>>, end: Token<'a>) -> Result<(), SdcError> {
+        let top = &self.netlist.module;
+        let expected = || format!("the name of the linked design, '{}'", top.trim_end());
+        let mut args = args.into_iter();
+        match args.next() {
+            Some(Arg::Literal(token)) if is_named(top, token.text) => {}
+            Some(Arg::Literal(token) | Arg::Flag(token)) => {
+                return Err(unexpected(expected(), token))
+            }
+            Some(Arg::Query { span, .. }) => {
+                return Err(SdcError::new(
+                    span,
+                    SdcErrorKind::Unexpected {
+                        expected: expected(),
+                        found: "a query".to_owned(),
+                    },
+                ))
+            }
+            None => return Err(unexpected(expected(), end)),
+        }
+        match args.next() {
+            None => Ok(()),
+            Some(Arg::Literal(token) | Arg::Flag(token)) => {
+                Err(unexpected("the end of the command", token))
+            }
+            Some(Arg::Query { span, .. }) => Err(second_argument("the design", span)),
+        }
+    }
+
+    /// Reads `set_units`, which declares the units the numbers of the file
+    /// are in. The numbers are read in the units of the library whether or
+    /// not a file declares them, so a `-time` or `-capacitance` that differs
+    /// from the library's is an error, and one that agrees changes nothing.
+    fn set_units(
+        &self,
+        command: Token<'a>,
+        args: Vec<Arg<'a>>,
+        end: Token<'a>,
+    ) -> Result<(), SdcError> {
+        let mut seen: Vec<Quantity> = Vec::new();
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            let flag = match arg {
+                Arg::Flag(flag) => *flag,
+                Arg::Literal(token) => return Err(unexpected("-time or -capacitance", *token)),
+                Arg::Query { span, .. } => {
+                    return Err(SdcError::new(
+                        *span,
+                        SdcErrorKind::Unexpected {
+                            expected: "-time or -capacitance".to_owned(),
+                            found: "a query".to_owned(),
+                        },
+                    ))
+                }
+            };
+            let (quantity, what) = match flag.text {
+                "-time" => (Quantity::Time, "a time unit, such as ns"),
+                "-capacitance" => (Quantity::Capacitance, "a capacitance unit, such as pF"),
+                _ => return Err(unknown_flag(command.text, flag)),
+            };
+            once(&mut seen, quantity, command, flag)?;
+            let token = self.value(flag, what, args.next(), end)?;
+            let declared =
+                units::parse(token.text, quantity).ok_or_else(|| unexpected(what, token))?;
+            if declared != self.units.scale(quantity) {
+                return Err(SdcError::new(
+                    token.span,
+                    SdcErrorKind::UnitMismatch {
+                        flag: flag.text.to_owned(),
+                        unit: token.text.to_owned(),
+                    },
+                ));
+            }
+        }
+        if seen.is_empty() {
+            return Err(unexpected("-time or -capacitance", end));
+        }
+        Ok(())
     }
 
     /// Reads `set_clock_gating_check`: the margins `-setup` and `-hold`, at
@@ -1358,7 +1506,8 @@ impl<'a, 'n> Reader<'a, 'n> {
         let mut bounds: Vec<Bound> = Vec::new();
         let mut edges: Vec<Edge> = Vec::new();
         let mut load: Option<LoadKind> = None;
-        let mut clock: Option<Token<'a>> = None;
+        let mut clock: Option<(&str, Span)> = None;
+        let mut add_delay: Option<Token<'a>> = None;
         let mut number: Option<Token<'a>> = None;
         let mut objects: Option<(&PathObjects, Span)> = None;
         let mut at = 0;
@@ -1405,8 +1554,13 @@ impl<'a, 'n> Reader<'a, 'n> {
                         if clock.is_some() {
                             return Err(duplicate_flag(command.text, *flag));
                         }
-                        clock = Some(self.value(*flag, "a clock name", args.get(at + 1), end)?);
+                        clock = Some(self.delay_clock(*flag, args.get(at + 1), end)?);
                         at += 1;
+                    }
+                    ("set_input_delay" | "set_output_delay", "-add_delay") => {
+                        if add_delay.replace(*flag).is_some() {
+                            return Err(duplicate_flag(command.text, *flag));
+                        }
                     }
                     _ => return Err(unknown_flag(command.text, *flag)),
                 },
@@ -1449,29 +1603,72 @@ impl<'a, 'n> Reader<'a, 'n> {
             [edge] => Some(*edge),
             _ => None,
         };
-        if let Some(token) = clock {
-            sdc.check_clock(Some(token.text))
-                .map_err(|kind| SdcError::new(token.span, kind))?;
+        if let Some((name, span)) = clock {
+            sdc.check_clock(Some(name))
+                .map_err(|kind| SdcError::new(span, kind))?;
         }
         let delay = Delay {
             value,
-            clock: clock.map(|token| token.text.to_owned()),
+            clock: clock.map(|(name, _)| name.to_owned()),
         };
+        let add = add_delay.is_some();
         for &net in nets {
             let found = match command.text {
+                "set_input_delay" if add => sdc.add_input_delay(net, bound, delay.clone()),
+                "set_output_delay" if add => sdc.add_output_delay(net, bound, delay.clone()),
                 "set_input_delay" => sdc.set_input_delay(net, bound, delay.clone()),
                 "set_output_delay" => sdc.set_output_delay(net, bound, delay.clone()),
                 "set_input_transition" => sdc.set_input_transition(net, bound, edge, value),
                 _ => sdc.set_load(net, load.unwrap_or(LoadKind::Wire), value),
             };
             found.map_err(|kind| {
-                SdcError::new(
-                    constrain_span(&kind, command, clock, number, objects_span),
-                    kind,
-                )
+                let span = match (&kind, add_delay) {
+                    (SdcErrorKind::RetainedDelay { .. }, Some(flag)) => flag.span,
+                    _ => constrain_span(&kind, command, clock, number, objects_span),
+                };
+                SdcError::new(span, kind)
             })?;
         }
         Ok(())
+    }
+
+    /// The clock after `-clock`: a clock name as written, or a query that
+    /// resolves to one clock, with where it is written.
+    fn delay_clock<'p>(
+        &self,
+        flag: Token<'a>,
+        next: Option<&'p Arg<'a>>,
+        end: Token<'a>,
+    ) -> Result<(&'p str, Span), SdcError>
+    where
+        'a: 'p,
+    {
+        match next {
+            Some(Arg::Query {
+                objects: PathObjects::Clocks(clocks),
+                span,
+            }) => match clocks.as_slice() {
+                [clock] => Ok((clock, *span)),
+                _ => Err(SdcError::new(
+                    *span,
+                    SdcErrorKind::Unexpected {
+                        expected: "a query for one clock".to_owned(),
+                        found: format!("a query for {} clocks", clocks.len()),
+                    },
+                )),
+            },
+            Some(Arg::Query { objects, span }) => Err(SdcError::new(
+                *span,
+                SdcErrorKind::Unexpected {
+                    expected: "a clock name or [get_clocks ...]".to_owned(),
+                    found: resolved(objects).to_owned(),
+                },
+            )),
+            _ => {
+                let token = self.value(flag, "a clock name", next, end)?;
+                Ok((token.text, token.span))
+            }
+        }
     }
 
     /// Reads `set_driving_cell`: the cell with `-lib_cell`, its output pin
@@ -1646,10 +1843,27 @@ impl<'a, 'n> Reader<'a, 'n> {
         let mut number: Option<Token<'a>> = None;
         let mut objects: Option<(&PathObjects, Span)> = None;
         let (mut from, mut to) = (None, None);
+        // A clock named by a word in place of the query, as `write_sdc`
+        // writes `set_clock_uncertainty`.
+        let mut bare: Option<Token<'a>> = None;
         let mut at = 0;
         while let Some(arg) = args.get(at) {
             at += 1;
             match arg {
+                Arg::Literal(token)
+                    if uncertainty && number.is_some() && objects.is_none() && bare.is_none() =>
+                {
+                    bare = Some(*token);
+                }
+                Arg::Query { span, .. } if bare.is_some() => {
+                    return Err(second_argument("the clock of the uncertainty", *span));
+                }
+                Arg::Literal(token) if bare.is_some() => {
+                    return Err(unexpected(
+                        "the end of the command, which takes one number and one clock",
+                        *token,
+                    ));
+                }
                 Arg::Flag(flag) => {
                     if uncertainty {
                         match flag.text {
@@ -1723,6 +1937,9 @@ impl<'a, 'n> Reader<'a, 'n> {
             (None, Some((flag, _))) => return Err(unexpected("-from with -to", flag)),
         };
         if let Some((from, to)) = pair {
+            if let Some(token) = bare {
+                return Err(unexpected("no clock beside -from and -to", token));
+            }
             if let Some((_, span)) = objects {
                 return Err(SdcError::new(
                     span,
@@ -1746,7 +1963,14 @@ impl<'a, 'n> Reader<'a, 'n> {
             }
             return Ok(());
         }
-        let (objects, objects_span) = objects.ok_or_else(|| unexpected(expected_query, end))?;
+        let named;
+        let (objects, objects_span) = match bare {
+            Some(token) => {
+                named = PathObjects::Clocks(self.clocks(&[token], token, sdc)?);
+                (&named, token.span)
+            }
+            None => objects.ok_or_else(|| unexpected(expected_query, end))?,
+        };
         let value = self.number(number.text, Quantity::Time, number.span)?;
         // A setup uncertainty is the late one and a hold uncertainty the
         // early one; a latency names its analyses itself.
@@ -2236,12 +2460,12 @@ fn factor(text: &str, span: Span) -> Result<f64, SdcError> {
 fn constrain_span(
     kind: &SdcErrorKind,
     command: Token<'_>,
-    clock: Option<Token<'_>>,
+    clock: Option<(&str, Span)>,
     number: Token<'_>,
     objects: Span,
 ) -> Span {
     match kind {
-        SdcErrorKind::UnknownClock { .. } => clock.map_or(command.span, |token| token.span),
+        SdcErrorKind::UnknownClock { .. } => clock.map_or(command.span, |(_, span)| span),
         SdcErrorKind::NotANumber { .. } => number.span,
         _ => objects,
     }
@@ -2359,6 +2583,23 @@ fn objects_after<'a>(
     }
 }
 
+/// Whether the query after `previous` names the objects of a selector of a
+/// timing exception, where a list of queries is read.
+fn is_selector(command: &str, previous: Option<&Arg<'_>>) -> bool {
+    matches!(
+        command,
+        "set_false_path" | "set_multicycle_path" | "set_max_delay" | "set_min_delay"
+    ) && matches!(
+        previous,
+        Some(Arg::Flag(flag)) if matches!(
+            flag.text,
+            "-from" | "-rise_from" | "-fall_from"
+                | "-through" | "-rise_through" | "-fall_through"
+                | "-to" | "-rise_to" | "-fall_to"
+        )
+    )
+}
+
 /// Sets `slot` to `value`, unless a flag of the same family set it first: the
 /// same flag twice is a duplicate, and two different ones conflict.
 fn one_of<'a, T>(
@@ -2392,6 +2633,7 @@ fn resolved(objects: &PathObjects) -> &'static str {
         PathObjects::Clocks(_) => "a query for clocks",
         PathObjects::Cells(_) => "a query for cells",
         PathObjects::Pins(_) => "a query for pins",
+        PathObjects::Any(_) => "a list of queries",
     }
 }
 
