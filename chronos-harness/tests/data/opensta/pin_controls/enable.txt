@@ -1,0 +1,63 @@
+CHRONOS_DESIGN	three_state
+CHRONOS_CLOCK	vclk	100.000000
+Clock                   Period          Waveform
+----------------------------------------------------
+vclk                  100.0000      0.0000   50.0000
+Startpoint: en (input port clocked by vclk)
+Endpoint: y (output port clocked by vclk)
+Path Group: vclk
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock vclk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              5.0000    5.0000 ^ input external delay
+     1    2.0000    3.0000    0.0000    5.0000 ^ en (in)
+                                                 en (net)
+                    3.0000    0.0000    5.0000 ^ buf1/EN (TBUF)
+     1    0.0000    4.0000   11.0000   16.0000 ^ buf1/Y (TBUF)
+                                                 y (net)
+                    4.0000    0.0000   16.0000 ^ y (out)
+                                       16.0000   data arrival time
+
+                    0.0000    0.0000    0.0000   clock vclk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              0.0000    0.0000   clock reconvergence pessimism
+                             -7.0000   -7.0000   output external delay
+                                       -7.0000   data required time
+-------------------------------------------------------------------------------------
+                                       -7.0000   data required time
+                                      -16.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       23.0000   slack (MET)
+
+
+Startpoint: en (input port clocked by vclk)
+Endpoint: y (output port clocked by vclk)
+Path Group: vclk
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock vclk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              5.0000    5.0000 ^ input external delay
+     1    2.0000    3.0000    0.0000    5.0000 ^ en (in)
+                                                 en (net)
+                    3.0000    0.0000    5.0000 ^ buf1/EN (TBUF)
+     1    0.0000    8.0000   17.0000   22.0000 v buf1/Y (TBUF)
+                                                 y (net)
+                    8.0000    0.0000   22.0000 v y (out)
+                                       22.0000   data arrival time
+
+                    0.0000  100.0000  100.0000   clock vclk (rise edge)
+                              0.0000  100.0000   clock network delay (ideal)
+                              0.0000  100.0000   clock reconvergence pessimism
+                             -7.0000   93.0000   output external delay
+                                       93.0000   data required time
+-------------------------------------------------------------------------------------
+                                       93.0000   data required time
+                                      -22.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       71.0000   slack (MET)

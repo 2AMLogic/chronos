@@ -12,7 +12,8 @@ use std::fs;
 use std::path::Path;
 
 use chronos::graph::{
-    build, build_with, Edge, EdgeId, EdgeKind, GraphError, GraphOptions, TimingGraph, VertexId,
+    build, build_with, CornerGraph, Edge, EdgeId, EdgeKind, GraphError, GraphOptions, TimingGraph,
+    VertexId,
 };
 use chronos::liberty::{parse as parse_library, Library, TimingSense, TimingType};
 use chronos::netlist::{link, parse, Module, NetId, Netlist, Terminal};
@@ -689,19 +690,9 @@ fn an_arc_without_a_timing_type_is_a_combinational_delay_arc() -> R<()> {
 fn timing_groups_the_graph_does_not_read_are_passed_over() -> R<()> {
     for group in [
         "timing () { related_pin : \"EN\"; timing_type : three_state_stable; }",
-        "timing () { related_pin : \"EN\"; timing_type : three_state_disable; }",
-        "timing () { related_pin : \"EN\"; timing_type : three_state_enable; }",
         "timing () { related_pin : \"EN\"; timing_type : non_unate; }",
-        "timing () { related_pin : \"EN\"; timing_type : non_seq_setup_rising; }",
-        "timing () { related_pin : \"EN\"; timing_type : non_seq_hold_rising; }",
         "timing () { related_pin : \"EN\"; timing_type : min_pulse_width; }",
         "timing () { timing_type : minimum_period; }",
-        // The SKY130 form: a three-state disable arc whose transitions are
-        // scalar tables.
-        "timing () { related_pin : \"EN\"; timing_type : three_state_disable; \
-         cell_rise (scalar) { values (\"0.0\"); } \
-         rise_transition (scalar) { values (\"0.0\"); } \
-         fall_transition (scalar) { values (\"0.0\"); } }",
     ] {
         let library = cell_library(
             "X",
@@ -729,6 +720,60 @@ fn timing_groups_the_graph_does_not_read_are_passed_over() -> R<()> {
                 && !graph.vertices[z.0].is_start_point(),
             "{group:?}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn three_state_controls_take_their_sense_from_the_high_impedance_condition() -> R<()> {
+    use TimingSense::{NegativeUnate, NonUnate, PositiveUnate};
+    let module = one_module(
+        "module m (a, en, y); input a, en; output y; X u (.A(a), .EN(en), .Y(y)); endmodule",
+    )?;
+    let cells = |condition: &str| -> R<Library> {
+        cell_library(
+            "X",
+            &format!(
+                r#"
+          pin (A) {{ direction : input; }}
+          pin (EN) {{ direction : input; }}
+          pin (Y) {{
+            direction : output;
+            {condition}
+            timing () {{ related_pin : "EN"; timing_type : three_state_enable; }}
+            timing () {{ related_pin : "EN"; timing_type : three_state_disable; }}
+          }}
+        "#
+            ),
+        )
+    };
+    for (condition, expected) in [
+        ("EN & A", vec![NegativeUnate, PositiveUnate]),
+        ("!(EN | A)", vec![PositiveUnate, NegativeUnate]),
+        ("EN ^ A", vec![NonUnate, NonUnate]),
+        ("A", vec![]),
+    ] {
+        let library = cells(&format!(r#"three_state : "{condition}";"#))?;
+        let netlist = link(&module, &library)?;
+        let graph = built(&netlist)?;
+        let controls: Vec<_> = graph
+            .edges
+            .iter()
+            .filter_map(|edge| match edge.kind {
+                EdgeKind::Arc { sense, .. } => Some(sense.expect("inferred control sense")),
+                EdgeKind::Net(_) => None,
+            })
+            .collect();
+        assert_eq!(controls, expected, "{condition}");
+    }
+
+    // Non-unate can be inferred at one corner and implicit at the next.
+    let inferred = cells(r#"three_state : "EN ^ A";"#)?;
+    let implicit = cells("")?;
+    let mut corner = CornerGraph::build(link(&module, &inferred)?, GraphOptions::default())?;
+    for lib in [&implicit, &inferred] {
+        corner.rebind(link(&module, lib)?)?;
+        assert_eq!(corner.graph(), &build(corner.netlist())?);
     }
     Ok(())
 }

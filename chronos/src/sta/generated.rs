@@ -340,7 +340,9 @@ impl Analyzer<'_, '_> {
                 let mut slot = Slot::new();
                 for &e in &self.graph.vertices[v.0].fanin {
                     let edge = &self.graph.edges[e.0];
-                    if self.graph.latch_arc(edge).is_some() && !clock_to_output(edge) {
+                    if edge.is_three_state_control()
+                        || (self.graph.latch_arc(edge).is_some() && !clock_to_output(edge))
+                    {
                         continue;
                     }
                     for from in EDGES_BY_INDEX {

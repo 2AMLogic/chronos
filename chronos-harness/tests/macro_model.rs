@@ -1205,21 +1205,29 @@ fn unsupported_constructs_are_refused() -> R<()> {
             found: vec!["clk".to_owned(), "gclk".to_owned()]
         })
     );
-    // An arc the analysis does not read.
-    let three_state = read(fixtures::cells())?.replacen(
-        "timing_type : combinational;",
-        "timing_type : three_state_rise;",
-        1,
-    );
-    let library3 = Library::from_ast(&parse_library(&three_state)?)?;
-    let chained = block(&fixtures::ALL[0], &library3)?;
-    assert_eq!(
-        extract_with(&chained),
-        Err(ModelError::UnhandledArc {
-            pin: "u1/ZN".to_owned(),
-            timing_type: Some(TimingType::ThreeStateRise)
-        })
-    );
+    // Each unsupported group names its pin and its original Liberty type.
+    for (name, kind) in [
+        ("three_state_rise", TimingType::ThreeStateRise),
+        ("three_state_enable", TimingType::ThreeStateEnable),
+        ("three_state_disable", TimingType::ThreeStateDisable),
+        ("non_seq_setup_rising", TimingType::NonSeqSetupRising),
+        ("non_seq_hold_rising", TimingType::NonSeqHoldRising),
+    ] {
+        let cells = read(fixtures::cells())?.replacen(
+            "timing_type : combinational;",
+            &format!("timing_type : {name};"),
+            1,
+        );
+        let library = Library::from_ast(&parse_library(&cells)?)?;
+        let chained = block(&fixtures::ALL[0], &library)?;
+        assert_eq!(
+            extract_with(&chained),
+            Err(ModelError::UnhandledArc {
+                pin: "u1/ZN".to_owned(),
+                timing_type: Some(kind)
+            })
+        );
+    }
     // A latch.
     let latched = read(fixtures::cells())?.replacen(
         "  /* Buffer. A -> Z, positive_unate.",

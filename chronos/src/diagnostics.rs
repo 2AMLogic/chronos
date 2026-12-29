@@ -392,8 +392,12 @@ fn breakdown(path: &Path, cells: &BTreeMap<&str, &str>) -> PathBreakdown {
             Adjustment::SetupReconvergence(_) | Adjustment::HoldReconvergence(_) => {
                 margins.reconvergence_credit_ps = Some(signed);
             }
-            Adjustment::Setup(_) => margins.check = check(CheckKind::Setup),
-            Adjustment::Hold(_) => margins.check = check(CheckKind::Hold),
+            Adjustment::Setup(_) | Adjustment::NonSeqSetup(_) => {
+                margins.check = check(CheckKind::Setup)
+            }
+            Adjustment::Hold(_) | Adjustment::NonSeqHold(_) => {
+                margins.check = check(CheckKind::Hold)
+            }
             Adjustment::Recovery(_) => margins.check = check(CheckKind::Recovery),
             Adjustment::Removal(_) => margins.check = check(CheckKind::Removal),
             Adjustment::OutputDelay(_) => margins.check = check(CheckKind::OutputDelay),

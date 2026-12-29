@@ -523,6 +523,33 @@ reports the transition of `u1/ZN`.
 The `guidance` tests make both edits, and the fractional fanout ones, in
 memory, and run the oracle on the edited files whenever it is installed.
 
+## Three-state controls and set/reset checks
+
+`pin_controls/` contains two hand-written designs and seven reports captured
+with the OpenSTA 3.1.0 executable identified above. Reproduce a report from
+the repository root by choosing a design and one of its cases.
+
+| Design | Cases | What the report measures |
+| --- | --- | --- |
+| `three_state` | `enable`, `disable` | Rising EN launches both output edges through enable. Falling EN launches both through disable. Distinct cell delays expose the selected arc and output edge in the min and max paths. |
+| `three_state` | `driving_cell` | An external TBUF driven on EN supplies both port transitions from its last control group. The input rises in 2 ps and falls in 8 ps. |
+| `set_reset` | `ideal`, `propagated` | Both checks time rising SN against rising RN. With 8 ps of ideal capture latency, setup slack is +4 ps and hold slack is −29 ps. With a propagated clock through the buffer data pin, the slacks are −38 ps and +5 ps. |
+| `set_reset` | `unclocked`, `clock_control` | The register still launches from CK. RN receives ordinary data in the first case. In the second, a clock on the buffer enable launches a data path to the output. Neither case activates a check on SN. |
+
+```sh
+d=chronos-harness/tests/data/opensta/pin_controls
+top=set_reset
+case_name=propagated
+OPENSTA_BIN=/path/to/sta cargo run -q -p chronos-harness --example sta_report -- --raw \
+    --top "$top" --lib "$d/cells.lib" --verilog "$d/$top.v" --sdc "$d/$case_name.sdc"
+```
+
+The captures omit trailing blank lines. `tests/pin_controls_sta.rs` compares
+the paths within 0.0001 ps. OpenSTA prints an ideal capture network as one
+latency row followed by the reference pin. The comparison sums the delays
+of the expanded ideal trace into that row and compares the reference pin
+and arrival time. Propagated clock paths are compared pin by pin.
+
 ## Captured SDF files
 
 `<fixture>.sdf` is the file OpenSTA 3.1.0 writes with its `write_sdf` for

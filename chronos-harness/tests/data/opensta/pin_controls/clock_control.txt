@@ -1,0 +1,123 @@
+CHRONOS_DESIGN	set_reset
+CHRONOS_CLOCK	ck	80.000000
+CHRONOS_SOURCE	ck	ck
+CHRONOS_CLOCK	enable_clk	100.000000
+CHRONOS_SOURCE	enable_clk	oe
+Clock                   Period          Waveform
+----------------------------------------------------
+ck                     80.0000      0.0000   40.0000
+enable_clk            100.0000      0.0000   50.0000
+Startpoint: ff (rising edge-triggered flip-flop clocked by ck)
+Endpoint: q (output port clocked by ck)
+Path Group: ck
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock ck (rise edge)
+                              0.0000    0.0000   clock source latency
+     1    2.0000    0.0000    0.0000    0.0000 ^ ck (in)
+                                                 ck (net)
+                    0.0000    0.0000    0.0000 ^ ff/CK (DFFSR)
+     1    0.0000    2.0000    6.0000    6.0000 ^ ff/Q (DFFSR)
+                                                 q (net)
+                    2.0000    0.0000    6.0000 ^ q (out)
+                                        6.0000   data arrival time
+
+                              0.0000    0.0000   clock ck (rise edge)
+                              0.0000    0.0000   clock network delay (propagated)
+                              0.0000    0.0000   clock reconvergence pessimism
+                             -5.0000   -5.0000   output external delay
+                                       -5.0000   data required time
+-------------------------------------------------------------------------------------
+                                       -5.0000   data required time
+                                       -6.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       11.0000   slack (MET)
+
+
+Startpoint: oe (clock source 'enable_clk')
+Endpoint: reset_n (output port clocked by enable_clk)
+Path Group: enable_clk
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock enable_clk (rise edge)
+                              0.0000    0.0000   clock source latency
+     1    2.0000    3.0000    0.0000    0.0000 ^ oe (in)
+                                                 oe (net)
+                    3.0000    0.0000    0.0000 ^ refbuf/EN (TBUF)
+     2    3.0000    4.0000   11.0000   11.0000 ^ refbuf/Y (TBUF)
+                                                 reset_n (net)
+                    4.0000    0.0000   11.0000 ^ reset_n (out)
+                                       11.0000   data arrival time
+
+                              0.0000    0.0000   clock enable_clk (rise edge)
+                              0.0000    0.0000   clock network delay (propagated)
+                              0.0000    0.0000   clock reconvergence pessimism
+                             -6.0000   -6.0000   output external delay
+                                       -6.0000   data required time
+-------------------------------------------------------------------------------------
+                                       -6.0000   data required time
+                                      -11.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       17.0000   slack (MET)
+
+
+Startpoint: ff (rising edge-triggered flip-flop clocked by ck)
+Endpoint: q (output port clocked by ck)
+Path Group: ck
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock ck (rise edge)
+                              0.0000    0.0000   clock source latency
+     1    2.0000    0.0000    0.0000    0.0000 ^ ck (in)
+                                                 ck (net)
+                    0.0000    0.0000    0.0000 ^ ff/CK (DFFSR)
+     1    0.0000    3.0000    8.0000    8.0000 v ff/Q (DFFSR)
+                                                 q (net)
+                    3.0000    0.0000    8.0000 v q (out)
+                                        8.0000   data arrival time
+
+                             80.0000   80.0000   clock ck (rise edge)
+                              0.0000   80.0000   clock network delay (propagated)
+                              0.0000   80.0000   clock reconvergence pessimism
+                             -5.0000   75.0000   output external delay
+                                       75.0000   data required time
+-------------------------------------------------------------------------------------
+                                       75.0000   data required time
+                                       -8.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       67.0000   slack (MET)
+
+
+Startpoint: oe (clock source 'enable_clk')
+Endpoint: reset_n (output port clocked by enable_clk)
+Path Group: enable_clk
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                             50.0000   50.0000   clock enable_clk (fall edge)
+                              0.0000   50.0000   clock source latency
+     1    2.0000    3.0000    0.0000   50.0000 v oe (in)
+                                                 oe (net)
+                    3.0000    0.0000   50.0000 v refbuf/EN (TBUF)
+     2    3.0000    7.0000   29.0000   79.0000 ^ refbuf/Y (TBUF)
+                                                 reset_n (net)
+                    7.0000    0.0000   79.0000 ^ reset_n (out)
+                                       79.0000   data arrival time
+
+                            100.0000  100.0000   clock enable_clk (rise edge)
+                              0.0000  100.0000   clock network delay (propagated)
+                              0.0000  100.0000   clock reconvergence pessimism
+                             -6.0000   94.0000   output external delay
+                                       94.0000   data required time
+-------------------------------------------------------------------------------------
+                                       94.0000   data required time
+                                      -79.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       15.0000   slack (MET)
