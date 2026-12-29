@@ -129,10 +129,16 @@
 //! any other name is a scalar net. A `*P` connection names a port the same
 //! way. A `*I` connection is an instance and a pin either side of its last
 //! pin delimiter, and a pin that is a member of a bus is named with its
-//! index between the bus delimiters. The linked netlist is one flat module,
-//! so the hierarchy divider separates nothing in it: it is a character of
-//! the name like any other, and `blk/u1:A` is the pin `A` of the instance
-//! the netlist spells `\blk/u1`.
+//! index between the bus delimiters. In a netlist linked from one module
+//! the hierarchy divider separates nothing: it is a character of the name
+//! like any other, and `blk/u1:A` is the pin `A` of the instance the
+//! netlist spells `\blk/u1`. In one that
+//! [`link_design`](crate::netlist::link_design) made of several modules, the
+//! divider of the header, where no backslash escapes it, stands between the
+//! levels of a path: `u_sub/n` is the net `n` and `u_sub/u1:A` a pin of the
+//! instance `u1` of the module instance `u_sub`. A wire that crosses a
+//! module boundary is found by any of its names, where OpenSTA 3.1.0 takes
+//! the one of the upper module alone.
 //!
 //! # Slews and the thresholds of the library
 //!

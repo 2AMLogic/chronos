@@ -16,7 +16,9 @@
 //! in braces, as in `{d[2]}`;
 //! `[all_inputs]` and `[all_outputs]` take the port bits by their direction.
 //! `[get_cells ...]` name instances and `[get_pins ...]` their connections,
-//! written `instance/pin`. A name is matched as written, never as a pattern,
+//! written `instance/pin`. In a hierarchical netlist an instance is named by its
+//! path, `u_sub/u_leaf`, and `get_pins` also names the pins of module
+//! instances, `u_sub/a`, for a `-through` stage or a generated clock. A name is matched as written, never as a pattern,
 //! and a name that matches nothing is an error at the name. A query for
 //! anything else is an unknown command.
 //!
@@ -83,7 +85,13 @@ enum Arg<'a> {
     /// flag.
     Literal(Token<'a>),
     /// A query in brackets, what it resolved to, and its span from `[` to `]`.
-    Query { objects: PathObjects, span: Span },
+    /// `boundary` holds the pins of module instances that a `get_pins` named,
+    /// which `objects` leaves out until the command says what they stand for.
+    Query {
+        objects: PathObjects,
+        boundary: Vec<String>,
+        span: Span,
+    },
 }
 
 impl<'a, 'n> Reader<'a, 'n> {
@@ -227,12 +235,13 @@ impl<'a, 'n> Reader<'a, 'n> {
                 }
             }
         };
+        let mut boundary = Vec::new();
         let objects = match name.text {
             "get_ports" => PathObjects::Ports(self.nets(name.text, &args, close)?),
             "get_nets" => PathObjects::Nets(self.nets(name.text, &args, close)?),
             "get_clocks" => PathObjects::Clocks(self.clocks(&args, close, sdc)?),
             "get_cells" => PathObjects::Cells(self.cells(&args, close)?),
-            "get_pins" => PathObjects::Pins(self.pins(&args, close)?),
+            "get_pins" => PathObjects::Pins(self.pins(&args, close, &mut boundary)?),
             "all_inputs" | "all_outputs" => {
                 if let Some(token) = args.first() {
                     return Err(unexpected(
@@ -262,6 +271,7 @@ impl<'a, 'n> Reader<'a, 'n> {
         };
         Ok(Arg::Query {
             objects,
+            boundary,
             span: Span::new(open.span.start, close.span.end),
         })
     }
@@ -286,7 +296,8 @@ impl<'a, 'n> Reader<'a, 'n> {
                     .iter()
                     .enumerate()
                     .find(|(_, bit)| is_named(&bit.name, name) && (!ports || bit.port.is_some()))
-                    .map(|(net, _)| NetId(net));
+                    .map(|(net, _)| NetId(net))
+                    .or_else(|| (!ports).then(|| self.net_at_path(name)).flatten());
                 let kind = if ports {
                     SdcErrorKind::UnknownPort {
                         name: name.trim_end().to_owned(),
@@ -299,6 +310,22 @@ impl<'a, 'n> Reader<'a, 'n> {
                 found.ok_or_else(|| SdcError::new(within(self.src, token, name), kind))
             },
         )
+    }
+
+    /// The net bit inside a module instance that `written` names by the
+    /// identifiers as they are, `u_sub/a.b` for the escaped net `\a.b ` of
+    /// `u_sub`.
+    fn net_at_path(&self, written: &str) -> Option<NetId> {
+        if !written.contains('/') {
+            return None;
+        }
+        let select = written
+            .strip_suffix(']')
+            .and_then(|body| body.rsplit_once('['))
+            .and_then(|(path, index)| Some((path, index.parse().ok()?)));
+        select
+            .and_then(|(path, index)| self.netlist.net_by_path(path, Some(index)))
+            .or_else(|| self.netlist.net_by_path(written, None))
     }
 
     /// The clocks that a `get_clocks` query names in `args`, among those
@@ -358,14 +385,21 @@ impl<'a, 'n> Reader<'a, 'n> {
 
     /// The connections that a `get_pins` query names in `args`, each written
     /// `instance/pin`: the index of the instance in [`Netlist::instances`] and
-    /// of the connection among its `pins`.
-    fn pins(&self, args: &[Token<'a>], close: Token<'a>) -> Result<Vec<Terminal>, SdcError> {
+    /// of the connection among its `pins`. A name that is a pin of a module
+    /// instance goes on `boundary` instead.
+    fn pins(
+        &self,
+        args: &[Token<'a>],
+        close: Token<'a>,
+        boundary: &mut Vec<String>,
+    ) -> Result<Vec<Terminal>, SdcError> {
         let find_pin = |name: &str, token| {
             // Either linked name can contain '/', so distinct boundaries can
             // identify different connections with the same spelling.
             let mut known_cell = false;
             let mut found = None;
             for (slash, _) in name.match_indices('/') {
+                known_cell |= self.netlist.is_module_instance(&name[..slash]);
                 let Some((instance, cell)) = self
                     .netlist
                     .instances
@@ -392,8 +426,20 @@ impl<'a, 'n> Reader<'a, 'n> {
                     found = Some(Terminal::Pin { instance, pin });
                 }
             }
+            if self.netlist.hierarchical_pin(name).is_some() {
+                if found.is_some() {
+                    return Err(SdcError::new(
+                        within(self.src, token, name),
+                        SdcErrorKind::AmbiguousPin {
+                            name: name.to_owned(),
+                        },
+                    ));
+                }
+                boundary.push(name.to_owned());
+                return Ok(None);
+            }
             if let Some(terminal) = found {
-                return Ok(terminal);
+                return Ok(Some(terminal));
             }
             match name.rsplit_once('/') {
                 Some((instance, _)) if !known_cell && !instance.is_empty() => Err(SdcError::new(
@@ -417,6 +463,79 @@ impl<'a, 'n> Reader<'a, 'n> {
             str::split_whitespace,
             find_pin,
         )
+        .map(|pins| pins.into_iter().flatten().collect())
+    }
+
+    /// Puts terminals in place of the pins of module instances that the
+    /// queries of `command` named.
+    ///
+    /// A `-through` stage takes the loads of the wire that are on the other
+    /// side of the module boundary from its driver, which are those a path
+    /// through the pin reaches. The `-source` of a generated clock takes the
+    /// driver of the wire, which the same clocks reach. So does its target,
+    /// where the pin stands for the driver: every load is on the other side.
+    /// No other command takes such a pin.
+    fn place_boundary(&self, command: &str, args: &mut [Arg<'a>]) -> Result<(), SdcError> {
+        let exception = matches!(
+            command,
+            "set_false_path" | "set_multicycle_path" | "set_max_delay" | "set_min_delay"
+        );
+        let mut flag_before = "";
+        for arg in args {
+            let (objects, boundary, span) = match arg {
+                Arg::Flag(flag) => {
+                    flag_before = flag.text;
+                    continue;
+                }
+                Arg::Query {
+                    objects,
+                    boundary,
+                    span,
+                } if !boundary.is_empty() => (objects, boundary, *span),
+                _ => continue,
+            };
+            let unsupported = |what| SdcError::new(span, SdcErrorKind::Unsupported { what });
+            let PathObjects::Pins(pins) = objects else {
+                continue;
+            };
+            for name in boundary.drain(..) {
+                let Some(pin) = self.netlist.hierarchical_pin(&name) else {
+                    continue;
+                };
+                let inside = |terminal| {
+                    matches!(terminal, Terminal::Pin { instance, .. }
+                        if pin.inside.contains(&instance))
+                };
+                let driver = self.netlist.nets[pin.net.0].driver;
+                let driven_inside = driver.is_some_and(inside);
+                let loads = self.netlist.wire_loads(pin.net).map(|(_, load)| load);
+                let through = matches!(flag_before, "-through" | "-rise_through" | "-fall_through");
+                let source = flag_before == "-source";
+                if exception && through {
+                    pins.extend(loads.filter(|&load| inside(load) != driven_inside));
+                } else if command == "create_generated_clock" {
+                    match driver {
+                        Some(driver)
+                            if source
+                                || loads.clone().all(|load| inside(load) != driven_inside) =>
+                        {
+                            pins.push(driver)
+                        }
+                        _ => {
+                            return Err(unsupported(
+                                "a pin of a module instance with no driver, or with loads of \
+                                 its wire on the driver's side",
+                            ))
+                        }
+                    }
+                } else {
+                    return Err(unsupported(
+                        "a pin of a module instance outside -through and generated clocks",
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Reads one command once its name is read.
@@ -424,9 +543,10 @@ impl<'a, 'n> Reader<'a, 'n> {
         &self,
         sdc: &mut Constraints<'n>,
         name: Token<'a>,
-        args: Vec<Arg<'a>>,
+        mut args: Vec<Arg<'a>>,
         end: Token<'a>,
     ) -> Result<(), SdcError> {
+        self.place_boundary(name.text, &mut args)?;
         match name.text {
             "create_clock" => self.create_clock(sdc, name, args, end),
             "create_generated_clock" => self.create_generated_clock(sdc, name, args, end),
@@ -485,7 +605,7 @@ impl<'a, 'n> Reader<'a, 'n> {
             None => return Err(unexpected(VALUE, end)),
         };
         let terminals: Vec<Terminal> = match args.next() {
-            Some(Arg::Query { objects, span }) => match objects {
+            Some(Arg::Query { objects, span, .. }) => match objects {
                 PathObjects::Pins(pins) => pins,
                 PathObjects::Ports(ports) => ports.into_iter().map(Terminal::Port).collect(),
                 other => {
@@ -555,6 +675,7 @@ impl<'a, 'n> Reader<'a, 'n> {
                 Arg::Query {
                     objects: found,
                     span,
+                    ..
                 } => {
                     if objects.replace((found, *span)).is_some() {
                         return Err(SdcError::new(
@@ -704,7 +825,7 @@ impl<'a, 'n> Reader<'a, 'n> {
                         *token,
                     ));
                 }
-                Arg::Query { objects, span } => {
+                Arg::Query { objects, span, .. } => {
                     let (PathObjects::Nets(nets) | PathObjects::Ports(nets)) = objects else {
                         return Err(SdcError::new(
                             *span,
@@ -801,7 +922,7 @@ impl<'a, 'n> Reader<'a, 'n> {
                         *token,
                     ));
                 }
-                Arg::Query { objects, span } => {
+                Arg::Query { objects, span, .. } => {
                     if target.is_some() {
                         return Err(second_argument("the port or pin of the clock", *span));
                     }
@@ -821,7 +942,7 @@ impl<'a, 'n> Reader<'a, 'n> {
                     if source.is_some() {
                         return Err(duplicate_flag(command.text, flag));
                     }
-                    let Some(Arg::Query { objects, span }) = next else {
+                    let Some(Arg::Query { objects, span, .. }) = next else {
                         return Err(SdcError::new(
                             flag.span,
                             SdcErrorKind::Unexpected {
@@ -840,6 +961,7 @@ impl<'a, 'n> Reader<'a, 'n> {
                         Some(Arg::Query {
                             objects: PathObjects::Clocks(clocks),
                             span,
+                            ..
                         }) if clocks.len() == 1 => (clocks[0].clone(), *span),
                         _ => {
                             let token = self.value(flag, "a clock name", next, end)?;
@@ -921,7 +1043,7 @@ impl<'a, 'n> Reader<'a, 'n> {
                         *token,
                     ));
                 }
-                Arg::Query { objects, span } => {
+                Arg::Query { objects, span, .. } => {
                     let PathObjects::Clocks(found) = objects else {
                         return Err(SdcError::new(
                             *span,
@@ -1279,7 +1401,7 @@ impl<'a, 'n> Reader<'a, 'n> {
                 objects: PathObjects::Clocks(clocks),
                 ..
             }) => Ok(clocks.clone()),
-            Some(Arg::Query { objects, span }) => Err(SdcError::new(
+            Some(Arg::Query { objects, span, .. }) => Err(SdcError::new(
                 *span,
                 SdcErrorKind::Unexpected {
                     expected: format!("{EXPECTED} after {} {}", command.text, flag.text),
@@ -1650,6 +1772,7 @@ fn number_or_query<'a, 'p>(
         Arg::Query {
             objects: found,
             span,
+            ..
         } => {
             if objects.is_none() {
                 *objects = Some((found, *span));

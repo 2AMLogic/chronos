@@ -25,6 +25,7 @@
 //! [`Library`](crate::liberty::Library): each instance to a cell, each
 //! connection to a library pin and a net bit or a constant, each assignment
 //! bit by bit, and from those the driver and the loads of every net.
+//! [`link_design`] does the same for a hierarchy of modules.
 
 mod lexer;
 mod link;
@@ -37,7 +38,9 @@ pub use crate::liberty::Direction;
 use crate::liberty::ParseError;
 pub use crate::liberty::{Pos, Span};
 pub(crate) use link::bit_name;
-pub use link::{link, BitNet, CellInstance, InstancePin, LinkError, NetId, Netlist, Terminal};
+pub use link::{
+    link, link_design, BitNet, CellInstance, InstancePin, LinkError, NetId, Netlist, Terminal,
+};
 
 /// Verilog keywords (IEEE 1364-2005, Annex B), in lexical order.
 const KEYWORDS: &[&str] = &[
@@ -192,8 +195,9 @@ impl Range {
 
 /// A parsed file: its modules in source order.
 ///
-/// A gate-level netlist holds one module; a file with more keeps them all
-/// here, and [`link`] resolves whichever is the top.
+/// A flat netlist holds one module; a file with more keeps them all here.
+/// [`link`] resolves one of them on its own, and [`link_design`] a top with
+/// the modules it instantiates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Design<'a> {
     pub modules: Vec<Module<'a>>,
