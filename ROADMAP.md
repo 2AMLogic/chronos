@@ -137,7 +137,12 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    stage of the report; eight cases under `reg_to_reg/derates/`, three of
    them with a companion SPEF wire, agree with OpenSTA 3.1.0 within 1e-4 ps
    ([`chronos-harness/tests/derates_sta.rs`](chronos-harness/tests/derates_sta.rs)).
-   The uncertainty between two clocks, the derate of the library checks
+   `set_clock_groups` suppresses the checks between clock groups and
+   `set_clock_uncertainty -from -to` states a margin for one launch and
+   capture clock; two- and three-clock cases agree with OpenSTA 3.1.0 within
+   1e-4 ps
+   ([`chronos-harness/tests/clock_groups_sta.rs`](chronos-harness/tests/clock_groups_sta.rs)).
+   Edge-specific uncertainty between clocks, the derate of the library checks
    (`-cell_check`) and per-object derates are not modeled.
 5. **SPEF net load and wire delay in the analysis.** `chronos::spef`
    parses `*D_NET` blocks and computes Elmore tree delays (#41, #52).
@@ -356,14 +361,15 @@ plan step 5 as the README states it. The next work is the first item of
   ([`README.md` §Why build this](README.md#why-build-this), item 2).
 - **In-process multi-corner STA**: all PVT/RC corners over one compiled timing
   graph (README §Why build this, item 1). The plan has no step for it.
-- **Structured JSON timing diagnostics from the engine**: slack histograms
-  and critical-path breakdowns (README §Why build this, item 3). The
+- **Structured JSON timing diagnostics from the engine** (README §Why build
+  this, item 3). Slack histograms and critical-path breakdowns are there
+  (#250, [`docs/timing-diagnostics.md`](docs/timing-diagnostics.md)). The
   per-net guidance a timing-driven flow needs is there (#148):
   `chronos::pnr_guidance` states the least slack over the paths through
   every pin, the load and slew headroom of every net, the pins that break a
   drive limit and the cells that can stand in for one another, with its
   JSON schema in `chronos-harness` and every net compared with the oracle.
-  Today both JSON schemas live in the harness crate.
+  Today these JSON schemas live in the harness crate.
 - **Open-PDK regression libraries** fetched by pinned reference, which
   [`CONTRIBUTING.md`](CONTRIBUTING.md) permits; today the tree holds one
   one-cell IHP sg13g2 excerpt. The first step is taken as an opt-in probe
