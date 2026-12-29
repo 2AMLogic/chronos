@@ -2,16 +2,22 @@
 //! analysis of a design, written as one document.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 
 use chronos::cli::guidance::GuidanceReport;
 use chronos::cli::report::TimingReport;
 use chronos::graph::GraphError;
+use chronos::liberty::Library;
+use chronos::netlist::Netlist;
 use chronos::pnr_guidance::{guidance, GuidanceOptions};
 use chronos::sdf;
 use chronos::spef::TreeError;
-use chronos::sta::{self, AnalysisOptions, AnnotationError, StaError, TimingResult, WireModel};
+use chronos::sta::{
+    self, AnalysisOptions, AnnotationError, StaError, TimingConstraints, TimingResult, WireModel,
+};
 
+use crate::corners::{self, CornerArgs};
 use crate::input::{named, Design, DesignFiles};
 
 /// The options every one of the three commands takes.
@@ -20,6 +26,11 @@ pub const COMMON_OPTIONS: &str = "--liberty <file> --verilog <file> --sdc <file>
 
 /// The options `report` takes beside [`COMMON_OPTIONS`].
 pub const REPORT_OPTIONS: &str = "[--wire-model <model>] [--no-clock-reconvergence]";
+
+/// The options that take the place of `--liberty` and `--spef` for `report`
+/// at several corners.
+pub const CORNER_OPTIONS: &str = "--corner <name>=<liberty>... [--corner-spef <name>=<spef>]... \
+     [--corner-reports] [--threads <n>]";
 
 /// The names `--wire-model` takes.
 const WIRE_MODELS: [(&str, WireModel); 6] = [
@@ -57,7 +68,11 @@ impl Command {
 
     pub fn usage(self) -> String {
         match self {
-            Self::Report => format!("chronos report {COMMON_OPTIONS} {REPORT_OPTIONS}"),
+            Self::Report => format!(
+                "chronos report {COMMON_OPTIONS} {REPORT_OPTIONS}\n       \
+                 chronos report {CORNER_OPTIONS} --verilog <file> --sdc <file> \
+                 [--top <module>] [--out <file>] {REPORT_OPTIONS}"
+            ),
             Self::Guidance => format!("chronos guidance {COMMON_OPTIONS}"),
             Self::Sdf => format!("chronos sdf {COMMON_OPTIONS}"),
         }
@@ -76,6 +91,8 @@ pub fn run(command: Command, args: &[String]) -> Result<(), String> {
     let mut out: Option<PathBuf> = None;
     let mut wire_model = WireModel::default();
     let mut clock_reconvergence = true;
+    let mut corner_args = CornerArgs::default();
+    let report = command == Command::Report;
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
         let mut value = |what: &str| -> Result<&String, String> {
@@ -101,8 +118,39 @@ pub fn run(command: Command, args: &[String]) -> Result<(), String> {
                     })?;
             }
             "--no-clock-reconvergence" if command == Command::Report => clock_reconvergence = false,
+            "--corner" if report => corner_args.corner(value("<name>=<liberty>")?)?,
+            "--corner-spef" if report => corner_args.spef(value("<name>=<spef>")?)?,
+            "--corner-reports" if report => corner_args.reports = true,
+            "--threads" if report => {
+                let text = value("a number of threads")?;
+                let threads: NonZeroUsize = text
+                    .parse()
+                    .map_err(|_| format!("--threads takes a number of at least 1, not {text:?}"))?;
+                corner_args.threads = Some(threads);
+            }
             other => return Err(format!("unknown argument {other:?}\n{}", usage())),
         }
+    }
+    if corner_args.given() {
+        corner_args
+            .need_corner()
+            .map_err(|error| format!("{error}\n{}", usage()))?;
+        if liberty.is_some() || spef.is_some() {
+            return Err(format!(
+                "--corner takes the place of --liberty and --spef\n{}",
+                usage()
+            ));
+        }
+        let (Some(verilog), Some(sdc)) = (verilog, sdc) else {
+            return Err(format!("--verilog and --sdc are needed\n{}", usage()));
+        };
+        let options = AnalysisOptions {
+            wire_model,
+            clock_reconvergence,
+            ..AnalysisOptions::default()
+        };
+        let document = corners::report(corner_args, &verilog, &sdc, top.as_deref(), &options)?;
+        return write_document(out, &document);
     }
     let (Some(liberty), Some(verilog), Some(sdc)) = (liberty, verilog, sdc) else {
         return Err(format!(
@@ -127,6 +175,11 @@ pub fn run(command: Command, args: &[String]) -> Result<(), String> {
         let result = analyze(&files, design, &options)?;
         document(command, design, &result)
     })?;
+    write_document(out, &document)
+}
+
+/// Writes the document to `out`, or to stdout.
+fn write_document(out: Option<PathBuf>, document: &str) -> Result<(), String> {
     match out {
         Some(path) => std::fs::write(&path, document).map_err(named(&path)),
         None => {
@@ -153,7 +206,35 @@ fn analyze(
         options,
     )
     .map_err(|error| {
-        let path = match &error {
+        let fault = Fault {
+            liberty: &files.liberty,
+            spef: files.spef.as_deref(),
+            sdc: &files.sdc,
+            netlist: &design.netlist,
+            library: design.library,
+            constraints: &design.constraints,
+        };
+        match fault.file(&error) {
+            Some(path) => named(path)(error),
+            None => error.to_string(),
+        }
+    })
+}
+
+/// What an analysis ran on, to tell which file its error is about.
+pub struct Fault<'a> {
+    pub liberty: &'a Path,
+    pub spef: Option<&'a Path>,
+    pub sdc: &'a Path,
+    pub netlist: &'a Netlist<'a>,
+    pub library: &'a Library,
+    pub constraints: &'a TimingConstraints,
+}
+
+impl<'a> Fault<'a> {
+    /// The one input file at fault, where the error identifies one.
+    pub fn file(&self, error: &StaError) -> Option<&'a Path> {
+        match error {
             StaError::Annotation(
                 AnnotationError::NotATree {
                     error: TreeError::InvalidExtraCap { .. },
@@ -161,7 +242,7 @@ fn analyze(
                 }
                 | AnnotationError::WireLoad { .. },
             ) => None,
-            StaError::Annotation(_) => files.spef.as_ref(),
+            StaError::Annotation(_) => self.spef,
             StaError::Graph(
                 GraphError::NoRelatedPin { .. } | GraphError::UnknownRelatedPin { .. },
             )
@@ -169,8 +250,8 @@ fn analyze(
             | StaError::InvalidTransition { .. }
             | StaError::DelayVariable { .. }
             | StaError::ConstraintVariable { .. }
-            | StaError::SlewThresholds { .. } => Some(&files.liberty),
-            StaError::NegativeCapacitance { value, .. } => load_source(files, design, *value),
+            | StaError::SlewThresholds { .. } => Some(self.liberty),
+            StaError::NegativeCapacitance { value, .. } => self.load_source(*value),
             StaError::NoEdges { .. }
             | StaError::NonPositivePeriod { .. }
             | StaError::InvalidDerate { .. }
@@ -183,38 +264,35 @@ fn analyze(
             | StaError::UnconstrainedClockSource { .. }
             | StaError::SharedClockSource { .. }
             | StaError::UnsupportedException { .. }
-            | StaError::ExceptionBudget { .. } => Some(&files.sdc),
+            | StaError::ExceptionBudget { .. } => Some(self.sdc),
             _ => None,
-        };
-        match path {
-            Some(path) => named(path)(error),
-            None => error.to_string(),
         }
-    })
-}
+    }
 
-/// A negative capacitance can come from a wire or port load in the SDC,
-/// or a receiver pin in Liberty. Both can state the same value.
-fn load_source<'a>(files: &'a DesignFiles, design: &Design<'_>, value: f64) -> Option<&'a PathBuf> {
-    let constraints = &design.constraints;
-    let sdc = constraints.wire_caps.values().any(|&cap| cap == value)
-        || constraints
-            .outputs
-            .values()
-            .any(|port| port.pin_load == value);
-    let liberty = design
-        .netlist
-        .instances
-        .iter()
-        .flat_map(|instance| &instance.pins)
-        .any(|pin| {
-            let pin = pin.pin;
-            [pin.capacitance, pin.rise_capacitance, pin.fall_capacitance].contains(&Some(value))
+    /// A negative capacitance can come from a wire or port load in the SDC,
+    /// or a receiver pin in Liberty. Both can state the same value.
+    fn load_source(&self, value: f64) -> Option<&'a Path> {
+        let constraints = self.constraints;
+        let sdc = constraints.wire_caps.values().any(|&cap| cap == value)
+            || constraints
+                .outputs
+                .values()
+                .any(|port| port.pin_load == value);
+        let liberty = self.netlist.instances.iter().any(|instance| {
+            let cell = self.library.cell(&instance.cell.name);
+            instance.pins.iter().any(|connection| {
+                cell.and_then(|cell| cell.pin(&connection.pin.name))
+                    .is_some_and(|pin| {
+                        [pin.capacitance, pin.rise_capacitance, pin.fall_capacitance]
+                            .contains(&Some(value))
+                    })
+            })
         });
-    match (sdc, liberty) {
-        (true, false) => Some(&files.sdc),
-        (false, true) => Some(&files.liberty),
-        _ => None,
+        match (sdc, liberty) {
+            (true, false) => Some(self.sdc),
+            (false, true) => Some(self.liberty),
+            _ => None,
+        }
     }
 }
 

@@ -75,7 +75,11 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    timed at three corners, two of them derived from the shared files by
    scaling their numbers ([`fixtures/README.md` §Corners](fixtures/README.md#corners)),
    and the merged view of `async_reset` agrees with three OpenSTA reports
-   of its corner libraries within 0.0001 ps. Parallel corners are not done.
+   of its corner libraries within 0.0001 ps.
+   `chronos report` takes named corners, and `--threads` analyzes them at the
+   same time on one graph per thread, with the same output at any thread
+   count (#278). No speed-up has been measured
+   ([the SKY130 record](chronos-harness/probes/sky130/README.md#run-time-at-several-corners)).
 4. **SDC drives fixture timing, with timing exceptions.** The fixtures use
    `TimingConstraints::try_from` to analyze the clocks, I/O delays, transitions
    and loads in their committed `.sdc` files (#39, #56, #84). A vertex keeps

@@ -23,8 +23,13 @@
 //! paths of each, their edges and clocks alike.
 //!
 //! The derates of the constraints and the analysis options apply within a
-//! corner as they do in a standalone run. Running the corners in parallel is
-//! not done here.
+//! corner as they do in a standalone run.
+//!
+//! [`analyze_linked_corners_threaded`] analyzes corners at the same time, on
+//! as many threads as it is given. Each thread builds a timing graph of its
+//! own from the first corner and rebinds it corner by corner, so the memory
+//! of the graph grows with the threads. The result, and the error where there
+//! is one, are those of one thread.
 //!
 //! Nothing here panics on input. What cannot be analyzed is a
 //! [`CornerError`].
@@ -32,6 +37,9 @@
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use crate::graph::{relink, CornerGraph, GraphError, GraphOptions, RelinkError, TopologyError};
 use crate::liberty::Library;
@@ -229,7 +237,7 @@ pub fn analyze_corners<'lib>(
         corner: first.name.clone(),
         error: Box::new(error),
     })?;
-    analyze_bound(netlist, constraints, corners)
+    analyze_bound(netlist, constraints, corners, NonZeroUsize::MIN)
 }
 
 /// [`analyze_corners`] for a module that is already linked. The instances,
@@ -246,8 +254,25 @@ pub fn analyze_linked_corners(
     constraints: &TimingConstraints,
     corners: &[Corner<'_>],
 ) -> Result<MultiCornerResult, CornerError> {
+    analyze_linked_corners_threaded(netlist, constraints, corners, NonZeroUsize::MIN)
+}
+
+/// [`analyze_linked_corners`] with up to `threads` corners analyzed at the
+/// same time. No more threads run than there are corners, and with one the
+/// calling thread does the work and none is started.
+///
+/// # Errors
+///
+/// Returns the errors of [`analyze_linked_corners`]: where several corners
+/// fail, that of the first of them in the order given.
+pub fn analyze_linked_corners_threaded(
+    netlist: &Netlist<'_>,
+    constraints: &TimingConstraints,
+    corners: &[Corner<'_>],
+    threads: NonZeroUsize,
+) -> Result<MultiCornerResult, CornerError> {
     let first = validate(corners)?;
-    analyze_bound(bind(netlist, first)?, constraints, corners)
+    analyze_bound(bind(netlist, first)?, constraints, corners, threads)
 }
 
 /// The first of `corners`, once there is one and no two share a name.
@@ -292,59 +317,111 @@ fn analyze_bound<'lib>(
     netlist: Netlist<'lib>,
     constraints: &TimingConstraints,
     corners: &[Corner<'lib>],
+    threads: NonZeroUsize,
 ) -> Result<MultiCornerResult, CornerError> {
-    let mut results = Vec::with_capacity(corners.len());
-    let mut bound: Option<CornerGraph<'lib>> = None;
-    let mut first = Some(netlist);
-    for corner in corners {
-        let options = graph_options(corner);
-        let bound = match &mut bound {
-            Some(bound) => {
-                let netlist = bind(bound.netlist(), corner)?;
-                if let Err(error) = bound.rebind_with(netlist.clone(), options) {
-                    // The option is at fault where the cells agree without
-                    // the change to it.
-                    let corner = corner.name.clone();
-                    return Err(
-                        if options != bound.options() && bound.rebind(netlist).is_ok() {
-                            CornerError::GraphOptions { corner }
-                        } else {
-                            CornerError::Topology { corner, error }
-                        },
-                    );
-                }
-                bound
-            }
-            None => {
-                let netlist = first.take().expect("taken by the first corner alone");
-                bound.insert(CornerGraph::build_with_case(
-                    netlist,
-                    options,
-                    &constraints.disabled,
-                    &constraints.case_values,
-                )?)
-            }
-        };
-        let (result, checks) = analyze_with_checks(
-            bound.netlist(),
-            bound.graph(),
-            constraints,
-            corner.spef,
-            &corner.options,
-        )
-        .map_err(|error| CornerError::Analysis {
-            corner: corner.name.clone(),
-            error: Box::new(error),
-        })?;
-        results.push(CornerResult {
-            name: corner.name.clone(),
-            result,
-            checks,
-        });
-    }
+    let workers = threads.get().min(corners.len());
+    let results = if workers == 1 {
+        let mut bound = None;
+        (0..corners.len())
+            .map(|index| analyze_corner(&mut bound, &netlist, constraints, corners, index))
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        analyze_in_parallel(&netlist, constraints, corners, workers)?
+    };
     Ok(MultiCornerResult {
         merged: MergedView::over(&results),
         corners: results,
+    })
+}
+
+/// The analysis of each corner, on `workers` threads that each take the next
+/// corner not yet taken.
+fn analyze_in_parallel<'lib>(
+    netlist: &Netlist<'lib>,
+    constraints: &TimingConstraints,
+    corners: &[Corner<'lib>],
+    workers: usize,
+) -> Result<Vec<CornerResult>, CornerError> {
+    let next = AtomicUsize::new(0);
+    let done = Mutex::new(Vec::with_capacity(corners.len()));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut bound = None;
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= corners.len() {
+                        break;
+                    }
+                    let result = analyze_corner(&mut bound, netlist, constraints, corners, index);
+                    done.lock()
+                        .expect("no thread panics while it holds the lock")
+                        .push((index, result));
+                }
+            });
+        }
+    });
+    let mut done = done
+        .into_inner()
+        .expect("no thread panics while it holds the lock");
+    // In the order given, so that the error is that of the first corner to
+    // fail, whichever thread finished first.
+    done.sort_by_key(|&(index, _)| index);
+    done.into_iter().map(|(_, result)| result).collect()
+}
+
+/// The analysis of `corners[index]` on the graph in `bound`, which is built
+/// from `netlist`, the first corner's, when there is none yet. The corners a
+/// graph is given must come in rising order.
+fn analyze_corner<'lib>(
+    bound: &mut Option<CornerGraph<'lib>>,
+    netlist: &Netlist<'lib>,
+    constraints: &TimingConstraints,
+    corners: &[Corner<'lib>],
+    index: usize,
+) -> Result<CornerResult, CornerError> {
+    let corner = &corners[index];
+    let bound = match bound {
+        Some(bound) => bound,
+        None => bound.insert(CornerGraph::build_with_case(
+            netlist.clone(),
+            graph_options(&corners[0]),
+            &constraints.disabled,
+            &constraints.case_values,
+        )?),
+    };
+    // A new graph is already that of the first corner.
+    if index > 0 {
+        let options = graph_options(corner);
+        let netlist = bind(bound.netlist(), corner)?;
+        if let Err(error) = bound.rebind_with(netlist.clone(), options) {
+            // The option is at fault where the cells agree without the change
+            // to it.
+            let corner = corner.name.clone();
+            return Err(
+                if options != bound.options() && bound.rebind(netlist).is_ok() {
+                    CornerError::GraphOptions { corner }
+                } else {
+                    CornerError::Topology { corner, error }
+                },
+            );
+        }
+    }
+    let (result, checks) = analyze_with_checks(
+        bound.netlist(),
+        bound.graph(),
+        constraints,
+        corner.spef,
+        &corner.options,
+    )
+    .map_err(|error| CornerError::Analysis {
+        corner: corner.name.clone(),
+        error: Box::new(error),
+    })?;
+    Ok(CornerResult {
+        name: corner.name.clone(),
+        result,
+        checks,
     })
 }
 

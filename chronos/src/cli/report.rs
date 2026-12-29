@@ -300,6 +300,18 @@ pub struct MergedReport {
     pub rows: Vec<MergedRow>,
     /// Whether the limit left an endpoint out.
     pub truncated: bool,
+    /// The full report of each corner, sorted by name, when asked for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reports: Vec<CornerReport>,
+}
+
+/// The full report of one corner of a [`MergedReport`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CornerReport {
+    /// Name of the corner.
+    pub corner: String,
+    /// The report a run at this corner alone writes.
+    pub report: TimingReport,
 }
 
 impl MergedReport {
@@ -347,6 +359,15 @@ impl MergedReport {
             endpoint_count,
             rows,
             truncated: endpoint_count > limit,
+            reports: Vec::new(),
+        }
+    }
+
+    /// Rounds the slacks of the rows as [`TimingReport::round`] rounds those
+    /// of a corner, in place. The corner of a row is the one chosen before.
+    pub fn round(&mut self) {
+        for row in &mut self.rows {
+            row.slack_ps = rounded(row.slack_ps);
         }
     }
 

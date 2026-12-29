@@ -112,6 +112,39 @@ and the document is written, **even if slack is negative**, so read the slack
 from the document. A bad input, an invalid option or a failed write exits 1,
 with the reason on stderr.
 
+### Several corners
+
+`report` times one netlist and one SDC file at several corners in one run.
+Name each corner with its Liberty file in place of `--liberty`, and give it a
+SPEF file with `--corner-spef` in place of `--spef`:
+
+```sh
+cargo run -p chronos --bin chronos -- report \
+  --corner typical=fixtures/chronos_test_stdcells.lib \
+  --corner slow=fixtures/corners/chronos_test_stdcells.slow.lib \
+  --corner fast=fixtures/corners/chronos_test_stdcells.fast.lib \
+  --corner-spef typical=fixtures/rc_pipeline/rc_pipeline.spef \
+  --corner-spef slow=fixtures/corners/rc_pipeline.slow.spef \
+  --corner-spef fast=fixtures/corners/rc_pipeline.fast.spef \
+  --verilog fixtures/rc_pipeline/rc_pipeline.v \
+  --sdc fixtures/rc_pipeline/rc_pipeline.sdc \
+  --threads 3
+```
+
+The document holds the merged view: one row per endpoint, check and analysis
+with the least slack over the corners and the corner that gives it (the first
+by name where two tie exactly). `--corner-reports` adds each corner's full
+report, the one a run at that corner alone writes. `--threads <n>` (default 1)
+reads and analyzes up to `n` corners at the same time; each thread holds its
+own timing graph, so memory grows with it.
+
+The output does not depend on the order of the corner arguments or on the
+thread count. Corners are taken in name order: the netlist is linked and the
+graph built from the first, and a cell that differs in pins or arcs is reported
+against it. Every library has to read the SDC file alike, so corner libraries
+in different units are refused. A bad file in a corner exits 1 and names the
+corner. A corner name cannot contain `=`.
+
 ## Why build this
 
 Digital and mixed-signal flows need two tightly coupled timing capabilities:

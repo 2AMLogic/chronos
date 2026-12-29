@@ -70,6 +70,45 @@ and 130.235501 ps under `max`. There were two causes, both in `chronos`.
 `chronos-harness/tests/clock_and_load_sta.rs` compares the same fixtures
 with OpenSTA.
 
+## Run time at several corners
+
+The wall time of `chronos report` at several corners (#278), measured on
+2026-12-29 with the release build (rustc 1.101.0) of the change of #278 on top
+of `f51958c`. Only the `tt_025C_1v80` library is pinned, so **that one file
+served as every corner**, with no SPEF.
+
+Host: Linux 7.0.0-1021-aws x86_64, Intel Xeon Platinum 8488C, 16 CPUs visible,
+load average 24 to 34. The measuring process was in a cgroup limited to **one
+CPU** (`cpu.max` of `100000 100000`), so its threads could not run in parallel:
+these figures show what threads cost there and say nothing about what they gain
+where more CPUs are free.
+
+| Corners | `--threads` | Median wall time |
+|---|---|---|
+| 1 | 1 | 0.26 s |
+| 3 | 1 | 0.70 s |
+| 3 | 3 | 0.81 s |
+| 8 | 1 | 1.89 s |
+| 8 | 8 | 2.14 s |
+
+The one-corner row is the median of six runs, the others of three. In five
+further runs at three corners the peak resident memory was about 125 MB with
+one thread and 244 to 272 MB with three.
+
+After a run of `scripts/sky130-probe.sh`, which fetches the library, from the
+repository root:
+
+```sh
+cargo build --release -p chronos --bin chronos
+L=target/pdk/sky130_fd_sc_hd__tt_025C_1v80.lib
+P=chronos-harness/probes/sky130
+# three corners; add or remove --corner arguments for the other rows
+/usr/bin/time -f '%es %MKB' target/release/chronos report \
+  --corner a=$L --corner b=$L --corner c=$L \
+  --verilog $P/sky130_block_netlist.v --sdc $P/sky130_block.sdc \
+  --threads 3 --out target/corners.json
+```
+
 ## Inputs
 
 | Input | Where | Identity | Licence |

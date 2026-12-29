@@ -488,3 +488,226 @@ fn bad_options_and_a_failed_write_are_errors() {
         fails(output, &["unknown argument"]);
     }
 }
+
+/// The three corners of `rc_pipeline` (`fixtures/README.md`, Corners).
+fn three_corners() -> [(&'static str, PathBuf, PathBuf); 3] {
+    let cells = fixtures::cells();
+    let corners = cells
+        .parent()
+        .expect("a fixtures directory")
+        .join("corners");
+    [
+        (
+            "typical",
+            cells,
+            fixture("rc_pipeline").spef().expect("a SPEF file"),
+        ),
+        (
+            "slow",
+            corners.join("chronos_test_stdcells.slow.lib"),
+            corners.join("rc_pipeline.slow.spef"),
+        ),
+        (
+            "fast",
+            corners.join("chronos_test_stdcells.fast.lib"),
+            corners.join("rc_pipeline.fast.spef"),
+        ),
+    ]
+}
+
+/// `report` of `rc_pipeline` with `corners`, as `name=file` arguments in the
+/// order given.
+fn corner_report(corners: &[(&str, PathBuf, PathBuf)], extra: &[&str]) -> Output {
+    let fixture = fixture("rc_pipeline");
+    let (verilog, sdc) = (fixture.verilog(), fixture.sdc());
+    let mut args: Vec<String> = ["report", "--verilog", text(&verilog), "--sdc", text(&sdc)]
+        .map(str::to_owned)
+        .into();
+    for (name, liberty, spef) in corners {
+        args.extend(["--corner".to_owned(), format!("{name}={}", text(liberty))]);
+        args.extend(["--corner-spef".to_owned(), format!("{name}={}", text(spef))]);
+    }
+    args.extend(extra.iter().map(|&arg| arg.to_owned()));
+    chronos(&args.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// Every order of three corners.
+const ORDERS: [[usize; 3]; 6] = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+];
+
+#[test]
+fn three_corners_agree_with_three_single_runs() {
+    let corners = three_corners();
+    let merged = json(&stdout_of(corner_report(&corners, &["--corner-reports"])));
+
+    // The least slack at each endpoint and analysis over the single runs,
+    // and the corners that give it.
+    let mut least: std::collections::BTreeMap<(String, String), (f64, Vec<&str>)> =
+        Default::default();
+    for (name, liberty, spef) in &corners {
+        let files = Files {
+            liberty: liberty.clone(),
+            spef: Some(spef.clone()),
+            ..Files::of(fixture("rc_pipeline"))
+        };
+        let single = json(&stdout_of(files.run("report", &[])));
+        let own = merged["reports"]
+            .as_array()
+            .expect("the corner reports")
+            .iter()
+            .find(|report| report["corner"] == *name)
+            .expect("a report of each corner");
+        assert_eq!(own["report"], single, "{name}");
+        for endpoint in single["endpoints"].as_array().expect("endpoints") {
+            let key = (
+                endpoint["pin"].to_string(),
+                endpoint["analysis"].to_string(),
+            );
+            let slack = endpoint["slack_ps"].as_f64().expect("a slack");
+            let entry = least.entry(key).or_insert((slack, Vec::new()));
+            if slack < entry.0 {
+                *entry = (slack, Vec::new());
+            }
+            if slack == entry.0 {
+                entry.1.push(name);
+            }
+        }
+    }
+
+    // A single run keeps the worst check of an endpoint and analysis, so the
+    // merged rows are reduced over their checks to compare.
+    let mut rows: std::collections::BTreeMap<(String, String), (f64, String)> = Default::default();
+    for row in merged["rows"].as_array().expect("rows") {
+        let key = (row["endpoint"].to_string(), row["analysis"].to_string());
+        let slack = row["slack_ps"].as_f64().expect("a slack");
+        let corner = row["corner"].as_str().expect("a corner").to_owned();
+        let entry = rows.entry(key).or_insert((slack, corner.clone()));
+        if slack < entry.0 {
+            *entry = (slack, corner);
+        }
+    }
+    assert!(!rows.is_empty());
+    assert_eq!(
+        rows.keys().collect::<Vec<_>>(),
+        least.keys().collect::<Vec<_>>()
+    );
+    for (key, (slack, corner)) in &rows {
+        let (single, winners) = &least[key];
+        assert_eq!(slack, single, "{key:?}");
+        assert!(winners.contains(&corner.as_str()), "{key:?}: {corner}");
+    }
+    assert_eq!(
+        merged["corners"],
+        serde_json::json!(["fast", "slow", "typical"])
+    );
+}
+
+#[test]
+fn corner_output_does_not_depend_on_order_or_threads() {
+    let corners = three_corners();
+    for reports in [&[][..], &["--corner-reports"][..]] {
+        let expected = stdout_of(corner_report(&corners, reports));
+        assert_eq!(json(&expected)["reports"].is_null(), reports.is_empty());
+        for order in ORDERS {
+            let ordered = order.map(|index| corners[index].clone());
+            for threads in ["1", "2", "8"] {
+                let mut extra = reports.to_vec();
+                extra.extend(["--threads", threads]);
+                let output = stdout_of(corner_report(&ordered, &extra));
+                assert!(output == expected, "{order:?} at {threads} threads");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_bad_corner_file_names_the_corner_in_any_order() {
+    let dir = scratch("bad_corners");
+    let good = three_corners();
+    let cells = std::fs::read_to_string(fixtures::cells()).expect("the cells");
+    let replaced = |name: &str, from: &str, to: &str| {
+        assert!(cells.contains(from), "{from}");
+        write(&dir, name, &cells.replace(from, to))
+    };
+    let missing = dir.join("missing.lib");
+    let unparsable = write(&dir, "unparsable.lib", "library (x) {");
+    let unlinked = replaced("unlinked.lib", "cell (", "cell (OTHER_");
+    let other_units = replaced("units.lib", "time_unit : \"1ps\"", "time_unit : \"1ns\"");
+    let other_arcs = replaced(
+        "arcs.lib",
+        "timing_type : hold_rising",
+        "timing_type : hold_falling",
+    );
+    let bad_spef = write(&dir, "bad.spef", "*SPEF nonsense");
+
+    // Each case spoils the corner `slow`, and the last two `typical` too.
+    let spoiled = |liberty: &Path| {
+        let mut corners = good.clone();
+        corners[1].1 = liberty.to_owned();
+        corners
+    };
+    let mut cases = vec![
+        (spoiled(&missing), "missing.lib"),
+        (spoiled(&unparsable), "unparsable.lib"),
+        (spoiled(&unlinked), "unlinked.lib"),
+        (spoiled(&other_units), "units.lib"),
+        (spoiled(&other_arcs), "arcs.lib"),
+    ];
+    let mut corners = good.clone();
+    corners[1].2 = bad_spef;
+    cases.push((corners, "bad.spef"));
+    let mut corners = spoiled(&unparsable);
+    corners[0].1 = missing.clone();
+    cases.push((corners, "unparsable.lib"));
+
+    for (corners, file) in cases {
+        let first = corner_report(&corners, &[]);
+        let message = String::from_utf8_lossy(&first.stderr).into_owned();
+        assert!(message.contains("\"slow\""), "{message}");
+        assert!(message.contains(file), "{message}");
+        for order in ORDERS {
+            let ordered = order.map(|index| corners[index].clone());
+            for threads in ["1", "2", "8"] {
+                let output = corner_report(&ordered, &["--threads", threads]);
+                assert_eq!(output.status.code(), Some(1), "{file}");
+                assert!(output.stdout.is_empty(), "{file}");
+                assert_eq!(String::from_utf8_lossy(&output.stderr), message);
+            }
+        }
+    }
+}
+
+#[test]
+fn bad_corner_options_are_errors() {
+    let corners = three_corners();
+    let twice = [corners[0].clone(), corners[0].clone()];
+    fails(corner_report(&twice, &[]), &["twice", "typical"]);
+    for threads in ["0", "many", "-1"] {
+        fails(
+            corner_report(&corners, &["--threads", threads]),
+            &["--threads", threads],
+        );
+    }
+    fails(
+        corner_report(&corners, &["--corner", "nameless"]),
+        &["<name>=<file>", "nameless"],
+    );
+    fails(
+        corner_report(&corners, &["--corner-spef", "other=x.spef"]),
+        &["other", "no --corner"],
+    );
+    fails(
+        corner_report(&corners, &["--liberty", "x.lib"]),
+        &["--corner takes the place of --liberty"],
+    );
+    fails(
+        Files::of(fixture("rc_pipeline")).run("report", &["--threads", "2"]),
+        &["need --corner"],
+    );
+}
