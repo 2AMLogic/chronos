@@ -3,6 +3,7 @@
 
 use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, link_design, parse, LinkError, Netlist, Terminal};
+use chronos::pnr_guidance::{guidance, Limit, LimitSource};
 use chronos::sdc;
 use chronos::spef;
 use chronos::sta::{self, TimingConstraints};
@@ -365,6 +366,7 @@ fn sdc_names_cells_pins_nets_and_boundary_pins() {
     for (bad, needle) in [
         ("set_false_path -from [get_pins u_sub/d]", "module instance"),
         ("set_case_analysis 0 [get_pins u_sub/d]", "module instance"),
+        ("set_max_fanout 2 [get_pins u_sub/d]", "module instance"),
         // `din` also loads `direct`, so its driver is not the pin.
         (
             "create_generated_clock -name g -source [get_ports clk] -divide_by 2 [get_pins u_sub/d]",
@@ -385,6 +387,39 @@ fn sdc_names_cells_pins_nets_and_boundary_pins() {
         let error = read(bad).expect_err(bad);
         assert!(error.contains(needle), "{bad}: {error}");
     }
+}
+
+#[test]
+fn port_fanout_counts_loads_across_a_module_boundary_once() {
+    let mut library = library();
+    library.default_fanout_load = Some(1.5);
+    let netlist = linked(DIVIDED, None, &library);
+    let sdc = format!(
+        "{BASE}set_max_fanout 4 [current_design]\n\
+         set_false_path -through [get_pins u_sub/q]\n\
+         set_max_fanout 2 [get_ports din]"
+    );
+    let timing = constraints(&netlist, &library, &sdc).unwrap();
+    let result = sta::analyze(&netlist, &timing).unwrap();
+    assert!(result.unmatched.is_empty());
+    let report = guidance(&netlist, &library, &timing, &result, &Default::default()).unwrap();
+
+    // din drives direct/A in the parent and u_sub/ff/D in the child.
+    for name in ["din", "u_sub/d"] {
+        let net = report.nets.iter().find(|net| net.net_name == name).unwrap();
+        assert_eq!(net.sink_count, 2);
+        assert_eq!(net.fanout_load, 3.0);
+        assert_eq!(net.max_fanout_limit, Some(2.0));
+        assert_eq!(net.fanout_limit_source, Some(LimitSource::SdcPort));
+        assert_eq!(net.fanout_slack, Some(-1.0));
+    }
+    let violations: Vec<_> = report
+        .violations
+        .iter()
+        .filter(|v| v.kind == Limit::MaxFanout)
+        .map(|v| v.pin.as_str())
+        .collect();
+    assert_eq!(violations, ["din"]);
 }
 
 #[test]

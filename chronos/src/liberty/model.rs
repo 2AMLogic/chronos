@@ -63,6 +63,8 @@ pub struct Library {
     /// [`max_fanout`](Pin::max_fanout) of its own
     /// ([`Library::max_fanout`](Self::max_fanout)).
     pub default_max_fanout: Option<f64>,
+    /// Fanout load of an input pin without an explicit `fanout_load`.
+    pub default_fanout_load: Option<f64>,
     /// The `cell` groups, in file order.
     pub cells: Vec<Cell>,
 }
@@ -213,6 +215,7 @@ impl Library {
                 units.capacitance,
             )?,
             default_max_transition: optional(&group.items, "default_max_transition", units.time)?,
+            default_fanout_load: optional(&group.items, "default_fanout_load", Scale::IDENTITY)?,
             default_max_fanout: optional(&group.items, "default_max_fanout", Scale::IDENTITY)?,
             cells,
         })

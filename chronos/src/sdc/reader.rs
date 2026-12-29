@@ -66,8 +66,8 @@ use crate::netlist::{HierarchicalPin, NetId, Netlist, Terminal};
 use super::lexer::{self, Token, TokenKind};
 use super::model::{
     self, Bound, Checks, Clock, ClockGroups, ClockLatency, ClockRatio, Constraints, Delay, Edge,
-    FalsePath, GeneratedClock, LoadKind, MinMax, MulticyclePath, Path, PathDelayBound, PathObjects,
-    Reference, Selector,
+    FalsePath, GeneratedClock, Limit, LoadKind, MinMax, MulticyclePath, Path, PathDelayBound,
+    PathObjects, Reference, Selector,
 };
 use super::{SdcError, SdcErrorKind};
 
@@ -89,6 +89,14 @@ enum Arg<'a> {
     Literal(Token<'a>),
     /// A query in brackets, what it resolved to, and its span from `[` to `]`.
     Query { objects: PathObjects, span: Span },
+}
+
+/// A bracketed query before its names are resolved.
+struct Query<'a> {
+    name: Token<'a>,
+    args: Vec<Token<'a>>,
+    close: Token<'a>,
+    span: Span,
 }
 
 /// How the enclosing command uses a pin of a module instance.
@@ -145,6 +153,16 @@ impl<'a, 'n> Reader<'a, 'n> {
             let name = self.bump();
             if name.kind != TokenKind::Word {
                 return Err(unexpected("a command", name));
+            }
+            let limit = match name.text {
+                "set_max_transition" => Some(Limit::MaxTransition),
+                "set_max_capacitance" => Some(Limit::MaxCapacitance),
+                "set_max_fanout" => Some(Limit::MaxFanout),
+                _ => None,
+            };
+            if let Some(limit) = limit {
+                self.drive_limit(sdc, name, limit)?;
+                continue;
             }
             let (args, end) = self.arguments(name.text, sdc)?;
             self.apply(sdc, name, args, end)?;
@@ -214,8 +232,13 @@ impl<'a, 'n> Reader<'a, 'n> {
                     args.push(Arg::Literal(token))
                 }
                 TokenKind::LBracket => {
+                    let query = self.query(token)?;
+                    let span = query.span;
                     let pin_use = PinUse::of(command, args.last());
-                    args.push(self.query(token, sdc, pin_use)?);
+                    args.push(Arg::Query {
+                        objects: self.resolve(query, sdc, pin_use)?,
+                        span,
+                    });
                 }
                 TokenKind::End | TokenKind::Eof => break token,
                 TokenKind::RBracket | TokenKind::RBrace => {
@@ -226,13 +249,8 @@ impl<'a, 'n> Reader<'a, 'n> {
         Ok((args, end))
     }
 
-    /// Reads a query from its opening `[`, and resolves it.
-    fn query(
-        &mut self,
-        open: Token<'a>,
-        sdc: &Constraints<'n>,
-        pin_use: PinUse,
-    ) -> Result<Arg<'a>, SdcError> {
+    /// Reads a query from its opening `[` through its closing bracket.
+    fn query(&mut self, open: Token<'a>) -> Result<Query<'a>, SdcError> {
         self.skip_ends();
         let name = self.bump();
         if name.kind == TokenKind::Eof {
@@ -271,6 +289,23 @@ impl<'a, 'n> Reader<'a, 'n> {
                 }
             }
         };
+        Ok(Query {
+            name,
+            args,
+            close,
+            span: Span::new(open.span.start, close.span.end),
+        })
+    }
+
+    fn resolve(
+        &self,
+        query: Query<'a>,
+        sdc: &Constraints<'n>,
+        pin_use: PinUse,
+    ) -> Result<PathObjects, SdcError> {
+        let Query {
+            name, args, close, ..
+        } = query;
         let objects = match name.text {
             "get_ports" => PathObjects::Ports(self.nets(name.text, &args, close)?),
             "get_nets" => PathObjects::Nets(self.nets(name.text, &args, close)?),
@@ -304,10 +339,78 @@ impl<'a, 'n> Reader<'a, 'n> {
             }
             _ => return Err(unknown_command(name)),
         };
-        Ok(Arg::Query {
-            objects,
-            span: Span::new(open.span.start, close.span.end),
-        })
+        Ok(objects)
+    }
+
+    /// Reads the value and the single scope of an SDC electrical rule.
+    fn drive_limit(
+        &mut self,
+        sdc: &mut Constraints<'n>,
+        command: Token<'a>,
+        kind: Limit,
+    ) -> Result<(), SdcError> {
+        let number = self.limit_argument(command)?;
+        let quantity = match kind {
+            Limit::MaxCapacitance => Quantity::Capacitance,
+            Limit::MaxTransition => Quantity::Time,
+            Limit::MaxFanout => Quantity::Dimensionless,
+        };
+        let value = self.number(number.text, quantity, number.span)?;
+        if value < 0.0 {
+            return Err(unexpected("a nonnegative limit", number));
+        }
+        let open = self.limit_argument(command)?;
+        if open.kind != TokenKind::LBracket {
+            return Err(unexpected("[current_design] or a port query", open));
+        }
+        let query = self.query(open)?;
+        let end = self.limit_argument(command)?;
+        if !matches!(end.kind, TokenKind::End | TokenKind::Eof) {
+            return Err(unexpected("the end of the command", end));
+        }
+        if query.name.text == "current_design" {
+            if let Some(extra) = query.args.first() {
+                return Err(unexpected("']' closing current_design", *extra));
+            }
+            sdc.drive_limits.design.insert(kind, value);
+            return Ok(());
+        }
+        let span = query.span;
+        let objects = self.resolve(query, sdc, PinUse::LeafOnly)?;
+        let PathObjects::Ports(ports) = objects else {
+            return Err(SdcError::new(
+                span,
+                SdcErrorKind::Unexpected {
+                    expected: "[current_design] or a port query".to_owned(),
+                    found: resolved(&objects).to_owned(),
+                },
+            ));
+        };
+        for port in ports {
+            let bit = &self.netlist.nets[port.0];
+            if kind == Limit::MaxFanout && !bit.port.is_some_and(model::is_input) {
+                return Err(SdcError::new(
+                    span,
+                    SdcErrorKind::NotAnInput {
+                        port: bit.name.clone(),
+                    },
+                ));
+            }
+            sdc.drive_limits
+                .ports
+                .entry(port)
+                .or_default()
+                .insert(kind, value);
+        }
+        Ok(())
+    }
+
+    fn limit_argument(&mut self, command: Token<'a>) -> Result<Token<'a>, SdcError> {
+        let token = self.bump_argument(false)?;
+        if token.kind == TokenKind::Word && is_flag(token.text) {
+            return Err(unknown_flag(command.text, token));
+        }
+        Ok(token)
     }
 
     /// The net bits that a `get_ports` or `get_nets` query names in `args`.

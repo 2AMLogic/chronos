@@ -168,6 +168,7 @@ fn combinational(inputs: &[&str], outputs: &[&str]) -> TimingConstraints {
         derate: Default::default(),
         disabled: Vec::new(),
         case_values: Vec::new(),
+        drive_limits: Default::default(),
     }
 }
 
@@ -366,6 +367,7 @@ fn sequential(propagation: ClockPropagation) -> TimingConstraints {
         derate: Default::default(),
         disabled: Vec::new(),
         case_values: Vec::new(),
+        drive_limits: Default::default(),
     }
 }
 

@@ -12,6 +12,12 @@ Pin                                        Limit        Slew       Slack
 u1/A                                   60.000000   80.000000  -20.000002 (VIOLATED)
 u1/ZN                                  60.000000   79.999992  -19.999994 (VIOLATED)
 
+max fanout
+
+Pin                                   Limit Fanout  Slack
+---------------------------------------------------------
+u1/ZN                                     2      4     -2 (VIOLATED)
+
 max capacitance
 
 Pin                                        Limit         Cap       Slack

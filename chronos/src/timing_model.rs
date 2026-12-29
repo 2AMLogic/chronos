@@ -235,6 +235,7 @@
 //!     derate: Default::default(),
 //!     disabled: Vec::new(),
 //!     case_values: Vec::new(),
+//!     drive_limits: Default::default(),
 //! };
 //! let model = extract(&MacroRequest {
 //!     netlist: &netlist,
