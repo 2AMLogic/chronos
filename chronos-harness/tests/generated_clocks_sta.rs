@@ -698,6 +698,42 @@ const MUX: &str = r"
 ";
 
 #[test]
+fn a_generated_clock_keeps_its_master_when_a_case_value_switches_the_mux() -> R<()> {
+    let verilog = include_str!("data/opensta/case_analysis/clock_mux.v");
+    // OpenSTA 3.1.0 keeps the named master's waveform in both modes. Its
+    // insertion delay reaches ff2/CK only when the mux selects that master.
+    for (mode, min, max) in [
+        (
+            include_str!("data/opensta/case_analysis/clock_mux.select_fast.sdc"),
+            [50.35, 3.37, 46.98],
+            [553.53, 588.545, 35.015],
+        ),
+        (
+            include_str!("data/opensta/case_analysis/clock_mux.select_slow.sdc"),
+            [69.45, 45.57, 23.88],
+            [372.63, 630.745, 258.115],
+        ),
+    ] {
+        let text = format!(
+            "{mode}\ncreate_generated_clock -name gen -source [get_pins mux/Z] \
+             -master_clock slow -divide_by 2 [get_pins ff2/CK]\n\
+             set_propagated_clock [get_clocks gen]"
+        );
+        let report = analyze_text(verilog, &text)?;
+        let generated = report
+            .clocks
+            .iter()
+            .find(|c| c.name == "gen")
+            .ok_or("no gen clock")?;
+        assert_eq!(generated.period_ps, 600.0);
+        assert_eq!(generated.waveform_ps, [0.0, 300.0]);
+        assert_times(path(&report, "ff2/D", Analysis::Min)?, min);
+        assert_times(path(&report, "ff2/D", Analysis::Max)?, max);
+    }
+    Ok(())
+}
+
+#[test]
 fn an_ideal_generated_clock_on_a_register_clock_pin_pays_its_network_latency() -> R<()> {
     let verilog = r"
         module top (clk, d, q);

@@ -153,6 +153,7 @@ use crate::sta::{supports_coordinates, Analysis, TimingConstraints, TimingResult
 ///     clock_groups: Vec::new(),
 ///     interclock_uncertainty: Default::default(),
 ///     wire_caps: Default::default(), exceptions: Vec::new(), disabled: Vec::new(),
+///     case_values: Vec::new(),
 ///     derate: Default::default(),
 /// };
 /// let timing = analyze(&netlist, &constraints)?;

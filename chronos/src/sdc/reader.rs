@@ -47,6 +47,11 @@
 //! `set_disable_timing` takes one query, for cells, pins or ports, and for
 //! cells the two pins of an arc with `-from` and `-to`.
 //!
+//! `set_case_analysis` takes a value, `0`, `zero`, `1` or `one`, and then one
+//! query for pins or ports, and no flag. The values `rise`, `rising`, `fall`
+//! and `falling`, which keep one edge, are not supported: each is an error at
+//! the value.
+//!
 //! Nothing here panics on input.
 
 use crate::graph::DisabledTiming;
@@ -438,8 +443,84 @@ impl<'a, 'n> Reader<'a, 'n> {
             "set_clock_groups" => self.set_clock_groups(sdc, name, args, end),
             "set_timing_derate" => self.set_timing_derate(sdc, name, args, end),
             "set_disable_timing" => self.disable_timing(sdc, name, args, end),
+            "set_case_analysis" => self.set_case_analysis(sdc, name, args, end),
             _ => Err(unknown_command(name)),
         }
+    }
+
+    /// Reads `set_case_analysis`: a logic value, then one query for pins or
+    /// ports.
+    fn set_case_analysis(
+        &self,
+        sdc: &mut Constraints<'n>,
+        command: Token<'a>,
+        args: Vec<Arg<'a>>,
+        end: Token<'a>,
+    ) -> Result<(), SdcError> {
+        const VALUE: &str = "a logic value: 0, zero, 1 or one";
+        const OBJECTS: &str = "a query for pins or ports, such as [get_ports ...]";
+        let mut args = args.into_iter();
+        let value = match args.next() {
+            Some(Arg::Literal(token)) => match token.text {
+                "0" | "zero" => false,
+                "1" | "one" => true,
+                "rise" | "rising" | "fall" | "falling" => {
+                    return Err(unexpected(
+                        format!("{VALUE}; a case that keeps one edge is not supported"),
+                        token,
+                    ))
+                }
+                _ => return Err(unexpected(VALUE, token)),
+            },
+            Some(Arg::Flag(flag)) => return Err(unknown_flag(command.text, flag)),
+            Some(Arg::Query { span, .. }) => {
+                return Err(SdcError::new(
+                    span,
+                    SdcErrorKind::Unexpected {
+                        expected: VALUE.to_owned(),
+                        found: "a query".to_owned(),
+                    },
+                ))
+            }
+            None => return Err(unexpected(VALUE, end)),
+        };
+        let terminals: Vec<Terminal> = match args.next() {
+            Some(Arg::Query { objects, span }) => match objects {
+                PathObjects::Pins(pins) => pins,
+                PathObjects::Ports(ports) => ports.into_iter().map(Terminal::Port).collect(),
+                other => {
+                    return Err(SdcError::new(
+                        span,
+                        SdcErrorKind::Unexpected {
+                            expected: OBJECTS.to_owned(),
+                            found: resolved(&other).to_owned(),
+                        },
+                    ))
+                }
+            },
+            Some(Arg::Flag(flag)) => return Err(unknown_flag(command.text, flag)),
+            Some(Arg::Literal(token)) => return Err(unexpected(OBJECTS, token)),
+            None => return Err(unexpected(OBJECTS, end)),
+        };
+        match args.next() {
+            None => {}
+            Some(Arg::Flag(flag)) => return Err(unknown_flag(command.text, flag)),
+            Some(Arg::Literal(token)) => return Err(unexpected("the end of the command", token)),
+            Some(Arg::Query { span, .. }) => {
+                return Err(SdcError::new(
+                    span,
+                    SdcErrorKind::Unexpected {
+                        expected: "the end of the command, which takes one query".to_owned(),
+                        found: "a second query".to_owned(),
+                    },
+                ))
+            }
+        }
+        for terminal in terminals {
+            sdc.set_case_analysis(terminal, value)
+                .map_err(|kind| SdcError::new(command.span, kind))?;
+        }
+        Ok(())
     }
 
     /// Reads `set_disable_timing`: one query for cells, pins or ports, and

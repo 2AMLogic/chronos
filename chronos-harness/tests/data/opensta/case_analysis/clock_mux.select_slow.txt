@@ -1,0 +1,237 @@
+CHRONOS_DESIGN	clock_mux
+CHRONOS_CLOCK	fast	100.000000
+CHRONOS_SOURCE	fast	fast
+CHRONOS_CLOCK	slow	300.000000
+CHRONOS_SOURCE	slow	slow
+Clock                   Period          Waveform
+----------------------------------------------------
+fast                  100.0000      0.0000   50.0000
+slow                  300.0000      0.0000  150.0000
+Startpoint: ff2 (rising edge-triggered flip-flop clocked by slow)
+Endpoint: q (output port clocked by fast)
+Path Group: fast
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock slow (rise edge)
+                              0.0000    0.0000   clock source latency
+     1    2.0000   10.0000    0.0000    0.0000 ^ slow (in)
+                                                 slow (net)
+                   10.0000    0.0000    0.0000 ^ slowbuf/A (BUF)
+     1    2.0000   13.9181   14.9181   14.9181 ^ slowbuf/Z (BUF)
+                                                 sb (net)
+                   13.9181    0.0000   14.9181 ^ mux/B (MUX2)
+     2    4.0000   14.8655   29.2138   44.1319 ^ mux/Z (MUX2)
+                                                 ck (net)
+                   14.8655    0.0000   44.1319 ^ ff2/CK (DFF)
+     1    0.0000   13.4032   30.4033   74.5352 ^ ff2/Q (DFF)
+                                                 q (net)
+                   13.4032    0.0000   74.5352 ^ q (out)
+                                       74.5352   data arrival time
+
+                              0.0000    0.0000   clock fast (rise edge)
+                              0.0000    0.0000   clock network delay (propagated)
+                              0.0000    0.0000   clock reconvergence pessimism
+                             -3.0000   -3.0000   output external delay
+                                       -3.0000   data required time
+-------------------------------------------------------------------------------------
+                                       -3.0000   data required time
+                                      -74.5352   data arrival time
+-------------------------------------------------------------------------------------
+                                       77.5352   slack (MET)
+
+
+Startpoint: d (input port clocked by fast)
+Endpoint: ff1 (rising edge-triggered flip-flop clocked by slow)
+Path Group: slow
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock fast (rise edge)
+                              0.0000    0.0000   clock network delay (propagated)
+                              2.0000    2.0000 ^ input external delay
+     1    2.0000   10.0000    0.0000    2.0000 ^ d (in)
+                                                 d (net)
+                   10.0000    0.0000    2.0000 ^ ff1/D (DFF)
+                                        2.0000   data arrival time
+
+                              0.0000    0.0000   clock slow (rise edge)
+                              0.0000    0.0000   clock source latency
+     1    2.0000   10.0000    0.0000    0.0000 ^ slow (in)
+                                                 slow (net)
+                   10.0000    0.0000    0.0000 ^ slowbuf/A (BUF)
+     1    2.0000   13.9181   14.9181   14.9181 ^ slowbuf/Z (BUF)
+                                                 sb (net)
+                   13.9181    0.0000   14.9181 ^ mux/B (MUX2)
+     2    4.0000   15.2138   29.2138   44.1319 ^ mux/Z (MUX2)
+                                                 ck (net)
+                   15.2138    0.0000   44.1319 ^ ff1/CK (DFF)
+                              0.0000   44.1319   clock reconvergence pessimism
+                              3.0000   47.1319   library hold time
+                                       47.1319   data required time
+-------------------------------------------------------------------------------------
+                                       47.1319   data required time
+                                       -2.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                      -45.1319   slack (VIOLATED)
+
+
+Startpoint: ff1 (rising edge-triggered flip-flop clocked by slow)
+Endpoint: ff2 (rising edge-triggered flip-flop clocked by slow)
+Path Group: slow
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock slow (rise edge)
+                              0.0000    0.0000   clock source latency
+     1    2.0000   10.0000    0.0000    0.0000 ^ slow (in)
+                                                 slow (net)
+                   10.0000    0.0000    0.0000 ^ slowbuf/A (BUF)
+     1    2.0000   13.9181   14.9181   14.9181 ^ slowbuf/Z (BUF)
+                                                 sb (net)
+                   13.9181    0.0000   14.9181 ^ mux/B (MUX2)
+     2    4.0000   14.8655   29.2138   44.1319 ^ mux/Z (MUX2)
+                                                 ck (net)
+                   14.8655    0.0000   44.1319 ^ ff1/CK (DFF)
+     1    2.0000   14.3506   31.3506   75.4825 ^ ff1/Q (DFF)
+                                                 n (net)
+                   14.3506    0.0000   75.4825 ^ ff2/D (DFF)
+                                       75.4825   data arrival time
+
+                              0.0000    0.0000   clock slow (rise edge)
+                              0.0000    0.0000   clock source latency
+     1    2.0000   10.0000    0.0000    0.0000 ^ slow (in)
+                                                 slow (net)
+                   10.0000    0.0000    0.0000 ^ slowbuf/A (BUF)
+     1    2.0000   13.9181   14.9181   14.9181 ^ slowbuf/Z (BUF)
+                                                 sb (net)
+                   13.9181    0.0000   14.9181 ^ mux/B (MUX2)
+     2    4.0000   15.2138   29.2138   44.1319 ^ mux/Z (MUX2)
+                                                 ck (net)
+                   15.2138    0.0000   44.1319 ^ ff2/CK (DFF)
+                              0.0000   44.1319   clock reconvergence pessimism
+                              3.0000   47.1319   library hold time
+                                       47.1319   data required time
+-------------------------------------------------------------------------------------
+                                       47.1319   data required time
+                                      -75.4825   data arrival time
+-------------------------------------------------------------------------------------
+                                       28.3506   slack (MET)
+
+
+Startpoint: ff2 (rising edge-triggered flip-flop clocked by slow)
+Endpoint: q (output port clocked by fast)
+Path Group: fast
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock slow (rise edge)
+                              0.0000    0.0000   clock source latency
+     1    2.0000   10.0000    0.0000    0.0000 ^ slow (in)
+                                                 slow (net)
+                   10.0000    0.0000    0.0000 ^ slowbuf/A (BUF)
+     1    2.0000   13.9181   14.9181   14.9181 ^ slowbuf/Z (BUF)
+                                                 sb (net)
+                   13.9181    0.0000   14.9181 ^ mux/B (MUX2)
+     2    4.0000   15.2138   29.2138   44.1319 ^ mux/Z (MUX2)
+                                                 ck (net)
+                   15.2138    0.0000   44.1319 ^ ff2/CK (DFF)
+     1    0.0000   14.4342   31.4342   75.5661 v ff2/Q (DFF)
+                                                 q (net)
+                   14.4342    0.0000   75.5661 v q (out)
+                                       75.5661   data arrival time
+
+                            100.0000  100.0000   clock fast (rise edge)
+                              0.0000  100.0000   clock network delay (propagated)
+                              0.0000  100.0000   clock reconvergence pessimism
+                             -3.0000   97.0000   output external delay
+                                       97.0000   data required time
+-------------------------------------------------------------------------------------
+                                       97.0000   data required time
+                                      -75.5661   data arrival time
+-------------------------------------------------------------------------------------
+                                       21.4339   slack (MET)
+
+
+Startpoint: d (input port clocked by fast)
+Endpoint: ff1 (rising edge-triggered flip-flop clocked by slow)
+Path Group: slow
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                            200.0000  200.0000   clock fast (rise edge)
+                              0.0000  200.0000   clock network delay (propagated)
+                              2.0000  202.0000 ^ input external delay
+     1    2.0000   10.0000    0.0000  202.0000 ^ d (in)
+                                                 d (net)
+                   10.0000    0.0000  202.0000 ^ ff1/D (DFF)
+                                      202.0000   data arrival time
+
+                            300.0000  300.0000   clock slow (rise edge)
+                              0.0000  300.0000   clock source latency
+     1    2.0000   10.0000    0.0000  300.0000 ^ slow (in)
+                                                 slow (net)
+                   10.0000    0.0000  300.0000 ^ slowbuf/A (BUF)
+     1    2.0000   13.9181   14.9181  314.9181 ^ slowbuf/Z (BUF)
+                                                 sb (net)
+                   13.9181    0.0000  314.9181 ^ mux/B (MUX2)
+     2    4.0000   14.8655   29.2138  344.1319 ^ mux/Z (MUX2)
+                                                 ck (net)
+                   14.8655    0.0000  344.1319 ^ ff1/CK (DFF)
+                              0.0000  344.1319   clock reconvergence pessimism
+                             -8.0000  336.1319   library setup time
+                                      336.1319   data required time
+-------------------------------------------------------------------------------------
+                                      336.1319   data required time
+                                     -202.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                      134.1319   slack (MET)
+
+
+Startpoint: ff1 (rising edge-triggered flip-flop clocked by slow)
+Endpoint: ff2 (rising edge-triggered flip-flop clocked by slow)
+Path Group: slow
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock slow (rise edge)
+                              0.0000    0.0000   clock source latency
+     1    2.0000   10.0000    0.0000    0.0000 ^ slow (in)
+                                                 slow (net)
+                   10.0000    0.0000    0.0000 ^ slowbuf/A (BUF)
+     1    2.0000   13.9181   14.9181   14.9181 ^ slowbuf/Z (BUF)
+                                                 sb (net)
+                   13.9181    0.0000   14.9181 ^ mux/B (MUX2)
+     2    4.0000   15.2138   29.2138   44.1319 ^ mux/Z (MUX2)
+                                                 ck (net)
+                   15.2138    0.0000   44.1319 ^ ff1/CK (DFF)
+     1    2.0000   15.3816   32.3816   76.5135 v ff1/Q (DFF)
+                                                 n (net)
+                   15.3816    0.0000   76.5135 v ff2/D (DFF)
+                                       76.5135   data arrival time
+
+                            300.0000  300.0000   clock slow (rise edge)
+                              0.0000  300.0000   clock source latency
+     1    2.0000   10.0000    0.0000  300.0000 ^ slow (in)
+                                                 slow (net)
+                   10.0000    0.0000  300.0000 ^ slowbuf/A (BUF)
+     1    2.0000   13.9181   14.9181  314.9181 ^ slowbuf/Z (BUF)
+                                                 sb (net)
+                   13.9181    0.0000  314.9181 ^ mux/B (MUX2)
+     2    4.0000   14.8655   29.2138  344.1319 ^ mux/Z (MUX2)
+                                                 ck (net)
+                   14.8655    0.0000  344.1319 ^ ff2/CK (DFF)
+                              0.0000  344.1319   clock reconvergence pessimism
+                             -8.0000  336.1319   library setup time
+                                      336.1319   data required time
+-------------------------------------------------------------------------------------
+                                      336.1319   data required time
+                                      -76.5135   data arrival time
+-------------------------------------------------------------------------------------
+                                      259.6184   slack (MET)

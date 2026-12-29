@@ -23,9 +23,11 @@ OpenSTA on [43 constraint cases](fixtures/README.md#timing-exceptions), and
 capture side of a check as its factors state, compared on
 [8 derate cases](fixtures/README.md#timing-derates).
 A `set_disable_timing` leaves arcs out of the timing graph, which also cuts a
-combinational loop.
+combinational loop. A `set_case_analysis` holds pins and ports constant and
+prunes the paths that can no longer switch.
 The SDC reader models clocks, clock groups, uncertainty between two clocks,
-I/O delays and timing exceptions. The SPEF reader computes Elmore delays and estimates delay and
+I/O delays and timing exceptions. The SPEF reader computes Elmore delays and
+estimates delay and
 slew from two moments. STA uses the extracted net load and, by default, the
 Elmore wire delay, and reproduces the hand derivation of a sixth fixture
 (`rc_pipeline`). By default a slew passes through a wire unchanged; a second
@@ -132,8 +134,8 @@ parasitics. Building both in one clean-room Rust workspace gives us:
    required/slack propagation, and setup/hold checks.
 4. **SDC exception and constraint evaluation.** `create_clock`,
    `create_generated_clock`, `set_input_delay`, `set_output_delay`,
-   `set_false_path`, `set_multicycle_path`, `set_max_delay`,
-   `set_min_delay`, `set_timing_derate`, and `set_disable_timing`.
+   `set_false_path`, `set_multicycle_path`, `set_max_delay`, `set_min_delay`,
+   `set_timing_derate`, `set_disable_timing`, and `set_case_analysis`.
 5. **SPEF parasitic delay calculation.** IEEE 1481 SPEF ingestion (pairing with
    [pex](https://github.com/2AMLogic/pex)), Elmore and reduced-order RC tree
    delay/slew propagation, and SDF emission for

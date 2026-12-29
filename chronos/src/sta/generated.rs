@@ -355,7 +355,7 @@ impl Analyzer<'_, '_> {
                             if self.exceptions.cuts_clock(next_tag) {
                                 continue;
                             }
-                            let timing = self.physical_timing(e, slew, to);
+                            let timing = self.physical_timing(edge, slew, to);
                             let Some((delay, _)) = allow_missing_table(timing)? else {
                                 continue;
                             };
