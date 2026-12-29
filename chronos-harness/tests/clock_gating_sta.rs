@@ -508,3 +508,92 @@ fn a_malformed_clock_gating_command_is_refused() {
         assert!(functions(text).is_err(), "{text}");
     }
 }
+
+#[test]
+fn a_non_sequential_check_on_a_gate_leaves_its_gating_checks() -> R<()> {
+    // Against a clock at `A` the library check is also timed; against the
+    // data at `B` it is not. Neither makes the gate sequential. The margin
+    // leaves the library check slack, so the paths listed are the gating ones.
+    for (pin, related) in [("B", "A"), ("A", "B")] {
+        let group = format!(
+            r#"timing () {{
+            timing_type : non_seq_setup_rising;
+            related_pin : "{related}";
+            rise_constraint ( scalar ) {{ values ( "-1000" ); }}
+            fall_constraint ( scalar ) {{ values ( "-1000" ); }}
+        }}"#
+        );
+        let liberty = read("clock_gating.lib")?;
+        let cell = liberty.find("cell ( AND2 )").ok_or("no AND2")?;
+        let at = cell
+            + liberty[cell..]
+                .find(&format!("pin ( {pin} )"))
+                .ok_or("no pin")?;
+        let body = at + liberty[at..].find('{').ok_or("no body")? + 1;
+        let liberty = format!("{}\n{group}\n{}", &liberty[..body], &liberty[body..]);
+        let report = analyze_text("gates", &liberty, &read("gates.v")?, &read("gates.sdc")?)?;
+        for (analysis, kind, slack) in [
+            (Analysis::Max, CheckKind::GatingSetup, -42.0),
+            (Analysis::Min, CheckKind::GatingHold, -12.0),
+        ] {
+            let gating = report
+                .paths
+                .iter()
+                .find(|path| {
+                    path.endpoint == "g_and/B"
+                        && path.analysis == analysis
+                        && path.check == Some(kind)
+                })
+                .ok_or_else(|| format!("no {kind} with a check on {pin}"))?;
+            near(gating.slack_ps, slack);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_gate_driving_only_a_three_state_control_is_not_a_clock_gate() -> R<()> {
+    let liberty = read("clock_gating.lib")?;
+    let end = liberty.rfind('}').ok_or("no library")?;
+    let buffer = r#"
+  cell (TBUF) {
+    pin (A) { direction : input; capacitance : 1.0; }
+    pin (EN) { direction : input; capacitance : 1.0; }
+    pin (Z) {
+      direction : output;
+      function : "A";
+      three_state : "!EN";
+      timing () {
+        related_pin : "A";
+        cell_rise (scalar) { values ("1"); }
+        cell_fall (scalar) { values ("1"); }
+        rise_transition (scalar) { values ("1"); }
+        fall_transition (scalar) { values ("1"); }
+      }
+      timing () {
+        related_pin : "EN";
+        timing_type : three_state_enable;
+        cell_rise (scalar) { values ("1"); }
+        cell_fall (scalar) { values ("1"); }
+        rise_transition (scalar) { values ("1"); }
+        fall_transition (scalar) { values ("1"); }
+      }
+    }
+  }
+"#;
+    let liberty = format!("{}{buffer}{}", &liberty[..end], &liberty[end..]);
+    let verilog = "
+module control (clk, en, d, q);
+  input clk, en, d;
+  output q;
+  wire g, ck;
+  AND2 a (.A(clk), .B(en), .Z(g));
+  TBUF t (.A(clk), .EN(g), .Z(ck));
+  DFF f (.CK(ck), .D(d), .Q(q));
+endmodule
+";
+    let report = analyze_text("control", &liberty, verilog, BASE)?;
+    assert_eq!(checked(&report), Vec::<&str>::new());
+    assert!(report.unchecked_clock_gates.is_empty());
+    Ok(())
+}

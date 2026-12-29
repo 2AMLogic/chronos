@@ -1264,8 +1264,10 @@ pub fn parse_checks(text: &str) -> Result<Vec<OracleCheck>, ParseError> {
             .adjustments
             .iter()
             .find_map(|adjustment| match adjustment.label.as_str() {
-                "library setup time" => Some(CheckKind::Setup),
-                "library hold time" => Some(CheckKind::Hold),
+                "library setup time" | "library non-sequential setup time" => {
+                    Some(CheckKind::Setup)
+                }
+                "library hold time" | "library non-sequential hold time" => Some(CheckKind::Hold),
                 "library recovery time" => Some(CheckKind::Recovery),
                 "library removal time" => Some(CheckKind::Removal),
                 "output external delay" => Some(CheckKind::Output),

@@ -402,8 +402,12 @@ fn breakdown(path: &Path, cells: &BTreeMap<&str, &str>) -> PathBreakdown {
             Adjustment::Hold(_) if path.check == Some(StaCheck::GatingHold) => {
                 margins.check = check(CheckKind::GatingHold)
             }
-            Adjustment::Setup(_) => margins.check = check(CheckKind::Setup),
-            Adjustment::Hold(_) => margins.check = check(CheckKind::Hold),
+            Adjustment::Setup(_) | Adjustment::NonSeqSetup(_) => {
+                margins.check = check(CheckKind::Setup)
+            }
+            Adjustment::Hold(_) | Adjustment::NonSeqHold(_) => {
+                margins.check = check(CheckKind::Hold)
+            }
             Adjustment::GatingSetup(_) => margins.check = check(CheckKind::GatingSetup),
             Adjustment::GatingHold(_) => margins.check = check(CheckKind::GatingHold),
             Adjustment::Recovery(_) => margins.check = check(CheckKind::Recovery),

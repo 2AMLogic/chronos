@@ -777,6 +777,8 @@ fn format_response(
                 Adjustment::OutputDelay(_) => ("output_delay", "output external delay"),
                 Adjustment::Setup(_) => ("setup", "library setup time"),
                 Adjustment::Hold(_) => ("hold", "library hold time"),
+                Adjustment::NonSeqSetup(_) => ("setup", "library non-sequential setup time"),
+                Adjustment::NonSeqHold(_) => ("hold", "library non-sequential hold time"),
                 Adjustment::Recovery(_) => ("recovery", "library recovery time"),
                 Adjustment::Removal(_) => ("removal", "library removal time"),
                 Adjustment::GatingSetup(_) => ("gating_setup", "clock gating setup time"),
@@ -914,8 +916,8 @@ fn format_response(
 /// output port, which has no check, keeps the one of its analysis.
 fn check_type(path: &Path) -> &'static str {
     match path.adjustments.last() {
-        Some(Adjustment::Setup(_)) => "setup",
-        Some(Adjustment::Hold(_)) => "hold",
+        Some(Adjustment::Setup(_) | Adjustment::NonSeqSetup(_)) => "setup",
+        Some(Adjustment::Hold(_) | Adjustment::NonSeqHold(_)) => "hold",
         Some(Adjustment::Recovery(_)) => "recovery",
         Some(Adjustment::Removal(_)) => "removal",
         _ => match path.analysis {

@@ -61,10 +61,13 @@ fn gate_inputs(cell: &Cell) -> Option<[&str; 2]> {
         || latch_gate(cell)
         || cell.has_unmodeled_pins
         || cell.pins.iter().flat_map(|pin| &pin.timing).any(|arc| {
-            matches!(
-                Role::of(arc.timing_type, true),
-                Some(Role::Check(_) | Role::ClockToOutput | Role::ClearPreset)
-            )
+            match Role::of(arc.timing_type, true) {
+                // A check between two pins of a gate does not make it
+                // sequential.
+                Some(Role::Check(check)) => !check.is_non_sequential(),
+                Some(Role::ClockToOutput | Role::ClearPreset) => true,
+                _ => false,
+            }
         })
     {
         return None;
@@ -128,7 +131,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     let edge = &self.graph.edges[e.0];
                     let data_arc = matches!(edge.kind, EdgeKind::Arc { .. })
                         && (clock_to_output(edge) || self.graph.latch_arc(edge).is_some());
-                    !data_arc && feeds[edge.to.0]
+                    !data_arc && !edge.is_three_state_control() && feeds[edge.to.0]
                 });
         }
         feeds

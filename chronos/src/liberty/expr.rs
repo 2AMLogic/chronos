@@ -78,6 +78,32 @@ pub(crate) struct Parsed<'a> {
 }
 
 impl Expr {
+    /// Positive and negative occurrences of a pin in a logic expression.
+    /// An inversion swaps polarities and an XOR input can act in either sense.
+    pub(super) fn polarities(&self, pin: &str) -> (bool, bool) {
+        match self {
+            Self::Const(_) => (false, false),
+            Self::Var(name) => (name == pin, false),
+            Self::Not(inner) => {
+                let (positive, negative) = inner.polarities(pin);
+                (negative, positive)
+            }
+            Self::And(terms) | Self::Or(terms) | Self::Xor(terms) => {
+                let (mut positive, mut negative) = (false, false);
+                for term in terms {
+                    let (p, n) = term.polarities(pin);
+                    positive |= p;
+                    negative |= n;
+                }
+                if matches!(self, Self::Xor(_)) {
+                    (positive || negative, positive || negative)
+                } else {
+                    (positive, negative)
+                }
+            }
+        }
+    }
+
     /// Parses the text of a `function` attribute or of an expression
     /// attribute of an `ff` or `latch` group.
     ///

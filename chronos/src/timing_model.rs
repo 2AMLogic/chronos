@@ -156,7 +156,8 @@
 //!   which refuses the file;
 //! * a latch;
 //! * a timing group the model cannot state: one the analysis does not read,
-//!   a three-state, minimum-period, clock-tree or no-change arc; a `clear`
+//!   a three-state arc, a non-sequential setup or hold check,
+//!   a minimum-period, clock-tree or no-change group; a `clear`
 //!   or `preset` arc, or a recovery or removal check, on a cell without an
 //!   `ff` group; or one of `combinational_rise` or `combinational_fall`
 //!   type, likewise. A clock-to-output path must also produce both output

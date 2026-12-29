@@ -782,6 +782,8 @@ fn sta_path(path: &sta::Path) -> PathReport {
                     sta::Adjustment::OutputDelay(_) => "output external delay",
                     sta::Adjustment::Setup(_) => "library setup time",
                     sta::Adjustment::Hold(_) => "library hold time",
+                    sta::Adjustment::NonSeqSetup(_) => "library non-sequential setup time",
+                    sta::Adjustment::NonSeqHold(_) => "library non-sequential hold time",
                     sta::Adjustment::Recovery(_) => "library recovery time",
                     sta::Adjustment::Removal(_) => "library removal time",
                     sta::Adjustment::GatingSetup(_) => "clock gating setup time",

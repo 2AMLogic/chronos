@@ -144,6 +144,8 @@ fn terms(path: &StaPath) -> Vec<(&'static str, f64)> {
                 Adjustment::OutputDelay(_) => "output external delay",
                 Adjustment::Setup(_) => "library setup time",
                 Adjustment::Hold(_) => "library hold time",
+                Adjustment::NonSeqSetup(_) => "library non-sequential setup time",
+                Adjustment::NonSeqHold(_) => "library non-sequential hold time",
                 Adjustment::Recovery(_) => "library recovery time",
                 Adjustment::Removal(_) => "library removal time",
                 Adjustment::GatingSetup(_) => "clock gating setup time",
