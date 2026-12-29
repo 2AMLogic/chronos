@@ -131,6 +131,13 @@ differs: OpenSTA 3.1.0 gives the difference back at a check between two
 registers as clock reconvergence pessimism, as `chronos::sta` does by
 default (`AnalysisOptions::clock_reconvergence`).
 
+## Generated clocks
+
+`create_generated_clock` is compared with OpenSTA 3.1.0 on a design kept with
+its reports under
+`chronos-harness/tests/data/opensta/generated_clocks/`, by
+`chronos-harness/tests/generated_clocks_sta.rs` within 0.0001 ps.
+
 ## Timing derates
 
 `reg_to_reg/derates/` holds the cases of `set_timing_derate`, each the

@@ -490,6 +490,19 @@ impl Exceptions {
             })
     }
 
+    /// Whether a path in the state `tag` is cut from the insertion delay of
+    /// a generated clock: it has crossed every `-through` stage of a false
+    /// path of both checks that names neither `-from` nor `-to`.
+    pub(super) fn cuts_clock(&self, tag: Tag) -> bool {
+        self.entries.iter().any(|entry| {
+            matches!(entry.effect, Effect::False(Checks::Both))
+                && entry.path.from.is_none()
+                && entry.path.to.is_none()
+                && !entry.path.through.is_empty()
+                && entry.complete(tag)
+        })
+    }
+
     /// The exceptions that match a path in the state `tag` ending at `terminal`
     /// with the edge `edge`, captured by the clock of `capture` if it names one.
     pub(super) fn matched(

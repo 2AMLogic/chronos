@@ -102,9 +102,9 @@ parasitics. Building both in one clean-room Rust workspace gives us:
    levelization, combinational loop detection, clock definitions, arrival/
    required/slack propagation, and setup/hold checks.
 4. **SDC exception and constraint evaluation.** `create_clock`,
-   `set_input_delay`, `set_output_delay`, `set_false_path`,
-   `set_multicycle_path`, `set_max_delay`, `set_min_delay`,
-   `set_timing_derate`, and `set_disable_timing`.
+   `create_generated_clock`, `set_input_delay`, `set_output_delay`,
+   `set_false_path`, `set_multicycle_path`, `set_max_delay`,
+   `set_min_delay`, `set_timing_derate`, and `set_disable_timing`.
 5. **SPEF parasitic delay calculation.** IEEE 1481 SPEF ingestion (pairing with
    [pex](https://github.com/2AMLogic/pex)), Elmore and reduced-order RC tree
    delay/slew propagation, and SDF emission for

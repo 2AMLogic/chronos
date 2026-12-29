@@ -7,6 +7,9 @@
 //!
 //! * `create_clock -name <name> -period <value> [-waveform {<rise> <fall>}]`,
 //!   on ports or on no port for a virtual clock, and `set_propagated_clock`;
+//! * `create_generated_clock -source <port or pin>` with `-divide_by` or
+//!   `-multiply_by`, and optionally `-name`, `-master_clock` and `-invert`,
+//!   on one port or pin (see [Generated clocks](#generated-clocks));
 //! * `set_clock_latency`, with `-min` or `-max`, `-rise` or `-fall`,
 //!   and optionally `-source` with `-early` or `-late`, and
 //!   `set_clock_uncertainty`, with `-setup` or `-hold`: each takes one
@@ -55,6 +58,44 @@
 //! paths in that order for each check. The same
 //! constraints can be built in Rust without a file, through the methods the
 //! reader uses.
+//!
+//! # Generated clocks
+//!
+//! `create_generated_clock` derives a clock from a master clock, as a clock
+//! divider does. The master is the clock that reaches `-source` through nets
+//! and combinational arcs; `-master_clock` chooses one where several do. No
+//! master, several without `-master_clock`, and generated clocks that are
+//! each other's master are errors of the conversion to
+//! [`chronos::sta`](crate::sta), which finds the master in the netlist. The
+//! other options of the command (`-edges`, `-edge_shift`, `-duty_cycle`,
+//! `-add` and `-combinational`) are not read: each is an unknown flag.
+//! Other commands name a generated clock with `[get_clocks ...]`; its port
+//! does not stand for it as a port of `create_clock` does.
+//!
+//! The waveform follows OpenSTA 3.1.0. With a master rising at `r`, falling
+//! at `f`, of period `T`:
+//!
+//! * `-divide_by N`, `N` a power of two above one: rise `r`, fall
+//!   `r + N T / 2`, period `N T`;
+//! * `-divide_by N`, any other `N`: rise `N r`, fall `N f`, period `N T`;
+//! * `-multiply_by N`: rise `r / N`, fall `f / N`, period `T / N`;
+//! * `-invert`: the waveform above, `{a b}` of period `P`, becomes
+//!   `{b a+P}`.
+//!
+//! The generated clock starts at its port or pin, where incoming waveforms
+//! and data paths stop. An input delay relative to another clock can still
+//! launch data at a generated clock's input port. Where the master is
+//! propagated, the source latency of the generated clock is the master's
+//! source latency plus the delay of the path through the named `-source`
+//! terminal to the generated clock's port or pin, taken early and late for
+//! each edge. Both ideal and propagated generated clocks pay it. As in
+//! OpenSTA 3.1.0, an ideal master gives none, not even its own source
+//! latency. `set_clock_latency -source` on the generated clock replaces it.
+//! The default transition of an ideal generated clock is zero, which
+//! `set_clock_transition` overrides; a propagated one takes the transition at
+//! its pin. A `set_false_path` of both checks that names only `-through` pins
+//! also cuts the insertion delay paths through them, from the `-source`
+//! terminal on.
 //!
 //! `set_clock_latency` sets network latency by default and source latency
 //! with `-source`. The operating condition (`-min` or `-max`) and source
@@ -151,9 +192,10 @@ use crate::netlist::Netlist;
 pub use crate::graph::DisabledTiming;
 pub use crate::liberty::{Pos, Span};
 pub use model::{
-    Bound, Checks, Clock, ClockGroups, ClockLatency, Constraints, Delay, DelayDerate, Edge,
-    Exception, FalsePath, Latency, LoadKind, Loads, MinMax, MulticyclePath, Path, PathDelayBound,
-    PathDerate, PathObjects, PortConstraints, Reference, RiseFall, Selector, TimingDerate,
+    Bound, Checks, Clock, ClockGroups, ClockLatency, ClockRatio, Constraints, Delay, DelayDerate,
+    Edge, Exception, FalsePath, GeneratedClock, Latency, LoadKind, Loads, MinMax, MulticyclePath,
+    Path, PathDelayBound, PathDerate, PathObjects, PortConstraints, Reference, RiseFall, Selector,
+    TimingDerate,
 };
 
 /// Parses an SDC file into the constraints it puts on `netlist`, with the
@@ -398,6 +440,12 @@ pub enum SdcErrorKind {
         /// The waveform, as written.
         text: String,
     },
+    /// A factor of `-divide_by` or `-multiply_by` that is not a positive
+    /// integer.
+    InvalidFactor {
+        /// The factor, as written.
+        text: String,
+    },
     /// A path multiplier that is not a positive integer.
     InvalidMultiplier {
         /// The multiplier, as written.
@@ -488,6 +536,9 @@ impl fmt::Display for SdcErrorKind {
             }
             Self::InvalidWaveform { text } => {
                 write!(f, "a waveform is a pair of finite edge times, not {text:?}")
+            }
+            Self::InvalidFactor { text } => {
+                write!(f, "a clock ratio is a positive integer, not {text:?}")
             }
             Self::InvalidMultiplier { text } => {
                 write!(f, "a path multiplier is a positive integer, not {text:?}")
