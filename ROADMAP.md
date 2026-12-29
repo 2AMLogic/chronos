@@ -378,7 +378,13 @@ and latches with a clear, a preset, or both (#199), and writes the leakage
 and internal power of combinational cells (#174), flip-flops (#182) and
 latches (#217), with the data, clear and preset edges of flip-flops (#233)
 and latches (#256), and a latch's enable edges under a clear or preset,
-that change no output.
+that change no output. Flip-flops and latches also have output energy tables
+for isolated clear and preset assertions and switching releases at either
+clock or enable level, including transitions with the other control held
+(#263, #289). Both flip-flop clock edges are characterized during reset.
+The [power comparisons](chronos-char/README.md#power-of-a-flip-flop) cover the
+conditional groups against hand-written ngspice decks. Energy for inputs
+switching simultaneously remains outside the single-input model.
 
 ## Next
 
@@ -388,16 +394,6 @@ plan step 5 as the README states it. The next work is the first item of
 
 ## Later
 
-- **Extend the cell characterizer** (plan step 6) to the energy it leaves
-  out: the output edges a clear or preset causes on a latch, or on a flip-flop
-  with the clock at its active level, the other pin held or on the release of
-  one of two asserted pins, and the clock edges of a flip-flop while one is
-  asserted (combinational cells, flip-flops and
-  latches have their leakage and the energy of the edges that change their
-  outputs, #174, #182, #217; flip-flops and latches that of the input edges
-  that change none, #233, #256; flip-flops that of the output edges of an
-  assertion with the clock at rest, #263)
-  ([`README.md` §Why build this](README.md#why-build-this), item 2).
 - **Structured JSON timing diagnostics from the engine** (README §Why build
   this, item 3). Slack histograms and critical-path breakdowns are there
   (#250, [`docs/timing-diagnostics.md`](docs/timing-diagnostics.md)). The

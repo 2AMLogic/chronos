@@ -23,7 +23,7 @@
 //! resting state, by the levels of the clock, data and asynchronous pins
 //! and the stored bit, and the energy of each clock edge with the data
 //! stable: a conditional `internal_power` group per stored bit on the
-//! clock pin and on each output.
+//! clock pin and a share of the additional capture energy on each output.
 //!
 //! A cell with a `latch` group is a level-sensitive latch with one enable
 //! and one data input, and up to one asynchronous clear and one preset pin.
@@ -39,7 +39,9 @@
 //! conditional `internal_power` group per stored bit on the enable pin and
 //! a share of an opening edge that changes the output on each output; and
 //! the energy of the data through the open latch, from the runs of the
-//! data-to-output tables, on each output related to the data.
+//! data-to-output tables, on each output related to the data. Both cell
+//! types also measure isolated clear and preset edges, allocating their
+//! output energy among the pins that switch, and clock/enable edges during reset.
 //!
 //! A combinational cell with one output may give it a `three_state`
 //! condition. Its data arcs are measured with the output enabled, and each
@@ -473,18 +475,20 @@ pub struct Rest<'a> {
 }
 
 /// One input of a sequential cell moving away from a resting state and back
-/// while the cell holds its stored bit and every output: the deck of the
-/// internal energy of the input's own edges.
+/// to measure the internal energy of the two edges.
 ///
 /// The cell is brought to `from` as for a resting measurement. `pin`, the
-/// data pin, an asynchronous pin or the enable of a latch (the `clock` of
-/// `from`), then takes the other level over a ramp
+/// data, asynchronous or clock/enable pin, then takes the other level over a ramp
 /// of `ramps_ps[0]` ps, rests, and returns over a ramp of `ramps_ps[1]` ps.
 /// Every other input keeps its level. Each edge is followed by a rest of at
 /// least `settle_ps`, and every output carries `load_ff`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Toggle<'a> {
     pub from: Rest<'a>,
+    /// Expected levels after the outward and return edges, in output declaration
+    /// order. On a reset pulse, releasing a closed latch or flip-flop can
+    /// leave the bit at its reset level. `None` requires every output to hold.
+    pub outputs_after: Option<&'a [[bool; 2]]>,
     pub pin: &'a str,
     pub ramps_ps: [f64; 2],
     pub settle_ps: f64,
@@ -588,9 +592,9 @@ pub trait Simulator {
     }
 
     /// Simulate isolated input edges of a sequential cell, one outcome per
-    /// toggle in request order. The outputs must show the levels of the
-    /// starting state before the first edge and after each edge, and never
-    /// change logic level in between; return a measurement error otherwise.
+    /// toggle in request order. Verify every output against the initial state
+    /// and the requested levels after each edge. An output that should hold
+    /// must stay on its side of half supply throughout that edge.
     fn toggle(
         &self,
         _cell: &Cell,
@@ -953,14 +957,9 @@ struct Timing<'a> {
     values: Vec<Measurement>,
 }
 
-/// One `internal_power` group: on the output of an arc, with its input as
-/// the related pin, or on an input pin that is its own related pin. The internal energy in femtojoules of the rising and
-/// the falling output edge at each grid point, in the order of
-/// [`Timing::values`]. A flip-flop's clock-pin groups and a latch's
-/// enable-pin groups name the stored bit, and the released reset when
-/// there is one, in `when`; those of a flip-flop's or latch's data, clear
-/// and preset pins, and of a latch's enable while a clear or preset is
-/// asserted, name every other input and the stored bit.
+/// Internal energy in fJ by slew and load. On an output, the related pin
+/// drives the measured edge. An isolated input that switches no output
+/// is its own related pin. Each table follows the ordering of [`Timing::values`].
 struct Power<'a> {
     pin: &'a str,
     related: &'a str,
@@ -1075,9 +1074,8 @@ fn condition(inputs: &[&str], mask: usize) -> String {
 /// `clear` arc where the output falls and a `preset` arc where it rises,
 /// `positive_unate` when the assertion and the output edge have the same
 /// direction and `negative_unate` otherwise. Failure to measure a
-/// transition between the expected rails is [`Error::NoAssertion`]. It gets
-/// no power group. A cell with both pins states what its two state
-/// variables are while both assert in `clear_preset_var1` and
+/// transition between the expected rails is [`Error::NoAssertion`]. A cell
+/// with both pins states what its two state variables are while both assert in `clear_preset_var1` and
 /// `clear_preset_var2`: each `L` or `H`, and one alone means the other
 /// variable is its inverse. A `N`, `T` or `X` value states no level and is
 /// refused. Before any table, the bench captures each data level and asserts
@@ -1089,11 +1087,11 @@ fn condition(inputs: &[&str], mask: usize) -> String {
 /// asserted and the bit at its reset state, and with both asserted and the
 /// first state variable at its `clear_preset_var1` level. A `leakage_power`
 /// group holds each resting state. Clock energy is measured with data
-/// stable around the edges and the pins inactive. The clock pin gets one
+/// stable around the edges. The clock pin gets one
 /// `internal_power` group per stored bit, with each holding edge's energy,
-/// under a `when` that also requires every asynchronous pin inactive: no
-/// clock energy is stated for an asserted reset. Each output gets one
-/// unconditional group with its equal share of the capture energy beyond
+/// under a `when` that also requires every asynchronous pin inactive. With a
+/// reset asserted, the clock groups name the data, reset levels and forced
+/// bit. Each output gets one unconditional group with its equal share of the capture energy beyond
 /// that hold, on each edge. The power decks load all outputs equally at
 /// the table load. Every energy follows [`internal_energy`]: supply charge
 /// around the edge, less the leakage of the rest that follows it, less
@@ -1133,7 +1131,10 @@ fn condition(inputs: &[&str], mask: usize) -> String {
 /// edge beyond the hold. Each output also gets one group related to the
 /// data: its equal share of the internal energy of the data through the
 /// open latch, the whole cell's with every output loaded. Every energy
-/// follows [`internal_energy`]. A simulator that does not implement
+/// follows [`internal_energy`]. On either kind of cell, outputs switched by a
+/// clear or preset share the edge energy. The conditional tables name the
+/// other input levels, including the enable of a latch. An open latch can
+/// switch on release as it returns to its data. A simulator without
 /// [`Simulator::resting`] gets a latch's timing tables alone.
 ///
 /// Returns an error on unsupported cells, bad axes, unused inputs or any

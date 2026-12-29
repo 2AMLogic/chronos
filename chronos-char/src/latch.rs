@@ -49,12 +49,15 @@
 //! The data, clear and preset pins take the groups a flip-flop gives them,
 //! for the edges that move neither the bit nor an output, and the enable pin
 //! takes such groups for its edges while a clear or preset is asserted.
+//! Outputs that switch on a clear or preset share the pulse energy, with
+//! the enable open or closed. On release the other asserted pin, or the
+//! data of an open latch, can switch an output again.
 //! A simulator that measures no resting state gets the timing tables alone.
 
 use super::flop::{
-    assertion_tables, both_asserted, captured, captured_ok, delay_tables, hold_and_step,
-    input_powers, kept, named_pin, recovery_removal_tables, resets, rest_condition,
-    setup_hold_tables, state_outputs, term, Bench, Data, Output, Pins, ResetPin, Resets, Trial,
+    assertion_tables, both_asserted, captured, captured_ok, delay_tables, hold_and_step, kept,
+    named_pin, pulse_powers, recovery_removal_tables, resets, rest_condition, setup_hold_tables,
+    state_outputs, term, Bench, Data, Output, Pins, ResetPin, Resets, Trial,
 };
 use super::write;
 use super::{
@@ -478,7 +481,7 @@ fn power<'a>(
                 [usize::from(rest.state_high)] = a;
         }
         leakage.states.push((
-            rest_condition(cell, &model.variable1, rest, None),
+            rest_condition(cell, Some(&model.variable1), rest, None),
             a * volts,
         ));
     }
@@ -688,18 +691,14 @@ fn power<'a>(
             fall: Some(fall),
         });
     }
-    // The edges that move neither the bit nor an output: the data against a
-    // closed latch or an asserted pin, the asynchronous pins, and the enable
-    // while a pin is asserted.
-    powers.extend(input_powers(
+    // Isolated input edges, including reset edges that switch outputs.
+    powers.extend(pulse_powers(
         job,
-        latch.data,
         &model.variable1,
         &latch.outputs,
         &pins,
         &states,
         &amperes,
-        Some(opening),
     )?);
     Ok((Some(leakage), powers))
 }

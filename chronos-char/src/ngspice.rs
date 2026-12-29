@@ -525,11 +525,17 @@ impl<'a> Ngspice<'a> {
                     deck,
                     ".meas tran before{i} FIND v({node}) AT={first}p\n\
                      .meas tran between{i} FIND v({node}) AT={second}p\n\
-                     .meas tran after{i} FIND v({node}) AT={last}p\n\
-                     .meas tran min{i} MIN v({node}) FROM={first}p TO={until}p\n\
-                     .meas tran max{i} MAX v({node}) FROM={first}p TO={until}p"
+                     .meas tran after{i} FIND v({node}) AT={last}p"
                 )
                 .unwrap();
+                for (phase, from, to) in [(0, first, second), (1, second, until)] {
+                    writeln!(
+                        deck,
+                        ".meas tran min{i}_{phase} MIN v({node}) FROM={from}p TO={to}p\n\
+                         .meas tran max{i}_{phase} MAX v({node}) FROM={from}p TO={to}p"
+                    )
+                    .unwrap();
+                }
             }
             let [(first, _), (second, _)] = ramps;
             writeln!(
@@ -1459,16 +1465,24 @@ impl Simulator for Ngspice<'_> {
         let Some(first) = toggles.first() else {
             return Ok(Vec::new());
         };
-        let latch = cell.ff.is_none() && cell.latches.len() == 1;
         let requests = resting_requests(cell, toggles.iter().map(|toggle| &toggle.from))?;
-        for toggle in toggles {
+        for (toggle, (_, outputs)) in toggles.iter().zip(&requests) {
             let r = &toggle.from;
+            if toggle
+                .outputs_after
+                .is_some_and(|levels| levels.len() != outputs.len())
+            {
+                return Err(Error::Invalid(format!(
+                    "{}: expected one level pair per output",
+                    cell.name
+                )));
+            }
             if toggle.pin != r.data
-                && !(latch && toggle.pin == r.clock)
+                && toggle.pin != r.clock
                 && !r.resets.iter().any(|&(pin, _)| pin == toggle.pin)
             {
                 return Err(Error::Invalid(format!(
-                    "{}: {} is neither the data, an asynchronous pin nor a latch's enable \
+                    "{}: {} is neither the data, an asynchronous pin nor the clock \
                      of the state",
                     cell.name, toggle.pin
                 )));
@@ -1689,8 +1703,8 @@ fn resting_current(
 }
 
 // The supply charges of a toggle, in fC. Each output must show its level
-// before the first edge and after each edge, and stay on that side of half
-// the supply in between, or the edge did not hold it.
+// before the first edge and its requested level after each edge. Check the
+// entire window for excursions when an edge should hold the output.
 fn toggled_charges(
     log: &str,
     cell: &str,
@@ -1704,20 +1718,25 @@ fn toggled_charges(
         })
     };
     for (i, &(pin, high)) in outputs.iter().enumerate() {
-        let edge = if high { Rise } else { Fall };
-        for key in ["before", "between", "after"] {
+        let [middle, end] = toggle.outputs_after.map_or([high; 2], |outputs| outputs[i]);
+        for (key, wanted) in [("before", high), ("between", middle), ("after", end)] {
             let reading = read(&format!("{key}{i}"))?;
-            if !at_rail(reading, edge, voltage) {
+            if !at_rail(reading, if wanted { Rise } else { Fall }, voltage) {
                 return Err(Error::Measurement(format!(
-                    "{cell}/{pin} {toggle:?}: the output did not hold, {reading} V {key} the edges"
+                    "{cell}/{pin} {toggle:?}: the output did not hold the expected level {key} the edges ({reading} V)"
                 )));
             }
         }
-        let worst = read(&format!("{}{i}", if high { "min" } else { "max" }))?;
-        if (worst > voltage / 2.0) != high {
-            return Err(Error::Measurement(format!(
-                "{cell}/{pin} {toggle:?}: the output did not hold, it reached {worst} V"
-            )));
+        for (phase, (from, to)) in [(high, middle), (middle, end)].into_iter().enumerate() {
+            if from == to {
+                let bound = if to { "min" } else { "max" };
+                let worst = read(&format!("{bound}{i}_{phase}"))?;
+                if (worst > voltage / 2.0) != to {
+                    return Err(Error::Measurement(format!(
+                        "{cell}/{pin} {toggle:?}: the output did not hold, it reached {worst} V"
+                    )));
+                }
+            }
         }
     }
     // The supply current is negative while the source delivers.

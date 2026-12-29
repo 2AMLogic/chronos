@@ -597,7 +597,7 @@ fn check_assertion_energy(lib: &Library, flop: &ResetFlop) {
                         .unwrap()
                         .internal_power
                         .iter()
-                        .filter(|g| g.related_pin.as_deref() == Some(flop.pin))
+                        .filter(|g| g.related_pin.as_deref() == Some(flop.pin) && g.when.is_none())
                         .collect();
                     let [group] = groups.as_slice() else {
                         panic!("{}/{output} {}: {groups:?}", flop.cell, flop.pin)
@@ -1367,6 +1367,7 @@ fn mos_reset_flip_flops_assert_at_the_reported_delays() {
     let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
     for flop in &RESET_FLOPS {
         let cell = lib.cell(flop.cell).unwrap();
+        common::power_deck::check_reset_power(cell, &SWEEP, flop.file, flop.rising);
         let assertion = flop.assertion();
         let mut outputs = Vec::new();
         for &(output, output_edge) in flop.outputs {
@@ -1502,6 +1503,7 @@ fn mos_flip_flop_with_clear_and_preset() {
     );
     let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
     let cell = lib.cell("DFFRP").unwrap();
+    common::power_deck::check_reset_power(cell, &SWEEP, "flops_both.sp", true);
     for pin in ["CK", "D", "RN", "P"] {
         assert!(cell.pin(pin).unwrap().capacitance.is_some_and(|c| c > 0.0));
     }
@@ -3080,8 +3082,9 @@ fn check_opensta_input_power(text: &str, lib: &Library) {
         watts(data),
         "data",
     );
-    // One RN transition per clock with D low, which makes OpenSTA hold the
-    // stored bit low: the two such groups share the clock's time.
+    // Keep RN's duty fixed in both runs so the clock spends the same
+    // fraction of time under reset. The difference is RN's edge energy.
+    // D low holds the stored bit low; the two groups share the clock's time.
     let clear: f64 = ["!CK&!D&!IQ", "CK&!D&!IQ"]
         .iter()
         .map(|when| mean_energy(lib, "DFFRN", "RN", when) / 2.0)
@@ -3102,6 +3105,7 @@ fn an_input_edge_that_moves_an_output_is_a_measurement_error() {
     let cell = lib.cell("DFFRN").unwrap();
     // Asserting the clear while the cell stores high switches Q.
     let toggle = Toggle {
+        outputs_after: None,
         from: Rest {
             clock: "CK",
             clock_edge: Rise,
