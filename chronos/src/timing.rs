@@ -24,11 +24,11 @@ use crate::input::{named, Design, DesignFiles};
 pub const COMMON_OPTIONS: &str = "--liberty <file> --verilog <file> --sdc <file> \
      [--spef <file>] [--top <module>] [--out <file>]";
 
-/// The options `report` takes beside [`COMMON_OPTIONS`].
-pub const REPORT_OPTIONS: &str = "[--wire-model <model>] [--no-clock-reconvergence]";
+/// The options `report` and `guidance` take beside [`COMMON_OPTIONS`].
+pub const ANALYSIS_OPTIONS: &str = "[--wire-model <model>] [--no-clock-reconvergence]";
 
 /// The options that take the place of `--liberty` and `--spef` for `report`
-/// at several corners.
+/// and `guidance` at several corners.
 pub const CORNER_OPTIONS: &str = "--corner <name>=<liberty>... [--corner-spef <name>=<spef>]... \
      [--corner-reports] [--threads <n>]";
 
@@ -68,14 +68,19 @@ impl Command {
 
     pub fn usage(self) -> String {
         match self {
-            Self::Report => format!(
-                "chronos report {COMMON_OPTIONS} {REPORT_OPTIONS}\n       \
-                 chronos report {CORNER_OPTIONS} --verilog <file> --sdc <file> \
-                 [--top <module>] [--out <file>] {REPORT_OPTIONS}"
-            ),
-            Self::Guidance => format!("chronos guidance {COMMON_OPTIONS}"),
+            Self::Report => Self::analysis_usage("report"),
+            Self::Guidance => Self::analysis_usage("guidance"),
             Self::Sdf => format!("chronos sdf {COMMON_OPTIONS}"),
         }
+    }
+
+    /// The usage of both forms of `report` and `guidance`.
+    fn analysis_usage(name: &str) -> String {
+        format!(
+            "chronos {name} {COMMON_OPTIONS} {ANALYSIS_OPTIONS}\n       \
+             chronos {name} {CORNER_OPTIONS} --verilog <file> --sdc <file> \
+             [--top <module>] [--out <file>] {ANALYSIS_OPTIONS}"
+        )
     }
 }
 
@@ -92,7 +97,8 @@ pub fn run(command: Command, args: &[String]) -> Result<(), String> {
     let mut wire_model = WireModel::default();
     let mut clock_reconvergence = true;
     let mut corner_args = CornerArgs::default();
-    let report = command == Command::Report;
+    // `sdf` states the delays of one corner under the default analysis.
+    let timed = command != Command::Sdf;
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
         let mut value = |what: &str| -> Result<&String, String> {
@@ -106,7 +112,7 @@ pub fn run(command: Command, args: &[String]) -> Result<(), String> {
             "--spef" => spef = Some(value("a SPEF file")?.into()),
             "--top" => top = Some(value("a module name")?.clone()),
             "--out" => out = Some(value("a file")?.into()),
-            "--wire-model" if command == Command::Report => {
+            "--wire-model" if timed => {
                 let name = value("a wire model")?;
                 wire_model = WIRE_MODELS
                     .iter()
@@ -117,11 +123,11 @@ pub fn run(command: Command, args: &[String]) -> Result<(), String> {
                         format!("unknown wire model {name:?}: {}", known.join(", "))
                     })?;
             }
-            "--no-clock-reconvergence" if command == Command::Report => clock_reconvergence = false,
-            "--corner" if report => corner_args.corner(value("<name>=<liberty>")?),
-            "--corner-spef" if report => corner_args.spef(value("<name>=<spef>")?),
-            "--corner-reports" if report => corner_args.reports = true,
-            "--threads" if report => {
+            "--no-clock-reconvergence" if timed => clock_reconvergence = false,
+            "--corner" if timed => corner_args.corner(value("<name>=<liberty>")?),
+            "--corner-spef" if timed => corner_args.spef(value("<name>=<spef>")?),
+            "--corner-reports" if timed => corner_args.reports = true,
+            "--threads" if timed => {
                 let text = value("a number of threads")?;
                 let threads: NonZeroUsize = text
                     .parse()
@@ -149,7 +155,11 @@ pub fn run(command: Command, args: &[String]) -> Result<(), String> {
             clock_reconvergence,
             ..AnalysisOptions::default()
         };
-        let document = corners::report(corner_args, &verilog, &sdc, top.as_deref(), &options)?;
+        let write = match command {
+            Command::Guidance => corners::guidance,
+            _ => corners::report,
+        };
+        let document = write(corner_args, &verilog, &sdc, top.as_deref(), &options)?;
         return write_document(out, &document);
     }
     let (Some(liberty), Some(verilog), Some(sdc)) = (liberty, verilog, sdc) else {

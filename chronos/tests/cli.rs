@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use chronos_harness::fixtures::{self, Fixture};
+use chronos_harness::guidance::GuidanceReport;
 use chronos_harness::report::{Analysis, TimingReport};
 use serde_json::Value;
 
@@ -483,9 +484,19 @@ fn bad_options_and_a_failed_write_are_errors() {
         files.run("report", &["--wire-model", "spice"]),
         &["unknown wire model \"spice\""],
     );
-    for command in ["guidance", "sdf"] {
-        let output = files.run(command, &["--no-clock-reconvergence"]);
-        fails(output, &["unknown argument"]);
+    fails(
+        files.run("guidance", &["--wire-model", "spice"]),
+        &["unknown wire model \"spice\""],
+    );
+    for extra in [
+        &["--no-clock-reconvergence"][..],
+        &["--wire-model", "elmore"],
+        &["--corner", "a=b"],
+        &["--corner-spef", "a=b"],
+        &["--corner-reports"],
+        &["--threads", "2"],
+    ] {
+        fails(files.run("sdf", extra), &["unknown argument"]);
     }
 }
 
@@ -518,9 +529,14 @@ fn three_corners() -> [(&'static str, PathBuf, PathBuf); 3] {
 /// `report` of `rc_pipeline` with `corners`, as `name=file` arguments in the
 /// order given.
 fn corner_report(corners: &[(&str, PathBuf, PathBuf)], extra: &[&str]) -> Output {
+    corner_run("report", corners, extra)
+}
+
+/// [`corner_report`] for `command`.
+fn corner_run(command: &str, corners: &[(&str, PathBuf, PathBuf)], extra: &[&str]) -> Output {
     let fixture = fixture("rc_pipeline");
     let (verilog, sdc) = (fixture.verilog(), fixture.sdc());
-    let mut args: Vec<String> = ["report", "--verilog", text(&verilog), "--sdc", text(&sdc)]
+    let mut args: Vec<String> = [command, "--verilog", text(&verilog), "--sdc", text(&sdc)]
         .map(str::to_owned)
         .into();
     for (name, liberty, spef) in corners {
@@ -611,16 +627,24 @@ fn three_corners_agree_with_three_single_runs() {
 #[test]
 fn corner_output_does_not_depend_on_order_or_threads() {
     let corners = three_corners();
-    for reports in [&[][..], &["--corner-reports"][..]] {
-        let expected = stdout_of(corner_report(&corners, reports));
+    for (command, reports) in [
+        ("report", &[][..]),
+        ("report", &["--corner-reports"][..]),
+        ("guidance", &[][..]),
+        ("guidance", &["--corner-reports"][..]),
+    ] {
+        let expected = stdout_of(corner_run(command, &corners, reports));
         assert_eq!(json(&expected)["reports"].is_null(), reports.is_empty());
         for order in ORDERS {
             let ordered = order.map(|index| corners[index].clone());
             for threads in ["1", "2", "8"] {
                 let mut extra = reports.to_vec();
                 extra.extend(["--threads", threads]);
-                let output = stdout_of(corner_report(&ordered, &extra));
-                assert!(output == expected, "{order:?} at {threads} threads");
+                let output = stdout_of(corner_run(command, &ordered, &extra));
+                assert!(
+                    output == expected,
+                    "{command} {order:?} at {threads} threads"
+                );
             }
         }
     }
@@ -666,15 +690,19 @@ fn a_bad_corner_file_names_the_corner_in_any_order() {
     corners[0].1 = missing.clone();
     cases.push((corners, "unparsable.lib"));
 
-    for (corners, file) in cases {
-        let first = corner_report(&corners, &[]);
+    let commands = ["report", "guidance"];
+    for (command, (corners, file)) in commands
+        .iter()
+        .flat_map(|command| cases.iter().map(move |case| (command, case)))
+    {
+        let first = corner_run(command, corners, &[]);
         let message = String::from_utf8_lossy(&first.stderr).into_owned();
         assert!(message.contains("\"slow\""), "{message}");
         assert!(message.contains(file), "{message}");
         for order in ORDERS {
             let ordered = order.map(|index| corners[index].clone());
             for threads in ["1", "2", "8"] {
-                let output = corner_report(&ordered, &["--threads", threads]);
+                let output = corner_run(command, &ordered, &["--threads", threads]);
                 assert_eq!(output.status.code(), Some(1), "{file}");
                 assert!(output.stdout.is_empty(), "{file}");
                 assert_eq!(String::from_utf8_lossy(&output.stderr), message);
@@ -685,6 +713,14 @@ fn a_bad_corner_file_names_the_corner_in_any_order() {
 
 #[test]
 fn bad_corner_options_are_errors() {
+    for command in ["report", "guidance"] {
+        bad_corner_options(command);
+    }
+}
+
+fn bad_corner_options(command: &str) {
+    let corner_report =
+        |corners: &[(&str, PathBuf, PathBuf)], extra: &[&str]| corner_run(command, corners, extra);
     let corners = three_corners();
     let twice = [corners[0].clone(), corners[0].clone()];
     fails(corner_report(&twice, &[]), &["twice", "typical"]);
@@ -714,9 +750,19 @@ fn bad_corner_options_are_errors() {
         &["--corner takes the place of --liberty"],
     );
     fails(
-        Files::of(fixture("rc_pipeline")).run("report", &["--threads", "2"]),
-        &["need --corner"],
+        corner_report(&corners, &["--spef", "x.spef"]),
+        &["--corner takes the place of --liberty"],
     );
+    for extra in [
+        &["--threads", "2"][..],
+        &["--corner-reports"],
+        &["--corner-spef", "a=b"],
+    ] {
+        fails(
+            Files::of(fixture("rc_pipeline")).run(command, extra),
+            &["need --corner"],
+        );
+    }
 }
 
 /// `report` of the files at two corners, `a` at `a` and `b` at `b`.
@@ -1129,4 +1175,377 @@ fn a_library_fault_found_while_reading_the_constraints_names_the_library() {
             );
         }
     }
+}
+
+#[test]
+fn guidance_defaults_match_the_committed_documents_byte_for_byte() {
+    for fixture in fixtures::ALL {
+        let golden = fixture.verilog().with_file_name("golden.guidance.json");
+        let golden = std::fs::read(golden).expect("a committed guidance document");
+        let ours = stdout_of(Files::of(fixture).run("guidance", &[]));
+        assert!(ours == golden, "{}", fixture.name);
+    }
+}
+
+#[test]
+fn guidance_takes_the_wire_model_and_reconvergence_options_in_both_forms() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../chronos-harness/tests/data/opensta/clock_tree");
+    let clock_tree = Files {
+        liberty: fixtures::cells(),
+        verilog: data.join("clock_tree.v"),
+        sdc: data.join("clock_tree.sdc"),
+        spef: None,
+    };
+    for (files, extra) in [
+        (
+            Files::of(fixture("rc_pipeline")),
+            &["--wire-model", "two-moment"][..],
+        ),
+        (clock_tree, &["--no-clock-reconvergence"][..]),
+    ] {
+        let corner = format!("only={}", text(&files.liberty));
+        let spef = files
+            .spef
+            .as_ref()
+            .map(|path| format!("only={}", text(path)));
+        let run_corner = |extra: &[&str]| {
+            let mut args = vec![
+                "guidance",
+                "--corner",
+                &corner,
+                "--verilog",
+                text(&files.verilog),
+                "--sdc",
+                text(&files.sdc),
+                "--corner-reports",
+            ];
+            if let Some(spef) = &spef {
+                args.extend(["--corner-spef", spef]);
+            }
+            args.extend(extra);
+            json(&stdout_of(chronos(&args)))
+        };
+        let before = json(&stdout_of(files.run("guidance", &[])));
+        let after = json(&stdout_of(files.run("guidance", extra)));
+        let key = "worst_setup_slack_ps";
+        assert_ne!(before["summary"][key], after["summary"][key], "{extra:?}");
+        for (options, single) in [(&[][..], &before), (extra, &after)] {
+            let merged = run_corner(options);
+            assert_eq!(merged["summary"][key], single["summary"][key]);
+            assert_eq!(merged["reports"][0]["report"], *single, "{options:?}");
+        }
+    }
+}
+
+/// A corner of [`check_merged_guidance`]: a name, a library and, optionally,
+/// parasitics.
+type GuidanceCorner<'a> = (&'a str, PathBuf, Option<PathBuf>);
+
+/// Compares the merged guidance of `corners` with the standalone guidance and
+/// report of each, and returns it. The corners come in the order of their
+/// names, so that the first of equal values is the expected winner.
+fn check_merged_guidance(corners: &[GuidanceCorner<'_>], verilog: &Path, sdc: &Path) -> Value {
+    let mut args: Vec<String> = [
+        "guidance",
+        "--verilog",
+        text(verilog),
+        "--sdc",
+        text(sdc),
+        "--corner-reports",
+    ]
+    .map(str::to_owned)
+    .into();
+    let mut singles = Vec::new();
+    let mut reports = Vec::new();
+    for (name, liberty, spef) in corners {
+        args.extend(["--corner".to_owned(), format!("{name}={}", text(liberty))]);
+        if let Some(spef) = spef {
+            args.extend(["--corner-spef".to_owned(), format!("{name}={}", text(spef))]);
+        }
+        let files = Files {
+            liberty: liberty.clone(),
+            verilog: verilog.to_owned(),
+            sdc: sdc.to_owned(),
+            spef: spef.clone(),
+        };
+        singles.push(json(&stdout_of(files.run("guidance", &[]))));
+        reports.push(json(&stdout_of(files.run("report", &[]))));
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let merged = json(&stdout_of(chronos(&args)));
+
+    // The least of the values stated, and the first corner that states it.
+    let least = |values: Vec<Option<f64>>| -> Option<(f64, usize)> {
+        values
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, value)| Some((value?, index)))
+            .reduce(|kept, next| if next.0 < kept.0 { next } else { kept })
+    };
+    let name = |winner: Option<(f64, usize)>| match winner {
+        Some((_, index)) => Value::from(corners[index].0),
+        None => Value::Null,
+    };
+
+    for (index, (corner, ..)) in corners.iter().enumerate() {
+        assert_eq!(merged["reports"][index]["corner"], *corner);
+        let own = GuidanceReport::from_json(&merged["reports"][index]["report"].to_string());
+        let single = GuidanceReport::from_json(&singles[index].to_string());
+        assert_eq!(own.unwrap(), single.unwrap(), "{corner}");
+    }
+
+    let nets = merged["nets"].as_array().expect("nets");
+    for single in &singles {
+        assert_eq!(single["nets"].as_array().unwrap().len(), nets.len());
+    }
+    for (index, net) in nets.iter().enumerate() {
+        for (value, corner, context) in [
+            ("worst_setup_slack_ps", "setup_corner", &[][..]),
+            ("worst_hold_slack_ps", "hold_corner", &[]),
+            (
+                "cap_slack_ff",
+                "cap_corner",
+                &["total_load_ff", "max_cap_limit_ff", "cap_limit_source"],
+            ),
+            (
+                "slew_slack_ps",
+                "slew_corner",
+                &[
+                    "worst_sink_slew_ps",
+                    "max_slew_limit_ps",
+                    "slew_limit_source",
+                ],
+            ),
+            (
+                "fanout_slack",
+                "fanout_corner",
+                &["fanout_load", "max_fanout_limit", "fanout_limit_source"],
+            ),
+        ] {
+            let at = format!("{} {value}", net["net_name"]);
+            let winner = least(
+                singles
+                    .iter()
+                    .map(|single| single["nets"][index][value].as_f64())
+                    .collect(),
+            );
+            assert_eq!(net[value].as_f64(), winner.map(|w| w.0), "{at}");
+            assert_eq!(net[corner], name(winner), "{at}");
+            for field in context {
+                let expected = winner.map_or(Value::Null, |(_, corner)| {
+                    singles[corner]["nets"][index][field].clone()
+                });
+                assert_eq!(net[*field], expected, "{at} {field}");
+            }
+        }
+        assert_eq!(net["net_name"], singles[0]["nets"][index]["net_name"]);
+        let reference = merged["summary"]["reference_slack_ps"].as_f64();
+        match net["worst_setup_slack_ps"].as_f64().zip(reference) {
+            Some((slack, reference)) => {
+                let expected = (1.0 - slack / reference).clamp(0.0, 1.0);
+                let ours = net["criticality"].as_f64().expect("a criticality");
+                assert!((ours - expected).abs() < 1e-4, "{net}");
+            }
+            None => assert!(net["criticality"].is_null(), "{net}"),
+        }
+    }
+
+    let mut expected = Vec::new();
+    for (single, (corner, ..)) in singles.iter().zip(corners) {
+        for violation in single["violations"].as_array().expect("violations") {
+            let mut violation = violation.clone();
+            violation["corner"] = Value::from(*corner);
+            expected.push(violation.to_string());
+        }
+    }
+    let violations = merged["violations"].as_array().expect("violations");
+    let mut ours: Vec<String> = violations.iter().map(Value::to_string).collect();
+    assert_eq!(
+        merged["summary"]["electrical_violation_count"],
+        expected.len()
+    );
+    ours.sort();
+    expected.sort();
+    assert_eq!(ours, expected);
+
+    for (analysis, worst, winner, total) in [
+        (
+            "max",
+            "worst_setup_slack_ps",
+            "worst_setup_corner",
+            "total_negative_setup_slack_ps",
+        ),
+        (
+            "min",
+            "worst_hold_slack_ps",
+            "worst_hold_corner",
+            "total_negative_hold_slack_ps",
+        ),
+    ] {
+        let mut endpoints = std::collections::BTreeMap::<String, f64>::new();
+        let mut per_corner = Vec::new();
+        for report in &reports {
+            let mut least_of_corner: Option<f64> = None;
+            for endpoint in report["endpoints"].as_array().expect("endpoints") {
+                if endpoint["analysis"] != analysis {
+                    continue;
+                }
+                let slack = endpoint["slack_ps"].as_f64().expect("a slack");
+                let kept = endpoints
+                    .entry(endpoint["pin"].to_string())
+                    .or_insert(slack);
+                *kept = kept.min(slack);
+                least_of_corner = Some(least_of_corner.map_or(slack, |kept| kept.min(slack)));
+            }
+            per_corner.push(least_of_corner);
+        }
+        let expected = least(per_corner);
+        assert_eq!(merged["summary"][worst].as_f64(), expected.map(|w| w.0));
+        assert_eq!(merged["summary"][winner], name(expected));
+        match merged["summary"][total].as_f64() {
+            Some(ours) => {
+                let sum: f64 = endpoints.values().filter(|&&slack| slack < 0.0).sum();
+                assert!((ours - sum).abs() < 1e-3, "{total}: {ours} {sum}");
+            }
+            None => assert!(endpoints.is_empty(), "{total}"),
+        }
+    }
+    merged
+}
+
+/// A library of an inverter and a buffer with constant delays, whose limits
+/// and fanout weights the arguments give.
+fn split_library(inv: f64, buf: f64, cap: f64, weight: f64, fanout: f64, slew: f64) -> String {
+    let cell = |name: &str, output: &str, function: &str, sense: &str, delay: f64| {
+        format!(
+            r#"
+  cell ({name}) {{
+    pin (A) {{ direction : input; capacitance : 2.0; max_transition : {slew};
+               fanout_load : {weight}; }}
+    pin ({output}) {{
+      direction : output; function : "{function}";
+      max_capacitance : {cap}; max_fanout : {fanout};
+      timing () {{
+        related_pin : "A"; timing_sense : {sense};
+        cell_rise (t) {{ values ( "{delay}, {delay}" ); }}
+        cell_fall (t) {{ values ( "{delay}, {delay}" ); }}
+        rise_transition (t) {{ values ( "30.0, 30.0" ); }}
+        fall_transition (t) {{ values ( "30.0, 30.0" ); }}
+      }}
+    }}
+  }}"#
+        )
+    };
+    format!(
+        r#"library (split) {{
+  time_unit : "1ps"; capacitive_load_unit (1, ff); voltage_unit : "1V";
+  current_unit : "1mA"; pulling_resistance_unit (1, kohm); leakage_power_unit : "1nW";
+  lu_table_template (t) {{ variable_1 : input_net_transition; index_1 ( "5.0, 50.0" ); }}
+  {}{}
+}}
+"#,
+        cell("INV", "ZN", "A'", "negative_unate", inv),
+        cell("BUF", "Z", "A", "positive_unate", buf),
+    )
+}
+
+#[test]
+fn merged_guidance_agrees_with_standalone_runs() {
+    let corners: Vec<GuidanceCorner<'_>> = {
+        let mut corners: Vec<_> = three_corners()
+            .into_iter()
+            .map(|(name, liberty, spef)| (name, liberty, Some(spef)))
+            .collect();
+        corners.sort_by_key(|corner| corner.0);
+        corners
+    };
+    let rc = fixture("rc_pipeline");
+    let merged = check_merged_guidance(&corners, &rc.verilog(), &rc.sdc());
+    assert_eq!(merged["summary"]["worst_setup_corner"], "slow");
+
+    // The inverter is slow in one corner and the buffer in the other, so the
+    // worst slacks of the endpoints come from different corners.
+    let dir = scratch("split_guidance");
+    let slow_inv = write(
+        &dir,
+        "inv.lib",
+        &split_library(60.0, 10.0, 8.0, 1.0, 4.0, 100.0),
+    );
+    let slow_buf = write(
+        &dir,
+        "buf.lib",
+        &split_library(40.0, 35.0, 9.0, 2.0, 5.0, 25.0),
+    );
+    let verilog = write(
+        &dir,
+        "split.v",
+        "module split (a, b, y, z, w);\n  input a, b;\n  output y, z, w;\n  wire n;\n  \
+         INV u1 (.A(a), .ZN(y));\n  BUF u2 (.A(b), .Z(n));\n  BUF u3 (.A(n), .Z(z));\n  \
+         BUF u4 (.A(n), .Z(w));\nendmodule\n",
+    );
+    let clock = "create_clock -name v -period 50\n\
+                 set_input_transition 10 [get_ports a]\n\
+                 set_input_transition 10 [get_ports b]\n\
+                 set_input_delay 0 -clock v [get_ports a]\n\
+                 set_input_delay 0 -clock v [get_ports b]\n\
+                 set_load -pin_load 10 [get_ports y]\n";
+    let outputs = ["y", "z", "w"].map(|port| {
+        format!(
+            "set_output_delay 5 -clock v [get_ports {port}]\n\
+             set_output_delay -min 0 -clock v [get_ports {port}]\n"
+        )
+    });
+    let sdc = write(&dir, "split.sdc", &(clock.to_owned() + &outputs.concat()));
+    let corners = [
+        ("buf", slow_buf.clone(), None),
+        ("inv", slow_inv.clone(), None),
+    ];
+    let merged = check_merged_guidance(&corners, &verilog, &sdc);
+    // -15 at y from one corner, -25 at z and at w from the other.
+    assert_eq!(merged["summary"]["total_negative_setup_slack_ps"], -65.0);
+    assert_eq!(merged["summary"]["total_negative_hold_slack_ps"], 0.0);
+    let net = |name: &str| {
+        let nets = merged["nets"].as_array().unwrap();
+        nets.iter().find(|net| net["net_name"] == name).unwrap()
+    };
+    assert_eq!(net("y")["setup_corner"], "inv");
+    assert_eq!(net("y")["hold_corner"], "buf");
+    assert_eq!(net("z")["setup_corner"], "buf");
+    assert_eq!(net("n")["fanout_corner"], "buf");
+    assert_eq!(net("n")["fanout_load"], 4.0);
+    assert!(net("a")["cap_corner"].is_null());
+    let at_y = merged["violations"].as_array().unwrap().iter();
+    let at_y = at_y.filter(|v| v["pin"] == "u1/ZN" && v["kind"] == "max_capacitance");
+    assert_eq!(at_y.count(), 2);
+
+    // Equal values throughout go to the first name.
+    let ties = [
+        ("alpha", slow_inv.clone(), None),
+        ("beta", slow_inv.clone(), None),
+    ];
+    let merged = check_merged_guidance(&ties, &verilog, &sdc);
+    assert_eq!(merged["summary"]["worst_setup_corner"], "alpha");
+    for net in merged["nets"].as_array().unwrap() {
+        for corner in ["setup_corner", "hold_corner", "cap_corner", "slew_corner"] {
+            assert_ne!(net[corner], "beta", "{net}");
+        }
+    }
+
+    // No output delay, so no endpoint is timed.
+    let untimed = clock.replace("set_load -pin_load 10 [get_ports y]", "");
+    let untimed = write(&dir, "untimed.sdc", &untimed);
+    let merged = check_merged_guidance(&corners, &verilog, &untimed);
+    for key in [
+        "worst_setup_slack_ps",
+        "worst_setup_corner",
+        "total_negative_setup_slack_ps",
+        "total_negative_hold_slack_ps",
+    ] {
+        assert!(merged["summary"][key].is_null(), "{key}");
+    }
+
+    // The detailed reports are left out unless asked for.
+    let output = corner_run("guidance", &three_corners(), &[]);
+    assert!(json(&stdout_of(output))["reports"].is_null());
 }

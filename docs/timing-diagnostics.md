@@ -13,7 +13,10 @@ let diagnostics = chronos::diagnostics::diagnostics(&netlist, &result, &Diagnost
 let json = DiagnosticsReport::new(&netlist.module, &diagnostics).to_json()?;
 ```
 
-It is one analysis of one corner. Times are ps and capacitances fF.
+It is one analysis of one corner. Times are ps and capacitances fF. For a
+view over several corners, `chronos guidance` states the limiting corner of
+each net's slacks and electrical margins: see
+[the command](../README.md#guidance-over-several-corners) and its merge rules.
 
 ## Options
 
