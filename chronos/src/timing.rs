@@ -118,8 +118,8 @@ pub fn run(command: Command, args: &[String]) -> Result<(), String> {
                     })?;
             }
             "--no-clock-reconvergence" if command == Command::Report => clock_reconvergence = false,
-            "--corner" if report => corner_args.corner(value("<name>=<liberty>")?)?,
-            "--corner-spef" if report => corner_args.spef(value("<name>=<spef>")?)?,
+            "--corner" if report => corner_args.corner(value("<name>=<liberty>")?),
+            "--corner-spef" if report => corner_args.spef(value("<name>=<spef>")?),
             "--corner-reports" if report => corner_args.reports = true,
             "--threads" if report => {
                 let text = value("a number of threads")?;

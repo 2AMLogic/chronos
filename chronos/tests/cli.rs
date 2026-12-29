@@ -698,6 +698,13 @@ fn bad_corner_options_are_errors() {
         corner_report(&corners, &["--corner", "nameless"]),
         &["<name>=<file>", "nameless"],
     );
+    // Of two malformed values, the same one is named in either order.
+    let message = |first: &str, second: &str| {
+        let output = corner_report(&corners, &["--corner", first, "--corner", second]);
+        assert_eq!(output.status.code(), Some(1));
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    assert_eq!(message("fast=", "=lib.lib"), message("=lib.lib", "fast="));
     fails(
         corner_report(&corners, &["--corner-spef", "other=x.spef"]),
         &["other", "no --corner"],
@@ -869,15 +876,24 @@ fn a_huge_slack_stays_a_number_in_the_merged_rows() {
     };
     // The single-corner form stays as it was, and refuses this value.
     fails(files.run("report", &[]), &["disagrees with its path"]);
-    for extra in [&[][..], &["--corner-reports"][..]] {
-        let output = two_corners(&cells, &cells, &fixture.verilog(), &sdc, extra);
-        let merged = json(&stdout_of(output));
-        let rows = merged["rows"].as_array().expect("rows");
-        assert!(rows.iter().all(|row| row["slack_ps"].is_f64()), "{merged}");
-        assert!(rows
-            .iter()
-            .any(|row| row["slack_ps"].as_f64() < Some(-1e304)));
-    }
+    let output = two_corners(&cells, &cells, &fixture.verilog(), &sdc, &[]);
+    let merged = json(&stdout_of(output));
+    let rows = merged["rows"].as_array().expect("rows");
+    assert!(rows.iter().all(|row| row["slack_ps"].is_f64()), "{merged}");
+    assert!(rows
+        .iter()
+        .any(|row| row["slack_ps"].as_f64() < Some(-1e304)));
+    // A full report rounds as a single-corner run does, and is refused.
+    fails(
+        two_corners(
+            &cells,
+            &cells,
+            &fixture.verilog(),
+            &sdc,
+            &["--corner-reports"],
+        ),
+        &["corner \"a\"", "not a finite number"],
+    );
 }
 
 #[test]
@@ -936,11 +952,11 @@ fn full_report_validation_names_the_failing_corner() {
          set_input_transition 10 [all_inputs]
          set_output_delay 0 -clock vclk [all_outputs]",
     );
-    // The slacks fit in the merged rows. Their sum in the full report does not.
+    // The slacks fit in the merged rows, but not in a full report.
     stdout_of(two_corners(&cells, &slow, &verilog, &sdc, &[]));
     fails(
         two_corners(&cells, &slow, &verilog, &sdc, &["--corner-reports"]),
-        &["corner \"b\"", "slack totals"],
+        &["corner \"b\"", "the endpoint", "not a finite number"],
     );
 }
 
@@ -1010,7 +1026,7 @@ fn a_clock_limit_without_a_json_number_is_refused_in_a_corner_report() {
         );
     }
 
-    // A finite limit too large to scale stays a number.
+    // Rounding overflows on this finite limit, as in a single-corner run.
     let period = "min_period : 90";
     assert!(cells.contains(period));
     let large = write(
@@ -1018,11 +1034,49 @@ fn a_clock_limit_without_a_json_number_is_refused_in_a_corner_report() {
         "large.lib",
         &cells.replace(period, "min_period : 1e305"),
     );
-    let output = two_corners(&good, &large, &verilog, &sdc, &["--corner-reports"]);
-    let merged = String::from_utf8(stdout_of(output)).unwrap();
-    let merged = chronos::cli::report::MergedReport::from_json(&merged).unwrap();
-    let limits = merged.reports[1].report.clock_limits.as_ref().unwrap();
-    assert!(limits.checks.iter().any(|row| row.required_ps == 1e305));
+    fails(
+        two_corners(&good, &large, &verilog, &sdc, &["--corner-reports"]),
+        &[
+            "corner \"b\"",
+            "limit at \"fa_b/CK\"",
+            "not a finite number",
+        ],
+    );
+}
+
+#[test]
+fn a_pin_the_library_lacks_names_the_library() {
+    let dir = scratch("corner_sdc_pin_fault");
+    let good = fixtures::cells();
+    let verilog = write(
+        &dir,
+        "partial.v",
+        "module top (a, z);\n  input a;\n  output z;\n  NAND2 u (.A(a), .ZN(z));\nendmodule\n",
+    );
+    let sdc = write(
+        &dir,
+        "partial.sdc",
+        "set_disable_timing -from B -to ZN [get_cells u]\n",
+    );
+    let cells = std::fs::read_to_string(&good).unwrap();
+    // Input `B` of `NAND2` alone is renamed, with what refers to it.
+    let start = cells.find("cell ( NAND2 )").expect("NAND2");
+    let end = start + 1 + cells[start + 1..].find("cell (").expect("a later cell");
+    let renamed = cells[start..end]
+        .replace("pin ( B )", "pin ( B2 )")
+        .replace("related_pin : \"B\"", "related_pin : \"B2\"")
+        .replace("A & B", "A & B2")
+        .replace("A B", "A B2");
+    assert!(renamed.contains("pin ( B2 )"));
+    let bad = format!("{}{renamed}{}", &cells[..start], &cells[end..]);
+    let bad = write(&dir, "renamed.lib", &bad);
+    for threads in ["1", "8"] {
+        let extra = ["--threads", threads];
+        fails(
+            two_corners(&good, &bad, &verilog, &sdc, &extra),
+            &["corner \"b\"", "renamed.lib", "partial.sdc:1:", "u/B"],
+        );
+    }
 }
 
 #[test]

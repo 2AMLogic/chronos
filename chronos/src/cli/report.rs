@@ -587,16 +587,6 @@ impl TimingReport {
     /// a report of the oracle carries, in place. The clock definitions are
     /// left as the constraints state them.
     pub fn round(&mut self) {
-        self.round_with(rounded);
-    }
-
-    /// As [`TimingReport::round`], but a finite value too large to scale
-    /// stays as it is rather than becoming infinite, which JSON cannot hold.
-    pub fn round_keeping_finite(&mut self) {
-        self.round_with(rounded_keeping_finite);
-    }
-
-    fn round_with(&mut self, rounded: fn(f64) -> f64) {
         self.time_digits = DEFAULT_TIME_DIGITS;
         for endpoint in &mut self.endpoints {
             endpoint.slack_ps = rounded(endpoint.slack_ps);

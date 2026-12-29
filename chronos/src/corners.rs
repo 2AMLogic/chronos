@@ -18,16 +18,15 @@ use chronos::netlist::{parse as parse_verilog, Netlist};
 use chronos::spef::Spef;
 use chronos::sta::{self, AnalysisOptions, Corner, CornerError, StaError};
 
-use crate::input::{
-    link_source, located, read, read_constraints, read_library, read_spef, ConstraintError,
-};
+use crate::input::{link_source, located, read, read_constraints, read_library, read_spef};
 use crate::timing::Fault;
 
 /// What the arguments say about the corners.
 #[derive(Default)]
 pub struct CornerArgs {
-    liberty: Vec<(String, PathBuf)>,
-    spef: Vec<(String, PathBuf)>,
+    /// The values of `--corner` and `--corner-spef`, as given.
+    liberty: Vec<String>,
+    spef: Vec<String>,
     /// Whether the report of each corner is written beside the merged view.
     pub reports: bool,
     pub threads: Option<NonZeroUsize>,
@@ -35,15 +34,13 @@ pub struct CornerArgs {
 
 impl CornerArgs {
     /// Takes the value of `--corner`.
-    pub fn corner(&mut self, spec: &str) -> Result<(), String> {
-        self.liberty.push(named_file("--corner", spec)?);
-        Ok(())
+    pub fn corner(&mut self, spec: &str) {
+        self.liberty.push(spec.to_owned());
     }
 
     /// Takes the value of `--corner-spef`.
-    pub fn spef(&mut self, spec: &str) -> Result<(), String> {
-        self.spef.push(named_file("--corner-spef", spec)?);
-        Ok(())
+    pub fn spef(&mut self, spec: &str) {
+        self.spef.push(spec.to_owned());
     }
 
     /// Whether any option of the multi-corner form was given.
@@ -83,21 +80,21 @@ impl CornerArgs {
     }
 }
 
-/// `<name>=<file>` as `option` takes it.
-fn named_file(option: &str, spec: &str) -> Result<(String, PathBuf), String> {
-    match spec.split_once('=') {
-        Some((name, path)) if !name.is_empty() && !path.is_empty() => {
-            Ok((name.to_owned(), path.into()))
-        }
-        _ => Err(format!("{option} takes <name>=<file>, not {spec:?}")),
-    }
-}
-
-fn by_name(option: &str, files: &[(String, PathBuf)]) -> Result<BTreeMap<String, PathBuf>, String> {
+/// The `<name>=<file>` values of `option`, by name. Of several faults, the one
+/// reported does not depend on the order of the arguments.
+fn by_name(option: &str, specs: &[String]) -> Result<BTreeMap<String, PathBuf>, String> {
+    let mut specs: Vec<&str> = specs.iter().map(String::as_str).collect();
+    specs.sort_unstable();
     let mut named = BTreeMap::new();
     let mut twice = Vec::new();
-    for (name, path) in files {
-        if named.insert(name.clone(), path.clone()).is_some() {
+    for spec in specs {
+        let Some((name, path)) = spec
+            .split_once('=')
+            .filter(|(name, path)| !name.is_empty() && !path.is_empty())
+        else {
+            return Err(format!("{option} takes <name>=<file>, not {spec:?}"));
+        };
+        if named.insert(name.to_owned(), PathBuf::from(path)).is_some() {
             twice.push(name);
         }
     }
@@ -127,14 +124,11 @@ impl CornerFiles {
         Ok((library, spef))
     }
 
-    /// A failure to read the SDC file with this corner's library, naming
-    /// the Liberty file too where the fault may be in it.
-    fn constraint_error(&self, error: ConstraintError) -> String {
-        if error.library {
-            self.error(format!("{}: {}", self.liberty.display(), error.message))
-        } else {
-            self.error(error.message)
-        }
+    /// A failure to read the SDC file with this corner's library. The names
+    /// the file looks up are those of the library, so the fault may be in
+    /// either file, and both are named.
+    fn constraint_error(&self, message: String) -> String {
+        self.error(format!("{}: {message}", self.liberty.display()))
     }
 
     /// `message` as a diagnostic of this corner.
@@ -271,10 +265,10 @@ pub fn report(
     if args.reports {
         for corner in &timing.corners {
             let mut report = TimingReport::from_sta(&netlist.module, &constraints, &corner.result);
-            report.round_keeping_finite();
+            report.round();
             report
-                .validate()
-                .and_then(|()| report.check_finite())
+                .check_finite()
+                .and_then(|()| report.validate())
                 .map_err(|error| format!("corner {:?}: {error}", corner.name))?;
             merged.reports.push(CornerReport {
                 corner: corner.name.clone(),
