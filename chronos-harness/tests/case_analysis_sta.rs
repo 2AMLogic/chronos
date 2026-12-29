@@ -191,3 +191,49 @@ fn the_cases_match_the_live_oracle() -> R<()> {
     }
     Ok(())
 }
+
+#[test]
+fn rebound_corners_report_their_own_case_conflicts() -> R<()> {
+    let cells = read("case_cells.lib")?;
+    let low = Library::from_ast(&parse_library(&cells)?)?;
+    let high = Library::from_ast(&parse_library(
+        &cells.replace("function : \"0\"", "function : \"1\""),
+    )?)?;
+    let verilog = read("tied.v")?;
+    let design = parse(&verilog)?;
+    let module = design.module("tied").ok_or("no module")?;
+    let netlist = link(module, &low)?;
+    let sdc = read("tied.override.sdc")? + "\nset_case_analysis 0 [get_pins t/Z]\n";
+    let constraints = TimingConstraints::try_from(&sdc::parse(&sdc, &netlist, &low)?)?;
+
+    let low_result = sta::analyze(&netlist, &constraints)?;
+    let high_result = sta::analyze(&link(module, &high)?, &constraints)?;
+    assert_ne!(low_result.case_conflicts, high_result.case_conflicts);
+
+    // Introduce a conflict in the second corner, then clear it in the third.
+    let corners = [
+        sta::Corner::new("low", &low),
+        sta::Corner::new("high", &high),
+        sta::Corner::new("low-again", &low),
+    ];
+    for threads in [1, 2, 8] {
+        let timing = sta::analyze_linked_corners_threaded(
+            &netlist,
+            &constraints,
+            &corners,
+            threads.try_into()?,
+        )?;
+        for (corner, single) in timing
+            .corners
+            .iter()
+            .zip([&low_result, &high_result, &low_result])
+        {
+            assert_eq!(
+                corner.result.case_conflicts, single.case_conflicts,
+                "{}",
+                corner.name
+            );
+        }
+    }
+    Ok(())
+}

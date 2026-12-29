@@ -10,8 +10,6 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
 
 use chronos::cli::report::{CornerReport, MergedReport, TimingReport};
 use chronos::graph::GraphError;
@@ -115,6 +113,18 @@ struct CornerFiles {
 }
 
 impl CornerFiles {
+    /// Read the input files specific to this corner.
+    fn read(&self) -> Result<(Library, Option<Spef>), String> {
+        let library = read_library(&self.liberty).map_err(|error| self.error(error))?;
+        let spef = self
+            .spef
+            .as_deref()
+            .map(read_spef)
+            .transpose()
+            .map_err(|error| self.error(error))?;
+        Ok((library, spef))
+    }
+
     /// `message` as a diagnostic of this corner.
     fn error(&self, message: impl std::fmt::Display) -> String {
         format!("corner {:?}: {message}", self.name)
@@ -134,36 +144,6 @@ fn same_instances(first: &Netlist<'_>, other: &Netlist<'_>) -> bool {
     first.module == other.module && cells(first).eq(cells(other))
 }
 
-/// `work` of each of `items`, in their order, on up to `threads` threads.
-fn each<T: Sync, U: Send>(items: &[T], threads: usize, work: impl Fn(&T) -> U + Sync) -> Vec<U> {
-    let threads = threads.min(items.len());
-    if threads <= 1 {
-        return items.iter().map(work).collect();
-    }
-    let next = AtomicUsize::new(0);
-    let done = Mutex::new(Vec::with_capacity(items.len()));
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                while let Some((index, item)) = {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    items.get(index).map(|item| (index, item))
-                } {
-                    let result = work(item);
-                    done.lock()
-                        .expect("no thread panics while it holds the lock")
-                        .push((index, result));
-                }
-            });
-        }
-    });
-    let mut done = done
-        .into_inner()
-        .expect("no thread panics while it holds the lock");
-    done.sort_by_key(|&(index, _)| index);
-    done.into_iter().map(|(_, result)| result).collect()
-}
-
 /// The merged report of the design at the corners of `args`, each analyzed
 /// with `options` at the slew thresholds of its library.
 pub fn report(
@@ -177,17 +157,8 @@ pub fn report(
     let threads = args.threads.unwrap_or(NonZeroUsize::MIN);
     let verilog_text = read(verilog)?;
     let source = parse_verilog(&verilog_text).map_err(located(verilog))?;
-    let read_corners = each(&files, threads.get(), |corner| {
-        let library = read_library(&corner.liberty).map_err(|error| corner.error(error))?;
-        let spef = corner
-            .spef
-            .as_deref()
-            .map(read_spef)
-            .transpose()
-            .map_err(|error| corner.error(error))?;
-        Ok::<(Library, Option<Spef>), String>((library, spef))
-    });
-    let read_corners = read_corners.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let read_corners =
+        crate::corner_workers::try_map(files.len(), threads, || |index| files[index].read())?;
     let first = &files[0];
     let library = &read_corners[0].0;
     let netlist = link_source(&source, top, library, verilog)
@@ -289,7 +260,9 @@ pub fn report(
         for corner in &timing.corners {
             let mut report = TimingReport::from_sta(&netlist.module, &constraints, &corner.result);
             report.round();
-            report.validate()?;
+            report
+                .validate()
+                .map_err(|error| format!("corner {:?}: {error}", corner.name))?;
             merged.reports.push(CornerReport {
                 corner: corner.name.clone(),
                 report,

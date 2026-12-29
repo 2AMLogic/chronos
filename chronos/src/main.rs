@@ -46,6 +46,7 @@
 //! when the three files are written and 1 otherwise, with the reason on
 //! stderr.
 
+mod corner_workers;
 mod corners;
 mod input;
 mod timing;

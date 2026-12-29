@@ -38,8 +38,6 @@ use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
 
 use crate::graph::{relink, CornerGraph, GraphError, GraphOptions, RelinkError, TopologyError};
 use crate::liberty::Library;
@@ -259,7 +257,8 @@ pub fn analyze_linked_corners(
 
 /// [`analyze_linked_corners`] with up to `threads` corners analyzed at the
 /// same time. No more threads run than there are corners, and with one the
-/// calling thread does the work and none is started.
+/// calling thread does the work and none is started. If the OS refuses more
+/// threads, the available workers finish the remaining corners.
 ///
 /// # Errors
 ///
@@ -319,55 +318,15 @@ fn analyze_bound<'lib>(
     corners: &[Corner<'lib>],
     threads: NonZeroUsize,
 ) -> Result<MultiCornerResult, CornerError> {
-    let workers = threads.get().min(corners.len());
-    let results = if workers == 1 {
+    let results = crate::corner_workers::try_map(corners.len(), threads, || {
         let mut bound = None;
-        (0..corners.len())
-            .map(|index| analyze_corner(&mut bound, &netlist, constraints, corners, index))
-            .collect::<Result<Vec<_>, _>>()?
-    } else {
-        analyze_in_parallel(&netlist, constraints, corners, workers)?
-    };
+        let netlist = &netlist;
+        move |index| analyze_corner(&mut bound, netlist, constraints, corners, index)
+    })?;
     Ok(MultiCornerResult {
         merged: MergedView::over(&results),
         corners: results,
     })
-}
-
-/// The analysis of each corner, on `workers` threads that each take the next
-/// corner not yet taken.
-fn analyze_in_parallel<'lib>(
-    netlist: &Netlist<'lib>,
-    constraints: &TimingConstraints,
-    corners: &[Corner<'lib>],
-    workers: usize,
-) -> Result<Vec<CornerResult>, CornerError> {
-    let next = AtomicUsize::new(0);
-    let done = Mutex::new(Vec::with_capacity(corners.len()));
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                let mut bound = None;
-                loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    if index >= corners.len() {
-                        break;
-                    }
-                    let result = analyze_corner(&mut bound, netlist, constraints, corners, index);
-                    done.lock()
-                        .expect("no thread panics while it holds the lock")
-                        .push((index, result));
-                }
-            });
-        }
-    });
-    let mut done = done
-        .into_inner()
-        .expect("no thread panics while it holds the lock");
-    // In the order given, so that the error is that of the first corner to
-    // fail, whichever thread finished first.
-    done.sort_by_key(|&(index, _)| index);
-    done.into_iter().map(|(_, result)| result).collect()
 }
 
 /// The analysis of `corners[index]` on the graph in `bound`, which is built

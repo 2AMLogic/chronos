@@ -863,13 +863,116 @@ fn a_huge_slack_stays_a_number_in_the_merged_rows() {
         &constraints.replace(from, "set_output_delay 1e305 "),
     );
     let cells = fixtures::cells();
+    let files = Files {
+        sdc: sdc.clone(),
+        ..Files::of(fixture)
+    };
+    let single = json(&stdout_of(files.run("report", &[])));
     for extra in [&[][..], &["--corner-reports"][..]] {
         let output = two_corners(&cells, &cells, &fixture.verilog(), &sdc, extra);
         let merged = json(&stdout_of(output));
+        if !extra.is_empty() {
+            assert_eq!(merged["reports"][0]["report"], single);
+        }
         let rows = merged["rows"].as_array().expect("rows");
         assert!(rows.iter().all(|row| row["slack_ps"].is_f64()), "{merged}");
         assert!(rows
             .iter()
             .any(|row| row["slack_ps"].as_f64() < Some(-1e304)));
     }
+}
+
+#[test]
+fn a_corner_rejects_an_unknown_related_pin_on_an_async_arc() {
+    let dir = scratch("corner_unknown_related");
+    let cells = fixtures::cells();
+    let text = std::fs::read_to_string(&cells).unwrap();
+    let valid = "timing () {\n        related_pin : \"RN\";";
+    assert!(text.contains(valid));
+    let fixture = fixture("async_reset");
+    for kind in ["clear", "preset"] {
+        let extra = format!(
+            "timing () {{ related_pin : \"RN_TYPO\"; timing_type : {kind}; }}\n      {valid}"
+        );
+        let bad = write(&dir, "invalid.lib", &text.replace(valid, &extra));
+        for threads in ["1", "8"] {
+            fails(
+                two_corners(
+                    &cells,
+                    &bad,
+                    &fixture.verilog(),
+                    &fixture.sdc(),
+                    &["--corner-reports", "--threads", threads],
+                ),
+                &["corner \"b\"", "invalid.lib", "DFFRN", "RN_TYPO"],
+            );
+        }
+    }
+}
+
+#[test]
+fn full_report_validation_names_the_failing_corner() {
+    let dir = scratch("corner_totals");
+    let cells = fixtures::cells();
+    let text = std::fs::read_to_string(&cells).unwrap();
+    let huge = "\"1e308, 1e308\", \"1e308, 1e308\"";
+    let slow = text
+        .replace("\"22.8, 38.0\", \"40.8, 56.0\"", huge)
+        .replace("\"17.1, 28.5\", \"30.6, 42.0\"", huge);
+    let slow = write(&dir, "slow.lib", &slow);
+    let verilog = write(
+        &dir,
+        "parallel.v",
+        "module top (a, x, y);
+           input a;
+           output x, y;
+           INV i1 (.A(a), .ZN(x));
+           INV i2 (.A(a), .ZN(y));
+         endmodule",
+    );
+    let sdc = write(
+        &dir,
+        "parallel.sdc",
+        "create_clock -name vclk -period 100
+         set_input_delay 0 -clock vclk [all_inputs]
+         set_input_transition 10 [all_inputs]
+         set_output_delay 0 -clock vclk [all_outputs]",
+    );
+    // The slacks fit in the merged rows. Their sum in the full report does not.
+    stdout_of(two_corners(&cells, &slow, &verilog, &sdc, &[]));
+    fails(
+        two_corners(&cells, &slow, &verilog, &sdc, &["--corner-reports"]),
+        &["corner \"b\"", "slack totals"],
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn corners_finish_when_the_os_refuses_worker_threads() {
+    let cells = fixtures::cells();
+    let fixture = fixture("inv_chain");
+    let (verilog, sdc) = (fixture.verilog(), fixture.sdc());
+    let expected = stdout_of(two_corners(
+        &cells,
+        &cells,
+        &verilog,
+        &sdc,
+        &["--corner-reports"],
+    ));
+    // Limit only the child. An unprivileged process at this limit cannot
+    // create another thread during either input reading or analysis.
+    let output = Command::new("prlimit")
+        .args(["--nproc=1:1", "--", env!("CARGO_BIN_EXE_chronos"), "report"])
+        .args(["--corner", &format!("a={}", text(&cells))])
+        .args(["--corner", &format!("b={}", text(&cells))])
+        .args(["--verilog", text(&verilog), "--sdc", text(&sdc)])
+        .args(["--threads", "2", "--corner-reports"])
+        .output();
+    if let Err(err) = &output {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            eprintln!("skipping thread limit test: prlimit is unavailable");
+            return;
+        }
+    }
+    assert_eq!(stdout_of(output.expect("prlimit runs")), expected);
 }

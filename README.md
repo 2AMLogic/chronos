@@ -138,12 +138,16 @@ report, the one a run at that corner alone writes. `--threads <n>` (default 1)
 reads and analyzes up to `n` corners at the same time; each thread holds its
 own timing graph, so memory grows with it.
 
-The output does not depend on the order of the corner arguments or on the
-thread count. Corners are taken in name order: the netlist is linked and the
-graph built from the first, and a cell that differs in pins or arcs is reported
-against it. Every library has to read the SDC file alike, so corner libraries
-in different units are refused. A bad file in a corner exits 1 and names the
-corner. A corner name cannot contain `=`.
+Each library must elaborate the same Verilog hierarchy and resolve the SDC
+constraints identically. The first corner by name supplies the reference
+graph for pin and arc comparisons. The output and the choice of error are
+independent of argument order and thread count. A bad corner file exits 1
+and names the corner. A corner name cannot contain `=`.
+
+Both report forms preserve finite slack values too large to scale during
+four-decimal rounding. For example, a max output delay of `1e305` ps on
+`inv_chain` now yields a numeric slack in the single-corner report. At
+`f51958c` the same command exited 1 during report validation.
 
 ## Why build this
 
