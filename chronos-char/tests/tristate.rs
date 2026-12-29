@@ -3,8 +3,11 @@
 
 mod common;
 
-use chronos::liberty::{parse, Library, Table, TimingSense, TimingType};
-use chronos_char::{characterize, Corner, Error, Ngspice, SetupHold, Sweep};
+use chronos::liberty::{parse, Cell, Library, Table, TimingSense, TimingType};
+use chronos::sta::Transition::{Fall, Rise};
+use chronos_char::{
+    characterize, Corner, Error, Held, Ngspice, Pull, SetupHold, Simulator, Stimulus, Sweep,
+};
 use std::process::Command;
 
 const SKELETON: &str = include_str!("data/tristate.lib");
@@ -109,10 +112,125 @@ fn tristate_tables_match_hand_written_decks() {
         assert_ne!(disable.timing_sense, Some(on));
         close(&disable.cell_rise, &format!("{prefix}dis_r"));
         close(&disable.cell_fall, &format!("{prefix}dis_f"));
-        assert!(disable.rise_transition.is_none() && disable.fall_transition.is_none());
+        for table in [&disable.rise_transition, &disable.fall_transition] {
+            assert_eq!(at(table), 0.0);
+        }
     }
     for line in ["function : \"A\";", "three_state : \"!EN\";"] {
         assert!(text.contains(line), "{line}");
+    }
+}
+
+fn skeleton_cell(name: &str) -> Cell {
+    let lib = Library::from_ast(&parse(SKELETON).unwrap()).unwrap();
+    lib.cell(name).unwrap().clone()
+}
+
+// The control edge couples a pulse past the release level picoseconds after
+// it, long before the RC-delayed switch lets go around 1 ns.
+const GLITCH: &str = "
+.model gate sw(ron=250 roff=1e15 vt=0.6 vh=0)
+.subckt EBUF A EN Y VDD VSS
+Rctrl EN control 1k
+Cctrl control VSS 100f
+Sgate A Y control VSS gate
+Cy Y VSS 100f
+Bcouple coupling VSS V=(V(A)/1.2)*V(EN)+(1-V(A)/1.2)*(1.2-V(EN))
+Cc coupling Y 30f
+.ends EBUF
+";
+
+#[test]
+fn a_recovered_excursion_is_not_a_release() {
+    if !common::ngspice::installed("tri-state") {
+        return;
+    }
+    let cell = skeleton_cell("EBUF");
+    for (high, level) in [(&["A"][..], true), (&[][..], false)] {
+        let release = Stimulus {
+            input: "EN",
+            output: "Y",
+            high,
+            high_apart: false,
+            input_edge: Fall,
+            output_edge: if level { Fall } else { Rise },
+            ramp_ps: 5.0,
+            load_ff: 1.0,
+            pull: Some(Pull {
+                to_supply: !level,
+                release: true,
+            }),
+            also_loaded: &[],
+            input_v: 0.6,
+            output_v: if level { 1.08 } else { 0.12 },
+            slew_from_v: 0.12,
+            slew_to_v: 1.08,
+        };
+        let run = |settle_ps| {
+            let ngspice = Ngspice {
+                settle_ps,
+                ..Ngspice::new(GLITCH)
+            };
+            ngspice.simulate(&cell, GRID.corner, std::slice::from_ref(&release))
+        };
+        let short = run(500.0);
+        assert!(
+            matches!(&short, Err(Error::Measurement(s)) if s.contains("not released")),
+            "{level}: {short:?}"
+        );
+        let delay = run(2500.0).unwrap()[0].delay_ps;
+        assert!(delay > 500.0, "{level}: {delay}");
+    }
+}
+
+#[test]
+fn leakage_is_not_released_capacitance() {
+    if !common::ngspice::installed("tri-state") {
+        return;
+    }
+    let cell = skeleton_cell("EBUF");
+    let source = ".subckt EBUF A EN Y VDD VSS\nC1 Y VSS 2f\nR1 Y VSS 5meg\n.ends EBUF";
+    let states = [false, true].map(|output_high| Held {
+        output: "Y",
+        high: vec![],
+        output_high,
+    });
+    for settle_ps in [500.0, 2500.0] {
+        let ngspice = Ngspice {
+            settle_ps,
+            ..Ngspice::new(source)
+        };
+        let charges = ngspice
+            .held_charge(&cell, GRID.corner, 5.0, &states)
+            .unwrap();
+        for charge in charges {
+            let cap = charge.abs() / 1.2;
+            assert!((cap - 2.0).abs() <= 0.01, "{settle_ps}: {cap} fF");
+        }
+    }
+}
+
+#[test]
+fn held_states_naming_the_wrong_pins_are_refused() {
+    let cell = skeleton_cell("EBUF");
+    let ngspice = Ngspice::new("");
+    for (output, high) in [
+        ("typo", vec![]),
+        ("A", vec![]),
+        ("Y", vec!["typo"]),
+        ("Y", vec!["Y"]),
+    ] {
+        let states = [Held {
+            output,
+            high,
+            output_high: true,
+        }];
+        for result in [
+            ngspice.held_leakage(&cell, GRID.corner, &states),
+            ngspice.held_charge(&cell, GRID.corner, 5.0, &states),
+        ] {
+            assert!(matches!(result, Err(Error::Invalid(_))), "{result:?}");
+        }
     }
 }
 

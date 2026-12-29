@@ -248,10 +248,9 @@ fn timing(out: &mut String, arc: &Timing, columns: usize) {
         ("rise_transition", Rise, true),
         ("fall_transition", Fall, true),
     ] {
-        // A released output has no transition of its own.
-        if arc.alone.is_some_and(|alone| alone != edge)
-            || (slew && arc.timing_type == "three_state_disable")
-        {
+        // A released output has no transition of its own: its measured slew
+        // is zero, and OpenSTA warns when the tables are absent.
+        if arc.alone.is_some_and(|alone| alone != edge) {
             continue;
         }
         let values: Vec<_> = arc

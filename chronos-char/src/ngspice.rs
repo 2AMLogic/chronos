@@ -173,6 +173,14 @@ impl<'a> Ngspice<'a> {
                 p.slew_from_v, p.slew_to_v
             )
             .unwrap();
+        } else {
+            // The last solver point can fall short of the stop time.
+            writeln!(
+                deck,
+                ".meas tran final FIND v({output}) AT={}p",
+                until - step
+            )
+            .unwrap();
         }
         writeln!(
             deck,
@@ -264,37 +272,69 @@ impl<'a> Ngspice<'a> {
             }
         }
         writeln!(deck, " {supply} 0 {}", cell.name).unwrap();
-        let (measure, until, step) = match ramp_ps {
-            Some(ramp_ps) => (
-                format!("charge INTEG i(V{output})"),
-                LEAD_IN_PS + ramp_ps + self.settle_ps,
-                self.step_ps.min(ramp_ps / 100.0),
-            ),
-            None => (
-                format!("leakage AVG i(V{prefix}dd)"),
-                OPERATING_POINT_PS,
-                OPERATING_POINT_PS / 10.0,
-            ),
+        let (until, step) = match ramp_ps {
+            Some(ramp_ps) => {
+                let until = LEAD_IN_PS + ramp_ps + self.settle_ps;
+                let step = self.step_ps.min(ramp_ps / 100.0);
+                // The source current at the operating point before the ramp
+                // and once settled after it is conduction, not charge.
+                writeln!(
+                    deck,
+                    ".meas tran charge INTEG i(V{output}) FROM=0 TO={until}p\n\
+                     .meas tran before FIND i(V{output}) AT={}p\n\
+                     .meas tran after FIND i(V{output}) AT={}p",
+                    LEAD_IN_PS / 2.0,
+                    until - step
+                )
+                .unwrap();
+                (until, step)
+            }
+            None => {
+                let until = OPERATING_POINT_PS;
+                writeln!(
+                    deck,
+                    ".meas tran leakage AVG i(V{prefix}dd) FROM=0 TO={until}p"
+                )
+                .unwrap();
+                (until, until / 10.0)
+            }
         };
-        writeln!(
-            deck,
-            ".meas tran {measure} FROM=0 TO={until}p\n.tran {step}p {until}p 0 {step}p"
-        )
-        .unwrap();
+        writeln!(deck, ".tran {step}p {until}p 0 {step}p").unwrap();
         deck
     }
 
-    // Run one held deck per state and read `key` from each.
+    // Run one held deck per state and `read` each log. A state naming
+    // anything but an output and inputs of the cell would leave its deck
+    // probing nothing.
     fn held(
         &self,
         cell: &Cell,
         corner: Corner,
         states: &[Held<'_>],
         ramp_ps: Option<f64>,
-        key: &str,
+        read: impl Fn(&str) -> Option<f64>,
     ) -> Result<Vec<f64>, Error> {
         identifier(&cell.name)?;
         self.check()?;
+        let is = |name: &str, direction| {
+            cell.pins
+                .iter()
+                .any(|pin| pin.name == name && pin.direction == direction)
+        };
+        for state in states {
+            if !is(state.output, Direction::Output) {
+                return Err(Error::Invalid(format!(
+                    "{}: held pin {} is not an output",
+                    cell.name, state.output
+                )));
+            }
+            if let Some(name) = state.high.iter().find(|name| !is(name, Direction::Input)) {
+                return Err(Error::Invalid(format!(
+                    "{}: high pin {name} is not an input",
+                    cell.name
+                )));
+            }
+        }
         let Some(first) = states.first() else {
             return Ok(Vec::new());
         };
@@ -304,8 +344,11 @@ impl<'a> Ngspice<'a> {
             .iter()
             .map(|state| {
                 let log = execute(self.held_body(cell, corner, state, ramp_ps, &prefix))?;
-                measurement(&log, key).ok_or_else(|| {
-                    Error::Measurement(format!("{} {state:?}: missing or invalid {key}", cell.name))
+                read(&log).ok_or_else(|| {
+                    Error::Measurement(format!(
+                        "{} {state:?}: missing or invalid measurement",
+                        cell.name
+                    ))
                 })
             })
             .collect()
@@ -1164,6 +1207,23 @@ impl Simulator for Ngspice<'_> {
                     }
                 }
                 let release = p.pull.is_some_and(|pull| pull.release);
+                // The last crossing of a run that ends with the output back
+                // on the driven side belongs to an excursion, not to the
+                // release.
+                if release {
+                    let last = read("final")?;
+                    let released = match p.output_edge {
+                        Rise => last >= p.output_v,
+                        Fall => last <= p.output_v,
+                    };
+                    if !released {
+                        return Err(Error::Measurement(format!(
+                            "{} {p:?}: the output ends at {last} V, not released; \
+                             a longer settle_ps may reach the release",
+                            cell.name
+                        )));
+                    }
+                }
                 Ok(Measurement {
                     delay_ps: read("delay")? * 1e12,
                     slew_ps: if release { 0.0 } else { read("slew")? * 1e12 },
@@ -1207,7 +1267,9 @@ impl Simulator for Ngspice<'_> {
         states: &[Held<'_>],
     ) -> Result<Vec<f64>, Error> {
         // The supply current is negative while the source delivers.
-        let amperes = self.held(cell, corner, states, None, "leakage")?;
+        let amperes = self.held(cell, corner, states, None, |log| {
+            measurement(log, "leakage")
+        })?;
         Ok(amperes.into_iter().map(|a| -a).collect())
     }
 
@@ -1218,7 +1280,15 @@ impl Simulator for Ngspice<'_> {
         ramp_ps: f64,
         states: &[Held<'_>],
     ) -> Result<Vec<f64>, Error> {
-        let coulombs = self.held(cell, corner, states, Some(ramp_ps), "charge")?;
+        // A linear ramp takes the conductive current from its value before
+        // to its value after, so each holds for half the ramp.
+        let before_s = (LEAD_IN_PS + ramp_ps / 2.0) * 1e-12;
+        let after_s = (ramp_ps / 2.0 + self.settle_ps) * 1e-12;
+        let coulombs = self.held(cell, corner, states, Some(ramp_ps), |log| {
+            let conducted =
+                measurement(log, "before")? * before_s + measurement(log, "after")? * after_s;
+            Some(measurement(log, "charge")? - conducted)
+        })?;
         Ok(coulombs.into_iter().map(|c| c * 1e15).collect())
     }
 

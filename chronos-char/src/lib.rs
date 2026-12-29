@@ -185,7 +185,8 @@ pub struct Pull {
     /// The resistor goes to the supply, and otherwise to ground.
     pub to_supply: bool,
     /// The run releases the output. Only the delay is measured, to the last
-    /// crossing of `output_v`, and `slew_ps` is zero.
+    /// crossing of `output_v`, and `slew_ps` is zero. The run must end with
+    /// the output past `output_v`.
     pub release: bool,
 }
 
@@ -548,7 +549,8 @@ pub trait Simulator {
 
     /// Ramp a released output to the rail each state names, from the other,
     /// over `ramp_ps` ps, and return the charge its source delivers in
-    /// femtocoulombs, of either sign, one per state in request order.
+    /// femtocoulombs, of either sign, one per state in request order. A
+    /// steady current the source conducts is not part of the charge.
     fn held_charge(
         &self,
         _cell: &Cell,

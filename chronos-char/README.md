@@ -203,11 +203,14 @@ output at both levels are refused.
   rail. It **has let go when it has moved 10 % of the supply away from the
   rail it drove**, toward the pull. The delay runs from the input threshold
   crossing of the control to the last crossing of that level, so a pulse
-  coupled from the control edge does not end it early. It includes the
+  coupled from the control edge does not end it early. A run that ends
+  with the output back on the driven side of that level is an error: a
+  longer `Ngspice::settle_ps` may reach the release. It includes the
   time the pull takes to move the load and the cell's own capacitance, so
   it grows with both. `cell_rise` is the release from 0, where the output
-  rises, and `cell_fall` the release from 1. No transition table is
-  written: a released output has no edge of its own.
+  rises, and `cell_fall` the release from 1. A released output has no edge
+  of its own, so `rise_transition` and `fall_transition` hold zeros;
+  OpenSTA warns when they are absent.
 - **Sense.** An arc is `positive_unate` when the rising edge of its control
   makes the event (enable or release), `negative_unate` when the falling
   edge does, and `non_unate` when the side inputs decide. Each table point
@@ -218,8 +221,11 @@ output at both levels are refused.
   `capacitance`: what a released cell adds to a shared net. The released
   output is ramped from one rail to the other, over the full ramp of the
   first input slew, and the charge of its source, integrated from time zero
-  through the ramp and settling time, is divided by the supply. The largest
-  magnitude over both edges and every releasing input state is written.
+  through the ramp and settling time, is divided by the supply. The current
+  the source conducts before the ramp and after settling is subtracted
+  first, each over its side of the ramp's midpoint, so that leakage does
+  not count as capacitance. The largest magnitude over both edges and every
+  releasing input state is written.
 - **Enabled output capacitance is not written.** Liberty has no pin
   attribute for a second, enabled-state capacitance. The driver's own
   parasitic capacitance is already part of the delay and transition tables,
