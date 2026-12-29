@@ -37,7 +37,7 @@ use lexer::{Token, TokenKind};
 pub use crate::liberty::Direction;
 use crate::liberty::ParseError;
 pub use crate::liberty::{Pos, Span};
-pub(crate) use link::bit_name;
+pub(crate) use link::{bit_name, HierarchicalPin};
 pub use link::{
     link, link_design, BitNet, CellInstance, InstancePin, LinkError, NetId, Netlist, Terminal,
 };

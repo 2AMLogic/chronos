@@ -67,8 +67,8 @@
 //! not named at all, is joined to nothing.
 //!
 //! A module that instantiates itself, directly or not, is a
-//! [`LinkError::Recursion`]. The expansion is bounded: at most 128 levels,
-//! and at most 2^22 declarations, instances and net bit references in all
+//! [`LinkError::Recursion`]. The expansion is bounded: at most 128 levels
+//! below the top and at most 2^22 declarations, instances and net bit references
 //! ([`LinkError::TooLarge`]).
 //!
 //! Nothing here panics on input. What cannot be resolved is a [`LinkError`]

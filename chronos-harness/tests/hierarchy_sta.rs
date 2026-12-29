@@ -34,7 +34,7 @@ use chronos::sta::{self, TimingConstraints};
 use chronos::{sdc, sdf, spef};
 use chronos_harness::compare::{compare, Tolerance};
 use chronos_harness::opensta::{parse_report, OpenSta, StaRun};
-use chronos_harness::report::{PathReport, TimingReport};
+use chronos_harness::report::{Analysis, PathReport, TimingReport};
 use chronos_harness::{design, fixtures};
 
 type R<T> = Result<T, Box<dyn Error>>;
@@ -193,8 +193,17 @@ fn the_cases_time_what_they_claim_to() -> R<()> {
     assert!(between("u_a/r1/Q", "u_g/r0/D"));
     // `-through u_b/d[1]`, a pin of a module instance.
     assert!(!between("u_a/r1/Q", "u_b/r1/D"));
-    // `-through u_g/r0/Q -through u_g/n[0]`, a leaf pin and an internal net.
+    // The ordered stages are a leaf pin, an internal net, and u_g/q[0],
+    // whose only load across the module boundary is the dout[0] port.
     assert!(!between("u_g/r0/Q", "dout[0]"));
+    // The independent -hold exception through u_g/q[1] leaves setup timed.
+    let analyses: Vec<_> = report
+        .paths
+        .iter()
+        .filter(|path| path.endpoint == "dout[1]")
+        .map(|path| path.analysis)
+        .collect();
+    assert_eq!(analyses, [Analysis::Max]);
     assert!(between("u_g/r1/Q", "dout[1]"));
     Ok(())
 }

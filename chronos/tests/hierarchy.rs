@@ -324,12 +324,11 @@ module stage (ck, d, q);
   DFF ff (.CK(ck), .D(d), .Q(n));
   BUF out (.A(n), .Z(q));
 endmodule
-module top (clk, din, dout, other);
-  input clk, din; output dout, other;
-  wire m;
-  stage u_sub (.ck(clk), .d(din), .q(m));
+module top (clk, din, dout, buffered, other);
+  input clk, din; output dout, buffered, other;
+  stage u_sub (.ck(clk), .d(din), .q(dout));
   INV direct (.A(din), .ZN(other));
-  BUF last (.A(m), .Z(dout));
+  BUF last (.A(dout), .Z(buffered));
 endmodule
 ";
 
@@ -345,7 +344,7 @@ fn constraints(
 const BASE: &str = "create_clock -name clk -period 100 [get_ports clk]\n\
                     set_input_delay 10 -clock clk [get_ports din]\n\
                     set_input_transition 10 [get_ports {clk din}]\n\
-                    set_output_delay 1 -clock clk [get_ports {dout other}]\n";
+                    set_output_delay 1 -clock clk [get_ports {dout buffered other}]\n";
 
 #[test]
 fn sdc_names_cells_pins_nets_and_boundary_pins() {
@@ -358,6 +357,7 @@ fn sdc_names_cells_pins_nets_and_boundary_pins() {
         "set_false_path -through [get_nets u_sub/n]",
         "set_load 3 [get_nets u_sub/n]",
         "set_false_path -through [get_pins u_sub/d]",
+        "set_false_path -through [get_pins u_sub/q]",
         "create_generated_clock -name g -source [get_pins u_sub/ck] -divide_by 2 [get_pins u_sub/q]",
     ] {
         assert!(read(good).is_ok(), "{good}: {:?}", read(good).err());
@@ -370,11 +370,56 @@ fn sdc_names_cells_pins_nets_and_boundary_pins() {
             "create_generated_clock -name g -source [get_ports clk] -divide_by 2 [get_pins u_sub/d]",
             "driver's side",
         ),
+        (
+            "create_generated_clock -name g -divide_by 2 -source [get_pins u_sub/ck] [get_pins u_sub/d]",
+            "driver's side",
+        ),
+        // Distinct source names still count as two, even on the same wire.
+        (
+            "create_generated_clock -name g -divide_by 2 -source [get_pins {u_sub/q u_sub/out/Z}] [get_pins u_sub/ff/Q]",
+            "several pins",
+        ),
+        ("set_disable_timing [get_cells u_sub]", "module instance"),
         ("set_false_path -through [get_pins u_sub/nope]", "nope"),
     ] {
         let error = read(bad).expect_err(bad);
         assert!(error.contains(needle), "{bad}: {error}");
     }
+}
+
+#[test]
+fn a_boundary_through_stage_matches_port_and_cell_loads() {
+    let library = library();
+    let netlist = linked(DIVIDED, None, &library);
+    for (extra, outputs_timed) in [
+        ("", true),
+        ("set_false_path -through [get_pins u_sub/q]", false),
+    ] {
+        let timing = constraints(&netlist, &library, &format!("{BASE}{extra}")).unwrap();
+        let result = sta::analyze(&netlist, &timing).unwrap();
+        assert!(result.unmatched.is_empty());
+        for analysis in [sta::Analysis::Min, sta::Analysis::Max] {
+            let timed = |end| {
+                result
+                    .paths
+                    .iter()
+                    .any(|p| p.endpoint == end && p.analysis == analysis)
+            };
+            assert_eq!(timed("dout"), outputs_timed);
+            assert_eq!(timed("buffered"), outputs_timed);
+            assert!(timed("other"));
+        }
+    }
+
+    let extra = "set_false_path -through [get_pins u_sub/q] -to [get_ports other]";
+    let timing = constraints(&netlist, &library, &format!("{BASE}{extra}")).unwrap();
+    let result = sta::analyze(&netlist, &timing).unwrap();
+    assert_eq!(result.unmatched.len(), 1);
+    let command = &result.unmatched[0].command;
+    assert!(
+        command.contains("[get_ports dout]") && command.contains("[get_pins last/A]"),
+        "{command}"
+    );
 }
 
 #[test]

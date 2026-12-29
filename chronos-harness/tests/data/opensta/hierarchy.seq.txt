@@ -257,52 +257,6 @@ Fanout       Cap      Slew     Delay      Time   Description
                                        -3.7200   slack (VIOLATED)
 
 
-Startpoint: u_g/r1 (rising edge-triggered flip-flop clocked by gclk)
-Endpoint: dout[1] (output port clocked by gclk)
-Path Group: gclk
-Path Type: min
-
-Fanout       Cap      Slew     Delay      Time   Description
--------------------------------------------------------------------------------------
-                              0.0000    0.0000   clock gclk (rise edge)
-                              0.0000    0.0000   clock source latency
-     3    4.5000   20.0000    0.0000    0.0000 ^ clka (in)
-                                                 clka (net)
-                   20.0000    0.0000    0.0000 ^ u_div/r/CK (DFF)
-     2    4.0000   16.0000   33.4000   33.4000 ^ u_div/r/Q (DFF)
-                                                 u_div/q (net)
-                   16.0000    0.0000   33.4000 ^ u_div/out/A (BUF)
-     2    6.0000   16.2000   22.4000   55.8000 ^ u_div/out/Z (BUF)
-                                                 gck (net)
-                   16.2000    0.0000   55.8000 ^ u_g/r1/CK (DFF)
-     1    2.0000   14.2400   28.0600   83.8600 v u_g/r1/Q (DFF)
-                                                 u_g/n[1] (net)
-                   14.2400    0.0000   83.8600 v u_g/u1/A (BUF)
-     1    5.0000   15.3480   21.2720  105.1320 v u_g/u1/Z (BUF)
-                                                 dout[1] (net)
-                   15.3480    0.0000  105.1320 v dout[1] (out)
-                                      105.1320   data arrival time
-
-                              0.0000    0.0000   clock gclk (rise edge)
-                              0.0000    0.0000   clock source latency
-     3    4.5000   20.0000    0.0000    0.0000 ^ clka (in)
-                                                 clka (net)
-                   20.0000    0.0000    0.0000 ^ u_div/r/CK (DFF)
-     2    4.0000   16.0000   33.4000   33.4000 ^ u_div/r/Q (DFF)
-                                                 u_div/q (net)
-                   16.0000    0.0000   33.4000 ^ u_div/out/A (BUF)
-     2    6.0000   16.2000   22.4000   55.8000 ^ u_div/out/Z (BUF)
-                                                 gck (net)
-                              0.0000   55.8000   clock reconvergence pessimism
-                             -8.0000   47.8000   output external delay
-                                       47.8000   data required time
--------------------------------------------------------------------------------------
-                                       47.8000   data required time
-                                     -105.1320   data arrival time
--------------------------------------------------------------------------------------
-                                       57.3320   slack (MET)
-
-
 Startpoint: u_div/r (rising edge-triggered flip-flop clocked by clka)
 Endpoint: u_div/r (rising edge-triggered flip-flop clocked by clka)
 Path Group: clka
