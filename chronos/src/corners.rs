@@ -158,10 +158,15 @@ fn same_instances(first: &Netlist<'_>, other: &Netlist<'_>) -> bool {
 /// The design analyzed at every corner, in the order of the corner names.
 struct Analyzed<'a, 'lib> {
     constraints: &'a TimingConstraints,
-    /// The netlist linked against the library of each corner.
+    /// The first corner's netlist, plus each other corner's for guidance.
     netlists: &'a [Netlist<'lib>],
     libraries: &'a [(Library, Option<Spef>)],
     timing: MultiCornerResult,
+}
+
+enum CornerDocument {
+    Report,
+    Guidance,
 }
 
 /// Reads the files of the corners of `args`, analyzes each with `options` at
@@ -172,7 +177,7 @@ fn with_corners(
     sdc: &Path,
     top: Option<&str>,
     options: &AnalysisOptions,
-    document: impl FnOnce(Analyzed<'_, '_>) -> Result<String, String>,
+    document: CornerDocument,
 ) -> Result<String, String> {
     let files = args.files()?;
     let threads = args.threads.unwrap_or(NonZeroUsize::MIN);
@@ -191,12 +196,12 @@ fn with_corners(
     let text = read(sdc)?;
     let constraints = read_constraints(&text, &netlist, library, sdc)
         .map_err(|error| first.constraint_error(error))?;
-    let mut others = Vec::with_capacity(files.len() - 1);
+    let mut netlists = vec![netlist];
     for (corner, (library, _)) in files.iter().zip(&read_corners).skip(1) {
         let liberty = corner.liberty.display();
         let linked = link_source(&source, top, library, verilog)
             .map_err(|error| corner.error(format!("{liberty}: {error}")))?;
-        if !same_instances(&netlist, &linked) {
+        if !same_instances(&netlists[0], &linked) {
             return Err(corner.error(format!(
                 "{liberty}: {} elaborates to other instances than with the library of \
                  corner {:?} (a name is a cell of one library and a module in the other)",
@@ -214,7 +219,9 @@ fn with_corners(
                 first.name
             )));
         }
-        others.push(linked);
+        if matches!(document, CornerDocument::Guidance) {
+            netlists.push(linked);
+        }
     }
 
     let corners: Vec<Corner<'_>> = files
@@ -230,7 +237,8 @@ fn with_corners(
             corner
         })
         .collect();
-    let timing = sta::analyze_linked_corners_threaded(&netlist, &constraints, &corners, threads)
+    let netlist = &netlists[0];
+    let timing = sta::analyze_linked_corners_threaded(netlist, &constraints, &corners, threads)
         .map_err(|error| {
             let name = match &error {
                 CornerError::Link { corner, .. }
@@ -256,7 +264,7 @@ fn with_corners(
                         liberty: &corner.liberty,
                         spef: corner.spef.as_deref(),
                         sdc,
-                        netlist: &netlist,
+                        netlist,
                         library: &read_corners[index].0,
                         constraints: &constraints,
                     };
@@ -269,14 +277,16 @@ fn with_corners(
                 _ => corner.error(error),
             }
         })?;
-    let mut netlists = vec![netlist];
-    netlists.append(&mut others);
-    document(Analyzed {
+    let analyzed = Analyzed {
         constraints: &constraints,
         netlists: &netlists,
         libraries: &read_corners,
         timing,
-    })
+    };
+    match document {
+        CornerDocument::Report => merged_report(args.reports, &analyzed),
+        CornerDocument::Guidance => merged_guidance(args.reports, &analyzed),
+    }
 }
 
 /// The merged report of the design at the corners of `args`.
@@ -287,9 +297,7 @@ pub fn report(
     top: Option<&str>,
     options: &AnalysisOptions,
 ) -> Result<String, String> {
-    with_corners(&args, verilog, sdc, top, options, |analyzed| {
-        merged_report(args.reports, &analyzed)
-    })
+    with_corners(&args, verilog, sdc, top, options, CornerDocument::Report)
 }
 
 fn merged_report(reports: bool, analyzed: &Analyzed<'_, '_>) -> Result<String, String> {
@@ -337,9 +345,7 @@ pub fn guidance(
     top: Option<&str>,
     options: &AnalysisOptions,
 ) -> Result<String, String> {
-    with_corners(&args, verilog, sdc, top, options, |analyzed| {
-        merged_guidance(args.reports, &analyzed)
-    })
+    with_corners(&args, verilog, sdc, top, options, CornerDocument::Guidance)
 }
 
 fn merged_guidance(reports: bool, analyzed: &Analyzed<'_, '_>) -> Result<String, String> {
@@ -369,12 +375,14 @@ fn merged_guidance(reports: bool, analyzed: &Analyzed<'_, '_>) -> Result<String,
     let design = &analyzed.netlists[0].module;
     let mut merged =
         MergedGuidanceReport::merge(design, &mut corners, options.criticality_exponent);
-    merged.check_finite()?;
     merged.round();
+    merged.check_finite()?;
     if reports {
         for corner in &corners {
             let mut report = GuidanceReport::from_guidance(design, &corner.guidance);
-            report.round();
+            report
+                .round_checked()
+                .map_err(|error| format!("corner {:?}: {error}", corner.name))?;
             merged.reports.push(CornerGuidanceReport {
                 corner: corner.name.to_owned(),
                 report,

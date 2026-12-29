@@ -173,45 +173,74 @@ impl GuidanceReport {
     /// Rounds every time, capacitance and drive resistance to the nearest
     /// 0.0001, as a timing report prints them, in place.
     pub fn round(&mut self) {
-        let s = &mut self.summary;
-        for value in [
-            &mut s.worst_setup_slack_ps,
-            &mut s.total_negative_setup_slack_ps,
-            &mut s.worst_hold_slack_ps,
-            &mut s.total_negative_hold_slack_ps,
-            &mut s.reference_slack_ps,
-        ]
-        .into_iter()
-        .flatten()
-        {
+        self.round_values(|_, _| {});
+    }
+
+    /// Rounds the report and rejects any number that JSON would write as
+    /// `null`, including a finite input that overflows during rounding.
+    pub fn round_checked(&mut self) -> Result<(), String> {
+        let mut invalid_field = None;
+        self.round_values(|field, value| {
+            if !value.is_finite() {
+                invalid_field.get_or_insert(field);
+            }
+        });
+        match invalid_field {
+            Some(field) => Err(format!(
+                "field {field:?} is not a finite number after rounding"
+            )),
+            None => Ok(()),
+        }
+    }
+
+    fn round_values(&mut self, mut check: impl FnMut(&'static str, f64)) {
+        let mut round = |field, value: &mut f64| {
             *value = rounded(*value);
+            check(field, *value);
+        };
+        let s = &mut self.summary;
+        for (field, value) in [
+            ("worst_setup_slack_ps", s.worst_setup_slack_ps.as_mut()),
+            (
+                "total_negative_setup_slack_ps",
+                s.total_negative_setup_slack_ps.as_mut(),
+            ),
+            ("worst_hold_slack_ps", s.worst_hold_slack_ps.as_mut()),
+            (
+                "total_negative_hold_slack_ps",
+                s.total_negative_hold_slack_ps.as_mut(),
+            ),
+            ("reference_slack_ps", s.reference_slack_ps.as_mut()),
+        ] {
+            if let Some(value) = value {
+                round(field, value);
+            }
         }
         for net in &mut self.nets {
-            net.total_load_ff = rounded(net.total_load_ff);
-            for value in [
-                &mut net.fanout_load,
-                &mut net.max_fanout_limit,
-                &mut net.fanout_slack,
-                &mut net.driver_slew_limit_ps,
-                &mut net.max_cap_limit_ff,
-                &mut net.cap_slack_ff,
-                &mut net.worst_sink_slew_ps,
-                &mut net.max_slew_limit_ps,
-                &mut net.slew_slack_ps,
-                &mut net.worst_setup_slack_ps,
-                &mut net.worst_hold_slack_ps,
-                &mut net.criticality,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                *value = rounded(*value);
+            round("total_load_ff", &mut net.total_load_ff);
+            for (field, value) in [
+                ("fanout_load", net.fanout_load.as_mut()),
+                ("max_fanout_limit", net.max_fanout_limit.as_mut()),
+                ("fanout_slack", net.fanout_slack.as_mut()),
+                ("driver_slew_limit_ps", net.driver_slew_limit_ps.as_mut()),
+                ("max_cap_limit_ff", net.max_cap_limit_ff.as_mut()),
+                ("cap_slack_ff", net.cap_slack_ff.as_mut()),
+                ("worst_sink_slew_ps", net.worst_sink_slew_ps.as_mut()),
+                ("max_slew_limit_ps", net.max_slew_limit_ps.as_mut()),
+                ("slew_slack_ps", net.slew_slack_ps.as_mut()),
+                ("worst_setup_slack_ps", net.worst_setup_slack_ps.as_mut()),
+                ("worst_hold_slack_ps", net.worst_hold_slack_ps.as_mut()),
+                ("criticality", net.criticality.as_mut()),
+            ] {
+                if let Some(value) = value {
+                    round(field, value);
+                }
             }
         }
         for violation in &mut self.violations {
-            violation.limit = rounded(violation.limit);
-            violation.value = rounded(violation.value);
-            violation.slack = rounded(violation.slack);
+            round("limit", &mut violation.limit);
+            round("value", &mut violation.value);
+            round("slack", &mut violation.slack);
         }
         for drive in self
             .cell_groups
@@ -220,7 +249,7 @@ impl GuidanceReport {
             .chain(&mut self.buffer_cells)
             .filter_map(|cell| cell.drive_ps_per_ff.as_mut())
         {
-            *drive = rounded(*drive);
+            round("drive_ps_per_ff", drive);
         }
     }
 

@@ -1178,6 +1178,48 @@ fn a_library_fault_found_while_reading_the_constraints_names_the_library() {
 }
 
 #[test]
+fn corner_guidance_refuses_numbers_that_overflow_during_rounding() {
+    use chronos::cli::merged_guidance::MergedGuidanceReport;
+
+    let mut files = Files::of(fixture("inv_chain"));
+    let cells = std::fs::read_to_string(&files.liberty).expect("the cells");
+    let (header, body) = cells.split_once('{').expect("the library group");
+    let large = write(
+        &scratch("corner_huge_fanout"),
+        "large.lib",
+        &format!("{header}{{\n  default_fanout_load : 1e305;\n  default_max_fanout : 1;{body}"),
+    );
+    let a = format!("a={}", text(&files.liberty));
+    let b = format!("b={}", text(&large));
+    let args = [
+        "guidance",
+        "--verilog",
+        text(&files.verilog),
+        "--sdc",
+        text(&files.sdc),
+        "--corner",
+        &a,
+        "--corner",
+        &b,
+    ];
+    let output = stdout_of(chronos(&args));
+    let merged = MergedGuidanceReport::from_json(std::str::from_utf8(&output).unwrap()).unwrap();
+    assert!(merged.violations.iter().any(|row| {
+        row.corner == "b" && row.pin == "u1/ZN" && row.value == 1e305 && row.slack == -1e305
+    }));
+
+    fails(
+        chronos(&[args.as_slice(), &["--corner-reports"]].concat()),
+        &["corner \"b\"", "fanout_load", "not a finite number"],
+    );
+    files.liberty = large;
+    fails(
+        files.run("guidance", &[]),
+        &["fanout_load", "not a finite number"],
+    );
+}
+
+#[test]
 fn guidance_defaults_match_the_committed_documents_byte_for_byte() {
     for fixture in fixtures::ALL {
         let golden = fixture.verilog().with_file_name("golden.guidance.json");

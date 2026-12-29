@@ -334,7 +334,7 @@ fn document(
             )
             .map_err(|error| error.to_string())?;
             let mut report = GuidanceReport::from_guidance(&netlist.module, &guidance);
-            report.round();
+            report.round_checked()?;
             json(report.to_json())
         }
         Command::Sdf => sdf::write(netlist, &result.annotations).map_err(|error| error.to_string()),
