@@ -313,7 +313,7 @@ drivers and sinks. Clock-scoped and edge-specific SDC rules are unsupported.
 
 | Net fields | Meaning |
 |---|---|
-| `fanout_load`, `max_fanout_limit`, `fanout_slack` | Sum of the Liberty fanout loads on the wire, driver limit, and limit less load. Each load pin contributes its explicit weight, then the library default if present, otherwise zero. An output port contributes zero. `sink_count` counts terminals. |
+| `fanout_load`, `max_fanout_limit`, `fanout_slack` | Sum of the Liberty fanout loads on the wire, driver limit, and limit less load. Each load pin contributes its explicit weight, then the library default if present, otherwise zero. An output port contributes zero. A sum within summation roundoff of the limit (one part in 10^9) is stated as the limit. `sink_count` counts terminals. Case analysis does not remove a load or fanout check. |
 | `driver_slew_limit_ps`, `max_slew_limit_ps` | Transition limit at the driver and smallest transition limit among the sinks. `slew_slack_ps` is the minimum slack computed at an individual sink. |
 | `cap_limit_source`, `fanout_limit_source`, `driver_slew_limit_source`, `slew_limit_source` | Source of the corresponding limit. Equal limits use the first source in the order `sdc_port`, `sdc_design`, `liberty_pin`, `liberty_default`. A missing limit has a null source. |
 

@@ -263,6 +263,11 @@ pub fn guidance(
                 pin.fanout_load.or(library.default_fanout_load)
             })
             .sum::<f64>();
+        // Summing fractional loads rounds: 0.1 + 0.2 is not above 0.3.
+        let fanout_load = match fanout_limit {
+            Some(limit) if at_limit(fanout_load, limit.value) => limit.value,
+            _ => fanout_load,
+        };
         if let Some(driver) = bit.driver {
             for (kind, limit, value) in [
                 (Limit::MaxCapacitance, cap, load.cap_ff),
@@ -420,7 +425,8 @@ pub enum LimitSource {
     SdcDesign,
     /// An explicit Liberty pin attribute.
     LibertyPin,
-    /// A Liberty library default for an output.
+    /// A Liberty library default for an output, or for the fanout of a
+    /// bidirectional driver.
     LibertyDefault,
 }
 
@@ -432,8 +438,9 @@ struct Bound {
 
 impl Bound {
     fn compare(&self, other: &Self) -> std::cmp::Ordering {
-        self.value
-            .total_cmp(&other.value)
+        // Adding zero turns -0 into 0, so that the two tie on their source.
+        (self.value + 0.0)
+            .total_cmp(&(other.value + 0.0))
             .then(self.source.cmp(&other.source))
     }
 
@@ -454,6 +461,11 @@ impl Bound {
     }
 }
 
+/// Whether `sum` differs from `limit` by no more than summation roundoff.
+fn at_limit(sum: f64, limit: f64) -> bool {
+    (sum - limit).abs() <= 1e-9 * limit.abs().max(1.0)
+}
+
 fn effective_limit(
     kind: Limit,
     terminal: Terminal,
@@ -465,7 +477,14 @@ fn effective_limit(
         let (explicit, effective) = match kind {
             Limit::MaxCapacitance => (pin.max_capacitance, library.max_capacitance(pin)),
             Limit::MaxTransition => (pin.max_transition, library.max_transition(pin)),
-            Limit::MaxFanout => (pin.max_fanout, library.max_fanout(pin)),
+            // Only a driver is asked for this limit, so a bidirectional
+            // pin here drives its net and takes the output default.
+            Limit::MaxFanout => (
+                pin.max_fanout,
+                library.max_fanout(pin).or(library
+                    .default_max_fanout
+                    .filter(|_| pin.direction == Direction::Inout)),
+            ),
         };
         effective.map(|value| Bound {
             value,

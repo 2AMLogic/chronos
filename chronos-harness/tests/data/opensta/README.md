@@ -424,6 +424,22 @@ also omits that port's slew and capacitance checks under `tight`. Chronos
 retains the Liberty default capacitance limit on `ff1/Q` under `loose`
 and `ports`, as it does without the SDC limits.
 
+`case.txt` is the table for `case.sdc`, which sets `in1` to a constant.
+chronos checks the capacitance and fanout of a driver whatever case
+analysis says, as it did for Liberty capacitance limits before; OpenSTA
+skips a constant driver. So chronos alone reports both at `in1`, `u1/ZN`
+and `u2/ZN`. chronos checks a transition only where it times one, so
+OpenSTA alone reports one at the constant `u1/A`.
+
+`inout.txt` is the table for the base SDC with `drive_limits.lib` edited:
+`INV1/ZN` is `inout` with no `max_fanout`, and `default_max_fanout` is 1.
+chronos applies the default fanout limit to a bidirectional driver. It
+applies the default transition limit to outputs alone, so OpenSTA alone
+reports the transition of `u1/ZN`.
+
+The `guidance` tests make both edits, and the fractional fanout ones, in
+memory, and run the oracle on the edited files whenever it is installed.
+
 ## Captured SDF files
 
 `<fixture>.sdf` is the file OpenSTA 3.1.0 writes with its `write_sdf` for
