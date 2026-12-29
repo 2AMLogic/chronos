@@ -88,11 +88,12 @@ cargo run -q -p chronos-char --example characterize --   chronos-char/tests/data
 ```
 
 One `LATH` with a 2 ns clock at 8 ps slew and a 2 fF load on `Q` is
-linked, and `report_power` is called five times: with `D` held low and
+linked, and `report_power` is called six times: with `D` held low and
 `Q` at zero activity, with `D` making one transition per cycle and `Q`
 still at zero, with `Q` making one transition per cycle, with both making
 one, and as the third on a copy of the library whose `Q` energies related
-to `D` are multiplied by 100. The live test
+to `D` are multiplied by 100, and as the second on a copy whose `D` pin
+rise tables are multiplied by 1000. The live test
 `mos_latch_power_reads_back_and_a_cycle_matches_an_independent_deck`
 repeats this whenever `OPENSTA_BIN` names a `sta` executable, and skips
 with a message otherwise:
@@ -107,19 +108,23 @@ read without complaint.
 
 ## What the latch reports showed
 
-- A holding cycle reads 6.57023793e-06 W: the mean of the two stored
+- A holding cycle reads 6.57023520e-06 W: the mean of the two stored
   bits' enable groups, each the sum of its opening and its closing edge
   over the 2 ns period (the live test's tables give 7.35260453e-06 and
   5.78766013e-06 W, whose mean is within 0.002 % of the reading). The bit is unknown to the program, so it weighs both
   groups equally, as it does a flip-flop's.
-- With `Q` at zero activity, a `D` making one transition per cycle changes
-  nothing: the same 6.57023793e-06 W.
-- A `Q` making one transition per cycle reads 1.34613692e-05 W. That is
+- With `Q` at zero activity, a `D` making one transition per cycle reads
+  6.57020928e-06 W: the `D` pin's groups are read, and a rise and a fall on
+  `D` of the closed latch nearly return each other's energy. With those
+  groups' rise tables multiplied by 1000 it reads -1.37414681e-04 W.
+- A `Q` making one transition per cycle reads 1.34613665e-05 W. That is
   within 0.1 % of the holding mean plus one `Q` edge per cycle from the
   enable-related group of `Q`, 1.34717364e-05 W, but the program does not
   use that group alone: giving `D` one transition per cycle as well reads
-  1.33985450e-05 W, and multiplying `Q`'s energies related to `D` by 100
-  reads 4.49608815e-05 W. So a switching `Q` draws on both of its groups,
+  1.33985159e-05 W, and multiplying `Q`'s energies related to `D` by 100
+  reads 4.49608779e-05 W. So a switching `Q` draws on both of its groups,
   in a proportion that depends on the activity of `D`. The two groups'
   mean energies are close here, which is why the enable-only estimate
   agrees. These runs do not establish the weighting rule.
+- The libraries of the latches with a reset pin, `LATHR` and `LATLRP`, are
+  read and reported without a warning.

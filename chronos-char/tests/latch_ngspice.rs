@@ -21,7 +21,7 @@ use chronos::liberty::{
 use chronos::sta::Transition::{self, Fall, Rise};
 use chronos_char::{
     characterize_with_report, Assertion, Capture, Check, Corner, Error, Limits, Measurement,
-    Ngspice, Outcome, Rest, SetupHold, Simulator, Stimulus, Sweep,
+    Ngspice, Outcome, Rest, SetupHold, Simulator, Stimulus, Sweep, Toggle, Toggled,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -1335,6 +1335,15 @@ impl Simulator for PowerRecorded<'_> {
         Ok(amperes)
     }
 
+    fn toggle(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        toggles: &[Toggle<'_>],
+    ) -> Result<Vec<Toggled>, Error> {
+        self.backend.toggle(cell, corner, toggles)
+    }
+
     fn capture(
         &self,
         cell: &Cell,
@@ -2045,32 +2054,50 @@ fn check_readme_latch_energies(lib: &Library) {
     }
 }
 
-/// The library with LATH's internal energies related to the data, the first
-/// such group in the file, multiplied by `factor`.
-fn scale_lath_data_group(text: &str, factor: f64) -> String {
-    let group = "internal_power () {\n        related_pin : \"D\";";
-    let start = text.find(group).expect("a data-related group");
-    let end = start
-        + text[start..]
-            .find("\n      }\n")
-            .expect("the group's close");
-    // Every other piece between quotes is a row of values.
-    let scaled: Vec<String> = text[start..end]
-        .split('"')
-        .enumerate()
-        .map(|(i, piece)| {
-            if i < 3 || i % 2 == 0 {
-                // The related pin's name, or text outside quotes.
-                return piece.to_string();
-            }
-            piece
-                .split(", ")
-                .map(|v| format!("{:e}", v.parse::<f64>().expect("a value") * factor))
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .collect();
-    format!("{}{}{}", &text[..start], scaled.join("\""), &text[end..])
+/// The library with one table of LATH's internal energies related to the
+/// data on `pin`, in every such group, multiplied by `factor`.
+fn scale_lath_data_tables(text: &str, pin: &str, table: &str, factor: f64) -> String {
+    // LATH is the first cell of the skeleton, so its pin is the first so named.
+    let from = text.find(&format!("pin ({pin}) {{")).expect("the pin");
+    let to = text[from + 1..]
+        .find("\n    pin (")
+        .map_or(text.len(), |i| from + 1 + i);
+    let mut groups = text[from..to].split("internal_power () {");
+    let mut scaled = groups.next().expect("the pin's head").to_string();
+    let mut changed = 0;
+    for group in groups {
+        scaled += "internal_power () {";
+        let header = format!("{table} (power_slew_load) {{");
+        let Some(start) = group
+            .find(&header)
+            .filter(|_| group.trim_start().starts_with("related_pin : \"D\";"))
+        else {
+            scaled += group;
+            continue;
+        };
+        let end = start + group[start..].find('}').expect("the table's close");
+        scaled += &group[..start];
+        // Every other piece between quotes is a row of values.
+        let rows: Vec<String> = group[start..end]
+            .split('"')
+            .enumerate()
+            .map(|(i, piece)| {
+                if i % 2 == 0 {
+                    return piece.to_string();
+                }
+                piece
+                    .split(", ")
+                    .map(|v| format!("{:e}", v.parse::<f64>().expect("a value") * factor))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .collect();
+        scaled += &rows.join("\"");
+        scaled += &group[end..];
+        changed += 1;
+    }
+    assert!(changed > 0, "no {table} related to D on {pin}");
+    format!("{}{scaled}{}", &text[..from], &text[to..])
 }
 
 /// OpenSTA 3.1.0 reads the library and reports the power of a LATH whose
@@ -2154,12 +2181,19 @@ fn check_opensta_latch_power(text: &str, lib: &Library) {
         &liberty,
         "set_case_analysis 0 [get_ports d]\nset_power_activity -pins [get_pins u1/Q] -activity 0 -duty 0",
     );
-    // A data that toggles every cycle changes nothing while the output is
-    // held at zero activity.
-    let (data_toggling, _) = report_power(
-        &liberty,
-        "set_power_activity -pins [get_pins u1/D] -activity 1 -duty 0.5\nset_power_activity -pins [get_pins u1/Q] -activity 0 -duty 0",
-    );
+    // A data that toggles every cycle draws on the data pin's own groups
+    // while the output is held at zero activity. A rise and a fall of the
+    // closed latch nearly return each other's energy, so the report barely
+    // moves; scaling the rise tables alone shows that they are read.
+    let data_activity = "set_power_activity -pins [get_pins u1/D] -activity 1 -duty 0.5\nset_power_activity -pins [get_pins u1/Q] -activity 0 -duty 0";
+    let (data_toggling, _) = report_power(&liberty, data_activity);
+    let pin_scaled = dir.join("pin_scaled.lib");
+    std::fs::write(
+        &pin_scaled,
+        scale_lath_data_tables(text, "D", "rise_power", 1000.0),
+    )
+    .unwrap();
+    let (data_pin_scaled, _) = report_power(&pin_scaled, data_activity);
     let q_toggles = "set_power_activity -pins [get_pins u1/Q] -activity 1 -duty 0.5";
     let (toggling, _) = report_power(&liberty, q_toggles);
     // With Q switching, tell its two groups apart: give the data's activity,
@@ -2169,7 +2203,9 @@ fn check_opensta_latch_power(text: &str, lib: &Library) {
         &format!("set_power_activity -pins [get_pins u1/D] -activity 1 -duty 0.5\n{q_toggles}"),
     );
     let scaled = dir.join("scaled.lib");
-    std::fs::write(&scaled, scale_lath_data_group(text, 100.0)).unwrap();
+    let both = scale_lath_data_tables(text, "Q", "rise_power", 100.0);
+    let both = scale_lath_data_tables(&both, "Q", "fall_power", 100.0);
+    std::fs::write(&scaled, both).unwrap();
     let (data_scaled, _) = report_power(&scaled, q_toggles);
     eprintln!(
         "OpenSTA toggling LATH: {toggling:.8e} W; with D activity {both_toggling:.8e} W; \
@@ -2199,7 +2235,26 @@ fn check_opensta_latch_power(text: &str, lib: &Library) {
     );
     assert!(
         ((data_toggling - held) / held).abs() <= 0.001,
-        "a toggling data alone changes the report: {data_toggling} vs {held} W"
+        "a toggling data alone moves the report: {data_toggling} vs {held} W"
+    );
+    eprintln!(
+        "OpenSTA held LATH with D activity {data_toggling:.8e} W; \
+         with D's rise tables times 1000 {data_pin_scaled:.8e} W"
+    );
+    // One data transition per cycle, rise and fall in turn, in each of the
+    // two states of the closed latch that a condition names.
+    let pin_edges = ["!E&!IQ", "!E&IQ"].map(|when| {
+        let g = group(lib, "LATH", "D", "D", Some(when));
+        (1000.0 * energy(&g.rise_power, 8.0, 2.0) + energy(&g.fall_power, 8.0, 2.0)) / 2.0
+    });
+    eprintln!(
+        "D pin groups, scaled: {:.8e}, {:.8e} W per transition a cycle",
+        watts(pin_edges[0]),
+        watts(pin_edges[1])
+    );
+    assert!(
+        data_pin_scaled < held * 0.99,
+        "the data pin's groups are not read: {data_pin_scaled} vs {held} W"
     );
     // A Q that toggles every cycle adds one output edge per cycle, rise
     // and fall in turn, to the enable's mean over both stored bits.
@@ -2263,6 +2318,229 @@ fn a_tied_high_pin_s_current_stays_out_of_the_data_energy() {
                 (measured - reference).abs() <= 0.1,
                 "settle {settle_ps} ps: {measured} fJ, unloaded {reference} fJ"
             );
+        }
+    }
+}
+
+// The rest after the measured edge of a hand-written input deck, in ps, and
+// the tail of it over which the deck averages the current of the new state.
+const INPUT_REST: f64 = 1000.0;
+const INPUT_TAIL: f64 = 300.0;
+// A table entry and the hand-written deck may differ by this much, in fJ.
+const INPUT_TOLERANCE: f64 = 0.05;
+
+/// The energy in fJ of one edge of the input `pin` of a latch from the state
+/// `levels` (every other input and the stored bit), on a hand-written deck
+/// of its own timeline. With the data at the stored bit, the enable opens at
+/// 100 ps, closes at 300 ps and, for a state with the latch open, opens
+/// again at 500 ps; the data takes its level at 700 ps; the measured ramp
+/// starts at 1500 ps. An asynchronous pin that is not switching holds its
+/// level throughout. The energy is the supply integral from the start of
+/// the ramp less the current at the end of the run over the rest after the
+/// ramp. No output may leave its rail in that window.
+#[allow(clippy::too_many_arguments)]
+fn input_edge_energy(
+    file: &str,
+    cell: &str,
+    opens_high: bool,
+    pin: &str,
+    rises: bool,
+    levels: &BTreeMap<String, bool>,
+    slew: f64,
+    load: f64,
+) -> f64 {
+    let volts = SWEEP.corner.voltage;
+    let ramp_ps = ramp(slew);
+    let v = |high: bool| if high { volts } else { 0.0 };
+    let (before, after) = (v(!rises), v(rises));
+    let (closed, open) = (v(!opens_high), v(opens_high));
+    let state = v(levels["IQ"]);
+    let (at, end) = (1500.0, 1500.0 + ramp_ps + INPUT_REST);
+    let point = |at: f64, from: f64, to: f64| format!("{at}p {from} {}p {to}", at + ramp_ps);
+    let measured = point(at, before, after);
+    // The enable's level in the state, or before its measured edge.
+    let enable_level = if pin == "E" { !rises } else { levels["E"] };
+    let mut enable = vec![
+        format!("0 {closed}"),
+        point(100.0, closed, open),
+        point(300.0, open, closed),
+    ];
+    if v(enable_level) == open {
+        enable.push(point(500.0, closed, open));
+    }
+    if pin == "E" {
+        enable.push(measured.clone());
+    }
+    let data_level = v(if pin == "D" { !rises } else { levels["D"] });
+    let mut data = vec![format!("0 {state}"), point(700.0, state, data_level)];
+    if pin == "D" {
+        data.push(measured.clone());
+    }
+    let mut sources = format!(
+        "Ve e 0 PWL({})\nVd d 0 PWL({})\n",
+        enable.join(" "),
+        data.join(" ")
+    );
+    // The terminals of each fixture cell, then the supplies.
+    let (nodes, outputs): (&str, &[&str]) = match cell {
+        "LATH" => ("e d q", &["q"]),
+        "LATL" => ("d e q qn", &["q", "qn"]),
+        "LATHR" => ("e d rn q", &["q"]),
+        "LATLRP" => ("d rn e p q qn", &["q", "qn"]),
+        other => panic!("unexpected {other}"),
+    };
+    for (name, node) in [("RN", "rn"), ("P", "p")] {
+        if !nodes.split(' ').any(|n| n == node) {
+            continue;
+        }
+        if pin == name {
+            sources += &format!("V{node} {node} 0 PWL(0 {before} {measured})\n");
+        } else {
+            sources += &format!("V{node} {node} 0 {}\n", v(levels[name]));
+        }
+    }
+    let loads: String = outputs
+        .iter()
+        .map(|node| format!("Cload{node} {node} 0 {load}f\n"))
+        .collect();
+    let mut measures = vec![
+        format!(".meas tran supply INTEG i(Vdd) FROM={at}p TO={end}p"),
+        format!(
+            ".meas tran rest AVG i(Vdd) FROM={}p TO={end}p",
+            end - INPUT_TAIL
+        ),
+    ];
+    for node in outputs {
+        measures.push(format!(
+            ".meas tran min{node} MIN v({node}) FROM={at}p TO={end}p"
+        ));
+        measures.push(format!(
+            ".meas tran max{node} MAX v({node}) FROM={at}p TO={end}p"
+        ));
+    }
+    let step = (ramp_ps / 100.0).max(STEP).min(ramp_ps / 40.0);
+    let text = format!(
+        "* hand-written input edge: {cell} {pin} rises={rises} {levels:?}, {slew} ps, {load} fF
+.include models.sp
+.include {file}
+.temp 25
+.options reltol=1e-5
+Vdd v 0 {volts}
+{sources}X {nodes} v 0 {cell}
+{loads}.tran {step}p {end}p 0 {step}p
+{}
+.end
+",
+        measures.join("\n")
+    );
+    let log = common::ngspice::run(&text);
+    let read = |name: &str| {
+        log.lines()
+            .find_map(|line| {
+                let (key, value) = line.split_once('=')?;
+                (key.trim() == name)
+                    .then(|| value.split_whitespace().next()?.parse::<f64>().ok())?
+            })
+            .unwrap_or_else(|| panic!("no {name} in {log}"))
+    };
+    for node in outputs {
+        // Each output stays on one side of half the supply.
+        let (min, max) = (read(&format!("min{node}")), read(&format!("max{node}")));
+        assert!(
+            max < volts / 2.0 || min > volts / 2.0,
+            "{cell} {pin} rises={rises} {levels:?}: {node} moved, {min}..{max} V"
+        );
+    }
+    // The supply current is negative while the source delivers; fJ from C.
+    -(read("supply") - read("rest") * INPUT_REST * 1e-12) * volts * 1e15
+}
+
+/// The levels a `when` condition states, by name.
+fn stated(when: &str) -> BTreeMap<String, bool> {
+    when.split('&')
+        .map(|term| {
+            (
+                term.trim_start_matches('!').to_owned(),
+                !term.starts_with('!'),
+            )
+        })
+        .collect()
+}
+
+// Every entry of the data, clear, preset and enable groups of the edges
+// that move no output, for latches with no asynchronous pin, a clear, and a
+// clear and a preset, in both enable polarities: each against a
+// hand-written deck of its own, built from the group's pin, condition and
+// edge. Reproduce with ngspice on `PATH`, from the workspace root:
+//
+// ```sh
+// cargo test -p chronos-char --test latch_ngspice mos_latch_input_edges -- --nocapture
+// ```
+#[test]
+fn mos_latch_input_edges_match_hand_written_decks() {
+    if !common::ngspice::installed("latch characterization") {
+        return;
+    }
+    // The number of groups on each input pin, by cell.
+    let expected: [(&str, &[(&str, usize)]); 4] = [
+        ("LATH", &[("E", 0), ("D", 2)]),
+        ("LATL", &[("D", 2), ("E", 0)]),
+        ("LATHR", &[("E", 2), ("D", 4), ("RN", 3)]),
+        ("LATLRP", &[("D", 8), ("RN", 7), ("E", 6), ("P", 3)]),
+    ];
+    for (skeleton, source, file) in [
+        (SKELETON, SOURCE, "latch.sp"),
+        (RESET_SKELETON, RESET_SOURCE, "latch_reset.sp"),
+    ] {
+        let (text, _) = characterize_with_report(skeleton, &SWEEP, &simulator(source)).unwrap();
+        let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
+        for (cell, pins) in expected {
+            let Some(found) = lib.cell(cell) else {
+                continue;
+            };
+            let opens_high = matches!(cell, "LATH" | "LATHR");
+            for &(pin, count) in pins {
+                // The enable's stored-bit groups leave the data out.
+                let groups: Vec<&InternalPower> = found
+                    .pin(pin)
+                    .unwrap()
+                    .internal_power
+                    .iter()
+                    .filter(|g| pin != "E" || stated(g.when.as_deref().unwrap()).contains_key("D"))
+                    .collect();
+                eprintln!("{cell}/{pin}: {} groups", groups.len());
+                assert_eq!(groups.len(), count, "{cell}/{pin}");
+                for g in groups {
+                    assert_eq!(g.related_pin.as_deref(), Some(pin));
+                    let when = g.when.as_deref().unwrap();
+                    let levels = stated(when);
+                    let mut worst = 0.0_f64;
+                    for &slew in SWEEP.slews_ps {
+                        for &load in SWEEP.loads_ff {
+                            for rises in [true, false] {
+                                let table = if rises { &g.rise_power } else { &g.fall_power };
+                                let found = energy(table, slew, load);
+                                let deck = input_edge_energy(
+                                    file, cell, opens_high, pin, rises, &levels, slew, load,
+                                );
+                                worst = worst.max((found - deck).abs());
+                                if slew == 8.0 && load == 2.0 {
+                                    eprintln!(
+                                        "{cell}/{pin} `{when}` rises={rises}: table {found:.4} fJ, \
+                                         deck {deck:.4} fJ"
+                                    );
+                                }
+                                assert!(
+                                    (found - deck).abs() <= INPUT_TOLERANCE,
+                                    "{cell}/{pin} `{when}` rises={rises} at {slew} ps and {load} fF: \
+                                     table {found} vs deck {deck} fJ"
+                                );
+                            }
+                        }
+                    }
+                    eprintln!("{cell}/{pin} `{when}`: worst difference {worst:.5} fJ");
+                }
+            }
         }
     }
 }

@@ -277,6 +277,9 @@ impl<'a> Ngspice<'a> {
         if toggle.is_some_and(|toggle| toggle.pin == r.data) {
             toggled(&mut transitions, data_to);
         }
+        if toggle.is_some_and(|toggle| toggle.pin == r.clock) {
+            toggled(&mut edges, level(r.clock_high));
+        }
         let supply = format!("{prefix}supply");
         let clock = format!("{prefix}ck");
         let data = format!("{prefix}d");
@@ -1185,18 +1188,17 @@ impl Simulator for Ngspice<'_> {
         let Some(first) = toggles.first() else {
             return Ok(Vec::new());
         };
-        if cell.ff.is_none() {
-            return Err(Error::Invalid(format!(
-                "{}: expected a flip-flop for input toggles",
-                cell.name
-            )));
-        }
+        let latch = cell.ff.is_none() && cell.latches.len() == 1;
         let requests = resting_requests(cell, toggles.iter().map(|toggle| &toggle.from))?;
         for toggle in toggles {
             let r = &toggle.from;
-            if toggle.pin != r.data && !r.resets.iter().any(|&(pin, _)| pin == toggle.pin) {
+            if toggle.pin != r.data
+                && !(latch && toggle.pin == r.clock)
+                && !r.resets.iter().any(|&(pin, _)| pin == toggle.pin)
+            {
                 return Err(Error::Invalid(format!(
-                    "{}: {} is neither the data nor an asynchronous pin of the state",
+                    "{}: {} is neither the data, an asynchronous pin nor a latch's enable \
+                     of the state",
                     cell.name, toggle.pin
                 )));
             }

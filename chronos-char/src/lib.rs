@@ -431,7 +431,8 @@ pub struct Rest<'a> {
 /// internal energy of the input's own edges.
 ///
 /// The cell is brought to `from` as for a resting measurement. `pin`, the
-/// data pin or an asynchronous pin, then takes the other level over a ramp
+/// data pin, an asynchronous pin or the enable of a latch (the `clock` of
+/// `from`), then takes the other level over a ramp
 /// of `ramps_ps[0]` ps, rests, and returns over a ramp of `ramps_ps[1]` ps.
 /// Every other input keeps its level. Each edge is followed by a rest of at
 /// least `settle_ps`, and every output carries `load_ff`.
@@ -878,8 +879,9 @@ struct Timing<'a> {
 /// the falling output edge at each grid point, in the order of
 /// [`Timing::values`]. A flip-flop's clock-pin groups and a latch's
 /// enable-pin groups name the stored bit, and the released reset when
-/// there is one, in `when`; those of a flip-flop's data, clear and preset
-/// pins name every other input and the stored bit.
+/// there is one, in `when`; those of a flip-flop's or latch's data, clear
+/// and preset pins, and of a latch's enable while a clear or preset is
+/// asserted, name every other input and the stored bit.
 struct Power<'a> {
     pin: &'a str,
     related: &'a str,

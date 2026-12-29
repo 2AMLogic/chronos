@@ -16,7 +16,7 @@ use chronos::sta::Transition::{self, Fall, Rise};
 use chronos_char::search;
 use chronos_char::{
     characterize, characterize_with_report, Assertion, Capture, Check, Corner, Error, Limits,
-    Measurement, Outcome, Rest, SetupHold, Simulator, Stimulus, Sweep,
+    Measurement, Outcome, Rest, SetupHold, Simulator, Stimulus, Sweep, Toggle, Toggled,
 };
 use std::cell::{Cell as Count, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -321,6 +321,34 @@ fn amperes(
                 (8 << i) as f64 * f64::from(u8::from(high))
             })
             .sum::<f64>())
+}
+
+/// The stand-in's energy of an edge of the input `pin` that moves neither
+/// the bit nor an output, in fJ: by the pin, the edge, every other input and
+/// the stored bit, and the ramp and load of the table point. Some are
+/// negative. `others` are the levels of the other inputs by name.
+fn input_energy(
+    pin: &str,
+    rises: bool,
+    others: &BTreeMap<&str, bool>,
+    state_high: bool,
+    ramp_ps: f64,
+    load_ff: f64,
+) -> f64 {
+    let code = |name: &str| match name {
+        "D" => 1.0,
+        "E" => 2.0,
+        "RN" => 4.0,
+        "P" => 8.0,
+        other => panic!("unexpected {other}"),
+    };
+    let levels: f64 = others
+        .iter()
+        .map(|(&name, &high)| if high { code(name) } else { 0.0 })
+        .sum();
+    let bit = if state_high { 16.0 } else { 0.0 };
+    let edge = if rises { 32.0 } else { 0.0 };
+    100.0 * code(pin) + levels + bit + edge + 0.01 * ramp_ps + 0.001 * load_ff - 250.0
 }
 
 const OPENING: [f64; 2] = [5.0, 8.0];
@@ -961,6 +989,56 @@ impl Simulator for Fake {
                 Ok(self.outcome(cell, c, corner))
             })
             .collect()
+    }
+
+    // The data against a closed latch or an asserted pin, an asynchronous
+    // pin, or the enable while a pin is asserted, away and back.
+    fn toggle(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        toggles: &[Toggle<'_>],
+    ) -> Result<Vec<Toggled>, Error> {
+        let latch = latch(&cell.name);
+        let open = opens_high(cell);
+        let volts = corner.voltage;
+        Ok(toggles
+            .iter()
+            .map(|t| {
+                let r = &t.from;
+                assert!(t.settle_ps >= 2000.0, "{t:?}");
+                let mut levels: BTreeMap<&str, bool> = r.resets.iter().copied().collect();
+                levels.insert("E", r.clock_high);
+                levels.insert("D", r.data_high);
+                let mut supply_fc = [0.0; 2];
+                for (i, supply) in supply_fc.iter_mut().enumerate() {
+                    let rises = !levels[t.pin];
+                    let mut others = levels.clone();
+                    others.remove(t.pin);
+                    let energy = input_energy(
+                        t.pin,
+                        rises,
+                        &others,
+                        r.state_high,
+                        t.ramps_ps[i],
+                        t.load_ff,
+                    );
+                    *levels.get_mut(t.pin).unwrap() = rises;
+                    let resets: Vec<(&str, bool)> = latch
+                        .pins
+                        .iter()
+                        .map(|p| (p.name, levels[p.name]))
+                        .collect();
+                    let leak =
+                        amperes(latch, open, levels["E"], levels["D"], r.state_high, &resets);
+                    *supply = (energy + 1000.0 * volts * leak * REST_PS[i]) / volts;
+                }
+                Toggled {
+                    supply_fc,
+                    rest_ps: REST_PS,
+                }
+            })
+            .collect())
     }
 
     // A single pin asserts on the closed latch. With both pins asserted
@@ -1708,6 +1786,156 @@ fn leakage_groups_select_one_measured_value_per_resting_state() {
     }
 }
 
+/// Whether a condition has a term on the data pin.
+fn names_data(when: &str) -> bool {
+    when.split('&')
+        .any(|term| term.trim_start_matches('!') == "D")
+}
+
+// Every input edge from every realizable state, against a model of the
+// latch of its own: an edge that moves neither the bit nor an output selects
+// exactly one group of its pin, holding the stand-in's energy of that edge
+// over slew and load; any other edge selects none. The enable's groups for
+// the pins inactive are the stored-bit ones and are left out here.
+#[test]
+fn input_power_groups_select_one_value_for_each_passive_edge_and_no_other() {
+    let text = characterize(LIB, &SWEEP, &Fake::new(Behaviour::Model)).unwrap();
+    let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
+    for latch in LATCHES.iter().chain(&RESET_LATCHES) {
+        let cell = lib.cell(latch.cell).unwrap();
+        let inputs: Vec<&str> = cell
+            .pins
+            .iter()
+            .filter(|p| p.direction == Direction::Input)
+            .map(|p| p.name.as_str())
+            .collect();
+        let asserted = |levels: &BTreeMap<&str, bool>| -> Vec<&Pin> {
+            latch
+                .pins
+                .iter()
+                .filter(|pin| levels[pin.name] == pin.active_high)
+                .collect()
+        };
+        // The bit the asserted pins force, if any.
+        let forced = |levels: &BTreeMap<&str, bool>| match asserted(levels).as_slice() {
+            [] => None,
+            [pin] => Some(pin.state_high),
+            _ => Some(latch.both.unwrap().0),
+        };
+        let open = |levels: &BTreeMap<&str, bool>| levels["E"] == (latch.opening == Rise);
+        // With both pins asserted the outputs show the levels of the two
+        // state variables, else the bit.
+        let outputs = |levels: &BTreeMap<&str, bool>, state: bool| -> Vec<bool> {
+            latch
+                .outputs
+                .iter()
+                .map(|&(_, inverting)| match latch.both {
+                    Some((first, second)) if asserted(levels).len() == 2 => {
+                        if inverting {
+                            second
+                        } else {
+                            first
+                        }
+                    }
+                    _ => state != inverting,
+                })
+                .collect()
+        };
+        let (mut held, mut changed) = (0, 0);
+        for &pin in &inputs {
+            let mut found = groups(&lib, latch.cell, pin, pin);
+            if pin == "E" {
+                found.retain(|(when, _)| names_data(when.unwrap()));
+            }
+            for code in 0..1 << inputs.len() {
+                let levels: BTreeMap<&str, bool> = inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &name)| (name, code & (1 << i) != 0))
+                    .collect();
+                for state in [false, true] {
+                    let realizable = match forced(&levels) {
+                        Some(bit) => bit == state,
+                        None => !open(&levels) || levels["D"] == state,
+                    };
+                    // The stored-bit groups cover the enable with the pins
+                    // inactive.
+                    if !realizable || (pin == "E" && asserted(&levels).is_empty()) {
+                        continue;
+                    }
+                    let mut after = levels.clone();
+                    *after.get_mut(pin).unwrap() ^= true;
+                    let after_state =
+                        forced(&after).unwrap_or(if open(&after) { after["D"] } else { state });
+                    let holds = state == after_state
+                        && outputs(&levels, state) == outputs(&after, after_state);
+                    let selected: Vec<_> = found
+                        .iter()
+                        .filter(|(when, _)| {
+                            Expr::parse(when.unwrap()).unwrap().eval(&|name: &str| {
+                                Some(match name {
+                                    "IQ" => state,
+                                    other => {
+                                        assert_ne!(other, pin, "a condition on itself");
+                                        levels[other]
+                                    }
+                                })
+                            })
+                        })
+                        .collect();
+                    let what = format!("{} {pin} from {levels:?} IQ={state}", latch.cell);
+                    if !holds {
+                        assert!(selected.is_empty(), "{what}");
+                        changed += 1;
+                        continue;
+                    }
+                    assert_eq!(selected.len(), 1, "{what}");
+                    held += 1;
+                    let (when, group) = selected[0];
+                    // The condition names each other input in pin order,
+                    // then the bit.
+                    let condition: Vec<String> = inputs
+                        .iter()
+                        .filter(|&&name| name != pin)
+                        .map(|&name| term(name, levels[name]))
+                        .chain([term("IQ", state)])
+                        .collect();
+                    assert_eq!(*when, Some(condition.join("&").as_str()), "{what}");
+                    let rises = !levels[pin];
+                    let table = if rises {
+                        &group.rise_power
+                    } else {
+                        &group.fall_power
+                    };
+                    let edge = if rises { Rise } else { Fall };
+                    let mut others = levels.clone();
+                    others.remove(pin);
+                    let expected: Vec<f64> = SWEEP
+                        .slews_ps
+                        .iter()
+                        .flat_map(|&slew| SWEEP.loads_ff.iter().map(move |&load| (slew, load)))
+                        .map(|(slew, load)| {
+                            input_energy(pin, rises, &others, state, ramp(slew, edge), load)
+                        })
+                        .collect();
+                    for (found, expected) in power_table(table).into_iter().zip(expected) {
+                        assert!(
+                            (found - expected).abs() < 1e-9,
+                            "{what}: {found} vs {expected} fJ"
+                        );
+                    }
+                }
+            }
+        }
+        // Without a pin: the data against the closed latch, both ways for
+        // each bit. The open latch passes every data edge.
+        if latch.pins.is_empty() {
+            assert_eq!(held, 4, "{}", latch.cell);
+        }
+        assert!(held > 0 && changed > 0, "{}: {held} {changed}", latch.cell);
+    }
+}
+
 #[test]
 fn enable_and_output_power_groups_follow_the_energies_and_split_each_edge_once() {
     let text = characterize(LIB, &SWEEP, &Fake::new(Behaviour::Model)).unwrap();
@@ -1717,7 +1945,10 @@ fn enable_and_output_power_groups_follow_the_energies_and_split_each_edge_once()
         // condition that also requires every asynchronous pin inactive.
         // Only the two complementary conditions may contribute to a
         // holding edge; an unconditional group would be additive.
-        let enable = groups(&lib, latch.cell, "E", "E");
+        // The groups that also name D belong to asserted pins and are
+        // checked edge by edge in their own test.
+        let mut enable = groups(&lib, latch.cell, "E", "E");
+        enable.retain(|(when, _)| !names_data(when.unwrap()));
         let inactive: Vec<String> = latch
             .pins
             .iter()
@@ -1980,6 +2211,14 @@ fn power_without_a_resting_leakage_or_with_broken_readings_is_an_error() {
                     .collect());
             }
             Fake::new(Behaviour::Model).simulate(cell, corner, points)
+        }
+        fn toggle(
+            &self,
+            cell: &Cell,
+            corner: Corner,
+            toggles: &[Toggle<'_>],
+        ) -> Result<Vec<Toggled>, Error> {
+            Fake::new(Behaviour::Model).toggle(cell, corner, toggles)
         }
         fn resting(&self, _: &Cell, _: Corner, states: &[Rest<'_>]) -> Result<Vec<f64>, Error> {
             Ok(match self.0 {
@@ -2373,9 +2612,10 @@ fn the_readmes_quote_the_recorded_latch_power_readings() {
             internal.parse::<f64>().unwrap().to_bits()
         })
         .collect();
-    // The two runs with a held output agree; the three with a switching
-    // output (plain, with data activity, with scaled data tables) differ.
-    assert_eq!(readings.len(), 4);
+    // Two runs with a held output, without and with data activity, one with
+    // the data pin's tables scaled, and three with a switching output
+    // (plain, with data activity, with scaled data tables) all differ.
+    assert_eq!(readings.len(), 6);
     for readme in [
         include_str!("../README.md"),
         include_str!("data/opensta/README.md"),
