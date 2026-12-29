@@ -1,0 +1,11 @@
+The operating-point supply current of leakage-inv.sp with the input low
+.include leakage-inv.sp
+.temp 25
+vdd vdd 0 1.8
+x1 0 y vdd 0 INV
+.control
+set numdgt=10
+op
+print i(vdd)
+.endc
+.end

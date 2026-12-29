@@ -22,47 +22,13 @@ cd "$ROOT"
 
 PDK_DIR="${CHRONOS_PDK_DIR:-$ROOT/target/pdk}"
 OUT_DIR="${CHRONOS_PROBE_OUT:-$ROOT/target/sky130-probe}"
-# The OpenROAD-flow-scripts revision every file below is pinned to.
-ORFS="https://raw.githubusercontent.com/The-OpenROAD-Project/OpenROAD-flow-scripts/b5dceb3c08fd30c9a1c5c0587bc6a57e0392080a/flow/platforms/sky130hd"
-LIB="sky130_fd_sc_hd__tt_025C_1v80.lib"
-LIB_SHA256="ec0e1067a35c8bf20b11e58d1e8ac53326067e4dac84a125cc1b917a3518d0d9"
+# ORFS, LIB, LIB_SHA256 and fetch, shared with sky130-char-probe.sh.
+# shellcheck source=scripts/sky130-fetch.sh
+source "$ROOT/scripts/sky130-fetch.sh"
 TLEF="sky130_fd_sc_hd.tlef"
 TLEF_SHA256="fc5585b2618123f0f660082307f1be920491d2d0d35c50e90459db09d145c1c1"
 MLEF="sky130_fd_sc_hd_merged.lef"
 MLEF_SHA256="31fb89ed453fc41c4a5f95c1cbdc59ae2605e7971d6c2f7796029554d0eb2c72"
-
-# The download in progress, removed however the script ends.
-part=""
-trap '[[ -z "$part" ]] || rm -f "$part"' EXIT
-
-# fetch <file> <sha256> <url>: downloads the file when absent, then checks
-# its hash; a mismatch fails before either engine reads the file.
-fetch() {
-    local file="$1" sha="$2" url="$3" got
-    mkdir -p "$PDK_DIR"
-    if [[ ! -f "$PDK_DIR/$file" ]]; then
-        echo "fetch $file"
-        # A file of this run's own, published only when its hash is right,
-        # so that runs sharing the cache do not write over each other.
-        part="$(mktemp "$PDK_DIR/$file.part.XXXXXX")"
-        curl -fsSL --max-time 600 -o "$part" "$url"
-        got="$(sha256sum "$part" | cut -d' ' -f1)"
-        if [[ "$got" != "$sha" ]]; then
-            echo "sha256 mismatch for $file: expected $sha, got $got" >&2
-            exit 1
-        fi
-        chmod 644 "$part"
-        mv -f "$part" "$PDK_DIR/$file"
-        part=""
-    fi
-    got="$(sha256sum "$PDK_DIR/$file" | cut -d' ' -f1)"
-    if [[ "$got" != "$sha" ]]; then
-        echo "sha256 mismatch for $file: expected $sha, got $got" >&2
-        echo "remove $PDK_DIR/$file to fetch it again" >&2
-        exit 1
-    fi
-    echo "ok $file $got"
-}
 
 fetch "$LIB" "$LIB_SHA256" "$ORFS/lib/$LIB"
 fetch "$TLEF" "$TLEF_SHA256" "$ORFS/lef/$TLEF"
