@@ -75,6 +75,45 @@ beginning `Warning` or `Error`. The program ran as a black box, from the
 same image as above, with `OPENSTA_BIN` naming a script that started the
 container; nothing here comes from the tool's source or repository.
 
+The `flops_both.lib` part of the file was repeated when the assertion
+energy was added, with a 1000 ps clock `clk` on `CK` and zero input and
+output delays against it. Its delays and checks differ from the earlier
+capture because the characterizer had changed since that was made: with the
+new groups removed, the library was byte for byte the one the previous
+revision writes. The sequential internal power also includes the input-pin
+groups added since. The `latch_reset.lib` part was not repeated.
+
+## Assertion energy of a flip-flop
+
+The libraries of [flops_reset.lib](../flops_reset.lib) and
+[flops_both.lib](../flops_both.lib), written as above, were read by the same
+`sta` 3.1.0 with and without the output groups related to a clear or preset
+pin. No run printed a line beginning `Warning` or `Error`. Each design is one
+flip-flop with a 2 ns clock at 8 ps slew, 8 ps input transitions and 2 fF
+loads, `D` and the outputs at one transition per cycle and duty 0.5. The
+table gives the sequential internal power of `report_power` in µW.
+
+| Cell | Reset held inactive by | Without | With |
+| --- | --- | --- | --- |
+| `DFFRN` | `set_power_activity -activity 0` | 19.7211266 | 19.7211266 |
+| `DFFNP` | `set_power_activity -activity 0` | 19.2406114 | 19.2406114 |
+| `DFFRP` | `set_power_activity -activity 0` | 23.8878256 | 23.8878256 |
+| `DFFRN` | `set_case_analysis` | 13.6113049 | 14.0521406 |
+| `DFFNP` | `set_case_analysis` | 12.5366523 | 12.5036340 |
+| `DFFRP` | `set_case_analysis` | 15.0660653 | 15.3289366 |
+
+With the reset pin at zero activity, the new groups change nothing, also with
+their energies of `DFFRN` multiplied by 100. With the outputs held and the
+reset under `set_case_analysis`, the readings are also the same with and
+without them. Under `set_case_analysis` alone the change is the one that
+`-activity 0.1` on the reset pin makes, to within 1e-9 W (`DFFRN`: 19.3779633
+without and 19.8187990 with), and multiplying the energies by 100 raises the
+`DFFRN` reading to 90.2549291. So the program weighs an output's groups by
+the activity of their related pins, which the case value evidently does not
+set to zero, and attributes part of the clocked output switching to the
+reset's group. The exact rule is not established. State zero activity on an
+inactive reset to leave the assertion energy out.
+
 ## The power of a latch
 
 [latch_power.txt](latch_power.txt) is what the same `sta` 3.1.0 printed

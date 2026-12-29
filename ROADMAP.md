@@ -363,11 +363,14 @@ plan step 5 as the README states it. The next work is the first item of
 ## Later
 
 - **Extend the cell characterizer** (plan step 6) to the energy it leaves
-  out: the output edges a clear or preset causes, and the clock edges of a
-  flip-flop while one is asserted (combinational cells, flip-flops and
+  out: the output edges a clear or preset causes on a latch, or on a flip-flop
+  with the clock at its active level, the other pin held or on the release of
+  one of two asserted pins, and the clock edges of a flip-flop while one is
+  asserted (combinational cells, flip-flops and
   latches have their leakage and the energy of the edges that change their
   outputs, #174, #182, #217; flip-flops and latches that of the input edges
-  that change none, #233, #256)
+  that change none, #233, #256; flip-flops that of the output edges of an
+  assertion with the clock at rest, #263)
   ([`README.md` §Why build this](README.md#why-build-this), item 2).
 - **In-process multi-corner STA**: all PVT/RC corners over one compiled timing
   graph (README §Why build this, item 1). The plan has no step for it.

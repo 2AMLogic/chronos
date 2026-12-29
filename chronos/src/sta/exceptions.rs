@@ -1018,27 +1018,35 @@ fn objects(netlist: &Netlist<'_>, objects: &PathObjects) -> String {
                 .collect::<Vec<_>>()
                 .join(" ")
         ),
-        PathObjects::Pins(pins) => format!(
-            " [get_pins {}]",
-            pins.iter()
-                .map(|pin| match *pin {
-                    Terminal::Port(net) => name_of_net(&net),
-                    Terminal::Pin { instance, pin } => match netlist
-                        .instances
-                        .get(instance)
-                        .and_then(|cell| cell.pins.get(pin))
-                    {
-                        Some(connection) => {
-                            format!(
-                                "{}/{}",
-                                netlist.instances[instance].name, connection.pin.name
-                            )
-                        }
-                        None => format!("pin #{pin} of instance #{instance}"),
-                    },
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
-        ),
+        PathObjects::Pins(terminals) => {
+            let mut ports = Vec::new();
+            let mut pins = Vec::new();
+            for &terminal in terminals {
+                match terminal {
+                    Terminal::Port(net) => ports.push(name_of_net(&net)),
+                    Terminal::Pin { instance, pin } => {
+                        let name = netlist.instances.get(instance).and_then(|cell| {
+                            cell.pins
+                                .get(pin)
+                                .map(|p| format!("{}/{}", cell.name, p.pin.name))
+                        });
+                        pins.push(
+                            name.unwrap_or_else(|| format!("pin #{pin} of instance #{instance}")),
+                        );
+                    }
+                }
+            }
+            if ports.is_empty() {
+                format!(" [get_pins {}]", pins.join(" "))
+            } else if pins.is_empty() {
+                format!(" [get_ports {}]", ports.join(" "))
+            } else {
+                format!(
+                    " [concat [get_ports {}] [get_pins {}]]",
+                    ports.join(" "),
+                    pins.join(" ")
+                )
+            }
+        }
     }
 }

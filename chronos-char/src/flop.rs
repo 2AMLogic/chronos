@@ -50,8 +50,18 @@
 //! that leave the stored bit and every output where they were. From each
 //! resting state one pin moves to its other level and back ([`Toggle`]),
 //! and each edge's energy is its supply charge less the leakage of the rest
-//! that follows it, with no load deducted. An edge of a clear or preset pin
-//! that would change the bit or an output is not measured.
+//! that follows it, with no load deducted.
+//!
+//! An assertion of a clear or preset pin that switches the outputs has
+//! groups on the outputs instead, related to the pin. A deck per pin, slew
+//! and load repeats the assertion of the timing tables below with every
+//! output loaded and a settled window of at least [`POWER_SETTLED_PS`]. Its
+//! energy is the supply charge less the leakage of the asserted rest and the
+//! load energy of each output that rises, divided equally between the
+//! outputs. Each group states the table of its output's edge alone. The
+//! clock rests inactive and the other asynchronous pin is inactive: an
+//! output edge caused with the clock at its other level, with the other pin
+//! held, or by releasing one of two asserted pins is not measured.
 //!
 //! The tables from a pin's assertion to each output are direct measurements
 //! on the grid of the clock-to-output tables, the assertion slew in place
@@ -1111,6 +1121,7 @@ impl<'a> Asserting<'a> {
             horizon_ps,
             clock_ramp_ps: self.clock_ramp_ps,
             load_ff,
+            load_all_outputs: false,
             rise_v,
             fall_v,
             output_v: volts(if output_edge == Rise {
@@ -1122,6 +1133,24 @@ impl<'a> Asserting<'a> {
             slew_to_v: volts(slew_to),
         })
     }
+}
+
+/// Turn a single-pin assertion deck into the one its energy is read from:
+/// every output loaded, at least half the power settling floor between the
+/// clock's return and the assertion, and at least the floor after the ramp.
+fn power_deck<'a>(job: &Job<'_>, mut deck: Assertion<'a>) -> Result<Assertion<'a>, Error> {
+    let settled_ps = job.sweep.setup_hold.settled_ps;
+    let before = (POWER_SETTLED_PS / 2.0 - settled_ps).max(0.0);
+    deck.load_all_outputs = true;
+    deck.assert_at_ps += before;
+    // A single pin's horizon is the end of its ramp.
+    deck.horizon_ps += before + settled_ps.max(POWER_SETTLED_PS).max(2.0 * deck.ramp_ps);
+    if !deck.horizon_ps.is_finite() {
+        return Err(Error::Invalid(
+            "assertion timeline exceeds finite time".into(),
+        ));
+    }
+    Ok(deck)
 }
 
 /// Assert clear and preset together after capturing each data level, at the
@@ -1733,11 +1762,11 @@ fn power<'a>(
 
     // Subtract the leakage of the rest that follows the edge and the
     // combined capacitance of all rising outputs of a capture.
-    let energy = |supply_fc: f64, rest_ps: f64, amperes: f64, rising_load_ff: f64| {
+    let energy = |pin: &str, supply_fc: f64, rest_ps: f64, amperes: f64, rising_load_ff: f64| {
         if !supply_fc.is_finite() || !rest_ps.is_finite() || rest_ps < 0.0 {
             return Err(Error::Measurement(format!(
-                "{}/{}: supply charge {supply_fc} fC over a rest of {rest_ps} ps",
-                cell.name, flop.clock
+                "{}/{pin}: supply charge {supply_fc} fC over a rest of {rest_ps} ps",
+                cell.name
             )));
         }
         let energy = internal_energy(
@@ -1753,8 +1782,8 @@ fn power<'a>(
             Ok(energy)
         } else {
             Err(Error::Measurement(format!(
-                "{}/{}: clock energy {energy} fJ",
-                cell.name, flop.clock
+                "{}/{pin}: internal energy {energy} fJ",
+                cell.name
             )))
         }
     };
@@ -1792,12 +1821,14 @@ fn power<'a>(
                     (clock_slew, clock_ramp_ps),
                 )?;
                 point.hold[i] = energy(
+                    flop.clock,
                     hold.supply_fc[1],
                     hold.rest_ps[1],
                     current[active_clock][i][i],
                     0.0,
                 )?;
                 point.ret[i] = energy(
+                    flop.clock,
                     hold.supply_fc[0],
                     hold.rest_ps[0],
                     current[1 - active_clock][i][i],
@@ -1812,6 +1843,7 @@ fn power<'a>(
                     .filter(|output| captured(q, output.inverting) == Rise)
                     .count();
                 let capture = energy(
+                    flop.clock,
                     toggle.supply_fc[1],
                     toggle.rest_ps[1],
                     current[active_clock][1 - i][1 - i],
@@ -1875,6 +1907,65 @@ fn power<'a>(
             rise: Some(by(&|e| e.capture[rising])),
             fall: Some(by(&|e| e.capture[1 - rising])),
         });
+    }
+    // The outputs an assertion switches, each with its share of the energy
+    // of the whole cell, related to the asserting pin. As the timing arcs,
+    // they state no condition: the deck holds the other pin inactive.
+    let bench = Asserting::new(job, flop.clock, flop.edge, flop.data)?;
+    let count = flop.outputs.len();
+    for reset in &pins {
+        let data_high = !reset.state_high;
+        // The clock rests inactive and the bit is the reset state.
+        let after = states
+            .iter()
+            .position(|rest| {
+                rest.clock_high == (flop.edge == Fall)
+                    && rest.data_high == data_high
+                    && rest.state_high == reset.state_high
+                    && rest.resets == asserted(&[reset.pin])
+            })
+            .expect("the resting state of each asserted pin");
+        let edges: Vec<Transition> = flop
+            .outputs
+            .iter()
+            .map(|output| captured(data_high, output.inverting))
+            .collect();
+        let rising = edges.iter().filter(|&&edge| edge == Rise).count();
+        let mut shares = Vec::new();
+        for &slew in sweep.slews_ps {
+            for &load_ff in sweep.loads_ff {
+                let deck = bench.deck(
+                    job, reset, None, observed, edges[0], data_high, slew, load_ff,
+                )?;
+                let deck = power_deck(job, deck)?;
+                let outcome = assert(job, &deck)?;
+                if !captured_ok(&outcome, edges[0], volts) {
+                    return Err(Error::NoAssertion {
+                        cell: cell.name.clone(),
+                        pin: reset.pin.to_string(),
+                        output: observed.pin.to_string(),
+                        edge: edges[0],
+                    });
+                }
+                let event = energy(
+                    reset.pin,
+                    outcome.supply_fc[1],
+                    outcome.rest_ps[1],
+                    amperes[after],
+                    load_ff * rising as f64,
+                )?;
+                shares.push(event / count as f64);
+            }
+        }
+        for (output, edge) in flop.outputs.iter().zip(edges) {
+            powers.push(Power {
+                pin: output.pin,
+                related: reset.pin,
+                when: None,
+                rise: (edge == Rise).then(|| shares.clone()),
+                fall: (edge == Fall).then(|| shares.clone()),
+            });
+        }
     }
     powers.extend(input_powers(
         job,

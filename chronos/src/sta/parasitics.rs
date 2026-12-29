@@ -271,6 +271,8 @@ pub(super) fn annotate(
 /// The names of a netlist as a SPEF file with one header spells them.
 struct Names<'a> {
     delimiters: NameDelimiters,
+    /// The hierarchy divider of the file.
+    divider: char,
     netlist: &'a Netlist<'a>,
     /// Each net bit by its Verilog spelling.
     nets: HashMap<&'a str, NetId>,
@@ -281,8 +283,10 @@ struct Names<'a> {
 impl<'a> Names<'a> {
     fn of(netlist: &'a Netlist<'_>, header: &Header) -> Self {
         Self {
+            divider: header.divider,
             // The linked design is flat, even when an instance name contains
-            // the SPEF hierarchy divider.
+            // the SPEF hierarchy divider. The paths of a hierarchical one
+            // are matched whole, once their divider is written `/`.
             delimiters: NameDelimiters {
                 hierarchy: None,
                 ..header.into()
@@ -303,9 +307,33 @@ impl<'a> Names<'a> {
         }
     }
 
+    /// `name` with the hierarchy divider of the file written `/`, as the
+    /// paths of a hierarchical netlist are; a divider behind a backslash is
+    /// part of an identifier and stays.
+    fn divided<'n>(&self, name: &'n str) -> Cow<'n, str> {
+        if !self.netlist.is_hierarchical() || self.divider == '/' {
+            return Cow::Borrowed(name);
+        }
+        let mut path = String::with_capacity(name.len());
+        let mut escaped = false;
+        for c in name.chars() {
+            path.push(if c == self.divider && !escaped {
+                '/'
+            } else {
+                c
+            });
+            escaped = c == '\\' && !escaped;
+        }
+        Cow::Owned(path)
+    }
+
     /// The net bit a net or a port of the file names.
     fn net(&self, name: &str) -> Option<NetId> {
-        let (identifier, index) = self.delimiters.bit(name)?;
+        let name = self.divided(name);
+        let (identifier, index) = self.delimiters.bit(&name)?;
+        if self.netlist.is_hierarchical() {
+            return self.netlist.net_by_path(&identifier, index);
+        }
         self.nets
             .get(bit_name(&identifier, index).as_str())
             .copied()
@@ -320,7 +348,8 @@ impl<'a> Names<'a> {
             }
             ConnectionKind::InstancePin => {
                 let (instance, pin) = self.delimiters.split_pin(&connection.node)?;
-                let &instance = self.instances.get(unescaped(instance)?.as_ref())?;
+                let instance = self.divided(instance);
+                let &instance = self.instances.get(unescaped(&instance)?.as_ref())?;
                 // A library names a member of a bus with square brackets.
                 let pin = match self.delimiters.bit(pin)? {
                     (identifier, Some(index)) => Cow::Owned(format!("{identifier}[{index}]")),
