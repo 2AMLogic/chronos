@@ -30,7 +30,8 @@
 use std::fmt;
 
 /// Where a search starts, how far it may go, and when it stops.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Limits {
     /// The margins to try first, in ps: the lower end is expected to fail
     /// and the upper end to pass. Both must lie within the limit, and the
@@ -45,15 +46,18 @@ pub struct Limits {
 }
 
 impl Limits {
-    pub(super) fn is_valid(&self) -> bool {
+    pub(super) fn validate(&self) -> Result<(), &'static str> {
+        if !self.limit_ps.is_finite() || self.limit_ps <= 0.0 {
+            return Err("limit_ps must be positive and finite");
+        }
         let [low, high] = self.bracket_ps;
-        self.limit_ps.is_finite()
-            && self.limit_ps > 0.0
-            && -self.limit_ps <= low
-            && low < high
-            && high <= self.limit_ps
-            && self.resolution_ps.is_finite()
-            && self.resolution_ps > 0.0
+        if !(-self.limit_ps <= low && low < high && high <= self.limit_ps) {
+            return Err("bracket_ps must be increasing and within ±limit_ps");
+        }
+        if !self.resolution_ps.is_finite() || self.resolution_ps <= 0.0 {
+            return Err("resolution_ps must be positive and finite");
+        }
+        Ok(())
     }
 }
 
@@ -175,7 +179,7 @@ pub fn find<E>(
     limits: &Limits,
     mut trial: impl FnMut(f64) -> Result<bool, E>,
 ) -> Result<Found, SearchError<E>> {
-    if !limits.is_valid() {
+    if limits.validate().is_err() {
         return Err(SearchError::InvalidLimits);
     }
     let [low, high] = limits.bracket_ps;

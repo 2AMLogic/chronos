@@ -1,0 +1,15 @@
+{
+  "skeleton": "batch.lib",
+  "spice_files": ["cells.sp", "flops.sp"],
+  "slews_ps": [8, 32],
+  "loads_ff": [2, 8],
+  "setup_hold": {
+    "limits": { "bracket_ps": [-16, 32], "limit_ps": 120, "resolution_ps": 4 },
+    "settled_ps": 250,
+    "degradation": 0.08
+  },
+  "corners": [
+    { "name": "nominal", "voltage": 1.2, "temperature": 25, "model_files": ["models.sp"] },
+    { "name": "warm", "voltage": 1.15, "temperature": 50, "model_files": ["models.sp"] }
+  ]
+}

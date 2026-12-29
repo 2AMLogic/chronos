@@ -288,12 +288,14 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    `write_sdf` within 0.0001 ps, and OpenSTA reads the files back with
    `read_sdf` and reports the golden slacks within 0.001 ps
    ([`chronos-harness/tests/data/opensta/`](chronos-harness/tests/data/opensta/README.md)).
-6. **Batched `.lib` cell characterizer: combinational cells and flip-flops
-   at one corner** (#116, #117, #162). [`chronos-char`](chronos-char/README.md)
-   discovers the states that sensitize an arc from the output function, runs
-   ngspice transients through a simulator trait and writes input
-   capacitances and NLDM delay and slew tables. A cell with an `ff` group
-   gets clock-to-output tables and setup and hold tables, each margin found
+6. **Batched `.lib` cell characterizer across named corners.** The
+   [characterization command](chronos-char/README.md#characterize-named-corners)
+   reads one request and writes a library for each corner, with cell refusals
+   and simulator counts in a JSON summary (#279). At each corner the
+   characterizer discovers the states that sensitize an arc from the output
+   function, runs ngspice transients through a simulator trait and writes input
+   capacitances and NLDM delay and slew tables (#116, #117, #162). A cell
+   with an `ff` group gets clock-to-output tables and setup and hold tables, each margin found
    by a simulator-free bisection over a trial closure with a typed error
    when no bracket exists; with one asynchronous clear or preset pin, the
    pin is held inactive for those and gets recovery and removal tables over

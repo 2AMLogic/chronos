@@ -1501,9 +1501,22 @@ fn toggled_charges(
     Ok([-read("e_out")? * 1e15, -read("e_back")? * 1e15])
 }
 
+// Characterization runs each cell synchronously on one worker. Counting the
+// spawns on that worker includes every listing, measurement and retry
+// without affecting other cells or the caller's simulator configuration.
+thread_local! {
+    static PROCESSES_STARTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn count_invocations<T>(measure: impl FnOnce() -> T) -> (T, usize) {
+    let before = PROCESSES_STARTED.get();
+    let result = measure();
+    (result, PROCESSES_STARTED.get().wrapping_sub(before))
+}
+
 fn execute(mut deck: String) -> Result<String, Error> {
     deck.push_str(".end\n");
-    let output = run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
+    let output = run(&deck).map_err(Error::SimulatorIo)?;
     Ok(simulator_log(&output)?.into_owned())
 }
 
@@ -1514,6 +1527,7 @@ fn run(deck: &str) -> std::io::Result<Output> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    PROCESSES_STARTED.set(PROCESSES_STARTED.get().wrapping_add(1));
     let mut stdin = child.stdin.take().unwrap();
     // Drain both pipes even while a large model file is being written.
     std::thread::scope(|scope| {
