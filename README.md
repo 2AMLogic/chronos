@@ -144,10 +144,10 @@ graph for pin and arc comparisons. The output and the choice of error are
 independent of argument order and thread count. A bad corner file exits 1
 and names the corner. A corner name cannot contain `=`.
 
-Both report forms preserve finite slack values too large to scale during
-four-decimal rounding. For example, a max output delay of `1e305` ps on
-`inv_chain` now yields a numeric slack in the single-corner report. At
-`f51958c` the same command exited 1 during report validation.
+The multi-corner form keeps finite values too large to scale during
+four-decimal rounding, such as the slack under a max output delay of `1e305`
+ps. It exits 1 rather than write a number JSON cannot hold. The single-corner
+form is unchanged.
 
 ## Why build this
 

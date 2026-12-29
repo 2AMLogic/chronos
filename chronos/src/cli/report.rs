@@ -367,7 +367,7 @@ impl MergedReport {
     /// of a corner, in place. The corner of a row is the one chosen before.
     pub fn round(&mut self) {
         for row in &mut self.rows {
-            row.slack_ps = rounded(row.slack_ps);
+            row.slack_ps = rounded_keeping_finite(row.slack_ps);
         }
     }
 
@@ -587,6 +587,16 @@ impl TimingReport {
     /// a report of the oracle carries, in place. The clock definitions are
     /// left as the constraints state them.
     pub fn round(&mut self) {
+        self.round_with(rounded);
+    }
+
+    /// As [`TimingReport::round`], but a finite value too large to scale
+    /// stays as it is rather than becoming infinite, which JSON cannot hold.
+    pub fn round_keeping_finite(&mut self) {
+        self.round_with(rounded_keeping_finite);
+    }
+
+    fn round_with(&mut self, rounded: fn(f64) -> f64) {
         self.time_digits = DEFAULT_TIME_DIGITS;
         for endpoint in &mut self.endpoints {
             endpoint.slack_ps = rounded(endpoint.slack_ps);
@@ -630,6 +640,70 @@ impl TimingReport {
             row.actual_ps = rounded(row.actual_ps);
             row.slack_ps = rounded(row.slack_ps);
         }
+    }
+
+    /// Checks that every number of the report can be written as one: JSON
+    /// has none for an infinity or a NaN, and writes `null`, which
+    /// [`TimingReport::from_json`] does not read back.
+    pub fn check_finite(&self) -> Result<(), String> {
+        let finite = |values: &[f64]| values.iter().all(|value| value.is_finite());
+        let fail = |what: String| Err(format!("{what} holds a value that is not a finite number"));
+        for row in self.clock_limits.iter().flat_map(|limits| &limits.checks) {
+            if !finite(&[row.required_ps, row.actual_ps, row.slack_ps]) {
+                return fail(format!(
+                    "the {} limit at {:?} on clock {:?}",
+                    row.kind, row.pin, row.clock
+                ));
+            }
+        }
+        for clock in &self.clocks {
+            if !finite(&[clock.period_ps]) || !finite(&clock.waveform_ps) {
+                return fail(format!("clock {:?}", clock.name));
+            }
+        }
+        for endpoint in &self.endpoints {
+            if !finite(&[endpoint.slack_ps, endpoint.arrival_ps, endpoint.required_ps]) {
+                return fail(format!("the endpoint {:?}", endpoint.pin));
+            }
+        }
+        if !finite(&[self.worst_negative_slack_ps, self.total_negative_slack_ps]) {
+            return fail("a slack total".to_owned());
+        }
+        for path in &self.paths {
+            let mut values = vec![path.slack_ps, path.arrival_ps, path.required_ps];
+            for reference in path.launch_reference.iter().chain(&path.capture_reference) {
+                values.extend([
+                    reference.edge_ps,
+                    reference.latency_ps,
+                    reference.input_delay_ps,
+                ]);
+            }
+            for point in path.points.iter().chain(&path.capture_points) {
+                values.extend([point.arrival_ps, point.delay_ps]);
+                values.extend(
+                    [
+                        point.clock_latency_ps,
+                        point.derate,
+                        point.slew_ps,
+                        point.cap_ff,
+                    ]
+                    .into_iter()
+                    .flatten(),
+                );
+            }
+            for borrow in &path.borrows {
+                values.extend([borrow.borrowed_ps, borrow.limit_ps]);
+            }
+            values.extend(
+                path.adjustments
+                    .iter()
+                    .map(|adjustment| adjustment.delay_ps),
+            );
+            if !finite(&values) {
+                return fail(format!("the path to {:?}", path.endpoint));
+            }
+        }
+        Ok(())
     }
 
     /// Checks that the report agrees with itself: one path per endpoint, the
@@ -710,9 +784,14 @@ impl TimingReport {
     }
 }
 
+/// `value` to the nearest 0.0001.
+fn rounded(value: f64) -> f64 {
+    (value * 1e4).round() / 1e4
+}
+
 /// `value` to the nearest 0.0001. A value too large to scale has no digit
 /// there to round, and is kept as it is.
-fn rounded(value: f64) -> f64 {
+fn rounded_keeping_finite(value: f64) -> f64 {
     let scaled = value * 1e4;
     if scaled.is_finite() {
         scaled.round() / 1e4

@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 
 use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link_design, parse as parse_verilog, Design as Source, Netlist};
-use chronos::sdc;
+use chronos::sdc::{self, SdcErrorKind};
 use chronos::spef::{self, Spef};
-use chronos::sta::TimingConstraints;
+use chronos::sta::{SdcConversionError, TimingConstraints};
 
 /// The files of one design.
 pub struct DesignFiles {
@@ -43,7 +43,8 @@ impl DesignFiles {
         let source = parse_verilog(&verilog).map_err(located(&self.verilog))?;
         let netlist = link_source(&source, self.top.as_deref(), &library, &self.verilog)?;
         let text = read(&self.sdc)?;
-        let constraints = read_constraints(&text, &netlist, &library, &self.sdc)?;
+        let constraints = read_constraints(&text, &netlist, &library, &self.sdc)
+            .map_err(|error| error.message)?;
         let spef = self.spef.as_deref().map(read_spef).transpose()?;
         with(&Design {
             library: &library,
@@ -88,6 +89,15 @@ pub fn link_source<'a>(
     link_design(source, top, library).map_err(located(path))
 }
 
+/// Why [`read_constraints`] failed.
+pub struct ConstraintError {
+    /// The diagnostic, naming the SDC file.
+    pub message: String,
+    /// Whether the library's cells or arcs are what was being looked at, so
+    /// that the fault may be in the Liberty file and not in the SDC file.
+    pub library: bool,
+}
+
 /// The constraints of the SDC `text`, read from `path`, in the units and with
 /// the cells of `library`.
 pub fn read_constraints(
@@ -95,9 +105,27 @@ pub fn read_constraints(
     netlist: &Netlist<'_>,
     library: &Library,
     path: &Path,
-) -> Result<TimingConstraints, String> {
-    let sdc = sdc::parse(text, netlist, library).map_err(located(path))?;
-    TimingConstraints::try_from(&sdc).map_err(named(path))
+) -> Result<TimingConstraints, ConstraintError> {
+    let sdc = sdc::parse(text, netlist, library).map_err(|error| ConstraintError {
+        library: matches!(
+            error.kind,
+            SdcErrorKind::UnknownLibCell { .. }
+                | SdcErrorKind::UnknownLibPin { .. }
+                | SdcErrorKind::DrivingPinNeeded { .. }
+                | SdcErrorKind::NoDrivingArc { .. }
+                | SdcErrorKind::NoTimingArc { .. }
+        ),
+        message: located(path)(error),
+    })?;
+    TimingConstraints::try_from(&sdc).map_err(|error| ConstraintError {
+        library: matches!(
+            error,
+            SdcConversionError::ClockGraph { .. }
+                | SdcConversionError::MissingMaster { .. }
+                | SdcConversionError::AmbiguousMaster { .. }
+        ),
+        message: named(path)(error),
+    })
 }
 
 pub fn read(path: &Path) -> Result<String, String> {

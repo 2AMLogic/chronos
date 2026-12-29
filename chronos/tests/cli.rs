@@ -867,13 +867,11 @@ fn a_huge_slack_stays_a_number_in_the_merged_rows() {
         sdc: sdc.clone(),
         ..Files::of(fixture)
     };
-    let single = json(&stdout_of(files.run("report", &[])));
+    // The single-corner form stays as it was, and refuses this value.
+    fails(files.run("report", &[]), &["disagrees with its path"]);
     for extra in [&[][..], &["--corner-reports"][..]] {
         let output = two_corners(&cells, &cells, &fixture.verilog(), &sdc, extra);
         let merged = json(&stdout_of(output));
-        if !extra.is_empty() {
-            assert_eq!(merged["reports"][0]["report"], single);
-        }
         let rows = merged["rows"].as_array().expect("rows");
         assert!(rows.iter().all(|row| row["slack_ps"].is_f64()), "{merged}");
         assert!(rows
@@ -975,4 +973,106 @@ fn corners_finish_when_the_os_refuses_worker_threads() {
         }
     }
     assert_eq!(stdout_of(output.expect("prlimit runs")), expected);
+}
+
+/// A file of the harness's OpenSTA data.
+fn opensta(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../chronos-harness/tests/data/opensta")
+        .join(name)
+}
+
+#[test]
+fn a_clock_limit_without_a_json_number_is_refused_in_a_corner_report() {
+    let dir = scratch("corner_huge_limit");
+    let good = opensta("clock_limits/clock_limits.lib");
+    let verilog = opensta("clock_limits/clock_limits.v");
+    let sdc = opensta("clock_limits/clock_limits.sdc");
+    let cells = std::fs::read_to_string(&good).unwrap();
+
+    // Extrapolating this table overflows at corner `b`.
+    let (index, values) = ("index_1 (\"0, 100\")", "\"10, 110\"");
+    let start = cells.find("lu_table_template (width)").unwrap();
+    let template = &cells[start..start + cells[start..].find('}').unwrap()];
+    assert!(
+        template.contains(index) && cells.contains(values),
+        "{template}"
+    );
+    let bad = cells
+        .replace(template, &template.replace(index, "index_1 (\"0, 1\")"))
+        .replace(values, "\"10, 1e308\"");
+    let bad = write(&dir, "huge.lib", &bad);
+    for threads in ["1", "8"] {
+        let extra = ["--corner-reports", "--threads", threads];
+        fails(
+            two_corners(&good, &bad, &verilog, &sdc, &extra),
+            &["corner \"b\"", "limit at", "not a finite number"],
+        );
+    }
+
+    // A finite limit too large to scale stays a number.
+    let period = "min_period : 90";
+    assert!(cells.contains(period));
+    let large = write(
+        &dir,
+        "large.lib",
+        &cells.replace(period, "min_period : 1e305"),
+    );
+    let output = two_corners(&good, &large, &verilog, &sdc, &["--corner-reports"]);
+    let merged = String::from_utf8(stdout_of(output)).unwrap();
+    let merged = chronos::cli::report::MergedReport::from_json(&merged).unwrap();
+    let limits = merged.reports[1].report.clock_limits.as_ref().unwrap();
+    assert!(limits.checks.iter().any(|row| row.required_ps == 1e305));
+}
+
+#[test]
+fn a_library_fault_found_while_reading_the_constraints_names_the_library() {
+    let dir = scratch("corner_sdc_library_fault");
+    for (data, sdc, from, to) in [
+        (
+            "generated_clocks",
+            "generated_clocks/propagated.sdc",
+            "related_pin : \"A\";",
+            "related_pin : \"A_TYPO\";",
+        ),
+        (
+            "driving_cell",
+            "driving_cell/driving_cell.sdc",
+            "cell ( NAND2X )",
+            "cell ( NAND2X_GONE )",
+        ),
+    ] {
+        let (good, verilog) = if data == "generated_clocks" {
+            (fixtures::cells(), opensta("generated_clocks/divider.v"))
+        } else {
+            (
+                opensta("driving_cell/driving_cell.lib"),
+                opensta("driving_cell/driving_cell.v"),
+            )
+        };
+        let cells = std::fs::read_to_string(&good).unwrap();
+        // Only the inverter's arc, in the case of the clock graph.
+        let start = match data {
+            "generated_clocks" => cells.find("cell ( INV )").unwrap(),
+            _ => 0,
+        };
+        assert!(cells[start..].contains(from), "{data}");
+        let text = format!(
+            "{}{}",
+            &cells[..start],
+            cells[start..].replacen(from, to, 1)
+        );
+        let bad = write(&dir, &format!("{data}.lib"), &text);
+        let sdc = opensta(sdc);
+        for (a, b, name) in [(&good, &bad, "b"), (&bad, &good, "a")] {
+            fails(
+                two_corners(a, b, &verilog, &sdc, &[]),
+                &[
+                    &format!("corner {name:?}"),
+                    self::text(&bad),
+                    self::text(&sdc),
+                ],
+            );
+        }
+    }
 }

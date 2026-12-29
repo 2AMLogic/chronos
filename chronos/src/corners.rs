@@ -18,7 +18,9 @@ use chronos::netlist::{parse as parse_verilog, Netlist};
 use chronos::spef::Spef;
 use chronos::sta::{self, AnalysisOptions, Corner, CornerError, StaError};
 
-use crate::input::{link_source, located, read, read_constraints, read_library, read_spef};
+use crate::input::{
+    link_source, located, read, read_constraints, read_library, read_spef, ConstraintError,
+};
 use crate::timing::Fault;
 
 /// What the arguments say about the corners.
@@ -125,6 +127,16 @@ impl CornerFiles {
         Ok((library, spef))
     }
 
+    /// A failure to read the SDC file with this corner's library, naming
+    /// the Liberty file too where the fault may be in it.
+    fn constraint_error(&self, error: ConstraintError) -> String {
+        if error.library {
+            self.error(format!("{}: {}", self.liberty.display(), error.message))
+        } else {
+            self.error(error.message)
+        }
+    }
+
     /// `message` as a diagnostic of this corner.
     fn error(&self, message: impl std::fmt::Display) -> String {
         format!("corner {:?}: {message}", self.name)
@@ -168,8 +180,8 @@ pub fn report(
     // every library has to elaborate the Verilog file alike, and to read the
     // SDC file alike: its units and the cells it drives ports with.
     let text = read(sdc)?;
-    let constraints =
-        read_constraints(&text, &netlist, library, sdc).map_err(|error| first.error(error))?;
+    let constraints = read_constraints(&text, &netlist, library, sdc)
+        .map_err(|error| first.constraint_error(error))?;
     for (corner, (library, _)) in files.iter().zip(&read_corners).skip(1) {
         let liberty = corner.liberty.display();
         let linked = link_source(&source, top, library, verilog)
@@ -182,8 +194,8 @@ pub fn report(
                 first.name
             )));
         }
-        let own =
-            read_constraints(&text, &linked, library, sdc).map_err(|error| corner.error(error))?;
+        let own = read_constraints(&text, &linked, library, sdc)
+            .map_err(|error| corner.constraint_error(error))?;
         if own != constraints {
             return Err(corner.error(format!(
                 "{liberty}: reads {} otherwise than the library of corner {:?} does (other \
@@ -259,9 +271,10 @@ pub fn report(
     if args.reports {
         for corner in &timing.corners {
             let mut report = TimingReport::from_sta(&netlist.module, &constraints, &corner.result);
-            report.round();
+            report.round_keeping_finite();
             report
                 .validate()
+                .and_then(|()| report.check_finite())
                 .map_err(|error| format!("corner {:?}: {error}", corner.name))?;
             merged.reports.push(CornerReport {
                 corner: corner.name.clone(),
