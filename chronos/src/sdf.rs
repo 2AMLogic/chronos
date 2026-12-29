@@ -22,13 +22,16 @@
 //!   delay at its output pin, an `INTERCONNECT` one delay where the two are
 //!   equal, under both analyses, and the two where they differ. Which delay is
 //!   stated, and at which transition its table is read, is set out with
-//!   [`Annotations`].
+//!   [`Annotations`]. Three-state control arcs are omitted because these
+//!   two-delay entries cannot encode transitions to and from high impedance.
 //! * **Checks.** The `CELL` of an instance with a check holds a
 //!   `TIMINGCHECK` with one `SETUP`, `HOLD`, `RECOVERY` or `REMOVAL` entry
 //!   per check and data edge: `(posedge D) (posedge CK)`,
 //!   `(negedge D) (posedge CK)`, and with `negedge CK` for a check at a
 //!   falling clock edge. A recovery or removal check has an entry for each
 //!   data edge whose table the cell states, as a reset pin states one alone.
+//!   Non-sequential checks use `SETUP` and `HOLD` on the checked data edge
+//!   and the positive edge of the related pin when a clock reaches it.
 //! * **Triples.** Every value is a triple `(min::max)`. The min end is what
 //!   the `Min` analysis states and the max end what the `Max` analysis
 //!   states; the typical value is left empty, since the analysis computes
@@ -326,9 +329,9 @@ fn unknown(what: String) -> SdfError {
 /// clock edge it is sensitive to; `None` for any other check.
 fn keyword(timing_type: TimingType) -> Option<(&'static str, &'static str)> {
     Some(match timing_type {
-        TimingType::SetupRising => ("SETUP", "posedge"),
+        TimingType::SetupRising | TimingType::NonSeqSetupRising => ("SETUP", "posedge"),
         TimingType::SetupFalling => ("SETUP", "negedge"),
-        TimingType::HoldRising => ("HOLD", "posedge"),
+        TimingType::HoldRising | TimingType::NonSeqHoldRising => ("HOLD", "posedge"),
         TimingType::HoldFalling => ("HOLD", "negedge"),
         TimingType::RecoveryRising => ("RECOVERY", "posedge"),
         TimingType::RecoveryFalling => ("RECOVERY", "negedge"),

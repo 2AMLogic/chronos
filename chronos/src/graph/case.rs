@@ -193,8 +193,9 @@ impl Values {
         pin: &str,
         arc: &TimingArc,
         role: Role,
+        base: Option<TimingSense>,
     ) -> Option<Option<TimingSense>> {
-        let stated = Some(arc.timing_sense);
+        let stated = Some(base);
         if self.values.is_empty() || !self.touches(index, cell) {
             return stated;
         }

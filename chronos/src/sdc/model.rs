@@ -25,7 +25,7 @@
 use std::collections::BTreeMap;
 
 use crate::graph::{DisabledTiming, Role};
-use crate::liberty::{Direction, Library, Pin, TimingArc};
+use crate::liberty::{Direction, Library, Pin, TimingArc, TimingType};
 use crate::netlist::{NetId, Netlist, Terminal};
 
 use super::SdcErrorKind;
@@ -1487,8 +1487,8 @@ pub(crate) fn is_output(direction: Direction) -> bool {
 /// where `pin` is `None`; the input pin `from_pin`, or where it is `None` the
 /// first input pin of the cell, in the order the library states its pins,
 /// that has a delay arc to the output pin; and that arc, the first of the
-/// ones from the input pin. A delay arc is a timing group with a related pin
-/// that is no check.
+/// ones from the input pin, or the last control group in a tri-state pair.
+/// A delay arc is a timing group with a related pin that is no check.
 ///
 /// # Errors
 ///
@@ -1532,6 +1532,7 @@ pub(crate) fn driving_arc<'lib>(
     let delay = |arc: &&'lib TimingArc| {
         arc.related_pin.is_some()
             && Role::of(arc.timing_type, true).is_some_and(|role| !matches!(role, Role::Check(_)))
+            && pin.arc_sense(arc).is_some()
     };
     let no_arc = |from_pin: Option<&str>| SdcErrorKind::NoDrivingArc {
         cell: lib_cell.into(),
@@ -1539,9 +1540,24 @@ pub(crate) fn driving_arc<'lib>(
         from_pin: from_pin.map(Into::into),
     };
     let from = |related: &str| {
-        pin.timing
+        let mut arcs = pin
+            .timing
             .iter()
-            .find(|arc| delay(arc) && arc.related_pin.as_deref() == Some(related))
+            .filter(|arc| delay(arc) && arc.related_pin.as_deref() == Some(related));
+        let first = arcs.next()?;
+        // The last enable/disable group supplies the external driver's two tables.
+        if first
+            .timing_type
+            .is_some_and(TimingType::is_three_state_control)
+        {
+            arcs.rfind(|arc| {
+                arc.timing_type
+                    .is_some_and(TimingType::is_three_state_control)
+            })
+            .or(Some(first))
+        } else {
+            Some(first)
+        }
     };
     let arc = match from_pin {
         Some(name) => {

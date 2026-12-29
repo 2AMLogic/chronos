@@ -202,6 +202,9 @@
 //!   alone, and turns the edge over otherwise. OpenSTA 3.1.0 reads the
 //!   function of every arc that states no sense, so the two differ on an
 //!   arc of several inputs whose function rises with its related pin.
+//!   For a three-state control pin the last control group supplies the
+//!   tables. A positive sense uses the rising input slew for either output
+//!   edge, and a negative or non-unate sense uses the falling input slew.
 //! * The transition at the port is that of the arc's transition table. The
 //!   delay the arrival pays is what the load adds to the arc's delay table,
 //!   its value at the load less its value at no load, so that the intrinsic
@@ -231,7 +234,9 @@
 //! delay and its output transition from its tables, at the transition on its
 //! related pin and the capacitance of the net that the pin it sits on drives.
 //! Which input edges give which output edge follows the arc's `timing_sense`;
-//! an arc that states none is read as `non_unate`. The clock-to-output arc of
+//! an ordinary delay arc with no sense is read as `non_unate`. A three-state
+//! control arc can derive its sense from the high-impedance condition.
+//! The clock-to-output arc of
 //! a register, `rising_edge` or `falling_edge`, is a delay arc of the same
 //! kind that the rising, or the falling, edge at the clock pin alone launches.
 //! So is the `clear` or `preset` arc of a register, unless
@@ -288,6 +293,24 @@
 //! at the related pin for a `*_rising` type, the falling one for a
 //! `*_falling` type.
 //!
+//! # Three-state control and non-sequential checks
+//!
+//! A `three_state_enable` or `three_state_disable` arc can produce both
+//! output transitions. A positive sense launches both from a rising control
+//! edge, a negative sense from a falling edge, and a non-unate sense from
+//! either edge. With no explicit sense, the `three_state` expression selects
+//! the input edge that clears the high-impedance condition for enable or
+//! sets it for disable. Without either attribute both input edges can launch.
+//! A clock can traverse the control arc as data. Its waveform propagates
+//! through the buffer's data arc only.
+//!
+//! A `non_seq_setup_rising` or `non_seq_hold_rising` check times the data
+//! edges with constraint tables against a rising clock edge on the related
+//! pin. With no such clock it contributes no check. As in OpenSTA 3.1.0,
+//! the capture reference starts at zero plus clock latency for both checks.
+//! The launch keeps its phase and an explicit multicycle exception moves
+//! the capture reference by its usual offset.
+//!
 //! # Clear and preset arcs
 //!
 //! A `timing` group of `timing_type : clear` or `preset` is a delay arc from
@@ -329,8 +352,8 @@
 //!
 //! `rise_constraint` and `fall_constraint` are read at the transition of the
 //! clock edge and that of the data edge. The check with the least slack
-//! across the data and capture edges is reported. A setup or hold check needs a table for each
-//! data edge. A recovery or removal check constrains one edge of its pin,
+//! across the data and capture edges is reported. A sequential setup or hold
+//! check needs a table for each data edge. A recovery or removal check constrains one edge of its pin,
 //! the one that ends or begins the reset, and a cell states its table alone:
 //! a data edge without a table has no check, and that is not an error.
 //!
@@ -481,7 +504,7 @@
 //! arrival reaches, under both analyses. [`sdf::write`](crate::sdf::write)
 //! writes them as an SDF file.
 //!
-//! Without delay bounds, a check whose clock pin no clock reaches returns
+//! Without delay bounds, a sequential check whose clock pin no clock reaches returns
 //! [`StaError::NoCaptureClock`].
 //!
 //! # Clock groups and uncertainty between clocks
@@ -2173,6 +2196,8 @@ impl MinMax {
 ///   visited, so the rising one is kept. The same choice is made over the
 ///   arcs of several `timing()` groups between the same two pins. A delay
 ///   so stated is the delay of that arc on the path a timing report lists.
+/// * Three-state enable and disable arcs are omitted. The two output delays
+///   in an [`ArcDelays`] cannot distinguish transitions to and from high impedance.
 /// * **One output edge alone, by its type.** A `clear` arc gives a falling
 ///   output edge alone and a `preset` arc a rising one, from the input edges
 ///   its `timing_sense` names. Its other output edge is left empty under
@@ -2271,12 +2296,13 @@ pub struct ArcDelays {
 pub struct CheckValues {
     /// The checked pin, as an index into the instance's `pins`.
     pub pin: usize,
-    /// The clock pin of the check, likewise.
+    /// The related pin of the check, likewise.
     pub related: usize,
     /// Which check it is: [`TimingType::SetupRising`], [`TimingType::SetupFalling`],
     /// [`TimingType::HoldRising`], [`TimingType::HoldFalling`],
     /// [`TimingType::RecoveryRising`], [`TimingType::RecoveryFalling`],
-    /// [`TimingType::RemovalRising`] or [`TimingType::RemovalFalling`].
+    /// [`TimingType::RemovalRising`], [`TimingType::RemovalFalling`],
+    /// [`TimingType::NonSeqSetupRising`] or [`TimingType::NonSeqHoldRising`].
     pub timing_type: TimingType,
     /// The value for a rising data edge.
     pub rise: MinMax,
@@ -2406,8 +2432,12 @@ impl CheckKind {
     /// a graph is.
     fn of(timing_type: TimingType) -> Option<Self> {
         match timing_type {
-            TimingType::SetupRising | TimingType::SetupFalling => Some(Self::Setup),
-            TimingType::HoldRising | TimingType::HoldFalling => Some(Self::Hold),
+            TimingType::SetupRising | TimingType::SetupFalling | TimingType::NonSeqSetupRising => {
+                Some(Self::Setup)
+            }
+            TimingType::HoldRising | TimingType::HoldFalling | TimingType::NonSeqHoldRising => {
+                Some(Self::Hold)
+            }
             TimingType::RecoveryRising | TimingType::RecoveryFalling => Some(Self::Recovery),
             TimingType::RemovalRising | TimingType::RemovalFalling => Some(Self::Removal),
             _ => None,
@@ -2503,6 +2533,10 @@ pub enum Adjustment {
     Setup(f64),
     /// The hold time of a check in ps, which adds to the capture time.
     Hold(f64),
+    /// The setup margin between two cell pins, relative to a zero-cycle reference.
+    NonSeqSetup(f64),
+    /// The hold margin between two cell pins, relative to a zero-cycle reference.
+    NonSeqHold(f64),
     /// The recovery time of a check in ps, which comes off the capture time.
     Recovery(f64),
     /// The removal time of a check in ps, which adds to the capture time.
@@ -2530,12 +2564,14 @@ impl Adjustment {
     pub fn signed(self) -> f64 {
         match self {
             Self::OutputDelay(delay)
+            | Self::NonSeqSetup(delay)
             | Self::Setup(delay)
             | Self::Recovery(delay)
             | Self::SetupUncertainty(delay)
             | Self::HoldReconvergence(delay) => -delay,
             Self::MaxDelay(delay)
             | Self::MinDelay(delay)
+            | Self::NonSeqHold(delay)
             | Self::Hold(delay)
             | Self::Removal(delay)
             | Self::HoldUncertainty(delay)
@@ -3945,8 +3981,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     fn run(&mut self) -> Result<TimingResult, StaError> {
         self.check_numbers()?;
         self.starts = self.find_starts()?;
-        let endpoints = self.endpoints()?;
+        let mut endpoints = self.endpoints()?;
         self.propagate(&endpoints, None)?;
+        endpoints.retain(|ep| self.active_endpoint(ep, &self.clock_uses));
         self.source_paths = self.source_paths()?;
         let mut paths = Vec::new();
         let mut checks = Vec::new();
@@ -4120,9 +4157,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         // instance, in the order the cell first states each pair of pins.
         let mut groups: Vec<Vec<ArcEdges>> = vec![Vec::new(); instances];
         for (e, edge) in self.graph.edges.iter().enumerate() {
-            let EdgeKind::Arc { .. } = &edge.kind else {
+            if !matches!(edge.kind, EdgeKind::Arc { .. }) || edge.is_three_state_control() {
                 continue;
-            };
+            }
             let (instance, from, to) = match (self.terminal(edge.from.0), self.terminal(edge.to.0))
             {
                 (Terminal::Pin { pin: from, .. }, Terminal::Pin { instance, pin: to }) => {
@@ -4359,8 +4396,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// The value of `check` on `v` for the data edge `edge` under each
     /// analysis: its table at the transition of the data edge under that
     /// analysis and at the transition of the clock edge under the other. A
-    /// recovery or removal check states nothing for a data edge whose table
-    /// the arc does not.
+    /// recovery, removal or non-sequential check states a value only for a
+    /// data edge with a constraint table.
     fn check_values(
         &self,
         v: VertexId,
@@ -4378,7 +4415,13 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     .filter(|arrival| arrival.tag.is_clock_network()),
                 opposite,
             )
-            .or_else(|| capture.worst(opposite, clock_edge));
+            .or_else(|| {
+                if check.timing_type.is_non_sequential() {
+                    None
+                } else {
+                    capture.worst(opposite, clock_edge)
+                }
+            });
             let data = self.arrivals[analysis.index()][v.0]
                 .on_edge(edge)
                 .filter(|arrival| !arrival.tag.is_clock_network());
@@ -4625,7 +4668,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// charge it ([`Analyzer::network_latency`]).
     fn start_network_latency(&self, launch: usize, analysis: Analysis, edge: Transition) -> f64 {
         let at = &self.launches[launch];
-        if at.clock.propagation == ClockPropagation::Ideal && self.graph.vertices[at.port.0].clock {
+        if at.clock.propagation == ClockPropagation::Ideal
+            && self.graph.vertices[at.port.0].takes_clock(edge)
+        {
             at.clock.latency.network.get(analysis, edge)
         } else {
             0.0
@@ -4973,11 +5018,20 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             cell.pin.as_str(),
             cell.from_pin.as_str(),
         );
-        let input = match if inverts(arc.timing_sense, pin.function.as_ref(), &cell.from_pin) {
+        let from = if arc
+            .timing_type
+            .is_some_and(TimingType::is_three_state_control)
+        {
+            match pin.arc_sense(arc).flatten() {
+                Some(TimingSense::PositiveUnate) => Transition::Rise,
+                _ => Transition::Fall,
+            }
+        } else if inverts(arc.timing_sense, pin.function.as_ref(), &cell.from_pin) {
             to.opposite()
         } else {
             to
-        } {
+        };
+        let input = match from {
             Transition::Rise => cell.input_transition.rise,
             Transition::Fall => cell.input_transition.fall,
         };
@@ -5152,7 +5206,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                                 &arrivals,
                             )?;
                             for step in steps.into_iter().flatten() {
-                                let latency = self.network_latency(e, &source, analysis);
+                                let latency = self.network_latency(e, &source, to, analysis);
                                 let derate = self.derate(e, &source, analysis);
                                 candidates.push((
                                     to,
@@ -5414,7 +5468,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             // Use the clock waveform for clock-to-output arcs and branches
             // serving only the clock network.
             let mut waveform = false;
-            if clock_to_output(edge) || !(demand.data || demand.physical) {
+            if !edge.is_three_state_control()
+                && (clock_to_output(edge) || !(demand.data || demand.physical))
+            {
                 for &(tag, slots) in &arrivals[edge.from.0].states {
                     let Some(source) = slots[from.index()].filter(|_| tag.is_clock_network())
                     else {
@@ -5437,7 +5493,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 // either polarity when the branch meets ordinary data.
                 if self.clock_uses.get(edge.from.0).is_some_and(|uses| {
                     let source = uses[from.index()];
-                    source.clock_branch && !(demand.physical || (demand.data && source.waveform))
+                    source.clock_branch && !(demand.physical || (demand.data && source.clock_data))
                 }) {
                     continue;
                 }
@@ -5548,7 +5604,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let source_tag = source.tag;
         let edge = &self.graph.edges[e.0];
         let launches_data = clock_to_output(edge);
-        if !carries(edge, from, to) || !self.accepts(edge.to, to, source_tag, has_clock) {
+        if !carries(edge, from, to)
+            || (source_tag.is_clock_network() && edge.is_three_state_control())
+            || !self.accepts(edge.to, to, source_tag, has_clock)
+        {
             return Ok([None, None]);
         }
         let mut tag = if launches_data {
@@ -5856,6 +5915,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             .iter()
             .find(|check| {
                 check.related == latch.enable
+                    && !check.timing_type.is_non_sequential()
                     && timed_under(check.timing_type, Analysis::Max)
                     && clock_edge_of(check.timing_type) == latch.opens.opposite()
             })
@@ -5889,7 +5949,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     ) -> Result<(f64, f64), StaError> {
         let edge = &self.graph.edges[e.0];
         if self.ideal_edge(source.tag, edge) {
-            return Ok((self.network_latency(e, source, analysis), source.slew));
+            return Ok((self.network_latency(e, source, to, analysis), source.slew));
         }
         let (delay, slew) = self.physical_timing(edge, source.slew, to)?;
         Ok((self.scaled_delay(e, source, analysis, delay)?, slew))
@@ -5967,14 +6027,20 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// every other. A gate that checks its enable against its clock input
     /// and passes the clock on pays it there, not again at the flip-flop
     /// behind it.
-    fn network_latency(&self, e: EdgeId, source: &Arrival, analysis: Analysis) -> f64 {
+    fn network_latency(
+        &self,
+        e: EdgeId,
+        source: &Arrival,
+        to: Transition,
+        analysis: Analysis,
+    ) -> f64 {
         let edge = &self.graph.edges[e.0];
         match source.tag {
             ArrivalTag::Clock {
                 launch,
                 source_edge,
             } if self.ideal_edge(source.tag, edge)
-                && self.graph.vertices[edge.to.0].clock
+                && self.graph.vertices[edge.to.0].takes_clock(to)
                 && source.network == 0.0 =>
             {
                 self.launches[launch]
@@ -6175,7 +6241,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             Transition::Fall => &arc.fall_constraint,
         };
         let Some(table) = table else {
-            if is_recovery_or_removal(check.timing_type) {
+            if is_recovery_or_removal(check.timing_type) || check.timing_type.is_non_sequential() {
                 return Ok(None);
             }
             return Err(self.missing_table(v, arc, name));
@@ -6514,9 +6580,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
 
     /// The capture clock edges the checks on `v` are made against under
     /// `analysis`: for each check the analysis times, every clock that
-    /// reaches its clock pin on the edge the check captures on. Where none
-    /// does, only a delay bound can time the check, and the edge is given
-    /// without a clock, at the worst transition at the pin.
+    /// reaches its related pin on the capture edge. Without a clock, only a
+    /// sequential check under a delay bound can be timed. That check takes
+    /// the worst transition at the pin.
     ///
     /// # Errors
     ///
@@ -6548,6 +6614,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                         .filter(|latch| {
                             analysis == Analysis::Max
                                 && check.related == latch.enable
+                                && !check.timing_type.is_non_sequential()
                                 && clock_edge == latch.opens.opposite()
                         })
                         .and_then(|latch| self.latch_window(latch, launch, clock));
@@ -6561,6 +6628,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 }
             }
             if captures.len() == before {
+                if check.timing_type.is_non_sequential() {
+                    continue;
+                }
                 // Disabled timing took the clock edge away: the check is not
                 // made.
                 let cut = self
@@ -6729,20 +6799,28 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 // the closest launch edge at or after it for hold, over the
                 // common period of the two clocks. The pins of the path are
                 // reported on the cycles of that pair.
-                let (launch_cycles, capture_cycles) = match (capture, launch) {
-                    (Some(capture), Some(launch)) => {
-                        paired_edges(launch, capture.waveform(), analysis).map_err(|error| {
-                            pair_error(
-                                error,
-                                pin.to_owned(),
-                                launch,
-                                capture.name,
-                                capture.waveform(),
-                            )
-                        })?
+                let (data_shift, capture_shift) = match (check, capture, launch) {
+                    // The non-sequential check measures separation from a zero
+                    // reference, retaining the latency to the related pin.
+                    (Adjustment::NonSeqSetup(_) | Adjustment::NonSeqHold(_), _, _) => {
+                        (0.0, -capture_phase)
+                    }
+                    (_, Some(capture), Some(launch)) => {
+                        let (i, j) = paired_edges(launch, capture.waveform(), analysis).map_err(
+                            |error| {
+                                pair_error(
+                                    error,
+                                    pin.to_owned(),
+                                    launch,
+                                    capture.name,
+                                    capture.waveform(),
+                                )
+                            },
+                        )?;
+                        (i * launch_period, j * period)
                     }
                     // An explicit arrival that names no clock.
-                    _ => unclocked_edges(analysis),
+                    _ => (0.0, unclocked_edges(analysis).1 * period),
                 };
                 // A multicycle path counts its setup cycles, which move the
                 // hold check too, in one clock and its hold cycles in
@@ -6765,8 +6843,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                                 }
                     }
                 };
-                let shift = capture_cycles * period + multicycle;
-                (launch_cycles * launch_period, clock_time + shift, shift)
+                let shift = capture_shift + multicycle;
+                (data_shift, clock_time + shift, shift)
             }
             Requirement::Delay(bound) => {
                 // Remove waveform phase on both sides, keeping latency.
@@ -7357,6 +7435,13 @@ fn propagates(
     from: Transition,
     to: Transition,
 ) -> bool {
+    if timing_type.is_some_and(TimingType::is_three_state_control) {
+        return match sense {
+            Some(TimingSense::PositiveUnate) => from == Transition::Rise,
+            Some(TimingSense::NegativeUnate) => from == Transition::Fall,
+            Some(TimingSense::NonUnate) | None => true,
+        };
+    }
     // A clear arc drives its pin low and a preset arc high, so each gives
     // one output edge alone; which input edges launch it is its sense's to
     // say, as for any other arc.
@@ -7390,20 +7475,9 @@ fn clock_to_output(edge: &Edge<'_>) -> bool {
 /// recovery check under `Max`, a hold or a removal check under `Min`.
 fn timed_under(timing_type: TimingType, analysis: Analysis) -> bool {
     matches!(
-        (timing_type, analysis),
-        (
-            TimingType::SetupRising
-                | TimingType::SetupFalling
-                | TimingType::RecoveryRising
-                | TimingType::RecoveryFalling,
-            Analysis::Max
-        ) | (
-            TimingType::HoldRising
-                | TimingType::HoldFalling
-                | TimingType::RemovalRising
-                | TimingType::RemovalFalling,
-            Analysis::Min
-        )
+        (CheckKind::of(timing_type), analysis),
+        (Some(CheckKind::Setup | CheckKind::Recovery), Analysis::Max)
+            | (Some(CheckKind::Hold | CheckKind::Removal), Analysis::Min)
     )
 }
 
@@ -7430,9 +7504,11 @@ fn clock_edge_of(timing_type: TimingType) -> Transition {
     }
 }
 
-/// The adjustment for a check of one of the eight timed types.
+/// The required-time adjustment for a timed check.
 fn check_adjustment(timing_type: TimingType, value: f64) -> Adjustment {
     match timing_type {
+        TimingType::NonSeqSetupRising => Adjustment::NonSeqSetup(value),
+        TimingType::NonSeqHoldRising => Adjustment::NonSeqHold(value),
         TimingType::SetupRising | TimingType::SetupFalling => Adjustment::Setup(value),
         TimingType::RecoveryRising | TimingType::RecoveryFalling => Adjustment::Recovery(value),
         TimingType::HoldRising | TimingType::HoldFalling => Adjustment::Hold(value),

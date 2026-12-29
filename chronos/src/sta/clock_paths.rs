@@ -19,6 +19,9 @@ pub(super) struct ClockUses {
     slew_only_clock: bool,
     /// An edge of a clock waveform can reach this pin and polarity.
     pub(super) waveform: bool,
+    /// An active clock edge can reach the pin as data, including through a
+    /// three-state control arc that the clock network itself cannot cross.
+    pub(super) clock_data: bool,
     pub(super) network: bool,
     pub(super) data: bool,
     /// Data reconvergence needs the physical slew along this branch.
@@ -71,7 +74,9 @@ impl Analyzer<'_, '_> {
             let data_pin = vertex.latch.is_some_and(|latch| latch.data == v);
             let kept = vertex.fanout.iter().map(|e| &self.graph.edges[e.0]);
             for edge in kept.chain(removed[v.0].iter().copied()) {
-                if clock_to_output(edge) || (data_pin && matches!(edge.kind, EdgeKind::Arc { .. }))
+                if edge.is_three_state_control()
+                    || clock_to_output(edge)
+                    || (data_pin && matches!(edge.kind, EdgeKind::Arc { .. }))
                 {
                     continue;
                 }
@@ -83,6 +88,21 @@ impl Analyzer<'_, '_> {
             }
         }
         reached
+    }
+
+    /// A non-sequential check only makes a timing endpoint when a waveform
+    /// reaches the reference edge. Otherwise the pin can still carry data.
+    pub(super) fn active_endpoint(&self, endpoint: &Endpoint<'_>, uses: &[[ClockUses; 2]]) -> bool {
+        !matches!(endpoint.kind, End::Checks)
+            || self.graph.vertices[endpoint.vertex.0]
+                .checks
+                .iter()
+                .any(|check| {
+                    !check.timing_type.is_non_sequential()
+                        || uses
+                            .get(check.related.0)
+                            .is_some_and(|at| at[Transition::Rise.index()].waveform)
+                })
     }
 
     pub(super) fn clock_uses(&self, endpoints: &[Endpoint<'_>]) -> Vec<[ClockUses; 2]> {
@@ -104,7 +124,8 @@ impl Analyzer<'_, '_> {
                 if let Some(start) = start {
                     match start.source {
                         StartSource::Clock(launch) => {
-                            at.waveform = self.launches[launch].clock.edge(to).is_some()
+                            at.waveform = self.launches[launch].clock.edge(to).is_some();
+                            at.clock_data = at.waveform;
                         }
                         StartSource::Input(reference) => {
                             at.data = *reference != InputReference::PathDelayOnly
@@ -128,7 +149,10 @@ impl Analyzer<'_, '_> {
                     } else {
                         at.clock_branch |= source.clock_branch;
                         at.slew_only_clock |= source.slew_only_clock;
-                        at.waveform |= source.waveform;
+                        at.clock_data |= source.clock_data;
+                        at.waveform |= source.waveform
+                            && !edge.is_three_state_control()
+                            && self.graph.latch_arc(edge).is_none();
                         at.data |= source.data;
                         at.physical |= source.physical;
                     }
@@ -148,10 +172,13 @@ impl Analyzer<'_, '_> {
         let mut clock_only_outputs = Vec::new();
         for endpoint in endpoints {
             let v = endpoint.vertex;
+            if !self.active_endpoint(endpoint, &uses) {
+                continue;
+            }
             for to in EDGES_BY_INDEX {
                 let at = &mut uses[v.0][to.index()];
                 match endpoint.kind {
-                    End::Output(None) if at.waveform && !at.data => {
+                    End::Output(None) if at.clock_data && !at.data => {
                         clock_only_outputs.push((v, to))
                     }
                     End::Output(None) => {}
@@ -163,7 +190,7 @@ impl Analyzer<'_, '_> {
         // clock branch's physical slew, even if only a delay bound times
         // that data path. Timing tags still follow the endpoint rules.
         for at in uses.iter_mut().flatten() {
-            at.data &= at.waveform;
+            at.data &= at.clock_data;
             // A retained slew can bring either side of a data/clock meeting
             // across the cut. It can also meet a live clock branch as a
             // physical transition with no waveform of its own.
@@ -187,7 +214,7 @@ impl Analyzer<'_, '_> {
         for &v in self.graph.order.iter().rev() {
             for to in EDGES_BY_INDEX {
                 let at = &mut uses[v.0][to.index()];
-                at.network |= self.graph.vertices[v.0].clock || limited[v.0] || !at.data;
+                at.network |= self.graph.vertices[v.0].takes_clock(to) || limited[v.0] || !at.data;
                 let needed = *at;
                 let generated = self.generated_at(v).is_some();
                 if let Some(driver) = self.graph.vertices[v.0].slew_from {
@@ -196,8 +223,8 @@ impl Analyzer<'_, '_> {
                 for (edge, from) in self.fanin_transitions(v, to) {
                     if !clock_to_output(edge) {
                         let source = &mut uses[edge.from.0][from.index()];
-                        source.data |= needed.data && source.waveform && !generated;
-                        source.network |= needed.network;
+                        source.data |= needed.data && source.clock_data && !generated;
+                        source.network |= needed.network && !edge.is_three_state_control();
                         source.physical |= needed.physical;
                     }
                 }

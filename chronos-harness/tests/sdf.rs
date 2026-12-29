@@ -265,8 +265,8 @@ fn the_oracle_sdf_agrees_with_ours_value_for_value() {
             let stated = entry.values.len();
             assert!(stated == outputs || (entry.kind == "IOPATH" && stated == 1));
             for (edge, value) in ours.values.iter().enumerate() {
-                for end in 0..2 {
-                    let (a, b) = (entry.values[edge.min(stated - 1)][end], value[end]);
+                let expected = &entry.values[edge.min(stated - 1)];
+                for (a, b) in expected.iter().zip(value) {
                     assert_eq!(a.is_some(), b.is_some(), "{entry:?} vs {ours:?}");
                     if let (Some(a), Some(b)) = (a, b) {
                         assert!(

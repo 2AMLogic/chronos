@@ -1,0 +1,131 @@
+CHRONOS_DESIGN	set_reset
+CHRONOS_CLOCK	ck	80.000000
+CHRONOS_SOURCE	ck	ck
+CHRONOS_CLOCK	release	100.000000
+CHRONOS_SOURCE	release	rn
+Clock                   Period          Waveform
+----------------------------------------------------
+ck                     80.0000      4.0000   44.0000
+release               100.0000      0.0000   50.0000
+Startpoint: ff (rising edge-triggered flip-flop clocked by ck)
+Endpoint: q (output port clocked by ck)
+Path Group: ck
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              4.0000    4.0000   clock ck (rise edge)
+                              0.0000    4.0000   clock source latency
+     1    2.0000    0.0000    0.0000    4.0000 ^ ck (in)
+                                                 ck (net)
+                    0.0000    0.0000    4.0000 ^ ff/CK (DFFSR)
+     1    0.0000    2.0000    6.0000   10.0000 ^ ff/Q (DFFSR)
+                                                 q (net)
+                    2.0000    0.0000   10.0000 ^ q (out)
+                                       10.0000   data arrival time
+
+                              4.0000    4.0000   clock ck (rise edge)
+                              0.0000    4.0000   clock network delay (propagated)
+                              0.0000    4.0000   clock reconvergence pessimism
+                             -5.0000   -1.0000   output external delay
+                                       -1.0000   data required time
+-------------------------------------------------------------------------------------
+                                       -1.0000   data required time
+                                      -10.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       11.0000   slack (MET)
+
+
+Startpoint: sn (input port clocked by ck)
+Endpoint: ff (rising edge-triggered flip-flop clocked by release)
+Path Group: release
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              4.0000    4.0000   clock ck (rise edge)
+                              0.0000    4.0000   clock network delay (propagated)
+                             11.0000   15.0000 ^ input external delay
+     1    4.0000    3.0000    0.0000   15.0000 ^ sn (in)
+                                                 sn (net)
+                    3.0000    0.0000   15.0000 ^ ff/SN (DFFSR)
+                                       15.0000   data arrival time
+
+                              0.0000    0.0000   clock release (rise edge)
+                              0.0000    0.0000   clock source latency
+     1    1.0000    3.0000    0.0000    0.0000 ^ rn (in)
+                                                 rn (net)
+                    3.0000    0.0000    0.0000 ^ refbuf/A (TBUF)
+     2    3.0000    4.0000    3.0000    3.0000 ^ refbuf/Y (TBUF)
+                                                 reset_n (net)
+                    4.0000    0.0000    3.0000 ^ ff/RN (DFFSR)
+                              0.0000    3.0000   clock reconvergence pessimism
+                              7.0000   10.0000   library non-sequential hold time
+                                       10.0000   data required time
+-------------------------------------------------------------------------------------
+                                       10.0000   data required time
+                                      -15.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                        5.0000   slack (MET)
+
+
+Startpoint: ff (rising edge-triggered flip-flop clocked by ck)
+Endpoint: q (output port clocked by ck)
+Path Group: ck
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              4.0000    4.0000   clock ck (rise edge)
+                              0.0000    4.0000   clock source latency
+     1    2.0000    0.0000    0.0000    4.0000 ^ ck (in)
+                                                 ck (net)
+                    0.0000    0.0000    4.0000 ^ ff/CK (DFFSR)
+     1    0.0000    3.0000    8.0000   12.0000 v ff/Q (DFFSR)
+                                                 q (net)
+                    3.0000    0.0000   12.0000 v q (out)
+                                       12.0000   data arrival time
+
+                             84.0000   84.0000   clock ck (rise edge)
+                              0.0000   84.0000   clock network delay (propagated)
+                              0.0000   84.0000   clock reconvergence pessimism
+                             -5.0000   79.0000   output external delay
+                                       79.0000   data required time
+-------------------------------------------------------------------------------------
+                                       79.0000   data required time
+                                      -12.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       67.0000   slack (MET)
+
+
+Startpoint: sn (input port clocked by ck)
+Endpoint: ff (rising edge-triggered flip-flop clocked by release)
+Path Group: release
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              4.0000    4.0000   clock ck (rise edge)
+                              0.0000    4.0000   clock network delay (propagated)
+                             25.0000   29.0000 ^ input external delay
+     1    4.0000    3.0000    0.0000   29.0000 ^ sn (in)
+                                                 sn (net)
+                    3.0000    0.0000   29.0000 ^ ff/SN (DFFSR)
+                                       29.0000   data arrival time
+
+                              0.0000    0.0000   clock release (rise edge)
+                              0.0000    0.0000   clock source latency
+     1    1.0000    3.0000    0.0000    0.0000 ^ rn (in)
+                                                 rn (net)
+                    3.0000    0.0000    0.0000 ^ refbuf/A (TBUF)
+     2    3.0000    4.0000    3.0000    3.0000 ^ refbuf/Y (TBUF)
+                                                 reset_n (net)
+                    4.0000    0.0000    3.0000 ^ ff/RN (DFFSR)
+                              0.0000    3.0000   clock reconvergence pessimism
+                            -12.0000   -9.0000   library non-sequential setup time
+                                       -9.0000   data required time
+-------------------------------------------------------------------------------------
+                                       -9.0000   data required time
+                                      -29.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                      -38.0000   slack (VIOLATED)
