@@ -58,6 +58,7 @@ pub fn sample() -> TimingReport {
         adjustments: vec![Adjustment {
             label: "output external delay".to_string(),
             delay_ps: -50.0,
+            derate: None,
         }],
         borrows: Vec::new(),
     };
@@ -69,6 +70,7 @@ pub fn sample() -> TimingReport {
         adjustments: vec![Adjustment {
             label: "output external delay".to_string(),
             delay_ps: -30.0,
+            derate: None,
         }],
         ..max.clone()
     };

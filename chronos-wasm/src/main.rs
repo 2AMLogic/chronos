@@ -793,6 +793,11 @@ fn format_response(
             j.field_str("kind", kind);
             j.field_str("label", label);
             j.field_f64("delay_ps", adj.signed());
+            let library_check = matches!(kind, "setup" | "hold" | "recovery" | "removal");
+            if let Some(factor) = p.check_derate.filter(|_| library_check) {
+                j.key("derate");
+                j.val_exact_f64(factor);
+            }
             j.end_obj();
         }
         j.end_arr();

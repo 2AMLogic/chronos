@@ -372,6 +372,7 @@ fn surplus_adjustments_follow_the_paired_findings_on_their_side() {
         r.paths[1].adjustments.push(Adjustment {
             label: "clock network delay".to_string(),
             delay_ps: 5.0,
+            derate: None,
         });
     });
     assert_findings_both_ways(

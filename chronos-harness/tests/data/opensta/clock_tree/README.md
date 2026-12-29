@@ -215,6 +215,8 @@ gets 2.
 are the derated ones, so the common part of the clock network pays apart
 early from late beyond the source latency, and both `chronos::sta` and the
 captured report give the whole difference back.
+`clock_tree.instance_derated.sdc` adds factors of their own on the shared
+buffer `ckroot` and on the library checks.
 
 ## The captures
 

@@ -1,7 +1,8 @@
 //! `set_timing_derate` through `chronos::sta`, and against the oracle.
 //!
 //! Every `.sdc` file under `fixtures/reg_to_reg/derates/` states one or more
-//! `set_timing_derate` commands on top of the fixture's own constraints.
+//! `set_timing_derate` commands on top of the fixture's own constraints, on
+//! the whole design or on named cells and nets, on delays or on checks.
 //! The cases named `wire*` read the parasitics of `wire.spef` beside them,
 //! which extracts the net `n1`, so that a `-net_delay` factor has a wire to
 //! scale. Each case is analyzed and compared with the report OpenSTA 3.1.0
@@ -742,7 +743,7 @@ fn the_derate_cases_match_the_captured_oracle_reports() -> R<()> {
         differential(fixture, &name, &sdc, spef.as_deref(), parse_report(&text))?;
         count += 1;
     }
-    assert_eq!(count, 8, "one captured report per case");
+    assert_eq!(count, 13, "one captured report per case");
     Ok(())
 }
 
@@ -790,6 +791,167 @@ fn the_derate_cases_match_the_live_oracle() -> R<()> {
             Err(error) => panic!("reg_to_reg.{name}: {error}"),
         };
         differential(fixture, &name, &sdc, spef.as_deref(), oracle)?;
+    }
+    Ok(())
+}
+
+/// Checks one case against its captured report.
+fn compared(name: &str) -> R<(TimingConstraints, TimingResult, TimingReport)> {
+    differential(
+        fixture()?,
+        name,
+        &case(name)?,
+        spef_of(name).as_deref(),
+        parse_report(&captured(name)?),
+    )
+}
+
+/// A factor on a named cell overrides the design-wide one whichever command
+/// comes first, the last of two on one cell wins, and the unselected stages of
+/// the same path keep the design-wide factor. The override takes part in the
+/// arrivals: setup launches late and hold early.
+#[test]
+fn a_factor_on_a_cell_overrides_the_design_wide_one_on_that_cell_alone() -> R<()> {
+    let (_, result, _) = compared("instance_cell")?;
+    let factored = |stages: [f64; 3], factors: [f64; 3]| {
+        [0, 1, 2].map(|at| (stages[at] * factors[at], Some(factors[at])))
+    };
+    let max = path(&result, "ff2/D", Analysis::Max);
+    data_stages(max, &factored(SETUP_DATA, [1.1, 1.3, 1.1]));
+    stage(max, false, "ckbuf1/Z", LAUNCH, None);
+    stage(max, true, "ckbuf2/Z", CAPTURE, None);
+    let min = path(&result, "ff2/D", Analysis::Min);
+    data_stages(min, &factored(HOLD_DATA, [0.9, 0.7, 0.7]));
+
+    // Without -cell_delay the cells' delays alone are derated; without
+    // -clock and -data both paths are, the clock-to-output arc as data.
+    let (_, result, _) = compared("instance_omitted")?;
+    let max = path(&result, "ff2/D", Analysis::Max);
+    stage(max, false, "ckbuf1/Z", LAUNCH * 1.2, Some(1.2));
+    data_stages(max, &factored(SETUP_DATA, [1.2, 1.2, 1.05]));
+    stage(max, true, "ckbuf2/Z", CAPTURE * 0.8, Some(0.8));
+    assert_eq!(max.check_derate, None);
+    assert_eq!(max.adjustments, [Adjustment::Setup(SETUP)]);
+    let min = path(&result, "ff2/D", Analysis::Min);
+    stage(min, false, "ff1/Q", HOLD_DATA[0] * 0.8, Some(0.8));
+    stage(min, true, "ckbuf2/Z", CAPTURE * 1.05, Some(1.05));
+    Ok(())
+}
+
+/// A net named by itself takes its own factor on its extracted wire, in place
+/// of the design-wide one; the cells keep theirs.
+#[test]
+fn a_factor_on_a_net_scales_its_wire_alone() -> R<()> {
+    let (_, result, _) = compared("wire_local")?;
+    let max = path(&result, "ff2/D", Analysis::Max);
+    stage(max, false, "ubuf/A", WIRE * 2.0, Some(2.0));
+    stage(max, false, "u1/ZN", INV_RISE_12 * 1.1, Some(1.1));
+    stage(max, false, "ubuf/Z", BUF_RISE_12, None);
+    let min = path(&result, "ff2/D", Analysis::Min);
+    stage(min, false, "ubuf/A", WIRE * 0.5, Some(0.5));
+    stage(min, false, "u1/ZN", INV_FALL_12, None);
+    Ok(())
+}
+
+/// Checks the single library check of a path: its value scaled once, the
+/// factor the path states, and the times that follow from it.
+#[track_caller]
+fn checked(path: &Path, check: Adjustment, factor: f64) {
+    assert_eq!(path.adjustments.len(), 1, "{:?}", path.adjustments);
+    let found = path.adjustments[0];
+    assert_eq!(
+        std::mem::discriminant(&found),
+        std::mem::discriminant(&check)
+    );
+    near(found.signed(), check.signed() * factor, "check value");
+    assert_eq!(path.check_derate, Some(factor));
+    near(path.required, path.capture + found.signed(), "required");
+}
+
+/// `-cell_check` scales the library checks and nothing else: a setup check by
+/// the late factor, a hold check by the early one, the factor on a named cell
+/// in place of the design-wide one. Arrivals, slews and clock terms keep their
+/// baseline values.
+#[test]
+fn a_check_factor_scales_the_library_check_alone() -> R<()> {
+    let fixture = fixture()?;
+    let (_, baseline) = analyze(fixture, &fixture.sdc(), None)?;
+    for (name, ff2_setup, ff2_hold) in [("check_global", 1.3, 0.8), ("check_instance", 1.6, 0.5)] {
+        let (_, result, native) = compared(name)?;
+        for found in &result.paths {
+            let nominal = path(&baseline, &found.endpoint, found.analysis);
+            assert_eq!(found.points, nominal.points, "{name}: {}", found.endpoint);
+            assert_eq!(found.capture_points, nominal.capture_points, "{name}");
+            near(found.arrival, nominal.arrival, "arrival");
+        }
+        let max = path(&result, "ff2/D", Analysis::Max);
+        checked(max, Adjustment::Setup(SETUP), ff2_setup);
+        let min = path(&result, "ff2/D", Analysis::Min);
+        checked(min, Adjustment::Hold(HOLD), ff2_hold);
+        // ff1, which no command names, keeps the design-wide factors.
+        let max = path(&result, "ff1/D", Analysis::Max);
+        checked(max, Adjustment::Setup(13.0), 1.3);
+        let min = path(&result, "ff1/D", Analysis::Min);
+        checked(min, Adjustment::Hold(5.0), 0.8);
+        assert_eq!(path(&result, "dout", Analysis::Max).check_derate, None);
+
+        // The report states the factor beside the scaled term alone.
+        let report = TimingReport::from_json(&native.to_json()?)?;
+        report.validate()?;
+        let mut stated = 0;
+        for path in &report.paths {
+            for adjustment in &path.adjustments {
+                assert_eq!(
+                    adjustment.derate.is_some(),
+                    adjustment.label.starts_with("library"),
+                    "{name}: {adjustment:?}"
+                );
+                stated += usize::from(adjustment.derate.is_some());
+            }
+            let end = path.capture_reference.as_ref().ok_or("no reference")?;
+            near(
+                end.edge_ps
+                    + end.latency_ps
+                    + path.capture_points.iter().map(|p| p.delay_ps).sum::<f64>()
+                    + path.adjustments.iter().map(|a| a.delay_ps).sum::<f64>(),
+                path.required_ps,
+                "required time",
+            );
+        }
+        assert_eq!(stated, 4, "{name}");
+    }
+    Ok(())
+}
+
+/// Recovery takes the late factor and removal the early one, as setup and
+/// hold do, and a factor on the register wins over the design-wide one.
+#[test]
+fn recovery_and_removal_checks_take_the_check_factors() -> R<()> {
+    let fixture = fixtures::by_name("async_reset").ok_or("missing async_reset")?;
+    for (name, early, late) in [("check_global", 0.8, 1.3), ("check_instance", 0.5, 1.6)] {
+        let sdc = fixture.dir().join(format!("derates/{name}.sdc"));
+        let text = fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("tests/data/opensta/async_reset.derate_{name}.txt")),
+        )?;
+        let library = design::library()?;
+        let (constraints, result) = design::with_design(fixture, &library, &sdc, |n, c| {
+            let result = sta::analyze(n, &c)?;
+            Ok::<_, Box<dyn Error>>((c, result))
+        })?;
+        let native = TimingReport::from_sta(fixture.top(), &constraints, &result);
+        let mut oracles = vec![parse_report(&text)?];
+        if let Some(sta) = OpenSta::discover()? {
+            oracles.push(sta.report(&run_of(fixture, &sdc, None))?.report);
+        }
+        for oracle in &oracles {
+            let differences = compare(&native, oracle, TOLERANCE);
+            assert!(differences.is_empty(), "{name}: {differences}");
+        }
+        let max = path(&result, "ff1/RN", Analysis::Max);
+        checked(max, Adjustment::Recovery(13.0125), late);
+        let min = path(&result, "ff1/RN", Analysis::Min);
+        checked(min, Adjustment::Removal(6.4125), early);
     }
     Ok(())
 }

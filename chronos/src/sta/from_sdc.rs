@@ -166,7 +166,7 @@ impl TryFrom<&Constraints<'_>> for TimingConstraints {
             clock_groups: sdc.clock_groups.clone(),
             interclock_uncertainty: sdc.interclock_uncertainty.clone(),
             exceptions: sdc.exceptions.clone(),
-            derate: sdc.derate,
+            derate: sdc.derate.clone(),
             disabled: sdc.disabled.clone(),
             case_values: sdc.case_values.clone(),
             clock_gating: sdc.clock_gating.clone(),

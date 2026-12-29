@@ -202,6 +202,14 @@ fixture's own constraints and the derate commands, compared with OpenSTA
 | `wire.sdc` | the parasitics of `n1` from `wire.spef` and no derate |
 | `wire_net.sdc` | the same wire with its delay at 1.2 late and 0.8 early, and no cell delay scaled |
 | `wire_cell.sdc` | the control: the same wire at its nominal delay under a late cell derate |
+| `instance_cell.sdc` | factors on `u1` and `ubuf` beside design-wide ones, in both orders, and a repeated one |
+| `instance_omitted.sdc` | commands on named cells that leave out the kind of delay or the path |
+| `wire_local.sdc` | a factor on the wire of `n1` by name, over a design-wide net factor |
+| `check_global.sdc` | `-cell_check` alone, design-wide: setup takes the late factor, hold the early one |
+| `check_instance.sdc` | `-cell_check` factors on `ff2` beside design-wide ones |
+
+`async_reset/derates/` holds `check_global.sdc` and `check_instance.sdc`, the
+same for recovery and removal checks.
 
 `wire.spef` extracts `n1` alone: a 10 fF wire capacitance at `ubuf/A`
 behind a resistance of 0.25 ohm, so `u1` drives 12.0 fF and the wire delays
@@ -211,7 +219,7 @@ of an ohm, and above it with an effective capacitance that the analysis
 does not apply by default
 ([`rc_pipeline/README.md`](rc_pipeline/README.md#comparison-with-opensta));
 the wire stays below, so the two agree nominally within the tolerance and
-the comparison shows the derate of the wire alone. The three `wire` cases
+the comparison shows the derate of the wire alone. The four `wire` cases
 leave out the `set_load` of `n1`, which the SPEF file replaces.
 
 ## Units
@@ -391,7 +399,8 @@ The Liberty tables contain nominal delays. For a combinational block, apply
 the design-wide derates in the parent. If the block has extracted wires,
 use the same factor for cell and net delays within each clock/data and
 early/late category. Extraction returns `ModelError::TimingDerate` for
-split factors on extracted wires or non-unit factors on a sequential block.
+split factors on extracted wires, non-unit factors on a sequential block, or
+a factor stated on an instance or a net of the block.
 
 | Fixture | Slews (ps) | Loads (fF) | On the grid | Off the grid | Unequal slews |
 |---|---|---|---|---|---|

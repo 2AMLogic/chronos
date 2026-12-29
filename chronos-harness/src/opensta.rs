@@ -1771,6 +1771,7 @@ impl PathBuilder {
                 self.adjustments.push(Adjustment {
                     label: label.to_string(),
                     delay_ps: delay,
+                    derate: None,
                 });
             }
         } else if let Some(transition) = step.transition {

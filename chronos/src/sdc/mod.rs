@@ -41,8 +41,9 @@
 //!   `set_min_delay`, the timing exceptions, which name the paths they apply
 //!   to with `-from`, `-through` and `-to`;
 //! * `set_timing_derate`, with `-early` or `-late`, with `-clock` or
-//!   `-data`, with `-cell_delay` or `-net_delay`, and one number: the factor
-//!   the delays of the whole design are scaled by;
+//!   `-data`, with `-cell_delay`, `-net_delay` or `-cell_check`, one number
+//!   (the factor) and, for some objects alone, `[get_cells ...]` or
+//!   `[get_nets ...]`;
 //! * `set_disable_timing`, which leaves timing out of the analysis, as
 //!   described below.
 //!
@@ -156,9 +157,22 @@
 //! neither of which a command states selects both of its members, and a
 //! later command replaces what an earlier one set on the analyses, the paths
 //! and the kinds of delay it names, leaving the rest: distinct settings
-//! coexist, and what no command names stays at 1.0. `-cell_check`, which scales the values of
-//! the checks, and an object list, which derates the objects it names alone,
-//! are not read: each is an error at the argument that states it. The
+//! coexist, and what no command names stays at 1.0.
+//!
+//! `-cell_check` scales the values of the library checks. It is stated only by
+//! name: a command without it leaves the checks alone. A check belongs to the
+//! data paths, so `-clock` with `-cell_check` and no delay, which would set
+//! nothing, is an error.
+//!
+//! An object list limits the command to what it names. `[get_cells ...]`
+//! takes `-cell_delay`, which it also means when no kind is named, and
+//! `-cell_check`; `[get_nets ...]` takes `-net_delay`, which it also means.
+//! A factor on an object overrides the design-wide one of the same analysis,
+//! path and kind, whichever command came first, and the last factor on one
+//! object wins, as in OpenSTA 3.1.0. A kind an object cannot have
+//! (`-net_delay` on cells, `-cell_delay` or `-cell_check` on nets), another
+//! query, such as `get_ports` or `get_lib_cells`, a second object list or a
+//! name that matches nothing is an error, and sets nothing. The
 //! [module documentation of `chronos::sta`](crate::sta) says how the analysis
 //! applies the factors.
 //!
@@ -262,8 +276,8 @@ pub use model::{
     ActiveLevel, Bound, Checks, Clock, ClockGating, ClockGatingScope, ClockGatingSettings,
     ClockGroups, ClockLatency, ClockRatio, Constraints, Delay, DelayDerate, DriveLimits,
     DrivingCell, DrivingCells, Edge, Exception, FalsePath, GeneratedClock, Latency, Limit,
-    LoadKind, Loads, MinMax, MulticyclePath, Path, PathDelayBound, PathDerate, PathObjects,
-    PortConstraints, Reference, RiseFall, Selector, TimingDerate,
+    LoadKind, Loads, LocalDerate, MinMax, MulticyclePath, ObjectDerate, Path, PathDelayBound,
+    PathDerate, PathObjects, PortConstraints, Reference, RiseFall, Selector, TimingDerate,
 };
 
 /// Parses an SDC file into the constraints it puts on `netlist`, with the
@@ -279,8 +293,8 @@ pub use model::{
 /// a clock defined twice or without a positive period, a waveform that is not
 /// a pair, an exception that names no path or whose multiplier is not a
 /// positive integer, a derate without exactly one of `-early` and `-late`,
-/// with `-cell_check` or an object list, or whose factor is not a positive
-/// number, a port without the direction its constraint needs, a
+/// with an object list or a selector it cannot take, or whose factor is not a
+/// positive number, a port without the direction its constraint needs, a
 /// port that is not the source of a clock where `set_clock_latency` or
 /// `set_clock_uncertainty` needs one, an edge-specific uncertainty between two
 /// clocks, a clock in two groups of one `set_clock_groups`, a
@@ -510,13 +524,13 @@ pub enum SdcErrorKind {
         /// The name of the clock.
         name: String,
     },
-    /// A form of `set_timing_derate` the reader does not take: `-cell_check`
-    /// or an object list.
+    /// A form of `set_timing_derate` the reader does not take: an object list
+    /// or a selector that does not fit it.
     UnsupportedDerate {
         /// The command, as written.
         command: String,
-        /// What it states that is not read: `-cell_check` or
-        /// `an object list`.
+        /// What it states that is not read, such as `a list of ports` or
+        /// `-net_delay on cells`.
         what: &'static str,
     },
     /// A derate factor that is not finite or not positive.

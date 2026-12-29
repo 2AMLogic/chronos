@@ -151,6 +151,11 @@ pub struct Adjustment {
     pub label: String,
     /// The term in ps, with its sign.
     pub delay_ps: f64,
+    /// Factor `set_timing_derate -cell_check` scaled a library check value
+    /// by, when a factor other than 1 did; `delay_ps` is the scaled value.
+    /// Absent on every other term and in the reports of the oracle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derate: Option<f64>,
 }
 
 /// The terms leading up to the first pin of a trace or an output capture.
@@ -736,6 +741,11 @@ impl TimingReport {
                     .iter()
                     .map(|adjustment| adjustment.delay_ps),
             );
+            values.extend(
+                path.adjustments
+                    .iter()
+                    .filter_map(|adjustment| adjustment.derate),
+            );
             if !finite(&values) {
                 return fail(format!("the path to {:?}", path.endpoint));
             }
@@ -894,6 +904,17 @@ fn sta_path(path: &sta::Path) -> PathReport {
                 }
                 .to_string(),
                 delay_ps: adjustment.signed(),
+                derate: path.check_derate.filter(|_| {
+                    matches!(
+                        adjustment,
+                        sta::Adjustment::Setup(_)
+                            | sta::Adjustment::Hold(_)
+                            | sta::Adjustment::NonSeqSetup(_)
+                            | sta::Adjustment::NonSeqHold(_)
+                            | sta::Adjustment::Recovery(_)
+                            | sta::Adjustment::Removal(_)
+                    )
+                }),
             })
             .collect(),
         borrows: path

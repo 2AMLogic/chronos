@@ -33,7 +33,12 @@ fn read(name: &str) -> R<String> {
 /// The analysis of the design, the constraints it was analyzed under, and
 /// the report made of it.
 fn analyze() -> R<(TimingConstraints, TimingResult, TimingReport)> {
-    let liberty = read("latches.lib")?;
+    analyze_with("latches.lib", "latches.sdc")
+}
+
+/// [`analyze`] with another library and constraint file of the directory.
+fn analyze_with(lib: &str, sdc: &str) -> R<(TimingConstraints, TimingResult, TimingReport)> {
+    let liberty = read(lib)?;
     let library = Library::from_ast(&parse_library(&liberty)?)?;
     let verilog = read("latches.v")?;
     let design = parse(&verilog)?;
@@ -41,7 +46,7 @@ fn analyze() -> R<(TimingConstraints, TimingResult, TimingReport)> {
         design.module("latches").ok_or("no module latches")?,
         &library,
     )?;
-    let sdc = read("latches.sdc")?;
+    let sdc = read(sdc)?;
     let constraints = TimingConstraints::try_from(&sdc::parse(&sdc, &netlist, &library)?)?;
     let result = sta::analyze(&netlist, &constraints)?;
     let report = TimingReport::from_sta(&netlist.module, &constraints, &result);
@@ -267,5 +272,18 @@ fn the_setup_uncertainty_comes_off_what_a_latch_can_lend() -> R<()> {
         near(lent.borrowed, 12.0);
         near(lent.limit, 10.0);
     }
+    Ok(())
+}
+
+/// A late `-cell_check` factor scales the setup time a latch holds back from
+/// what it can lend, as the oracle does.
+#[test]
+fn a_check_factor_scales_the_borrow_limit() -> R<()> {
+    let (_, _, native) = analyze_with("latches_setup.lib", "latches_setup.sdc")?;
+    let captured = parse_report(&read("latches_setup.txt")?)?;
+    differential(&native, &captured);
+    // l2 is open for 40 ps and holds back twice its 5 ps setup time.
+    let through = reported(&native, "l2/D", ReportAnalysis::Max);
+    near(through.borrows.last().ok_or("no borrow")?.limit_ps, 30.0);
     Ok(())
 }

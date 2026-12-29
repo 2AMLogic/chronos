@@ -458,6 +458,45 @@ fn the_cases_match_the_live_oracle() -> R<()> {
     Ok(())
 }
 
+/// A factor on the shared buffer and factors on the checks: the credit is
+/// read from the arrivals behind the overridden factor, and recovery, removal,
+/// setup and hold match the oracle.
+#[test]
+fn a_factor_on_a_shared_cell_reaches_the_credit() -> R<()> {
+    let library = design::library()?;
+    let (sdc, text) = inputs("instance_derated")?;
+    let (_, result, native) = analyze(&library, &sdc, &AnalysisOptions::default())?;
+    differential(
+        &native,
+        &parse_report(&text)?,
+        "clock_tree.instance_derated",
+    );
+    let (sdc, _) = inputs("derated")?;
+    let (_, design_wide, _) = analyze(&library, &sdc, &AnalysisOptions::default())?;
+    for analysis in [Analysis::Max, Analysis::Min] {
+        for endpoint in ["ff_c/D", "ff_r/RN"] {
+            let found = credit(path(&result, endpoint, analysis));
+            let before = credit(path(&design_wide, endpoint, analysis));
+            assert!(
+                found > before + 1.0,
+                "{analysis} {endpoint}: {found} {before}"
+            );
+        }
+    }
+    if let Some(sta) = OpenSta::discover()? {
+        let mut oracle = sta
+            .report(&oracle_run(&inputs("instance_derated")?.0))?
+            .report;
+        for path in &mut oracle.paths {
+            if path.clock == "clk'" {
+                path.clock = "clk".to_owned();
+            }
+        }
+        differential(&native, &oracle, "clock_tree.instance_derated, live");
+    }
+    Ok(())
+}
+
 /// Compare the worst capture and the backward slack at its driving pin.
 struct LaunchCase {
     native: TimingResult,

@@ -1125,6 +1125,10 @@ fn a_parent_derates_a_nominal_macro_arc_once() -> R<()> {
             constraints.derate.early.data.net = 0.9;
             constraints.derate.late.data.net = 1.1;
         }
+        // A factor stated on one object of the block has no place in a model.
+        let mut named = constraints.clone();
+        named.derate.instances.insert(0, Default::default());
+        assert_eq!(model(&named), Err(ModelError::TimingDerate));
         let model = model(&constraints)?;
         let flat_timing = time(&flat, &constraints, spef)?;
         for (analysis, factor) in [(Analysis::Min, 0.9), (Analysis::Max, 1.1)] {

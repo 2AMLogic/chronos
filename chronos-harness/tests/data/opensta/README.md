@@ -260,11 +260,38 @@ fixture. The program takes exactly one of `-early` and `-late` (errors 111
 and 110), refuses `-min`, `-max`, `-static`, `-dynamic` and `-constexpr` as
 unknown flags (562), and refuses a factor that is not a number (`derate
 'abc' is not a float`, 571). It reads a second positional argument as an
-object and warns that it is not found, and it takes a `-cell_check` factor,
-a per-object list and a zero or a negative factor without an error;
-`chronos::sdc` refuses each at its argument, as the checks and the objects
-are not derated here and a delay cannot change sign under a margin. A flag
-stated twice is an error here and not there.
+object and warns that it is not found, and it takes a zero or a negative
+factor without an error; `chronos::sdc` refuses both. A flag stated twice is
+an error here and not there.
+
+| File | Case |
+|---|---|
+| `reg_to_reg.instance_cell.txt` | factors on named cells beside design-wide ones |
+| `reg_to_reg.instance_omitted.txt` | commands on named cells without `-cell_delay`, or without `-clock` and `-data` |
+| `reg_to_reg.wire_local.txt` | a factor on the net `n1` over a design-wide net factor, with `wire.spef` |
+| `reg_to_reg.check_global.txt`, `reg_to_reg.check_instance.txt` | `-cell_check`, design-wide and on `ff2` |
+| `async_reset.derate_check_global.txt`, `async_reset.derate_check_instance.txt` | the same on recovery and removal checks, from `fixtures/async_reset/derates/` |
+| `clock_tree/clock_tree.instance_derated.txt` | factors on the shared buffer `ckroot` and on the checks, with a nonzero credit |
+| `latches/latches_setup.txt` | a late check factor on the setup time of a borrow limit |
+
+```sh
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fixtures/reg_to_reg/derates/check_instance.sdc --raw
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fixtures/reg_to_reg/derates/wire_local.sdc --spef fixtures/reg_to_reg/derates/wire.spef --raw
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fixtures/async_reset/derates/check_global.sdc --raw
+D=chronos-harness/tests/data/opensta/clock_tree
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- --top clock_tree --lib fixtures/chronos_test_stdcells.lib --verilog $D/clock_tree.v --sdc $D/clock_tree.instance_derated.sdc --raw
+D=chronos-harness/tests/data/opensta/latches
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- --top latches --lib $D/latches_setup.lib --verilog $D/latches.v --sdc $D/latches_setup.sdc --raw
+```
+
+What the program does with selectors, as these runs and probes of the same
+executable show: a factor on an object overrides the design-wide one in
+either command order; a setup or recovery check takes the late check factor
+and a hold or removal check the early one; `-clock` leaves the checks alone;
+a command without `-cell_check` does; and the margins of
+`set_clock_gating_check` are not scaled. It ignores `-cell_delay` and
+`-cell_check` on a net with warning 470, and on a cell it derates the delay
+arcs when `-net_delay` is stated alone. `chronos::sdc` refuses all three.
 
 The `reg_to_reg` cases have one clock whose source latency is the same
 early and late, and its launch and capture paths share no cell, so every
