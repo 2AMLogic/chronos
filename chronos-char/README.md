@@ -23,6 +23,50 @@ cells](#three-state-cells)).
 Only this crate starts the simulator. The timing engine consumes the
 result through its existing Liberty reader.
 
+## Characterize named corners
+
+With ngspice on `PATH`, run the two-corner inverter and flip-flop example
+from the workspace root.
+
+```sh
+cargo install --locked --path chronos-char
+chronos-char chronos-char/tests/data/two-corner.json --jobs 2 --out-dir characterized
+```
+
+The [JSON request](tests/data/two-corner.json) supplies the following fields.
+Paths in the request are relative to its directory. All SPICE inputs and
+their nested includes must be **trusted**, since ngspice executes SPICE
+instructions.
+
+| Field | Meaning |
+| --- | --- |
+| `skeleton` | Liberty file containing the cells to characterize, one `cell` per SPICE subcircuit. |
+| `spice_files` | Nonempty list of shared SPICE files in inclusion order. |
+| `slews_ps`, `loads_ff` | Input transitions in ps and external loads in fF. Each axis has at least two strictly increasing values. Slews are positive and loads are nonnegative. |
+| `setup_hold.limits` | `bracket_ps` gives the lower and upper starting margins in ps, both within ±`limit_ps`. The search widens up to that limit and bisects to `resolution_ps`. Both the limit and the resolution must be positive. |
+| `setup_hold.settled_ps`, `setup_hold.degradation` | Settled margin in ps, greater than the search limit, and maximum clock-to-output delay increase as a fraction of the absolute settled delay (e.g. 0.05 for 5%). |
+| `corners` | Nonempty list with a unique `name`, positive `voltage` in V and `temperature` in °C for each corner. Optional `model_files` are included in order before the shared files. Names allow ASCII letters, digits, underscores, hyphens and non-leading dots. Corner names must be distinct ignoring case. |
+
+The command visits corners in request order. `--jobs N` lets up to N cells
+run concurrently within a corner and defaults to one. Use a new or empty
+output directory. The command writes `<name>.lib` for each corner and
+`summary.json` when the run finishes. A new directory appears with all of
+them at once. An existing directory keeps its permissions, and the files
+move into it one at a time, `summary.json` last. The summary lists cells in
+skeleton order with status `completed` or `refused` and a `reason` for each
+refusal. Only completed cells appear in the corresponding library. A syntax
+error, an error in the shared library model or a cell without a unique name
+fails the whole request instead.
+`simulator_invocations` counts processes started per cell and per corner,
+including model listings, leakage and transient measurements, constraint
+searches, retries and runs that failed.
+
+| Exit code | Result |
+| --- | --- |
+| 0 | Wrote all corner results. In default mode a cell refusal is recorded and characterization continues. |
+| 1 | Invalid request, unreadable input, failure to start ngspice or other command error. The diagnostic goes to stderr. |
+| 2 | With `--strict`, wrote all corner results and at least one cell was refused. |
+
 ## Run the example
 
 From the workspace root, with ngspice on `PATH`, run
@@ -73,8 +117,8 @@ two runs write the same bytes to stdout.
   It chooses a prefix absent from that listing for the testbench nodes and
   devices, so model globals stay separate from the input, supply, observed
   output and spare outputs. Each stimulus then runs in its own `ngspice -n -b`
-  process with one instance of the cell. The processes run sequentially and
-  each reads the model files again.
+  process with one instance of the cell. Within each cell the processes run
+  sequentially and each reads the model files again.
 
 ## What the measurements mean
 
@@ -169,8 +213,8 @@ derate. It preserves cell and pin order, orders arcs by input and prints
 17 significant digits in scientific notation. Slews index rows and loads
 index columns. Leakage is written in nanowatts and energy in femtojoules,
 the units the header declares. A failed simulation, missing crossing,
-invalid measurement or input with no sensitized arc returns an error and
-no library.
+invalid measurement or input with no sensitized arc refuses that cell.
+The one-corner `characterize` API returns the first error.
 
 ## Three-state cells
 
@@ -727,6 +771,13 @@ skip message if ngspice is absent, and fail instead when
 from its release tarball. The flip-flop and latch power arithmetic is in
 the stand-in tests: the energies of a rule known to the test, read back
 group by group, each cycle summed once.
+
+The [command tests](tests/cli.rs) check simulator process counts and worker
+overlap and compare serial and parallel output byte for byte. With ngspice
+installed they compare the inverter and flip-flop libraries at both corners
+against direct `characterize_with_report` calls, then use each library to
+time a design with `chronos report`.
+
 The following record is for ngspice-47 on an Intel Xeon Platinum 8488C
 (x86-64 Linux), at 1.2 V and 25 °C.
 

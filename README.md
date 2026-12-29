@@ -56,8 +56,9 @@ The Liberty model reads the slew thresholds and the slew derate of a library,
 and its leakage and internal power data.
 
 [`chronos-char`](chronos-char/README.md) characterizes scalar combinational
-cells, flip-flops and latches at one supply voltage and temperature. Given a
-Liberty skeleton and SPICE subcircuits, it discovers sensitizing input
+cells, flip-flops and latches. Its command reads a JSON request and writes a
+library per named corner and a summary of cell refusals and simulator runs.
+Given a Liberty skeleton and SPICE subcircuits, it discovers sensitizing input
 states, runs transient simulations in external ngspice and writes a Liberty
 library with input capacitances and NLDM delay and slew tables, and, for a
 combinational cell, the leakage of every input state and the internal energy

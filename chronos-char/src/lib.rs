@@ -55,6 +55,7 @@
 //! the SPICE interface, measurement conventions and reproducible comparisons.
 
 mod arcs;
+mod batch;
 mod flop;
 mod latch;
 mod ngspice;
@@ -62,6 +63,7 @@ pub mod search;
 mod tristate;
 mod write;
 
+pub use batch::{CellReport, CellStatus, Skeleton};
 pub use ngspice::Ngspice;
 pub use search::Limits;
 
@@ -69,7 +71,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use chronos::liberty::{
-    parse, Cell, Direction, Group, Item, LibertyError, Library, Pin, SlewThresholds, TimingSense,
+    Cell, Direction, Group, Item, LibertyError, Pin, SlewThresholds, TimingSense,
 };
 use chronos::sta::Transition::{self, Fall, Rise};
 
@@ -121,7 +123,8 @@ pub struct Sweep<'a> {
 /// recovery or removal trial is judged by the level alone, and so is a setup
 /// or hold trial of a latch, whose output follows its data while the enable
 /// keeps it open.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SetupHold {
     /// The bracket the search starts from, how far it widens and when it
     /// stops. The limit must be below `settled_ps`.
@@ -639,7 +642,7 @@ pub trait Simulator {
     }
 }
 
-/// Characterization is all-or-nothing. No missing measurement is interpolated.
+/// A failed measurement refuses the entire cell.
 #[derive(Debug)]
 pub enum Error {
     Liberty(Box<LibertyError>),
@@ -650,6 +653,8 @@ pub enum Error {
     },
     AmbiguousSubcircuit(String),
     Simulation(String),
+    /// Starting ngspice or exchanging a deck and its output failed.
+    SimulatorIo(std::io::Error),
     /// The simulator does not measure the leakage of sequential resting states.
     RestingUnsupported,
     Measurement(String),
@@ -721,6 +726,7 @@ impl fmt::Display for Error {
                     "ambiguous ngspice subcircuit {name:?} (names are case-insensitive)"
                 )
             }
+            Self::SimulatorIo(e) => write!(f, "ngspice: {e}"),
             Self::Simulation(s) => write!(f, "simulation failed: {s}"),
             Self::RestingUnsupported => write!(
                 f,
@@ -1046,7 +1052,7 @@ fn condition(inputs: &[&str], mask: usize) -> String {
 
 /// Characterize every cell in a table-free Liberty skeleton and return
 /// one Liberty file in ps and fF. Use the six unit declarations required
-/// by [`Library::from_ast`], simple identifiers and up to 12 inputs per cell.
+/// by [`chronos::liberty::Library::from_ast`], simple identifiers and up to 12 inputs per cell.
 /// All output functions must depend only on scalar inputs.
 ///
 /// A combinational cell also gets its power: a `leakage_power` group per
@@ -1153,56 +1159,67 @@ pub fn characterize_with_report(
     sweep: &Sweep,
     simulator: &impl Simulator,
 ) -> Result<(String, Report), Error> {
-    let corner = sweep.corner;
-    if !corner.voltage.is_finite() || corner.voltage <= 0.0 || !corner.temperature.is_finite() {
-        return Err(Error::Invalid("corner".into()));
-    }
-    for (name, axis) in [
-        ("input slews", sweep.slews_ps),
-        ("output loads", sweep.loads_ff),
-    ] {
-        if axis.len() < 2
-            || axis.iter().any(|x| !x.is_finite() || *x < 0.0)
-            || axis.windows(2).any(|pair| pair[0] >= pair[1])
-        {
-            return Err(Error::Invalid(name.into()));
-        }
-    }
-    if sweep.slews_ps[0] == 0.0 {
-        return Err(Error::Invalid("zero input slew".into()));
-    }
-    let setup_hold = &sweep.setup_hold;
-    if !setup_hold.limits.is_valid()
-        || !setup_hold.settled_ps.is_finite()
-        || setup_hold.settled_ps <= setup_hold.limits.limit_ps
-        || !(setup_hold.degradation.is_finite() && setup_hold.degradation >= 0.0)
-    {
-        return Err(Error::Invalid("constraint search".into()));
-    }
-    let ast = parse(skeleton).map_err(LibertyError::from)?;
-    let library = Library::from_ast(&ast)?;
-    let root = groups(&ast.items, "library")
-        .next()
-        .expect("validated library");
-    identifier(&library.name)?;
-    if library.cells.is_empty() {
-        return Err(Error::Invalid("no cells".into()));
-    }
-    simulator.validate_cells(&library.cells)?;
-    let thresholds = Thresholds::read(root, library.slew_thresholds)?;
-    let mut text = write::header(&library.name, sweep, &thresholds);
+    sweep.validate()?;
+    // Unlike the batch command, one unreadable cell fails the whole call.
+    let ast = chronos::liberty::parse(skeleton).map_err(LibertyError::from)?;
+    chronos::liberty::Library::from_ast(&ast)?;
+    let skeleton = Skeleton::parse(skeleton)?;
+    let cells: Vec<Cell> = skeleton.cells().map(|(cell, _)| cell.clone()).collect();
+    simulator.validate_cells(&cells)?;
+    let mut text = write::header(&skeleton.library.name, sweep, &skeleton.thresholds);
     let mut report = Report::default();
-    for (cell, group) in library.cells.iter().zip(groups(&root.items, "cell")) {
+    for (cell, group) in skeleton.cells() {
         let job = Job {
             cell,
             sweep,
-            thresholds: &thresholds,
+            thresholds: &skeleton.thresholds,
             simulator,
         };
         job.characterize(group, &mut text, &mut report)?;
     }
     text.push_str("}\n");
     Ok((text, report))
+}
+
+impl Sweep<'_> {
+    /// Check the axes, operating conditions and search settings before simulation.
+    pub fn validate(&self) -> Result<(), Error> {
+        if !self.corner.voltage.is_finite() || self.corner.voltage <= 0.0 {
+            return Err(Error::Invalid("voltage must be positive and finite".into()));
+        }
+        if !self.corner.temperature.is_finite() {
+            return Err(Error::Invalid("temperature must be finite".into()));
+        }
+        for (name, axis) in [("slews_ps", self.slews_ps), ("loads_ff", self.loads_ff)] {
+            if axis.len() < 2
+                || axis.iter().any(|x| !x.is_finite() || *x < 0.0)
+                || axis.windows(2).any(|pair| pair[0] >= pair[1])
+            {
+                return Err(Error::Invalid(format!(
+                    "{name} needs at least two finite, nonnegative, strictly increasing points"
+                )));
+            }
+        }
+        if self.slews_ps[0] == 0.0 {
+            return Err(Error::Invalid("slews_ps must be positive".into()));
+        }
+        let search = &self.setup_hold;
+        search
+            .limits
+            .validate()
+            .map_err(|key| Error::Invalid(format!("setup_hold.limits.{key}")))?;
+        if !search.settled_ps.is_finite() || search.settled_ps <= search.limits.limit_ps {
+            return Err(Error::Invalid(
+                "setup_hold.settled_ps must be finite and exceed limit_ps".into(),
+            ));
+        }
+        if !search.degradation.is_finite() || search.degradation < 0.0 {
+            return Err(Error::Invalid(
+                "setup_hold.degradation must be nonnegative and finite".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn groups<'a>(items: &'a [Item<'a>], name: &'static str) -> impl Iterator<Item = &'a Group<'a>> {
