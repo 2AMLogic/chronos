@@ -162,6 +162,8 @@ fn combinational(inputs: &[&str], outputs: &[&str]) -> TimingConstraints {
             .map(|&name| (name.to_owned(), output.clone()))
             .collect(),
         wire_caps: BTreeMap::new(),
+        clock_groups: Vec::new(),
+        interclock_uncertainty: Default::default(),
         exceptions: Vec::new(),
         derate: Default::default(),
         disabled: Vec::new(),
@@ -357,6 +359,8 @@ fn sequential(propagation: ClockPropagation) -> TimingConstraints {
         )]
         .into(),
         wire_caps: BTreeMap::new(),
+        clock_groups: Vec::new(),
+        interclock_uncertainty: Default::default(),
         exceptions: Vec::new(),
         derate: Default::default(),
         disabled: Vec::new(),

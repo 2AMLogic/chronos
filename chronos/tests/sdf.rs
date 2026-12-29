@@ -97,6 +97,8 @@ fn input(arrival: f64, transition: f64) -> InputConstraint {
 /// checked against the clock with 5 ps of external delay, driving 3 fF.
 fn combinational(inputs: &[&str], outputs: &[&str]) -> TimingConstraints {
     TimingConstraints {
+        clock_groups: Vec::new(),
+        interclock_uncertainty: Default::default(),
         exceptions: Vec::new(),
         derate: Default::default(),
         disabled: Vec::new(),
@@ -904,6 +906,8 @@ const IDEAL: &str = "module top (clk, din, dout);\n  input clk, din;\n  output d
 /// driving 3 fF.
 fn ideal_clock() -> TimingConstraints {
     TimingConstraints {
+        clock_groups: Vec::new(),
+        interclock_uncertainty: Default::default(),
         exceptions: Vec::new(),
         derate: Default::default(),
         disabled: Vec::new(),

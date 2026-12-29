@@ -137,7 +137,12 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    stage of the report; eight cases under `reg_to_reg/derates/`, three of
    them with a companion SPEF wire, agree with OpenSTA 3.1.0 within 1e-4 ps
    ([`chronos-harness/tests/derates_sta.rs`](chronos-harness/tests/derates_sta.rs)).
-   The uncertainty between two clocks, the derate of the library checks
+   `set_clock_groups` suppresses the checks between clock groups and
+   `set_clock_uncertainty -from -to` states a margin for one launch and
+   capture clock; two- and three-clock cases agree with OpenSTA 3.1.0 within
+   1e-4 ps
+   ([`chronos-harness/tests/clock_groups_sta.rs`](chronos-harness/tests/clock_groups_sta.rs)).
+   Edge-specific uncertainty between clocks, the derate of the library checks
    (`-cell_check`) and per-object derates are not modeled.
 5. **SPEF net load and wire delay in the analysis.** `chronos::spef`
    parses `*D_NET` blocks and computes Elmore tree delays (#41, #52).
