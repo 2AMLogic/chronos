@@ -922,16 +922,20 @@ fn violator(line: &str, kind: LimitKind) -> Option<Violator> {
             Err(_) => break,
         }
     }
-    let [limit, value, slack] = numbers.as_slice() else {
-        return None;
+    let (limit, value, slack) = match numbers.as_slice() {
+        [limit, value, slack] => (*limit, *value, *slack),
+        // OpenSTA 3.1.0 can leave the slack column blank in a violated
+        // fanout row. Its limit and measured load are still present.
+        [limit, value] if kind == LimitKind::MaxFanout => (*limit, *value, limit - value),
+        _ => return None,
     };
     // The status decides membership: a small violation prints as `-0.0000`.
     line.contains("(VIOLATED)").then_some(Violator {
         pin,
         kind,
-        limit: *limit,
-        value: *value,
-        slack: *slack,
+        limit,
+        value,
+        slack,
     })
 }
 

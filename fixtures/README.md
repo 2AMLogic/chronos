@@ -302,6 +302,27 @@ A pin no limit is stated for has `null`, never zero, and so has a net no
 timed path passes, such as a net of a clock network or one that ends before
 any check.
 
+Electrical limits come from SDC (`set_max_transition`, `set_max_capacitance`,
+`set_max_fanout`) and Liberty. The tightest value wins. A Liberty pin's
+explicit limit replaces its library default. An SDC port rule applies to
+that port bit and a `[current_design]` rule applies design-wide. A repeated
+command at one scope replaces the earlier value there. Capacitance and
+fanout checks apply to drivers. A capacitance limit on an output port
+therefore does not constrain its internal driver. Transition checks include
+drivers and sinks. Clock-scoped and edge-specific SDC rules are unsupported.
+
+| Net fields | Meaning |
+|---|---|
+| `fanout_load`, `max_fanout_limit`, `fanout_slack` | Sum of the Liberty fanout loads on the wire, driver limit, and limit less load. Each load pin contributes its explicit weight, then the library default if present, otherwise zero. An output port contributes zero. `sink_count` counts terminals. |
+| `driver_slew_limit_ps`, `max_slew_limit_ps` | Transition limit at the driver and smallest transition limit among the sinks. `slew_slack_ps` is the minimum slack computed at an individual sink. |
+| `cap_limit_source`, `fanout_limit_source`, `driver_slew_limit_source`, `slew_limit_source` | Source of the corresponding limit. Equal limits use the first source in the order `sdc_port`, `sdc_design`, `liberty_pin`, `liberty_default`. A missing limit has a null source. |
+
+Each row of `violations` gives the port name or instance/pin in `pin`,
+the effective limit's `source`, and its `kind` (`max_transition`,
+`max_capacitance` or `max_fanout`). The limit, value and slack are in ps,
+fF or fanout loads respectively. The summary counts one violation per
+terminal and kind.
+
 Pass `--cell-groups` to export sizing groups and `buffer_cells`, the
 single-input, non-inverting buffers in the library ordered by drive. A
 library's sole buffer is included as a repeater candidate.

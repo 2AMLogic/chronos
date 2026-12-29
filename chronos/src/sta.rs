@@ -885,6 +885,7 @@ use exceptions::{Capture, Origin, Requirement, Tag};
 ///     derate: Default::default(),
 ///     disabled: Vec::new(),
 ///     case_values: Vec::new(),
+///     drive_limits: Default::default(),
 /// };
 /// let timing = analyze(&netlist, &constraints)?;
 ///
@@ -974,6 +975,7 @@ pub fn analyze(
 /// #     derate: Default::default(),
 /// #     disabled: Vec::new(),
 /// #     case_values: Vec::new(),
+/// #     drive_limits: Default::default(),
 /// #     clocks: [(
 /// #         "vclk".to_owned(),
 /// #         Clock {
@@ -1228,6 +1230,7 @@ impl Default for AnalysisOptions {
 /// #     derate: Default::default(),
 /// #     disabled: Vec::new(),
 /// #     case_values: Vec::new(),
+/// #     drive_limits: Default::default(),
 /// #     clocks: [(
 /// #         "vclk".to_owned(),
 /// #         Clock {
@@ -1455,6 +1458,7 @@ pub(crate) fn analyze_with_graph<'a, 'lib>(
 ///     derate: Default::default(),
 ///     disabled: Vec::new(),
 ///     case_values: Vec::new(),
+///     drive_limits: Default::default(),
 /// };
 /// let detail = analyze_detailed(&netlist, &constraints, None, &AnalysisOptions::default())?;
 ///
@@ -1590,6 +1594,8 @@ pub struct VertexTiming {
 /// [SDC model](crate::sdc) or convert them from a file.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TimingConstraints {
+    /// SDC electrical rules checked by guidance after timing analysis.
+    pub drive_limits: crate::sdc::DriveLimits,
     /// The clocks, by name.
     pub clocks: BTreeMap<String, Clock>,
     /// The input ports timing starts at, by port name.
@@ -7199,6 +7205,7 @@ mod tests {
             derate: Default::default(),
             disabled: Vec::new(),
             case_values: Vec::new(),
+            drive_limits: Default::default(),
         }
     }
 
@@ -7470,6 +7477,7 @@ mod tests {
             derate: Default::default(),
             disabled: Vec::new(),
             case_values: Vec::new(),
+            drive_limits: Default::default(),
         }
     }
 
@@ -12212,6 +12220,7 @@ mod tests {
             derate: Default::default(),
             disabled: Vec::new(),
             case_values: Vec::new(),
+            drive_limits: Default::default(),
         }
     }
 

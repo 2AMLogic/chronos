@@ -364,6 +364,37 @@ pub enum Edge {
     Fall,
 }
 
+/// An electrical design rule checked by placement and routing guidance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Limit {
+    /// Maximum capacitance driven, in fF.
+    MaxCapacitance,
+    /// Maximum transition at a terminal, in ps.
+    MaxTransition,
+    /// Maximum sum of fanout loads driven.
+    MaxFanout,
+}
+
+impl std::fmt::Display for Limit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::MaxCapacitance => "max_capacitance",
+            Self::MaxTransition => "max_transition",
+            Self::MaxFanout => "max_fanout",
+        })
+    }
+}
+
+/// SDC electrical limits. A later command replaces the limit of the same
+/// kind on the same object. Port and design scopes remain independent.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DriveLimits {
+    /// Limits set on `[current_design]`.
+    pub design: BTreeMap<Limit, f64>,
+    /// Limits set on individual port bits.
+    pub ports: BTreeMap<NetId, BTreeMap<Limit, f64>>,
+}
+
 /// The load `set_load` sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoadKind {
@@ -620,6 +651,8 @@ pub enum Exception {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Constraints<'n> {
     netlist: &'n Netlist<'n>,
+    /// The electrical limits used by timing guidance.
+    pub drive_limits: DriveLimits,
     /// The clocks, in the order they were defined.
     pub clocks: Vec<Clock>,
     /// The constraints of each net bit, by [`NetId`]; `None` for a net bit
@@ -658,6 +691,7 @@ impl<'n> Constraints<'n> {
             .collect();
         Self {
             netlist,
+            drive_limits: DriveLimits::default(),
             clocks: Vec::new(),
             ports,
             net_loads: vec![Loads::default(); netlist.nets.len()],

@@ -9,7 +9,7 @@
 //! state is `null`, never zero: an unconstrained net has no slack, and a pin
 //! without a limit has none.
 
-use crate::pnr_guidance::{CellDrive, Guidance, Limit, LimitViolation, NetGuidance};
+use crate::pnr_guidance::{CellDrive, Guidance, Limit, LimitSource, LimitViolation, NetGuidance};
 use serde::{Deserialize, Serialize};
 
 /// The timing guidance of one design.
@@ -46,7 +46,7 @@ pub struct SummaryReport {
     /// The sum of the negative hold slacks over the endpoints in ps, or
     /// `null` where no endpoint has a hold path.
     pub total_negative_hold_slack_ps: Option<f64>,
-    /// How many pins break a drive limit.
+    /// Number of violating (terminal, limit) pairs.
     pub electrical_violation_count: usize,
     /// How many net bits the design has, those left out of `nets` included.
     pub net_count: usize,
@@ -72,6 +72,22 @@ pub struct NetReport {
     pub max_cap_limit_ff: Option<f64>,
     /// The limit less the load in fF, or `null`.
     pub cap_slack_ff: Option<f64>,
+    /// Source of the effective capacitance limit.
+    pub cap_limit_source: Option<LimitSource>,
+    /// Sum of Liberty fanout loads at the instance pins on the wire.
+    pub fanout_load: Option<f64>,
+    /// Effective driver fanout limit, in fanout loads.
+    pub max_fanout_limit: Option<f64>,
+    /// Source of the effective fanout limit.
+    pub fanout_limit_source: Option<LimitSource>,
+    /// Driver fanout limit less the sum of fanout loads.
+    pub fanout_slack: Option<f64>,
+    /// Effective transition limit on the driver in ps.
+    pub driver_slew_limit_ps: Option<f64>,
+    /// Source of the driver's transition limit.
+    pub driver_slew_limit_source: Option<LimitSource>,
+    /// Source of the smallest transition limit among sinks.
+    pub slew_limit_source: Option<LimitSource>,
     /// The largest slew at its loads in ps, or `null`.
     pub worst_sink_slew_ps: Option<f64>,
     /// The smallest `max_transition` among its loads in ps, or `null`.
@@ -92,13 +108,15 @@ pub struct NetReport {
 /// A pin that breaks a drive limit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ViolationReport {
-    /// The pin, as `instance/pin`.
+    /// Port name or `instance/pin`.
     pub pin: String,
-    /// The limit it breaks: `max_capacitance` or `max_transition`.
+    /// The electrical rule that the terminal violates.
     pub kind: ViolationKind,
-    /// The limit, in fF or in ps.
+    /// Origin of the limit, absent in older reports.
+    pub source: Option<LimitSource>,
+    /// The limit in fF, ps or fanout loads.
     pub limit: f64,
-    /// What the pin has: its load in fF, or its largest slew in ps.
+    /// The measured value in the same units as the limit.
     pub value: f64,
     /// The limit less the value; negative.
     pub slack: f64,
@@ -171,6 +189,10 @@ impl GuidanceReport {
         for net in &mut self.nets {
             net.total_load_ff = rounded(net.total_load_ff);
             for value in [
+                &mut net.fanout_load,
+                &mut net.max_fanout_limit,
+                &mut net.fanout_slack,
+                &mut net.driver_slew_limit_ps,
                 &mut net.max_cap_limit_ff,
                 &mut net.cap_slack_ff,
                 &mut net.worst_sink_slew_ps,
@@ -229,6 +251,14 @@ fn net(net: &NetGuidance) -> NetReport {
         total_load_ff: net.total_load_ff,
         max_cap_limit_ff: net.max_cap_limit_ff,
         cap_slack_ff: net.cap_slack_ff,
+        cap_limit_source: net.cap_limit_source,
+        fanout_load: Some(net.fanout_load),
+        max_fanout_limit: net.max_fanout_limit,
+        fanout_limit_source: net.fanout_limit_source,
+        fanout_slack: net.fanout_slack,
+        driver_slew_limit_ps: net.driver_slew_limit_ps,
+        driver_slew_limit_source: net.driver_slew_limit_source,
+        slew_limit_source: net.slew_limit_source,
         worst_sink_slew_ps: net.worst_sink_slew_ps,
         max_slew_limit_ps: net.max_slew_limit_ps,
         slew_slack_ps: net.slew_slack_ps,
@@ -242,6 +272,7 @@ fn violation(violation: &LimitViolation) -> ViolationReport {
     ViolationReport {
         pin: violation.pin.clone(),
         kind: violation.kind.into(),
+        source: Some(violation.source),
         limit: violation.limit,
         value: violation.value,
         slack: violation.slack,
@@ -258,7 +289,7 @@ pub fn rounded(value: f64) -> f64 {
     }
 }
 
-/// A drive limit of the Liberty format, as the JSON names it.
+/// An electrical limit, as the JSON names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ViolationKind {
@@ -268,6 +299,8 @@ pub enum ViolationKind {
     /// `max_transition`: the largest slew at a pin, in ps.
     #[serde(alias = "maxtransition")]
     MaxTransition,
+    /// Maximum sum of fanout loads driven.
+    MaxFanout,
 }
 
 impl From<Limit> for ViolationKind {
@@ -275,6 +308,7 @@ impl From<Limit> for ViolationKind {
         match limit {
             Limit::MaxCapacitance => Self::MaxCapacitance,
             Limit::MaxTransition => Self::MaxTransition,
+            Limit::MaxFanout => Self::MaxFanout,
         }
     }
 }

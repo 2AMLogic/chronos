@@ -19,7 +19,7 @@
  * larger the drive strength, the smaller it is, and the larger the input
  * capacitance. drive_limits.v violates the limits stated here.
  *
- * INV1 sets a slew limit on A and a capacitance limit on ZN. Output pins
+ * INV1 sets a slew limit on A and capacitance and fanout limits on ZN. Output pins
  * without an explicit limit use default_max_transition (60 ps) and
  * default_max_capacitance (40 fF). OpenSTA 3.1.0 omits the capacitance
  * default from its checks.
@@ -38,7 +38,7 @@ library ( "drive_limits" ) {
   default_max_transition : 60.0;
   default_max_capacitance : 40.0;
   default_max_fanout : 8.0;
-  default_fanout_load : 1.0;
+  default_fanout_load : 5.0;
 
   operating_conditions ( typical ) {
     process : 1.0;
@@ -82,12 +82,13 @@ library ( "drive_limits" ) {
       direction : "input";
       capacitance : 2.0;
       max_transition : 60.0;
-      fanout_load : 1.0;
+      /* Uses default_fanout_load. */
     }
     pin ( ZN ) {
       direction : "output";
       function : "A'";
       max_capacitance : 20.0;
+      max_fanout : 2.0;
       timing () {
         related_pin : "A";
         timing_sense : negative_unate;

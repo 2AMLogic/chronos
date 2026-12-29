@@ -368,10 +368,10 @@ move them and the loads within 0.0001 fF.
 harness's own, written like the fixtures and with the same hand-linear
 tables: drive-strength variants of an inverter, a buffer and a flip-flop for
 the cell groups, and a netlist and constraints that break the drive limits.
-Only `INV1` states limits on pins (`max_transition` on `A` and
-`max_capacitance` on `ZN`). The library sets output-pin defaults of 60 ps
+Only `INV1` states limits on pins (`max_transition` on `A`,
+`max_capacitance` and `max_fanout` on `ZN`). The library sets output-pin defaults of 60 ps
 and 40 fF.
-OpenSTA 3.1.0 reports three violations, including the default transition
+OpenSTA 3.1.0 reports four violations, including the default transition
 limit on `u1/ZN`. Chronos also reports the 50 fF load on `ff1/Q`, which
 exceeds the default capacitance limit by 10 fF. The two inputs on net
 `n1` have no transition limit. A live test lowers the default transition
@@ -390,6 +390,39 @@ without parasitics and on `drive_limits`, and runs the queries again
 whenever the program is installed. Like the other captures, these files hold
 only `CHRONOS_*` lines and data the program derived from the inputs; nothing
 in them comes from the tool's source or repository.
+
+### SDC electrical limits
+
+`guidance/limits/` holds four SDC fragments for `drive_limits` and the
+electrical check tables captured for each with the OpenSTA 3.1.0 binary
+identified above. `tight` and `loose` place all three limits below and
+above the Liberty limits, respectively. `ports` checks the input driver's
+capacitance, slew and fanout and the output port's slew. `overlap` combines
+port and design rules, in both command orders. The load on `in1` is one
+pin with the library default of five fanout loads. The two loads on `n1`
+each state two loads. OpenSTA prints fanout columns at integer precision
+and can leave a violated row's slack blank. The comparison uses integer
+fanout cases and subtracts the value from the limit for a blank slack.
+
+Reproduce any table from the repository root with the existing harness:
+
+```sh
+d=chronos-harness/tests/data/opensta/guidance
+mkdir -p target
+cat "$d/drive_limits.sdc" "$d/limits/overlap.sdc" > target/limits.sdc
+OPENSTA_BIN=/path/to/sta cargo run -q -p chronos-harness --example sta_guidance -- \
+  --top drive_limits --lib "$d/drive_limits.lib" --verilog "$d/drive_limits.v" \
+  --sdc target/limits.sdc --raw | sed -n '/^CHRONOS_CHECK_TYPES$/,/^CHRONOS_PIN/{ /^CHRONOS_PIN/!p; }'
+```
+
+The comparisons use a propagated clock. Chronos checks each measured value
+against its limit, including small negative slacks and loads on ideal-clock
+ports. OpenSTA's violator listing can omit those checks. For example,
+`set_max_capacitance 1 [current_design]` on this fixture omits the
+1.5 fF load on `clk`. Removing `set_propagated_clock` from the base SDC
+also omits that port's slew and capacitance checks under `tight`. Chronos
+retains the Liberty default capacitance limit on `ff1/Q` under `loose`
+and `ports`, as it does without the SDC limits.
 
 ## Captured SDF files
 
