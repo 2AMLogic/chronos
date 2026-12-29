@@ -148,6 +148,8 @@ fn terms(path: &StaPath) -> Vec<(&'static str, f64)> {
                 Adjustment::NonSeqHold(_) => "library non-sequential hold time",
                 Adjustment::Recovery(_) => "library recovery time",
                 Adjustment::Removal(_) => "library removal time",
+                Adjustment::GatingSetup(_) => "clock gating setup time",
+                Adjustment::GatingHold(_) => "clock gating hold time",
                 Adjustment::SetupUncertainty(_) | Adjustment::HoldUncertainty(_) => {
                     "clock uncertainty"
                 }

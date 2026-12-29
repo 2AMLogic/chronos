@@ -169,6 +169,7 @@ impl TryFrom<&Constraints<'_>> for TimingConstraints {
             derate: sdc.derate,
             disabled: sdc.disabled.clone(),
             case_values: sdc.case_values.clone(),
+            clock_gating: sdc.clock_gating.clone(),
             drive_limits: sdc.drive_limits.clone(),
             ..Self::default()
         };

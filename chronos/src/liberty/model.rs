@@ -708,6 +708,9 @@ pub struct Cell {
     pub leakage_power: Vec<LeakagePower>,
     /// Whether the library excludes this cell from use during optimization.
     pub dont_use: bool,
+    /// The `clock_gating_integrated_cell` attribute, as written: the kind of
+    /// integrated clock gate the cell is, such as `latch_posedge`.
+    pub clock_gating_integrated_cell: Option<String>,
     /// The `cell_footprint` attribute, as written.
     pub cell_footprint: Option<String>,
     /// The `pin` groups of the cell, in file order.
@@ -812,6 +815,7 @@ impl Cell {
             dont_use: keyword(&group.items, "dont_use", |value| value.parse().ok())?
                 .unwrap_or(false),
             cell_footprint: text(&group.items, "cell_footprint")?,
+            clock_gating_integrated_cell: text(&group.items, "clock_gating_integrated_cell")?,
             pins,
             pg_pins,
             has_unmodeled_pins,
@@ -1218,6 +1222,9 @@ pub struct Pin {
     /// Whether the pin states a `three_state` attribute: its `function` is
     /// then not the whole of its value.
     pub tristate: bool,
+    /// Whether `clock_gate_enable_pin` or `clock_gate_test_pin` is true: an
+    /// enable of an integrated clock gate.
+    pub clock_gate_enable: bool,
     /// The Boolean condition under which the output is high impedance.
     pub three_state: Option<Expr>,
     /// The `capacitance` attribute, in femtofarads.
@@ -1340,6 +1347,12 @@ impl Pin {
             name,
             direction,
             function,
+            clock_gate_enable: ["clock_gate_enable_pin", "clock_gate_test_pin"]
+                .into_iter()
+                .try_fold(false, |found, name| {
+                    keyword(&group.items, name, |value| value.parse().ok())
+                        .map(|value| found || value.unwrap_or(false))
+                })?,
             tristate: three_state.is_some(),
             three_state: match three_state {
                 Some(Attribute::Simple(attr)) => Some(parsed(attr, "three_state", names)?),

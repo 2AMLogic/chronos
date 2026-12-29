@@ -98,6 +98,12 @@ cargo run -p chronos --bin chronos -- report \
   --out report.json
 ```
 
+The report also checks clock gates. A path to the enable of one has
+`"check": "gating_setup"` or `"check": "gating_hold"`, and
+`unchecked_clock_gates` lists gates with a clocking output whose active
+level could not be determined. Use `set_clock_gating_check` to set margins
+and specify the active level.
+
 `report` writes the JSON timing report, `guidance` the JSON timing guidance for
 place and route, and `sdf` an SDF 3.0 file. All three take the options above.
 `--spef` is optional, and without `--top` the first module of the Verilog file

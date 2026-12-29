@@ -103,6 +103,7 @@
 //!     derate: Default::default(),
 //!     disabled: Vec::new(),
 //!     case_values: Vec::new(),
+//!     clock_gating: Default::default(),
 //!     drive_limits: Default::default(),
 //!     clocks: [(
 //!         "vclk".to_owned(),

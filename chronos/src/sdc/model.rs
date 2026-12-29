@@ -348,6 +348,70 @@ pub struct RiseFall<T> {
     pub fall: T,
 }
 
+/// What `set_clock_gating_check` states its settings on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClockGatingScope {
+    /// No object: the whole design.
+    Global,
+    /// A clock, by name: the gates it is checked against.
+    Clock(String),
+    /// A gate, by its index in [`Netlist::instances`].
+    Instance(usize),
+    /// An input pin of a gate: its enable or its clock input.
+    Pin(Terminal),
+}
+
+/// The level of a gated clock during which the enable of its gate must hold,
+/// as `-high` and `-low` state it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveLevel {
+    /// `-high`: setup against the clock's rise and hold against its fall.
+    High,
+    /// `-low`: setup against the clock's fall and hold against its rise.
+    Low,
+}
+
+/// The settings one scope states, each `None` where no command stated it.
+/// The margins are in ps, by the transition of the enable.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ClockGatingSettings {
+    /// The `-setup` margin.
+    pub setup: RiseFall<Option<f64>>,
+    /// The `-hold` margin.
+    pub hold: RiseFall<Option<f64>>,
+    /// What `-high` or `-low` states.
+    pub active: Option<ActiveLevel>,
+}
+
+/// What `set_clock_gating_check` states, one entry per scope.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ClockGating {
+    /// Each scope once, in the order it was first named.
+    pub scopes: Vec<(ClockGatingScope, ClockGatingSettings)>,
+}
+
+impl ClockGating {
+    /// What `scope` states, where a command named it.
+    pub fn get(&self, scope: &ClockGatingScope) -> Option<&ClockGatingSettings> {
+        self.scopes
+            .iter()
+            .find(|(at, _)| at == scope)
+            .map(|(_, settings)| settings)
+    }
+
+    /// The settings of `scope`, empty where no command named it yet.
+    pub fn entry(&mut self, scope: ClockGatingScope) -> &mut ClockGatingSettings {
+        let index = match self.scopes.iter().position(|(at, _)| *at == scope) {
+            Some(index) => index,
+            None => {
+                self.scopes.push((scope, ClockGatingSettings::default()));
+                self.scopes.len() - 1
+            }
+        };
+        &mut self.scopes[index].1
+    }
+}
+
 /// The analysis a command applies to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bound {
@@ -757,6 +821,9 @@ pub struct Constraints<'n> {
     /// What `set_case_analysis` fixes: each port bit or pin once, with the
     /// value of the last command that names it.
     pub case_values: Vec<(Terminal, bool)>,
+    /// What `set_clock_gating_check` states, each field of a scope with the
+    /// value of the last command that sets it.
+    pub clock_gating: ClockGating,
 }
 
 impl<'n> Constraints<'n> {
@@ -779,6 +846,7 @@ impl<'n> Constraints<'n> {
             derate: TimingDerate::default(),
             disabled: Vec::new(),
             case_values: Vec::new(),
+            clock_gating: ClockGating::default(),
         }
     }
 

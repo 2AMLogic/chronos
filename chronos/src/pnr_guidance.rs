@@ -148,6 +148,7 @@ use crate::sta::{supports_coordinates, Analysis, TimingConstraints, TimingResult
 ///     interclock_uncertainty: Default::default(),
 ///     wire_caps: Default::default(), exceptions: Vec::new(), disabled: Vec::new(),
 ///     case_values: Vec::new(),
+///     clock_gating: Default::default(),
 ///     drive_limits: Default::default(),
 ///     derate: Default::default(),
 /// };

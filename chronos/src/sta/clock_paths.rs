@@ -224,7 +224,10 @@ impl Analyzer<'_, '_> {
                     if !clock_to_output(edge) {
                         let source = &mut uses[edge.from.0][from.index()];
                         source.data |= needed.data && source.clock_data && !generated;
-                        source.network |= needed.network && !edge.is_three_state_control();
+                        // A generated clock starts a new waveform, but its
+                        // incoming master can still capture a gating check.
+                        source.network |=
+                            (needed.network || generated) && !edge.is_three_state_control();
                         source.physical |= needed.physical;
                     }
                 }

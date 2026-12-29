@@ -259,9 +259,10 @@ pub use crate::graph::DisabledTiming;
 pub use crate::liberty::{Pos, Span};
 pub(crate) use model::driving_arc;
 pub use model::{
-    Bound, Checks, Clock, ClockGroups, ClockLatency, ClockRatio, Constraints, Delay, DelayDerate,
-    DriveLimits, DrivingCell, DrivingCells, Edge, Exception, FalsePath, GeneratedClock, Latency,
-    Limit, LoadKind, Loads, MinMax, MulticyclePath, Path, PathDelayBound, PathDerate, PathObjects,
+    ActiveLevel, Bound, Checks, Clock, ClockGating, ClockGatingScope, ClockGatingSettings,
+    ClockGroups, ClockLatency, ClockRatio, Constraints, Delay, DelayDerate, DriveLimits,
+    DrivingCell, DrivingCells, Edge, Exception, FalsePath, GeneratedClock, Latency, Limit,
+    LoadKind, Loads, MinMax, MulticyclePath, Path, PathDelayBound, PathDerate, PathObjects,
     PortConstraints, Reference, RiseFall, Selector, TimingDerate,
 };
 

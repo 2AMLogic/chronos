@@ -781,6 +781,8 @@ fn format_response(
                 Adjustment::NonSeqHold(_) => ("hold", "library non-sequential hold time"),
                 Adjustment::Recovery(_) => ("recovery", "library recovery time"),
                 Adjustment::Removal(_) => ("removal", "library removal time"),
+                Adjustment::GatingSetup(_) => ("gating_setup", "clock gating setup time"),
+                Adjustment::GatingHold(_) => ("gating_hold", "clock gating hold time"),
                 Adjustment::SetupUncertainty(_) => ("clock_uncertainty", "clock uncertainty"),
                 Adjustment::HoldUncertainty(_) => ("clock_uncertainty", "clock uncertainty"),
                 Adjustment::SetupReconvergence(_) | Adjustment::HoldReconvergence(_) => {

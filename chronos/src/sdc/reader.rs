@@ -55,6 +55,12 @@
 //! and `falling`, which keep one edge, are not supported: each is an error at
 //! the value.
 //!
+//! `set_clock_gating_check` takes `-setup` and `-hold`, each with a margin
+//! and at least one of the two, `-rise` and `-fall` for the transition of the
+//! enable they are for (both without either), `-high` or `-low` for the
+//! level of the gated clock, with cells or pins only, and at most one query,
+//! for clocks, cells or pins. A later command replaces what it states again.
+//!
 //! Nothing here panics on input.
 
 use std::collections::HashSet;
@@ -65,9 +71,9 @@ use crate::netlist::{HierarchicalPin, NetId, Netlist, Terminal};
 
 use super::lexer::{self, Token, TokenKind};
 use super::model::{
-    self, Bound, Checks, Clock, ClockGroups, ClockLatency, ClockRatio, Constraints, Delay, Edge,
-    FalsePath, GeneratedClock, Limit, LoadKind, MinMax, MulticyclePath, Path, PathDelayBound,
-    PathObjects, Reference, RiseFall, Selector,
+    self, ActiveLevel, Bound, Checks, Clock, ClockGatingScope, ClockGroups, ClockLatency,
+    ClockRatio, Constraints, Delay, Edge, FalsePath, GeneratedClock, Limit, LoadKind, MinMax,
+    MulticyclePath, Path, PathDelayBound, PathObjects, Reference, RiseFall, Selector,
 };
 use super::{SdcError, SdcErrorKind};
 
@@ -708,8 +714,130 @@ impl<'a, 'n> Reader<'a, 'n> {
             "set_timing_derate" => self.set_timing_derate(sdc, name, args, end),
             "set_disable_timing" => self.disable_timing(sdc, name, args, end),
             "set_case_analysis" => self.set_case_analysis(sdc, name, args, end),
+            "set_clock_gating_check" => self.set_clock_gating_check(sdc, name, args, end),
             _ => Err(unknown_command(name)),
         }
+    }
+
+    /// Reads `set_clock_gating_check`: the margins `-setup` and `-hold`, at
+    /// least one of them, the enable transitions they are for, the active
+    /// level of the gated clock, and the scope: one query for clocks, cells
+    /// or pins, or none for the design.
+    fn set_clock_gating_check(
+        &self,
+        sdc: &mut Constraints<'n>,
+        command: Token<'a>,
+        args: Vec<Arg<'a>>,
+        end: Token<'a>,
+    ) -> Result<(), SdcError> {
+        const OBJECTS: &str = "a query for clocks, cells or pins, such as [get_cells ...]";
+        const LEVELS: &str = "-high and -low";
+        let mut setup: Option<f64> = None;
+        let mut hold: Option<f64> = None;
+        let mut edges: Vec<Edge> = Vec::new();
+        let mut level: Option<(Token<'a>, ActiveLevel)> = None;
+        let mut objects: Option<(&PathObjects, Span)> = None;
+        let mut at = 0;
+        while let Some(arg) = args.get(at) {
+            at += 1;
+            match arg {
+                Arg::Flag(flag) => match flag.text {
+                    "-setup" | "-hold" => {
+                        let token = self.value(*flag, "a number", args.get(at), end)?;
+                        at += 1;
+                        let value = self.number(token.text, Quantity::Time, token.span)?;
+                        let slot = if flag.text == "-setup" {
+                            &mut setup
+                        } else {
+                            &mut hold
+                        };
+                        if slot.replace(value).is_some() {
+                            return Err(duplicate_flag(command.text, *flag));
+                        }
+                    }
+                    "-rise" => once(&mut edges, Edge::Rise, command, *flag)?,
+                    "-fall" => once(&mut edges, Edge::Fall, command, *flag)?,
+                    "-high" => one_of(&mut level, *flag, command.text, LEVELS, ActiveLevel::High)?,
+                    "-low" => one_of(&mut level, *flag, command.text, LEVELS, ActiveLevel::Low)?,
+                    _ => return Err(unknown_flag(command.text, *flag)),
+                },
+                Arg::Query {
+                    objects: found,
+                    span,
+                } => {
+                    if objects.replace((found, *span)).is_some() {
+                        return Err(SdcError::new(
+                            *span,
+                            SdcErrorKind::Unexpected {
+                                expected: "the end of the command, which takes one query"
+                                    .to_owned(),
+                                found: "a second query".to_owned(),
+                            },
+                        ));
+                    }
+                }
+                Arg::Literal(token) => return Err(unexpected(OBJECTS, *token)),
+            }
+        }
+        if setup.is_none() && hold.is_none() {
+            return Err(unexpected("-setup or -hold with a margin", end));
+        }
+        let scopes: Vec<ClockGatingScope> = match objects {
+            None => vec![ClockGatingScope::Global],
+            Some((PathObjects::Clocks(clocks), _)) => clocks
+                .iter()
+                .cloned()
+                .map(ClockGatingScope::Clock)
+                .collect(),
+            Some((PathObjects::Cells(cells), _)) => cells
+                .iter()
+                .copied()
+                .map(ClockGatingScope::Instance)
+                .collect(),
+            Some((PathObjects::Pins(pins), _)) => {
+                pins.iter().copied().map(ClockGatingScope::Pin).collect()
+            }
+            Some((other, span)) => {
+                return Err(SdcError::new(
+                    span,
+                    SdcErrorKind::Unexpected {
+                        expected: OBJECTS.to_owned(),
+                        found: resolved(other).to_owned(),
+                    },
+                ))
+            }
+        };
+        if let Some((flag, _)) = level {
+            let gates = scopes.iter().all(|scope| {
+                matches!(
+                    scope,
+                    ClockGatingScope::Instance(_) | ClockGatingScope::Pin(_)
+                )
+            });
+            if !gates {
+                return Err(unexpected("-high and -low only with cells or pins", flag));
+            }
+        }
+        let rise = edges.is_empty() || edges.contains(&Edge::Rise);
+        let fall = edges.is_empty() || edges.contains(&Edge::Fall);
+        for scope in scopes {
+            let settings = sdc.clock_gating.entry(scope);
+            for (value, margins) in [(setup, &mut settings.setup), (hold, &mut settings.hold)] {
+                let Some(value) = value else {
+                    continue;
+                };
+                if rise {
+                    margins.rise = Some(value);
+                }
+                if fall {
+                    margins.fall = Some(value);
+                }
+            }
+            if let Some((_, level)) = level {
+                settings.active = Some(level);
+            }
+        }
+        Ok(())
     }
 
     /// Reads `set_case_analysis`: a logic value, then one query for pins or

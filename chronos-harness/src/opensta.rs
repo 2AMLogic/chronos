@@ -1271,6 +1271,8 @@ pub fn parse_checks(text: &str) -> Result<Vec<OracleCheck>, ParseError> {
                 "library recovery time" => Some(CheckKind::Recovery),
                 "library removal time" => Some(CheckKind::Removal),
                 "output external delay" => Some(CheckKind::Output),
+                "clock gating setup time" => Some(CheckKind::GatingSetup),
+                "clock gating hold time" => Some(CheckKind::GatingHold),
                 _ => None,
             })
             .ok_or(ParseError::Incomplete { what: "check term" })?;
@@ -1311,6 +1313,8 @@ fn is_adjustment(description: &str) -> bool {
         || matches!(
             description,
             "output external delay"
+                | "clock gating setup time"
+                | "clock gating hold time"
                 | "clock uncertainty"
                 | INTER_CLOCK
                 | "max_delay"
@@ -1835,7 +1839,16 @@ impl PathBuilder {
                 }]
             })
             .unwrap_or_default();
+        let check =
+            self.adjustments
+                .iter()
+                .find_map(|adjustment| match adjustment.label.as_str() {
+                    "clock gating setup time" => Some(CheckKind::GatingSetup),
+                    "clock gating hold time" => Some(CheckKind::GatingHold),
+                    _ => None,
+                });
         Ok(PathReport {
+            check,
             analysis,
             startpoint: self.startpoint,
             endpoint,
