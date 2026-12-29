@@ -75,7 +75,12 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    timed at three corners, two of them derived from the shared files by
    scaling their numbers ([`fixtures/README.md` §Corners](fixtures/README.md#corners)),
    and the merged view of `async_reset` agrees with three OpenSTA reports
-   of its corner libraries within 0.0001 ps. Parallel corners are not done.
+   of its corner libraries within 0.0001 ps.
+   `chronos report` takes named corners, and `--threads` analyzes them at the
+   same time on one graph per thread, with the same output at any thread
+   count (#278). On the SKY130 block with the pinned TT library at all eight
+   corners, median wall time was 1.887 s with one thread and 0.808 s with eight
+   ([measurements and command](chronos-harness/probes/sky130/README.md#run-time-at-several-corners)).
 4. **SDC drives fixture timing, with timing exceptions.** The fixtures use
    `TimingConstraints::try_from` to analyze the clocks, I/O delays, transitions
    and loads in their committed `.sdc` files (#39, #56, #84). A vertex keeps
@@ -342,7 +347,7 @@ Also true on `main`:
   arc discovery and stand-in simulator tests and compares timing against the
   captured reports
   ([`chronos-harness/tests/data/opensta/`](chronos-harness/tests/data/opensta/README.md)).
-- No speed claim has been made. The accuracy comparisons above cover
+- The accuracy comparisons above cover
   `rc_pipeline` against OpenSTA (#90), two-moment delay and slew against
   ngspice step responses (#91), and the two-moment wire model on
   `rc_pipeline` against OpenSTA and against ngspice driven by the driver's

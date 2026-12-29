@@ -7,7 +7,7 @@ use std::fmt::Display;
 use std::path::{Path, PathBuf};
 
 use chronos::liberty::{parse as parse_library, Library};
-use chronos::netlist::{link_design, parse as parse_verilog, Netlist};
+use chronos::netlist::{link_design, parse as parse_verilog, Design as Source, Netlist};
 use chronos::sdc;
 use chronos::spef::{self, Spef};
 use chronos::sta::TimingConstraints;
@@ -38,30 +38,13 @@ impl DesignFiles {
         &self,
         with: impl FnOnce(&Design<'_>) -> Result<T, String>,
     ) -> Result<T, String> {
-        let liberty = read(&self.liberty)?;
-        let library = parse_library(&liberty).map_err(located(&self.liberty))?;
-        let library = Library::from_ast(&library).map_err(located(&self.liberty))?;
+        let library = read_library(&self.liberty)?;
         let verilog = read(&self.verilog)?;
         let source = parse_verilog(&verilog).map_err(located(&self.verilog))?;
-        // Modules that do not instantiate one another are no hierarchy, and
-        // the first of them is timed.
-        let hierarchical = source
-            .modules
-            .iter()
-            .flat_map(|module| &module.instances)
-            .any(|instance| {
-                library.cell(instance.cell).is_none() && source.module(instance.cell).is_some()
-            });
-        let first = source.modules.first().filter(|_| !hierarchical);
-        let top = self.top.as_deref().or(first.map(|module| module.name));
-        let netlist = link_design(&source, top, &library).map_err(located(&self.verilog))?;
+        let netlist = link_source(&source, self.top.as_deref(), &library, &self.verilog)?;
         let text = read(&self.sdc)?;
-        let sdc = sdc::parse(&text, &netlist, &library).map_err(located(&self.sdc))?;
-        let constraints = TimingConstraints::try_from(&sdc).map_err(named(&self.sdc))?;
-        let spef = match &self.spef {
-            Some(path) => Some(spef::parse(&read(path)?).map_err(located(path))?),
-            None => None,
-        };
+        let constraints = read_constraints(&text, &netlist, &library, &self.sdc)?;
+        let spef = self.spef.as_deref().map(read_spef).transpose()?;
         with(&Design {
             library: &library,
             netlist,
@@ -71,12 +54,58 @@ impl DesignFiles {
     }
 }
 
-fn read(path: &Path) -> Result<String, String> {
+/// The Liberty library at `path`.
+pub fn read_library(path: &Path) -> Result<Library, String> {
+    let text = read(path)?;
+    let ast = parse_library(&text).map_err(located(path))?;
+    Library::from_ast(&ast).map_err(located(path))
+}
+
+/// The SPEF file at `path`.
+pub fn read_spef(path: &Path) -> Result<Spef, String> {
+    spef::parse(&read(path)?).map_err(located(path))
+}
+
+/// `source` linked against `library`, from the module `top` or, without it,
+/// the one that no module of the file instantiates.
+pub fn link_source<'a>(
+    source: &Source<'_>,
+    top: Option<&str>,
+    library: &'a Library,
+    path: &Path,
+) -> Result<Netlist<'a>, String> {
+    // Modules that do not instantiate one another are no hierarchy, and the
+    // first of them is timed.
+    let hierarchical = source
+        .modules
+        .iter()
+        .flat_map(|module| &module.instances)
+        .any(|instance| {
+            library.cell(instance.cell).is_none() && source.module(instance.cell).is_some()
+        });
+    let first = source.modules.first().filter(|_| !hierarchical);
+    let top = top.or(first.map(|module| module.name));
+    link_design(source, top, library).map_err(located(path))
+}
+
+/// The constraints of the SDC `text`, read from `path`, in the units and with
+/// the cells of `library`.
+pub fn read_constraints(
+    text: &str,
+    netlist: &Netlist<'_>,
+    library: &Library,
+    path: &Path,
+) -> Result<TimingConstraints, String> {
+    let sdc = sdc::parse(text, netlist, library).map_err(located(path))?;
+    TimingConstraints::try_from(&sdc).map_err(named(path))
+}
+
+pub fn read(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(named(path))
 }
 
 /// An error that starts with its `line:column`, in the file at `path`.
-fn located<E: Display>(path: &Path) -> impl Fn(E) -> String + '_ {
+pub fn located<E: Display>(path: &Path) -> impl Fn(E) -> String + '_ {
     move |error| format!("{}:{error}", path.display())
 }
 

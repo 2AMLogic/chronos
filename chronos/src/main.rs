@@ -11,6 +11,16 @@
 //! chronos sdf <the same files and --out>
 //! ```
 //!
+//! `report` also times several corners in one run, `--corner` and
+//! `--corner-spef` taking the place of `--liberty` and `--spef`, and writes
+//! the merged report ([`chronos::cli::report::MergedReport`]):
+//!
+//! ```text
+//! chronos report --corner slow=slow.lib --corner fast=fast.lib
+//!             [--corner-spef slow=slow.spef] --verilog design.v --sdc design.sdc
+//!             [--corner-reports] [--threads 2]
+//! ```
+//!
 //! The document goes to stdout, or with `--out` to that file. The exit status
 //! is 0 when the analysis completed and the document is written, whatever the
 //! slack, and 1 otherwise, with the reason on stderr.
@@ -36,6 +46,8 @@
 //! when the three files are written and 1 otherwise, with the reason on
 //! stderr.
 
+mod corner_workers;
+mod corners;
 mod input;
 mod timing;
 

@@ -900,8 +900,8 @@ mod slew;
 use clock_gating::GatingCheck;
 pub use clock_gating::UncheckedClockGate;
 pub use corners::{
-    analyze_corners, analyze_linked_corners, Corner, CornerError, CornerResult, MergedRow,
-    MergedView, MultiCornerResult,
+    analyze_corners, analyze_linked_corners, analyze_linked_corners_threaded, Corner, CornerError,
+    CornerResult, MergedRow, MergedView, MultiCornerResult,
 };
 pub use from_sdc::SdcConversionError;
 pub use limits::{

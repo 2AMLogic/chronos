@@ -70,6 +70,55 @@ and 130.235501 ps under `max`. There were two causes, both in `chronos`.
 `chronos-harness/tests/clock_and_load_sta.rs` compares the same fixtures
 with OpenSTA.
 
+## Run time at several corners
+
+On 2026-12-29, `chronos report` at revision `ebb886c` timed the 1,102-cell
+SKY130 block with a Rust 1.101.0 release build. Every named corner used
+the same pinned `tt_025C_1v80` Liberty file, the block's SDC, and no SPEF.
+The host ran Linux 7.0.0-1021-aws on an Intel Xeon Platinum 8488C with
+16 logical CPUs available and no cgroup CPU quota (`cpu.max` was
+`max 100000`). The one-minute load average ranged from 34.0 to 34.9.
+
+| Corners | `--threads` | Median wall time | Median peak RSS |
+|---|---:|---:|---:|
+| 1 | 1 | 0.244 s | 98 MiB |
+| 3 | 1 | 0.680 s | 131 MiB |
+| 3 | 3 | 0.373 s | 252 MiB |
+| 8 | 1 | 1.887 s | 190 MiB |
+| 8 | 8 | 0.808 s | 622 MiB |
+
+Five rounds ran the commands in table order. Wall time includes reading the
+files, linking the Verilog against each library, analyzing the corners, and
+writing the merged JSON. Peak RSS is the maximum resident set size Linux
+reported for each process through `wait4`. All runs with the same corner
+count produced byte-identical files.
+
+To repeat the runs in Bash after `scripts/sky130-probe.sh` fetches the pinned
+library, run the following from the repository root.
+
+```bash
+CARGO_TARGET_DIR="$PWD/target" cargo build --release -p chronos --bin chronos
+lib=target/pdk/sky130_fd_sc_hd__tt_025C_1v80.lib
+probe=chronos-harness/probes/sky130
+TIMEFORMAT='%3R seconds'
+measure() {
+  local threads=$1 name
+  shift
+  local corners=()
+  for name in "$@"; do corners+=(--corner "$name=$lib"); done
+  time target/release/chronos report "${corners[@]}" \
+    --verilog "$probe/sky130_block_netlist.v" --sdc "$probe/sky130_block.sdc" \
+    --threads "$threads" --out target/corners.json
+}
+for round in {1..5}; do
+  measure 1 a
+  measure 1 a b c
+  measure 3 a b c
+  measure 1 a b c d e f g h
+  measure 8 a b c d e f g h
+done
+```
+
 ## Inputs
 
 | Input | Where | Identity | Licence |

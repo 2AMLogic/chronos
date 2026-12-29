@@ -47,6 +47,7 @@
 //! views, one per analysis, and a JSON summary of the checks the model
 //! hides, extracted by timing the block itself.
 
+mod corner_workers;
 mod cursor;
 #[cfg(test)]
 mod test_ngspice;

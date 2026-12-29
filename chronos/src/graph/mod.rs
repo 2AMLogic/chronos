@@ -753,23 +753,19 @@ fn turned(mut cycle: Vec<VertexId>) -> Vec<VertexId> {
 }
 
 /// Validate the related pin even when the instance omits an endpoint.
-fn related_pin<'a>(
-    instance: &CellInstance<'_>,
-    pin: &str,
-    arc: &'a TimingArc,
-) -> Result<&'a str, GraphError> {
+fn related_pin<'a>(cell: &Cell, pin: &str, arc: &'a TimingArc) -> Result<&'a str, GraphError> {
     let related = match &arc.related_pin {
         Some(related) => related.as_str(),
         None => {
             return Err(GraphError::NoRelatedPin {
-                cell: instance.cell.name.clone(),
+                cell: cell.name.clone(),
                 pin: pin.to_owned(),
             })
         }
     };
-    if instance.cell.pin(related).is_none() {
+    if cell.pin(related).is_none() {
         return Err(GraphError::UnknownRelatedPin {
-            cell: instance.cell.name.clone(),
+            cell: cell.name.clone(),
             pin: pin.to_owned(),
             related_pin: related.to_owned(),
         });
@@ -1168,7 +1164,7 @@ impl<'net, 'lib> Builder<'net, 'lib> {
         };
         let pin = cell_pin.name.as_str();
         let instance = &self.netlist.instances[index];
-        let related = related_pin(instance, pin, arc)?;
+        let related = related_pin(instance.cell, pin, arc)?;
         let first_pin = self.first_pin[index];
         let from = connected_pin(instance, first_pin, related);
         let to = connected_pin(instance, first_pin, pin);
@@ -1364,9 +1360,11 @@ impl<'lib> CornerGraph<'lib> {
         netlist: Netlist<'lib>,
         options: GraphOptions,
     ) -> Result<(), TopologyError> {
-        let bindings = arc_bindings(&self.netlist, &netlist, &self.options, &options, &self.case)?;
+        let bindings = arc_bindings(&self.netlist, &netlist, &self.options, &options)?;
+        let conflicts = check_constants(&self.netlist, &netlist, &self.case, &bindings)?;
         // Every graph arc came from a timing group matched above.
         self.graph.rebind_arcs(&bindings);
+        self.graph.case_conflicts = conflicts;
         self.netlist = netlist;
         self.options = options;
         Ok(())
@@ -1526,6 +1524,9 @@ pub enum TopologyError {
         /// The first pin where the two cells differ.
         pin: String,
     },
+    /// An active timing group failed the same related-pin validation as a
+    /// standalone graph build.
+    InvalidArc(GraphError),
     /// The cell lacks a delay arc or check present in the bound library.
     MissingArc {
         /// The name of the cell.
@@ -1581,6 +1582,7 @@ impl fmt::Display for TopologyError {
                 "cell {cell:?} and the one of the library of the graph differ at pin {pin:?}, \
                  by name or by direction"
             ),
+            Self::InvalidArc(error) => error.fmt(f),
             Self::MissingArc { cell, pin, arc } => write!(
                 f,
                 "cell {cell:?} states no delay arc or check {arc} on pin {pin:?}, which the \
@@ -1635,7 +1637,6 @@ fn arc_bindings<'lib>(
     netlist: &Netlist<'lib>,
     before_options: &GraphOptions,
     options: &GraphOptions,
-    case: &[(Terminal, bool)],
 ) -> Result<ArcBindings<'lib>, TopologyError> {
     if reference.module != netlist.module || reference.instances.len() != netlist.instances.len() {
         return Err(TopologyError::OtherNetlist);
@@ -1690,22 +1691,21 @@ fn arc_bindings<'lib>(
     {
         return Err(TopologyError::OtherNetlist);
     }
-    check_constants(reference, netlist, case, &bindings)?;
     Ok(bindings)
 }
 
 /// The constants must give the same values under both libraries, and leave
-/// the same of each matched arc.
+/// the same of each matched arc. The warnings belong to the new library.
 fn check_constants(
     reference: &Netlist<'_>,
     netlist: &Netlist<'_>,
     case: &[(Terminal, bool)],
     bindings: &ArcBindings<'_>,
-) -> Result<(), TopologyError> {
+) -> Result<Vec<CaseConflict>, TopologyError> {
     let before = case::Values::propagate(reference, case);
     let after = case::Values::propagate(netlist, case);
     if before.is_empty() && after.is_empty() {
-        return Ok(());
+        return Ok(after.conflicts);
     }
     for (index, (old, new)) in reference
         .instances
@@ -1756,7 +1756,7 @@ fn check_constants(
             }
         }
     }
-    Ok(())
+    Ok(after.conflicts)
 }
 
 fn match_cell<'lib>(
@@ -1785,9 +1785,9 @@ fn match_cell<'lib>(
         let Some(other) = before.pin(&pin.name) else {
             continue;
         };
-        let mut unmatched: Vec<_> = read_arcs(other, before_clear, joined).collect();
+        let mut unmatched = read_arcs(before, other, before_clear, joined)?;
         let mut extra = None;
-        for (group, arc) in read_arcs(pin, clear, joined) {
+        for (group, arc) in read_arcs(cell, pin, clear, joined)? {
             // Arcs of one identity pair up in the order they are stated.
             match unmatched
                 .iter()
@@ -1821,22 +1821,23 @@ fn match_cell<'lib>(
 /// each with its place among the pin's `timing` groups: those the graph reads,
 /// but for a `clear` or `preset` arc that no instance joins, which puts
 /// nothing in any corner's graph.
-fn read_arcs<'a: 'j, 'j>(
+fn read_arcs<'a>(
+    cell: &Cell,
     pin: &'a Pin,
     clear_preset_arcs: bool,
-    joined: &'j dyn Fn(&str, &str) -> bool,
-) -> impl Iterator<Item = (usize, &'a TimingArc)> + 'j {
-    pin.timing.iter().enumerate().filter(move |(_, arc)| {
-        match Role::of(arc.timing_type, clear_preset_arcs) {
-            None => false,
-            // A group with no related pin is kept: the build refuses it.
-            Some(Role::ClearPreset) => arc
-                .related_pin
-                .as_deref()
-                .is_none_or(|related| joined(related, &pin.name)),
-            Some(_) => true,
+    joined: &dyn Fn(&str, &str) -> bool,
+) -> Result<Vec<(usize, &'a TimingArc)>, TopologyError> {
+    let mut arcs = Vec::new();
+    for (group, arc) in pin.timing.iter().enumerate() {
+        let Some(role) = Role::of(arc.timing_type, clear_preset_arcs) else {
+            continue;
+        };
+        let related = related_pin(cell, &pin.name, arc).map_err(TopologyError::InvalidArc)?;
+        if role != Role::ClearPreset || joined(related, &pin.name) {
+            arcs.push((group, arc));
         }
-    })
+    }
+    Ok(arcs)
 }
 
 /// Whether two timing groups are the same arc in two libraries: whether they

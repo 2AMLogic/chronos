@@ -488,3 +488,645 @@ fn bad_options_and_a_failed_write_are_errors() {
         fails(output, &["unknown argument"]);
     }
 }
+
+/// The three corners of `rc_pipeline` (`fixtures/README.md`, Corners).
+fn three_corners() -> [(&'static str, PathBuf, PathBuf); 3] {
+    let cells = fixtures::cells();
+    let corners = cells
+        .parent()
+        .expect("a fixtures directory")
+        .join("corners");
+    [
+        (
+            "typical",
+            cells,
+            fixture("rc_pipeline").spef().expect("a SPEF file"),
+        ),
+        (
+            "slow",
+            corners.join("chronos_test_stdcells.slow.lib"),
+            corners.join("rc_pipeline.slow.spef"),
+        ),
+        (
+            "fast",
+            corners.join("chronos_test_stdcells.fast.lib"),
+            corners.join("rc_pipeline.fast.spef"),
+        ),
+    ]
+}
+
+/// `report` of `rc_pipeline` with `corners`, as `name=file` arguments in the
+/// order given.
+fn corner_report(corners: &[(&str, PathBuf, PathBuf)], extra: &[&str]) -> Output {
+    let fixture = fixture("rc_pipeline");
+    let (verilog, sdc) = (fixture.verilog(), fixture.sdc());
+    let mut args: Vec<String> = ["report", "--verilog", text(&verilog), "--sdc", text(&sdc)]
+        .map(str::to_owned)
+        .into();
+    for (name, liberty, spef) in corners {
+        args.extend(["--corner".to_owned(), format!("{name}={}", text(liberty))]);
+        args.extend(["--corner-spef".to_owned(), format!("{name}={}", text(spef))]);
+    }
+    args.extend(extra.iter().map(|&arg| arg.to_owned()));
+    chronos(&args.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// Every order of three corners.
+const ORDERS: [[usize; 3]; 6] = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+];
+
+#[test]
+fn three_corners_agree_with_three_single_runs() {
+    let corners = three_corners();
+    let merged = json(&stdout_of(corner_report(&corners, &["--corner-reports"])));
+
+    // The least slack at each endpoint and analysis over the single runs,
+    // and the corners that give it.
+    let mut least: std::collections::BTreeMap<(String, String), (f64, Vec<&str>)> =
+        Default::default();
+    for (name, liberty, spef) in &corners {
+        let files = Files {
+            liberty: liberty.clone(),
+            spef: Some(spef.clone()),
+            ..Files::of(fixture("rc_pipeline"))
+        };
+        let single = json(&stdout_of(files.run("report", &[])));
+        let own = merged["reports"]
+            .as_array()
+            .expect("the corner reports")
+            .iter()
+            .find(|report| report["corner"] == *name)
+            .expect("a report of each corner");
+        assert_eq!(own["report"], single, "{name}");
+        for endpoint in single["endpoints"].as_array().expect("endpoints") {
+            let key = (
+                endpoint["pin"].to_string(),
+                endpoint["analysis"].to_string(),
+            );
+            let slack = endpoint["slack_ps"].as_f64().expect("a slack");
+            let entry = least.entry(key).or_insert((slack, Vec::new()));
+            if slack < entry.0 {
+                *entry = (slack, Vec::new());
+            }
+            if slack == entry.0 {
+                entry.1.push(name);
+            }
+        }
+    }
+
+    // A single run keeps the worst check of an endpoint and analysis, so the
+    // merged rows are reduced over their checks to compare.
+    let mut rows: std::collections::BTreeMap<(String, String), (f64, String)> = Default::default();
+    for row in merged["rows"].as_array().expect("rows") {
+        let key = (row["endpoint"].to_string(), row["analysis"].to_string());
+        let slack = row["slack_ps"].as_f64().expect("a slack");
+        let corner = row["corner"].as_str().expect("a corner").to_owned();
+        let entry = rows.entry(key).or_insert((slack, corner.clone()));
+        if slack < entry.0 {
+            *entry = (slack, corner);
+        }
+    }
+    assert!(!rows.is_empty());
+    assert_eq!(
+        rows.keys().collect::<Vec<_>>(),
+        least.keys().collect::<Vec<_>>()
+    );
+    for (key, (slack, corner)) in &rows {
+        let (single, winners) = &least[key];
+        assert_eq!(slack, single, "{key:?}");
+        assert!(winners.contains(&corner.as_str()), "{key:?}: {corner}");
+    }
+    assert_eq!(
+        merged["corners"],
+        serde_json::json!(["fast", "slow", "typical"])
+    );
+}
+
+#[test]
+fn corner_output_does_not_depend_on_order_or_threads() {
+    let corners = three_corners();
+    for reports in [&[][..], &["--corner-reports"][..]] {
+        let expected = stdout_of(corner_report(&corners, reports));
+        assert_eq!(json(&expected)["reports"].is_null(), reports.is_empty());
+        for order in ORDERS {
+            let ordered = order.map(|index| corners[index].clone());
+            for threads in ["1", "2", "8"] {
+                let mut extra = reports.to_vec();
+                extra.extend(["--threads", threads]);
+                let output = stdout_of(corner_report(&ordered, &extra));
+                assert!(output == expected, "{order:?} at {threads} threads");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_bad_corner_file_names_the_corner_in_any_order() {
+    let dir = scratch("bad_corners");
+    let good = three_corners();
+    let cells = std::fs::read_to_string(fixtures::cells()).expect("the cells");
+    let replaced = |name: &str, from: &str, to: &str| {
+        assert!(cells.contains(from), "{from}");
+        write(&dir, name, &cells.replace(from, to))
+    };
+    let missing = dir.join("missing.lib");
+    let unparsable = write(&dir, "unparsable.lib", "library (x) {");
+    let unlinked = replaced("unlinked.lib", "cell (", "cell (OTHER_");
+    let other_units = replaced("units.lib", "time_unit : \"1ps\"", "time_unit : \"1ns\"");
+    let other_arcs = replaced(
+        "arcs.lib",
+        "timing_type : hold_rising",
+        "timing_type : hold_falling",
+    );
+    let bad_spef = write(&dir, "bad.spef", "*SPEF nonsense");
+
+    // Each case spoils the corner `slow`, and the last two `typical` too.
+    let spoiled = |liberty: &Path| {
+        let mut corners = good.clone();
+        corners[1].1 = liberty.to_owned();
+        corners
+    };
+    let mut cases = vec![
+        (spoiled(&missing), "missing.lib"),
+        (spoiled(&unparsable), "unparsable.lib"),
+        (spoiled(&unlinked), "unlinked.lib"),
+        (spoiled(&other_units), "units.lib"),
+        (spoiled(&other_arcs), "arcs.lib"),
+    ];
+    let mut corners = good.clone();
+    corners[1].2 = bad_spef;
+    cases.push((corners, "bad.spef"));
+    let mut corners = spoiled(&unparsable);
+    corners[0].1 = missing.clone();
+    cases.push((corners, "unparsable.lib"));
+
+    for (corners, file) in cases {
+        let first = corner_report(&corners, &[]);
+        let message = String::from_utf8_lossy(&first.stderr).into_owned();
+        assert!(message.contains("\"slow\""), "{message}");
+        assert!(message.contains(file), "{message}");
+        for order in ORDERS {
+            let ordered = order.map(|index| corners[index].clone());
+            for threads in ["1", "2", "8"] {
+                let output = corner_report(&ordered, &["--threads", threads]);
+                assert_eq!(output.status.code(), Some(1), "{file}");
+                assert!(output.stdout.is_empty(), "{file}");
+                assert_eq!(String::from_utf8_lossy(&output.stderr), message);
+            }
+        }
+    }
+}
+
+#[test]
+fn bad_corner_options_are_errors() {
+    let corners = three_corners();
+    let twice = [corners[0].clone(), corners[0].clone()];
+    fails(corner_report(&twice, &[]), &["twice", "typical"]);
+    for threads in ["0", "many", "-1"] {
+        fails(
+            corner_report(&corners, &["--threads", threads]),
+            &["--threads", threads],
+        );
+    }
+    fails(
+        corner_report(&corners, &["--corner", "nameless"]),
+        &["<name>=<file>", "nameless"],
+    );
+    // Of two malformed values, the same one is named in either order.
+    let message = |first: &str, second: &str| {
+        let output = corner_report(&corners, &["--corner", first, "--corner", second]);
+        assert_eq!(output.status.code(), Some(1));
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    assert_eq!(message("fast=", "=lib.lib"), message("=lib.lib", "fast="));
+    fails(
+        corner_report(&corners, &["--corner-spef", "other=x.spef"]),
+        &["other", "no --corner"],
+    );
+    fails(
+        corner_report(&corners, &["--liberty", "x.lib"]),
+        &["--corner takes the place of --liberty"],
+    );
+    fails(
+        Files::of(fixture("rc_pipeline")).run("report", &["--threads", "2"]),
+        &["need --corner"],
+    );
+}
+
+/// `report` of the files at two corners, `a` at `a` and `b` at `b`.
+fn two_corners(a: &Path, b: &Path, verilog: &Path, sdc: &Path, extra: &[&str]) -> Output {
+    let (a, b) = (format!("a={}", text(a)), format!("b={}", text(b)));
+    let mut args = vec!["report", "--corner", &a, "--corner", &b];
+    args.extend(["--verilog", text(verilog), "--sdc", text(sdc)]);
+    args.extend(extra);
+    chronos(&args)
+}
+
+#[test]
+fn a_corner_resolves_the_driving_cells_with_its_own_library() {
+    let dir = scratch("corner_driving_pin");
+    let data = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../chronos-harness/tests/data/opensta/driving_cell");
+    let cells = std::fs::read_to_string(data.join("driving_cell.lib")).expect("the cells");
+    // Corner `b` declares NAND2X/B ahead of NAND2X/A, the tables unchanged,
+    // so the default `-from_pin` of the driving cell is another one.
+    let nand = cells.find("cell ( NAND2X )").expect("the cell");
+    let at = |name: &str| nand + cells[nand..].find(name).expect("a pin");
+    let (a, b, zn) = (at("pin ( A )"), at("pin ( B )"), at("pin ( ZN )"));
+    let swapped = format!(
+        "{}{}{}{}",
+        &cells[..a],
+        &cells[b..zn],
+        &cells[a..b],
+        &cells[zn..]
+    );
+    let swapped = write(&dir, "swapped.lib", &swapped);
+    fails(
+        two_corners(
+            &data.join("driving_cell.lib"),
+            &swapped,
+            &data.join("driving_cell.v"),
+            &data.join("driving_cell.sdc"),
+            &["--corner-reports"],
+        ),
+        &["corner \"b\"", "swapped.lib", "pin order"],
+    );
+}
+
+#[test]
+fn a_corner_that_elaborates_another_hierarchy_is_an_error() {
+    let dir = scratch("corner_hierarchy");
+    let cells = std::fs::read_to_string(fixtures::cells()).expect("the cells");
+    // The corner `a` has no cell BUF, so the module of that name is used.
+    assert!(cells.contains("cell ( BUF )") || cells.contains("cell (BUF)"));
+    let without = cells
+        .replace("cell ( BUF )", "cell ( OTHER )")
+        .replace("cell (BUF)", "cell (OTHER)");
+    let without = write(&dir, "without.lib", &without);
+    let verilog = write(
+        &dir,
+        "top.v",
+        "module BUF (A, Z);\n  input A;\n  output Z;\n  wire n;\n  INV i1 (.A(A), .ZN(n));\n  \
+         INV i2 (.A(n), .ZN(Z));\nendmodule\nmodule top (din, dout);\n  input din;\n  \
+         output dout;\n  BUF u (.A(din), .Z(dout));\nendmodule\n",
+    );
+    let sdc = write(
+        &dir,
+        "top.sdc",
+        "create_clock -name vclk -period 100\nset_input_delay 0 -clock vclk [get_ports din]\n\
+         set_input_transition 10 [get_ports din]\nset_output_delay 0 -clock vclk [get_ports dout]\n",
+    );
+    for (a, b) in [
+        (without.as_path(), fixtures::cells()),
+        (fixtures::cells().as_path(), without.clone()),
+    ] {
+        fails(
+            two_corners(a, &b, &verilog, &sdc, &["--top", "top"]),
+            &["corner \"b\"", "top.v", "other instances"],
+        );
+    }
+}
+
+#[test]
+fn a_topology_mismatch_is_stated_against_the_first_corner_on_any_threads() {
+    let dir = scratch("corner_arc_order");
+    let [(_, cells, _), ..] = three_corners();
+    let text_of = std::fs::read_to_string(&cells).expect("the cells");
+    // The setup and hold groups of DFF/D.
+    let group = |kind: &str| {
+        let cell = text_of.find("cell ( DFF )").expect("the flip-flop");
+        let at = cell + text_of[cell..].find(kind).expect("a check");
+        let start = text_of[..at]
+            .rfind("timing ()")
+            .or_else(|| text_of[..at].rfind("timing()"));
+        let start = start.expect("a timing group");
+        let mut depth = 0;
+        let mut end = start;
+        for (index, byte) in text_of[start..].bytes().enumerate() {
+            match byte {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = start + index + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        start..end
+    };
+    let (setup, hold) = (
+        group("timing_type : setup_rising;"),
+        group("timing_type : hold_rising;"),
+    );
+    assert!(setup.end <= hold.start);
+    let reversed = format!(
+        "{}{}{}{}{}",
+        &text_of[..setup.start],
+        &text_of[hold.clone()],
+        &text_of[setup.end..hold.start],
+        &text_of[setup.clone()],
+        &text_of[hold.end..]
+    );
+    let without = format!("{}{}", &text_of[..hold.start], &text_of[hold.end..]);
+    let reversed = write(&dir, "reversed.lib", &reversed);
+    let without = write(&dir, "without_hold.lib", &without);
+    let fixture = fixture("rc_pipeline");
+    let (verilog, sdc) = (fixture.verilog(), fixture.sdc());
+    let third = format!("c={}", text(&without));
+    let run = |threads| {
+        let extra = ["--corner", third.as_str(), "--threads", threads];
+        let output = two_corners(&cells, &reversed, &verilog, &sdc, &extra);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let expected = run("1");
+    assert!(expected.contains("\"c\""), "{expected}");
+    for threads in ["2", "3", "8"] {
+        for _ in 0..5 {
+            assert_eq!(run(threads), expected, "at {threads} threads");
+        }
+    }
+}
+
+#[test]
+fn a_huge_slack_stays_a_number_in_the_merged_rows() {
+    let dir = scratch("corner_huge_slack");
+    let fixture = fixture("inv_chain");
+    let constraints = std::fs::read_to_string(fixture.sdc()).expect("the constraints");
+    let from = "set_output_delay 50 ";
+    assert!(constraints.contains(from));
+    let sdc = write(
+        &dir,
+        "huge.sdc",
+        &constraints.replace(from, "set_output_delay 1e305 "),
+    );
+    let cells = fixtures::cells();
+    let files = Files {
+        sdc: sdc.clone(),
+        ..Files::of(fixture)
+    };
+    // The single-corner form stays as it was, and refuses this value.
+    fails(files.run("report", &[]), &["disagrees with its path"]);
+    let output = two_corners(&cells, &cells, &fixture.verilog(), &sdc, &[]);
+    let merged = json(&stdout_of(output));
+    let rows = merged["rows"].as_array().expect("rows");
+    assert!(rows.iter().all(|row| row["slack_ps"].is_f64()), "{merged}");
+    assert!(rows
+        .iter()
+        .any(|row| row["slack_ps"].as_f64() < Some(-1e304)));
+    // A full report rounds as a single-corner run does, and is refused.
+    fails(
+        two_corners(
+            &cells,
+            &cells,
+            &fixture.verilog(),
+            &sdc,
+            &["--corner-reports"],
+        ),
+        &["corner \"a\"", "not a finite number"],
+    );
+}
+
+#[test]
+fn a_corner_rejects_an_unknown_related_pin_on_an_async_arc() {
+    let dir = scratch("corner_unknown_related");
+    let cells = fixtures::cells();
+    let text = std::fs::read_to_string(&cells).unwrap();
+    let valid = "timing () {\n        related_pin : \"RN\";";
+    assert!(text.contains(valid));
+    let fixture = fixture("async_reset");
+    for kind in ["clear", "preset"] {
+        let extra = format!(
+            "timing () {{ related_pin : \"RN_TYPO\"; timing_type : {kind}; }}\n      {valid}"
+        );
+        let bad = write(&dir, "invalid.lib", &text.replace(valid, &extra));
+        for threads in ["1", "8"] {
+            fails(
+                two_corners(
+                    &cells,
+                    &bad,
+                    &fixture.verilog(),
+                    &fixture.sdc(),
+                    &["--corner-reports", "--threads", threads],
+                ),
+                &["corner \"b\"", "invalid.lib", "DFFRN", "RN_TYPO"],
+            );
+        }
+    }
+}
+
+#[test]
+fn full_report_validation_names_the_failing_corner() {
+    let dir = scratch("corner_totals");
+    let cells = fixtures::cells();
+    let text = std::fs::read_to_string(&cells).unwrap();
+    let huge = "\"1e308, 1e308\", \"1e308, 1e308\"";
+    let slow = text
+        .replace("\"22.8, 38.0\", \"40.8, 56.0\"", huge)
+        .replace("\"17.1, 28.5\", \"30.6, 42.0\"", huge);
+    let slow = write(&dir, "slow.lib", &slow);
+    let verilog = write(
+        &dir,
+        "parallel.v",
+        "module top (a, x, y);
+           input a;
+           output x, y;
+           INV i1 (.A(a), .ZN(x));
+           INV i2 (.A(a), .ZN(y));
+         endmodule",
+    );
+    let sdc = write(
+        &dir,
+        "parallel.sdc",
+        "create_clock -name vclk -period 100
+         set_input_delay 0 -clock vclk [all_inputs]
+         set_input_transition 10 [all_inputs]
+         set_output_delay 0 -clock vclk [all_outputs]",
+    );
+    // The slacks fit in the merged rows, but not in a full report.
+    stdout_of(two_corners(&cells, &slow, &verilog, &sdc, &[]));
+    fails(
+        two_corners(&cells, &slow, &verilog, &sdc, &["--corner-reports"]),
+        &["corner \"b\"", "the endpoint", "not a finite number"],
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn corners_finish_when_the_os_refuses_worker_threads() {
+    let cells = fixtures::cells();
+    let fixture = fixture("inv_chain");
+    let (verilog, sdc) = (fixture.verilog(), fixture.sdc());
+    let expected = stdout_of(two_corners(
+        &cells,
+        &cells,
+        &verilog,
+        &sdc,
+        &["--corner-reports"],
+    ));
+    // Limit only the child. An unprivileged process at this limit cannot
+    // create another thread during either input reading or analysis.
+    let output = Command::new("prlimit")
+        .args(["--nproc=1:1", "--", env!("CARGO_BIN_EXE_chronos"), "report"])
+        .args(["--corner", &format!("a={}", text(&cells))])
+        .args(["--corner", &format!("b={}", text(&cells))])
+        .args(["--verilog", text(&verilog), "--sdc", text(&sdc)])
+        .args(["--threads", "2", "--corner-reports"])
+        .output();
+    if let Err(err) = &output {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            eprintln!("skipping thread limit test: prlimit is unavailable");
+            return;
+        }
+    }
+    assert_eq!(stdout_of(output.expect("prlimit runs")), expected);
+}
+
+/// A file of the harness's OpenSTA data.
+fn opensta(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../chronos-harness/tests/data/opensta")
+        .join(name)
+}
+
+#[test]
+fn a_clock_limit_without_a_json_number_is_refused_in_a_corner_report() {
+    let dir = scratch("corner_huge_limit");
+    let good = opensta("clock_limits/clock_limits.lib");
+    let verilog = opensta("clock_limits/clock_limits.v");
+    let sdc = opensta("clock_limits/clock_limits.sdc");
+    let cells = std::fs::read_to_string(&good).unwrap();
+
+    // Extrapolating this table overflows at corner `b`.
+    let (index, values) = ("index_1 (\"0, 100\")", "\"10, 110\"");
+    let start = cells.find("lu_table_template (width)").unwrap();
+    let template = &cells[start..start + cells[start..].find('}').unwrap()];
+    assert!(
+        template.contains(index) && cells.contains(values),
+        "{template}"
+    );
+    let bad = cells
+        .replace(template, &template.replace(index, "index_1 (\"0, 1\")"))
+        .replace(values, "\"10, 1e308\"");
+    let bad = write(&dir, "huge.lib", &bad);
+    for threads in ["1", "8"] {
+        let extra = ["--corner-reports", "--threads", threads];
+        fails(
+            two_corners(&good, &bad, &verilog, &sdc, &extra),
+            &["corner \"b\"", "limit at", "not a finite number"],
+        );
+    }
+
+    // Rounding overflows on this finite limit, as in a single-corner run.
+    let period = "min_period : 90";
+    assert!(cells.contains(period));
+    let large = write(
+        &dir,
+        "large.lib",
+        &cells.replace(period, "min_period : 1e305"),
+    );
+    fails(
+        two_corners(&good, &large, &verilog, &sdc, &["--corner-reports"]),
+        &[
+            "corner \"b\"",
+            "limit at \"fa_b/CK\"",
+            "not a finite number",
+        ],
+    );
+}
+
+#[test]
+fn a_pin_the_library_lacks_names_the_library() {
+    let dir = scratch("corner_sdc_pin_fault");
+    let good = fixtures::cells();
+    let verilog = write(
+        &dir,
+        "partial.v",
+        "module top (a, z);\n  input a;\n  output z;\n  NAND2 u (.A(a), .ZN(z));\nendmodule\n",
+    );
+    let sdc = write(
+        &dir,
+        "partial.sdc",
+        "set_disable_timing -from B -to ZN [get_cells u]\n",
+    );
+    let cells = std::fs::read_to_string(&good).unwrap();
+    // Input `B` of `NAND2` alone is renamed, with what refers to it.
+    let start = cells.find("cell ( NAND2 )").expect("NAND2");
+    let end = start + 1 + cells[start + 1..].find("cell (").expect("a later cell");
+    let renamed = cells[start..end]
+        .replace("pin ( B )", "pin ( B2 )")
+        .replace("related_pin : \"B\"", "related_pin : \"B2\"")
+        .replace("A & B", "A & B2")
+        .replace("A B", "A B2");
+    assert!(renamed.contains("pin ( B2 )"));
+    let bad = format!("{}{renamed}{}", &cells[..start], &cells[end..]);
+    let bad = write(&dir, "renamed.lib", &bad);
+    for threads in ["1", "8"] {
+        let extra = ["--threads", threads];
+        fails(
+            two_corners(&good, &bad, &verilog, &sdc, &extra),
+            &["corner \"b\"", "renamed.lib", "partial.sdc:1:", "u/B"],
+        );
+    }
+}
+
+#[test]
+fn a_library_fault_found_while_reading_the_constraints_names_the_library() {
+    let dir = scratch("corner_sdc_library_fault");
+    for (data, sdc, from, to) in [
+        (
+            "generated_clocks",
+            "generated_clocks/propagated.sdc",
+            "related_pin : \"A\";",
+            "related_pin : \"A_TYPO\";",
+        ),
+        (
+            "driving_cell",
+            "driving_cell/driving_cell.sdc",
+            "cell ( NAND2X )",
+            "cell ( NAND2X_GONE )",
+        ),
+    ] {
+        let (good, verilog) = if data == "generated_clocks" {
+            (fixtures::cells(), opensta("generated_clocks/divider.v"))
+        } else {
+            (
+                opensta("driving_cell/driving_cell.lib"),
+                opensta("driving_cell/driving_cell.v"),
+            )
+        };
+        let cells = std::fs::read_to_string(&good).unwrap();
+        // Only the inverter's arc, in the case of the clock graph.
+        let start = match data {
+            "generated_clocks" => cells.find("cell ( INV )").unwrap(),
+            _ => 0,
+        };
+        assert!(cells[start..].contains(from), "{data}");
+        let text = format!(
+            "{}{}",
+            &cells[..start],
+            cells[start..].replacen(from, to, 1)
+        );
+        let bad = write(&dir, &format!("{data}.lib"), &text);
+        let sdc = opensta(sdc);
+        for (a, b, name) in [(&good, &bad, "b"), (&bad, &good, "a")] {
+            fails(
+                two_corners(a, b, &verilog, &sdc, &[]),
+                &[
+                    &format!("corner {name:?}"),
+                    self::text(&bad),
+                    self::text(&sdc),
+                ],
+            );
+        }
+    }
+}
