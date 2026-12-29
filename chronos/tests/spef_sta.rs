@@ -165,6 +165,7 @@ fn combinational(inputs: &[&str], outputs: &[&str]) -> TimingConstraints {
         exceptions: Vec::new(),
         derate: Default::default(),
         disabled: Vec::new(),
+        case_values: Vec::new(),
     }
 }
 
@@ -360,6 +361,7 @@ fn sequential(propagation: ClockPropagation) -> TimingConstraints {
         exceptions: Vec::new(),
         derate: Default::default(),
         disabled: Vec::new(),
+        case_values: Vec::new(),
     }
 }
 

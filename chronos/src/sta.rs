@@ -12,8 +12,10 @@
 //! it reaches. Its fanout is its number of load terminals, an output port
 //! included. Net bits that continuous assignments join are one wire: each of
 //! them states the capacitance and the fanout of all of them, and the delay
-//! arcs of their driver are read at that load. Constant pin connections and
-//! net bits tied to constants contribute neither arrivals nor transitions.
+//! arcs of their driver are read at that load. Constant pin connections, net
+//! bits tied to constants and the pins that these or `set_case_analysis` fix
+//! through the logic ([`build_with_case`]) contribute neither arrivals nor
+//! transitions, and still load their nets.
 //!
 //! The capacitance of a pin is that of the edge its net switches to: the
 //! `rise_capacitance` of an input pin while the net rises and its
@@ -696,7 +698,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use crate::graph::{
-    build_without, DisabledTiming, Edge, EdgeId, EdgeKind, GraphError, GraphOptions, LatchPins,
+    build_with_case, DisabledTiming, Edge, EdgeId, EdgeKind, GraphError, GraphOptions, LatchPins,
     Role, TimingCheck, TimingGraph, Vertex, VertexId,
 };
 use crate::liberty::{
@@ -835,6 +837,7 @@ use exceptions::{Capture, Origin, Requirement, Tag};
 ///     exceptions: Vec::new(),
 ///     derate: Default::default(),
 ///     disabled: Vec::new(),
+///     case_values: Vec::new(),
 /// };
 /// let timing = analyze(&netlist, &constraints)?;
 ///
@@ -921,6 +924,7 @@ pub fn analyze(
 /// #     exceptions: Vec::new(),
 /// #     derate: Default::default(),
 /// #     disabled: Vec::new(),
+/// #     case_values: Vec::new(),
 /// #     clocks: [(
 /// #         "vclk".to_owned(),
 /// #         Clock {
@@ -1172,6 +1176,7 @@ impl Default for AnalysisOptions {
 /// #     exceptions: Vec::new(),
 /// #     derate: Default::default(),
 /// #     disabled: Vec::new(),
+/// #     case_values: Vec::new(),
 /// #     clocks: [(
 /// #         "vclk".to_owned(),
 /// #         Clock {
@@ -1272,12 +1277,13 @@ pub fn analyze_and_build_graph<'lib>(
     spef: Option<&Spef>,
     options: &AnalysisOptions,
 ) -> Result<(TimingResult, TimingGraph<'lib>), StaError> {
-    let graph = build_without(
+    let graph = build_with_case(
         netlist,
         &GraphOptions {
             clear_preset_arcs: options.clear_preset_arcs,
         },
         &constraints.disabled,
+        &constraints.case_values,
     )?;
     let result = analyze_with_graph(netlist, &graph, constraints, spef, options)?;
     Ok((result, graph))
@@ -1394,6 +1400,7 @@ pub(crate) fn analyze_with_graph<'a, 'lib>(
 ///     exceptions: Vec::new(),
 ///     derate: Default::default(),
 ///     disabled: Vec::new(),
+///     case_values: Vec::new(),
 /// };
 /// let detail = analyze_detailed(&netlist, &constraints, None, &AnalysisOptions::default())?;
 ///
@@ -1429,12 +1436,13 @@ pub fn analyze_detailed(
     spef: Option<&Spef>,
     options: &AnalysisOptions,
 ) -> Result<TimingDetail, StaError> {
-    let graph = build_without(
+    let graph = build_with_case(
         netlist,
         &GraphOptions {
             clear_preset_arcs: options.clear_preset_arcs,
         },
         &constraints.disabled,
+        &constraints.case_values,
     )?;
     let mut analyzer = Analyzer::new(netlist, &graph, constraints, spef, options)?;
     let result = analyzer.run()?;
@@ -1548,6 +1556,10 @@ pub struct TimingConstraints {
     /// analysis builds. A check whose clock it cuts off is not made. An
     /// entry that selects nothing in the netlist has no effect.
     pub disabled: Vec<DisabledTiming>,
+    /// The port bits and pins that `set_case_analysis` fixes to a logic value,
+    /// which [`build_with_case`] propagates; a later entry for one of them
+    /// replaces an earlier one.
+    pub case_values: Vec<(Terminal, bool)>,
 }
 
 impl TimingConstraints {
@@ -1796,9 +1808,23 @@ pub struct OutputConstraint {
     pub pin_load: f64,
 }
 
+/// A `set_case_analysis` value that differs from the one the logic before it
+/// gives the same pin, which OpenSTA 3.1.0 warns of. The stated value holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaseWarning {
+    /// The port bit or the pin, as a report names it.
+    pub pin: String,
+    /// The value the constraint states.
+    pub value: bool,
+    /// The value that the netlist and the other constraints give it.
+    pub propagated: bool,
+}
+
 /// The result of [`analyze`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimingResult {
+    /// The case values that the logic before them contradicts.
+    pub case_conflicts: Vec<CaseWarning>,
     /// The worst timed path to each endpoint that timing reaches, under each
     /// analysis: by endpoint name, the earliest paths before the latest ones.
     /// An endpoint is a pin with a check or an output with an output delay
@@ -3575,6 +3601,16 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let clock_limits = self.clock_limits();
         Ok(TimingResult {
             clock_limits,
+            case_conflicts: self
+                .graph
+                .case_conflicts
+                .iter()
+                .map(|conflict| CaseWarning {
+                    pin: self.netlist.report_name(conflict.terminal),
+                    value: conflict.value,
+                    propagated: conflict.propagated,
+                })
+                .collect(),
             paths,
             unmatched,
             annotations,
@@ -3894,7 +3930,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 .map_or_else(|| self.load(edge.to, to), |loads| loads.delay_ff);
             table.at_load(load)
         } else {
-            self.physical_timing(e, source.slew, to)?.0
+            self.physical_timing(edge, source.slew, to)?.0
         };
         let time = if ideal {
             source.time
@@ -4233,8 +4269,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// a load whose driver is disabled has no transition of its own.
     fn delay_root(&self, vertex: &Vertex<'_>) -> bool {
         (vertex.fanin.is_empty() || (vertex.is_port() && vertex.direction != Direction::Output))
-            && !vertex.net_cut
-            && !self.tied_to_constant(vertex.terminal)
+            && !vertex.cut
+            && !self.is_constant(vertex)
+    }
+
+    /// Whether the vertex never switches: case analysis or the netlist gives it
+    /// a value, or it is tied to a constant that states none, `x` or `z`.
+    fn is_constant(&self, vertex: &Vertex<'_>) -> bool {
+        vertex.constant.is_some() || self.tied_to_constant(vertex.terminal)
     }
 
     /// The explicit capacitance of each wire, at its first bit.
@@ -4578,7 +4620,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             }
             let unclocked_pin = bounds
                 && self.graph.vertices[v.0].clock
-                && !self.tied_to_constant(self.graph.vertices[v.0].terminal)
+                && !self.is_constant(&self.graph.vertices[v.0])
                 && !candidates
                     .iter()
                     .any(|(_, arrival)| arrival.tag.is_clock_network());
@@ -4616,7 +4658,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 }
             }
             for (edge, mut candidate) in candidates {
-                if !candidate.tag.is_clock_network() {
+                // A clock keeps the slew of its own branch, except at a pin
+                // where the constants cut a branch off: its transition is
+                // merged into the pin's, whichever clock it carried.
+                let merged = !self.graph.vertices[v.0].slew_arcs.is_empty()
+                    && candidate.tag.clock().is_some_and(|(launch, _)| {
+                        self.launches[launch].clock.propagation == ClockPropagation::Propagated
+                    });
+                if !candidate.tag.is_clock_network() || merged {
                     candidate.slew = physical[v.0][edge.index()].unwrap_or(candidate.slew);
                 }
                 self.offer(v, &mut arrivals[v.0], analysis, edge, candidate)?;
@@ -4640,12 +4689,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         arrivals: &[Arrivals],
         physical: &[PhysicalSlew],
     ) -> Result<Option<f64>, StaError> {
-        let fanin = self.graph.vertices[v.0].fanin.iter().flat_map(|&e| {
-            let edge = &self.graph.edges[e.0];
+        let vertex = &self.graph.vertices[v.0];
+        let carried = vertex.fanin.iter().map(|e| &self.graph.edges[e.0]);
+        let uncrossed = vertex.slew_arcs.iter().map(|&e| &self.graph.slew_edges[e]);
+        let fanin = carried.chain(uncrossed).flat_map(|edge| {
             EDGES_BY_INDEX
                 .into_iter()
                 .filter(move |&from| carries(edge, from, to))
-                .map(move |from| (e, edge, from))
+                .map(move |from| (edge, from))
         });
         let demand = self
             .clock_uses
@@ -4657,15 +4708,16 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         };
         // An arc with no table for this transition gives none; a path
         // timed through it reports the missing table.
-        let through =
-            |e, slew| allow_missing_table(self.physical_timing(e, slew, to).map(|(_, out)| out));
+        let through = |edge, slew| {
+            allow_missing_table(self.physical_timing(edge, slew, to).map(|(_, out)| out))
+        };
         // A disabled pin still hands its transition to the loads of its net.
         if let Some(from) = self.graph.vertices[v.0].slew_from {
             if let Some(slew) = physical[from.0][to.index()] {
                 keep(self.wire_timing(v, slew, to).1);
             }
         }
-        for (e, edge, from) in fanin {
+        for (edge, from) in fanin {
             // Use the clock waveform for clock-to-output arcs and branches
             // serving only the clock network.
             let mut waveform = false;
@@ -4679,7 +4731,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     let slew = if self.ideal_edge(tag, edge) {
                         Some(source.slew)
                     } else {
-                        through(e, source.slew)?
+                        through(edge, source.slew)?
                     };
                     if let Some(slew) = slew {
                         keep(slew);
@@ -4699,7 +4751,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 let Some(input) = physical[edge.from.0][from.index()] else {
                     continue;
                 };
-                if let Some(out) = through(e, input)? {
+                if let Some(out) = through(edge, input)? {
                     keep(out);
                 }
             }
@@ -5135,7 +5187,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         if self.ideal_edge(source.tag, edge) {
             return Ok((self.network_latency(e, source, analysis), source.slew));
         }
-        let (delay, slew) = self.physical_timing(e, source.slew, to)?;
+        let (delay, slew) = self.physical_timing(edge, source.slew, to)?;
         Ok((self.scaled_delay(e, source, analysis, delay)?, slew))
     }
 
@@ -5230,11 +5282,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// The delay and outgoing slew of the edge `e` for the input slew `slew`.
     fn physical_timing(
         &self,
-        e: EdgeId,
+        edge: &Edge<'_>,
         slew: f64,
         to: Transition,
     ) -> Result<(f64, f64), StaError> {
-        let edge = &self.graph.edges[e.0];
         match &edge.kind {
             EdgeKind::Net(_) => Ok(self.wire_timing(edge.to, slew, to)),
             EdgeKind::Arc { arc, .. } => {
@@ -6796,6 +6847,7 @@ mod tests {
             exceptions: Vec::new(),
             derate: Default::default(),
             disabled: Vec::new(),
+            case_values: Vec::new(),
         }
     }
 
@@ -7064,6 +7116,7 @@ mod tests {
             exceptions: Vec::new(),
             derate: Default::default(),
             disabled: Vec::new(),
+            case_values: Vec::new(),
         }
     }
 
@@ -11803,6 +11856,7 @@ mod tests {
             exceptions: Vec::new(),
             derate: Default::default(),
             disabled: Vec::new(),
+            case_values: Vec::new(),
         }
     }
 

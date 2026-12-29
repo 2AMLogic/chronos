@@ -569,6 +569,9 @@ pub struct Constraints<'n> {
     /// What `set_disable_timing` leaves out of the timing graph, each entry
     /// once, in the order it was first named.
     pub disabled: Vec<DisabledTiming>,
+    /// What `set_case_analysis` fixes: each port bit or pin once, with the
+    /// value of the last command that names it.
+    pub case_values: Vec<(Terminal, bool)>,
 }
 
 impl<'n> Constraints<'n> {
@@ -587,6 +590,7 @@ impl<'n> Constraints<'n> {
             exceptions: Vec::new(),
             derate: TimingDerate::default(),
             disabled: Vec::new(),
+            case_values: Vec::new(),
         }
     }
 
@@ -946,6 +950,29 @@ impl<'n> Constraints<'n> {
     pub fn set_false_path(&mut self, exception: FalsePath) -> Result<(), SdcErrorKind> {
         self.check_path(&exception.path)?;
         self.exceptions.push(Exception::FalsePath(exception));
+        Ok(())
+    }
+
+    /// Fixes a port bit or an instance pin to a logic value, as
+    /// `set_case_analysis` does, replacing an earlier value of the same one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::UnknownPort`] or [`SdcErrorKind::UnknownPin`]
+    /// for an object the netlist does not have.
+    pub fn set_case_analysis(
+        &mut self,
+        terminal: Terminal,
+        value: bool,
+    ) -> Result<(), SdcErrorKind> {
+        match terminal {
+            Terminal::Port(net) => self.check_objects(&PathObjects::Ports(vec![net]))?,
+            pin => self.check_objects(&PathObjects::Pins(vec![pin]))?,
+        }
+        match self.case_values.iter_mut().find(|(at, _)| *at == terminal) {
+            Some(entry) => entry.1 = value,
+            None => self.case_values.push((terminal, value)),
+        }
         Ok(())
     }
 

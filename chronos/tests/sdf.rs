@@ -100,6 +100,7 @@ fn combinational(inputs: &[&str], outputs: &[&str]) -> TimingConstraints {
         exceptions: Vec::new(),
         derate: Default::default(),
         disabled: Vec::new(),
+        case_values: Vec::new(),
         clocks: [(
             "vclk".to_owned(),
             Clock {
@@ -907,6 +908,7 @@ fn ideal_clock() -> TimingConstraints {
         exceptions: Vec::new(),
         derate: Default::default(),
         disabled: Vec::new(),
+        case_values: Vec::new(),
         clocks: [(
             "clk".to_owned(),
             Clock {

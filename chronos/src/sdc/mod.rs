@@ -122,6 +122,35 @@
 //! The arcs still load their nets. Library cells and library pins cannot be
 //! named.
 //!
+//! `set_case_analysis 0|1` fixes each pin or port that its query names to a
+//! logic value. A later command for the same object replaces the value; no
+//! command is an error for contradicting another or the logic. The values,
+//! with the constants of the netlist, propagate forward over the nets and
+//! through the `function` of each output pin, as
+//! [`build_with_case`](crate::graph::build_with_case) states. A value on a pin
+//! holds there against the one the logic gives it, which the analysis lists
+//! ([`TimingResult::case_conflicts`](crate::sta::TimingResult::case_conflicts)),
+//! as OpenSTA 3.1.0 warns of it. What follows is what OpenSTA 3.1.0 does:
+//!
+//! * A pin or port with a value neither launches nor receives a transition,
+//!   and a clock that reaches a clock pin no more makes no check there.
+//! * On an instance with such a pin, an arc keeps the sense its output's
+//!   `function` still has, and is gone where the output no longer depends on
+//!   its related pin or the arc has the opposite sense. An arc or check whose
+//!   `when` condition is false is gone, and one without a condition beside one
+//!   whose condition is true.
+//! * Clear and preset values prune only what leaves their own pins: a
+//!   flip-flop held in reset still launches from its clock.
+//! * Delay calculation still merges the output transition of every arc between
+//!   two pins without a value, the arcs no path crosses included.
+//!
+//! Known differences from OpenSTA 3.1.0: behind a latch whose enable is held
+//! open, OpenSTA gives the latch output no transition time and the next cell
+//! no delay, where the analysis here times both from the library; a clock pin
+//! tied to a constant in the netlist itself is reported as having no capture
+//! clock; and a `three_state` output is given no value. `rise` and `fall`
+//! values are not read.
+//!
 //! Nothing here panics on input. What cannot be read is an [`SdcError`] with
 //! the span of the token at fault.
 

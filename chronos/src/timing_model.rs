@@ -231,6 +231,7 @@
 //!     exceptions: Vec::new(),
 //!     derate: Default::default(),
 //!     disabled: Vec::new(),
+//!     case_values: Vec::new(),
 //! };
 //! let model = extract(&MacroRequest {
 //!     netlist: &netlist,
@@ -1019,6 +1020,11 @@ impl<'a, 'lib> Block<'a, 'lib> {
         if !constraints.disabled.is_empty() {
             return Err(ModelError::TimingException {
                 command: "set_disable_timing",
+            });
+        }
+        if !constraints.case_values.is_empty() {
+            return Err(ModelError::TimingException {
+                command: "set_case_analysis",
             });
         }
         let mut clocks = constraints.clocks.iter();

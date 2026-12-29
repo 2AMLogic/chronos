@@ -1,0 +1,895 @@
+/* case_cells.lib
+ *
+ * The cells of the case analysis cases. Hand-written for this repository; MIT
+ * licensed. Every number is arbitrary. Header and tables follow
+ * fixtures/chronos_test_stdcells.lib.
+ */
+library ( "chronos_test_stdcells" ) {
+  delay_model : "table_lookup";
+  time_unit : "1ps";
+  capacitive_load_unit ( 1, ff );
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  pulling_resistance_unit ( 1, kohm );
+  leakage_power_unit : "1nW";
+  nom_process : 1.0;
+  nom_voltage : 1.0;
+  nom_temperature : 25.0;
+  default_max_transition : 100.0;
+  default_inout_pin_cap : 0.0;
+  default_input_pin_cap : 0.0;
+  default_output_pin_cap : 0.0;
+
+  operating_conditions ( typical ) {
+    process : 1.0;
+    voltage : 1.0;
+    temperature : 25.0;
+  }
+  default_operating_conditions : typical;
+
+  input_threshold_pct_rise : 50.0;
+  input_threshold_pct_fall : 50.0;
+  output_threshold_pct_rise : 50.0;
+  output_threshold_pct_fall : 50.0;
+  slew_lower_threshold_pct_rise : 20.0;
+  slew_upper_threshold_pct_rise : 80.0;
+  slew_lower_threshold_pct_fall : 20.0;
+  slew_upper_threshold_pct_fall : 80.0;
+  slew_derate_from_library : 1.0;
+
+  lu_table_template ( delay_2x2 ) {
+    variable_1 : input_net_transition;
+    variable_2 : total_output_net_capacitance;
+    index_1 ( "5.0, 50.0" );
+    index_2 ( "1.0, 20.0" );
+  }
+
+  lu_table_template ( constraint_2x2 ) {
+    variable_1 : related_pin_transition;
+    variable_2 : constrained_pin_transition;
+    index_1 ( "5.0, 50.0" );
+    index_2 ( "5.0, 50.0" );
+  }
+
+  cell ( BUF ) {
+    area : 1.0;
+    pin ( A ) {
+      direction : "input";
+      capacitance : 2.0;
+    }
+    pin ( Z ) {
+      direction : "output";
+      function : "A";
+      timing () {
+        related_pin : "A";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "14.0, 23.0", "18.0, 27.0" );
+        }
+        cell_fall ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "15.0, 24.0", "19.0, 28.0" );
+        }
+        rise_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "13.0, 22.0", "17.0, 26.0" );
+        }
+        fall_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "14.0, 23.0", "18.0, 27.0" );
+        }
+      }
+    }
+  }
+
+  cell ( INV ) {
+    area : 1.0;
+    pin ( A ) {
+      direction : "input";
+      capacitance : 2.0;
+    }
+    pin ( ZN ) {
+      direction : "output";
+      function : "A'";
+      timing () {
+        related_pin : "A";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        cell_rise ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "20.0, 29.0", "24.0, 33.0" );
+        }
+        cell_fall ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "21.0, 30.0", "25.0, 34.0" );
+        }
+        rise_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "13.0, 22.0", "17.0, 26.0" );
+        }
+        fall_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "14.0, 23.0", "18.0, 27.0" );
+        }
+      }
+    }
+  }
+
+  cell ( AND2 ) {
+    area : 1.0;
+    pin ( A ) {
+      direction : "input";
+      capacitance : 2.0;
+    }
+    pin ( B ) {
+      direction : "input";
+      capacitance : 2.0;
+    }
+    pin ( Z ) {
+      direction : "output";
+      function : "A B";
+      timing () {
+        related_pin : "A";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "16.0, 25.0", "20.0, 29.0" );
+        }
+        cell_fall ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "17.0, 26.0", "21.0, 30.0" );
+        }
+        rise_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "13.0, 22.0", "17.0, 26.0" );
+        }
+        fall_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "14.0, 23.0", "18.0, 27.0" );
+        }
+      }
+      timing () {
+        related_pin : "B";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "19.0, 28.0", "23.0, 32.0" );
+        }
+        cell_fall ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "20.0, 29.0", "24.0, 33.0" );
+        }
+        rise_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "13.0, 22.0", "17.0, 26.0" );
+        }
+        fall_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "14.0, 23.0", "18.0, 27.0" );
+        }
+      }
+    }
+  }
+
+  cell ( MUX2 ) {
+    area : 1.0;
+    pin ( A ) {
+      direction : "input";
+      capacitance : 2.0;
+    }
+    pin ( B ) {
+      direction : "input";
+      capacitance : 2.0;
+    }
+    pin ( S ) {
+      direction : "input";
+      capacitance : 2.0;
+    }
+    pin ( Z ) {
+      direction : "output";
+      function : "(A S') + (B S)";
+      timing () {
+        related_pin : "A";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "24.0, 33.0", "28.0, 37.0" );
+        }
+        cell_fall ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "25.0, 34.0", "29.0, 38.0" );
+        }
+        rise_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "13.0, 22.0", "17.0, 26.0" );
+        }
+        fall_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "14.0, 23.0", "18.0, 27.0" );
+        }
+      }
+      timing () {
+        related_pin : "B";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "27.0, 36.0", "31.0, 40.0" );
+        }
+        cell_fall ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "28.0, 37.0", "32.0, 41.0" );
+        }
+        rise_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "13.0, 22.0", "17.0, 26.0" );
+        }
+        fall_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "14.0, 23.0", "18.0, 27.0" );
+        }
+      }
+      timing () {
+        related_pin : "S";
+        timing_sense : non_unate;
+        timing_type : combinational;
+        cell_rise ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "31.0, 40.0", "35.0, 44.0" );
+        }
+        cell_fall ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "32.0, 41.0", "36.0, 45.0" );
+        }
+        rise_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "13.0, 22.0", "17.0, 26.0" );
+        }
+        fall_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "14.0, 23.0", "18.0, 27.0" );
+        }
+      }
+    }
+  }
+
+  cell ( XOR2 ) {
+    area : 1.0;
+    pin ( A ) {
+      direction : "input";
+      capacitance : 2.0;
+    }
+    pin ( B ) {
+      direction : "input";
+      capacitance : 2.0;
+    }
+    pin ( Z ) {
+      direction : "output";
+      function : "A ^ B";
+      timing () {
+        related_pin : "A";
+        timing_sense : non_unate;
+        timing_type : combinational;
+        cell_rise ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "22.0, 31.0", "26.0, 35.0" );
+        }
+        cell_fall ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "23.0, 32.0", "27.0, 36.0" );
+        }
+        rise_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "13.0, 22.0", "17.0, 26.0" );
+        }
+        fall_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "14.0, 23.0", "18.0, 27.0" );
+        }
+      }
+      timing () {
+        related_pin : "B";
+        timing_sense : non_unate;
+        timing_type : combinational;
+        cell_rise ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "26.0, 35.0", "30.0, 39.0" );
+        }
+        cell_fall ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "27.0, 36.0", "31.0, 40.0" );
+        }
+        rise_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "13.0, 22.0", "17.0, 26.0" );
+        }
+        fall_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "14.0, 23.0", "18.0, 27.0" );
+        }
+      }
+    }
+  }
+
+  /* One arc of A for each value of B, and one without a condition. */
+  cell ( XORC ) {
+    area : 1.0;
+    pin ( A ) {
+      direction : "input";
+      capacitance : 2.0;
+    }
+    pin ( B ) {
+      direction : "input";
+      capacitance : 2.0;
+    }
+    pin ( Z ) {
+      direction : "output";
+      function : "A ^ B";
+      timing () {
+        related_pin : "A";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        when : "!B";
+        cell_rise ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "23.0, 32.0", "27.0, 36.0" );
+        }
+        cell_fall ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "24.0, 33.0", "28.0, 37.0" );
+        }
+        rise_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "13.0, 22.0", "17.0, 26.0" );
+        }
+        fall_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "14.0, 23.0", "18.0, 27.0" );
+        }
+      }
+      timing () {
+        related_pin : "A";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        when : "B";
+        cell_rise ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "41.0, 50.0", "45.0, 54.0" );
+        }
+        cell_fall ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "42.0, 51.0", "46.0, 55.0" );
+        }
+        rise_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "13.0, 22.0", "17.0, 26.0" );
+        }
+        fall_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "14.0, 23.0", "18.0, 27.0" );
+        }
+      }
+      timing () {
+        related_pin : "A";
+        timing_sense : non_unate;
+        timing_type : combinational;
+        cell_rise ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "60.0, 69.0", "64.0, 73.0" );
+        }
+        cell_fall ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "61.0, 70.0", "65.0, 74.0" );
+        }
+        rise_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "13.0, 22.0", "17.0, 26.0" );
+        }
+        fall_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "14.0, 23.0", "18.0, 27.0" );
+        }
+      }
+      timing () {
+        related_pin : "B";
+        timing_sense : non_unate;
+        timing_type : combinational;
+        cell_rise ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "28.0, 37.0", "32.0, 41.0" );
+        }
+        cell_fall ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "29.0, 38.0", "33.0, 42.0" );
+        }
+        rise_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "13.0, 22.0", "17.0, 26.0" );
+        }
+        fall_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "14.0, 23.0", "18.0, 27.0" );
+        }
+      }
+    }
+  }
+
+  /* The two senses of A as two arcs with no condition. */
+  cell ( XORU ) {
+    area : 1.0;
+    pin ( A ) {
+      direction : "input";
+      capacitance : 2.0;
+    }
+    pin ( B ) {
+      direction : "input";
+      capacitance : 2.0;
+    }
+    pin ( Z ) {
+      direction : "output";
+      function : "A ^ B";
+      timing () {
+        related_pin : "A";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "23.0, 32.0", "27.0, 36.0" );
+        }
+        cell_fall ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "24.0, 33.0", "28.0, 37.0" );
+        }
+        rise_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "13.0, 22.0", "17.0, 26.0" );
+        }
+        fall_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "14.0, 23.0", "18.0, 27.0" );
+        }
+      }
+      timing () {
+        related_pin : "A";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        cell_rise ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "41.0, 50.0", "45.0, 54.0" );
+        }
+        cell_fall ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "42.0, 51.0", "46.0, 55.0" );
+        }
+        rise_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "13.0, 22.0", "17.0, 26.0" );
+        }
+        fall_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "14.0, 23.0", "18.0, 27.0" );
+        }
+      }
+      timing () {
+        related_pin : "B";
+        timing_sense : non_unate;
+        timing_type : combinational;
+        cell_rise ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "28.0, 37.0", "32.0, 41.0" );
+        }
+        cell_fall ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "29.0, 38.0", "33.0, 42.0" );
+        }
+        rise_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "13.0, 22.0", "17.0, 26.0" );
+        }
+        fall_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "14.0, 23.0", "18.0, 27.0" );
+        }
+      }
+    }
+  }
+
+  cell ( TIE0 ) {
+    area : 1.0;
+    pin ( Z ) {
+      direction : "output";
+      function : "0";
+    }
+  }
+
+  cell ( DFF ) {
+    area : 1.0;
+    ff ( IQ, IQN ) {
+      clocked_on : "CK";
+      next_state : "D";
+    }
+    pin ( CK ) {
+      direction : "input";
+      capacitance : 2.0;
+    }
+    pin ( D ) {
+      direction : "input";
+      capacitance : 2.0;
+      timing () {
+        related_pin : "CK";
+        timing_type : setup_rising;
+        rise_constraint (scalar) { values ( "8.0" ); }
+        fall_constraint (scalar) { values ( "8.0" ); }
+      }
+      timing () {
+        related_pin : "CK";
+        timing_type : hold_rising;
+        rise_constraint (scalar) { values ( "3.0" ); }
+        fall_constraint (scalar) { values ( "3.0" ); }
+      }
+    }
+    pin ( Q ) {
+      direction : "output";
+      function : "IQ";
+      timing () {
+        related_pin : "CK";
+        timing_sense : non_unate;
+        timing_type : rising_edge;
+        cell_rise ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "30.0, 39.0", "34.0, 43.0" );
+        }
+        cell_fall ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "31.0, 40.0", "35.0, 44.0" );
+        }
+        rise_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "13.0, 22.0", "17.0, 26.0" );
+        }
+        fall_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "14.0, 23.0", "18.0, 27.0" );
+        }
+      }
+    }
+  }
+
+  /* A scan flip-flop, its checks conditional on the scan enable. */
+  cell ( SDFF ) {
+    area : 1.0;
+    ff ( IQ, IQN ) {
+      clocked_on : "CK";
+      next_state : "(SE SI) + (!SE D)";
+    }
+    pin ( CK ) {
+      direction : "input";
+      capacitance : 2.0;
+    }
+    pin ( D ) {
+      direction : "input";
+      capacitance : 2.0;
+      timing () {
+        related_pin : "CK";
+        timing_type : setup_rising;
+        when : "!SE";
+        rise_constraint (scalar) { values ( "8.0" ); }
+        fall_constraint (scalar) { values ( "8.0" ); }
+      }
+      timing () {
+        related_pin : "CK";
+        timing_type : hold_rising;
+        when : "!SE";
+        rise_constraint (scalar) { values ( "3.0" ); }
+        fall_constraint (scalar) { values ( "3.0" ); }
+      }
+    }
+    pin ( SI ) {
+      direction : "input";
+      capacitance : 2.0;
+      timing () {
+        related_pin : "CK";
+        timing_type : setup_rising;
+        when : "SE";
+        rise_constraint (scalar) { values ( "9.0" ); }
+        fall_constraint (scalar) { values ( "9.0" ); }
+      }
+      timing () {
+        related_pin : "CK";
+        timing_type : hold_rising;
+        when : "SE";
+        rise_constraint (scalar) { values ( "4.0" ); }
+        fall_constraint (scalar) { values ( "4.0" ); }
+      }
+    }
+    pin ( SE ) {
+      direction : "input";
+      capacitance : 2.0;
+      timing () {
+        related_pin : "CK";
+        timing_type : setup_rising;
+        rise_constraint (scalar) { values ( "11.0" ); }
+        fall_constraint (scalar) { values ( "11.0" ); }
+      }
+      timing () {
+        related_pin : "CK";
+        timing_type : hold_rising;
+        rise_constraint (scalar) { values ( "5.0" ); }
+        fall_constraint (scalar) { values ( "5.0" ); }
+      }
+    }
+    pin ( Q ) {
+      direction : "output";
+      function : "IQ";
+      timing () {
+        related_pin : "CK";
+        timing_sense : non_unate;
+        timing_type : rising_edge;
+        cell_rise ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "30.0, 39.0", "34.0, 43.0" );
+        }
+        cell_fall ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "31.0, 40.0", "35.0, 44.0" );
+        }
+        rise_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "13.0, 22.0", "17.0, 26.0" );
+        }
+        fall_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "14.0, 23.0", "18.0, 27.0" );
+        }
+      }
+    }
+  }
+
+  cell ( DFFRN ) {
+    area : 1.0;
+    ff ( IQ, IQN ) {
+      clocked_on : "CK";
+      next_state : "D";
+      clear : "RN'";
+    }
+    pin ( CK ) {
+      direction : "input";
+      capacitance : 2.0;
+    }
+    pin ( D ) {
+      direction : "input";
+      capacitance : 2.0;
+      timing () {
+        related_pin : "CK";
+        timing_type : setup_rising;
+        rise_constraint (scalar) { values ( "8.0" ); }
+        fall_constraint (scalar) { values ( "8.0" ); }
+      }
+      timing () {
+        related_pin : "CK";
+        timing_type : hold_rising;
+        rise_constraint (scalar) { values ( "3.0" ); }
+        fall_constraint (scalar) { values ( "3.0" ); }
+      }
+    }
+    pin ( RN ) {
+      direction : "input";
+      capacitance : 2.0;
+      timing () {
+        related_pin : "CK";
+        timing_type : recovery_rising;
+        rise_constraint (scalar) { values ( "7.0" ); }
+        fall_constraint (scalar) { values ( "7.0" ); }
+      }
+      timing () {
+        related_pin : "CK";
+        timing_type : removal_rising;
+        rise_constraint (scalar) { values ( "2.0" ); }
+        fall_constraint (scalar) { values ( "2.0" ); }
+      }
+    }
+    pin ( Q ) {
+      direction : "output";
+      function : "IQ";
+      timing () {
+        related_pin : "CK";
+        timing_sense : non_unate;
+        timing_type : rising_edge;
+        cell_rise ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "30.0, 39.0", "34.0, 43.0" );
+        }
+        cell_fall ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "31.0, 40.0", "35.0, 44.0" );
+        }
+        rise_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "13.0, 22.0", "17.0, 26.0" );
+        }
+        fall_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "14.0, 23.0", "18.0, 27.0" );
+        }
+      }
+      timing () {
+        related_pin : "RN";
+        timing_sense : positive_unate;
+        timing_type : clear;
+        cell_fall ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "41.0, 50.0", "45.0, 54.0" );
+        }
+        fall_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "14.0, 23.0", "18.0, 27.0" );
+        }
+      }
+    }
+  }
+
+  cell ( LAT ) {
+    area : 1.0;
+    latch ( IQ, IQN ) {
+      enable : "E";
+      data_in : "D";
+    }
+    pin ( D ) {
+      direction : "input";
+      capacitance : 2.0;
+      timing () {
+        related_pin : "E";
+        timing_type : setup_falling;
+        rise_constraint (scalar) { values ( "7.0" ); }
+        fall_constraint (scalar) { values ( "7.0" ); }
+      }
+      timing () {
+        related_pin : "E";
+        timing_type : hold_falling;
+        rise_constraint (scalar) { values ( "3.0" ); }
+        fall_constraint (scalar) { values ( "3.0" ); }
+      }
+    }
+    pin ( E ) {
+      direction : "input";
+      capacitance : 2.0;
+    }
+    pin ( Q ) {
+      direction : "output";
+      function : "IQ";
+      timing () {
+        related_pin : "D";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "21.0, 30.0", "25.0, 34.0" );
+        }
+        cell_fall ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "22.0, 31.0", "26.0, 35.0" );
+        }
+        rise_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "13.0, 22.0", "17.0, 26.0" );
+        }
+        fall_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "14.0, 23.0", "18.0, 27.0" );
+        }
+      }
+      timing () {
+        related_pin : "E";
+        timing_sense : non_unate;
+        timing_type : rising_edge;
+        cell_rise ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "33.0, 42.0", "37.0, 46.0" );
+        }
+        cell_fall ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "34.0, 43.0", "38.0, 47.0" );
+        }
+        rise_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "13.0, 22.0", "17.0, 26.0" );
+        }
+        fall_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "14.0, 23.0", "18.0, 27.0" );
+        }
+      }
+    }
+  }
+}

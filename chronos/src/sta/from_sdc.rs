@@ -115,6 +115,7 @@ impl TryFrom<&Constraints<'_>> for TimingConstraints {
             exceptions: sdc.exceptions.clone(),
             derate: sdc.derate,
             disabled: sdc.disabled.clone(),
+            case_values: sdc.case_values.clone(),
             ..Self::default()
         };
 

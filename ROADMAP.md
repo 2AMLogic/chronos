@@ -83,6 +83,13 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    graph before it is levelized (#232), compared with OpenSTA 3.1.0 within
    1e-4 ps in
    [`chronos-harness/tests/disable_timing_sta.rs`](chronos-harness/tests/disable_timing_sta.rs).
+   A `set_case_analysis 0|1`, and the constants of the netlist, propagate
+   through the cells' `function` expressions and prune the arcs and checks
+   that can no longer switch, `when` conditions included (#255), compared with
+   OpenSTA 3.1.0 within 1e-4 ps in
+   [`chronos-harness/tests/case_analysis_sta.rs`](chronos-harness/tests/case_analysis_sta.rs).
+   The [SDC module documentation](chronos/src/sdc/mod.rs) lists the known
+   differences; `rise` and `fall` values are not read.
    The exception budget limits the bits of state along a path. Where paths
    reconverge, the states a vertex keeps double with every `-through`
    exception they branch on, so a vertex also keeps at most 8192 arrivals
