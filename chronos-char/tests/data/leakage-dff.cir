@@ -1,0 +1,13 @@
+The operating-point supply current of leakage-dff.sp: CK low, D high, Q low
+.include leakage-dff.sp
+.temp 25
+vdd vdd 0 1.8
+vd d 0 1.8
+x1 0 d q vdd 0 DFF
+.nodeset v(q)=0 v(x1.c)=1.8 v(x1.qb)=1.8
+.control
+set numdgt=10
+op
+print i(vdd) v(q)
+.endc
+.end

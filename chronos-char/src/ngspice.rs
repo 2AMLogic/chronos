@@ -57,6 +57,13 @@ pub struct Ngspice<'a> {
     /// the latter half of it: the current a cell draws after an edge takes
     /// long to settle to its resting value.
     pub rest_ps: f64,
+    /// Time a sequential cell rests in the deck that reads the leakage of a
+    /// state, in ps, beyond `settle_ps`, in place of `rest_ps`. The current
+    /// is averaged over the latter half. A node left between off
+    /// transistors settles as the inverse of the time since the last edge,
+    /// so a transistor-level cell needs microseconds, not nanoseconds. The
+    /// time step of this deck may grow to a thousandth of this rest.
+    pub leakage_rest_ps: f64,
 }
 
 impl<'a> Ngspice<'a> {
@@ -66,6 +73,7 @@ impl<'a> Ngspice<'a> {
             step_ps: 0.1,
             settle_ps: 500.0,
             rest_ps: 2000.0,
+            leakage_rest_ps: 1e8,
         }
     }
 
@@ -253,7 +261,13 @@ impl<'a> Ngspice<'a> {
         } else {
             returned + r.clock_ramp_ps / 2.0
         };
-        let rested = last + self.settle_ps + self.rest_ps;
+        // A toggle follows a short rest; a leakage reading needs a long one.
+        let rest_ps = if toggle.is_some() {
+            self.rest_ps
+        } else {
+            self.leakage_rest_ps
+        };
+        let rested = last + self.settle_ps + rest_ps;
         let mut step = self.step_ps.min(r.clock_ramp_ps / 100.0);
         if steps {
             step = step.min(r.data_ramp_ps / 100.0);
@@ -289,10 +303,10 @@ impl<'a> Ngspice<'a> {
             "chronos resting-state characterization\n{}\n.temp {}\nV{prefix}dd {supply} 0 {volts}\n",
             self.source, corner.temperature
         );
-        // The charge of one edge is a few femtocoulombs.
-        if toggle.is_some() {
-            deck.push_str(".options reltol=1e-5\n");
-        }
+        // The charge of one edge is a few femtocoulombs, and at ngspice's
+        // default tolerance the resting current can drift by more than the
+        // leakage of a transistor-level cell.
+        deck.push_str(".options reltol=1e-5\n");
         writeln!(
             deck,
             "V{clock} {clock} 0 PWL({})\nV{data} {data} 0 PWL({})",
@@ -367,14 +381,15 @@ impl<'a> Ngspice<'a> {
             .unwrap();
             return Ok(deck);
         }
-        let window = format!("FROM={}p TO={until}p", until - self.rest_ps / 2.0);
+        let window = format!("FROM={}p TO={until}p", until - rest_ps / 2.0);
         for (i, node) in outputs.iter().enumerate() {
             writeln!(deck, ".meas tran min{i} MIN v({node}) {window}").unwrap();
             writeln!(deck, ".meas tran max{i} MAX v({node}) {window}").unwrap();
         }
         writeln!(
             deck,
-            ".meas tran resting AVG i(V{prefix}dd) {window}\n.tran {step}p {until}p 0 {step}p"
+            ".meas tran resting AVG i(V{prefix}dd) {window}\n.tran {step}p {until}p 0 {}p",
+            step.max(rest_ps / 1000.0)
         )
         .unwrap();
         Ok(deck)
@@ -719,6 +734,8 @@ impl<'a> Ngspice<'a> {
             || self.settle_ps <= 0.0
             || !self.rest_ps.is_finite()
             || self.rest_ps <= 0.0
+            || !self.leakage_rest_ps.is_finite()
+            || self.leakage_rest_ps <= 0.0
         {
             return Err(Error::Invalid(
                 "ngspice transient step or settling time".into(),

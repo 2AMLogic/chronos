@@ -1,8 +1,9 @@
 mod common;
 
 use chronos::liberty::{parse, Cell, Library, PowerTable, Table};
+use chronos::sta::Transition;
 use chronos_char::{
-    characterize, Corner, Error, Measurement, Ngspice, SetupHold, Simulator, Stimulus, Sweep,
+    characterize, Corner, Error, Measurement, Ngspice, Rest, SetupHold, Simulator, Stimulus, Sweep,
 };
 use std::cell::RefCell;
 use std::process::Command;
@@ -218,6 +219,41 @@ fn leakage_reads_the_operating_point_of_a_bsim4_cell() {
     let expected = -reading(&reference("leakage-inv.cir"), "i(vdd)");
     assert!(
         (amperes - expected).abs() <= 0.01 * expected,
+        "{amperes} A vs the operating point's {expected} A"
+    );
+}
+
+#[test]
+fn leakage_of_a_resting_flip_flop_waits_for_its_stacked_nodes() {
+    if !common::ngspice::installed("characterization") {
+        return;
+    }
+    let ast = parse(include_str!("data/flops.lib")).unwrap();
+    let library = Library::from_ast(&ast).unwrap();
+    let corner = Corner {
+        voltage: 1.8,
+        temperature: 25.0,
+    };
+    let source = ".include tests/data/leakage-dff.sp";
+    let state = Rest {
+        clock: "CK",
+        clock_edge: Transition::Rise,
+        data: "D",
+        clock_high: false,
+        data_high: true,
+        state_high: false,
+        clock_ramp_ps: 20.0,
+        data_ramp_ps: 20.0,
+        resets: Vec::new(),
+    };
+    let amperes = Ngspice::new(source)
+        .resting(library.cell("DFF").unwrap(), corner, &[state])
+        .unwrap()[0];
+    let expected = -reading(&reference("leakage-dff.cir"), "i(vdd)");
+    // Read a few nanoseconds after the last edge, the stack still charges and
+    // the current is many times this.
+    assert!(
+        (amperes - expected).abs() <= 0.1 * expected,
         "{amperes} A vs the operating point's {expected} A"
     );
 }

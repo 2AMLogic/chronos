@@ -334,15 +334,20 @@ asynchronous pins inactive and data stable around every measured edge.
   stores the bit, the clock returns and, for a requested active clock
   level, captures the same bit again. The data then takes its requested
   level. Each ramp ends at least `settle_ps` before the next
-  starts. After `settle_ps` the cell rests for `rest_ps` (2 ns by default),
-  and supply current is averaged over the latter half. Over that same
+  starts. After `settle_ps` the cell rests for `leakage_rest_ps` (100 µs by
+  default), and supply current is averaged over the latter half; the time
+  step may grow to a thousandth of that rest. Over that same
   window, each output must stay at the rail its function predicts for
   the requested bit, within 5 % of the supply voltage. If the measurement
-  fails, ngspice retries that state once with an extra `rest_ps` of settling
-  time between ramps and before sampling. This gives a delayed internal
-  clock more time to close before D changes. A second failure stops
-  characterization. The current after an edge takes about a nanosecond
-  to settle in the MOS fixtures. A
+  fails, ngspice retries that state once with an extra `rest_ps` (2 ns by
+  default) of settling time between ramps and before sampling. This gives a
+  delayed internal clock more time to close before D changes. A second
+  failure stops characterization. The rest is long because a node left
+  between off transistors settles only as the inverse of the time since the
+  last edge: nanoseconds after it, a transistor-level flip-flop can still
+  draw hundreds of times its leakage
+  ([SKY130 probe](probes/sky130/README.md)). The toggle decks of the energy
+  tables rest for `rest_ps`. A
   `leakage_power` group per state holds that current times the supply
   under a `when` condition ANDing each input in pin order with the state
   variable or its inverse, e.g. `!CK&!D&!IQ` through `CK&D&IQ` for DFF,
