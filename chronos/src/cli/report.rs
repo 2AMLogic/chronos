@@ -838,7 +838,7 @@ fn rounded(value: f64) -> f64 {
 
 /// `value` to the nearest 0.0001. A value too large to scale has no digit
 /// there to round, and is kept as it is.
-fn rounded_keeping_finite(value: f64) -> f64 {
+pub(super) fn rounded_keeping_finite(value: f64) -> f64 {
     let scaled = value * 1e4;
     if scaled.is_finite() {
         scaled.round() / 1e4

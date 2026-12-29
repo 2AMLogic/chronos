@@ -115,8 +115,8 @@ and specify the active level.
 `report` writes the JSON timing report, `guidance` the JSON timing guidance for
 place and route, and `sdf` an SDF 3.0 file. All three take the options above.
 `--spef` is optional, and without `--top` the first module of the Verilog file
-is timed. `report` also takes `--no-clock-reconvergence` and `--wire-model`
-with `elmore` (the default), `two-moment`, `two-moment-ramp`,
+is timed. `report` and `guidance` also take `--no-clock-reconvergence` and
+`--wire-model` with `elmore` (the default), `two-moment`, `two-moment-ramp`,
 `effective-capacitance`, `effective-capacitance-ramp` or
 `effective-capacitance-ramp-wire`.
 
@@ -158,11 +158,55 @@ graph for pin and arc comparisons. The output and the choice of error are
 independent of argument order and thread count. A bad corner file exits 1
 and names the corner. A corner name cannot contain `=`.
 
-The merged rows keep finite values too large to scale during four-decimal
-rounding, such as the slack under a max output delay of `1e305` ps. The reports
+The merged report's rows keep finite values too large to scale during
+four-decimal rounding, such as the slack under a max output delay of `1e305` ps. The reports
 of `--corner-reports` are rounded as a single-corner run rounds them, and the
 command exits 1, naming the corner and the field, rather than write a number
 JSON cannot hold. The single-corner form is unchanged.
+
+### Guidance over several corners
+
+`guidance` takes the same `--corner`, `--corner-spef`, `--corner-reports`,
+`--threads`, `--wire-model` and `--no-clock-reconvergence` options as
+`report`, with the same input requirements:
+
+```sh
+cargo run -p chronos --bin chronos -- guidance \
+  --corner typical=fixtures/chronos_test_stdcells.lib \
+  --corner slow=fixtures/corners/chronos_test_stdcells.slow.lib \
+  --corner-spef typical=fixtures/rc_pipeline/rc_pipeline.spef \
+  --corner-spef slow=fixtures/corners/rc_pipeline.slow.spef \
+  --verilog fixtures/rc_pipeline/rc_pipeline.v \
+  --sdc fixtures/rc_pipeline/rc_pipeline.sdc
+```
+
+The document has its own shape, merged by these rules:
+
+- Values are compared before rounding. Of equal values, the corner whose name
+  comes first wins.
+- Each net states the least `worst_setup_slack_ps`, `worst_hold_slack_ps`,
+  `cap_slack_ff`, `slew_slack_ps` and `fanout_slack` over the corners, each
+  chosen on its own and beside its corner (`setup_corner`, `hold_corner`,
+  `cap_corner`, `slew_corner`, `fanout_corner`). A net is therefore **not one
+  operating point**. A value no corner states is `null`, and so is its corner.
+- The load, slew, limit and limit source beside a headroom are those of its
+  corner (`total_load_ff`, `max_cap_limit_ff` and `cap_limit_source` belong to
+  `cap_corner`, and likewise for slew and fanout). They are `null` when the
+  headroom is.
+- `criticality` applies the single-corner formula and reference to the merged
+  setup slack.
+- `summary` states the worst endpoint slack of each analysis and its corner.
+  Total negative slack takes each endpoint's least slack over the corners
+  once, then sums the negative ones. It is zero when timed endpoints have none,
+  and `null` when no endpoint is timed.
+- `violations` lists every violation of every corner with its `corner`, by
+  pin, limit and corner. `electrical_violation_count` counts these rows, so a
+  pin that fails at two corners counts twice.
+- `--corner-reports` adds `reports`: per corner, the document a single-corner
+  run with the same options writes.
+
+A value that is not finite makes the command exit 1. Cell groups and net
+truncation are not part of either command-line form.
 
 ## Why build this
 
