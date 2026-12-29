@@ -144,7 +144,8 @@
 //! with a value left out:
 //!
 //! * a timing exception (`set_false_path`, `set_multicycle_path`,
-//!   `set_max_delay`, `set_min_delay`) in the constraints;
+//!   `set_max_delay`, `set_min_delay`), clock groups or an uncertainty between
+//!   two clocks in the constraints;
 //! * a design-wide timing derate that cannot be applied to a macro arc
 //!   as a single factor ([`ModelError::TimingDerate`]);
 //! * no clock, or more than one; a generated clock is outside the SDC reader,
@@ -228,6 +229,8 @@
 //!         OutputConstraint { clock: "vclk".to_owned(), delay_min: 1.0, delay_max: 5.0, pin_load: 3.0 },
 //!     )].into(),
 //!     wire_caps: Default::default(),
+//!     clock_groups: Vec::new(),
+//!     interclock_uncertainty: Default::default(),
 //!     exceptions: Vec::new(),
 //!     derate: Default::default(),
 //!     disabled: Vec::new(),
@@ -619,10 +622,13 @@ pub enum ModelError {
         /// `is -1 fF`.
         what: String,
     },
-    /// The constraints state a timing exception, or disable timing.
+    /// The constraints state a timing exception, a relation between clocks,
+    /// or disable timing.
     TimingException {
         /// The command that stated it: `set_false_path`,
-        /// `set_multicycle_path`, `set_max_delay` or `set_min_delay`.
+        /// `set_multicycle_path`, `set_max_delay`, `set_min_delay`,
+        /// `set_clock_groups`, `set_clock_uncertainty -from/-to` or
+        /// `set_disable_timing`.
         command: &'static str,
     },
     /// Non-unit timing derates on a sequential block, or distinct cell and
@@ -1015,6 +1021,16 @@ impl<'a, 'lib> Block<'a, 'lib> {
         if let Some(exception) = constraints.exceptions.first() {
             return Err(ModelError::TimingException {
                 command: exception_command(exception),
+            });
+        }
+        if !constraints.clock_groups.is_empty() {
+            return Err(ModelError::TimingException {
+                command: "set_clock_groups",
+            });
+        }
+        if !constraints.interclock_uncertainty.is_empty() {
+            return Err(ModelError::TimingException {
+                command: "set_clock_uncertainty -from/-to",
             });
         }
         if !constraints.disabled.is_empty() {

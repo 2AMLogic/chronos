@@ -1203,6 +1203,11 @@ pub fn parse_report(text: &str) -> Result<TimingReport, ParseError> {
 /// analysis.
 const RECONVERGENCE: &str = "clock reconvergence pessimism";
 
+/// The row the program prints in place of `clock uncertainty` for a margin
+/// stated between the launch and the capture clock. A chronos report states
+/// one term for either, so the parser reads it as `clock uncertainty`.
+const INTER_CLOCK: &str = "inter-clock uncertainty";
+
 /// The terms between the capture clock edge and the required time: the
 /// `library setup time`, `library hold time`, `library recovery time` or
 /// `library removal time` of a check, the external delay of an output, the
@@ -1214,6 +1219,7 @@ fn is_adjustment(description: &str) -> bool {
             description,
             "output external delay"
                 | "clock uncertainty"
+                | INTER_CLOCK
                 | "max_delay"
                 | "min_delay"
                 | RECONVERGENCE
@@ -1660,9 +1666,13 @@ impl PathBuilder {
             // every check, zero where it gives nothing back. A chronos
             // report states no term for a zero credit, as none for a zero
             // uncertainty, so a zero row is not kept.
-            if description != RECONVERGENCE || delay != 0.0 {
+            if !matches!(description, RECONVERGENCE | INTER_CLOCK) || delay != 0.0 {
+                let label = match description {
+                    INTER_CLOCK => "clock uncertainty",
+                    other => other,
+                };
                 self.adjustments.push(Adjustment {
-                    label: description.to_string(),
+                    label: label.to_string(),
                     delay_ps: delay,
                 });
             }

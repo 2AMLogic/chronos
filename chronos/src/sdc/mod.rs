@@ -12,6 +12,11 @@
 //!   `set_clock_uncertainty`, with `-setup` or `-hold`: each takes one
 //!   number and the clocks, or the ports the clocks are defined on, it
 //!   applies to;
+//! * `set_clock_uncertainty`, with `-from` and `-to`, which name a launch and
+//!   a capture clock in place of the query, by name or with
+//!   `[get_clocks ...]`;
+//! * `set_clock_groups`, with `-asynchronous`, `-physically_exclusive` or
+//!   `-logically_exclusive`, an optional `-name` and one or more `-group`;
 //! * `set_clock_transition`, with `-min`, `-max`, `-rise` and `-fall`, on
 //!   clocks: the transition of an ideal clock at the pins it reaches, zero
 //!   unless stated. `set_input_transition` on the source port of an ideal
@@ -74,8 +79,17 @@
 //! port overrides each margin it states, including an explicit zero. An
 //! omitted margin comes from the clock regardless of command order.
 //! Other source ports and I/O delays keep their own applicable margins.
-//! The uncertainty between two clocks,
-//! written with `-from` or `-to`, is not read.
+//! The uncertainty between two clocks, written with `-from` and `-to`, is
+//! kept apart from the clock's own ([`Constraints::interclock_uncertainty`]):
+//! the margin it states replaces the capture clock's, and that of its source
+//! port, for checks of data the `-from` clock launches. Each names one clock
+//! or several. Its `-rise_from`, `-fall_from`, `-rise_to` and `-fall_to`
+//! forms are not read.
+//!
+//! `set_clock_groups` states clocks that have no timing relation
+//! ([`ClockGroups`]). The three relations time alike. A command needs exactly
+//! one of them; a clock in two of its groups is an error, and one with the
+//! `-name` of an earlier command takes its place. `-allow_paths` is not read.
 //!
 //! `set_timing_derate` states an on-chip variation margin as factors the
 //! analysis scales the delays by ([`TimingDerate`]). The factor is
@@ -166,9 +180,9 @@ use crate::netlist::Netlist;
 pub use crate::graph::DisabledTiming;
 pub use crate::liberty::{Pos, Span};
 pub use model::{
-    Bound, Checks, Clock, ClockLatency, Constraints, Delay, DelayDerate, Edge, Exception,
-    FalsePath, Latency, LoadKind, Loads, MinMax, MulticyclePath, Path, PathDelayBound, PathDerate,
-    PathObjects, PortConstraints, Reference, RiseFall, Selector, TimingDerate,
+    Bound, Checks, Clock, ClockGroups, ClockLatency, Constraints, Delay, DelayDerate, Edge,
+    Exception, FalsePath, Latency, LoadKind, Loads, MinMax, MulticyclePath, Path, PathDelayBound,
+    PathDerate, PathObjects, PortConstraints, Reference, RiseFall, Selector, TimingDerate,
 };
 
 /// Parses an SDC file into the constraints it puts on `netlist`, with the
@@ -187,7 +201,8 @@ pub use model::{
 /// with `-cell_check` or an object list, or whose factor is not a positive
 /// number, a port without the direction its constraint needs, a
 /// port that is not the source of a clock where `set_clock_latency` or
-/// `set_clock_uncertainty` needs one, or the uncertainty between two clocks.
+/// `set_clock_uncertainty` needs one, an edge-specific uncertainty between two
+/// clocks, or a clock in two groups of one `set_clock_groups`.
 /// The input is never panicked on.
 ///
 /// # Examples
@@ -370,10 +385,18 @@ pub enum SdcErrorKind {
         /// The port.
         port: String,
     },
-    /// The uncertainty between two clocks, which the reader does not take.
-    InterclockUncertainty {
+    /// An uncertainty between two clocks on one edge of either, which the
+    /// reader does not take.
+    EdgeUncertainty {
         /// The command, as written.
         command: String,
+        /// The option, as written.
+        flag: String,
+    },
+    /// `set_clock_groups` names a clock in two of its groups.
+    ClockInTwoGroups {
+        /// The name of the clock.
+        name: String,
     },
     /// A form of `set_timing_derate` the reader does not take: `-cell_check`
     /// or an object list.
@@ -474,10 +497,14 @@ impl fmt::Display for SdcErrorKind {
             Self::NotAClockSource { port } => {
                 write!(f, "port {port:?} is not the source of a clock")
             }
-            Self::InterclockUncertainty { command } => write!(
+            Self::EdgeUncertainty { command, flag } => write!(
                 f,
-                "{command} between two clocks, with -from or -to, is not supported"
+                "{command} {flag} is not supported; name the clocks with -from and -to, \
+                 which apply to both edges"
             ),
+            Self::ClockInTwoGroups { name } => {
+                write!(f, "clock {name:?} is in two groups of one command")
+            }
             Self::UnsupportedDerate { command, what } => {
                 write!(f, "{command} with {what} is not supported")
             }

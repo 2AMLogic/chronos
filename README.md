@@ -25,8 +25,9 @@ capture side of a check as its factors state, compared on
 A `set_disable_timing` leaves arcs out of the timing graph, which also cuts a
 combinational loop. A `set_case_analysis` holds pins and ports constant and
 prunes the paths that can no longer switch.
-The SDC reader models clocks, I/O delays and timing
-exceptions. The SPEF reader computes Elmore delays and estimates delay and
+The SDC reader models clocks, clock groups, uncertainty between two clocks,
+I/O delays and timing exceptions. The SPEF reader computes Elmore delays and
+estimates delay and
 slew from two moments. STA uses the extracted net load and, by default, the
 Elmore wire delay, and reproduces the hand derivation of a sixth fixture
 (`rc_pipeline`). By default a slew passes through a wire unchanged; a second
