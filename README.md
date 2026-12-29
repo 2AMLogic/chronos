@@ -24,8 +24,8 @@ capture side of a check as its factors state, compared on
 [8 derate cases](fixtures/README.md#timing-derates).
 A `set_disable_timing` leaves arcs out of the timing graph, which also cuts a
 combinational loop.
-The SDC reader models clocks, I/O delays and timing
-exceptions. The SPEF reader computes Elmore delays and estimates delay and
+The SDC reader models clocks, clock groups, uncertainty between two clocks,
+I/O delays and timing exceptions. The SPEF reader computes Elmore delays and estimates delay and
 slew from two moments. STA uses the extracted net load and, by default, the
 Elmore wire delay, and reproduces the hand derivation of a sixth fixture
 (`rc_pipeline`). By default a slew passes through a wire unchanged; a second
@@ -86,7 +86,9 @@ parasitics. Building both in one clean-room Rust workspace gives us:
    internal energy, leakage).
 3. **Structured JSON timing paths.** Emit machine-readable slack histograms,
    critical-path breakdowns, and pin-load/slew diagnostics directly to agents
-   and [klayout-tools](https://github.com/2AMLogic/klayout-tools).
+   and [klayout-tools](https://github.com/2AMLogic/klayout-tools). The
+   histograms and breakdowns are in
+   [`docs/timing-diagnostics.md`](docs/timing-diagnostics.md).
 
 ## The plan
 

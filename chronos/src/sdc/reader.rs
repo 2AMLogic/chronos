@@ -30,8 +30,14 @@
 //! `set_clock_latency` and `set_clock_uncertainty` take flags without
 //! values, one number and one query, for clocks or for the ports the
 //! clocks are defined on, in either order. `-min` with `-max` (or `-early`
-//! with `-late`), a flag twice, and the uncertainty between two clocks
-//! (`-from`, `-to`) are errors at the flag.
+//! with `-late`) and a flag twice are errors at the flag. The uncertainty
+//! between two clocks takes `-from` and `-to` in place of the query, each
+//! followed by clock names or a `[get_clocks ...]` query; the `-rise_` and
+//! `-fall_` forms of the two are errors at the flag.
+//!
+//! `set_clock_groups` takes one of `-asynchronous`, `-physically_exclusive`
+//! and `-logically_exclusive`, an optional `-name` and one or more `-group`,
+//! each followed by clock names or a `[get_clocks ...]` query.
 //!
 //! `set_timing_derate` takes flags without values and one number, the
 //! factor, which no unit scales. Exactly one of `-early` and `-late` is
@@ -49,8 +55,8 @@ use crate::netlist::{NetId, Netlist, Terminal};
 
 use super::lexer::{self, Token, TokenKind};
 use super::model::{
-    self, Bound, Checks, Clock, ClockLatency, Constraints, Delay, Edge, FalsePath, LoadKind,
-    MinMax, MulticyclePath, Path, PathDelayBound, PathObjects, Reference, Selector,
+    self, Bound, Checks, Clock, ClockGroups, ClockLatency, Constraints, Delay, Edge, FalsePath,
+    LoadKind, MinMax, MulticyclePath, Path, PathDelayBound, PathObjects, Reference, Selector,
 };
 use super::{SdcError, SdcErrorKind};
 
@@ -427,6 +433,7 @@ impl<'a, 'n> Reader<'a, 'n> {
             "set_clock_latency" | "set_clock_uncertainty" | "set_clock_transition" => {
                 self.clock_command(sdc, name, args, end)
             }
+            "set_clock_groups" => self.set_clock_groups(sdc, name, args, end),
             "set_timing_derate" => self.set_timing_derate(sdc, name, args, end),
             "set_disable_timing" => self.disable_timing(sdc, name, args, end),
             _ => Err(unknown_command(name)),
@@ -884,21 +891,40 @@ impl<'a, 'n> Reader<'a, 'n> {
         let mut source: Option<Token<'a>> = None;
         let mut number: Option<Token<'a>> = None;
         let mut objects: Option<(&PathObjects, Span)> = None;
-        for arg in &args {
+        let (mut from, mut to) = (None, None);
+        let mut at = 0;
+        while let Some(arg) = args.get(at) {
+            at += 1;
             match arg {
                 Arg::Flag(flag) => {
-                    if uncertainty
-                        && matches!(
-                            flag.text,
-                            "-from" | "-rise_from" | "-fall_from" | "-to" | "-rise_to" | "-fall_to"
-                        )
-                    {
-                        return Err(SdcError::new(
-                            flag.span,
-                            SdcErrorKind::InterclockUncertainty {
-                                command: command.text.to_owned(),
-                            },
-                        ));
+                    if uncertainty {
+                        match flag.text {
+                            "-from" | "-to" => {
+                                let slot = if flag.text == "-from" {
+                                    &mut from
+                                } else {
+                                    &mut to
+                                };
+                                if slot.is_some() {
+                                    return Err(duplicate_flag(command.text, *flag));
+                                }
+                                let clocks =
+                                    self.clock_list(sdc, command, *flag, args.get(at), end)?;
+                                *slot = Some((*flag, clocks));
+                                at += 1;
+                                continue;
+                            }
+                            "-rise_from" | "-fall_from" | "-rise_to" | "-fall_to" => {
+                                return Err(SdcError::new(
+                                    flag.span,
+                                    SdcErrorKind::EdgeUncertainty {
+                                        command: command.text.to_owned(),
+                                        flag: flag.text.to_owned(),
+                                    },
+                                ));
+                            }
+                            _ => {}
+                        }
                     }
                     match flag.text {
                         "-source" if latency => {
@@ -936,6 +962,36 @@ impl<'a, 'n> Reader<'a, 'n> {
         } else {
             "a query for clocks or ports, such as [get_clocks ...]"
         };
+        let pair = match (from, to) {
+            (Some((_, from)), Some((_, to))) => Some((from, to)),
+            (None, None) => None,
+            (Some((flag, _)), None) => return Err(unexpected("-to with -from", flag)),
+            (None, Some((flag, _))) => return Err(unexpected("-from with -to", flag)),
+        };
+        if let Some((from, to)) = pair {
+            if let Some((_, span)) = objects {
+                return Err(SdcError::new(
+                    span,
+                    SdcErrorKind::Unexpected {
+                        expected: "no object list beside -from and -to".to_owned(),
+                        found: "a query".to_owned(),
+                    },
+                ));
+            }
+            let value = self.number(number.text, Quantity::Time, number.span)?;
+            let bound = match checks.as_slice() {
+                [Checks::Setup] => Some(Bound::Max),
+                [Checks::Hold] => Some(Bound::Min),
+                _ => None,
+            };
+            for from in &from {
+                for to in &to {
+                    sdc.set_interclock_uncertainty(from, to, bound, value)
+                        .map_err(|kind| SdcError::new(number.span, kind))?;
+                }
+            }
+            return Ok(());
+        }
         let (objects, objects_span) = objects.ok_or_else(|| unexpected(expected_query, end))?;
         let value = self.number(number.text, Quantity::Time, number.span)?;
         // A setup uncertainty is the late one and a hold uncertainty the
@@ -989,6 +1045,118 @@ impl<'a, 'n> Reader<'a, 'n> {
             let span = match kind {
                 SdcErrorKind::NotANumber { .. } => number.span,
                 _ => objects_span,
+            };
+            SdcError::new(span, kind)
+        })
+    }
+
+    /// The clocks `flag` names: the value after it, either names as words or
+    /// a `[get_clocks ...]` query.
+    fn clock_list(
+        &self,
+        sdc: &Constraints<'n>,
+        command: Token<'a>,
+        flag: Token<'a>,
+        next: Option<&Arg<'a>>,
+        end: Token<'a>,
+    ) -> Result<Vec<String>, SdcError> {
+        const EXPECTED: &str = "a clock name or [get_clocks ...]";
+        match next {
+            Some(Arg::Literal(token)) => self.clocks(std::slice::from_ref(token), *token, sdc),
+            Some(Arg::Query {
+                objects: PathObjects::Clocks(clocks),
+                ..
+            }) => Ok(clocks.clone()),
+            Some(Arg::Query { objects, span }) => Err(SdcError::new(
+                *span,
+                SdcErrorKind::Unexpected {
+                    expected: format!("{EXPECTED} after {} {}", command.text, flag.text),
+                    found: resolved(objects).to_owned(),
+                },
+            )),
+            Some(Arg::Flag(token)) => Err(unexpected(EXPECTED, *token)),
+            None => Err(unexpected(EXPECTED, end)),
+        }
+    }
+
+    /// Reads `set_clock_groups`: one relation flag, an optional `-name` and
+    /// the clocks of each `-group`.
+    fn set_clock_groups(
+        &self,
+        sdc: &mut Constraints<'n>,
+        command: Token<'a>,
+        args: Vec<Arg<'a>>,
+        end: Token<'a>,
+    ) -> Result<(), SdcError> {
+        const RELATIONS: &str = "-asynchronous, -physically_exclusive and -logically_exclusive";
+        let mut relation = None;
+        let mut name: Option<Token<'a>> = None;
+        let mut groups = ClockGroups::default();
+        // Where each group is written, for a clock that is in two.
+        let mut spans = Vec::new();
+        let mut at = 0;
+        while let Some(arg) = args.get(at) {
+            let flag = match arg {
+                Arg::Flag(flag) => *flag,
+                Arg::Literal(token) => return Err(unexpected("-group before clocks", *token)),
+                Arg::Query { span, .. } => {
+                    return Err(SdcError::new(
+                        *span,
+                        SdcErrorKind::Unexpected {
+                            expected: "-group before a query".to_owned(),
+                            found: "a query".to_owned(),
+                        },
+                    ));
+                }
+            };
+            at += 1;
+            match flag.text {
+                "-asynchronous" | "-physically_exclusive" | "-logically_exclusive" => {
+                    one_of(&mut relation, flag, command.text, RELATIONS, ())?
+                }
+                "-name" => {
+                    if name.is_some() {
+                        return Err(duplicate_flag(command.text, flag));
+                    }
+                    name = Some(self.value(flag, "a name", args.get(at), end)?);
+                    at += 1;
+                }
+                "-group" => {
+                    let value = args.get(at);
+                    groups
+                        .groups
+                        .push(self.clock_list(sdc, command, flag, value, end)?);
+                    spans.push(match value {
+                        Some(Arg::Literal(token)) => token.span,
+                        Some(Arg::Query { span, .. }) => *span,
+                        _ => flag.span,
+                    });
+                    at += 1;
+                }
+                _ => return Err(unknown_flag(command.text, flag)),
+            }
+        }
+        if relation.is_none() {
+            return Err(unexpected(
+                "-asynchronous, -physically_exclusive or -logically_exclusive",
+                end,
+            ));
+        }
+        if groups.groups.is_empty() {
+            return Err(unexpected("-group <clocks>", end));
+        }
+        groups.name = name.map(|token| token.text.to_owned());
+        let written = groups.groups.clone();
+        sdc.set_clock_groups(groups).map_err(|kind| {
+            // At the second group that names the clock.
+            let span = match &kind {
+                SdcErrorKind::ClockInTwoGroups { name } => written
+                    .iter()
+                    .zip(&spans)
+                    .filter(|(group, _)| group.contains(name))
+                    .nth(1)
+                    .map_or(command.span, |(_, span)| *span),
+                _ => command.span,
             };
             SdcError::new(span, kind)
         })

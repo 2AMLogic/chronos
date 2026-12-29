@@ -18,10 +18,10 @@ use std::path::Path;
 use chronos::liberty::{parse as parse_library, Library, Pos, Span};
 use chronos::netlist::{link, parse as parse_netlist, NetId, Netlist, Terminal};
 use chronos::sdc::{
-    parse as parse_sdc, Bound, Checks, Clock, ClockLatency, Constraints, Delay, DelayDerate,
-    DisabledTiming, Edge, Exception, FalsePath, Latency, LoadKind, Loads, MinMax, MulticyclePath,
-    PathDelayBound, PathDerate, PathObjects, Reference, RiseFall, SdcErrorKind, Selector,
-    TimingDerate,
+    parse as parse_sdc, Bound, Checks, Clock, ClockGroups, ClockLatency, Constraints, Delay,
+    DelayDerate, DisabledTiming, Edge, Exception, FalsePath, Latency, LoadKind, Loads, MinMax,
+    MulticyclePath, PathDelayBound, PathDerate, PathObjects, Reference, RiseFall, SdcErrorKind,
+    Selector, TimingDerate,
 };
 use common::{end, pos_at, span_of, text_at, within};
 
@@ -1298,9 +1298,9 @@ fn unknown_commands_and_flags_are_errors_at_their_names() -> R<()> {
     };
     for (command, kind, needle) in [
         (
-            "set_clock_groups -asynchronous -group [get_clocks vclk]",
-            unknown("set_clock_groups"),
-            "set_clock_groups",
+            "set_clock_sense -positive [get_clocks vclk]",
+            unknown("set_clock_sense"),
+            "set_clock_sense",
         ),
         ("set_units -time ps", unknown("set_units"), "set_units"),
         (
@@ -3175,8 +3175,9 @@ fn clock_command_errors_point_at_the_token_at_fault() -> R<()> {
         command: command.to_owned(),
         flag: flag.to_owned(),
     };
-    let interclock = || SdcErrorKind::InterclockUncertainty {
+    let edge = |flag: &str| SdcErrorKind::EdgeUncertainty {
         command: "set_clock_uncertainty".to_owned(),
+        flag: flag.to_owned(),
     };
     let query_for = |found: &str| {
         unexpected(
@@ -3210,7 +3211,8 @@ fn clock_command_errors_point_at_the_token_at_fault() -> R<()> {
             "-min",
             0,
         ),
-        // The uncertainty between two clocks is refused by name.
+        // A latency is not stated between two clocks, and an uncertainty
+        // between them names both and takes no edge.
         (
             "set_clock_latency -from clk 5",
             flag("set_clock_latency", "-from"),
@@ -3218,15 +3220,55 @@ fn clock_command_errors_point_at_the_token_at_fault() -> R<()> {
             0,
         ),
         (
-            "set_clock_uncertainty -from clk -to clk 5",
-            interclock(),
+            "set_clock_uncertainty -from clk 5",
+            unexpected("-to with -from", "'-from'"),
             "-from",
             0,
         ),
         (
+            "set_clock_uncertainty -to clk 5",
+            unexpected("-from with -to", "'-to'"),
+            "-to",
+            0,
+        ),
+        (
+            "set_clock_uncertainty -from nope -to clk 5",
+            SdcErrorKind::UnknownClock {
+                name: "nope".to_owned(),
+            },
+            "nope",
+            0,
+        ),
+        (
+            "set_clock_uncertainty -from clk -to [get_clocks nope] 5",
+            SdcErrorKind::UnknownClock {
+                name: "nope".to_owned(),
+            },
+            "nope",
+            0,
+        ),
+        (
+            "set_clock_uncertainty -rise_from [get_clocks clk] 5",
+            edge("-rise_from"),
+            "-rise_from",
+            0,
+        ),
+        (
+            "set_clock_uncertainty -fall_from [get_clocks clk] 5",
+            edge("-fall_from"),
+            "-fall_from",
+            0,
+        ),
+        (
             "set_clock_uncertainty -rise_to [get_clocks clk] 5",
-            interclock(),
+            edge("-rise_to"),
             "-rise_to",
+            0,
+        ),
+        (
+            "set_clock_uncertainty -fall_to [get_clocks clk] 5",
+            edge("-fall_to"),
+            "-fall_to",
             0,
         ),
         // Two analyses of one latency conflict, and a flag twice.
@@ -3770,6 +3812,109 @@ fn set_disable_timing_names_what_it_cannot_select() -> R<()> {
             kind,
             "{command}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn clock_groups_and_uncertainty_between_clocks_are_read() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("reg_to_reg", &library)?;
+    let src = "create_clock -name a -period 100 [get_ports clk]
+create_clock -name b -period 100
+create_clock -name c -period 100
+set_clock_groups -asynchronous -name g -group [get_clocks a] -group {b c}
+set_clock_groups -physically_exclusive -group a
+set_clock_groups -logically_exclusive -name g -group [get_clocks {b b}] -group c
+set_clock_uncertainty -setup -from a -to [get_clocks {b c}] 5
+set_clock_uncertainty 2 -from [get_clocks a] -to b -hold
+set_clock_uncertainty -from b -to a 0
+";
+    let parsed = parse_sdc(src, &netlist, &library)?;
+    let group = |name: Option<&str>, groups: &[&[&str]]| ClockGroups {
+        name: name.map(str::to_owned),
+        groups: groups
+            .iter()
+            .map(|group| group.iter().map(|&clock| clock.to_owned()).collect())
+            .collect(),
+    };
+    // The second `-name g` takes the place of the first.
+    assert_eq!(
+        parsed.clock_groups,
+        [group(None, &[&["a"]]), group(Some("g"), &[&["b"], &["c"]])]
+    );
+    let margin = |from: &str, to: &str| {
+        let margin = parsed.interclock_uncertainty[&(from.to_owned(), to.to_owned())];
+        (margin.max, margin.min)
+    };
+    assert_eq!(margin("a", "b"), (Some(5.0), Some(2.0)));
+    assert_eq!(margin("a", "c"), (Some(5.0), None));
+    assert_eq!(margin("b", "a"), (Some(0.0), Some(0.0)));
+    assert_eq!(parsed.interclock_uncertainty.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn clock_groups_separate_in_both_directions() {
+    let groups = |groups: Vec<Vec<&str>>| ClockGroups {
+        name: None,
+        groups: groups
+            .iter()
+            .map(|group| group.iter().map(|&clock| clock.to_owned()).collect())
+            .collect(),
+    };
+    let one = groups(vec![vec!["a", "b"]]);
+    assert!(one.separates("a", "c") && one.separates("c", "b"));
+    assert!(!one.separates("a", "b") && !one.separates("c", "d"));
+    let two = groups(vec![vec!["a", "b"], vec!["c"]]);
+    assert!(two.separates("a", "c") && two.separates("c", "b"));
+    assert!(!two.separates("a", "b") && !two.separates("a", "d"));
+    assert!(!two.separates("d", "c"));
+}
+
+#[test]
+fn clock_group_errors_point_at_the_token_at_fault() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("reg_to_reg", &library)?;
+    let prefix = "create_clock -name clk -period 100 [get_ports clk]\n";
+    for (command, message, needle, nth) in [
+        (
+            "set_clock_groups -asynchronous -group clk -group nope",
+            "no clock \"nope\"",
+            "nope",
+            0,
+        ),
+        (
+            "set_clock_groups -asynchronous -group [get_clocks clk] -group [get_clocks clk]",
+            "clock \"clk\" is in two groups of one command",
+            "[get_clocks clk]",
+            1,
+        ),
+        ("set_clock_groups -group clk", "-asynchronous", "", 0),
+        (
+            "set_clock_groups -asynchronous -logically_exclusive -group clk",
+            "not both",
+            "-logically_exclusive",
+            0,
+        ),
+        ("set_clock_groups -asynchronous", "-group", "", 0),
+        (
+            "set_clock_groups -asynchronous -allow_paths -group clk",
+            "-allow_paths",
+            "-allow_paths",
+            0,
+        ),
+    ] {
+        let src = format!("{prefix}{command}");
+        let error = refused(&src, &netlist, &library)?;
+        assert!(
+            error.kind.to_string().contains(message),
+            "{command}: {}",
+            error.kind
+        );
+        if !needle.is_empty() {
+            assert_eq!(error.span, span_of(&src, needle, nth)?, "{command}");
+        }
     }
     Ok(())
 }
