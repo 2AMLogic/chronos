@@ -21,6 +21,7 @@
 
 pub mod compare;
 pub mod design;
+pub mod diagnostics;
 pub mod fixtures;
 pub mod opensta;
 
