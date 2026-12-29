@@ -152,6 +152,37 @@ fn total_negative_slack_sums_the_displayed_endpoints() {
 }
 
 #[test]
+fn total_negative_slack_on_a_wide_bus_survives_json_round_trip() {
+    let dir = scratch("wide_bus");
+    let files = Files {
+        liberty: fixtures::cells(),
+        verilog: write(
+            &dir,
+            "many.v",
+            "module many(a,z);
+               input [1023:0] a;
+               output [1023:0] z;
+               assign z = a;
+             endmodule",
+        ),
+        sdc: write(
+            &dir,
+            "many.sdc",
+            "create_clock -name vclk -period 100
+             set_input_delay 0 -clock vclk [all_inputs]
+             set_input_transition 20 [all_inputs]
+             set_output_delay -max 100100.1234 -clock vclk [all_outputs]
+             set_output_delay -min 0 -clock vclk [all_outputs]",
+        ),
+        spef: None,
+    };
+    let output = stdout_of(files.run("report", &[]));
+    let report = TimingReport::from_json(std::str::from_utf8(&output).unwrap()).unwrap();
+    report.validate().unwrap();
+    assert_eq!(report.total_negative_slack_ps, -102_400_126.361_6);
+}
+
+#[test]
 fn latch_borrow_and_limit_use_four_decimals() {
     let data =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../chronos-harness/tests/data/opensta/latches");

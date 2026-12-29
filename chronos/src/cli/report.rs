@@ -427,6 +427,7 @@ impl TimingReport {
     /// a report of the oracle carries, in place. The clock definitions are
     /// left as the constraints state them.
     pub fn round(&mut self) {
+        self.time_digits = DEFAULT_TIME_DIGITS;
         for endpoint in &mut self.endpoints {
             endpoint.slack_ps = rounded(endpoint.slack_ps);
             endpoint.arrival_ps = rounded(endpoint.arrival_ps);
@@ -635,10 +636,16 @@ fn sta_point(point: &sta::PathPoint) -> PathPoint {
 pub fn slack_totals(endpoints: &[Endpoint]) -> (f64, f64) {
     let mut worst = 0.0_f64;
     let mut total = 0.0_f64;
+    let mut compensation = 0.0;
     for e in endpoints {
         if e.slack_ps < 0.0 {
             worst = worst.min(e.slack_ps);
-            total += e.slack_ps;
+            // Kahan summation keeps accumulated roundoff from invalidating
+            // the printed total on designs with many violating endpoints.
+            let adjusted = e.slack_ps - compensation;
+            let next = total + adjusted;
+            compensation = (next - total) - adjusted;
+            total = next;
         }
     }
     (worst, total)
