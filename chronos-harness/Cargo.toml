@@ -13,6 +13,10 @@ publish = false
 name = "sky130_probe"
 test = true
 
+[[example]]
+name = "sky130_routed"
+test = true
+
 [dependencies]
 chronos = { path = "../chronos" }
 serde = { version = "1", features = ["derive"] }
