@@ -118,8 +118,8 @@ different limits.
   them is also the cell's `cell_leakage_power`, the value a tool uses
   when no condition holds. Ngspice takes no `.meas` on an `.op`
   analysis, so the operating point is a 1 ps transient that starts there
-  and changes nothing; its average supply current equals the operating
-  point to six digits.
+  and changes nothing, at `reltol=1e-5`; at ngspice's default tolerance
+  such a transient can drift from the operating point it starts at.
 - **Internal energy.** Each arc on an output has one `internal_power`
   group over input slew and load, from the same runs as its delay: the
   supply source's current is integrated over the whole run. Per output
@@ -589,6 +589,10 @@ combinational), conditional timing groups, current-source models and a
 capsaicin backend are outside this implementation.
 
 ## Reproduce the comparisons
+
+For a comparison with the published Liberty of three SKY130 HD cells, opt-in
+and outside CI, see [the SKY130 probe](probes/sky130/README.md). The
+comparisons below use this repository's own decks.
 
 Run the following from the workspace root.
 
