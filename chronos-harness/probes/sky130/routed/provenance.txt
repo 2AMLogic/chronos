@@ -1,0 +1,27 @@
+image: openroad/orfs@sha256:bb7f31697fb8466ab61852fc796376cc16d9df38f762ccb733218b8a5e55824b
+openroad: 26Q3-1510-g6cb3f2b704 
+sta: 3.1.0
+platform: linux/amd64
+host: Linux 7.0.0-1021-aws x86_64, Intel(R) Xeon(R) Platinum 8488C, 16 cpus
+rustc: rustc 1.101.0 (4fe83d837 2026-12-22), release profile
+commit: 18bd5635f2897d03824ef4e5933368c65c9455ab
+sha256 of the platform files:
+8e99b4e8b016db0713029ebcae6b2cc2aedd9c2c49682e2f23521dd0b1a2085e  lef/sky130_fd_sc_hd.tlef
+44180aaa0068b1fcb0789f128b090304c01ad48f511d3f7afa66c90b3e176ec5  lef/sky130_fd_sc_hd_merged.lef
+ec0e1067a35c8bf20b11e58d1e8ac53326067e4dac84a125cc1b917a3518d0d9  lib/sky130_fd_sc_hd__tt_025C_1v80.lib
+d5bd9b1077ceac9929416abca272a6d52e51cd9a575453a31d129817bb286476  rcx_patterns.rules
+6aeade350bf498177ea61506db8849a064a71848b05c18ad6a6e1fc5d62c962a  setRC.tcl
+b4b280f0d5f3d52007e2531d2abd74d7f4aa600ceb9fffdf3041c781fe82ad8c  make_tracks.tcl
+7f25277b66bcbc7d7cb9f0984d4df759f3f8d7cf59badbb07ce742a265507fcf  tapcell.tcl
+d2244586d860af05157a2555a49602a5dfff178f636a797a7c892e8d395b74a8  pdn.tcl
+a84110f70e0ff1540f4cfed6730d56b3011c6c06a6c897a4bd600522bb175dd3  fastroute.tcl
+sha256 of the inputs:
+a67a34bdf813d5d19f1151e07adfa45fb8c2d39b6c9895dbc0f4bcd372c6ae82  sky130_block_netlist.v
+ebd8f259da04d7ced7cb98b335c8df25bbde2e79e83938b579fc9eb8d97c4b94  sky130_block.sdc
+6b7869fa5ec73eacc92ff9fe908d4334c39c1e1cd105bf9ce18731f9d4dc495b  route.tcl
+0f0a82434b277199818b3c04d9710b250d3301a6885cced877856c8feb3cf1bb  netlist.tcl
+sha256 of the outputs:
+cf9de349953d9b9080354be429a1bb9301a55e413d7ceccc9d6bb0b64cab2a34  routed.v
+7e0524953dcea9516ce308f543ad1017f6df9c0436c144ada8d2dc65ac363537  routed.spef
+sha256 of routed.spef without its *DATE line:
+6697abfeb29f31c1494b30be301735045d2468ca328516f87f19482979ca0b3b  -

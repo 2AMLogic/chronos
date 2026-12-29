@@ -1,0 +1,360 @@
+# OpenSTA 3.1.0 reading the libraries of the flip-flop with both a clear and a preset and of the latches with a reset pin: sta -no_init -no_splash -exit, on the libraries the characterize example writes from flops_both.lib and latch_reset.lib at 1.2 V and 25 C, slews 8,32 ps, loads 2,8 fF, with SetupHold::DEFAULT. No warning or error line.
+
+## flops_both.lib: read_liberty, one DFFRP, report_checks -path_delay min_max, report_checks -path_delay min from RN and from P, report_power
+
+Startpoint: p (input port clocked by clk)
+Endpoint: u1 (removal check against rising-edge clock clk)
+Path Group: asynchronous
+Path Type: min
+
+    Delay      Time   Description
+-------------------------------------------------------------
+   0.0000    0.0000   clock clk (rise edge)
+   0.0000    0.0000   clock network delay (ideal)
+   0.0000    0.0000 v input external delay
+   0.0000    0.0000 v p (in)
+   0.0000    0.0000 v u1/P (DFFRP)
+             0.0000   data arrival time
+
+   0.0000    0.0000   clock clk (rise edge)
+   0.0000    0.0000   clock network delay (ideal)
+   0.0000    0.0000   clock reconvergence pessimism
+             0.0000 ^ u1/CK (DFFRP)
+  -2.2708   -2.2708   library removal time
+            -2.2708   data required time
+-------------------------------------------------------------
+            -2.2708   data required time
+            -0.0000   data arrival time
+-------------------------------------------------------------
+             2.2708   slack (MET)
+
+
+Startpoint: d (input port clocked by clk)
+Endpoint: u1 (rising edge-triggered flip-flop clocked by clk)
+Path Group: clk
+Path Type: min
+
+    Delay      Time   Description
+-------------------------------------------------------------
+   0.0000    0.0000   clock clk (rise edge)
+   0.0000    0.0000   clock network delay (ideal)
+   0.0000    0.0000 ^ input external delay
+   0.0000    0.0000 ^ d (in)
+   0.0000    0.0000 ^ u1/D (DFFRP)
+             0.0000   data arrival time
+
+   0.0000    0.0000   clock clk (rise edge)
+   0.0000    0.0000   clock network delay (ideal)
+   0.0000    0.0000   clock reconvergence pessimism
+             0.0000 ^ u1/CK (DFFRP)
+   5.3889    5.3889   library hold time
+             5.3889   data required time
+-------------------------------------------------------------
+             5.3889   data required time
+            -0.0000   data arrival time
+-------------------------------------------------------------
+            -5.3889   slack (VIOLATED)
+
+
+Startpoint: rn (input port clocked by clk)
+Endpoint: u1 (recovery check against rising-edge clock clk)
+Path Group: asynchronous
+Path Type: max
+
+    Delay      Time   Description
+-------------------------------------------------------------
+   0.0000    0.0000   clock clk (rise edge)
+   0.0000    0.0000   clock network delay (ideal)
+   0.0000    0.0000 ^ input external delay
+   0.0000    0.0000 ^ rn (in)
+   0.0000    0.0000 ^ u1/RN (DFFRP)
+             0.0000   data arrival time
+
+1000.0000 1000.0000   clock clk (rise edge)
+   0.0000 1000.0000   clock network delay (ideal)
+   0.0000 1000.0000   clock reconvergence pessimism
+          1000.0000 ^ u1/CK (DFFRP)
+ -42.7778  957.2222   library recovery time
+           957.2222   data required time
+-------------------------------------------------------------
+           957.2222   data required time
+            -0.0000   data arrival time
+-------------------------------------------------------------
+           957.2222   slack (MET)
+
+
+Startpoint: u1 (rising edge-triggered flip-flop clocked by clk)
+Endpoint: qn (output port clocked by clk)
+Path Group: clk
+Path Type: max
+
+    Delay      Time   Description
+-------------------------------------------------------------
+   0.0000    0.0000   clock clk (rise edge)
+   0.0000    0.0000   clock network delay (ideal)
+   0.0000    0.0000 ^ u1/CK (DFFRP)
+  96.1824   96.1824 ^ u1/QN (DFFRP)
+   0.0000   96.1824 ^ qn (out)
+            96.1824   data arrival time
+
+1000.0000 1000.0000   clock clk (rise edge)
+   0.0000 1000.0000   clock network delay (ideal)
+   0.0000 1000.0000   clock reconvergence pessimism
+   0.0000 1000.0000   output external delay
+          1000.0000   data required time
+-------------------------------------------------------------
+          1000.0000   data required time
+           -96.1824   data arrival time
+-------------------------------------------------------------
+           903.8175   slack (MET)
+
+
+Startpoint: rn (input port clocked by clk)
+Endpoint: u1 (removal check against rising-edge clock clk)
+Path Group: asynchronous
+Path Type: min
+
+    Delay      Time   Description
+-------------------------------------------------------------
+   0.0000    0.0000   clock clk (rise edge)
+   0.0000    0.0000   clock network delay (ideal)
+   0.0000    0.0000 ^ input external delay
+   0.0000    0.0000 ^ rn (in)
+   0.0000    0.0000 ^ u1/RN (DFFRP)
+             0.0000   data arrival time
+
+   0.0000    0.0000   clock clk (rise edge)
+   0.0000    0.0000   clock network delay (ideal)
+   0.0000    0.0000   clock reconvergence pessimism
+             0.0000 ^ u1/CK (DFFRP)
+ -42.7153  -42.7153   library removal time
+           -42.7153   data required time
+-------------------------------------------------------------
+           -42.7153   data required time
+            -0.0000   data arrival time
+-------------------------------------------------------------
+            42.7153   slack (MET)
+
+
+Startpoint: p (input port clocked by clk)
+Endpoint: u1 (removal check against rising-edge clock clk)
+Path Group: asynchronous
+Path Type: min
+
+    Delay      Time   Description
+-------------------------------------------------------------
+   0.0000    0.0000   clock clk (rise edge)
+   0.0000    0.0000   clock network delay (ideal)
+   0.0000    0.0000 v input external delay
+   0.0000    0.0000 v p (in)
+   0.0000    0.0000 v u1/P (DFFRP)
+             0.0000   data arrival time
+
+   0.0000    0.0000   clock clk (rise edge)
+   0.0000    0.0000   clock network delay (ideal)
+   0.0000    0.0000   clock reconvergence pessimism
+             0.0000 ^ u1/CK (DFFRP)
+  -2.2708   -2.2708   library removal time
+            -2.2708   data required time
+-------------------------------------------------------------
+            -2.2708   data required time
+            -0.0000   data arrival time
+-------------------------------------------------------------
+             2.2708   slack (MET)
+
+
+Group                  Internal  Switching    Leakage      Total
+                          Power      Power      Power      Power (Watts)
+----------------------------------------------------------------
+Sequential             8.75e-06   0.00e+00   5.99e-04   6.08e-04 100.0%
+Combinational          0.00e+00   0.00e+00   0.00e+00   0.00e+00   0.0%
+Clock                  0.00e+00   0.00e+00   0.00e+00   0.00e+00   0.0%
+Macro                  0.00e+00   0.00e+00   0.00e+00   0.00e+00   0.0%
+Pad                    0.00e+00   0.00e+00   0.00e+00   0.00e+00   0.0%
+----------------------------------------------------------------
+Total                  8.75e-06   0.00e+00   5.99e-04   6.08e-04 100.0%
+                           1.4%       0.0%      98.6%
+
+## latch_reset.lib: LATHR and LATLRP, the same reports
+
+Startpoint: p (input port clocked by clk)
+Endpoint: u2 (removal check against rising-edge clock clk)
+Path Group: asynchronous
+Path Type: min
+
+    Delay      Time   Description
+-------------------------------------------------------------
+   0.0000    0.0000   clock clk (rise edge)
+   0.0000    0.0000   clock network delay (ideal)
+   0.0000    0.0000 v input external delay
+   0.0000    0.0000 v p (in)
+   0.0000    0.0000 v u2/P (LATLRP)
+             0.0000   data arrival time
+
+   0.0000    0.0000   clock clk (rise edge)
+   0.0000    0.0000   clock network delay (ideal)
+   0.0000    0.0000   clock reconvergence pessimism
+             0.0000 ^ u2/E (LATLRP)
+  11.6875   11.6875   library removal time
+            11.6875   data required time
+-------------------------------------------------------------
+            11.6875   data required time
+            -0.0000   data arrival time
+-------------------------------------------------------------
+           -11.6875   slack (VIOLATED)
+
+
+Startpoint: u1 (positive level-sensitive latch clocked by clk)
+Endpoint: q1 (output port clocked by clk)
+Path Group: clk
+Path Type: min
+
+    Delay      Time   Description
+-------------------------------------------------------------
+   0.0000    0.0000   clock clk (rise edge)
+   0.0000    0.0000   clock network delay (ideal)
+   0.0000    0.0000 ^ u1/E (LATHR)
+  59.7784   59.7784 v u1/Q (LATHR)
+   0.0000   59.7784 v q1 (out)
+            59.7784   data arrival time
+
+   0.0000    0.0000   clock clk (rise edge)
+   0.0000    0.0000   clock network delay (ideal)
+   0.0000    0.0000   clock reconvergence pessimism
+   0.0000    0.0000   output external delay
+             0.0000   data required time
+-------------------------------------------------------------
+             0.0000   data required time
+           -59.7784   data arrival time
+-------------------------------------------------------------
+            59.7784   slack (MET)
+
+
+Startpoint: rn (input port clocked by clk)
+Endpoint: u1 (recovery check against falling-edge clock clk)
+Path Group: asynchronous
+Path Type: max
+
+    Delay      Time   Description
+-------------------------------------------------------------
+   0.0000    0.0000   clock clk (rise edge)
+   0.0000    0.0000   clock network delay (ideal)
+   0.0000    0.0000 ^ input external delay
+   0.0000    0.0000 ^ rn (in)
+   0.0000    0.0000 ^ u1/RN (LATHR)
+             0.0000   data arrival time
+
+ 500.0000  500.0000   clock clk (fall edge)
+   0.0000  500.0000   clock network delay (ideal)
+   0.0000  500.0000   clock reconvergence pessimism
+           500.0000 v u1/E (LATHR)
+ -32.1736  467.8264   library recovery time
+           467.8264   data required time
+-------------------------------------------------------------
+           467.8264   data required time
+            -0.0000   data arrival time
+-------------------------------------------------------------
+           467.8264   slack (MET)
+
+
+Startpoint: d (input port clocked by clk)
+Endpoint: u1 (positive level-sensitive latch clocked by clk)
+Path Group: clk
+Path Type: max
+
+    Delay      Time   Description
+-------------------------------------------------------------
+   0.0000    0.0000   clock clk (rise edge)
+   0.0000    0.0000   clock network delay (ideal)
+ 100.0000  100.0000 ^ input external delay
+   0.0000  100.0000 ^ d (in)
+   0.0000  100.0000 ^ u1/D (LATHR)
+           100.0000   data arrival time
+
+   0.0000    0.0000   clock clk (rise edge)
+   0.0000    0.0000   clock network delay (ideal)
+   0.0000    0.0000   clock reconvergence pessimism
+             0.0000 ^ u1/E (LATHR)
+ 100.0000  100.0000   time borrowed from endpoint
+           100.0000   data required time
+-------------------------------------------------------------
+           100.0000   data required time
+          -100.0000   data arrival time
+-------------------------------------------------------------
+             0.0000   slack (MET)
+
+Time Borrowing Information
+----------------------------------------------
+clk pulse width                       500.0000
+library setup time                    -16.0816
+----------------------------------------------
+max time borrow                       483.9184
+actual time borrow                    100.0000
+----------------------------------------------
+
+
+Startpoint: rn (input port clocked by clk)
+Endpoint: u2 (removal check against rising-edge clock clk)
+Path Group: asynchronous
+Path Type: min
+
+    Delay      Time   Description
+-------------------------------------------------------------
+   0.0000    0.0000   clock clk (rise edge)
+   0.0000    0.0000   clock network delay (ideal)
+   0.0000    0.0000 ^ input external delay
+   0.0000    0.0000 ^ rn (in)
+   0.0000    0.0000 ^ u2/RN (LATLRP)
+             0.0000   data arrival time
+
+   0.0000    0.0000   clock clk (rise edge)
+   0.0000    0.0000   clock network delay (ideal)
+   0.0000    0.0000   clock reconvergence pessimism
+             0.0000 ^ u2/E (LATLRP)
+ -44.2760  -44.2760   library removal time
+           -44.2760   data required time
+-------------------------------------------------------------
+           -44.2760   data required time
+            -0.0000   data arrival time
+-------------------------------------------------------------
+            44.2760   slack (MET)
+
+
+Startpoint: p (input port clocked by clk)
+Endpoint: u2 (removal check against rising-edge clock clk)
+Path Group: asynchronous
+Path Type: min
+
+    Delay      Time   Description
+-------------------------------------------------------------
+   0.0000    0.0000   clock clk (rise edge)
+   0.0000    0.0000   clock network delay (ideal)
+   0.0000    0.0000 v input external delay
+   0.0000    0.0000 v p (in)
+   0.0000    0.0000 v u2/P (LATLRP)
+             0.0000   data arrival time
+
+   0.0000    0.0000   clock clk (rise edge)
+   0.0000    0.0000   clock network delay (ideal)
+   0.0000    0.0000   clock reconvergence pessimism
+             0.0000 ^ u2/E (LATLRP)
+  11.6875   11.6875   library removal time
+            11.6875   data required time
+-------------------------------------------------------------
+            11.6875   data required time
+            -0.0000   data arrival time
+-------------------------------------------------------------
+           -11.6875   slack (VIOLATED)
+
+
+Group                  Internal  Switching    Leakage      Total
+                          Power      Power      Power      Power (Watts)
+----------------------------------------------------------------
+Sequential             0.00e+00   0.00e+00   0.00e+00   0.00e+00   0.0%
+Combinational          0.00e+00   0.00e+00   0.00e+00   0.00e+00   0.0%
+Clock                  0.00e+00   0.00e+00   0.00e+00   0.00e+00   0.0%
+Macro                  0.00e+00   0.00e+00   0.00e+00   0.00e+00   0.0%
+Pad                    0.00e+00   0.00e+00   0.00e+00   0.00e+00   0.0%
+----------------------------------------------------------------
+Total                  0.00e+00   0.00e+00   0.00e+00   0.00e+00   0.0%
+                           0.0%       0.0%       0.0%

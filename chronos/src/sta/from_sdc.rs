@@ -4,8 +4,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use crate::liberty::Direction;
-use crate::netlist::NetId;
+use crate::netlist::{NetId, Terminal};
 use crate::sdc::{self, Constraints, Delay, MinMax, PortConstraints, RiseFall};
+
+mod generated;
 
 use super::{
     Analysis, Clock, ClockLatency, ClockPropagation, InputConstraint, InputReference, Latency,
@@ -36,15 +38,6 @@ pub enum SdcConversionError {
         min: String,
         max: String,
     },
-    /// An input delay names a launch clock whose period differs from that of
-    /// a clock a path from the port can be captured by: the analysis chooses
-    /// the capture cycle from the launch phase, which only clocks of one
-    /// period share.
-    IncompatibleClocks {
-        port: String,
-        launch: String,
-        capture: String,
-    },
     /// Only an output-delay constraint can carry an external pin load.
     PinLoadWithoutOutputDelay { net: String },
     /// Clock names must be distinct in the analysis clock map.
@@ -55,27 +48,89 @@ pub enum SdcConversionError {
     SharedClockSource { clock: String, port: String },
     /// A clock uncertainty on a port that sources no clock.
     PortWithoutClock { port: String },
+    /// No clock reaches the `-source` of a generated clock, or the clock of
+    /// its `-master_clock` does not.
+    MissingMaster { clock: String },
+    /// Several clocks reach the `-source` of a generated clock that names no
+    /// `-master_clock`.
+    AmbiguousMaster { clock: String, masters: Vec<String> },
+    /// Generated clocks that derive from each other.
+    GeneratedClockLoop { clocks: Vec<String> },
+    /// The port or pin of a generated clock sources another clock already.
+    SharedGeneratedSource { clock: String, pin: String },
+    /// A generated clock names a terminal absent from the linked netlist.
+    InvalidGeneratedTerminal {
+        clock: String,
+        role: &'static str,
+        terminal: Terminal,
+    },
+    /// The netlist has no timing graph to find a master clock in.
+    ClockGraph { reason: String },
 }
 
 impl fmt::Display for SdcConversionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingBound { port, quantity, bound } =>
-                write!(f, "{port:?} needs a -{bound} value for {quantity}"),
-            Self::DifferentTransitions { port, quantity } =>
-                write!(f, "{port:?} has different -min and -max values for {quantity}"),
+            Self::MissingBound {
+                port,
+                quantity,
+                bound,
+            } => write!(f, "{port:?} needs a -{bound} value for {quantity}"),
+            Self::DifferentTransitions { port, quantity } => write!(
+                f,
+                "{port:?} has different -min and -max values for {quantity}"
+            ),
             Self::MissingClock { port, command } => write!(f, "{command} on {port:?} needs -clock"),
-            Self::UnknownClock { port, clock } => write!(f, "delay on {port:?} names undefined clock {clock:?}"),
-            Self::DifferentOutputClocks { port, min, max } =>
-                write!(f, "output {port:?} uses clock {min:?} for -min and {max:?} for -max"),
-            Self::IncompatibleClocks { port, launch, capture } =>
-                write!(f, "input {port:?} uses clock {launch:?} with a different period from capture clock {capture:?}"),
-            Self::PinLoadWithoutOutputDelay { net } =>
-                write!(f, "set_load -pin_load on {net:?} requires an output delay on that port"),
+            Self::UnknownClock { port, clock } => {
+                write!(f, "delay on {port:?} names undefined clock {clock:?}")
+            }
+            Self::DifferentOutputClocks { port, min, max } => write!(
+                f,
+                "output {port:?} uses clock {min:?} for -min and {max:?} for -max"
+            ),
+            Self::PinLoadWithoutOutputDelay { net } => write!(
+                f,
+                "set_load -pin_load on {net:?} requires an output delay on that port"
+            ),
             Self::DuplicateClock { clock } => write!(f, "clock {clock:?} is defined twice"),
-            Self::InvalidClockSource { clock, port } => write!(f, "clock {clock:?} needs an input port as its source, got {port:?}"),
-            Self::SharedClockSource { clock, port } => write!(f, "the source {port:?} of clock {clock:?} is already in use"),
-            Self::PortWithoutClock { port } => write!(f, "the clock uncertainty on {port:?} needs a clock defined on the port"),
+            Self::InvalidClockSource { clock, port } => write!(
+                f,
+                "clock {clock:?} needs an input port as its source, got {port:?}"
+            ),
+            Self::SharedClockSource { clock, port } => write!(
+                f,
+                "the source {port:?} of clock {clock:?} is already in use"
+            ),
+            Self::MissingMaster { clock } => write!(
+                f,
+                "no master clock reaches the -source of generated clock {clock:?}"
+            ),
+            Self::AmbiguousMaster { clock, masters } => write!(
+                f,
+                "generated clock {clock:?} needs -master_clock: {masters:?} reach its -source"
+            ),
+            Self::GeneratedClockLoop { clocks } => {
+                write!(f, "generated clocks {clocks:?} form a loop")
+            }
+            Self::SharedGeneratedSource { clock, pin } => write!(
+                f,
+                "the pin {pin:?} of generated clock {clock:?} is already in use"
+            ),
+            Self::InvalidGeneratedTerminal {
+                clock,
+                role,
+                terminal,
+            } => write!(
+                f,
+                "generated clock {clock:?} has invalid {role} terminal {terminal:?}"
+            ),
+            Self::ClockGraph { reason } => {
+                write!(f, "no timing graph to find a master clock in: {reason}")
+            }
+            Self::PortWithoutClock { port } => write!(
+                f,
+                "the clock uncertainty on {port:?} needs a clock defined on the port"
+            ),
         }
     }
 }
@@ -92,25 +147,35 @@ impl std::error::Error for SdcConversionError {}
 ///
 /// Returns a [`SdcConversionError`] for partial bounds, unequal min/max
 /// slew on one edge and pin loads outside a timed output. Timing exceptions
-/// are carried over in command order for the analysis to apply.
+/// are carried over in command order for the analysis to apply, and so is
+/// what `set_timing_derate` states, as the factors themselves.
 /// I/O delays count from the rising edge of their clock, wherever the
 /// waveform puts it. Outputs need one clock for both bounds. Each input
-/// delay keeps its own reference clock. Its period must match that of every
-/// potential capture clock (physical clocks and clocks referenced by output
-/// delays); their waveforms may differ. This check is conservative across
-/// independent logic cones.
+/// delay keeps its own reference clock, whatever its period: the analysis
+/// pairs the edges of two clocks over their common period.
 impl TryFrom<&Constraints<'_>> for TimingConstraints {
     type Error = SdcConversionError;
 
     fn try_from(sdc: &Constraints<'_>) -> Result<Self, Self::Error> {
         let mut timing = Self {
+            clock_groups: sdc.clock_groups.clone(),
+            interclock_uncertainty: sdc.interclock_uncertainty.clone(),
             exceptions: sdc.exceptions.clone(),
+            derate: sdc.derate,
+            disabled: sdc.disabled.clone(),
+            case_values: sdc.case_values.clone(),
             ..Self::default()
         };
 
-        let nets = &sdc.netlist().nets;
+        let netlist = sdc.netlist();
+        let nets = &netlist.nets;
         let mut sources = HashSet::new();
+        let mut generated = Vec::new();
         for clock in &sdc.clocks {
+            if clock.generated.is_some() {
+                generated.push(clock);
+                continue;
+            }
             let converted = convert_clock(clock, sdc, &mut sources)?;
             if timing
                 .clocks
@@ -123,10 +188,23 @@ impl TryFrom<&Constraints<'_>> for TimingConstraints {
             }
         }
 
+        if !generated.is_empty() {
+            generated::convert(sdc, &generated, &mut timing.clocks)?;
+        }
+        let generated_inputs: HashSet<_> = generated
+            .into_iter()
+            .filter_map(|clock| {
+                let Terminal::Port(id) = clock.generated.as_ref()?.target else {
+                    return None;
+                };
+                matches!(nets[id.0].port, Some(Direction::Input | Direction::Inout)).then_some(id)
+            })
+            .collect();
+
         for (i, bit) in nets.iter().enumerate() {
             let id = NetId(i);
             let loads = sdc.loads(id).unwrap_or_default();
-            if let Some(wire) = loads.wire {
+            if let Some(wire) = loads.wire.filter(|_| netlist.wire_head(id) == Some(id)) {
                 timing.wire_caps.insert(bit.name.clone(), wire);
             }
             match sdc.port(id).map(|p| &p.output_delay) {
@@ -143,29 +221,18 @@ impl TryFrom<&Constraints<'_>> for TimingConstraints {
             }
         }
 
-        let output_clocks: HashSet<_> = timing.outputs.values().map(|o| o.clock.as_str()).collect();
-        let capture_clocks: Vec<_> = sdc
-            .clocks
-            .iter()
-            .filter(|c| !c.sources.is_empty() || output_clocks.contains(c.name.as_str()))
-            .collect();
         let has_bounds = timing.has_delay_bounds();
         for (i, bit) in nets.iter().enumerate() {
             let id = NetId(i);
             let Some(port) = sdc.port(id) else { continue };
-            if port.clock_uncertainty != MinMax::default() && !sources.contains(&id) {
+            let clock_source = sources.contains(&id);
+            if port.clock_uncertainty != MinMax::default() && !clock_source {
                 return Err(SdcConversionError::PortWithoutClock {
                     port: bit.name.clone(),
                 });
             }
-            if let Some(input) = input(
-                sdc,
-                &bit.name,
-                port,
-                sources.contains(&id),
-                has_bounds,
-                &capture_clocks,
-            )? {
+            let needs_clock_transition = clock_source || generated_inputs.contains(&id);
+            if let Some(input) = input(sdc, &bit.name, port, needs_clock_transition, has_bounds)? {
                 timing.inputs.insert(bit.name.clone(), input);
             }
         }
@@ -209,6 +276,7 @@ fn convert_clock(
         }
     }
     Ok(Clock {
+        generated: None,
         period: clock.period,
         waveform: clock.waveform.to_vec(),
         propagation: if clock.propagated {
@@ -221,6 +289,7 @@ fn convert_clock(
             source: latency(clock.latency.source),
             network: latency(clock.latency.network),
         },
+        transition: latency(clock.transition),
         uncertainty: uncertainty(clock.uncertainty),
         port_uncertainty,
     })
@@ -314,7 +383,6 @@ fn input(
     port: &PortConstraints,
     clock_source: bool,
     has_bounds: bool,
-    captures: &[&sdc::Clock],
 ) -> Result<Option<InputConstraint>, SdcConversionError> {
     let delays = &port.input_delay;
     let no_delay = delays.min.is_none() && delays.max.is_none();
@@ -327,16 +395,10 @@ fn input(
         (0.0, 0.0, InputReference::PathDelayOnly)
     } else {
         let (min, max) = bounds(delays, name, "set_input_delay")?;
-        let launch_clock = |delay| {
-            let launch = delay_clock(sdc, delay, name, "set_input_delay")?;
-            if let Some(capture) = captures.iter().find(|c| c.period != launch.period) {
-                return Err(SdcConversionError::IncompatibleClocks {
-                    port: name.to_owned(),
-                    launch: launch.name.clone(),
-                    capture: capture.name.clone(),
-                });
-            }
-            Ok(launch.name.clone())
+        let launch_clock = |delay| -> Result<String, SdcConversionError> {
+            Ok(delay_clock(sdc, delay, name, "set_input_delay")?
+                .name
+                .clone())
         };
         (
             min.value,

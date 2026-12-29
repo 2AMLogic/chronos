@@ -13,12 +13,12 @@ use std::fmt::Write as _;
 use std::io::{self, Read};
 use std::process::ExitCode;
 
-use chronos::graph::{build, EdgeKind, TimingGraph, VertexId};
+use chronos::graph::{EdgeKind, TimingGraph, VertexId};
 use chronos::liberty::{parse as parse_library, Direction, Library, TimingSense};
 use chronos::netlist::{link, parse as parse_verilog, Design, Module, Netlist, Terminal};
 use chronos::sta::{
-    analyze, analyze_with_spef, Adjustment, Analysis, Path, PathPoint, TimingConstraints,
-    TimingResult, Transition,
+    analyze_and_build_graph, Adjustment, Analysis, AnalysisOptions, ClockLimits, LimitKind,
+    LimitStatus, Path, PathPoint, StaError, TimingConstraints, TimingResult, Transition,
 };
 use chronos::{sdc, spef};
 
@@ -236,6 +236,7 @@ struct EnrichedStage {
     net_name: Option<String>,
     wire_delay_ps: f64,
     cell_delay_ps: f64,
+    derate: Option<f64>,
     /// Ideal clock network latency: neither a wire nor a cell delays it.
     clock_latency_ps: f64,
     slew_ps: f64,
@@ -341,6 +342,7 @@ fn enrich_points(
             net_name,
             wire_delay_ps,
             cell_delay_ps,
+            derate: pt.derate,
             clock_latency_ps: pt.clock_latency,
             slew_ps: pt.slew,
             cap_ff: pt.cap,
@@ -378,8 +380,6 @@ pub fn run_sta_json(stdin_text: &str) -> Result<String, String> {
     let module = select_top_module(&design)?;
     let netlist = link(module, &library).map_err(|e| format!("[link] {e}"))?;
 
-    let graph = build(&netlist).map_err(|e| format!("[graph] {e}"))?;
-
     let sdc_parsed = sdc::parse(&req.sdc, &netlist, &library).map_err(|e| format!("[sdc] {e}"))?;
     let mut constraints =
         TimingConstraints::try_from(&sdc_parsed).map_err(|e| format!("[sdc] {e}"))?;
@@ -402,12 +402,16 @@ pub fn run_sta_json(stdin_text: &str) -> Result<String, String> {
         Some(spef::parse(&req.spef).map_err(|e| format!("[spef] {e}"))?)
     };
 
-    let timing: TimingResult = match &parsed_spef {
-        Some(s) => {
-            analyze_with_spef(&netlist, &constraints, s).map_err(|e| format!("[sta] {e}"))?
-        }
-        None => analyze(&netlist, &constraints).map_err(|e| format!("[sta] {e}"))?,
-    };
+    let (timing, graph) = analyze_and_build_graph(
+        &netlist,
+        &constraints,
+        parsed_spef.as_ref(),
+        &AnalysisOptions::default(),
+    )
+    .map_err(|e| match e {
+        StaError::Graph(error) => format!("[graph] {error}"),
+        _ => format!("[sta] {e}"),
+    })?;
 
     Ok(format_response(
         &library,
@@ -488,10 +492,15 @@ fn format_response(
 
     let wns_ps = wns_setup.min(wns_hold);
     let tns_ps = tns_setup + tns_hold;
-    let status = if paths.is_empty() {
-        "UNCONSTRAINED"
-    } else if wns_ps < 0.0 {
+    // Pulse width and period limits count with or without a timed path. A
+    // known violation comes before a limit that was not checked.
+    let limits = timing.clock_limits.status();
+    let status = if wns_ps < 0.0 || limits == LimitStatus::Violated {
         "VIOLATED"
+    } else if limits == LimitStatus::Unchecked {
+        "UNCHECKED"
+    } else if paths.is_empty() && limits == LimitStatus::NoLimits {
+        "UNCONSTRAINED"
     } else {
         "MET"
     };
@@ -649,6 +658,7 @@ fn format_response(
             .is_some_and(|(_, c)| c.propagation == chronos::sta::ClockPropagation::Propagated),
     );
     j.field_f64("wns_ps", wns_ps);
+    write_clock_limits(&mut j, &timing.clock_limits);
     j.field_f64("tns_ps", tns_ps);
     j.field_f64("wns_setup_ps", wns_setup);
     j.field_f64("tns_setup_ps", tns_setup);
@@ -770,6 +780,9 @@ fn format_response(
                 Adjustment::Removal(_) => ("removal", "library removal time"),
                 Adjustment::SetupUncertainty(_) => ("clock_uncertainty", "clock uncertainty"),
                 Adjustment::HoldUncertainty(_) => ("clock_uncertainty", "clock uncertainty"),
+                Adjustment::SetupReconvergence(_) | Adjustment::HoldReconvergence(_) => {
+                    ("clock_reconvergence", "clock reconvergence pessimism")
+                }
             };
             j.begin_obj();
             j.field_str("kind", kind);
@@ -927,6 +940,10 @@ fn write_stage(j: &mut JsonWriter, s: &EnrichedStage) {
     j.field_opt_str("net_name", s.net_name.as_deref());
     j.field_f64("wire_delay_ps", s.wire_delay_ps);
     j.field_f64("cell_delay_ps", s.cell_delay_ps);
+    if let Some(factor) = s.derate {
+        j.key("derate");
+        j.val_exact_f64(factor);
+    }
     j.field_f64("clock_latency_ps", s.clock_latency_ps);
     j.field_f64("slew_ps", s.slew_ps);
     j.field_opt_f64("cap_ff", s.cap_ff);
@@ -934,6 +951,53 @@ fn write_stage(j: &mut JsonWriter, s: &EnrichedStage) {
     j.field_f64("arrival_ps", s.arrival_ps);
     j.field_opt_f64("required_ps", s.required_ps);
     j.field_opt_f64("slack_ps", s.slack_ps);
+    j.end_obj();
+}
+
+/// The `clock_limits` object of the summary: whether the design has pulse
+/// width or period limits and how they came out, each check, and each limit
+/// that was not checked.
+fn write_clock_limits(j: &mut JsonWriter, limits: &ClockLimits) {
+    let kind = |kind| match kind {
+        LimitKind::HighPulse => "high_pulse",
+        LimitKind::LowPulse => "low_pulse",
+        LimitKind::Period => "period",
+    };
+    j.key("clock_limits");
+    j.begin_obj();
+    j.field_str(
+        "status",
+        match limits.status() {
+            LimitStatus::NoLimits => "no_limits",
+            LimitStatus::Violated => "violated",
+            LimitStatus::Unchecked => "unchecked",
+            LimitStatus::Met => "met",
+        },
+    );
+    j.key("checks");
+    j.begin_arr();
+    for check in &limits.checks {
+        j.begin_obj();
+        j.field_str("pin", &check.pin);
+        j.field_str("clock", &check.clock);
+        j.field_str("kind", kind(check.kind));
+        j.field_f64("required_ps", check.required);
+        j.field_f64("actual_ps", check.actual);
+        j.field_f64("slack_ps", check.slack);
+        j.end_obj();
+    }
+    j.end_arr();
+    j.key("unchecked");
+    j.begin_arr();
+    for limit in &limits.unchecked {
+        j.begin_obj();
+        j.field_str("pin", &limit.pin);
+        j.field_opt_str("clock", limit.clock.as_deref());
+        j.field_str("kind", kind(limit.kind));
+        j.field_str("reason", &limit.reason.to_string());
+        j.end_obj();
+    }
+    j.end_arr();
     j.end_obj();
 }
 
@@ -1028,14 +1092,22 @@ impl JsonWriter {
     }
 
     fn val_f64(&mut self, v: f64) {
+        let scaled = v * 1e6;
+        let rounded = if scaled.is_finite() {
+            scaled.round() / 1e6
+        } else {
+            v
+        };
+        self.val_exact_f64(if rounded == 0.0 { 0.0 } else { rounded });
+    }
+
+    fn val_exact_f64(&mut self, v: f64) {
         if !v.is_finite() {
             self.val_null();
             return;
         }
         self.pre_value();
-        let rounded = (v * 1e6).round() / 1e6;
-        let clean = if rounded == 0.0 { 0.0 } else { rounded };
-        let _ = write!(self.buf, "{clean}");
+        let _ = write!(self.buf, "{v}");
     }
 
     fn field_str(&mut self, k: &str, v: &str) {
@@ -1140,6 +1212,44 @@ mod tests {
     }
 
     #[test]
+    fn the_workbench_reports_the_paths_and_edges_of_the_cut_feedback_loop() {
+        let req = build_payload(
+            None,
+            include_str!("../../chronos-harness/tests/data/opensta/disable_timing/feedback.v"),
+            include_str!(
+                "../../chronos-harness/tests/data/opensta/disable_timing/feedback.cut.sdc"
+            ),
+            "",
+        );
+        let report: serde_json::Value = serde_json::from_str(&run_sta_json(&req).unwrap()).unwrap();
+        let paths = report["paths"].as_array().unwrap();
+        assert_eq!(paths.len(), 2);
+        for analysis in ["min", "max"] {
+            assert!(paths.iter().any(|p| p["analysis"] == analysis
+                && p["startpoint"] == "b"
+                && p["endpoint"] == "y"));
+        }
+        let graph = &report["graph"];
+        let id = |name| {
+            &graph["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|node| node["label"] == name)
+                .unwrap()["id"]
+        };
+        let has_arc = |from, to| {
+            graph["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["from"] == *id(from) && e["to"] == *id(to))
+        };
+        assert!(!has_arc("u2/A", "u2/ZN"));
+        assert!(has_arc("u2/B", "u2/ZN"));
+    }
+
+    #[test]
     fn preset_inv_chain_emits_valid_json_and_matches_golden_wns() {
         let req = build_payload(
             None,
@@ -1167,6 +1277,49 @@ mod tests {
     }
 
     #[test]
+    fn an_unchecked_or_broken_limit_shows_in_the_status() {
+        // `A` of the first cell, `INV`.
+        let library = LIBERTY.replacen("pin ( A ) {", "pin ( A ) { min_period : 100;", 1);
+        assert_ne!(library, LIBERTY);
+        let status = |sdc: &str| {
+            let request = build_payload(
+                Some(230.0),
+                include_str!("../../fixtures/inv_chain/inv_chain.v"),
+                sdc,
+                "",
+            )
+            .replace(LIBERTY, &library);
+            let report: serde_json::Value =
+                serde_json::from_str(&run_sta_json(&request).unwrap()).unwrap();
+            report["status"].as_str().unwrap().to_owned()
+        };
+        // The clock of the fixture is virtual: it reaches no pin.
+        assert_eq!(
+            status(include_str!("../../fixtures/inv_chain/inv_chain.sdc")),
+            "UNCHECKED"
+        );
+        // Limits alone, with no timed path: checked, then broken.
+        let limits_only = |period: u32| {
+            let request = build_payload(
+                None,
+                "module top (clk);\n  input clk;\n  wire w;\n  \
+                 INV i (.A(clk), .ZN(w));\nendmodule\n",
+                &format!(
+                    "create_clock -name clk -period {period} [get_ports clk]\nset_input_transition 5 [get_ports clk]\n"
+                ),
+                "",
+            )
+            .replace(LIBERTY, &library);
+            let report: serde_json::Value =
+                serde_json::from_str(&run_sta_json(&request).unwrap()).unwrap();
+            assert!(report["paths"].as_array().unwrap().is_empty());
+            report["status"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(limits_only(230), "MET");
+        assert_eq!(limits_only(90), "VIOLATED");
+    }
+
+    #[test]
     fn io_path_json_separates_latency_from_the_clock_edge_and_port_delay() {
         let request = build_payload(
             None,
@@ -1189,6 +1342,57 @@ mod tests {
         assert_eq!(launch["input_delay_ps"].as_f64(), Some(50.0));
         assert_eq!(capture["edge_ps"].as_f64(), Some(100.0));
         assert_eq!(capture["latency_ps"].as_f64(), Some(9.0));
+    }
+
+    #[test]
+    fn path_stages_report_the_factor_that_scaled_each_increment() {
+        let sdc = format!(
+            "{}\nset_timing_derate -early -clock -cell_delay 0.90000001",
+            include_str!("../../fixtures/reg_to_reg/derates/late_cell.sdc")
+        );
+        let request = build_payload(
+            None,
+            include_str!("../../fixtures/reg_to_reg/reg_to_reg.v"),
+            &sdc,
+            "",
+        );
+        let report: serde_json::Value =
+            serde_json::from_str(&run_sta_json(&request).unwrap()).unwrap();
+        let setup = report["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["analysis"] == "max" && p["endpoint"] == "ff2/D")
+            .unwrap();
+        for (trace, pin, factor, delay) in [
+            ("stages", "ff1/Q", 1.1, 32.2025),
+            ("capture_stages", "ckbuf2/Z", 0.90000001, 23.67),
+        ] {
+            let stages = setup[trace].as_array().unwrap();
+            let stage = stages.iter().find(|s| s["pin"] == pin).unwrap();
+            assert_eq!(stage["derate"].as_f64(), Some(factor));
+            assert!((stage["cell_delay_ps"].as_f64().unwrap() - delay).abs() < 1e-9);
+            assert!(stages[0].get("derate").is_none());
+        }
+    }
+
+    #[test]
+    fn large_finite_derates_produce_valid_json_until_timing_overflows() {
+        let report = |factor| {
+            let sdc = format!(
+                "{}\nset_timing_derate -late -data -cell_delay {factor}",
+                include_str!("../../fixtures/reg_to_reg/reg_to_reg.sdc")
+            );
+            run_sta_json(&build_payload(
+                None,
+                include_str!("../../fixtures/reg_to_reg/reg_to_reg.v"),
+                &sdc,
+                "",
+            ))
+        };
+        let valid: serde_json::Value = serde_json::from_str(&report("1e303").unwrap()).unwrap();
+        assert!(valid["summary"]["worst_setup_slack_ps"].as_f64().unwrap() < -1e303);
+        assert!(report("1e308").unwrap_err().contains("scaled delay"));
     }
 
     #[test]

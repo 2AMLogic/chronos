@@ -1,7 +1,12 @@
 //! The effective capacitance a driver sees behind a resistive net: the load
 //! the delay and the transition tables of the driver are read at under
-//! [`WireModel::EffectiveCapacitance`](super::WireModel::EffectiveCapacitance)
-//! and [`WireModel::EffectiveCapacitanceRamp`](super::WireModel::EffectiveCapacitanceRamp).
+//! [`WireModel::EffectiveCapacitance`](super::WireModel::EffectiveCapacitance),
+//! [`WireModel::EffectiveCapacitanceRamp`](super::WireModel::EffectiveCapacitanceRamp)
+//! and
+//! [`WireModel::EffectiveCapacitanceRampWire`](super::WireModel::EffectiveCapacitanceRampWire).
+//! The last two share the fit: the ramp it gives the source, and the loads it
+//! reads the tables at, are the same under both, and only the wire behind the
+//! driver differs.
 //!
 //! # Model
 //!
@@ -41,7 +46,7 @@
 //!
 //! ## The step source
 //!
-//! Under [`WireModel::EffectiveCapacitance`] the source is a step. Let
+//! Under [`WireModel::EffectiveCapacitance`](super::WireModel::EffectiveCapacitance) the source is a step. Let
 //! `v(t)` be the response at the root of `Rd` and the pi to a unit step.
 //! Into a pi of `C1` at the root, `R` and `C2` at its far end it is
 //!
@@ -60,7 +65,7 @@
 //!
 //! ## The fitted ramp
 //!
-//! Under [`WireModel::EffectiveCapacitanceRamp`] the source is a **ramp**, as
+//! Under [`WireModel::EffectiveCapacitanceRamp`](super::WireModel::EffectiveCapacitanceRamp) the source is a **ramp**, as
 //! Dartu et al. model the driver: it starts at `t0`, rises linearly for `Tr`
 //! and then holds its full swing, all behind the same `Rd`. Its two times
 //! are fitted to the tables of the arc, read at the effective loads for the
@@ -82,6 +87,26 @@
 //! at the tabulated delay and takes the tabulated transition. An arc with no
 //! transition table, which an ideal clock may traverse, gives a step, and
 //! then the loads are those of the step model.
+//!
+//! ## The edge at the root of the wire
+//!
+//! `Tr` is the ramp of the source *behind* `Rd`, not the waveform at the
+//! pin of the driver: the driver's resistance and the near capacitance of the
+//! pi smooth it, and the 20–80 % transition at the root is longer than
+//! `0.6 Tr`. Under [`WireModel::EffectiveCapacitanceRampWire`](super::WireModel::EffectiveCapacitanceRampWire) the wire is
+//! driven by the slew the model states at the driver, the transition table at
+//! `Cs`, which `through` turns into a linear edge of the full swing as under
+//! [`WireModel::TwoMomentRamp`](super::WireModel::TwoMomentRamp). That is
+//! the transition ngspice measures at the root of the real tree within 0.6 %
+//! (`ngspice_measures_the_fitted_sources_at_the_roots_of_their_trees` in
+//! `chronos-harness/tests/spef_sta.rs`), it is the slew the report states at
+//! the driver and the next cell reads, and a wire without resistance then
+//! hands it on unchanged, as a lump does. Driven by `Tr` instead, a receiver
+//! at the end of such a wire would switch faster than its own driver pin.
+//! Where the fit gives a step the wire is driven the same way, by the
+//! transition the table states at the loads of the step; an arc without a
+//! transition table gives no slew, and only an ideal clock, which ignores
+//! its wires, traverses one.
 //!
 //! # Iteration
 //!
@@ -114,9 +139,13 @@
 //!
 //! # Failure policy
 //!
-//! Where the model gives no load the net is timed at its **total
-//! capacitance**, as under [`WireModel::Elmore`](super::WireModel::Elmore):
-//! the STA caller takes the fallback for every [`SolveError`] of the fitted
+//! When the model gives no effective load, STA uses the **total capacitance**
+//! it computed from the wire and pin loads. That load gives the driver
+//! slew, which passes unchanged through the Elmore wire under
+//! [`WireModel::EffectiveCapacitance`](super::WireModel::EffectiveCapacitance) and
+//! [`WireModel::EffectiveCapacitanceRamp`](super::WireModel::EffectiveCapacitanceRamp), and drives the two-moment ramp
+//! wire under [`WireModel::EffectiveCapacitanceRampWire`](super::WireModel::EffectiveCapacitanceRampWire). STA uses the
+//! total load for a lumped net, for every [`SolveError`] of the fitted
 //! solve, and for the step source when `Rd` is not a positive finite number,
 //! a delay table that does not rise with its load or has no load axis; when
 //! a crossing or slope is not finite, or the load-dependent change is too
@@ -185,20 +214,6 @@ pub(super) struct Fit {
     pub loads: Loads,
 }
 
-impl Fit {
-    /// The net as one lump, which nothing shields: both tables at its total.
-    fn lumped(total_ff: f64) -> Self {
-        Self {
-            source: Source {
-                start_ps: 0.0,
-                ramp_ps: 0.0,
-                rd_kohm: 0.0,
-            },
-            loads: Loads::lumped(total_ff),
-        }
-    }
-}
-
 /// Why the fitted source gives no load. The STA caller times the net at its
 /// total capacitance, as the failure policy of the module states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,17 +245,17 @@ pub(super) struct Tables<'a> {
 /// The loads a driver with the net `pi` behind it is read at behind a step
 /// source, between the thresholds `levels` of the library as fractions of
 /// the completed swing: the effective capacitances, with `resistance` the
-/// calibrated driver resistance in kΩ at a load in fF, or the total
-/// capacitance where the model fails.
-pub(super) fn loads(pi: &PiModel, levels: (f64, f64), resistance: impl Fn(f64) -> f64) -> Loads {
-    stepped(pi, levels, resistance).unwrap_or_else(|| Loads::lumped(pi.total_ff()))
-}
-
-fn stepped(pi: &PiModel, levels: (f64, f64), resistance: impl Fn(f64) -> f64) -> Option<Loads> {
-    let total = pi.total_ff();
+/// calibrated driver resistance in kΩ at a load in fF. A lumped net or a
+/// failed solve has no effective loads.
+pub(super) fn stepped(
+    pi: &PiModel,
+    levels: (f64, f64),
+    resistance: impl Fn(f64) -> f64,
+) -> Option<Loads> {
     if pi.far_ff == 0.0 || pi.ohms == 0.0 {
-        return Some(Loads::lumped(total));
+        return None;
     }
+    let total = pi.total_ff();
     let mut rd = resistance(total);
     for _ in 0..MAX_ROUNDS {
         if !(rd.is_finite() && rd > 0.0) {
@@ -265,13 +280,13 @@ fn stepped(pi: &PiModel, levels: (f64, f64), resistance: impl Fn(f64) -> f64) ->
 
 /// The fitted source and the loads behind it, between the thresholds
 /// `levels` of the library as fractions of the completed swing and with its
-/// `derate`, or the error that has the net timed at its total.
+/// `derate`. A lumped net needs no fit. A failed solve returns its error.
 pub(super) fn try_fitted(
     pi: &PiModel,
     levels: (f64, f64),
     derate: f64,
     tables: &Tables<'_>,
-) -> Result<Fit, SolveError> {
+) -> Result<Option<Fit>, SolveError> {
     try_fitted_in(pi, levels, derate, tables, &mut 0)
 }
 
@@ -282,12 +297,11 @@ fn try_fitted_in(
     derate: f64,
     tables: &Tables<'_>,
     rounds: &mut usize,
-) -> Result<Fit, SolveError> {
-    let total = pi.total_ff();
+) -> Result<Option<Fit>, SolveError> {
     if pi.far_ff == 0.0 || pi.ohms == 0.0 {
-        return Ok(Fit::lumped(total));
+        return Ok(None);
     }
-    let mut loads = Loads::lumped(total);
+    let mut loads = Loads::lumped(pi.total_ff());
     let mut confirming = false;
     for round in 1..=MAX_ROUNDS {
         *rounds = round;
@@ -298,17 +312,12 @@ fn try_fitted_in(
         // Refit at the candidate before accepting it. Even a sub-tolerance
         // change can cross a table breakpoint and change the resistance.
         if confirming && settled {
-            return Ok(Fit { source, loads });
+            return Ok(Some(Fit { source, loads }));
         }
         confirming = settled;
         loads = next;
     }
     Err(SolveError::NoConvergence)
-}
-
-/// [`try_fitted`] with the net timed at its total where the solve fails.
-pub(super) fn fitted(pi: &PiModel, levels: (f64, f64), derate: f64, tables: &Tables<'_>) -> Fit {
-    try_fitted(pi, levels, derate, tables).unwrap_or_else(|_| Fit::lumped(pi.total_ff()))
 }
 
 /// The source behind the tabulated driver resistance at `loads`: its
@@ -667,7 +676,7 @@ mod tests {
 
     /// The loads of the pi `c1`, `ohms`, `c2` behind a constant `rd` in kΩ.
     fn behind(rd: f64, c1: f64, ohms: f64, c2: f64) -> Loads {
-        loads(
+        stepped(
             &PiModel {
                 near_ff: c1,
                 ohms,
@@ -676,6 +685,7 @@ mod tests {
             LEVELS,
             |_| rd,
         )
+        .unwrap()
     }
 
     /// The step response of the same circuit from the state-space form of
@@ -756,7 +766,7 @@ mod tests {
             ohms: 1000.0,
             far_ff: 4.0,
         };
-        let loads = loads(&pi, (0.1, 0.9), |_| 0.8);
+        let loads = stepped(&pi, (0.1, 0.9), |_| 0.8).unwrap();
         let t = |level| reference(0.8, 1.0, 1000.0, 4.0, level);
         near(loads.delay_ff, 1.653_831_510_5, 1e-9, "the delay");
         near(
@@ -786,7 +796,7 @@ mod tests {
     }
 
     #[test]
-    fn a_net_without_resistance_or_far_capacitance_is_its_total() {
+    fn a_net_without_resistance_or_far_capacitance_needs_no_solve() {
         use std::cell::Cell;
         for pi in [
             PiModel {
@@ -807,11 +817,11 @@ mod tests {
         ] {
             // The tables are not read: there is nothing to iterate.
             let reads = Cell::new(0);
-            let loads = loads(&pi, LEVELS, |_| {
+            let loads = stepped(&pi, LEVELS, |_| {
                 reads.set(reads.get() + 1);
                 0.6
             });
-            assert_eq!(loads, Loads::lumped(7.5), "{pi:?}");
+            assert_eq!(loads, None, "{pi:?}");
             assert_eq!(reads.get(), 0, "{pi:?}");
 
             // So it is under the fitted source, with both tables unread.
@@ -831,7 +841,7 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(fit, Fit::lumped(7.5), "{pi:?}");
+            assert_eq!(fit, None, "{pi:?}");
             assert_eq!(reads.get(), 0, "{pi:?}");
         }
     }
@@ -845,10 +855,11 @@ mod tests {
             far_ff: 4.0,
         };
         let reads = Cell::new(0);
-        let loads = loads(&pi, LEVELS, |_| {
+        let loads = stepped(&pi, LEVELS, |_| {
             reads.set(reads.get() + 1);
             0.8
-        });
+        })
+        .unwrap();
         assert_eq!(reads.get(), 2);
         // Read at the total, 5 fF, then at the effective capacitance of the
         // response to that read, 1.6538 fF, where the same slope gives the
@@ -875,26 +886,25 @@ mod tests {
             "{low_rd_load} and {high_rd_load}"
         );
         assert_eq!(
-            loads(&pi, LEVELS, |at| if at > 3.0 { 0.2 } else { 2.0 }),
-            Loads::lumped(5.0),
+            stepped(&pi, LEVELS, |at| if at > 3.0 { 0.2 } else { 2.0 }),
+            None,
             "the iteration does not converge and the net is timed at its total"
         );
         // A kink that does hold a fixed point is followed: below 3 fF the
         // driver resistance is 0.8 kΩ, which sees 1.6538 fF, below 3 fF.
-        let loads = loads(&pi, LEVELS, |at| if at > 3.0 { 0.2 } else { 0.8 });
+        let loads = stepped(&pi, LEVELS, |at| if at > 3.0 { 0.2 } else { 0.8 }).unwrap();
         assert_eq!(loads, behind(0.8, 1.0, 1000.0, 4.0));
     }
 
     #[test]
-    fn a_driver_without_a_sensible_resistance_is_timed_at_the_total() {
+    fn a_driver_without_a_sensible_resistance_has_no_effective_loads() {
         let pi = PiModel {
             near_ff: 1.0,
             ohms: 1000.0,
             far_ff: 4.0,
         };
         for rd in [0.0, -0.6, f64::NAN, f64::INFINITY, 1e200] {
-            let loads = loads(&pi, LEVELS, |_| rd);
-            assert_eq!(loads, Loads::lumped(5.0), "Rd = {rd}");
+            assert_eq!(stepped(&pi, LEVELS, |_| rd), None, "Rd = {rd}");
         }
     }
 
@@ -943,7 +953,9 @@ mod tests {
             resistance: &slope,
         };
         let mut rounds = 0;
-        let fit = try_fitted_in(&pi, LEVELS, 1.0, &tables, &mut rounds).unwrap();
+        let fit = try_fitted_in(&pi, LEVELS, 1.0, &tables, &mut rounds)
+            .unwrap()
+            .unwrap();
         // Well within the budget of MAX_ROUNDS.
         assert_eq!(rounds, 9, "the rounds of the solve");
         near(fit.source.rd_kohm, 0.6 / LN_2, 1e-12, "the resistance");
@@ -989,12 +1001,12 @@ mod tests {
             "the transition load",
         );
         // And it is a fixed point of a fresh solve.
-        let fresh = try_fitted(&pi, LEVELS, 1.0, &tables).unwrap();
+        let fresh = try_fitted(&pi, LEVELS, 1.0, &tables).unwrap().unwrap();
         assert_eq!(fresh, fit, "the solve is deterministic");
 
         // Not what a step sees: the step source loads the delay with 1.3341
         // fF and the transition with 9.2709 fF.
-        let step = loads(&pi, LEVELS, |_: f64| 0.6 / LN_2);
+        let step = stepped(&pi, LEVELS, |_: f64| 0.6 / LN_2).unwrap();
         near(step.delay_ff, 1.3341, 1e-4, "the step's delay load");
         assert!(fit.loads.delay_ff > 4.0 * step.delay_ff);
         assert_ne!(fit.loads.slew_ff, step.slew_ff);
@@ -1017,7 +1029,7 @@ mod tests {
             resistance: &resistance,
         };
         let levels = (0.1, 0.7);
-        let fit = try_fitted(&pi, levels, 0.8, &tables).unwrap();
+        let fit = try_fitted(&pi, levels, 0.8, &tables).unwrap().unwrap();
         let into_slew = into_lump(fit.source, fit.loads.slew_ff);
         near(
             into_slew.transition(levels).unwrap(),
@@ -1025,7 +1037,7 @@ mod tests {
             1e-9,
             "the transition",
         );
-        let plain = try_fitted(&pi, LEVELS, 1.0, &tables).unwrap();
+        let plain = try_fitted(&pi, LEVELS, 1.0, &tables).unwrap().unwrap();
         assert!(fit.source.ramp_ps < plain.source.ramp_ps, "a shorter ramp");
         assert_ne!(fit.loads, plain.loads);
     }
@@ -1046,9 +1058,9 @@ mod tests {
             transition: Some(&transition),
             resistance: &resistance,
         };
-        let fit = try_fitted(&pi, LEVELS, 1.0, &tables).unwrap();
+        let fit = try_fitted(&pi, LEVELS, 1.0, &tables).unwrap().unwrap();
         assert_eq!(fit.source.ramp_ps, 0.0);
-        let step = loads(&pi, LEVELS, |_: f64| 0.6 / LN_2);
+        let step = stepped(&pi, LEVELS, |_: f64| 0.6 / LN_2).unwrap();
         near(
             fit.loads.delay_ff,
             step.delay_ff,
@@ -1073,7 +1085,7 @@ mod tests {
             transition: None,
             resistance: &resistance,
         };
-        let fit = try_fitted(&pi, LEVELS, 1.0, &tables).unwrap();
+        let fit = try_fitted(&pi, LEVELS, 1.0, &tables).unwrap().unwrap();
         assert_eq!(fit.source.ramp_ps, 0.0);
         near(
             fit.loads.delay_ff,
@@ -1108,14 +1120,14 @@ mod tests {
                 ohms,
                 ..clock_net()
             };
-            let fit = try_fitted(&pi, LEVELS, 1.0, &tables).unwrap();
+            let fit = try_fitted(&pi, LEVELS, 1.0, &tables).unwrap().unwrap();
             near(fit.loads.slew_ff, load, 1e-6, "the transition load");
             near(14.0 + 0.5 * fit.loads.slew_ff, slew, 1e-6, "the slew");
         }
     }
 
     #[test]
-    fn an_unresolvable_transition_falls_back_to_total_load() {
+    fn an_unresolvable_transition_returns_a_typed_error() {
         // At 0.1 Ω even the exponential tail at the lower crossing
         // underflows. Inverting it as zero would discard the entire load.
         let pi = PiModel {
@@ -1130,10 +1142,6 @@ mod tests {
         assert_eq!(
             try_fitted(&pi, LEVELS, 1.0, &tables),
             Err(SolveError::UnresolvedLoad)
-        );
-        assert_eq!(
-            fitted(&pi, LEVELS, 1.0, &tables),
-            Fit::lumped(pi.total_ff())
         );
     }
 
@@ -1154,7 +1162,7 @@ mod tests {
     }
 
     #[test]
-    fn a_final_refit_on_a_flat_delay_segment_falls_back_to_total_load() {
+    fn a_final_refit_on_a_flat_delay_segment_returns_a_resistance_error() {
         let knee = 4.3655547206;
         let pi = clock_net();
         let tables = Tables {
@@ -1165,10 +1173,6 @@ mod tests {
         assert_eq!(
             try_fitted(&pi, LEVELS, 1.0, &tables),
             Err(SolveError::Resistance)
-        );
-        assert_eq!(
-            fitted(&pi, LEVELS, 1.0, &tables),
-            Fit::lumped(pi.total_ff())
         );
     }
 
@@ -1188,7 +1192,7 @@ mod tests {
             transition: Some(&transition),
             resistance: &slope,
         };
-        let fit = try_fitted(&pi, LEVELS, 1.0, &tables).unwrap();
+        let fit = try_fitted(&pi, LEVELS, 1.0, &tables).unwrap().unwrap();
         assert!(fit.loads.delay_ff.is_finite() && (0.0..=50.1).contains(&fit.loads.delay_ff));
         assert!(fit.loads.slew_ff.is_finite() && fit.loads.slew_ff >= 0.0);
         assert!(fit.source.ramp_ps.is_finite());
@@ -1218,13 +1222,12 @@ mod tests {
             transition: Some(&transition),
             resistance: &slope,
         };
-        let fit = try_fitted(&pi, LEVELS, 1.0, &tables).unwrap();
+        let fit = try_fitted(&pi, LEVELS, 1.0, &tables).unwrap().unwrap();
         assert!(fit.loads.delay_ff > 20.0, "{}", fit.loads.delay_ff);
         assert!(fit.source.ramp_ps.is_finite() && fit.source.start_ps.is_finite());
 
         // A delay table that falls with its load beyond the axis has a
-        // negative slope there: no resistance fits it, a typed error, and
-        // `fitted` times the net at its total.
+        // negative slope there and the solver reports a resistance error.
         let falling = |c: f64| {
             if c <= 20.0 {
                 20.0 + 0.6 * c
@@ -1242,11 +1245,10 @@ mod tests {
             try_fitted(&pi, LEVELS, 1.0, &tables),
             Err(SolveError::Resistance)
         );
-        assert_eq!(fitted(&pi, LEVELS, 1.0, &tables), Fit::lumped(50.0));
     }
 
     #[test]
-    fn a_solve_that_does_not_settle_is_a_typed_error_and_the_net_its_total() {
+    fn a_solve_that_does_not_settle_returns_a_typed_error() {
         // The delay slope below 3 fF drives the load above that breakpoint;
         // the slope above it drives it back below. A bounded solve must stop.
         let pi = PiModel {
@@ -1265,10 +1267,6 @@ mod tests {
             Err(SolveError::NoConvergence)
         );
         assert_eq!(rounds, MAX_ROUNDS);
-        assert_eq!(
-            fitted(&pi, LEVELS, 1.0, &tables),
-            Fit::lumped(pi.total_ff())
-        );
     }
 
     #[test]
@@ -1300,7 +1298,6 @@ mod tests {
             try_fitted(&pi, LEVELS, 1.0, &tables),
             Err(SolveError::Response)
         );
-        assert_eq!(fitted(&pi, LEVELS, 1.0, &tables), Fit::lumped(7.5));
     }
 
     #[test]

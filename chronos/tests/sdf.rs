@@ -22,12 +22,12 @@ use std::collections::BTreeMap;
 
 use chronos::liberty::{parse as parse_library, Library, TimingType};
 use chronos::netlist::{link, parse as parse_design, NetId, Netlist, Terminal};
-use chronos::sdc;
+use chronos::sdc::{self, RiseFall};
 use chronos::sdf::{self, SdfError};
 use chronos::spef;
 use chronos::sta::{
     analyze, analyze_with_spef, Adjustment, Analysis, Annotations, ArcDelays, CellAnnotations,
-    CheckValues, Clock, ClockPropagation, InputConstraint, InputReference, MinMax,
+    CheckValues, Clock, ClockPropagation, InputConstraint, InputReference, Latency, MinMax,
     OutputConstraint, Path, TimingConstraints, TimingResult, Transition, WireDelay,
 };
 
@@ -97,7 +97,12 @@ fn input(arrival: f64, transition: f64) -> InputConstraint {
 /// checked against the clock with 5 ps of external delay, driving 3 fF.
 fn combinational(inputs: &[&str], outputs: &[&str]) -> TimingConstraints {
     TimingConstraints {
+        clock_groups: Vec::new(),
+        interclock_uncertainty: Default::default(),
         exceptions: Vec::new(),
+        derate: Default::default(),
+        disabled: Vec::new(),
+        case_values: Vec::new(),
         clocks: [(
             "vclk".to_owned(),
             Clock {
@@ -897,12 +902,17 @@ fn an_arc_that_no_arrival_reaches_is_left_out() {
 /// `ff2`; `ff1` feeds `ff2` and `ff2` drives `dout`.
 const IDEAL: &str = "module top (clk, din, dout);\n  input clk, din;\n  output dout;\n  wire c, q;\n  BUF ckbuf (.A(clk), .Z(c));\n  DFF ff1 (.CK(c), .D(din), .Q(q));\n  DFF ff2 (.CK(c), .D(q), .Q(dout));\nendmodule\n";
 
-/// The constraints of `IDEAL`: an ideal 100 ps clock `clk` on its port with
-/// a 20 ps transition, `din` at 10 ps with a 10 ps transition, and `dout`
+/// The constraints of `IDEAL`: an ideal 100 ps clock `clk` with a 20 ps
+/// transition, on its port and at the clock pins, `din` at 10 ps with a 10 ps transition, and `dout`
 /// driving 3 fF.
 fn ideal_clock() -> TimingConstraints {
     TimingConstraints {
+        clock_groups: Vec::new(),
+        interclock_uncertainty: Default::default(),
         exceptions: Vec::new(),
+        derate: Default::default(),
+        disabled: Vec::new(),
+        case_values: Vec::new(),
         clocks: [(
             "clk".to_owned(),
             Clock {
@@ -910,6 +920,16 @@ fn ideal_clock() -> TimingConstraints {
                 waveform: vec![0.0, 50.0],
                 propagation: ClockPropagation::Ideal,
                 sources: vec!["clk".to_owned()],
+                transition: Latency {
+                    min: RiseFall {
+                        rise: 20.0,
+                        fall: 20.0,
+                    },
+                    max: RiseFall {
+                        rise: 20.0,
+                        fall: 20.0,
+                    },
+                },
                 ..Default::default()
             },
         )]
@@ -1109,11 +1129,12 @@ fn names_are_escaped_by_the_sdf_rules() {
     // Each wire delays its load by 1 kΩ times the capacitance beyond it:
     // the 2 fF of u3/A and 1 fF of wire at n, and 1.5 fF of wire with the
     // 3 fF pin load of each port. The net bits come in the order of the
-    // netlist: the escaped port, n, then the bus bit a connection names.
+    // netlist: the port bits in port order, connected or not, then n, then
+    // the bits a connection names.
     let wires = delay(&[
+        &format!("(INTERCONNECT u2/ZN y[1] {})", both(4.5)),
         &format!("(INTERCONNECT u4/ZN \"\\\\z[0] \" {})", both(4.5)),
         &format!("(INTERCONNECT \"\\\\u1\\/x /ZN\" u3/A {})", both(3.0)),
-        &format!("(INTERCONNECT u2/ZN y[1] {})", both(4.5)),
     ]);
     // The inverter behind the escaped instance loads n with 3 fF, u2 loads
     // y[1] with 4.5 fF, and u3 and u4 take the transition of the one before.

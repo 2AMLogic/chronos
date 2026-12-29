@@ -392,8 +392,9 @@ pub fn scale_spef(source: &str, scale: SpefScale) -> Result<String, Box<dyn Erro
     Ok(apply(source, &mut edits))
 }
 
-/// The words of each record of a SPEF file, each with its byte offset,
-/// comments left out. As the SPEF reader has it, a record ends at the end of
+/// The words of each record of a SPEF file, each with the byte offset of
+/// its contents, which for a quoted word are what its quotes hold; comments
+/// are left out. As the SPEF reader has it, a record ends at the end of
 /// its line, or at a `/* */` comment that runs on to another.
 fn spef_records(source: &str) -> Vec<Vec<(usize, &str)>> {
     let bytes = source.as_bytes();
@@ -427,11 +428,19 @@ fn spef_records(source: &str) -> Vec<Vec<(usize, &str)>> {
                 {
                     break;
                 }
-                at += if byte == b'\\' { 2 } else { 1 };
+                // A backslash takes the next byte with it, but not the end of
+                // its line.
+                let escaped = byte == b'\\'
+                    && bytes
+                        .get(at + 1)
+                        .is_some_and(|&next| next != b'\n' && next != b'\r');
+                at += if escaped { 2 } else { 1 };
             }
-            at = (at + usize::from(quoted)).min(bytes.len());
+            let content = start + usize::from(quoted);
+            let end = at.min(bytes.len());
+            at = (end + usize::from(quoted)).min(bytes.len());
             if let Some(record) = records.last_mut() {
-                record.push((start, &source[start..at]));
+                record.push((content, &source[content..end]));
             }
         }
     }
@@ -528,7 +537,8 @@ fn compare_lines(a: &str, b: &str) -> Result<(), usize> {
 mod tests {
     use super::compare_lines;
 
-    use super::{scale_row, scale_spef, SpefScale};
+    use super::{parse_spef, scale_row, scale_spef, SpefScale, SLOW};
+    use std::error::Error;
 
     #[test]
     fn numbers_are_scaled_however_they_are_separated() {
@@ -537,6 +547,29 @@ mod tests {
             "\"45.6 76.0,8.0, \\\n 4.0\""
         );
         assert!(scale_row("\"22.8 x\"", 2.0).is_err());
+    }
+
+    #[test]
+    fn quoted_spef_words_are_scaled_as_the_reader_reads_them() -> Result<(), Box<dyn Error>> {
+        let fixture = crate::fixtures::by_name("rc_pipeline").unwrap();
+        let plain = std::fs::read_to_string(fixture.spef().unwrap())?;
+        for (word, quoted) in [
+            ("*D_NET *1 4.5", "*D_NET *1 \"4.5\""),
+            ("1 *1:1 2", "\"1\" *1:1 2"),
+            ("1 *1:1 2", "1 *1:1 \"2\""),
+            ("1 ckbuf:Z *1:1 0.5", "\"1\" ckbuf:Z *1:1 0.5"),
+            ("1 ckbuf:Z *1:1 0.5", "1 ckbuf:Z *1:1 \"0.5\""),
+        ] {
+            let source = plain.replacen(word, quoted, 1);
+            assert_ne!(source, plain);
+            let slow = scale_spef(&source, SLOW.parasitics.unwrap())?;
+            assert_eq!(
+                parse_spef(&slow)?,
+                parse_spef(&scale_spef(&plain, SLOW.parasitics.unwrap())?)?,
+                "{quoted}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

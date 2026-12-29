@@ -191,8 +191,9 @@ no delay calculator of it uses the wire model of the analysis, as below.
 `chronos::sta::analyze_with_spef` and compares the loads, wire delays,
 arrivals, required times and slacks above within 1e-4 ps and 1e-4 fF, and
 once more under the two-moment wire model, under the ramp model, under the
-effective-capacitance model and under that model behind the fitted ramp
-against their derivations below.
+effective-capacitance model, under that model behind the fitted ramp and
+under that model with the wire timed by the ramp model against their
+derivations below.
 [`golden.json`](golden.json) is that analysis, serialized by
 
 ```sh
@@ -337,8 +338,10 @@ delay while loading the driver with the total capacitance of its net, which
 is the default model of this analysis, so no setting reproduces the numbers
 above. The 1e-4 tolerance is not widened for it.
 `chronos-harness/tests/spef_sta.rs` states each difference instead, and
-fails if either side moves, for the Elmore model, the two-moment one and
-[the ramp one](#the-ramp-model).
+fails if either side moves, for the Elmore model, the two-moment one,
+[the ramp one](#the-ramp-model) and the three effective-capacitance ones,
+and [the largest difference of every model](#the-largest-difference-of-every-wire-model-from-each-captured-report)
+from each report at every pin.
 
 ### `lumped_cap`: the same loads, no wire delay
 
@@ -995,6 +998,10 @@ the step source was 6.89 ps apart and Elmore 0.38 ps.
 | Two-moment ramp | 3.6672 | `ff2/D`, max | 1.5050 |
 | Effective capacitance, step source | 7.6604 | `ff2/D`, max | -6.8948 |
 | Effective capacitance, fitted ramp | 1.8438 | `tap`, min and max | -0.8315 |
+| Fitted ramp, ramp-driven wire | 1.2058 | `tap`, min and max | 0.2824 |
+
+The last row is [the next section](#the-fitted-driver-with-the-ramp-driven-wire),
+which times the wire behind the fitted driver.
 
 ### In ngspice
 
@@ -1068,3 +1075,327 @@ oracle's receivers see 0.6 to 5.3 ps more. So the driver is now modelled to
 the oracle's own number, and the wire behind it is what remains. The
 fitted solve also requires iteration and can fall back to the total load
 when a table breakpoint prevents convergence.
+
+## The fitted driver with the ramp-driven wire
+
+`chronos::sta::WireModel::EffectiveCapacitanceRampWire` is
+[the effective-capacitance model behind the cell's own ramp](#the-effective-capacitance-model-behind-the-cells-own-ramp)
+with the wire timed by [the ramp model](#the-ramp-model) (#197). It is not
+the default.
+
+```sh
+cargo run -p chronos-harness --example chronos_report -- rc_pipeline --wire-model effective-capacitance-ramp-wire
+```
+
+- The driver is read as under the fitted model: the net is the pi model of
+  its admittance, `Rd` the resistance the load slope of the delay table
+  gives, and the source behind `Rd` the ramp fitted to the delay and the
+  transition table at the effective loads `Cd` and `Cs`. The reported loads
+  are the totals.
+- The wire from the driver to each receiver gives the edge the delay and
+  the slew of the ramp model: the two-moment response of the wire to a
+  linear edge of the full swing.
+- **The edge at the root of the wire is the slew the model states at the
+  driver**, the transition table at `Cs`, taken as a linear edge,
+  `T = transition(Cs) / 0.6`. It is not the ramp `Tr` of the fit, which is
+  the ramp of the source *behind* `Rd`: the resistance of the driver and the
+  near capacitance of the pi smooth that ramp, and the root takes longer
+  than `0.6 Tr`, 19.0 ps against 16.4 ps on `ck`. Three things pick the
+  stated slew. ngspice reproduces it at the root of the real tree within
+  0.58 % ([above](#in-ngspice-1)). It is the slew the report states at the
+  driver and the next cell reads, so a receiver behind a wire of no
+  resistance keeps the slew of its driver, as a lump gives it, where `Tr`
+  would make it switch faster than its own driver. And `through` already
+  turns a driver slew into a linear edge, so the wire is timed by the code
+  of the ramp model unchanged.
+- **Where the fit gives no ramp**, because the transition table at `Cs` is
+  no longer than the step response into `Cs` or the arc states none, the
+  driver is read at the loads of that step and the wire is driven by the
+  transition the table states at the step's `Cs`, the same way. An arc
+  without a transition table gives no slew, and only an ideal clock, which
+  ignores its wires, traverses one.
+- **Where the solve falls back to the total capacitance**, for any reason
+  of the [failure policy](#the-effective-capacitance-model-behind-the-cells-own-ramp),
+  the net is timed as under [`WireModel::TwoMomentRamp`](#the-ramp-model):
+  the tables at the total and the wire driven by the transition they state
+  there. The analysis equals that model on the net exactly.
+- **A net without resistance is a lump, exactly**: the pi has no far
+  capacitance, so the tables are read at the total, and the wire has no
+  moments, so it delays nothing and keeps the slew.
+
+### Fitted sources
+
+The fit is the one of [the fitted model](#fitted-sources), at the input
+transitions the ramp-driven wires give the cells, which differ from `ff1`
+on. The clock buffer reads the port and fits the same source for its
+falling edge, its tables being the same for both; `ff1/Q` and `u1/ZN` fit a
+source per edge, which differs in its start alone for `ff1/Q`.
+
+| Net | Driver edge | Input slew (ps) | `Rd` | `Tr` | `t0` | `Cd` | `Cs` | Delay (ps) | Slew (ps) |
+|---|---|---|---|---|---|---|---|---|---|
+| `ck` | `ckbuf/Z` rise and fall | 20 | 0.8656 | 27.3765 | 4.9104 | 5.7174 | 9.9234 | 23.4304 | 18.9617 |
+| `tap` | `ff1/Q` rise | 20.0408 | 0.8656 | 25.8284 | 16.5645 | 6.6579 | 12.7769 | 35.0069 | 20.3966 |
+| `tap` | `ff1/Q` fall | 20.0408 | 0.8656 | 25.8284 | 13.5645 | 6.6579 | 12.7769 | 32.0069 | 20.3966 |
+| `n1` | `u1/ZN` rise | 21.9354 | 1.1542 | 25.9368 | 14.5199 | 3.8980 | 6.8965 | 31.8926 | 17.8353 |
+| `n1` | `u1/ZN` fall | 21.9354 | 0.8656 | 28.3704 | 6.3353 | 4.0799 | 8.6189 | 24.0285 | 18.6965 |
+
+### Derivation
+
+The wires, from the slews at the drivers as [the ramp model derives
+them](#derivation-2), with `T` the full swing of the linear edge. A
+falling edge is the mirror image of a rising one behind the same source, so
+`ckbuf/Z` and `ff1/Q` time both edges alike.
+
+| To | Driven by | Driver slew (ps) | `T` (ps) | Delay (ps) | Slew at the load (ps) |
+|---|---|---|---|---|---|
+| `ff1/CK` | `ckbuf/Z` | 18.9617 | 31.6028 | 6.0097 | 20.0408 |
+| `ff2/CK` | `ckbuf/Z` | 18.9617 | 31.6028 | 9.2213 | 21.0124 |
+| `u1/A` | `ff1/Q` | 20.3966 | 33.9943 | 7.3702 | 21.9354 |
+| `tap` (port) | `ff1/Q` | 20.3966 | 33.9943 | 10.9938 | 23.2469 |
+| `ff2/D` | `u1/ZN` rise | 17.8353 | 29.7255 | 7.2379 | 18.9821 |
+| `ff2/D` | `u1/ZN` fall | 18.6965 | 31.1608 | 7.2659 | 19.7723 |
+
+The cells read their tables at the slews their inputs now have:
+
+| Cell | Input slew (ps) | Delay load (fF) | Transition load (fF) | Rise delay (ps) | Fall delay (ps) | Output slew (ps) |
+|---|---|---|---|---|---|---|
+| `ckbuf` | 20 | 5.7174 | 9.9234 | 23.4304 | 23.4304 | 18.9617 |
+| `ff1` | 20.0408 | 6.6579 | 12.7769 | 35.0069 | 32.0069 | 20.3966 |
+| `u1` | 21.9354 | 3.8980 rise, 4.0799 fall | 6.8965 rise, 8.6189 fall | 31.8926 | 24.0285 | 17.8353 rise, 18.6965 fall |
+| `ff2` | 21.0124 | 12.0 (lumped) | 12.0 | 38.5037 | 35.5037 | 20.2025 |
+
+| Pin | Rising arrival (ps) | Falling arrival (ps) |
+|---|---|---|
+| `ff1/CK` | 23.4304 + 6.0097 = 29.4401 | |
+| `ff2/CK` | 23.4304 + 9.2213 = 32.6518 | |
+| `ff1/Q` | 29.4401 + 35.0069 = 64.4471 | 29.4401 + 32.0069 = 61.4471 |
+| `u1/A` | 64.4471 + 7.3702 = 71.8173 | 61.4471 + 7.3702 = 68.8173 |
+| `tap` (port) | 64.4471 + 10.9938 = 75.4409 | 61.4471 + 10.9938 = 72.4409 |
+| `u1/ZN` | 68.8173 + 31.8926 = 100.7099 | 71.8173 + 24.0285 = 95.8458 |
+| `ff2/D` | 100.7099 + 7.2379 = 107.9478 | 95.8458 + 7.2659 = 103.1117 |
+| `dout` | 32.6518 + 38.5037 = 71.1555 | 32.6518 + 35.5037 = 68.1555 |
+
+| Endpoint | Analysis | Arrival (ps) | Constraint (ps) | Required time (ps) | Slack (ps) |
+|---|---|---|---|---|---|
+| `ff1/D` | max | 40.0 | setup rise 13.0 | 80 + 29.4401 − 13 = 96.4401 | 56.4401 |
+| `ff1/D` | min | 40.0 | hold rise 5.0 | 34.4401 | 5.5599 |
+| `ff2/D` | max | 107.9477 | setup rise 8 + 0.25 × 18.9821 = 12.7455 | 99.9062 | **−8.0415** (VIOLATED) |
+| `ff2/D` | min | 103.1116 | hold fall 2 + 0.10 × 19.7723 = 3.9772 | 36.6290 | 66.4826 |
+| `dout` | max | 71.1555 | output delay 5 | 75.0 | 3.8445 |
+| `dout` | min | 68.1555 | output delay 2 | −2.0 | 70.1555 |
+| `tap` | max | 75.4409 | output delay 5 | 75.0 | **−0.4409** (VIOLATED) |
+| `tap` | min | 72.4409 | output delay 2 | −2.0 | 74.4409 |
+
+The worst negative slack is −8.0415 ps and the total −8.4824 ps. Against
+the fitted model without the ramp wire the data reaches `ff2/D` 0.1996 ps
+later, its capture clock 0.5286 ps earlier and its setup time 0.3856 ps
+longer, so the check fails by 1.1139 ps more; `tap` fails by 0.4409 ps
+where it failed by 1.0789 ps.
+
+### Beside both oracle reports
+
+The same eight paths, beside the two captured reports of OpenSTA 3.1.0.
+Each entry is the arrival, the slew at the endpoint and the slack, in ps.
+
+| Endpoint | Analysis | This model | Oracle `lumped_cap` | Oracle `dmp_ceff_elmore` |
+|---|---|---|---|---|
+| `dout` | min | 68.1555 / 20.2025 / 70.1555 | 59.0250 / 19.5500 / 61.0250 | 67.9468 / 20.4910 / 69.9468 |
+| `dout` | max | 71.1555 / 20.2025 / 3.8445 | 62.0250 / 19.5500 / 12.9750 | 70.9468 / 20.4910 / 4.0532 |
+| `ff1/D` | min | 40.0000 / 20.0000 / 5.5599 | 40.0000 / 20.0000 / 10.5000 | 40.0000 / 20.0000 / 5.8041 |
+| `ff1/D` | max | 40.0000 / 20.0000 / 56.4401 | 40.0000 / 20.0000 / 51.5000 | 40.0000 / 20.0000 / 56.1959 |
+| `ff2/D` | min | 103.1116 / 19.7723 / 66.4826 | 84.0150 / 16.1600 / 55.8990 | 101.9129 / 19.4453 / 65.9580 |
+| `ff2/D` | max | 107.9477 / 18.9821 / −8.0415 | 88.8450 / 16.1600 / 3.6150 | 106.7861 / 19.9334 / −7.7591 |
+| `tap` | min | 72.4409 / 23.2469 / 74.4409 | 57.5250 / 18.3000 / 59.5250 | 71.2351 / 25.4494 / 73.2351 |
+| `tap` | max | 75.4409 / 23.2469 / −0.4409 | 60.5250 / 18.3000 / 14.4750 | 74.2351 / 25.4494 / 0.7649 |
+
+Oracle `dmp_ceff_elmore`, its default calculator, less this model, in ps:
+
+| Endpoint | Analysis | Arrival | Required time | Slack |
+|---|---|---|---|---|
+| `dout` | min | -0.2087 | 0 | -0.2087 |
+| `dout` | max | -0.2087 | 0 | 0.2087 |
+| `ff1/D` | min | 0 | -0.2442 | 0.2442 |
+| `ff1/D` | max | 0 | -0.2442 | -0.2442 |
+| `ff2/D` | min | -1.1987 | -0.6741 | -0.5246 |
+| `ff2/D` | max | -1.1616 | -0.8792 | 0.2824 |
+| `tap` | min | -1.2058 | 0 | -1.2058 |
+| `tap` | max | -1.2058 | 0 | 1.2058 |
+
+Oracle `lumped_cap` less this model, in ps:
+
+| Endpoint | Analysis | Arrival | Required time | Slack |
+|---|---|---|---|---|
+| `dout` | min | -9.1305 | 0 | -9.1305 |
+| `dout` | max | -9.1305 | 0 | 9.1305 |
+| `ff1/D` | min | 0 | -4.9401 | 4.9401 |
+| `ff1/D` | max | 0 | -4.9401 | -4.9401 |
+| `ff2/D` | min | -19.0966 | -8.5130 | -10.5836 |
+| `ff2/D` | max | -19.1027 | -7.4462 | 11.6565 |
+| `tap` | min | -14.9159 | 0 | -14.9159 |
+| `tap` | max | -14.9159 | 0 | 14.9159 |
+
+The wires beside the oracle's, each as the delay and the slew at the
+receiver, the driver's slew where the pin is one:
+
+| Pin | Edge | This model | Oracle `lumped_cap` | Oracle `dmp_ceff_elmore` |
+|---|---|---|---|---|
+| `ckbuf/Z` | rise | 23.4304 / 18.9617 | 24.5000 / 17.7500 | 23.2553 / 17.7837 |
+| `ff1/CK` | rise | 6.0097 / 20.0408 | 0 / 17.7500 | 5.9406 / 19.5555 |
+| `ff2/CK` | rise | 9.2213 / 21.0124 | 0 / 17.7500 | 8.7550 / 22.4549 |
+| `ff1/Q` | rise | 35.0069 / 20.3966 | 36.0250 / 18.3000 | 34.7728 / 18.4894 |
+| `ff1/Q` | fall | 32.0069 / 20.3966 | 33.0250 / 18.3000 | 31.7728 / 18.4894 |
+| `u1/A` | rise and fall | 7.3702 / 21.9354 | 0 / 18.3000 | 7.2178 / 21.7109 |
+| `u1/ZN` | rise | 31.8926 / 17.8353 | 31.3200 / 16.1600 | 31.6443 / 17.1715 |
+| `u1/ZN` | fall | 24.0285 / 18.6965 | 23.4900 / 16.1600 | 23.7571 / 16.9906 |
+| `ff2/D` | rise | 7.2379 / 18.9821 | 0 / 16.1600 | 6.9553 / 19.9334 |
+| `ff2/D` | fall | 7.2659 / 19.7723 | 0 / 16.1600 | 6.9693 / 19.4453 |
+| `tap` (port) | rise and fall | 10.9938 / 23.2469 | 0 / 18.3000 | 10.2664 / 25.4494 |
+| `ff2/Q` | rise | 38.5037 / 20.2025 | 37.5250 / 19.5500 | 38.9365 / 20.4910 |
+
+Against the default calculator the wire delays are within 0.73 ps of the
+oracle's at every receiver, and the slews at the receivers within 2.21 ps,
+where the fitted model without the ramp wire handed the drivers' slews on
+up to 5.25 ps away. The oracle's worst negative slack is −7.7591 ps against
+−8.0415 ps here: the model is 0.28 ps pessimistic at the endpoint that
+fails, the nearest of the six models in slack and on the safe side.
+
+#### The largest difference of every wire model from each captured report
+
+Over the eight paths and every pin on them, launch and capture alike, in
+ps: the arrival at the endpoint, the slew at a pin and the slack. The
+reproducing command is `cargo test --locked -p chronos-harness --test
+spef_sta`, whose
+`the_largest_differences_of_every_wire_model_from_both_oracle_reports_are_the_recorded_ones`
+asserts each entry.
+
+| Model | `dmp_ceff_elmore`: arrival, slew, slack | `lumped_cap`: arrival, slew, slack | Worst slack: oracle less model (ps) |
+|---|---|---|---:|
+| Elmore | 4.2899, 7.1494, 4.2899 | 21.5000, 0.0000, 18.0000 | 0.3759 |
+| Two-moment step | 1.1927, 1.9206, 0.8178 | 17.0587, 5.2288, 13.5472 | -0.7161 |
+| Two-moment ramp | 3.6672, 3.6318, 3.4713 | 21.6083, 3.5176, 17.1814 | 1.5050 |
+| Effective capacitance, step source | 7.6604, 5.7913, 6.8948 | 11.0161, 1.3581, 9.9359 | -6.8948 |
+| Effective capacitance, fitted ramp | 1.8438, 5.2539, 1.8438 | 19.0513, 2.1367, 15.5539 | -0.8315 |
+| Fitted ramp, ramp-driven wire | 1.2058, 2.2025, 1.2058 | 19.1027, 4.9469, 14.9159 | 0.2824 |
+
+### In ngspice
+
+Each annotated net was simulated by ngspice-47 as
+[the fitted sources were](#in-ngspice-1), the source of each driver behind
+its `Rd` driving the tree of its net, and measured at every receiver: the
+delay from the 50 % crossing at the root to that at the receiver, and the
+20–80 % transition there. Both edges of every driver with a path are
+simulated, which covers both edges at every receiver: the two edges of
+`ff1/Q` differ in the start of their source alone, and the clock buffer fits
+the same source for both of its edges, which the tests of `chronos::sta`
+assert. The errors are `model / ngspice − 1`.
+
+```sh
+cargo test -p chronos-harness --test spef_sta ngspice -- --nocapture
+cargo test --locked -p chronos --lib the_wired_rc_pipeline_drivers_match
+```
+
+| Net | Driven as | To | Driver slew (ps) | Delay: model, ngspice (ps) | Delay error | Slew: model, ngspice (ps) | Slew error |
+|---|---|---|---|---|---|---|---|
+| `ck` | `ckbuf/Z` rise and fall | `ff1/CK` | 18.9617 | 6.0097, 5.8070 | +3.49 % | 20.0408, 22.5564 | −11.15 % |
+| `ck` | `ckbuf/Z` rise and fall | `ff2/CK` | 18.9617 | 9.2213, 9.0125 | +2.32 % | 21.0124, 24.5673 | −14.47 % |
+| `tap` | `ff1/Q` rise and fall | `u1/A` | 20.3966 | 7.3702, 7.0331 | +4.79 % | 21.9354, 25.2243 | −13.04 % |
+| `tap` | `ff1/Q` rise and fall | `tap` (port) | 20.3966 | 10.9938, 10.7485 | +2.28 % | 23.2469, 27.7010 | −16.08 % |
+| `n1` | `u1/ZN` rise | `ff2/D` | 17.8353 | 7.2379, 7.0719 | +2.35 % | 18.9821, 21.5864 | −12.06 % |
+| `n1` | `u1/ZN` fall | `ff2/D` | 18.6965 | 7.2659, 7.1347 | +1.84 % | 19.7723, 21.2129 | −6.79 % |
+
+Behind the fitted sources the wire delays are 1.8 to 4.8 % high and the
+slews at the receivers 6.8 to 16.1 % low, where [the ramp model](#in-ngspice)
+behind an ideal ramp of a driver's slew was within 2 % in both. The
+difference is the root: the fitted source is a ramp behind `Rd` into a pi
+whose capacitance is mostly far, and the waveform at the root of the real
+tree is not a linear edge. Its 20–80 % transition is the stated slew, within
+0.58 %, but it has a tail that a linear edge has not, and the loads see the
+tail. The oracle's slews at the same receivers are 7.7 to 13.9 % below the
+simulation's. The measurements were made with ngspice-47 on an x86-64 Intel
+Xeon Platinum 8488C. The tests check the analysis against the derivation
+above within 1e-4 ps and a fresh simulation against the recorded values
+within a fiftieth, and keep the delay error within 5 % and the slew error
+within 17 %, so that a change on either side fails them.
+
+#### The trunk-dominated tree behind a fitted driver
+
+[The trunk-dominated tree of the ramp model](#in-ngspice) was simulated
+behind two fitted drivers: the buffer of this fixture, with a delay table
+of `14 + 0.3 s + 0.6 c` and a transition table of `10 + 0.2 s + 0.5 c` ps,
+driven from a port of 20 ps; and the same delay table with a slower
+transition table, `20 + 0.3 s + 0.8 c`. Each was solved for the tree by the
+analysis, with the loads of no capacitance, and its fitted source simulated
+behind its `Rd` at the root of the tree.
+
+```sh
+cargo test -p chronos --lib ngspice_drives_a_trunk -- --nocapture
+```
+
+| Driver | Source: `Tr`, `t0`, `Rd` | Loads: `Cd`, `Cs` | At the root: delay, slew (model, ngspice) |
+|---|---|---|---|
+| The fixture buffer | a step at 20.0000 ps behind 0.8656 kΩ | 1.5745, 30.4729 | 20.9447, 20.3352 (+3.00 %); 29.2365, 36.7003 (−20.34 %) |
+| The slower table | a ramp of 65.9351 ps from −16.4527 ps behind 0.8656 kΩ | 14.3710, 33.6867 | 28.6226, 28.6335 (−0.04 %); 52.9494, 52.9923 (−0.08 %) |
+
+The fixture buffer fits a **step**: a step into the lumped `Cs` of 30.5 fF
+behind 0.87 kΩ takes 36.6 ps between 20 % and 80 %, longer than the 29.2 ps
+its table states there, so no ramp fits. Its root jumps, and the linear edge
+of the stated slew stands badly for it. The ramp of the slower table starts
+before zero, so the deck moves the source 16.4527 ps later. The test subtracts
+that shift from the measured root crossing to compare the cell delays in
+the model's original time reference. The wire delays are measured from the
+root crossing, and the slews are measured between threshold crossings.
+With the slower table, the pi model agrees with the simulated tree at its
+root within 0.04 % in delay and 0.09 % in transition.
+
+| Driver | Load | Delay: model, ngspice, Elmore (ps) | Delay error | Slew 20–80 %: model, ngspice (ps) | Slew error |
+|---|---|---|---|---|---|
+| Step | `n1` | 13.8420, 20.7441, 20.8000 | −33.27 % | 51.0737, 73.3450 | −30.37 % |
+| Step | `n3` | 28.8720, 41.6977, 37.9000 | −30.76 % | 57.0044, 82.8247 | −31.17 % |
+| Step | `n5` | 32.8383, 45.7230, 41.8000 | −28.18 % | 57.2297, 82.8598 | −30.93 % |
+| Ramp | `n1` | 17.3774, 15.8589, 20.8000 | +9.58 % | 65.1619, 80.4477 | −19.00 % |
+| Ramp | `n3` | 32.9601, 32.9178, 37.9000 | +0.13 % | 69.7330, 87.4524 | −20.26 % |
+| Ramp | `n5` | 36.8773, 36.9384, 41.8000 | −0.17 % | 69.9116, 87.6909 | −20.27 % |
+
+Behind a ramp-fitted driver the delays at the ends of the stub and of the
+branch are within 0.2 % of ngspice, `n1` next to the driver is 9.6 % high,
+and the slews at all three loads are 19 to 20 % low: the root has no
+capacitance of its own in this tree, and its waveform is the ramp divided
+by the tree's impedance, with a tail again. Behind the step-fitted driver
+the model is 28 to 33 % low at every load, in delay and in slew alike, and
+the near-driver load is no worse than the others: the whole wire is timed
+from an edge the root does not have. The Elmore delay is within 0.3 % at
+`n1` behind the step and 9 % low at its ends, and 13 to 31 % high behind
+the ramp. The test keeps each error within the bound it records: for the
+step source 34 % in delay and 32 % in slew at every load, and for the ramp
+0.5 % in delay at the ends, 10 % at `n1` and 21 % in slew.
+
+### What this says about the default
+
+Elmore stays the default.
+
+| Model | Widest arrival difference (ps) | Widest slew difference (ps) | Worst slack: oracle less model (ps) |
+|---|---:|---:|---:|
+| Elmore | 4.2899 | 7.1494 | 0.3759 |
+| Two-moment step | 1.1927 | 1.9206 | -0.7161 |
+| Two-moment ramp | 3.6672 | 3.6318 | 1.5050 |
+| Effective capacitance, step source | 7.6604 | 5.7913 | -6.8948 |
+| Effective capacitance, fitted ramp | 1.8438 | 5.2539 | -0.8315 |
+| Fitted ramp, ramp-driven wire | 1.2058 | 2.2025 | 0.2824 |
+
+Against the default calculator of the oracle the new model is the nearest
+of the six in slack, 0.2824 ps at the endpoint that fails and on the
+pessimistic side, and within 1.2058 ps in arrival and 2.2025 ps in slew,
+where the step model is 0.0131 ps nearer in arrival and 0.2819 ps in slew,
+and 0.7161 ps from the oracle in slack, on the optimistic side. That is the
+case for it, and it is a case against a reference, not against the circuit:
+against ngspice the wire behind the fitted sources is 1.8 to 4.8 % high in
+delay and 6.8 to 16.1 % low in slew on the wires of this fixture, and on
+the trunk-dominated tree it is 19 to 20 % low in slew behind a ramp-fitted
+driver and 28 to 33 % low in delay and in slew behind one that fits a step,
+which the fixture buffer does. The fitted solve iterates and falls back to
+the total load where its tables give it no fixed point. Elmore is
+`lumped_cap` plus the wire delays to 1e-4, needs no iteration, and is on
+the pessimistic side of the oracle where the step model, the nearest in
+arrival, is 0.72 ps optimistic at `ff2/D`. What the new model adds is the
+slews at the receivers, which Elmore hands on unchanged: a refinement to
+select where the slew behind a wire matters, not a default to change to.

@@ -92,7 +92,12 @@
 //! let netlist = link(&parse(netlist_src)?.modules[0], &library)?;
 //!
 //! let constraints = TimingConstraints {
+//!     clock_groups: Vec::new(),
+//!     interclock_uncertainty: Default::default(),
 //!     exceptions: Vec::new(),
+//!     derate: Default::default(),
+//!     disabled: Vec::new(),
+//!     case_values: Vec::new(),
 //!     clocks: [(
 //!         "vclk".to_owned(),
 //!         Clock {

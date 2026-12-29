@@ -683,13 +683,25 @@ fn an_arc_without_a_timing_type_is_a_combinational_delay_arc() -> R<()> {
     Ok(())
 }
 
+/// `min_pulse_width` and `minimum_period` are no edge and no check of the
+/// graph either; the analysis reads them from the cell (`tests/limits.rs`).
 #[test]
 fn timing_groups_the_graph_does_not_read_are_passed_over() -> R<()> {
     for group in [
         "timing () { related_pin : \"EN\"; timing_type : three_state_stable; }",
         "timing () { related_pin : \"EN\"; timing_type : three_state_disable; }",
+        "timing () { related_pin : \"EN\"; timing_type : three_state_enable; }",
         "timing () { related_pin : \"EN\"; timing_type : non_unate; }",
+        "timing () { related_pin : \"EN\"; timing_type : non_seq_setup_rising; }",
+        "timing () { related_pin : \"EN\"; timing_type : non_seq_hold_rising; }",
+        "timing () { related_pin : \"EN\"; timing_type : min_pulse_width; }",
         "timing () { timing_type : minimum_period; }",
+        // The SKY130 form: a three-state disable arc whose transitions are
+        // scalar tables.
+        "timing () { related_pin : \"EN\"; timing_type : three_state_disable; \
+         cell_rise (scalar) { values (\"0.0\"); } \
+         rise_transition (scalar) { values (\"0.0\"); } \
+         fall_transition (scalar) { values (\"0.0\"); } }",
     ] {
         let library = cell_library(
             "X",
@@ -1191,6 +1203,113 @@ fn random_netlists_levelize_or_report_a_loop_without_panicking() -> R<()> {
     assert!(
         levelized > 0 && looped > 0,
         "{levelized} levelized, {looped} looped"
+    );
+    Ok(())
+}
+
+#[test]
+fn assignments_carry_one_driver_to_the_loads_of_every_name() -> R<()> {
+    let library = library(&stdcells()?)?;
+    // `a` is aliased to the output port `b`; `n1` to `n2`, which the second
+    // inverter loads; and `half` to two output ports, each its own endpoint.
+    let src = "module m (input wire a, output wire b, output wire y1, output wire y2);\n  wire n1, n2, half;\n  INV u1 (.A(a), .ZN(n1));\n  INV u2 (.A(n2), .ZN(half));\n  assign n2 = n1;\n  assign b = a;\n  assign y1 = half, y2 = half;\nendmodule\n";
+    let netlist = linked(src, &library)?;
+    let graph = built(&netlist)?;
+    assert_eq!(
+        names(&netlist, &graph, all_vertices(&graph)),
+        ["a", "b", "y1", "y2", "u1.A", "u1.ZN", "u2.A", "u2.ZN"]
+    );
+    assert_eq!(
+        edge_list(&netlist, &graph),
+        expected(&[
+            ("a", "u1.A", NET),
+            ("u1.A", "u1.ZN", NEGATIVE),
+            ("u1.ZN", "u2.A", NET),
+            ("u2.A", "u2.ZN", NEGATIVE),
+            ("u2.ZN", "y1", NET),
+            ("u2.ZN", "y2", NET),
+            ("a", "b", NET),
+        ]),
+        "one edge per driver and load, whichever name the load is tied to"
+    );
+    assert_eq!(points(&netlist, &graph, true), ["a"]);
+    assert_eq!(points(&netlist, &graph, false), ["b", "y1", "y2"]);
+    assert_eq!(
+        points_of_level(&netlist, &graph, 5),
+        ["y1", "y2"],
+        "the two aliased outputs sit at the same level"
+    );
+    // The edge into b is the net bit b, whose driver is the port a; the
+    // edge into u2.A is the net bit n2, driven by u1.ZN through n1.
+    for (from, to, spelling) in [
+        ("a", "b", "b"),
+        ("u1.ZN", "u2.A", "n2"),
+        ("u2.ZN", "y2", "y2"),
+    ] {
+        let edge = step(&netlist, &graph, from, to);
+        let EdgeKind::Net(net) = edge.kind else {
+            panic!("{from} -> {to} is a net edge")
+        };
+        let net = netlist.nets[net.0].name.as_str();
+        assert_eq!(net, spelling, "the edge is the net bit the load is tied to");
+        assert_eq!(
+            netlist.name(netlist.net(net).expect("the bit").driver.expect("a driver")),
+            from
+        );
+    }
+    Ok(())
+}
+
+/// The vertices at `level`, in the graph's order.
+fn points_of_level(netlist: &Netlist<'_>, graph: &TimingGraph<'_>, level: usize) -> Vec<String> {
+    names(
+        netlist,
+        graph,
+        graph
+            .order
+            .iter()
+            .copied()
+            .filter(|&v| graph.vertices[v.0].level == level),
+    )
+}
+
+#[test]
+fn a_pin_tied_to_a_constant_is_an_endpoint_nothing_reaches() -> R<()> {
+    let library = library(&stdcells()?)?;
+    let src = "module top (input wire ck, input wire rst_n, output wire q);\n  DFFRN ff (.CK(ck), .D(1'h1), .Q(q), .RN(rst_n));\nendmodule\n";
+    let netlist = linked(src, &library)?;
+    let graph = built(&netlist)?;
+    assert_eq!(
+        names(&netlist, &graph, all_vertices(&graph)),
+        ["ck", "rst_n", "q", "ff.CK", "ff.D", "ff.Q", "ff.RN"]
+    );
+    assert_eq!(
+        edge_list(&netlist, &graph),
+        expected(&[
+            ("ck", "ff.CK", NET),
+            ("rst_n", "ff.RN", NET),
+            ("ff.Q", "q", NET),
+            ("ff.CK", "ff.Q", EDGE),
+            ("ff.RN", "ff.Q", "positive_unate clear"),
+        ]),
+        "no edge leads to or from the pin tied to the constant"
+    );
+    let d = vertex_of(&netlist, &graph, "ff.D");
+    let vertex = &graph.vertices[d.0];
+    assert!(vertex.fanin.is_empty() && vertex.fanout.is_empty());
+    assert_eq!(vertex.checks.len(), 2, "setup and hold stay on the pin");
+    assert!(!vertex.is_start_point() && vertex.is_end_point());
+    assert_eq!(points(&netlist, &graph, true), ["ck", "rst_n", "ff.CK"]);
+    assert_eq!(points(&netlist, &graph, false), ["q", "ff.D", "ff.RN"]);
+    assert_eq!(vertex.level, 0, "like any vertex no edge leads to");
+    assert_eq!(
+        graph
+            .order
+            .iter()
+            .filter(|&&v| graph.vertices[v.0].level == 0)
+            .count(),
+        3,
+        "ck, rst_n and ff.D"
     );
     Ok(())
 }

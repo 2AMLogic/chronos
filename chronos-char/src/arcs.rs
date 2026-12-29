@@ -1,7 +1,7 @@
 //! Discover the arcs and every side input assignment that sensitizes them.
 
-use super::{groups, identifier, Error};
-use chronos::liberty::{Cell, Direction, Expr, Group, Item, TimingSense};
+use super::{partition_pins, validate_cell, Error};
+use chronos::liberty::{Cell, Expr, Group, TimingSense};
 
 pub(crate) struct Plan<'a> {
     pub inputs: Vec<&'a str>,
@@ -9,39 +9,8 @@ pub(crate) struct Plan<'a> {
 }
 
 pub(crate) fn plan<'a>(cell: &'a Cell, group: &Group) -> Result<Plan<'a>, Error> {
-    // Some groups (e.g. statetable and bus) are absent from the typed
-    // model. Do not turn those into unconditional scalar timing arcs.
-    for item in &group.items {
-        if let Item::Group(child) = item {
-            if !matches!(child.name, "pin" | "pg_pin") {
-                return Err(Error::Invalid(format!(
-                    "unsupported {} group in {}",
-                    child.name, cell.name
-                )));
-            }
-        }
-    }
-    if groups(&group.items, "pin").any(|p| {
-        p.items
-            .iter()
-            .any(|item| matches!(item, Item::Attr(a) if a.name == "three_state"))
-    }) {
-        return Err(Error::Invalid(format!(
-            "three-state output in {}",
-            cell.name
-        )));
-    }
-    identifier(&cell.name)?;
-    let mut inputs = Vec::new();
-    let mut outputs = Vec::new();
-    for pin in &cell.pins {
-        identifier(&pin.name)?;
-        match pin.direction {
-            Direction::Input => inputs.push(pin.name.as_str()),
-            Direction::Output => outputs.push(pin),
-            _ => return Err(Error::Invalid(format!("unsupported pin {}", pin.name))),
-        }
-    }
+    validate_cell(cell, group, None)?;
+    let (inputs, outputs) = partition_pins(cell)?;
     if inputs.is_empty()
         || inputs.len() > 12
         || outputs.is_empty()

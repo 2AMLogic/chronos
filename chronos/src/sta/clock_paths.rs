@@ -4,15 +4,19 @@
 //! only the other input to the gate matches the timing exception.
 
 use super::{
-    carries, clock_to_output, delay_root, exceptions, Analyzer, Edge, End, Endpoint, Exception,
-    InputReference, StartSource, Transition, VertexId, EDGES_BY_INDEX,
+    carries, clock_to_output, exceptions, Analyzer, Edge, End, Endpoint, Exception, InputReference,
+    StartSource, Transition, VertexId, EDGES_BY_INDEX,
 };
+use crate::graph::EdgeKind;
 use crate::sdc::Path;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct ClockUses {
     /// Reachable from a clock port, including edges absent from its waveform.
     pub(super) clock_branch: bool,
+    /// A clock branch reaches this polarity through a slew-only dependency.
+    /// It can contribute to delay calculation without carrying a timing tag.
+    slew_only_clock: bool,
     /// An edge of a clock waveform can reach this pin and polarity.
     pub(super) waveform: bool,
     pub(super) network: bool,
@@ -39,14 +43,58 @@ impl Analyzer<'_, '_> {
             })
     }
 
+    /// Which edges of a clock waveform would reach each vertex if the graph
+    /// still had the edges that disabled timing left out of it.
+    pub(super) fn uncut_clocks(&self) -> Vec<[bool; 2]> {
+        let mut removed = vec![Vec::new(); self.graph.vertices.len()];
+        for edge in &self.graph.removed {
+            removed[edge.from.0].push(edge);
+        }
+        let mut reached = vec![[false; 2]; removed.len()];
+        let mut pending: Vec<_> = self
+            .launches
+            .iter()
+            .flat_map(|launch| {
+                EDGES_BY_INDEX
+                    .into_iter()
+                    .filter(|&edge| launch.clock.edge(edge).is_some())
+                    .map(|edge| (launch.port, edge))
+            })
+            .collect();
+        while let Some((v, from)) = pending.pop() {
+            if std::mem::replace(&mut reached[v.0][from.index()], true) {
+                continue;
+            }
+            let vertex = &self.graph.vertices[v.0];
+            // A clock waveform crosses neither into a register's data nor
+            // from the data pin of a latch.
+            let data_pin = vertex.latch.is_some_and(|latch| latch.data == v);
+            let kept = vertex.fanout.iter().map(|e| &self.graph.edges[e.0]);
+            for edge in kept.chain(removed[v.0].iter().copied()) {
+                if clock_to_output(edge) || (data_pin && matches!(edge.kind, EdgeKind::Arc { .. }))
+                {
+                    continue;
+                }
+                for to in EDGES_BY_INDEX {
+                    if carries(edge, from, to) {
+                        pending.push((edge.to, to));
+                    }
+                }
+            }
+        }
+        reached
+    }
+
     pub(super) fn clock_uses(&self, endpoints: &[Endpoint<'_>]) -> Vec<[ClockUses; 2]> {
         // In graph order find where ordinary data and a clock meet. A
         // clock-to-Q edge takes a waveform as input and produces data.
         let mut uses = vec![[ClockUses::default(); 2]; self.starts.len()];
         for &v in &self.graph.order {
             let start = self.starts[v.0];
+            // A generated clock's pin takes nothing from what drives it.
+            let generated = self.generated_at(v).is_some();
             let clock_port = start.is_some_and(|s| matches!(s.source, StartSource::Clock(_)));
-            let physical_root = delay_root(&self.graph.vertices[v.0]) && !clock_port;
+            let physical_root = !clock_port && self.delay_root(&self.graph.vertices[v.0]);
             for to in EDGES_BY_INDEX {
                 let mut at = ClockUses {
                     clock_branch: clock_port,
@@ -63,19 +111,36 @@ impl Analyzer<'_, '_> {
                         }
                     }
                 }
-                for (edge, from) in self.fanin_transitions(v, to) {
+                // A disabled output passes a transition to its load without
+                // launching a data path or a clock waveform there.
+                if let Some(driver) = self.graph.vertices[v.0].slew_from {
+                    let source = uses[driver.0][to.index()];
+                    at.physical |= source.physical;
+                    at.slew_only_clock |= source.clock_branch || source.slew_only_clock;
+                }
+                let fanin = (!generated).then(|| self.fanin_transitions(v, to));
+                for (edge, from) in fanin.into_iter().flatten() {
                     let source = uses[edge.from.0][from.index()];
                     if clock_to_output(edge) {
                         at.data |= source.waveform;
-                        at.physical = true;
+                        // Q supplies a physical slew only if its clock pin can switch.
+                        at.physical |= source.waveform || source.physical || source.slew_only_clock;
                     } else {
                         at.clock_branch |= source.clock_branch;
+                        at.slew_only_clock |= source.slew_only_clock;
                         at.waveform |= source.waveform;
                         at.data |= source.data;
                         at.physical |= source.physical;
                     }
                 }
                 uses[v.0][to.index()] = at;
+            }
+        }
+        // A generated clock starts with the transition of the arcs that
+        // drive its pin, also where its master is ideal.
+        for (v, at) in uses.iter_mut().enumerate() {
+            if self.generated_at(VertexId(v)).is_some() {
+                at.iter_mut().for_each(|at| at.physical = true);
             }
         }
         // A clock-only output with no output delay needs a matching bound
@@ -99,12 +164,17 @@ impl Analyzer<'_, '_> {
         // that data path. Timing tags still follow the endpoint rules.
         for at in uses.iter_mut().flatten() {
             at.data &= at.waveform;
-            at.physical &= at.clock_branch;
+            // A retained slew can bring either side of a data/clock meeting
+            // across the cut. It can also meet a live clock branch as a
+            // physical transition with no waveform of its own.
+            let data_meets_clock = at.physical && (at.clock_branch || at.slew_only_clock);
+            at.physical = data_meets_clock || (at.slew_only_clock && at.clock_branch);
         }
         if !clock_only_outputs.is_empty() {
             for exception in &self.constraints.exceptions {
                 if let Exception::MaxDelay(bound) | Exception::MinDelay(bound) = exception {
-                    self.mark_bounded_outputs(&bound.path, &clock_only_outputs, &mut uses);
+                    let path = exceptions::wire_selectors(self.netlist, &bound.path);
+                    self.mark_bounded_outputs(&path, &clock_only_outputs, &mut uses);
                 }
             }
         }
@@ -112,15 +182,21 @@ impl Analyzer<'_, '_> {
         // Walk back from the consumers. A register or an untimed branch
         // keeps its network waveform. A data endpoint consumes reachable
         // waveform edges, while reconvergent data can need either polarity.
+        // A pin with a pulse width or period limit consumes the waveform.
+        let limited = self.limited_vertices();
         for &v in self.graph.order.iter().rev() {
             for to in EDGES_BY_INDEX {
                 let at = &mut uses[v.0][to.index()];
-                at.network |= self.graph.vertices[v.0].clock || !at.data;
+                at.network |= self.graph.vertices[v.0].clock || limited[v.0] || !at.data;
                 let needed = *at;
+                let generated = self.generated_at(v).is_some();
+                if let Some(driver) = self.graph.vertices[v.0].slew_from {
+                    uses[driver.0][to.index()].physical |= needed.physical;
+                }
                 for (edge, from) in self.fanin_transitions(v, to) {
                     if !clock_to_output(edge) {
                         let source = &mut uses[edge.from.0][from.index()];
-                        source.data |= needed.data && source.waveform;
+                        source.data |= needed.data && source.waveform && !generated;
                         source.network |= needed.network;
                         source.physical |= needed.physical;
                     }

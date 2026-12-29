@@ -1,23 +1,27 @@
-//! Flip-flops with an asynchronous clear or preset against a stand-in
-//! simulator whose recovery and removal thresholds and assertion delays are
-//! known: both reset polarities, both attributes and both clock edges. The
-//! reset pin is held inactive for the clock-to-output, setup and hold
-//! tables. A release just early enough captures late, which still passes
-//! recovery: both checks are judged by the level alone, so they read the one
-//! boundary of the stand-in from either side. Its assertion switches every
-//! output to the reset state after a delay and with a transition of their
-//! own, and an output that does not switch is a typed error naming the pin.
+//! Flip-flops with an asynchronous clear or preset, or both, against a
+//! stand-in simulator whose recovery and removal thresholds and assertion
+//! delays are known: both reset polarities, both attributes and both clock
+//! edges. The reset pins are held inactive for the clock-to-output, setup
+//! and hold tables. A release just early enough captures late, which still
+//! passes recovery: both checks are judged by the level alone, so they read
+//! the one boundary of the stand-in from either side. A pin's assertion
+//! switches every output to the reset state after a delay and with a
+//! transition of their own, and an output that does not switch is a typed
+//! error naming the pin. With both pins asserted at once, every output must
+//! end at the level its function gives on the `clear_preset_var` values,
+//! which a stand-in that disagrees on one output makes a typed error naming
+//! both pins.
 
 mod common;
 
 use chronos::liberty::{
-    parse, Cell, Expr, Library, Table, TimingArc, TimingSense, TimingType, Variable,
+    parse, Cell, ClearPreset, Expr, Library, Table, TimingArc, TimingSense, TimingType, Variable,
 };
 use chronos::sta::Transition::{self, Fall, Rise};
 use chronos_char::search;
 use chronos_char::{
     characterize, characterize_with_report, Assertion, Capture, Check, Corner, Error, Limits,
-    Measurement, Outcome, Reset, Rest, SetupHold, Simulator, Stimulus, Sweep,
+    Measurement, Outcome, Rest, SetupHold, Simulator, Stimulus, Sweep, Toggle, Toggled,
 };
 use std::cell::{Cell as Count, RefCell};
 use std::collections::BTreeMap;
@@ -81,6 +85,36 @@ library (flops) {
         pin (D) { direction : input; }
         pin (Q) { direction : output; function : "IQ"; }
     }
+    cell (DFFRP) {
+        ff (IQ, IQN) {
+            clocked_on : "CK";
+            next_state : "D";
+            clear : "RN'";
+            preset : "P";
+            clear_preset_var1 : L;
+            clear_preset_var2 : H;
+        }
+        pin (P) { direction : input; }
+        pin (CK) { direction : input; }
+        pin (D) { direction : input; }
+        pin (RN) { direction : input; }
+        pin (Q) { direction : output; function : "IQ"; }
+        pin (QN) { direction : output; function : "IQN"; }
+    }
+    cell (DFFNCP) {
+        ff (IQ, IQN) {
+            clocked_on : "!CK";
+            next_state : "D";
+            clear : "CDN'";
+            preset : "PD'";
+            clear_preset_var2 : H;
+        }
+        pin (D) { direction : input; }
+        pin (CDN) { direction : input; }
+        pin (PD) { direction : input; }
+        pin (CK) { direction : input; }
+        pin (QN) { direction : output; function : "IQN"; }
+    }
 }"#;
 
 const SETTINGS: SetupHold = SetupHold {
@@ -125,66 +159,140 @@ const RESET_CHARGE: f64 = 3.0;
 const ASSERTED_DELAY: f64 = 30.0;
 const ASSERTED_SLEW: f64 = 200.0;
 
-/// One flip-flop of the skeleton: its reset pin and polarity, the state the
-/// reset holds, its clock edge, and whether its first output inverts.
-struct Flop {
-    cell: &'static str,
-    pin: &'static str,
-    rising: bool,
+/// One asynchronous pin of a flip-flop of the skeleton: its name, whether
+/// it asserts while high, and the state it holds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pin {
+    name: &'static str,
     active_high: bool,
     state_high: bool,
-    inverting: bool,
-    outputs: usize,
 }
 
-const FLOPS: [Flop; 4] = [
-    Flop {
-        cell: "DFFRN",
-        pin: "RN",
-        rising: true,
-        active_high: false,
-        state_high: false,
-        inverting: false,
-        outputs: 1,
-    },
-    Flop {
-        cell: "DFFP",
-        pin: "P",
-        rising: true,
-        active_high: true,
-        state_high: true,
-        inverting: true,
-        outputs: 2,
-    },
-    Flop {
-        cell: "DFFNPN",
-        pin: "P",
-        rising: false,
-        active_high: false,
-        state_high: true,
-        inverting: false,
-        outputs: 1,
-    },
-    Flop {
-        cell: "DFFR",
-        pin: "R",
-        rising: true,
-        active_high: true,
-        state_high: false,
-        inverting: false,
-        outputs: 1,
-    },
-];
-
-impl Flop {
-    /// The edge on which its pin releases: a rise of an active-low pin and
-    /// a fall of an active-high one.
+impl Pin {
+    /// The edge on which it releases: a rise of an active-low pin and a
+    /// fall of an active-high one.
     fn release(&self) -> Transition {
         if self.active_high {
             Fall
         } else {
             Rise
         }
+    }
+}
+
+/// One flip-flop of the skeleton: its asynchronous pins, the clear before
+/// the preset, the levels of the state variables with all of them asserted,
+/// its clock edge, and whether its first output inverts.
+struct Flop {
+    cell: &'static str,
+    pins: &'static [Pin],
+    /// The `clear_preset_var1` and `clear_preset_var2` levels, when both
+    /// pins are there.
+    both: Option<(bool, bool)>,
+    rising: bool,
+    inverting: bool,
+    outputs: usize,
+}
+
+const FLOPS: [Flop; 6] = [
+    Flop {
+        cell: "DFFRN",
+        pins: &[Pin {
+            name: "RN",
+            active_high: false,
+            state_high: false,
+        }],
+        both: None,
+        rising: true,
+        inverting: false,
+        outputs: 1,
+    },
+    Flop {
+        cell: "DFFP",
+        pins: &[Pin {
+            name: "P",
+            active_high: true,
+            state_high: true,
+        }],
+        both: None,
+        rising: true,
+        inverting: true,
+        outputs: 2,
+    },
+    Flop {
+        cell: "DFFNPN",
+        pins: &[Pin {
+            name: "P",
+            active_high: false,
+            state_high: true,
+        }],
+        both: None,
+        rising: false,
+        inverting: false,
+        outputs: 1,
+    },
+    Flop {
+        cell: "DFFR",
+        pins: &[Pin {
+            name: "R",
+            active_high: true,
+            state_high: false,
+        }],
+        both: None,
+        rising: true,
+        inverting: false,
+        outputs: 1,
+    },
+    // Both pins: the clear dominates, so with both asserted IQ is low and
+    // IQN high.
+    Flop {
+        cell: "DFFRP",
+        pins: &[
+            Pin {
+                name: "RN",
+                active_high: false,
+                state_high: false,
+            },
+            Pin {
+                name: "P",
+                active_high: true,
+                state_high: true,
+            },
+        ],
+        both: Some((false, true)),
+        rising: true,
+        inverting: false,
+        outputs: 2,
+    },
+    // Both pins negated, a falling clock and an inverting first output;
+    // only `clear_preset_var2` is stated, so IQ is its inverse.
+    Flop {
+        cell: "DFFNCP",
+        pins: &[
+            Pin {
+                name: "CDN",
+                active_high: false,
+                state_high: false,
+            },
+            Pin {
+                name: "PD",
+                active_high: false,
+                state_high: true,
+            },
+        ],
+        both: Some((false, true)),
+        rising: false,
+        inverting: true,
+        outputs: 1,
+    },
+];
+
+impl Flop {
+    fn find(&self, name: &str) -> &'static Pin {
+        self.pins
+            .iter()
+            .find(|pin| pin.name == name)
+            .unwrap_or_else(|| panic!("no asynchronous pin {name} on {}", self.cell))
     }
 
     fn get(name: &str) -> &'static Self {
@@ -254,6 +362,9 @@ enum Behaviour {
     CapturesAsserted,
     NeverAsserts,
     WeakAssertion,
+    /// With both pins asserted, the inverting output takes the level of
+    /// the first state variable rather than its own.
+    WrongBoth,
 }
 
 struct Fake {
@@ -261,6 +372,7 @@ struct Fake {
     capture: Option<f64>,
     behaviour: Behaviour,
     fall_width_pct: f64,
+    input_thresholds_v: (f64, f64),
     calls: Count<usize>,
     /// The time from the measured edge to the horizon, by table point.
     horizons: RefCell<BTreeMap<String, f64>>,
@@ -272,6 +384,7 @@ impl Fake {
             capture: None,
             behaviour: Behaviour::Model,
             fall_width_pct: 70.0,
+            input_thresholds_v: (0.9, 0.6),
             calls: Count::new(0),
             horizons: RefCell::default(),
         }
@@ -331,7 +444,118 @@ fn captured(data_high: bool, inverting: bool) -> Transition {
     }
 }
 
+/// The leakage the stand-in draws in a resting state, in amperes.
+fn current(flop: &Flop, r: &Rest<'_>) -> f64 {
+    1e-9 * (1.0
+        + 2.0 * u8::from(r.clock_high) as f64
+        + 3.0 * u8::from(r.data_high) as f64
+        + 4.0 * u8::from(r.state_high) as f64
+        + flop
+            .pins
+            .iter()
+            .enumerate()
+            .map(|(i, pin)| {
+                let high = r
+                    .resets
+                    .iter()
+                    .find(|(name, _)| *name == pin.name)
+                    .unwrap()
+                    .1;
+                (8 << i) as f64 * u8::from(high) as f64
+            })
+            .sum::<f64>())
+}
+
+/// The energy of an input edge in the stand-in, in fJ, by the switching
+/// pin and the levels of every input and the stored bit before the edge.
+fn edge_energy(pin: &str, levels: &BTreeMap<&str, bool>, state: bool) -> f64 {
+    let pins = ["CK", "D", "RN", "P", "PD", "CDN", "R"];
+    let code: usize = pins
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| levels.get(*name) == Some(&true))
+        .map(|(i, _)| 1 << i)
+        .sum();
+    let pin = pins.iter().position(|&name| name == pin).unwrap();
+    (1000 * pin + 2 * code + usize::from(state)) as f64 / 16.0
+}
+
+const TOGGLE_REST_PS: f64 = 250.0;
+
+const ASSERTION_REST_PS: f64 = 750.0;
+
+/// The internal energy of an assertion that switches the outputs in the
+/// stand-in, in fJ, by its ramp and the load on each output.
+fn assertion_energy(ramp_ps: f64, load_ff: f64) -> f64 {
+    20.0 + ramp_ps / 8.0 + load_ff / 4.0
+}
+
+/// The supply charge of an energy deck, in fC: the event's own energy, the
+/// load of each output that rises and the leakage of the asserted rest.
+fn assertion_supply(flop: &Flop, cell: &Cell, a: &Assertion, volts: f64) -> f64 {
+    let pin = flop.find(a.pin);
+    let rising = cell
+        .pins
+        .iter()
+        .filter_map(|p| p.function.as_ref())
+        .filter(|f| f.eval(&|name: &str| Some((name == "IQ") == pin.state_high)))
+        .count();
+    let after = Rest {
+        clock: "CK",
+        clock_edge: a.clock_edge,
+        data: "D",
+        clock_high: !flop.rising,
+        data_high: !pin.state_high,
+        state_high: pin.state_high,
+        clock_ramp_ps: a.clock_ramp_ps,
+        data_ramp_ps: a.clock_ramp_ps,
+        resets: flop
+            .pins
+            .iter()
+            .map(|p| (p.name, p.active_high == (p.name == a.pin)))
+            .collect(),
+    };
+    (assertion_energy(a.ramp_ps, a.load_ff)
+        + rising as f64 * a.load_ff * volts * volts
+        + 1000.0 * volts * current(flop, &after) * ASSERTION_REST_PS)
+        / volts
+}
+
 impl Simulator for Fake {
+    fn toggle(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        toggles: &[Toggle<'_>],
+    ) -> Result<Vec<Toggled>, Error> {
+        let flop = Flop::get(&cell.name);
+        let volts = corner.voltage;
+        Ok(toggles
+            .iter()
+            .map(|t| {
+                let mut state = t.from.clone();
+                let supply_fc = [0, 1].map(|_| {
+                    let mut levels: BTreeMap<&str, bool> = state.resets.iter().copied().collect();
+                    levels.insert("CK", state.clock_high);
+                    levels.insert("D", state.data_high);
+                    let energy = edge_energy(t.pin, &levels, state.state_high);
+                    if t.pin == "D" {
+                        state.data_high = !state.data_high;
+                    } else {
+                        let reset = state.resets.iter_mut().find(|r| r.0 == t.pin).unwrap();
+                        reset.1 = !reset.1;
+                    }
+                    (energy + 1000.0 * volts * current(flop, &state) * TOGGLE_REST_PS) / volts
+                });
+                assert_eq!(state, t.from);
+                Toggled {
+                    supply_fc,
+                    rest_ps: [TOGGLE_REST_PS; 2],
+                }
+            })
+            .collect())
+    }
+
     fn simulate(&self, _: &Cell, _: Corner, _: &[Stimulus]) -> Result<Vec<Measurement>, Error> {
         panic!("a flip-flop has no combinational stimuli")
     }
@@ -343,18 +567,34 @@ impl Simulator for Fake {
         Ok(states
             .iter()
             .map(|r| {
-                let reset = r.reset.expect("the reset pin is driven");
-                assert_eq!(reset.0, flop.pin);
-                if reset.1 == flop.active_high {
-                    assert_eq!(r.state_high, flop.state_high);
+                // Every asynchronous pin is driven, the clear before the
+                // preset; a pin held asserted forces the bit to its reset
+                // state, and both together to the first variable's
+                // `clear_preset_var1` level.
+                let mut driven: Vec<_> = r
+                    .resets
+                    .iter()
+                    .map(|(pin, _)| flop.find(pin).name)
+                    .collect();
+                driven.sort_unstable();
+                let mut declared: Vec<_> = flop.pins.iter().map(|pin| pin.name).collect();
+                declared.sort_unstable();
+                assert_eq!(driven, declared, "{}", flop.cell);
+                let asserted: Vec<_> = r
+                    .resets
+                    .iter()
+                    .map(|(name, high)| *high == flop.find(name).active_high)
+                    .collect();
+                if let Some((first, _)) = flop.both.filter(|_| asserted.iter().all(|&a| a)) {
+                    assert_eq!(r.state_high, first, "{}", flop.cell);
+                } else {
+                    for ((name, _), _) in r.resets.iter().zip(&asserted).filter(|(_, a)| **a) {
+                        assert_eq!(r.state_high, flop.find(name).state_high, "{}", flop.cell);
+                    }
                 }
                 assert_eq!((r.clock, r.data), ("CK", "D"));
                 assert_eq!(r.clock_edge == Rise, flop.rising);
-                1e-9 * (1.0
-                    + 2.0 * u8::from(r.clock_high) as f64
-                    + 3.0 * u8::from(r.data_high) as f64
-                    + 4.0 * u8::from(r.state_high) as f64
-                    + 8.0 * u8::from(reset.1) as f64)
+                current(flop, r)
             })
             .collect())
     }
@@ -372,12 +612,22 @@ impl Simulator for Fake {
             .map(|c| {
                 self.calls.set(self.calls.get() + 1);
                 assert_eq!((c.clock, c.data), ("CK", "D"));
-                assert!(flop.inverting || c.output == "Q");
+                let first = if flop.inverting { "QN" } else { "Q" };
+                assert!(
+                    flop.outputs == 2 || c.output == first,
+                    "{}/{output} has one output {first}",
+                    flop.cell,
+                    output = c.output
+                );
                 assert_eq!(c.clock_edge == Rise, flop.rising);
-                assert_eq!((c.rise_v, c.fall_v), (0.9, 0.6));
-                let reset = c.reset.expect("the reset pin is driven");
-                let (pin, active_high) = reset.pin();
-                assert_eq!((pin, active_high), (flop.pin, flop.active_high));
+                assert_eq!((c.rise_v, c.fall_v), self.input_thresholds_v);
+                // A capture with no asynchronous part names no pin: every
+                // pin then rests inactive. One with a part names its pin.
+                let reset = c.reset;
+                if let Some(reset) = reset {
+                    let (pin, active_high) = reset.pin();
+                    assert_eq!(flop.find(pin).active_high, active_high, "{c:?}");
+                }
                 // Reconstruct the PWL endpoints independently from the input
                 // threshold voltages.
                 let endpoints = |at: f64, rising: bool, width: f64| {
@@ -409,11 +659,11 @@ impl Simulator for Fake {
                     c.load_all_outputs
                 );
                 let outcome = match (c.data_at_ps, reset) {
-                    // The reset inactive and the data at the stored bit
+                    // The pins inactive and the data at the stored bit
                     // from the start: the output holds through the edge.
                     // The clock energies follow the stand-in's rule, as in
-                    // the sequential tests, through the inactive pin.
-                    (None, Reset::Inactive { .. }) => {
+                    // the sequential tests, through the inactive pins.
+                    (None, None) => {
                         assert_eq!(c.output_edge, captured(!c.data_high, c.output == "QN"));
                         Outcome {
                             delay_ps: None,
@@ -426,9 +676,9 @@ impl Simulator for Fake {
                             rest_ps: [0.0; 2],
                         }
                     }
-                    // The reset inactive and the data a settled margin
+                    // The pins inactive and the data a settled margin
                     // before the edge: the edge captures the other bit.
-                    (Some((_, None)), Reset::Inactive { .. }) => {
+                    (Some((_, None)), None) => {
                         assert_eq!(c.output_edge, captured(c.data_high, c.output == "QN"));
                         Outcome {
                             delay_ps: Some(settled_delay(
@@ -452,9 +702,9 @@ impl Simulator for Fake {
                             rest_ps: [0.0; 2],
                         }
                     }
-                    // The reset inactive: the clock-to-output, setup and
+                    // The pins inactive: the clock-to-output, setup and
                     // hold captures, as for a flip-flop without a reset.
-                    (Some((_, Some(_))), Reset::Inactive { .. }) => {
+                    (Some((_, Some(_))), None) => {
                         let (first_at, second_at) = Self::transitions(c);
                         let first = endpoints(first_at, !c.data_high, c.data_ramp_ps);
                         let second = endpoints(second_at, c.data_high, c.data_ramp_ps);
@@ -481,18 +731,21 @@ impl Simulator for Fake {
                             rest_ps: [0.0; 2],
                         }
                     }
-                    // The reset asserted throughout, or until it releases:
-                    // the data sits at the value opposite to the reset
-                    // state, and the output ends at the reset level unless
-                    // the edge captures.
-                    (None, reset) => {
-                        assert_eq!(c.data_high, !flop.state_high);
+                    // One reset asserted throughout, or until it releases,
+                    // and the other inactive: the data sits at the value
+                    // opposite to that reset's state, and the output ends
+                    // at its level unless the edge captures.
+                    (None, reset @ Some(_)) => {
+                        let reset = reset.expect("a reset trial names its pin");
+                        let (name, _) = reset.pin();
+                        let pin = flop.find(name);
+                        assert_eq!(c.data_high, !pin.state_high);
                         assert_eq!(
                             c.output_edge == Rise,
                             c.data_high != flop.inverting,
                             "the edge the output takes when the edge captures: {c:?}"
                         );
-                        let edge = flop.release();
+                        let edge = pin.release();
                         let lead = reset.release().map(|(at, _)| measured - at);
                         if let Some((at, ramp_ps)) = reset.release() {
                             let release = endpoints(at, edge == Rise, ramp_ps);
@@ -513,7 +766,8 @@ impl Simulator for Fake {
                             Behaviour::CapturesAsserted
                             | Behaviour::Model
                             | Behaviour::NeverAsserts
-                            | Behaviour::WeakAssertion => {
+                            | Behaviour::WeakAssertion
+                            | Behaviour::WrongBoth => {
                                 if clean {
                                     Some(settled)
                                 } else if late {
@@ -567,15 +821,15 @@ impl Simulator for Fake {
                 self.calls.set(self.calls.get() + 1);
                 assert_eq!((a.clock, a.data), ("CK", "D"));
                 assert_eq!(a.clock_edge == Rise, flop.rising);
-                assert_eq!((a.pin, a.active_high), (flop.pin, flop.active_high));
-                assert_eq!((a.rise_v, a.fall_v), (0.9, 0.6));
-                // The data sits at the value opposite to the reset state,
-                // and the output goes to that state, as its inversion shows
-                // it.
+                assert_eq!((a.rise_v, a.fall_v), self.input_thresholds_v);
                 let inverting = a.output == "QN";
-                assert!(flop.inverting || a.output == "Q");
-                assert_eq!(a.data_high, !flop.state_high, "{a:?}");
-                assert_eq!(a.output_edge == Rise, flop.state_high != inverting, "{a:?}");
+                let first = if flop.inverting { "QN" } else { "Q" };
+                assert!(
+                    flop.outputs == 2 || a.output == first,
+                    "{}/{output} has one output {first}",
+                    flop.cell,
+                    output = a.output
+                );
                 // Reconstruct the PWL endpoints independently from the input
                 // threshold voltages.
                 let endpoints = |at: f64, rising: bool, width: f64| {
@@ -605,19 +859,90 @@ impl Simulator for Fake {
                 let [init, returned] = a.clock_at_ps;
                 let init = endpoints(init, flop.rising, a.clock_ramp_ps);
                 let returned = endpoints(returned, !flop.rising, a.clock_ramp_ps);
-                let assertion = other(flop.release());
-                let asserted = endpoints(a.assert_at_ps, assertion == Rise, a.ramp_ps);
-                assert!(
-                    0.0 < init.0
-                        && init.1 < returned.0
-                        && asserted.0 - returned.1 >= SETTINGS.settled_ps - 1e-9
-                        && asserted.1 <= a.horizon_ps + 1e-9,
-                    "ramps out of order: {a:?}"
-                );
+                assert!(0.0 < init.0 && init.1 < returned.0, "{a:?}");
+                for (pin, rising) in [(a.pin, a.active_high)].into_iter().chain(a.asserted) {
+                    let (start, end) = endpoints(a.assert_at_ps, rising, a.ramp_ps);
+                    assert!(
+                        start - returned.1 >= SETTINGS.settled_ps - 1e-9,
+                        "{pin} starts before the clock has settled: {a:?}"
+                    );
+                    assert!(
+                        end <= a.horizon_ps + 1e-9,
+                        "{pin} ends past the horizon: {a:?}"
+                    );
+                }
                 assert!(SWEEP.loads_ff.contains(&a.load_ff), "{a:?}");
+                if let Some((other, active_high)) = a.asserted {
+                    // Both pins cross together. Each output ends at its
+                    // declared level, regardless of the captured data.
+                    let [clear, preset] = flop.pins else {
+                        panic!("both pins on {}", flop.cell)
+                    };
+                    assert_eq!(
+                        (a.pin, a.active_high),
+                        (clear.name, clear.active_high),
+                        "{a:?}"
+                    );
+                    assert_eq!(
+                        (other, active_high),
+                        (preset.name, preset.active_high),
+                        "{a:?}"
+                    );
+                    let ff = cell.ff.as_ref().unwrap();
+                    // An omitted value is the inverse of the other.
+                    let var2 = match ff.clear_preset_var2 {
+                        Some(ClearPreset::High) => true,
+                        Some(ClearPreset::Low) => false,
+                        None => ff.clear_preset_var1 != Some(ClearPreset::High),
+                        // The characterizer refuses these before any deck.
+                        _ => unreachable!(),
+                    };
+                    let var1 = match ff.clear_preset_var1 {
+                        Some(ClearPreset::High) => true,
+                        Some(ClearPreset::Low) => false,
+                        None => !var2,
+                        _ => unreachable!(),
+                    };
+                    assert!(flop.both.is_some(), "{}", flop.cell);
+                    let reset_high = if inverting { var2 } else { var1 };
+                    let expected = if self.behaviour == Behaviour::WrongBoth && inverting {
+                        !reset_high
+                    } else {
+                        reset_high
+                    };
+                    let level = |high: bool| if high { 1.0 } else { 0.0 };
+                    return Ok(Outcome {
+                        delay_ps: None,
+                        slew_ps: None,
+                        final_v: level(expected),
+                        clock_charge_fc: 0.0,
+                        data_charge_fc: 0.0,
+                        reset_charge_fc: RESET_CHARGE * a.ramp_ps,
+                        supply_fc: [0.0; 2],
+                        rest_ps: [0.0; 2],
+                    });
+                }
+                // The data sits at the value opposite to the reset state,
+                // and the output goes to that state, as its inversion shows
+                // it.
+                let pin = flop.find(a.pin);
+                let supply_fc = if a.load_all_outputs {
+                    // An energy deck settles for at least 2 ns after the
+                    // ramp and starts 1 ns or more after the clock.
+                    let (start, end) = endpoints(a.assert_at_ps, a.active_high, a.ramp_ps);
+                    assert!(a.horizon_ps - end >= 2000.0 - 1e-9, "{a:?}");
+                    assert!(start - returned.1 >= 1000.0 - 1e-9, "{a:?}");
+                    [0.0, assertion_supply(flop, cell, a, corner.voltage)]
+                } else {
+                    [0.0; 2]
+                };
+                let rest_ps = [0.0, ASSERTION_REST_PS];
+                assert_eq!(a.active_high, pin.active_high, "{a:?}");
+                assert_eq!(a.data_high, !pin.state_high, "{a:?}");
+                assert_eq!(a.output_edge == Rise, pin.state_high != inverting, "{a:?}");
                 let (ramp_ps, load_ff) = (a.ramp_ps, a.load_ff);
                 let level = |high: bool| if high { 1.0 } else { 0.0 };
-                let reset_high = flop.state_high != inverting;
+                let reset_high = pin.state_high != inverting;
                 let charge_fc = RESET_CHARGE * ramp_ps;
                 Ok(match self.behaviour {
                     // The output stays where the capture left it.
@@ -649,8 +974,8 @@ impl Simulator for Fake {
                         clock_charge_fc: 0.0,
                         data_charge_fc: 0.0,
                         reset_charge_fc: charge_fc,
-                        supply_fc: [0.0; 2],
-                        rest_ps: [0.0; 2],
+                        supply_fc,
+                        rest_ps,
                     },
                 })
             })
@@ -728,54 +1053,59 @@ fn reset_tables_timing_types_and_run_report() {
             (ff.variable1.as_str(), ff.variable2.as_str()),
             ("IQ", "IQN")
         );
-        let release = flop.release();
-        // The reset pin states its capacitance and, related to the clock,
+        // Each reset pin states its capacitance and, related to the clock,
         // a recovery and a removal check, each with the table of the
         // release edge alone.
-        let pin = cell.pin(flop.pin).unwrap();
-        assert_eq!(pin.capacitance, Some(RESET_CHARGE * ramp(40.0, release)));
-        assert_eq!(pin.timing.len(), 2);
-        for (kind, check_kind) in [
-            (reset_kinds(flop).0, Check::Recovery),
-            (reset_kinds(flop).1, Check::Removal),
-        ] {
-            let group = check(&lib, flop.cell, flop.pin, kind);
-            assert_eq!(group.related_pin.as_deref(), Some("CK"));
-            let table = if release == Rise {
-                assert!(group.fall_constraint.is_none(), "{kind:?}");
-                &group.rise_constraint
-            } else {
-                assert!(group.rise_constraint.is_none(), "{kind:?}");
-                &group.fall_constraint
-            };
+        for pin in flop.pins {
+            let release = pin.release();
+            let pin_cell = cell.pin(pin.name).unwrap();
             assert_eq!(
-                variables(table),
-                (
-                    Variable::RelatedPinTransition,
-                    Variable::ConstrainedPinTransition
-                )
+                pin_cell.capacitance,
+                Some(RESET_CHARGE * ramp(40.0, release))
             );
-            assert_eq!(
-                axes(table),
-                (SWEEP.slews_ps.to_vec(), SWEEP.slews_ps.to_vec())
-            );
-            for &clock_slew in SWEEP.slews_ps {
-                for &release_slew in SWEEP.slews_ps {
-                    let written = value(table, clock_slew, release_slew);
-                    assert!(
-                        verified(written, check_kind, release),
-                        "{} {kind:?}: {written}",
-                        flop.cell
-                    );
-                    // Negative controls: the failing side of the final
-                    // bracket, and the other check's threshold, fail.
-                    assert!(!verified(written - resolution, check_kind, release));
-                    let swapped = if check_kind == Check::Recovery {
-                        Check::Removal
-                    } else {
-                        Check::Recovery
-                    };
-                    assert!(!verified(written, swapped, release));
+            assert_eq!(pin_cell.timing.len(), 2);
+            for (kind, check_kind) in [
+                (reset_kinds(flop).0, Check::Recovery),
+                (reset_kinds(flop).1, Check::Removal),
+            ] {
+                let group = check(&lib, flop.cell, pin.name, kind);
+                assert_eq!(group.related_pin.as_deref(), Some("CK"));
+                let table = if release == Rise {
+                    assert!(group.fall_constraint.is_none(), "{kind:?}");
+                    &group.rise_constraint
+                } else {
+                    assert!(group.rise_constraint.is_none(), "{kind:?}");
+                    &group.fall_constraint
+                };
+                assert_eq!(
+                    variables(table),
+                    (
+                        Variable::RelatedPinTransition,
+                        Variable::ConstrainedPinTransition
+                    )
+                );
+                assert_eq!(
+                    axes(table),
+                    (SWEEP.slews_ps.to_vec(), SWEEP.slews_ps.to_vec())
+                );
+                for &clock_slew in SWEEP.slews_ps {
+                    for &release_slew in SWEEP.slews_ps {
+                        let written = value(table, clock_slew, release_slew);
+                        assert!(
+                            verified(written, check_kind, release),
+                            "{} {kind:?}: {written}",
+                            flop.cell
+                        );
+                        // Negative controls: the failing side of the final
+                        // bracket, and the other check's threshold, fail.
+                        assert!(!verified(written - resolution, check_kind, release));
+                        let swapped = if check_kind == Check::Recovery {
+                            Check::Removal
+                        } else {
+                            Check::Recovery
+                        };
+                        assert!(!verified(written, swapped, release));
+                    }
                 }
             }
         }
@@ -813,7 +1143,7 @@ fn reset_tables_timing_types_and_run_report() {
             outputs.push(pin.name.as_str());
             let inverting = pin.name == "QN";
             let arc = &pin.timing[0];
-            assert_eq!(pin.timing.len(), 2, "{}", flop.cell);
+            assert_eq!(pin.timing.len(), 1 + flop.pins.len(), "{}", flop.cell);
             assert_eq!(arc.related_pin.as_deref(), Some("CK"));
             assert_eq!(arc.timing_sense, Some(TimingSense::NonUnate));
             assert_eq!(
@@ -849,94 +1179,101 @@ fn reset_tables_timing_types_and_run_report() {
                 }
             }
         }
-        // The assertion of the reset pin gives each output a second arc,
+        // The assertion of each reset pin gives each output a further arc,
         // from the pin, with the delay and transition of the edge to the
         // reset state alone: a clear where the output falls and a preset
         // where it rises, unate by the directions of the assertion and that
         // edge. The assertion is the edge opposite to the release.
-        let assertion = other(release);
-        for pin in cell.pins.iter().filter(|pin| pin.function.is_some()) {
-            let inverting = pin.name == "QN";
-            let output_edge = if flop.state_high != inverting {
-                Rise
-            } else {
-                Fall
-            };
-            let arc = &pin.timing[1];
-            assert_eq!(arc.related_pin.as_deref(), Some(flop.pin), "{}", flop.cell);
-            assert_eq!(
-                arc.timing_type,
-                Some(if output_edge == Rise {
-                    TimingType::Preset
+        for (index, reset) in flop.pins.iter().enumerate() {
+            let assertion = other(reset.release());
+            for pin in cell.pins.iter().filter(|pin| pin.function.is_some()) {
+                let inverting = pin.name == "QN";
+                let output_edge = if reset.state_high != inverting {
+                    Rise
                 } else {
-                    TimingType::Clear
-                }),
-                "{}",
-                flop.cell
-            );
-            assert_eq!(
-                arc.timing_sense,
-                Some(if (assertion == Rise) == (output_edge == Rise) {
-                    TimingSense::PositiveUnate
-                } else {
-                    TimingSense::NegativeUnate
-                }),
-                "{}",
-                flop.cell
-            );
-            let (delay, transition, no_delay, no_transition) = if output_edge == Rise {
-                (
-                    &arc.cell_rise,
-                    &arc.rise_transition,
-                    &arc.cell_fall,
-                    &arc.fall_transition,
-                )
-            } else {
-                (
-                    &arc.cell_fall,
-                    &arc.fall_transition,
-                    &arc.cell_rise,
-                    &arc.rise_transition,
-                )
-            };
-            assert!(
-                no_delay.is_none() && no_transition.is_none(),
-                "{}/{}",
-                flop.cell,
-                pin.name
-            );
-            for table in [delay, transition] {
+                    Fall
+                };
+                let arc = &pin.timing[1 + index];
                 assert_eq!(
-                    (variables(table), axes(table)),
+                    arc.related_pin.as_deref(),
+                    Some(reset.name),
+                    "{}",
+                    flop.cell
+                );
+                assert_eq!(
+                    arc.timing_type,
+                    Some(if output_edge == Rise {
+                        TimingType::Preset
+                    } else {
+                        TimingType::Clear
+                    }),
+                    "{}",
+                    flop.cell
+                );
+                assert_eq!(
+                    arc.timing_sense,
+                    Some(if (assertion == Rise) == (output_edge == Rise) {
+                        TimingSense::PositiveUnate
+                    } else {
+                        TimingSense::NegativeUnate
+                    }),
+                    "{}",
+                    flop.cell
+                );
+                let (delay, transition, no_delay, no_transition) = if output_edge == Rise {
                     (
-                        (
-                            Variable::InputNetTransition,
-                            Variable::TotalOutputNetCapacitance
-                        ),
-                        (SWEEP.slews_ps.to_vec(), SWEEP.loads_ff.to_vec())
-                    ),
+                        &arc.cell_rise,
+                        &arc.rise_transition,
+                        &arc.cell_fall,
+                        &arc.fall_transition,
+                    )
+                } else {
+                    (
+                        &arc.cell_fall,
+                        &arc.fall_transition,
+                        &arc.cell_rise,
+                        &arc.rise_transition,
+                    )
+                };
+                assert!(
+                    no_delay.is_none() && no_transition.is_none(),
                     "{}/{}",
                     flop.cell,
                     pin.name
                 );
-            }
-            for &slew in SWEEP.slews_ps {
-                for &load in SWEEP.loads_ff {
-                    let ramp_ps = ramp(slew, assertion);
+                for table in [delay, transition] {
                     assert_eq!(
-                        value(delay, slew, load),
-                        ASSERTED_DELAY + ramp_ps + load,
+                        (variables(table), axes(table)),
+                        (
+                            (
+                                Variable::InputNetTransition,
+                                Variable::TotalOutputNetCapacitance
+                            ),
+                            (SWEEP.slews_ps.to_vec(), SWEEP.loads_ff.to_vec())
+                        ),
                         "{}/{}",
                         flop.cell,
                         pin.name
                     );
-                    assert_eq!(
-                        value(transition, slew, load),
-                        (ASSERTED_SLEW + ramp_ps + load) / 0.8,
-                        "{}/{}",
-                        flop.cell,
-                        pin.name
-                    );
+                }
+                for &slew in SWEEP.slews_ps {
+                    for &load in SWEEP.loads_ff {
+                        let ramp_ps = ramp(slew, assertion);
+                        assert_eq!(
+                            value(delay, slew, load),
+                            ASSERTED_DELAY + ramp_ps + load,
+                            "{}/{}",
+                            flop.cell,
+                            pin.name
+                        );
+                        assert_eq!(
+                            value(transition, slew, load),
+                            (ASSERTED_SLEW + ramp_ps + load) / 0.8,
+                            "{}/{}",
+                            flop.cell,
+                            pin.name
+                        );
+                    }
                 }
             }
         }
@@ -945,30 +1282,64 @@ fn reset_tables_timing_types_and_run_report() {
             Some(2.0 * ramp(40.0, clock_edge))
         );
         assert_eq!(cell.pin("D").unwrap().capacitance, Some(ramp(40.0, Rise)));
-        // The engine reads the library, reports both checks on the pin and
+        // The engine reads the library, reports both checks on each pin and
         // times a path from the pin through each of its assertion arcs, at
         // the slowest and the fastest slew of the grid.
-        common::reset_checks(&lib, flop.cell, flop.pin, flop.rising, release);
-        for slew in [SWEEP.slews_ps[0], SWEEP.slews_ps[SWEEP.slews_ps.len() - 1]] {
-            common::assertion_paths(&lib, flop.cell, flop.pin, &outputs, assertion, [slew, slew]);
+        for reset in flop.pins {
+            common::reset_checks(
+                &lib,
+                flop.cell,
+                "CK",
+                "D",
+                outputs[0],
+                reset.name,
+                flop.rising,
+                reset.release(),
+            );
+            for slew in [SWEEP.slews_ps[0], SWEEP.slews_ps[SWEEP.slews_ps.len() - 1]] {
+                common::assertion_paths(
+                    &lib,
+                    flop.cell,
+                    "CK",
+                    "D",
+                    reset.name,
+                    &outputs,
+                    other(reset.release()),
+                    [slew, slew],
+                    &[],
+                );
+            }
         }
     }
     // The runs reported per table point add up to the captures the stand-in
     // saw, besides the settled captures of the clock-to-output grid, the
     // assertions of the reset pin's and, per grid point, the two holds and
-    // the two toggles of each output.
+    // the two toggles of each output. Each pin also asserts once per grid
+    // point for its energy.
     let grid = SWEEP.slews_ps.len() * SWEEP.loads_ff.len();
     let settled: usize = FLOPS.iter().map(|f| f.outputs).sum::<usize>() * grid * 2;
-    let asserted: usize = FLOPS.iter().map(|f| f.outputs).sum::<usize>() * grid;
-    let power = FLOPS.len() * 4 * grid;
+    let asserted: usize = FLOPS
+        .iter()
+        .map(|f| f.outputs * f.pins.len())
+        .sum::<usize>()
+        * grid;
+    let both: usize = FLOPS
+        .iter()
+        .map(|f| f.both.map_or(0, |_| 2 * f.outputs))
+        .sum();
+    let power = FLOPS.len() * 4 * grid + FLOPS.iter().map(|f| f.pins.len()).sum::<usize>() * grid;
     assert_eq!(
-        report.searches.iter().map(|s| s.runs).sum::<usize>() + settled + asserted + power,
+        report.searches.iter().map(|s| s.runs).sum::<usize>() + settled + asserted + both + power,
         fake.calls.get()
     );
-    // Per cell: setup and hold over two data edges, recovery and removal
-    // over the one release edge, at every pair of slews.
+    // Per cell: setup and hold over two data edges and, per asynchronous
+    // pin, recovery and removal over its one release edge, at every pair
+    // of slews.
     let points = SWEEP.slews_ps.len() * SWEEP.slews_ps.len();
-    assert_eq!(report.searches.len(), FLOPS.len() * 6 * points);
+    assert_eq!(
+        report.searches.len(),
+        FLOPS.iter().map(|f| 4 + 2 * f.pins.len()).sum::<usize>() * points
+    );
     // The entries follow the file: cells, pins, timing groups and table
     // points, including where the reset pin comes before the data pin.
     let mut written = Vec::new();
@@ -1021,6 +1392,7 @@ fn reset_tables_timing_types_and_run_report() {
     assert_eq!(reported, written);
     for s in &report.searches {
         let flop = Flop::get(&s.cell);
+        let reset = flop.pins.iter().find(|pin| pin.name == s.pin);
         let rising = flop.rising;
         let kind = match (s.check, rising) {
             (Check::Setup, true) => TimingType::SetupRising,
@@ -1032,13 +1404,15 @@ fn reset_tables_timing_types_and_run_report() {
             (Check::Removal, true) => TimingType::RemovalRising,
             (Check::Removal, false) => TimingType::RemovalFalling,
         };
-        // A reset check sits on the reset pin, with its release edge alone.
+        // A reset check sits on its reset pin, with its release edge alone.
         match s.check {
             Check::Recovery | Check::Removal => {
-                assert_eq!(s.pin, flop.pin, "{s:?}");
-                assert_eq!(s.edge, flop.release(), "{s:?}");
+                assert_eq!(s.edge, reset.expect("the reset pin").release(), "{s:?}");
             }
-            Check::Setup | Check::Hold => assert_eq!(s.pin, "D"),
+            Check::Setup | Check::Hold => {
+                assert_eq!(s.pin, "D");
+                assert!(reset.is_none(), "{s:?}");
+            }
         }
         let group = check(&lib, &s.cell, &s.pin, kind);
         let table = if s.edge == Rise {
@@ -1054,17 +1428,19 @@ fn reset_tables_timing_types_and_run_report() {
 #[test]
 fn reset_search_on_the_stand_in_thresholds() {
     for flop in &FLOPS {
-        for check_kind in [Check::Recovery, Check::Removal] {
-            let found = search::find(&SETTINGS.limits, |m| {
-                Ok::<_, ()>(reset_passes(check_kind, flop.release(), m))
-            })
-            .unwrap();
-            assert!(reset_passes(check_kind, flop.release(), found.passing_ps));
-            assert!(!reset_passes(check_kind, flop.release(), found.failing_ps));
-            assert!(
-                found.passing_ps - reset_threshold(check_kind, flop.release())
-                    <= SETTINGS.limits.resolution_ps
-            );
+        for pin in flop.pins {
+            for check_kind in [Check::Recovery, Check::Removal] {
+                let found = search::find(&SETTINGS.limits, |m| {
+                    Ok::<_, ()>(reset_passes(check_kind, pin.release(), m))
+                })
+                .unwrap();
+                assert!(reset_passes(check_kind, pin.release(), found.passing_ps));
+                assert!(!reset_passes(check_kind, pin.release(), found.failing_ps));
+                assert!(
+                    found.passing_ps - reset_threshold(check_kind, pin.release())
+                        <= SETTINGS.limits.resolution_ps
+                );
+            }
         }
     }
 }
@@ -1125,6 +1501,26 @@ fn the_assertion_ramp_starts_after_the_clock_settles_with_unequal_slew_windows()
 }
 
 #[test]
+fn simultaneous_assertion_allows_for_the_later_end_of_the_preset_ramp() {
+    // At 5 % the falling clear crosses late in its ramp and the rising
+    // preset crosses early. The preset is still moving after the clear ends.
+    let skeleton = LIB
+        .replace(
+            "input_threshold_pct_rise : 90",
+            "input_threshold_pct_rise : 5",
+        )
+        .replace(
+            "input_threshold_pct_fall : 60",
+            "input_threshold_pct_fall : 5",
+        );
+    let simulator = Fake {
+        input_thresholds_v: (0.05, 0.05),
+        ..Fake::new()
+    };
+    characterize(&skeleton, &SWEEP, &simulator).unwrap();
+}
+
+#[test]
 fn an_output_that_does_not_take_the_reset_level_is_a_typed_error() {
     // The first cell and output of the skeleton, on the assertion at the
     // first slew and load of the grid: the output never crosses when the
@@ -1170,14 +1566,6 @@ fn unsupported_resets_are_refused_before_capture() {
     // Each edit breaks the first cell of the skeleton, DFFRN, so nothing
     // reaches the simulator.
     let edits = [
-        // Both a clear and a preset.
-        |lib: &str| {
-            lib.replacen(
-                "clear : \"RN'\";",
-                "clear : \"RN'\";\n            clear_preset_var1 : L;\n            preset : \"D\";",
-                1,
-            )
-        },
         // A clear that names more than one pin, or none.
         |lib: &str| lib.replacen("clear : \"RN'\";", "clear : \"RN' & D\";", 1),
         |lib: &str| lib.replacen("clear : \"RN'\";", "clear : \"0\";", 1),
@@ -1196,7 +1584,6 @@ fn unsupported_resets_are_refused_before_capture() {
         },
     ];
     let messages = [
-        "expected at most one of clear and preset in DFFRN",
         "expected clear of DFFRN to name one pin",
         "expected clear of DFFRN to name one pin",
         "expected a table-free skeleton of a flip-flop with one clock and one data input and its clear or preset pin for DFFRN",
@@ -1233,17 +1620,142 @@ fn unsupported_resets_are_refused_before_capture() {
 }
 
 #[test]
+fn unsupported_clear_preset_values_are_refused_before_capture() {
+    // The cells preceding DFFRP are characterized before its invalid
+    // declaration is encountered.
+    let edits = [
+        // A value that states no level for an output to be checked at.
+        ("clear_preset_var1 : L;", "clear_preset_var1 : N;"),
+        ("clear_preset_var2 : H;", "clear_preset_var2 : T;"),
+        ("clear_preset_var2 : H;", "clear_preset_var2 : X;"),
+        ("clear_preset_var1 : L;", "clear_preset_var1 : X;"),
+    ];
+    let messages = [
+        "unsupported clear_preset_var1 : N in DFFRP",
+        "unsupported clear_preset_var2 : T in DFFRP",
+        "unsupported clear_preset_var2 : X in DFFRP",
+        "unsupported clear_preset_var1 : X in DFFRP",
+    ];
+    // Both pins naming one pin, a pin the cell does not declare, and both
+    // values omitted: the Liberty reader's errors.
+    for (from, to) in [
+        ("preset : \"P\";", "preset : \"RN\";"),
+        ("preset : \"P\";", "preset : \"S\";"),
+        (
+            "clear_preset_var1 : L;\n            clear_preset_var2 : H;",
+            "",
+        ),
+    ] {
+        let edited = LIB.replacen(from, to, 1);
+        assert_ne!(edited, LIB, "{to}");
+        assert!(matches!(
+            characterize(&edited, &SWEEP, &Fake::new()),
+            Err(Error::Liberty(_))
+        ));
+    }
+    for (i, (from, to)) in edits.into_iter().enumerate() {
+        let edited = LIB.replacen(from, to, 1);
+        assert_ne!(edited, LIB, "edit {i} changed nothing");
+        let fake = Fake::new();
+        let err = characterize(&edited, &SWEEP, &fake).unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "edit {i}: {err:?}");
+        assert!(err.to_string().contains(messages[i]), "edit {i}: {err}");
+        // The cells before DFFRP took their decks, and the refused cell
+        // none: DFFRN and DFFP alone.
+        assert!(fake.calls.get() > 0, "edit {i}");
+    }
+    // A value alone needs both pins: the Liberty reader's error.
+    let edited = LIB.replacen(
+        "clear : \"RN'\";",
+        "clear : \"RN'\";\n            clear_preset_var1 : L;",
+        1,
+    );
+    assert!(matches!(
+        characterize(&edited, &SWEEP, &Fake::new()),
+        Err(Error::Liberty(_))
+    ));
+}
+
+#[test]
+fn both_pins_asserted_check_each_output_against_its_function() {
+    // The stand-in disagrees on the inverting output of DFFRP, which names
+    // IQN and must end high: the error names the cell, both pins, the
+    // output and the level it was to take.
+    let err = characterize(LIB, &SWEEP, &Fake::behaving(Behaviour::WrongBoth)).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            Error::ResetLevels { cell, clear, preset, output, edge: Rise, reading: 0.0 }
+                if cell == "DFFRP" && clear == "RN" && preset == "P" && output == "QN"
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        err.to_string(),
+        "DFFRP/QN: ends at 0 V with RN and P asserted, where its clear_preset_var levels make it rise"
+    );
+    // With the second value equal to the first, the inverting output is
+    // checked against clear_preset_var2, not against the inverse of the
+    // first: the stand-in, which reads the group, follows it, so a cell
+    // whose both-asserted state is L, L passes.
+    let equal = LIB.replacen(
+        "clear_preset_var1 : L;\n            clear_preset_var2 : H;",
+        "clear_preset_var1 : L;\n            clear_preset_var2 : L;",
+        1,
+    );
+    assert_ne!(equal, LIB);
+    let text = characterize(&equal, &SWEEP, &Fake::new()).unwrap();
+    let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
+    let cell = lib.cell("DFFRP").unwrap();
+    let ff = cell.ff.as_ref().unwrap();
+    assert_eq!(
+        (ff.clear_preset_var1, ff.clear_preset_var2),
+        (Some(ClearPreset::Low), Some(ClearPreset::Low))
+    );
+    // A stand-in that inverts the second value is refused with the output
+    // named, and one that inverts only the first variable is refused on Q.
+    // There the stand-in's wrong level is the inverse of the first
+    // variable, high: refused on QN, which must end low.
+    let err = characterize(&equal, &SWEEP, &Fake::behaving(Behaviour::WrongBoth)).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            Error::ResetLevels { cell, output, edge: Fall, reading: 1.0, .. }
+                if cell == "DFFRP" && output == "QN"
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
 fn leakage_groups_cover_asserted_and_inactive_clear_and_preset_states() {
     let text = characterize(LIB, &SWEEP, &Fake::new()).unwrap();
     let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
     for flop in &FLOPS {
         let cell = lib.cell(flop.cell).unwrap();
-        assert_eq!(cell.leakage_power.len(), 12);
+        assert_eq!(
+            cell.leakage_power.len(),
+            8 + 4 * flop.pins.len() + 4 * usize::from(flop.both.is_some())
+        );
         let mut largest = 0.0_f64;
         for ck in [false, true] {
             for d in [false, true] {
-                for reset in [false, true] {
+                for levels in 0..1 << flop.pins.len() {
                     for iq in [false, true] {
+                        // The level of each pin in this state: bit i is pin i high.
+                        let level = |i: usize| levels & (1 << i) != 0;
+                        let asserted = |i: usize| level(i) == flop.pins[i].active_high;
+                        // With a pin asserted the bit is its reset state, and
+                        // with both the first variable's both-asserted level;
+                        // every other combination is unrealizable.
+                        let forced = (0..flop.pins.len())
+                            .filter(|&i| asserted(i))
+                            .map(|i| flop.pins[i].state_high)
+                            .reduce(|a, b| a == b && flop.both.unwrap().0 == a);
+                        let unrealizable = match forced {
+                            Some(state) => iq != state,
+                            None => false,
+                        };
                         let selected: Vec<_> = cell
                             .leakage_power
                             .iter()
@@ -1254,24 +1766,28 @@ fn leakage_groups_cover_asserted_and_inactive_clear_and_preset_states() {
                                             "CK" => ck,
                                             "D" => d,
                                             "IQ" => iq,
-                                            name if name == flop.pin => reset,
-                                            other => panic!("unexpected variable {other}"),
+                                            other => level(
+                                                flop.pins
+                                                    .iter()
+                                                    .position(|pin| pin.name == other)
+                                                    .unwrap(),
+                                            ),
                                         })
                                     },
                                 )
                             })
                             .collect();
-                        if reset == flop.active_high && iq != flop.state_high {
+                        if unrealizable {
                             assert!(
                                 selected.is_empty(),
-                                "unrealizable {flop_cell} CK={ck} D={d} reset={reset} IQ={iq}",
-                                flop_cell = flop.cell
+                                "unrealizable {} CK={ck} D={d} levels={levels} IQ={iq}",
+                                flop.cell
                             );
                         } else {
                             assert_eq!(
                                 selected.len(),
                                 1,
-                                "{} CK={ck} D={d} reset={reset} IQ={iq}",
+                                "{} CK={ck} D={d} levels={levels} IQ={iq}",
                                 flop.cell
                             );
                             let expected = 1e-9
@@ -1279,7 +1795,11 @@ fn leakage_groups_cover_asserted_and_inactive_clear_and_preset_states() {
                                     + 2.0 * f64::from(u8::from(ck))
                                     + 3.0 * f64::from(u8::from(d))
                                     + 4.0 * f64::from(u8::from(iq))
-                                    + 8.0 * f64::from(u8::from(reset)))
+                                    + 8.0
+                                        * f64::from(u8::from(
+                                            flop.pins.first().is_none_or(|_| level(0)),
+                                        ))
+                                    + 16.0 * f64::from(u8::from(flop.pins.len() == 2 && level(1))))
                                 * SWEEP.corner.voltage;
                             assert!((selected[0].value - expected).abs() < 1e-12 * expected);
                             largest = largest.max(expected);
@@ -1293,13 +1813,13 @@ fn leakage_groups_cover_asserted_and_inactive_clear_and_preset_states() {
 }
 
 #[test]
-fn clock_power_groups_are_selected_only_with_the_reset_released() {
+fn clock_power_groups_are_selected_only_with_the_resets_released() {
     let text = characterize(LIB, &SWEEP, &Fake::new()).unwrap();
     let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
     for flop in &FLOPS {
         let cell = lib.cell(flop.cell).unwrap();
         let clock = &cell.pins.iter().find(|p| p.name == "CK").unwrap();
-        for reset in [false, true] {
+        for levels in 0..1 << flop.pins.len() {
             for iq in [false, true] {
                 let selected = clock
                     .internal_power
@@ -1310,16 +1830,255 @@ fn clock_power_groups_are_selected_only_with_the_reset_released() {
                             .eval(&|name: &str| {
                                 Some(match name {
                                     "IQ" => iq,
-                                    name if name == flop.pin => reset,
-                                    other => panic!("unexpected variable {other}"),
+                                    other => {
+                                        let i = flop
+                                            .pins
+                                            .iter()
+                                            .position(|pin| pin.name == other)
+                                            .unwrap_or_else(|| {
+                                                panic!("unexpected variable {other}")
+                                            });
+                                        levels & (1 << i) != 0
+                                    }
                                 })
                             })
                     })
                     .count();
-                // The energies were measured with the reset released.
-                let expected = usize::from(reset != flop.active_high);
-                assert_eq!(selected, expected, "{} {reset} IQ={iq}", flop.cell);
+                // The energies were measured with every pin inactive.
+                let released = (0..flop.pins.len())
+                    .all(|i| (levels & (1 << i) != 0) != flop.pins[i].active_high);
+                let expected = usize::from(released);
+                assert_eq!(selected, expected, "{} levels={levels} IQ={iq}", flop.cell);
             }
         }
     }
+}
+
+/// Each output an assertion switches has one group related to the pin, with
+/// the table of its edge alone and no condition: an equal share of the
+/// event's energy, which holds the load of no output.
+#[test]
+fn assertion_power_groups_share_the_event_energy_between_the_outputs() {
+    let text = characterize(LIB, &SWEEP, &Fake::new()).unwrap();
+    let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
+    for flop in &FLOPS {
+        let cell = lib.cell(flop.cell).unwrap();
+        let outputs: Vec<_> = cell.pins.iter().filter(|p| p.function.is_some()).collect();
+        for reset in flop.pins {
+            let mut sum = 0.0;
+            for output in &outputs {
+                let groups: Vec<_> = output
+                    .internal_power
+                    .iter()
+                    .filter(|g| g.related_pin.as_deref() == Some(reset.name))
+                    .collect();
+                let [group] = groups.as_slice() else {
+                    panic!("{}/{} {}: {groups:?}", flop.cell, output.name, reset.name)
+                };
+                assert!(group.when.is_none(), "{group:?}");
+                let rises = output
+                    .function
+                    .as_ref()
+                    .unwrap()
+                    .eval(&|name: &str| Some((name == "IQ") == reset.state_high));
+                let (table, absent) = if rises {
+                    (&group.rise_power, &group.fall_power)
+                } else {
+                    (&group.fall_power, &group.rise_power)
+                };
+                assert!(absent.is_none(), "{group:?}");
+                let table = table.as_ref().unwrap();
+                for &slew in SWEEP.slews_ps {
+                    for &load in SWEEP.loads_ff {
+                        let edge = other(reset.release());
+                        let expected =
+                            assertion_energy(ramp(slew, edge), load) / outputs.len() as f64;
+                        let found = table.eval(slew, load);
+                        assert!(
+                            (found - expected).abs() < 1e-9,
+                            "{}/{} {}: {found} vs {expected} fJ",
+                            flop.cell,
+                            output.name,
+                            reset.name
+                        );
+                    }
+                }
+                sum += table.eval(SWEEP.slews_ps[0], SWEEP.loads_ff[0]);
+            }
+            let edge = other(reset.release());
+            let event = assertion_energy(ramp(SWEEP.slews_ps[0], edge), SWEEP.loads_ff[0]);
+            assert!((sum - event).abs() < 1e-9, "{}: {sum} {event}", flop.cell);
+        }
+    }
+}
+
+/// Every edge of D, clear and preset from every realizable state: one that
+/// keeps the stored bit and every output selects one group holding that
+/// edge's own energy, and one that changes either selects none.
+#[test]
+fn input_power_groups_select_one_value_for_each_holding_edge_and_no_other() {
+    let text = characterize(LIB, &SWEEP, &Fake::new()).unwrap();
+    let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
+    for flop in &FLOPS {
+        let cell = lib.cell(flop.cell).unwrap();
+        let mut inputs = vec!["CK", "D"];
+        inputs.extend(flop.pins.iter().map(|pin| pin.name));
+        // The stored bit the asserted pins force, if any.
+        let forced = |levels: &BTreeMap<&str, bool>| {
+            let asserted: Vec<_> = flop
+                .pins
+                .iter()
+                .filter(|pin| levels[pin.name] == pin.active_high)
+                .collect();
+            match asserted.as_slice() {
+                [] => None,
+                [pin] => Some(pin.state_high),
+                _ => Some(flop.both.unwrap().0),
+            }
+        };
+        // What each output shows: with both pins asserted the levels of the
+        // two state variables, else the bit.
+        let outputs = |levels: &BTreeMap<&str, bool>, state: bool| -> Vec<bool> {
+            let both = flop.both.filter(|_| {
+                flop.pins
+                    .iter()
+                    .all(|pin| levels[pin.name] == pin.active_high)
+            });
+            cell.pins
+                .iter()
+                .filter_map(|pin| pin.function.as_ref())
+                .map(|function| {
+                    function.eval(&|name: &str| {
+                        Some(match (both, name) {
+                            (Some((first, _)), "IQ") => first,
+                            (Some((_, second)), _) => second,
+                            (None, name) => state == (name == "IQ"),
+                        })
+                    })
+                })
+                .collect()
+        };
+        let (mut held, mut changed) = (0, 0);
+        for &pin in inputs.iter().filter(|&&pin| pin != "CK") {
+            let groups = &cell
+                .pins
+                .iter()
+                .find(|p| p.name == pin)
+                .unwrap()
+                .internal_power;
+            for code in 0..1 << inputs.len() {
+                let levels: BTreeMap<&str, bool> = inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &name)| (name, code & (1 << i) != 0))
+                    .collect();
+                for state in [false, true] {
+                    if forced(&levels).is_some_and(|bit| bit != state) {
+                        continue;
+                    }
+                    let mut after = levels.clone();
+                    *after.get_mut(pin).unwrap() ^= true;
+                    let after_state = forced(&after).unwrap_or(state);
+                    let holds = state == after_state
+                        && outputs(&levels, state) == outputs(&after, after_state);
+                    let selected: Vec<_> = groups
+                        .iter()
+                        .filter(|group| {
+                            Expr::parse(group.when.as_deref().unwrap()).unwrap().eval(
+                                &|name: &str| {
+                                    Some(match name {
+                                        "IQ" => state,
+                                        other => {
+                                            assert_ne!(other, pin, "a condition on itself");
+                                            levels[other]
+                                        }
+                                    })
+                                },
+                            )
+                        })
+                        .collect();
+                    let what = format!("{} {pin} from {levels:?} IQ={state}", flop.cell);
+                    if !holds {
+                        assert!(selected.is_empty(), "{what}");
+                        changed += 1;
+                        continue;
+                    }
+                    assert_eq!(selected.len(), 1, "{what}");
+                    held += 1;
+                    assert_eq!(selected[0].related_pin.as_deref(), Some(pin));
+                    let table = if levels[pin] {
+                        &selected[0].fall_power
+                    } else {
+                        &selected[0].rise_power
+                    };
+                    let expected = edge_energy(pin, &levels, state);
+                    for &slew in SWEEP.slews_ps {
+                        for &load in SWEEP.loads_ff {
+                            let found = table.as_ref().unwrap().eval(slew, load);
+                            assert!(
+                                (found - expected).abs() < 1e-9,
+                                "{what}: {found} vs {expected} fJ"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Eight data edges with the pins released, and more with them.
+        assert!(held > 8, "{}: {held}", flop.cell);
+        assert!(changed > 0, "{}", flop.cell);
+    }
+}
+
+#[test]
+fn a_resting_state_with_both_pins_asserted_follows_the_first_variable() {
+    // The both-asserted leakage states of DFFRP name both pins asserted,
+    // P high and RN low, and the first variable low, as clear_preset_var1
+    // states, in pin order: P, CK, D and RN.
+    let text = characterize(LIB, &SWEEP, &Fake::new()).unwrap();
+    let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
+    let cell = lib.cell("DFFRP").unwrap();
+    let conditions: Vec<_> = cell
+        .leakage_power
+        .iter()
+        .map(|group| group.when.clone().unwrap())
+        .collect();
+    let both: Vec<_> = conditions
+        .iter()
+        .filter(|when| when.starts_with("P&") && when.contains("&!RN&"))
+        .collect();
+    assert_eq!(both.len(), 4, "{conditions:?}");
+    assert!(both.iter().all(|when| when.ends_with("&!IQ")), "{both:?}");
+    let clear: Vec<_> = conditions
+        .iter()
+        .filter(|when| when.starts_with("!P&") && when.contains("&!RN&"))
+        .collect();
+    assert_eq!(clear.len(), 4, "{conditions:?}");
+    assert!(clear.iter().all(|when| when.ends_with("&!IQ")), "{clear:?}");
+    let inactive: Vec<_> = conditions
+        .iter()
+        .filter(|when| when.starts_with("!P&") && when.contains("&RN&"))
+        .collect();
+    assert_eq!(inactive.len(), 8, "{conditions:?}");
+    assert_eq!(
+        inactive.iter().filter(|when| when.ends_with("&IQ")).count(),
+        4
+    );
+    let preset: Vec<_> = conditions
+        .iter()
+        .filter(|when| when.starts_with("P&") && when.contains("&RN&"))
+        .collect();
+    assert_eq!(preset.len(), 4, "{conditions:?}");
+    assert!(
+        preset.iter().all(|when| when.ends_with("&IQ")),
+        "{preset:?}"
+    );
+    // The clock energy is stated only with both pins inactive.
+    let clock = cell.pin("CK").unwrap();
+    let whens: Vec<_> = clock
+        .internal_power
+        .iter()
+        .map(|group| group.when.clone().unwrap())
+        .collect();
+    assert_eq!(whens, ["!P&RN&!IQ", "!P&RN&IQ"]);
 }

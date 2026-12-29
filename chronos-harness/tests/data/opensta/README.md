@@ -60,6 +60,8 @@ OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fi
 OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fixtures/inv_chain/clocks/latency_uncertainty.sdc --raw
 OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fixtures/async_reset/clocks/uncertainty.sdc --raw
 OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fixtures/async_reset/clocks/port_uncertainty.sdc --raw
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fixtures/reg_to_reg/clocks/source_latency_early_late.sdc --raw
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fixtures/async_reset/clocks/source_latency_early_late.sdc --raw
 ```
 
 | File | Case |
@@ -68,17 +70,24 @@ OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fi
 | `inv_chain.latency_uncertainty.txt` | a virtual clock whose source and network latency and uncertainties its input and output delays pay |
 | `async_reset.uncertainty.txt` | the recovery and removal checks pay the setup and the hold uncertainty |
 | `async_reset.port_uncertainty.txt` | the uncertainties stated on the clock's port reach its checks and not its output delay |
+| `reg_to_reg.source_latency_early_late.txt` | a propagated clock whose source latency is 8 ps early and 12 ps late: the check between the two registers is given the 4 ps back, the input and the output path are not |
+| `async_reset.source_latency_early_late.txt` | the same with 4 ps early and 7 ps late, where no reported path has a clock network on both sides: nothing is given back |
 
 The reports state the latency in `clock source latency` and `clock network
-delay` rows and the uncertainty in a `clock uncertainty` row with the sign
-of its analysis, which the adapter reads as an adjustment. `tests/clocks_sta.rs`
+delay` rows, the uncertainty in a `clock uncertainty` row and the credit
+in a `clock reconvergence pessimism` row, each with the sign of its
+analysis, which the adapter reads as an adjustment. `tests/clocks_sta.rs`
 compares the analysis of each case with its file within 0.0001 ps, and
 checks the rows and the terms of the path by hand. The source latency of
-the `reg_to_reg` case is the same early and late: OpenSTA 3.1.0 gives the
-difference of an early and a late source latency back at a check between
-two registers as clock reconvergence pessimism, which `chronos::sta` does
-not model. Like the other captures, these files hold only `CHRONOS_*` lines
-and data the program derived from the inputs.
+the `reg_to_reg.latency_uncertainty` case is the same early and late; the
+`source_latency_early_late` cases state one that differs, which OpenSTA
+3.1.0 gives back at a check between two registers as clock reconvergence
+pessimism, as `chronos::sta` does
+([Clock reconvergence pessimism](#clock-reconvergence-pessimism)). The
+program prints the row on every check, zero where it gives nothing back;
+the adapter keeps a zero row as no term, since a chronos report states
+none for a zero credit. Like the other captures, these files hold only
+`CHRONOS_*` lines and data the program derived from the inputs.
 
 **Mixed clock and port margins.** Chronos resolves setup and hold independently.
 OpenSTA 3.1.0 clears the omitted margin at register checks when the port
@@ -123,7 +132,8 @@ Each of the two names its setting on a `CHRONOS_DELAY_CALCULATOR` line.
 Neither equals the report of `chronos::sta`: under its default wire model a
 wire has an Elmore delay and leaves the slew alone, under its two-moment
 wire model a two-moment delay and a slower slew. `tests/spef_sta.rs` holds
-the differences of both, and
+the differences of both for every wire model, and the largest difference of
+each in arrival, slew and slack at every pin, and
 [`fixtures/rc_pipeline/README.md`](../../../../fixtures/rc_pipeline/README.md#comparison-with-opensta)
 explains them.
 
@@ -183,6 +193,116 @@ different winning corners: `fast` has the least setup slack, 57.688 ps, and
 needs no oracle; like the other captures, they hold only `CHRONOS_*` lines
 and data the program derived from the inputs.
 
+## Clock reconvergence pessimism
+
+`clock_tree/` is a design of the harness's own, for
+`tests/clock_tree_sta.rs`: registers on the branches of a propagated clock
+whose source latency differs early from late, with its netlist, four
+constraint files, a `README.md` deriving the numbers and the rule of the
+credit, and a capture per file, each compared with `chronos::sta` within
+0.0001 ps:
+
+```sh
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- \
+  --top clock_tree --lib fixtures/chronos_test_stdcells.lib \
+  --verilog chronos-harness/tests/data/opensta/clock_tree/clock_tree.v \
+  --sdc chronos-harness/tests/data/opensta/clock_tree/clock_tree.sdc --raw
+```
+
+| File | Case |
+|---|---|
+| `clock_tree/clock_tree.txt` | the rising edge of `clk` 8 ps early and 12 ps late, the falling edge 8 ps |
+| `clock_tree/clock_tree.both_edges.txt` | either edge 8 ps early and 12 ps late |
+| `clock_tree/clock_tree.rise_5_fall_2.txt` | a difference of 5 ps on the rising edge and 2 ps on the falling edge |
+| `clock_tree/clock_tree.rise_2_fall_5.txt` | 2 ps on the rising edge and 5 ps on the falling edge |
+| `clock_tree/clock_tree.derated.txt` | the latencies of the first under cell derates of 1.2 late and 0.9 early |
+
+The captures state the credit in a `clock reconvergence pessimism` row,
+compared term for term. OpenSTA 3.1.0 names the clock behind the inverter
+of the clock tree `clk'`, a derived clock of its own, where `chronos::sta`
+times that branch on the falling edge of `clk` and names `clk`: the test
+reads the captures with `clk'` as `clk`, the difference between the two's
+reports of the design, as the `README.md` of the design sets out. The
+captures credit the inverted branch against its source. The mux cases in
+the same directory compare independent sources that meet on a common net.
+The launch and capture waveforms must trace to the same source for credit.
+The latch cases compare data-controlled and enable-controlled departures.
+The test runs the program again whenever it is installed.
+
+## Timing derates
+
+`reg_to_reg.<case>.txt` is the run of a derate case under
+`fixtures/reg_to_reg/derates/`, which states `set_timing_derate` on top of
+the constraints of `reg_to_reg`, captured with the `sta` executable of
+OpenSTA 3.1.0 as the OpenROAD build ships it (the executable the clock and
+`async_reset` reports above name), with its delay calculator left at its
+default, `dmp_ceff_elmore`:
+
+```sh
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fixtures/reg_to_reg/derates/late_cell.sdc --raw
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fixtures/reg_to_reg/derates/wire_net.sdc --spef fixtures/reg_to_reg/derates/wire.spef --raw
+```
+
+| File | Case |
+|---|---|
+| `reg_to_reg.late_cell.txt` | every cell delay of the late analysis at 1.1 |
+| `reg_to_reg.early_cell.txt` | every cell delay of the early analysis at 0.9 |
+| `reg_to_reg.clock_cell.txt` | the cell delays of the clock network alone at 1.1, late |
+| `reg_to_reg.data_cell.txt` | the cell delays of the data paths alone at 1.1, late |
+| `reg_to_reg.repeated.txt` | five commands, each setting what it names and leaving the rest |
+| `reg_to_reg.wire.txt` | the parasitics of `n1` read from `wire.spef` with `read_spef`, and no derate |
+| `reg_to_reg.wire_net.txt` | the same wire with `-net_delay` 1.2 late and 0.8 early |
+| `reg_to_reg.wire_cell.txt` | the same wire under a late `-cell_delay` of 1.1: the wire keeps its nominal delay |
+
+`tests/derates_sta.rs` compares the analysis of each case with its file
+within 0.0001 ps, and checks the rows by hand against the baseline of the
+fixture. The program takes exactly one of `-early` and `-late` (errors 111
+and 110), refuses `-min`, `-max`, `-static`, `-dynamic` and `-constexpr` as
+unknown flags (562), and refuses a factor that is not a number (`derate
+'abc' is not a float`, 571). It reads a second positional argument as an
+object and warns that it is not found, and it takes a `-cell_check` factor,
+a per-object list and a zero or a negative factor without an error;
+`chronos::sdc` refuses each at its argument, as the checks and the objects
+are not derated here and a delay cannot change sign under a margin. A flag
+stated twice is an error here and not there.
+
+The `reg_to_reg` cases have one clock whose source latency is the same
+early and late, and its launch and capture paths share no cell, so every
+path of every report states `clock reconvergence pessimism` as 0.0000: the
+credit is zero on the compared paths and nothing in the reference is
+switched off. The test checks the row on every path. `clock_tree` with a
+derate, below, compares a credit that the derate makes nonzero.
+
+`wire.spef` extracts `n1` with a 10 fF wire capacitance at `ubuf/A` behind
+0.25 ohm. The program times the wire by its Elmore delay, 0.003 ps, and
+loads `u1` with the whole 12.0 fF of the net: under its default calculator
+it does so only while the resistance of the wire is a fraction of an ohm
+(0.25 ohm here; at 0.5 ohm the early slews of the driver already differ,
+at 0.75 ohm its late ones too), and above that loads a driver with an
+effective capacitance, which `rc_pipeline` records. The wire stays below,
+so the nominal report agrees with the analysis within the tolerance and the
+two derated reports show the wire alone scaled. Like the other captures, these files hold only `CHRONOS_*`
+lines and data the program derived from the inputs.
+
+## Ideal clock transition and pin capacitance per edge
+
+`ideal_clock.txt`, `ideal_clock.clock_transition.txt` and `edge_load.txt` are
+for the hand-written fixtures under `../../../../chronos/tests/fixtures/sta/`,
+which `tests/clock_and_load_sta.rs` compares by the slack of every endpoint.
+They were written with the `sta` executable of OpenSTA 3.1.0 as the public
+`openroad/orfs` image ships it, run as an external program in a container,
+from the harness's directory:
+
+```sh
+F=../chronos/tests/fixtures/sta
+cargo run -p chronos-harness --example sta_report -- --top ideal_clock \
+  --lib $F/ideal_clock.lib --verilog $F/ideal_clock.v --sdc $F/ideal_clock.sdc --raw
+```
+
+gives `ideal_clock.txt`; `--sdc $F/ideal_clock.transition.sdc` gives
+`ideal_clock.clock_transition.txt`, and the three `edge_load` files with
+`--top edge_load` give `edge_load.txt`.
+
 ## The clear and preset arcs
 
 `clear_preset/` is a small design of the harness's own, written like the
@@ -233,6 +353,44 @@ OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- \
 ```
 
 The test runs the program again whenever it is installed.
+
+## Clocks of two periods
+
+`multi_period/` is a design of the harness's own, registers between clocks
+of periods in the ratios 1:2, 2:1 and 2:3, with an input delay and two
+output delays against virtual clocks of other periods and two waveforms
+that do not start at zero. Its cells are those of
+`fixtures/chronos_test_stdcells.lib`; its netlist, constraints and a
+`README.md` deriving the numbers sit beside the captures, four of which add
+a multicycle path between two of the clocks. `tests/multi_period_sta.rs`
+loads it, analyzes it through `chronos::sta` and compares the report with
+each capture within 0.0001 ps. Reproduce the capture of the design's own
+constraints with
+
+```sh
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- \
+  --top multi_period --lib fixtures/chronos_test_stdcells.lib \
+  --verilog chronos-harness/tests/data/opensta/multi_period/multi_period.v \
+  --sdc chronos-harness/tests/data/opensta/multi_period/multi_period.sdc --raw
+```
+
+| File | Case |
+|---|---|
+| `multi_period/multi_period.txt` | the design's own constraints |
+| `multi_period/multi_period.multicycle_setup_2.txt` | `set_multicycle_path -setup 2 -end` on the 1:2 path |
+| `multi_period/multi_period.multicycle_setup_2_start.txt` | `-setup 2 -start` |
+| `multi_period/multi_period.multicycle_hold_1.txt` | `-hold 1`, naming neither `-start` nor `-end` |
+| `multi_period/multi_period.multicycle_setup_2_hold_1.txt` | `-setup 2 -start` and `-hold 1 -end` |
+
+The test runs the program again on every case whenever it is installed.
+
+## Minimum pulse width and minimum period
+
+`clock_limits/` holds designs of the harness's own, their libraries and
+constraints, and the violation tables of `report_check_types
+-min_pulse_width -min_period`. Its [`README.md`](clock_limits/README.md)
+derives the numbers, states where the oracle and `chronos::sta` differ and how
+to reproduce the captures.
 
 ## Captured guidance reports
 
@@ -316,3 +474,14 @@ then reports equal the golden reports within 0.001 ps, and they move by the
 the hold check on `ff2/D` states two different ends, and reading an SDF file
 the oracle takes the max end, from its own file as from ours, so the two
 reports it reads them into are compared with each other instead.
+
+`generated_clocks/` holds a design of its own, `divider.v`, with its
+constraint files and, for each `<case>.sdc`, the report `<case>.txt` of the
+`sta` executable of the `openroad/orfs` image named above:
+
+```sh
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- --raw \
+    --top divider --lib fixtures/chronos_test_stdcells.lib \
+    --verilog chronos-harness/tests/data/opensta/generated_clocks/divider.v \
+    --sdc chronos-harness/tests/data/opensta/generated_clocks/<case>.sdc
+```

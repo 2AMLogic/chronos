@@ -1,11 +1,12 @@
 //! Characterize an edge-triggered flip-flop with one clock and one data pin,
-//! and at most one asynchronous clear or preset pin.
+//! and up to one asynchronous clear and one preset pin.
 //!
-//! The capture bench and the setup and hold sweep are shared with
-//! [`super::latch`]: the timeline of a capture, the run of one capture,
-//! the search of one table point and the walk of the grid know a clock, a
-//! data pin and an output, and nothing about the cell between. Each cell
-//! judges its own points where it calls the sweep.
+//! The capture bench, the delay-table sweep of the active edge and the
+//! setup and hold sweep are shared with [`super::latch`]: the timeline of a
+//! capture, the run of one capture, the walk of a grid and the search of
+//! one table point know a clock, a data pin and an output, and nothing
+//! about the cell between. Each cell judges its own points where it calls
+//! the sweeps.
 //!
 //! The clock-to-output tables come from captures with the data settled on
 //! both sides of the measured edge. The setup and hold tables come from the
@@ -17,45 +18,68 @@
 //! The two searches see the same stimulus except for the
 //! margin of the constrained transition, so neither depends on the other.
 //!
-//! A clear or preset pin is held inactive for all of that. Its recovery and
-//! removal tables come from the same search, with the data at the value
-//! opposite to the reset state and the pin asserted from the start until it
-//! releases: a margin before the measured edge in a recovery trial and after
-//! it in a removal trial. Both are judged by the level alone, since a late
-//! capture relaxes towards the settled delay and has no sharp delay bound.
-//! A recovery trial passes when the output ends within [`CAPTURE_TOLERANCE`]
-//! of the supply at the rail of the data, so the edge still captured, however
-//! late. A removal trial passes when it ends that close to the rail of the
-//! reset state, so the edge did not capture. Before the searches, a capture
-//! with the pin asserted throughout must hold that rail, and one released a
-//! settled margin before the edge must capture, or characterization fails.
+//! The clear and preset pins are held inactive for all of that. Each one's
+//! recovery and removal tables come from the same search, with the data at
+//! the value opposite to the reset state, the other pin inactive and the
+//! pin asserted from the start until it releases: a margin before the
+//! measured edge in a recovery trial and after it in a removal trial. Both
+//! are judged by the level alone, since a late capture relaxes towards the
+//! settled delay and has no sharp delay bound. A recovery trial passes when
+//! the output ends within [`CAPTURE_TOLERANCE`] of the supply at the rail of
+//! the data, so the edge still captured, however late. A removal trial
+//! passes when it ends that close to the rail of the reset state, so the
+//! edge did not capture. Before the searches, a capture with the pin
+//! asserted throughout must hold that rail, and one released a settled
+//! margin before the edge must capture, or characterization fails.
+//!
+//! A cell with both pins states what its two state variables are while both
+//! assert. Before any table, the bench captures each data level and asserts
+//! both pins together. Each output must settle at the level its function
+//! gives on the two declared values. A mismatch is [`Error::ResetLevels`].
 //!
 //! The power comes from decks with the data stable. The leakage of every
-//! resting state, by clock, data and reset pin levels and the stored bit,
-//! is read after an initializing capture and a long rest. The energy of
-//! each clock edge is the supply charge around it, less the leakage of the
-//! rest that follows it ([`internal_energy`]). Four decks per grid point
-//! measure the cell with every output loaded equally: two holds and two
-//! captures. The clock pin's groups hold the energy of each holding edge,
-//! and the output groups share the additional capture energy.
+//! resting state, by clock, data and asynchronous pin levels and the stored
+//! bit, is read after an initializing capture and a long rest. The energy
+//! of each clock edge is the supply charge around it, less the leakage of
+//! the rest that follows it ([`internal_energy`]). Four decks per grid
+//! point measure the cell with every output loaded equally: two holds and
+//! two captures. The clock pin's groups hold the energy of each holding
+//! edge, and the output groups share the additional capture energy.
 //!
-//! The tables from the pin's assertion to each output are direct
-//! measurements on the grid of the clock-to-output tables, the assertion
-//! slew in place of the clock's. Each deck captures the data at the value
-//! opposite to the reset state and lets the clock return to rest. The
-//! output must start at the opposite rail and end at the reset level, or
-//! characterization fails with [`Error::NoAssertion`]. The arc is a `clear`
-//! where the output falls and a `preset` where it rises, unate by the
-//! directions of the assertion and the output edge.
+//! The data, clear and preset pins have groups of their own for the edges
+//! that leave the stored bit and every output where they were. From each
+//! resting state one pin moves to its other level and back ([`Toggle`]),
+//! and each edge's energy is its supply charge less the leakage of the rest
+//! that follows it, with no load deducted.
+//!
+//! An assertion of a clear or preset pin that switches the outputs has
+//! groups on the outputs instead, related to the pin. A deck per pin, slew
+//! and load repeats the assertion of the timing tables below with every
+//! output loaded and a settled window of at least [`POWER_SETTLED_PS`]. Its
+//! energy is the supply charge less the leakage of the asserted rest and the
+//! load energy of each output that rises, divided equally between the
+//! outputs. Each group states the table of its output's edge alone. The
+//! clock rests inactive and the other asynchronous pin is inactive: an
+//! output edge caused with the clock at its other level, with the other pin
+//! held, or by releasing one of two asserted pins is not measured.
+//!
+//! The tables from a pin's assertion to each output are direct measurements
+//! on the grid of the clock-to-output tables, the assertion slew in place
+//! of the clock's. Each deck captures the data at the value opposite to the
+//! reset state and lets the clock return to rest. The output must start at
+//! the opposite rail and end at the reset level, or characterization fails
+//! with [`Error::NoAssertion`]. The arc is a `clear` where the output falls
+//! and a `preset` where it rises, unate by the directions of the assertion
+//! and the output edge.
 
 use super::search::{self, Missing, SearchError};
 use super::write;
 use super::{
-    constraint_name, groups, identifier, internal_energy, other, ramp_lead, Assertion, Capture,
-    Check, Constraint, Error, Item, Job, Leakage, Measurement, Outcome, Power, Report, Reset, Rest,
-    SearchReport, Timing,
+    constraint_name, groups, internal_energy, other, partition_pins, ramp_lead, validate_cell,
+    Assertion, Capture, Check, Constraint, Error, Job, Leakage, Measurement, Outcome, Power,
+    Report, Reset, Rest, SearchReport, Timing, Toggle,
 };
-use chronos::liberty::{Cell, Direction, Expr, FlipFlop, Group, Pin, TimingSense};
+use chronos::liberty::{Cell, ClearPreset, Direction, Expr, FlipFlop, Group, Pin, TimingSense};
 use chronos::sta::Transition::{self, Fall, Rise};
 use std::collections::BTreeMap;
 
@@ -75,13 +99,46 @@ pub(crate) struct Flop<'a> {
     /// The clock edge that captures.
     pub edge: Transition,
     pub data: &'a str,
-    /// The asynchronous clear or preset pin, when the cell has one.
-    pub reset: Option<ResetPin<'a>>,
-    /// Each output pin and whether it inverts the state.
-    pub outputs: Vec<(&'a str, bool)>,
+    /// The asynchronous clear and preset pins.
+    pub resets: Resets<'a>,
+    /// Each output pin, with its function and whether it inverts the state.
+    pub outputs: Vec<Output<'a>>,
 }
 
-/// The asynchronous clear or preset pin of a flip-flop.
+/// One output of a sequential cell.
+pub(crate) struct Output<'a> {
+    pub pin: &'a str,
+    /// Whether the function inverts the state.
+    pub inverting: bool,
+    /// The level the output shows with both a clear and a preset asserted,
+    /// from its function on the `clear_preset_var` levels, when the cell
+    /// has both.
+    pub both_high: Option<bool>,
+}
+
+/// The asynchronous clear and preset pins of a sequential cell.
+pub(crate) struct Resets<'a> {
+    pub clear: Option<ResetPin<'a>>,
+    pub preset: Option<ResetPin<'a>>,
+    /// The levels of the two state variables with both pins asserted, when
+    /// the cell has both: those of `clear_preset_var1` and
+    /// `clear_preset_var2`.
+    pub both: Option<(bool, bool)>,
+}
+
+impl<'a> Resets<'a> {
+    /// The pins, the clear before the preset.
+    pub fn iter(&'a self) -> impl Iterator<Item = &'a ResetPin<'a>> {
+        self.clear.iter().chain(self.preset.iter())
+    }
+
+    /// How many pins there are.
+    pub fn len(&self) -> usize {
+        usize::from(self.clear.is_some()) + usize::from(self.preset.is_some())
+    }
+}
+
+/// The asynchronous clear or preset pin of a flip-flop or a latch.
 pub(crate) struct ResetPin<'a> {
     pub pin: &'a str,
     /// Whether the pin asserts the reset while high.
@@ -144,75 +201,163 @@ pub(super) fn named_pin(expr: &Expr) -> Option<(&str, bool)> {
     }
 }
 
-/// Read the flip-flop of a cell with an `ff` group: its clock and data pins,
-/// its clear or preset pin, and the outputs that show its state.
-pub(crate) fn plan<'a>(cell: &'a Cell, group: &Group, ff: &'a FlipFlop) -> Result<Flop<'a>, Error> {
-    for item in &group.items {
-        if let Item::Group(child) = item {
-            if !matches!(child.name, "pin" | "pg_pin" | "ff") {
+/// The pin a `clear` or `preset` attribute names, and whether it is active
+/// high. Any expression other than one pin or its negation is refused.
+fn control_pin<'a>(
+    cell: &Cell,
+    attribute: &'static str,
+    expr: &'a Expr,
+) -> Result<(&'a str, bool), Error> {
+    let (pin, inverted) = named_pin(expr).ok_or_else(|| {
+        Error::Invalid(format!(
+            "expected {attribute} of {} to name one pin",
+            cell.name
+        ))
+    })?;
+    Ok((pin, !inverted))
+}
+
+/// Read the asynchronous pins of a sequential cell from the `clear` and
+/// `preset` attributes of its `ff` or `latch` group, each of which names
+/// one pin, and the state both assert from `clear_preset_var1` and
+/// `clear_preset_var2`. A `N`, `T` or `X` value states no level for an
+/// output to be checked at, and is refused; a value the group omits is the
+/// inverse of the other, as the second state variable is the inverse of the
+/// first everywhere else.
+pub(super) fn resets<'a>(
+    cell: &'a Cell,
+    clear: Option<&'a Expr>,
+    preset: Option<&'a Expr>,
+    var1: Option<ClearPreset>,
+    var2: Option<ClearPreset>,
+) -> Result<Resets<'a>, Error> {
+    fn pin<'a>(
+        cell: &Cell,
+        attribute: &'static str,
+        expr: Option<&'a Expr>,
+        state_high: bool,
+    ) -> Result<Option<ResetPin<'a>>, Error> {
+        expr.map(|expr| {
+            let (pin, active_high) = control_pin(cell, attribute, expr)?;
+            Ok(ResetPin {
+                pin,
+                active_high,
+                state_high,
+            })
+        })
+        .transpose()
+    }
+    let clear = pin(cell, "clear", clear, false)?;
+    let preset = pin(cell, "preset", preset, true)?;
+    let both = match (&clear, &preset) {
+        (Some(clear), Some(preset)) => {
+            if clear.pin == preset.pin {
                 return Err(Error::Invalid(format!(
-                    "unsupported {} group in {}",
-                    child.name, cell.name
+                    "expected clear and preset of {} to name two pins",
+                    cell.name
                 )));
             }
+            let level = |attribute: &'static str, value: ClearPreset| -> Result<bool, Error> {
+                match value {
+                    ClearPreset::Low => Ok(false),
+                    ClearPreset::High => Ok(true),
+                    value => Err(Error::Invalid(format!(
+                        "unsupported {attribute} : {} in {cell}: only L and H state a level for \
+                         the outputs to be checked at",
+                        match value {
+                            ClearPreset::NoChange => "N",
+                            ClearPreset::Toggle => "T",
+                            _ => "X",
+                        },
+                        cell = cell.name
+                    ))),
+                }
+            };
+            let (first, second) = match (var1, var2) {
+                (Some(var1), Some(var2)) => (
+                    level("clear_preset_var1", var1)?,
+                    level("clear_preset_var2", var2)?,
+                ),
+                (Some(var1), None) => {
+                    let high = level("clear_preset_var1", var1)?;
+                    (high, !high)
+                }
+                (None, Some(var2)) => {
+                    let high = level("clear_preset_var2", var2)?;
+                    (!high, high)
+                }
+                (None, None) => {
+                    return Err(Error::Invalid(format!(
+                        "expected clear_preset_var1 or clear_preset_var2 in {}",
+                        cell.name
+                    )));
+                }
+            };
+            Some((first, second))
+        }
+        _ => None,
+    };
+    Ok(Resets {
+        clear,
+        preset,
+        both,
+    })
+}
+
+/// The asynchronous pins of a cell with an `ff` or a `latch` group, each
+/// with whether it is active high, for a simulator holding them inactive:
+/// the clear, then the preset. A simulator grounds an input it knows
+/// nothing about, which asserts an active-low control, so every declared
+/// control must name its own input pin of the cell.
+pub(super) fn control_pins(cell: &Cell) -> Result<Vec<(&str, bool)>, Error> {
+    let groups = cell.ff.iter().map(|ff| (&ff.clear, &ff.preset)).chain(
+        cell.latches
+            .iter()
+            .map(|latch| (&latch.clear, &latch.preset)),
+    );
+    let mut pins: Vec<(&str, bool)> = Vec::new();
+    for (clear, preset) in groups {
+        for (attribute, expr) in [("clear", clear), ("preset", preset)] {
+            let Some(expr) = expr else { continue };
+            let (name, active_high) = control_pin(cell, attribute, expr)?;
+            if !cell
+                .pin(name)
+                .is_some_and(|p| p.direction == Direction::Input)
+            {
+                return Err(Error::Invalid(format!(
+                    "expected {attribute} of {} to name an input pin, not {name}",
+                    cell.name
+                )));
+            }
+            if pins.iter().any(|&(pin, _)| pin == name) {
+                return Err(Error::Invalid(format!(
+                    "expected clear and preset of {} to name two pins",
+                    cell.name
+                )));
+            }
+            pins.push((name, active_high));
         }
     }
-    if groups(&group.items, "pin").any(|p| {
-        p.items
-            .iter()
-            .any(|item| matches!(item, Item::Attr(a) if a.name == "three_state"))
-    }) {
-        return Err(Error::Invalid(format!(
-            "three-state output in {}",
-            cell.name
-        )));
-    }
-    identifier(&cell.name)?;
-    // The writer emits no `pg_pin` groups, so a function of the supply pins
-    // would name pins the library does not declare.
-    if groups(&group.items, "ff").any(|g| {
-        g.items
-            .iter()
-            .any(|item| matches!(item, Item::Attr(a) if a.name == "power_down_function"))
-    }) {
-        return Err(Error::Invalid(format!(
-            "unsupported power_down_function in {}",
-            cell.name
-        )));
-    }
+    Ok(pins)
+}
+
+/// Read the flip-flop of a cell with an `ff` group: its clock and data pins,
+/// its clear and preset pins, and the outputs that show its state.
+pub(crate) fn plan<'a>(cell: &'a Cell, group: &Group, ff: &'a FlipFlop) -> Result<Flop<'a>, Error> {
+    validate_cell(cell, group, Some("ff"))?;
     if ff.clocked_on_also.is_some() {
         return Err(Error::Invalid(format!(
             "unsupported clocked_on_also in {}",
             cell.name
         )));
     }
-    let reset = match (&ff.clear, &ff.preset) {
-        (Some(_), Some(_)) => {
-            return Err(Error::Invalid(format!(
-                "expected at most one of clear and preset in {}",
-                cell.name
-            )));
-        }
-        (Some(expr), None) | (None, Some(expr)) => {
-            let attribute = if ff.clear.is_some() {
-                "clear"
-            } else {
-                "preset"
-            };
-            let (pin, inverted) = named_pin(expr).ok_or_else(|| {
-                Error::Invalid(format!(
-                    "expected {attribute} of {} to name one pin",
-                    cell.name
-                ))
-            })?;
-            Some(ResetPin {
-                pin,
-                active_high: !inverted,
-                state_high: ff.preset.is_some(),
-            })
-        }
-        (None, None) => None,
-    };
+    let resets = resets(
+        cell,
+        ff.clear.as_ref(),
+        ff.preset.as_ref(),
+        ff.clear_preset_var1,
+        ff.clear_preset_var2,
+    )?;
     let (clock, inverted) = named_pin(&ff.clocked_on).ok_or_else(|| {
         Error::Invalid(format!(
             "expected clocked_on of {} to name one clock pin",
@@ -227,75 +372,88 @@ pub(crate) fn plan<'a>(cell: &'a Cell, group: &Group, ff: &'a FlipFlop) -> Resul
         )));
     };
     let data = data.as_str();
-    let mut inputs = Vec::new();
-    let mut outputs = Vec::new();
-    for pin in &cell.pins {
-        identifier(&pin.name)?;
-        match pin.direction {
-            Direction::Input => inputs.push(pin.name.as_str()),
-            Direction::Output => outputs.push(pin),
-            _ => return Err(Error::Invalid(format!("unsupported pin {}", pin.name))),
-        }
-    }
-    if inputs.len() != 2 + usize::from(reset.is_some())
+    let (inputs, outputs) = partition_pins(cell)?;
+    if inputs.len() != 2 + resets.len()
         || !inputs.contains(&clock)
         || !inputs.contains(&data)
         || clock == data
-        || reset.as_ref().is_some_and(|reset| {
-            !inputs.contains(&reset.pin) || reset.pin == clock || reset.pin == data
-        })
+        || resets
+            .iter()
+            .any(|reset| !inputs.contains(&reset.pin) || reset.pin == clock || reset.pin == data)
         || outputs.is_empty()
         || cell.pins.iter().any(|pin| !pin.timing.is_empty())
     {
         return Err(Error::Invalid(format!(
             "expected a table-free skeleton of a flip-flop with one clock and one data input{} for {}",
-            if reset.is_some() {
-                " and its clear or preset pin"
-            } else {
-                ""
+            match resets.len() {
+                0 => "",
+                1 => " and its clear or preset pin",
+                _ => " and its clear and preset pins",
             },
             cell.name
         )));
     }
-    let outputs = state_outputs(cell, "ff", &ff.variable1, &ff.variable2, outputs)?;
+    let outputs = state_outputs(
+        cell,
+        "ff",
+        &ff.variable1,
+        &ff.variable2,
+        resets.both,
+        outputs,
+    )?;
     Ok(Flop {
         clock,
         edge,
         data,
-        reset,
+        resets,
         outputs,
     })
 }
 
-/// Each output pin of a sequential cell with whether its function inverts
-/// the state: the function must be one of the two state variables of its
-/// `ff` or `latch` group `group`, negated or not.
+/// Each output pin of a sequential cell: whether its function inverts the
+/// state, and the level it shows with both a clear and a preset asserted.
+/// The function must be one of the two state variables of the cell's `ff`
+/// or `latch` group `group`, negated or not. `both` states the levels of
+/// the two variables while both pins assert, which need not be complements:
+/// `both_high` is the function on them, so an output naming `variable2`
+/// follows `clear_preset_var2`.
 pub(super) fn state_outputs<'a>(
     cell: &'a Cell,
     group: &str,
     variable1: &str,
     variable2: &str,
+    both: Option<(bool, bool)>,
     outputs: impl IntoIterator<Item = &'a Pin>,
-) -> Result<Vec<(&'a str, bool)>, Error> {
+) -> Result<Vec<Output<'a>>, Error> {
     outputs
         .into_iter()
         .map(|pin| {
-            let inverting = pin
+            let function = pin
                 .function
                 .as_ref()
                 .filter(|f| f.all_variables(&|name: &str| name == variable1 || name == variable2))
-                .and_then(|f| {
-                    let when_low = f.eval(&|name| Some(name == variable2));
-                    let when_high = f.eval(&|name| Some(name == variable1));
-                    (when_low != when_high).then_some(when_low)
-                })
                 .ok_or_else(|| {
                     Error::Invalid(format!(
                         "expected the {group} state or its inverse for {}/{}",
                         cell.name, pin.name
                     ))
                 })?;
-            Ok((pin.name.as_str(), inverting))
+            let when_low = function.eval(&|name| Some(name == variable2));
+            let when_high = function.eval(&|name| Some(name == variable1));
+            if when_low == when_high {
+                return Err(Error::Invalid(format!(
+                    "expected the {group} state or its inverse for {}/{}",
+                    cell.name, pin.name
+                )));
+            }
+            let both_high = both.map(|(first, second)| {
+                function.eval(&|name| Some(if name == variable1 { first } else { second }))
+            });
+            Ok(Output {
+                pin: pin.name.as_str(),
+                inverting: when_low,
+                both_high,
+            })
         })
         .collect()
 }
@@ -321,18 +479,20 @@ pub(super) struct Bench<'a> {
     pub clock_return_ramp_ps: f64,
     pub data_ramp_ps: f64,
     pub load_ff: f64,
-    /// The reset pin and the full duration of its release ramp, which only
-    /// a capture that releases the pin reads.
+    /// The asynchronous pin that asserts in the capture, with the full
+    /// duration of its release ramp, which only a capture that releases the
+    /// pin reads. `None` holds every asynchronous pin inactive.
     pub reset: Option<(&'a ResetPin<'a>, f64)>,
 }
 
 /// What a capture tries at its measured clock edge.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Trial {
-    /// The data settled on both sides of the edge and the reset pin inactive.
+    /// The data settled on both sides of the edge and the asynchronous
+    /// pins inactive.
     Settled,
     /// The data holds its level from the start, equal to the stored bit, and
-    /// the reset pin is inactive: the output holds through the edge.
+    /// the asynchronous pins inactive: the output holds through the edge.
     Hold,
     /// The data changed to the other level one settled margin before the
     /// edge and holds it: the output follows it through the edge, as a
@@ -340,10 +500,10 @@ pub(super) enum Trial {
     Step,
     /// A step for power characterization, with all cell outputs loaded.
     PowerStep,
-    /// The reset pin released a settled margin before the edge: the
+    /// The asynchronous pin released a settled margin before the edge: the
     /// reference of recovery.
     Released,
-    /// The reset pin asserted throughout: the reference of removal.
+    /// The asynchronous pin asserted throughout: the reference of removal.
     Asserted,
     /// A trial of one check at a margin from the edge. The constrained
     /// transition of the data, or the release of the reset pin, comes before
@@ -390,8 +550,9 @@ impl Bench<'_> {
             Trial::Search(Check::Hold, margin) => (settled, margin),
             _ => (settled, settled),
         };
-        // The reset pin releases at the settled margin in the reference of
-        // recovery, as the data moves at it in the reference of setup.
+        // The asynchronous pin releases at the settled margin in the
+        // reference of recovery, as the data moves at it in the reference
+        // of setup.
         let release_at_ps = match trial {
             Trial::Released => Some(measured - settled),
             Trial::Search(Check::Recovery, margin) => Some(measured - margin),
@@ -403,25 +564,22 @@ impl Bench<'_> {
                 "capture timeline exceeds finite time".into(),
             ));
         }
-        let reset = self.reset.map(|(reset, _)| {
+        let reset = self.reset.and_then(|(reset, _)| {
             let ResetPin {
                 pin, active_high, ..
             } = reset;
             match release_at_ps {
-                Some(release_at_ps) => Reset::Released {
+                Some(release_at_ps) => Some(Reset::Released {
                     pin,
                     active_high: *active_high,
                     release_at_ps,
                     ramp_ps: release_ramp_ps,
-                },
-                None if trial == Trial::Asserted => Reset::Asserted {
+                }),
+                None if trial == Trial::Asserted => Some(Reset::Asserted {
                     pin,
                     active_high: *active_high,
-                },
-                None => Reset::Inactive {
-                    pin,
-                    active_high: *active_high,
-                },
+                }),
+                None => None,
             }
         });
         Ok(Capture {
@@ -626,6 +784,173 @@ impl Point<'_> {
     }
 }
 
+/// What stays the same across the delay tables of a sequential cell: its
+/// clock or enable pin and the edge that captures or opens, and its data
+/// pin.
+pub(super) struct Pins<'a> {
+    pub clock: &'a str,
+    pub data: &'a str,
+    pub clock_edge: Transition,
+}
+
+/// What the data does around the active edge of a delay-table capture.
+#[derive(Clone, Copy)]
+pub(super) enum Data {
+    /// The data settled on both sides of the edge, which a flip-flop
+    /// captures: the charge of the clock and of the data is read.
+    Settled,
+    /// The data changed to the other level one settled margin before the
+    /// edge and holds it, as a latch lets it through once its enable opens:
+    /// only the charge of the enable is read, since the data's is measured
+    /// on the data-to-output sweep.
+    Stepped,
+}
+
+impl Data {
+    /// The trial of one capture.
+    fn trial(self) -> Trial {
+        match self {
+            Self::Settled => Trial::Settled,
+            Self::Stepped => Trial::Step,
+        }
+    }
+
+    /// Whether the charge of the data is read with the clock's.
+    fn reads_data(self) -> bool {
+        match self {
+            Self::Settled => true,
+            Self::Stepped => false,
+        }
+    }
+
+    /// How an output that did not end at the rail of its transition failed.
+    fn missed_level(self) -> &'static str {
+        match self {
+            Self::Settled => "hold the captured level with the data settled",
+            Self::Stepped => "reach the level of the data when the enable opened it",
+        }
+    }
+
+    /// How an output that did not switch failed.
+    fn missed_switch(self) -> &'static str {
+        match self {
+            Self::Settled => "switch with the data settled",
+            Self::Stepped => "switch when the enable opened it",
+        }
+    }
+}
+
+/// The delay tables from the active edge of the clock in `pins` to each
+/// output, over the clock's slews in rows and the loads in columns, with
+/// both transitions of an output at a point: the clock-to-output tables of
+/// a flip-flop or the enable-to-output tables of a latch. The data switches
+/// with the clock's slew, to the level the output goes to, and sits around
+/// the edge as `kind` has it. Every asynchronous pin rests inactive. The output must
+/// end at the rail of its transition and have crossed both thresholds
+/// there, or characterization fails. The largest charge each pin `kind`
+/// reads draws over the grid is its capacitance, accumulated in `caps`.
+pub(super) fn delay_tables<'a>(
+    job: &Job<'_>,
+    pins: Pins<'a>,
+    outputs: &[Output<'a>],
+    kind: Data,
+    caps: &mut BTreeMap<&'a str, f64>,
+) -> Result<Vec<Timing<'a>>, Error> {
+    let cell = job.cell;
+    let sweep = job.sweep;
+    let voltage = sweep.corner.voltage;
+    let t = job.thresholds;
+    let Pins {
+        clock,
+        data,
+        clock_edge,
+    } = pins;
+    let trial = kind.trial();
+    let mut timings = Vec::new();
+    for &Output {
+        pin: output,
+        inverting,
+        ..
+    } in outputs
+    {
+        let mut timing = Timing {
+            pin: output,
+            related: clock,
+            sense: TimingSense::NonUnate,
+            timing_type: arc_type(clock_edge),
+            alone: None,
+            values: Vec::new(),
+        };
+        for &clock_slew in sweep.slews_ps {
+            let clock_ramp_ps = t.ramp_ps(clock_slew, clock_edge)?;
+            for &load_ff in sweep.loads_ff {
+                for output_edge in [Rise, Fall] {
+                    let data_high = (output_edge == Fall) != inverting;
+                    let bench = Bench {
+                        clock,
+                        data,
+                        output,
+                        clock_edge,
+                        clock_ramp_ps,
+                        clock_return_ramp_ps: clock_ramp_ps,
+                        data_ramp_ps: t.ramp_ps(clock_slew, if data_high { Fall } else { Rise })?,
+                        load_ff,
+                        reset: None,
+                    };
+                    let capture = bench.capture(job, output_edge, data_high, trial)?;
+                    let outcome = run(job, &capture)?;
+                    if !captured_ok(&outcome, output_edge, voltage) {
+                        return Err(Error::Measurement(format!(
+                            "{}/{output} {output_edge}: the output did not {}",
+                            cell.name,
+                            kind.missed_level()
+                        )));
+                    }
+                    let (Some(delay_ps), Some(slew_ps)) = (outcome.delay_ps, outcome.slew_ps)
+                    else {
+                        return Err(Error::Measurement(format!(
+                            "{}/{output} {output_edge}: the output did not {}",
+                            cell.name,
+                            kind.missed_switch()
+                        )));
+                    };
+                    let slew_ps = slew_ps / t.slew.derate;
+                    if !delay_ps.is_finite() || !slew_ps.is_finite() || slew_ps <= 0.0 {
+                        return Err(Error::Measurement(format!(
+                            "{}/{output} {output_edge}: delay {delay_ps} ps, slew {slew_ps} ps",
+                            cell.name
+                        )));
+                    }
+                    for (pin, charge) in [
+                        (clock, Some(outcome.clock_charge_fc)),
+                        (data, kind.reads_data().then_some(outcome.data_charge_fc)),
+                    ] {
+                        let Some(charge) = charge else { continue };
+                        let cap = charge.abs() / voltage;
+                        if !cap.is_finite() {
+                            return Err(Error::Measurement(format!(
+                                "{}/{}: input charge {charge} fC",
+                                cell.name, pin
+                            )));
+                        }
+                        let max: &mut f64 = caps.entry(pin).or_insert(cap);
+                        *max = max.max(cap);
+                    }
+                    timing.values.push(Measurement {
+                        delay_ps,
+                        slew_ps,
+                        charge_fc: 0.0,
+                        supply_fc: 0.0,
+                        rest_ps: [0.0; 2],
+                    });
+                }
+            }
+        }
+        timings.push(timing);
+    }
+    Ok(timings)
+}
+
 /// The setup and hold tables of `data` against the `clock_edge` of `clock`
 /// that captures it: each edge of the data a table, over the clock's slews
 /// in rows and the data's in columns, searched at the smallest load of the
@@ -694,8 +1019,189 @@ pub(super) fn setup_hold_tables<'a>(
     Ok(constraints)
 }
 
-/// The tables of the assertion of `reset` to each output of `flop`, over
-/// the assertion slews in rows and the loads in columns: the grid of the
+/// The clocked bench of the assertion decks of a sequential cell: the pin
+/// that captures, the edge that captures and the data pin, with the
+/// slowest clock of the sweep for the initializing capture.
+struct Asserting<'a> {
+    clock: &'a str,
+    clock_edge: Transition,
+    data: &'a str,
+    clock_ramp_ps: f64,
+    /// The crossings of the initializing active clock edge and of the
+    /// inactive edge that follows it.
+    clock_at_ps: [f64; 2],
+    /// The earliest assertion ramp starts a settled margin after the clock
+    /// reaches its inactive rail.
+    assert_start: f64,
+}
+
+impl<'a> Asserting<'a> {
+    fn new(
+        job: &Job<'_>,
+        clock: &'a str,
+        clock_edge: Transition,
+        data: &'a str,
+    ) -> Result<Self, Error> {
+        let sweep = job.sweep;
+        let t = job.thresholds;
+        let voltage = sweep.corner.voltage;
+        let settings = &sweep.setup_hold;
+        // The initializing capture uses the slowest clock of the sweep.
+        let clock_ramp_ps = t.ramp_ps(sweep.slews_ps[sweep.slews_ps.len() - 1], clock_edge)?;
+        let init = 10.0 + clock_ramp_ps;
+        let spacing = (settings.settled_ps / 2.0).max(2.0 * clock_ramp_ps);
+        let returned = init + spacing;
+        let volts = |percent: f64| percent * voltage / 100.0;
+        let clock_end = returned
+            + (1.0
+                - ramp_lead(
+                    other(clock_edge),
+                    volts(t.input_rise),
+                    volts(t.input_fall),
+                    voltage,
+                ))
+                * clock_ramp_ps;
+        Ok(Self {
+            clock,
+            clock_edge,
+            data,
+            clock_ramp_ps,
+            clock_at_ps: [init, returned],
+            assert_start: clock_end + settings.settled_ps,
+        })
+    }
+
+    /// Build the assertion on a loaded output, with an optional second pin
+    /// crossing its assertion threshold at the same time.
+    #[allow(clippy::too_many_arguments)]
+    fn deck<'b>(
+        &'b self,
+        job: &Job<'_>,
+        reset: &'b ResetPin<'b>,
+        second: Option<&'b ResetPin<'b>>,
+        output: &'b Output<'b>,
+        output_edge: Transition,
+        data_high: bool,
+        slew: f64,
+        load_ff: f64,
+    ) -> Result<Assertion<'b>, Error> {
+        let t = job.thresholds;
+        let voltage = job.sweep.corner.voltage;
+        let volts = |percent: f64| percent * voltage / 100.0;
+        let (rise_v, fall_v) = (volts(t.input_rise), volts(t.input_fall));
+        let assertion = reset.assertion_edge();
+        let (slew_from, slew_to) = t.slew_window(output_edge);
+        let ramp_ps = t.ramp_ps(slew, assertion)?;
+        // Both ramps have the same duration. The one with more time before
+        // its threshold starts first, and their ends are as far apart as
+        // their starts.
+        let lead = |pin: &ResetPin<'_>| ramp_lead(pin.assertion_edge(), rise_v, fall_v, voltage);
+        let first_lead = lead(reset);
+        let second_lead = second.map_or(first_lead, lead);
+        let assert_at_ps = self.assert_start + first_lead.max(second_lead) * ramp_ps;
+        let horizon_ps = self.assert_start + (first_lead - second_lead).abs() * ramp_ps + ramp_ps;
+        if !horizon_ps.is_finite() {
+            return Err(Error::Invalid(
+                "assertion timeline exceeds finite time".into(),
+            ));
+        }
+        Ok(Assertion {
+            clock: self.clock,
+            data: self.data,
+            output: output.pin,
+            clock_edge: self.clock_edge,
+            output_edge,
+            clock_at_ps: self.clock_at_ps,
+            data_high,
+            pin: reset.pin,
+            active_high: reset.active_high,
+            asserted: second.map(|pin| (pin.pin, pin.active_high)),
+            assert_at_ps,
+            ramp_ps,
+            horizon_ps,
+            clock_ramp_ps: self.clock_ramp_ps,
+            load_ff,
+            load_all_outputs: false,
+            rise_v,
+            fall_v,
+            output_v: volts(if output_edge == Rise {
+                t.output_rise
+            } else {
+                t.output_fall
+            }),
+            slew_from_v: volts(slew_from),
+            slew_to_v: volts(slew_to),
+        })
+    }
+}
+
+/// Turn a single-pin assertion deck into the one its energy is read from:
+/// every output loaded, at least half the power settling floor between the
+/// clock's return and the assertion, and at least the floor after the ramp.
+fn power_deck<'a>(job: &Job<'_>, mut deck: Assertion<'a>) -> Result<Assertion<'a>, Error> {
+    let settled_ps = job.sweep.setup_hold.settled_ps;
+    let before = (POWER_SETTLED_PS / 2.0 - settled_ps).max(0.0);
+    deck.load_all_outputs = true;
+    deck.assert_at_ps += before;
+    // A single pin's horizon is the end of its ramp.
+    deck.horizon_ps += before + settled_ps.max(POWER_SETTLED_PS).max(2.0 * deck.ramp_ps);
+    if !deck.horizon_ps.is_finite() {
+        return Err(Error::Invalid(
+            "assertion timeline exceeds finite time".into(),
+        ));
+    }
+    Ok(deck)
+}
+
+/// Assert clear and preset together after capturing each data level, at the
+/// fastest slew and smallest load of the sweep. Every output must reach its
+/// declared level in both cases or the check returns [`Error::ResetLevels`].
+pub(super) fn both_asserted<'a>(
+    job: &Job<'_>,
+    clock: &'a str,
+    clock_edge: Transition,
+    data: &'a str,
+    resets: &'a Resets<'a>,
+    outputs: &[Output<'a>],
+) -> Result<(), Error> {
+    let cell = job.cell;
+    let voltage = job.sweep.corner.voltage;
+    let (Some(clear), Some(preset)) = (&resets.clear, &resets.preset) else {
+        return Ok(());
+    };
+    let bench = Asserting::new(job, clock, clock_edge, data)?;
+    for output in outputs {
+        let high = output.both_high.expect("both pins");
+        let output_edge = if high { Rise } else { Fall };
+        for data_high in [false, true] {
+            let assertion = bench.deck(
+                job,
+                clear,
+                Some(preset),
+                output,
+                output_edge,
+                data_high,
+                job.sweep.slews_ps[0],
+                job.sweep.loads_ff[0],
+            )?;
+            let outcome = assert(job, &assertion)?;
+            if !at_rail(outcome.final_v, output_edge, voltage) {
+                return Err(Error::ResetLevels {
+                    cell: cell.name.clone(),
+                    clear: clear.pin.to_string(),
+                    preset: preset.pin.to_string(),
+                    output: output.pin.to_string(),
+                    edge: output_edge,
+                    reading: outcome.final_v,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The tables of the assertion of `reset` to each output, over the
+/// assertion slews in rows and the loads in columns: the grid of the
 /// clock-to-output tables with the assertion in place of the measured edge.
 /// Each deck captures the data at the value opposite to the reset state and
 /// lets it settle while the clock returns to rest; the pin then asserts
@@ -704,40 +1210,30 @@ pub(super) fn setup_hold_tables<'a>(
 /// falls and a `preset` where it rises, positive unate when the assertion
 /// and the output edge have the same direction and negative unate when they
 /// differ.
-fn assertion_tables<'a>(
+pub(super) fn assertion_tables<'a>(
     job: &Job<'_>,
-    flop: &Flop<'a>,
+    clock: &'a str,
+    clock_edge: Transition,
+    data: &'a str,
+    outputs: &[Output<'a>],
     reset: &ResetPin<'a>,
 ) -> Result<Vec<Timing<'a>>, Error> {
     let cell = job.cell;
     let sweep = job.sweep;
-    let settings = &sweep.setup_hold;
     let t = job.thresholds;
     let voltage = sweep.corner.voltage;
-    let volts = |percent: f64| percent * voltage / 100.0;
-    let (rise_v, fall_v) = (volts(t.input_rise), volts(t.input_fall));
-    let lead = |edge| ramp_lead(edge, rise_v, fall_v, voltage);
-    let assertion = reset.assertion_edge();
+    let bench = Asserting::new(job, clock, clock_edge, data)?;
     // The data sits at the value opposite to the reset state, so that the
     // initializing capture leaves every output opposite to its reset level
     // and the assertion switches it. The output goes to the reset state, as
     // an inverting output shows it inverted.
     let data_high = !reset.state_high;
-    // The initializing capture uses the slowest clock of the sweep. Start
-    // the assertion ramp a settled margin after the clock reaches its
-    // inactive rail, regardless of where the input thresholds are.
-    let clock_ramp_ps = t.ramp_ps(sweep.slews_ps[sweep.slews_ps.len() - 1], flop.edge)?;
-    let init = 10.0 + clock_ramp_ps;
-    let spacing = (settings.settled_ps / 2.0).max(2.0 * clock_ramp_ps);
-    let returned = init + spacing;
-    let clock_end = returned + (1.0 - lead(other(flop.edge))) * clock_ramp_ps;
-    let assert_start = clock_end + settings.settled_ps;
+    let assertion = reset.assertion_edge();
     let mut timings = Vec::new();
-    for &(output, inverting) in &flop.outputs {
-        let output_edge = captured(data_high, inverting);
-        let (slew_from, slew_to) = t.slew_window(output_edge);
+    for output in outputs {
+        let output_edge = captured(data_high, output.inverting);
         let mut timing = Timing {
-            pin: output,
+            pin: output.pin,
             related: reset.pin,
             sense: if (assertion == Rise) == (output_edge == Rise) {
                 TimingSense::PositiveUnate
@@ -753,43 +1249,20 @@ fn assertion_tables<'a>(
             values: Vec::new(),
         };
         for &slew in sweep.slews_ps {
-            let ramp_ps = t.ramp_ps(slew, assertion)?;
-            let assert_at_ps = assert_start + lead(assertion) * ramp_ps;
-            let horizon_ps = assert_start + ramp_ps;
-            if !horizon_ps.is_finite() {
-                return Err(Error::Invalid(
-                    "assertion timeline exceeds finite time".into(),
-                ));
-            }
             for &load_ff in sweep.loads_ff {
-                let outcome = assert(
+                // The other asynchronous pin, when the cell has one, rests
+                // inactive: the deck does not name it.
+                let deck = bench.deck(
                     job,
-                    &Assertion {
-                        clock: flop.clock,
-                        data: flop.data,
-                        output,
-                        clock_edge: flop.edge,
-                        output_edge,
-                        clock_at_ps: [init, returned],
-                        data_high,
-                        pin: reset.pin,
-                        active_high: reset.active_high,
-                        assert_at_ps,
-                        ramp_ps,
-                        horizon_ps,
-                        clock_ramp_ps,
-                        load_ff,
-                        rise_v,
-                        fall_v,
-                        output_v: volts(if output_edge == Rise {
-                            t.output_rise
-                        } else {
-                            t.output_fall
-                        }),
-                        slew_from_v: volts(slew_from),
-                        slew_to_v: volts(slew_to),
-                    },
+                    reset,
+                    None,
+                    output,
+                    output_edge,
+                    data_high,
+                    slew,
+                    load_ff,
                 )?;
+                let outcome = assert(job, &deck)?;
                 // The output must end at the reset level and have crossed
                 // both its thresholds there, or the pin did not assert it.
                 let switched = captured_ok(&outcome, output_edge, voltage);
@@ -799,7 +1272,7 @@ fn assertion_tables<'a>(
                         return Err(Error::NoAssertion {
                             cell: cell.name.clone(),
                             pin: reset.pin.to_string(),
-                            output: output.to_string(),
+                            output: output.pin.to_string(),
                             edge: output_edge,
                         });
                     }
@@ -807,9 +1280,9 @@ fn assertion_tables<'a>(
                 let slew_ps = slew_ps / t.slew.derate;
                 if !delay_ps.is_finite() || !slew_ps.is_finite() || slew_ps <= 0.0 {
                     return Err(Error::Measurement(format!(
-                        "{}/{output} {output_edge} when {} asserts: delay {delay_ps} ps, \
-                         slew {slew_ps} ps",
-                        cell.name, reset.pin
+                        "{}/{} {output_edge} when {} asserts: delay {delay_ps} ps, slew {slew_ps} \
+                         ps",
+                        cell.name, output.pin, reset.pin
                     )));
                 }
                 timing.values.push(Measurement {
@@ -826,175 +1299,49 @@ fn assertion_tables<'a>(
     Ok(timings)
 }
 
-/// Write the tables of one flip-flop and record what its searches took.
-pub(crate) fn characterize(
+/// The recovery and removal tables of each asynchronous pin of a sequential
+/// cell against the `clock_edge` of `clock`, over the clock slews in rows
+/// and the release slews in columns: the table of its release edge alone.
+/// The data sits at the value opposite to the reset state, so that a
+/// capture shows and a reset holds, and the other asynchronous pin rests
+/// inactive. The searches run on `observed` at `load_ff` and report to
+/// `report`; the charge of each pin's release in the settled reference of
+/// recovery is its capacitance in `caps`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn recovery_removal_tables<'a>(
     job: &Job<'_>,
-    group: &Group,
-    ff: &FlipFlop,
-    text: &mut String,
+    clock: &'a str,
+    data: &'a str,
+    clock_edge: Transition,
+    resets: &'a Resets<'a>,
+    observed: &'a Output<'a>,
+    load_ff: f64,
+    caps: &mut BTreeMap<&'a str, f64>,
     report: &mut Report,
-) -> Result<(), Error> {
+) -> Result<Vec<Constraint<'a>>, Error> {
     let cell = job.cell;
-    let flop = plan(cell, group, ff)?;
     let sweep = job.sweep;
-    let settings = &sweep.setup_hold;
     let voltage = sweep.corner.voltage;
     let t = job.thresholds;
-    // The reset pin rests at its inactive level wherever it has no part.
-    let inactive = flop.reset.as_ref().map(|reset| (reset, 0.0));
-
-    // Clock-to-output tables. The data settles on both sides of the measured
-    // edge and switches with the clock's slew.
-    let mut caps = BTreeMap::new();
-    let mut timings = Vec::new();
-    for &(output, inverting) in &flop.outputs {
-        let mut timing = Timing {
-            pin: output,
-            related: flop.clock,
-            sense: TimingSense::NonUnate,
-            timing_type: arc_type(flop.edge),
-            alone: None,
-            values: Vec::new(),
-        };
-        for &clock_slew in sweep.slews_ps {
-            let clock_ramp_ps = t.ramp_ps(clock_slew, flop.edge)?;
-            for &load_ff in sweep.loads_ff {
-                for output_edge in [Rise, Fall] {
-                    let data_high = (output_edge == Fall) != inverting;
-                    let data_ramp_ps =
-                        t.ramp_ps(clock_slew, if data_high { Fall } else { Rise })?;
-                    let bench = Bench {
-                        clock: flop.clock,
-                        data: flop.data,
-                        output,
-                        clock_edge: flop.edge,
-                        clock_ramp_ps,
-                        clock_return_ramp_ps: clock_ramp_ps,
-                        data_ramp_ps,
-                        load_ff,
-                        reset: inactive,
-                    };
-                    let capture = bench.capture(job, output_edge, data_high, Trial::Settled)?;
-                    let outcome = run(job, &capture)?;
-                    if !captured_ok(&outcome, output_edge, voltage) {
-                        return Err(Error::Measurement(format!(
-                            "{}/{output} {output_edge}: the output did not hold the captured level \
-                             with the data settled",
-                            cell.name
-                        )));
-                    }
-                    let (Some(delay_ps), Some(slew_ps)) = (outcome.delay_ps, outcome.slew_ps)
-                    else {
-                        return Err(Error::Measurement(format!(
-                            "{}/{output} {output_edge}: the output did not switch with the data settled",
-                            cell.name
-                        )));
-                    };
-                    let slew_ps = slew_ps / t.slew.derate;
-                    if !delay_ps.is_finite() || !slew_ps.is_finite() || slew_ps <= 0.0 {
-                        return Err(Error::Measurement(format!(
-                            "{}/{output} {output_edge}: delay {delay_ps} ps, slew {slew_ps} ps",
-                            cell.name
-                        )));
-                    }
-                    for (pin, charge) in [
-                        (flop.clock, outcome.clock_charge_fc),
-                        (flop.data, outcome.data_charge_fc),
-                    ] {
-                        let cap = charge.abs() / voltage;
-                        if !cap.is_finite() {
-                            return Err(Error::Measurement(format!(
-                                "{}/{}: input charge {charge} fC",
-                                cell.name, pin
-                            )));
-                        }
-                        let max: &mut f64 = caps.entry(pin).or_insert(cap);
-                        *max = max.max(cap);
-                    }
-                    timing.values.push(Measurement {
-                        delay_ps,
-                        slew_ps,
-                        charge_fc: 0.0,
-                        supply_fc: 0.0,
-                        rest_ps: [0.0; 2],
-                    });
-                }
-            }
-        }
-        timings.push(timing);
-    }
-
-    // Tables of the reset pin's assertion to each output, with the clock at
-    // rest after the initializing capture.
-    if let Some(reset) = &flop.reset {
-        timings.extend(assertion_tables(job, &flop, reset)?);
-    }
-
-    // Setup and hold tables, searched over the first output at the smallest
-    // load of the sweep.
-    let first_search = report.searches.len();
-    let (observed, inverting) = flop.outputs[0];
-    let load_ff = sweep.loads_ff[0];
-    let mut constraints = setup_hold_tables(
-        job,
-        flop.clock,
-        flop.data,
-        flop.edge,
-        (observed, inverting),
-        inactive,
-        |check, point| {
-            let reference = point.capture(job, Trial::Settled)?;
-            let settled_delay_ps = match reference.delay_ps {
-                Some(delay) if captured_ok(&reference, point.output_edge, voltage) => delay,
-                _ => {
-                    return Err(Error::Measurement(format!(
-                        "{}/{observed} {}: the {check} {} capture with the data settled did not \
-                         take",
-                        cell.name,
-                        point.output_edge,
-                        constraint_name(point.edge)
-                    )));
-                }
-            };
-            point.search(
-                job,
-                check,
-                |outcome| {
-                    passes(
-                        outcome,
-                        point.output_edge,
-                        settled_delay_ps,
-                        settings.degradation,
-                        voltage,
-                    )
-                },
-                report,
-            )
-        },
-    )?;
-
-    // Recovery and removal tables of the reset pin, over the clock slews
-    // and its release slews: the table of its release edge alone.
-    if let Some(reset) = &flop.reset {
+    let mut constraints = Vec::new();
+    for reset in resets.iter() {
         let edge = reset.release_edge();
-        // The data sits at the value opposite to the reset state, so that
-        // a capture shows and a reset holds. The output goes from the reset
-        // state to the data, as a settled capture whose data starts at the
-        // reset state would take it.
+        // The output goes from the reset state to the data, as a settled
+        // capture whose data starts at the reset state would take it.
         let data_high = !reset.state_high;
-        let output_edge = captured(!data_high, inverting);
+        let output_edge = captured(!data_high, observed.inverting);
         for check in [Check::Recovery, Check::Removal] {
             let mut values = Vec::new();
             for &clock_slew in sweep.slews_ps {
-                let clock_ramp_ps = t.ramp_ps(clock_slew, flop.edge)?;
+                let clock_ramp_ps = t.ramp_ps(clock_slew, clock_edge)?;
                 for &release_slew in sweep.slews_ps {
                     let release_ramp_ps = t.ramp_ps(release_slew, edge)?;
                     let point = Point {
                         bench: Bench {
-                            clock: flop.clock,
-                            data: flop.data,
-                            output: observed,
-                            clock_edge: flop.edge,
+                            clock,
+                            data,
+                            output: observed.pin,
+                            clock_edge,
                             clock_ramp_ps,
                             clock_return_ramp_ps: clock_ramp_ps,
                             data_ramp_ps: release_ramp_ps,
@@ -1016,9 +1363,10 @@ pub(crate) fn characterize(
                             let reference = point.capture(job, Trial::Released)?;
                             if !captured_ok(&reference, output_edge, voltage) {
                                 return Err(Error::Measurement(format!(
-                                    "{cell}/{observed} {output_edge}: the capture with the reset \
+                                    "{cell}/{output} {output_edge}: the capture with the reset \
                                      released did not take",
-                                    cell = cell.name
+                                    cell = cell.name,
+                                    output = observed.pin
                                 )));
                             }
                             let charge = reference.reset_charge_fc;
@@ -1044,9 +1392,9 @@ pub(crate) fn characterize(
                             let reference = point.capture(job, Trial::Asserted)?;
                             if !kept(&reference, output_edge, voltage) {
                                 return Err(Error::Measurement(format!(
-                                    "{}/{observed} {output_edge}: the output did not hold the \
-                                     reset level with {} asserted",
-                                    cell.name, reset.pin
+                                    "{}/{} {output_edge}: the output did not hold the reset \
+                                     level with {} asserted",
+                                    cell.name, observed.pin, reset.pin
                                 )));
                             }
                             point.search(
@@ -1068,17 +1416,129 @@ pub(crate) fn characterize(
             };
             constraints.push(Constraint {
                 pin: reset.pin,
-                related: flop.clock,
-                timing_type: check_type(check, flop.edge),
+                related: clock,
+                timing_type: check_type(check, clock_edge),
                 rise,
                 fall,
             });
         }
     }
+    Ok(constraints)
+}
 
-    // The file writes constraints by pin, in skeleton order, and the reset
-    // pin may come before the data pin. The sort is stable, so the groups and
-    // table points of a pin keep the order they were searched in.
+/// Write the tables of one flip-flop and record what its searches took.
+pub(crate) fn characterize(
+    job: &Job<'_>,
+    group: &Group,
+    ff: &FlipFlop,
+    text: &mut String,
+    report: &mut Report,
+) -> Result<(), Error> {
+    let cell = job.cell;
+    let flop = plan(cell, group, ff)?;
+    let sweep = job.sweep;
+    let settings = &sweep.setup_hold;
+    let voltage = sweep.corner.voltage;
+
+    // Both pins asserted together must give the outputs the levels the
+    // group states for them.
+    both_asserted(
+        job,
+        flop.clock,
+        flop.edge,
+        flop.data,
+        &flop.resets,
+        &flop.outputs,
+    )?;
+
+    // Clock-to-output tables. The data settles on both sides of the measured
+    // edge and switches with the clock's slew.
+    let mut caps = BTreeMap::new();
+    let mut timings = delay_tables(
+        job,
+        Pins {
+            clock: flop.clock,
+            data: flop.data,
+            clock_edge: flop.edge,
+        },
+        &flop.outputs,
+        Data::Settled,
+        &mut caps,
+    )?;
+
+    // Tables of each pin's assertion to each output, with the clock at rest
+    // after the initializing capture.
+    for reset in flop.resets.iter() {
+        timings.extend(assertion_tables(
+            job,
+            flop.clock,
+            flop.edge,
+            flop.data,
+            &flop.outputs,
+            reset,
+        )?);
+    }
+
+    // Setup and hold tables, searched on the first output at the smallest
+    // load of the sweep.
+    let first_search = report.searches.len();
+    let (observed, load_ff) = (&flop.outputs[0], sweep.loads_ff[0]);
+    let mut constraints = setup_hold_tables(
+        job,
+        flop.clock,
+        flop.data,
+        flop.edge,
+        (observed.pin, observed.inverting),
+        None,
+        |check, point| {
+            let reference = point.capture(job, Trial::Settled)?;
+            let settled_delay_ps = match reference.delay_ps {
+                Some(delay) if captured_ok(&reference, point.output_edge, voltage) => delay,
+                _ => {
+                    return Err(Error::Measurement(format!(
+                        "{}/{} {}: the {check} {} capture with the data settled did not take",
+                        cell.name,
+                        observed.pin,
+                        point.output_edge,
+                        constraint_name(point.edge)
+                    )));
+                }
+            };
+            point.search(
+                job,
+                check,
+                |outcome| {
+                    passes(
+                        outcome,
+                        point.output_edge,
+                        settled_delay_ps,
+                        settings.degradation,
+                        voltage,
+                    )
+                },
+                report,
+            )
+        },
+    )?;
+
+    // Recovery and removal tables of each asynchronous pin, over the clock
+    // slews and its release slews.
+    constraints.extend(recovery_removal_tables(
+        job,
+        flop.clock,
+        flop.data,
+        flop.edge,
+        &flop.resets,
+        observed,
+        load_ff,
+        &mut caps,
+        report,
+    )?);
+
+    // The file writes constraints by pin, in skeleton order, and an
+    // asynchronous pin may come before the data pin. The sort is stable, so
+    // the groups and table points of a pin keep the order they were
+    // searched in.
     report.searches[first_search..].sort_by_key(|s| cell.pins.iter().position(|p| p.name == s.pin));
 
     let (leakage, powers) = power(job, &flop, ff)?;
@@ -1107,31 +1567,90 @@ struct Edges {
     capture: [f64; 2],
 }
 
-/// The condition of a resting state, in input pin order, then the stored bit.
-fn rest_condition(cell: &Cell, state: &str, rest: &Rest<'_>) -> String {
-    let term = |pin: &str, high: bool| {
-        if high {
-            pin.to_owned()
-        } else {
-            format!("!{pin}")
-        }
-    };
+/// A pin in a `when` condition, or its inversion.
+pub(super) fn term(pin: &str, high: bool) -> String {
+    if high {
+        pin.to_owned()
+    } else {
+        format!("!{pin}")
+    }
+}
+
+/// The condition of a resting state, in input pin order, then the stored
+/// bit. `switching` leaves one pin out, whose own edges the condition is for.
+pub(super) fn rest_condition(
+    cell: &Cell,
+    state: &str,
+    rest: &Rest<'_>,
+    switching: Option<&str>,
+) -> String {
     cell.pins
         .iter()
-        .filter(|pin| pin.direction == Direction::Input)
+        .filter(|pin| pin.direction == Direction::Input && switching != Some(pin.name.as_str()))
         .map(|pin| {
             let high = if pin.name == rest.clock {
                 rest.clock_high
             } else if pin.name == rest.data {
                 rest.data_high
             } else {
-                rest.reset.expect("the other input is the reset pin").1
+                rest.resets
+                    .iter()
+                    .find(|(reset, _)| *reset == pin.name)
+                    .expect("the other inputs are the asynchronous pins")
+                    .1
             };
             term(&pin.name, high)
         })
         .chain([term(state, rest.state_high)])
         .collect::<Vec<_>>()
         .join("&")
+}
+
+/// Run the two power decks of the stored bit `q` at one grid point of slew
+/// `slew` on `output`, which inverts the state when `inverting`: the hold,
+/// whose data sits at the stored bit from the start while the output keeps
+/// its level, and the step, whose data moves to the other bit a settled
+/// margin before the measured edge and whose output takes it. `bench` gives
+/// the bench of a data ramp. The hold's data does not move, so its ramp is
+/// the clock's, of `clock_ramp_ps`; the step's ramps with the slew.
+pub(super) fn hold_and_step<'a>(
+    job: &Job<'_>,
+    output: &str,
+    inverting: bool,
+    q: bool,
+    bench: impl Fn(f64) -> Bench<'a>,
+    (slew, clock_ramp_ps): (f64, f64),
+) -> Result<[Outcome; 2], Error> {
+    let cell = job.cell;
+    let volts = job.sweep.corner.voltage;
+    let edge = captured(!q, inverting);
+    let hold = run(
+        job,
+        &bench(clock_ramp_ps).capture(job, edge, q, Trial::Hold)?,
+    )?;
+    if !captured_ok(&hold, edge, volts) {
+        return Err(Error::Measurement(format!(
+            "{cell}/{output} {edge}: the output did not hold the stored bit with the data settled",
+            cell = cell.name
+        )));
+    }
+    let edge = captured(q, inverting);
+    let step = run(
+        job,
+        &bench(job.thresholds.ramp_ps(slew, if q { Fall } else { Rise })?).capture(
+            job,
+            edge,
+            q,
+            Trial::PowerStep,
+        )?,
+    )?;
+    if !captured_ok(&step, edge, volts) {
+        return Err(Error::Measurement(format!(
+            "{cell}/{output} {edge}: the output did not take the captured level with the data settled",
+            cell = cell.name
+        )));
+    }
+    Ok([hold, step])
 }
 
 /// Measure the leakage of each realizable state and the energy of the
@@ -1145,10 +1664,41 @@ fn power<'a>(
     let sweep = job.sweep;
     let t = job.thresholds;
     let volts = sweep.corner.voltage;
-    let inactive = flop
-        .reset
-        .as_ref()
-        .map(|reset| (reset.pin, !reset.active_high));
+    // The asynchronous pins in the order the cell declares them, as the
+    // conditions name the inputs.
+    let mut pins: Vec<&ResetPin<'a>> = flop
+        .resets
+        .clear
+        .iter()
+        .chain(flop.resets.preset.iter())
+        .collect();
+    pins.sort_by_key(|reset| {
+        cell.pins
+            .iter()
+            .position(|pin| pin.name == reset.pin)
+            .expect("a declared pin")
+    });
+    let inactive: Vec<(&str, bool)> = pins
+        .iter()
+        .map(|reset| (reset.pin, !reset.active_high))
+        .collect();
+    // The levels of the pins with each set of them asserted by name: one
+    // pin alone, forcing its reset state, or both, forcing the state the
+    // group states.
+    let asserted = |asserting: &[&str]| -> Vec<(&'a str, bool)> {
+        pins.iter()
+            .map(|reset| {
+                (
+                    reset.pin,
+                    if asserting.contains(&reset.pin) {
+                        reset.active_high
+                    } else {
+                        !reset.active_high
+                    },
+                )
+            })
+            .collect()
+    };
     let active_clock = usize::from(flop.edge == Rise);
     let (clock_ramp_ps, data_ramp_ps) = (
         t.ramp_ps(sweep.slews_ps[0], flop.edge)?,
@@ -1159,7 +1709,7 @@ fn power<'a>(
     for clock_high in [false, true] {
         for data_high in [false, true] {
             for state_high in [false, true] {
-                let rest = Rest {
+                let mut rest = Rest {
                     clock: flop.clock,
                     clock_edge: flop.edge,
                     data: flop.data,
@@ -1168,18 +1718,23 @@ fn power<'a>(
                     state_high,
                     clock_ramp_ps,
                     data_ramp_ps,
-                    reset: inactive,
+                    resets: inactive.clone(),
                 };
-                states.push(rest);
-                if let Some(reset) = flop
-                    .reset
-                    .as_ref()
-                    .filter(|reset| reset.state_high == state_high)
+                states.push(rest.clone());
+                // Each pin alone forces the bit to its reset state, and both
+                // together to the level the group states for the first one.
+                for reset in pins.iter().filter(|reset| reset.state_high == state_high) {
+                    rest.resets = asserted(&[reset.pin]);
+                    states.push(rest.clone());
+                }
+                if flop
+                    .resets
+                    .both
+                    .is_some_and(|(first, _)| first == state_high)
                 {
-                    states.push(Rest {
-                        reset: Some((reset.pin, reset.active_high)),
-                        ..rest
-                    });
+                    let names: Vec<&str> = pins.iter().map(|reset| reset.pin).collect();
+                    rest.resets = asserted(&names);
+                    states.push(rest);
                 }
             }
         }
@@ -1195,23 +1750,23 @@ fn power<'a>(
             * volts,
         states: Vec::new(),
     };
-    for (rest, a) in states.iter().zip(amperes) {
-        if rest.reset == inactive {
+    for (rest, &a) in states.iter().zip(&amperes) {
+        if rest.resets == inactive {
             current[usize::from(rest.clock_high)][usize::from(rest.data_high)]
                 [usize::from(rest.state_high)] = a;
         }
         leakage
             .states
-            .push((rest_condition(cell, &ff.variable1, rest), a * volts));
+            .push((rest_condition(cell, &ff.variable1, rest, None), a * volts));
     }
 
     // Subtract the leakage of the rest that follows the edge and the
     // combined capacitance of all rising outputs of a capture.
-    let energy = |supply_fc: f64, rest_ps: f64, amperes: f64, rising_load_ff: f64| {
+    let energy = |pin: &str, supply_fc: f64, rest_ps: f64, amperes: f64, rising_load_ff: f64| {
         if !supply_fc.is_finite() || !rest_ps.is_finite() || rest_ps < 0.0 {
             return Err(Error::Measurement(format!(
-                "{}/{}: supply charge {supply_fc} fC over a rest of {rest_ps} ps",
-                cell.name, flop.clock
+                "{}/{pin}: supply charge {supply_fc} fC over a rest of {rest_ps} ps",
+                cell.name
             )));
         }
         let energy = internal_energy(
@@ -1227,12 +1782,13 @@ fn power<'a>(
             Ok(energy)
         } else {
             Err(Error::Measurement(format!(
-                "{}/{}: clock energy {energy} fJ",
-                cell.name, flop.clock
+                "{}/{pin}: internal energy {energy} fJ",
+                cell.name
             )))
         }
     };
-    let (observed, inverting) = flop.outputs[0];
+    let observed = &flop.outputs[0];
+    let inverting = observed.inverting;
     let mut points = Vec::new();
     for &clock_slew in sweep.slews_ps {
         let clock_ramp_ps = t.ramp_ps(clock_slew, flop.edge)?;
@@ -1241,13 +1797,13 @@ fn power<'a>(
             let bench = |data_ramp_ps: f64| Bench {
                 clock: flop.clock,
                 data: flop.data,
-                output: observed,
+                output: observed.pin,
                 clock_edge: flop.edge,
                 clock_ramp_ps,
                 clock_return_ramp_ps,
                 data_ramp_ps,
                 load_ff,
-                reset: flop.reset.as_ref().map(|reset| (reset, 0.0)),
+                reset: None,
             };
             let mut point = Edges {
                 hold: [0.0; 2],
@@ -1256,56 +1812,49 @@ fn power<'a>(
             };
             for q in [false, true] {
                 let i = usize::from(q);
-                let edge = captured(!q, inverting);
-                let outcome = run(
+                let [hold, toggle] = hold_and_step(
                     job,
-                    &bench(clock_ramp_ps).capture(job, edge, q, Trial::Hold)?,
+                    observed.pin,
+                    inverting,
+                    q,
+                    bench,
+                    (clock_slew, clock_ramp_ps),
                 )?;
-                if !captured_ok(&outcome, edge, volts) {
-                    return Err(Error::Measurement(format!(
-                        "{cell}/{observed} {edge}: the output did not hold the stored bit with the data settled",
-                        cell = cell.name
-                    )));
-                }
                 point.hold[i] = energy(
-                    outcome.supply_fc[1],
-                    outcome.rest_ps[1],
+                    flop.clock,
+                    hold.supply_fc[1],
+                    hold.rest_ps[1],
                     current[active_clock][i][i],
                     0.0,
                 )?;
                 point.ret[i] = energy(
-                    outcome.supply_fc[0],
-                    outcome.rest_ps[0],
+                    flop.clock,
+                    hold.supply_fc[0],
+                    hold.rest_ps[0],
                     current[1 - active_clock][i][i],
                     0.0,
                 )?;
 
-                let edge = captured(q, inverting);
-                let toggle = bench(t.ramp_ps(clock_slew, if q { Fall } else { Rise })?);
-                let outcome = run(job, &toggle.capture(job, edge, q, Trial::PowerStep)?)?;
-                if !captured_ok(&outcome, edge, volts) {
-                    return Err(Error::Measurement(format!(
-                        "{cell}/{observed} {edge}: the output did not take the captured level with the data settled",
-                        cell = cell.name
-                    )));
-                }
                 // Every output switches with the state. The supply integral
                 // belongs to the entire cell, even if several pins switch.
                 let rising_outputs = flop
                     .outputs
                     .iter()
-                    .filter(|(_, inverted)| captured(q, *inverted) == Rise)
+                    .filter(|output| captured(q, output.inverting) == Rise)
                     .count();
                 let capture = energy(
-                    outcome.supply_fc[1],
-                    outcome.rest_ps[1],
+                    flop.clock,
+                    toggle.supply_fc[1],
+                    toggle.rest_ps[1],
                     current[active_clock][1 - i][1 - i],
                     load_ff * rising_outputs as f64,
                 )?;
                 point.capture[i] = (capture - point.hold[i]) / flop.outputs.len() as f64;
                 if !point.capture[i].is_finite() {
                     return Err(Error::Measurement(format!(
-                        "{cell}/{observed} {edge}: invalid additional capture energy",
+                        "{cell}/{} {}: invalid additional capture energy",
+                        observed.pin,
+                        captured(q, inverting),
                         cell = cell.name
                     )));
                 }
@@ -1315,11 +1864,11 @@ fn power<'a>(
     }
 
     // The clock groups carry the hold baseline once. They are measured with
-    // the reset released, so their conditions require it: an asserted reset
-    // selects neither. Each output gets one group with its share of the
-    // cell-wide additional energy on each edge. The edge already tells the
-    // stored bit, so a condition on it would have a consumer weigh the bit
-    // a second time.
+    // the asynchronous pins inactive, so their conditions require it: an
+    // asserted reset selects neither. Each output gets one group with its
+    // share of the cell-wide additional energy on each edge. The edge
+    // already tells the stored bit, so a condition on it would have a
+    // consumer weigh the bit a second time.
     let by = |f: &dyn Fn(&Edges) -> f64| points.iter().map(f).collect::<Vec<f64>>();
     let mut powers = Vec::new();
     for q in 0..2 {
@@ -1334,11 +1883,12 @@ fn power<'a>(
         } else {
             ff.variable1.clone()
         };
-        let when = match inactive {
-            Some((pin, true)) => format!("{pin}&{stored}"),
-            Some((pin, false)) => format!("!{pin}&{stored}"),
-            None => stored,
-        };
+        let mut condition: Vec<String> = inactive
+            .iter()
+            .map(|(pin, high)| term(pin, *high))
+            .collect();
+        condition.push(stored);
+        let when = condition.join("&");
         powers.push(Power {
             pin: flop.clock,
             related: flop.clock,
@@ -1347,18 +1897,244 @@ fn power<'a>(
             fall: Some(fall),
         });
     }
-    for &(output, inverting) in &flop.outputs {
+    for output in &flop.outputs {
         // The stored bit from which the output rises.
-        let rising = usize::from(captured(false, inverting) != Rise);
+        let rising = usize::from(captured(false, output.inverting) != Rise);
         powers.push(Power {
-            pin: output,
+            pin: output.pin,
             related: flop.clock,
             when: None,
             rise: Some(by(&|e| e.capture[rising])),
             fall: Some(by(&|e| e.capture[1 - rising])),
         });
     }
+    // The outputs an assertion switches, each with its share of the energy
+    // of the whole cell, related to the asserting pin. As the timing arcs,
+    // they state no condition: the deck holds the other pin inactive.
+    let bench = Asserting::new(job, flop.clock, flop.edge, flop.data)?;
+    let count = flop.outputs.len();
+    for reset in &pins {
+        let data_high = !reset.state_high;
+        // The clock rests inactive and the bit is the reset state.
+        let after = states
+            .iter()
+            .position(|rest| {
+                rest.clock_high == (flop.edge == Fall)
+                    && rest.data_high == data_high
+                    && rest.state_high == reset.state_high
+                    && rest.resets == asserted(&[reset.pin])
+            })
+            .expect("the resting state of each asserted pin");
+        let edges: Vec<Transition> = flop
+            .outputs
+            .iter()
+            .map(|output| captured(data_high, output.inverting))
+            .collect();
+        let rising = edges.iter().filter(|&&edge| edge == Rise).count();
+        let mut shares = Vec::new();
+        for &slew in sweep.slews_ps {
+            for &load_ff in sweep.loads_ff {
+                let deck = bench.deck(
+                    job, reset, None, observed, edges[0], data_high, slew, load_ff,
+                )?;
+                let deck = power_deck(job, deck)?;
+                let outcome = assert(job, &deck)?;
+                if !captured_ok(&outcome, edges[0], volts) {
+                    return Err(Error::NoAssertion {
+                        cell: cell.name.clone(),
+                        pin: reset.pin.to_string(),
+                        output: observed.pin.to_string(),
+                        edge: edges[0],
+                    });
+                }
+                let event = energy(
+                    reset.pin,
+                    outcome.supply_fc[1],
+                    outcome.rest_ps[1],
+                    amperes[after],
+                    load_ff * rising as f64,
+                )?;
+                shares.push(event / count as f64);
+            }
+        }
+        for (output, edge) in flop.outputs.iter().zip(edges) {
+            powers.push(Power {
+                pin: output.pin,
+                related: reset.pin,
+                when: None,
+                rise: (edge == Rise).then(|| shares.clone()),
+                fall: (edge == Fall).then(|| shares.clone()),
+            });
+        }
+    }
+    powers.extend(input_powers(
+        job,
+        flop.data,
+        &ff.variable1,
+        &flop.outputs,
+        &pins,
+        &states,
+        &amperes,
+        None,
+    )?);
     Ok((leakage, powers))
+}
+
+/// The groups of the data, clear and preset pins: the energy of each edge
+/// that holds the stored bit and every output, from the resting states in
+/// `states` with their currents in `amperes`. `data` is the data pin,
+/// `variable` the name of the stored bit and `pins` the asynchronous pins in
+/// the order of [`Rest::resets`]. A latch also names the edge that opens it
+/// in `opening`, and its enable pin then takes groups for the edges it makes
+/// while an asynchronous pin is asserted.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn input_powers<'a>(
+    job: &Job<'_>,
+    data: &'a str,
+    variable: &str,
+    outputs: &[Output<'a>],
+    pins: &[&ResetPin<'a>],
+    states: &[Rest<'a>],
+    amperes: &[f64],
+    opening: Option<Transition>,
+) -> Result<Vec<Power<'a>>, Error> {
+    let cell = job.cell;
+    let sweep = job.sweep;
+    let t = job.thresholds;
+    let volts = sweep.corner.voltage;
+    // The level of each output in a resting state.
+    let levels = |rest: &Rest<'_>| -> Vec<bool> {
+        let both = pins.len() == 2
+            && pins
+                .iter()
+                .zip(&rest.resets)
+                .all(|(pin, &(_, high))| high == pin.active_high);
+        outputs
+            .iter()
+            .map(|output| match output.both_high {
+                Some(high) if both => high,
+                _ => rest.state_high != output.inverting,
+            })
+            .collect()
+    };
+    // Each toggle to measure: the switching pin, the state it starts from
+    // and returns to, the state in between, and the direction of its first
+    // edge. A case is taken only where both states are realizable with the
+    // same bit and output levels. The data starts at the stored bit; an open
+    // latch with no pin asserted has no state with the data against it. An
+    // asynchronous pin starts released and asserts; its release is the edge
+    // back. A latch's enable starts closed, with a pin asserted.
+    let same = |a: &Rest<'_>, b: &Rest<'_>| {
+        (a.clock_high, a.data_high, a.state_high) == (b.clock_high, b.data_high, b.state_high)
+            && a.resets == b.resets
+    };
+    let index = |rest: &Rest<'_>| states.iter().position(|state| same(state, rest));
+    let mut cases = Vec::new();
+    let mut case = |pin: &'a str, from: usize, other: Rest<'a>, first: Transition| {
+        if let Some(to) = index(&other) {
+            if levels(&states[from]) == levels(&states[to]) {
+                cases.push((pin, from, to, first));
+            }
+        }
+    };
+    for (from, state) in states.iter().enumerate() {
+        if state.data_high != state.state_high {
+            continue;
+        }
+        let mut toggled = state.clone();
+        toggled.data_high = !state.data_high;
+        let first = if state.data_high { Fall } else { Rise };
+        case(data, from, toggled, first);
+    }
+    for (i, reset) in pins.iter().enumerate() {
+        for (from, state) in states.iter().enumerate() {
+            if state.resets[i].1 == reset.active_high {
+                continue;
+            }
+            let mut asserted = state.clone();
+            asserted.resets[i].1 = reset.active_high;
+            case(reset.pin, from, asserted, reset.assertion_edge());
+        }
+    }
+    if let Some(opening) = opening {
+        for (from, state) in states.iter().enumerate() {
+            let asserted = pins
+                .iter()
+                .zip(&state.resets)
+                .any(|(pin, &(_, high))| high == pin.active_high);
+            // Closed is the level the opening edge leaves.
+            if !asserted || state.clock_high == (opening == Rise) {
+                continue;
+            }
+            let mut opened = state.clone();
+            opened.clock_high = !state.clock_high;
+            case(state.clock, from, opened, opening);
+        }
+    }
+
+    let settle_ps = sweep.setup_hold.settled_ps.max(POWER_SETTLED_PS);
+    let mut powers: Vec<Power<'a>> = Vec::new();
+    for (pin, from, to, first) in cases {
+        let when = rest_condition(cell, variable, &states[from], Some(pin));
+        let mut values = [Vec::new(), Vec::new()];
+        for &slew in sweep.slews_ps {
+            let ramps_ps = [t.ramp_ps(slew, first)?, t.ramp_ps(slew, other(first))?];
+            for &load_ff in sweep.loads_ff {
+                let toggle = Toggle {
+                    from: states[from].clone(),
+                    pin,
+                    ramps_ps,
+                    settle_ps,
+                    load_ff,
+                };
+                let outcomes =
+                    job.simulator
+                        .toggle(cell, sweep.corner, std::slice::from_ref(&toggle))?;
+                let [outcome] = outcomes.as_slice() else {
+                    return Err(Error::Measurement(format!(
+                        "{} {toggle:?}: expected one outcome, got {}",
+                        cell.name,
+                        outcomes.len()
+                    )));
+                };
+                // The first edge rests in the other state, the return in
+                // the starting one. No load is charged: no output moves.
+                for (i, rest) in [to, from].into_iter().enumerate() {
+                    let (supply_fc, rest_ps) = (outcome.supply_fc[i], outcome.rest_ps[i]);
+                    let energy = internal_energy(
+                        volts,
+                        supply_fc,
+                        [0.0, rest_ps],
+                        0.0,
+                        amperes[rest],
+                        false,
+                        0.0,
+                    );
+                    if !energy.is_finite() || !rest_ps.is_finite() || rest_ps < 0.0 {
+                        return Err(Error::Measurement(format!(
+                            "{}/{pin}: supply charge {supply_fc} fC over a rest of {rest_ps} ps",
+                            cell.name
+                        )));
+                    }
+                    values[i].push(energy);
+                }
+            }
+        }
+        let [out, back] = values;
+        let (rise, fall) = if first == Rise {
+            (out, back)
+        } else {
+            (back, out)
+        };
+        powers.push(Power {
+            pin,
+            related: pin,
+            when: Some(when),
+            rise: Some(rise),
+            fall: Some(fall),
+        });
+    }
+    Ok(powers)
 }
 
 #[cfg(test)]

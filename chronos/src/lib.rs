@@ -33,19 +33,28 @@
 //! effective capacitance of its net, from the pi model of the net's
 //! driving-point admittance ([`spef::Net::driving_point_pi`]), which
 //! [`sta::WireModel::EffectiveCapacitanceRamp`] does behind a source fitted
-//! to the driver's own transition.
+//! to the driver's own transition, and
+//! [`sta::WireModel::EffectiveCapacitanceRampWire`] does behind that source
+//! with the wire timed by the ramp model.
 //! [`sdf`] writes the delays and the checks an analysis states as an SDF 3.0
 //! file, for back-annotation. The analysis also states the least slack over
 //! the timed paths through every pin, and [`pnr_guidance`] reads that into
 //! the criticality of each net, the headroom of its load and its slews to
 //! the drive limits of the library, and the cells that can stand in for one
-//! another, for timing-driven placement and routing.
+//! another, for timing-driven placement and routing. [`diagnostics`] reads it
+//! into slack histograms and per-stage breakdowns of the worst paths.
 //! [`timing_model`] writes a block as a black-box Liberty cell: two NLDM
 //! views, one per analysis, and a JSON summary of the checks the model
 //! hides, extracted by timing the block itself.
 
 mod cursor;
+#[cfg(test)]
+mod test_ngspice;
 
+#[cfg(feature = "cli")]
+#[doc(hidden)]
+pub mod cli;
+pub mod diagnostics;
 pub mod graph;
 pub mod liberty;
 pub mod netlist;

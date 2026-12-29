@@ -1,8 +1,9 @@
 //! Flip-flops built from ngspice's built-in MOS models with original
-//! parameters, characterized live, with and without an asynchronous reset.
-//! Each reported margin is confirmed by separate hand-written decks at one
-//! resolution on either side of it, and each delay and transition from the
-//! assertion of the reset against a hand-written deck of its own.
+//! parameters, characterized live, without an asynchronous reset, with one,
+//! and with both a clear and a preset. Each reported margin is confirmed by
+//! separate hand-written decks at one resolution on either side of it, and
+//! each delay and transition from the assertion of a reset against a
+//! hand-written deck of its own.
 
 mod common;
 
@@ -13,12 +14,13 @@ use chronos::liberty::{
 use chronos::sta::Transition::{self, Fall, Rise};
 use chronos_char::{
     characterize, characterize_with_report, Assertion, Capture, Check, Corner, Error, Limits,
-    Measurement, Ngspice, Outcome, Rest, SetupHold, Simulator, Stimulus, Sweep,
+    Measurement, Ngspice, Outcome, Reset, Rest, SetupHold, Simulator, Stimulus, Sweep, Toggle,
+    Toggled,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::io::Write as _;
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 const SKELETON: &str = include_str!("data/flops.lib");
@@ -36,6 +38,8 @@ library (late) {
 const SOURCE: &str = ".include tests/data/models.sp\n.include tests/data/flops.sp";
 const RESET_SKELETON: &str = include_str!("data/flops_reset.lib");
 const RESET_SOURCE: &str = ".include tests/data/models.sp\n.include tests/data/flops_reset.sp";
+const BOTH_SKELETON: &str = include_str!("data/flops_both.lib");
+const BOTH_SOURCE: &str = ".include tests/data/models.sp\n.include tests/data/flops_both.sp";
 // The first reset flip-flop with the polarity of its clear reversed: the
 // skeleton says RN clears while high, where the subcircuit clears while it
 // is low.
@@ -65,11 +69,13 @@ const CLEAR_ASSERTION: Assertion<'static> = Assertion {
     data_high: true,
     pin: "RN",
     active_high: false,
+    asserted: None,
     assert_at_ps: 825.0,
     ramp_ps: 10.0,
     horizon_ps: 830.0,
     clock_ramp_ps: 40.0,
     load_ff: 2.0,
+    load_all_outputs: false,
     rise_v: 0.6,
     fall_v: 0.6,
     output_v: 0.6,
@@ -102,9 +108,11 @@ const SWEEP: Sweep = Sweep {
 
 /// One flip-flop with an asynchronous reset: its cell, its reset pin and
 /// the rail the pin asserts, the clock edge that captures, the edge the pin
-/// releases on, the level of Q while the reset holds, its instance in a
-/// hand-written deck, and each output with the edge the assertion drives it
-/// to.
+/// releases on, the level of Q while the reset holds, its subcircuit file
+/// and instance in a hand-written deck, the other asynchronous pin of a
+/// cell with both, held at its inactive level in those decks, and each
+/// output with the edge the assertion drives it to.
+#[derive(Debug)]
 struct ResetFlop {
     cell: &'static str,
     pin: &'static str,
@@ -112,7 +120,9 @@ struct ResetFlop {
     rising: bool,
     release: Transition,
     reset_q_high: bool,
+    file: &'static str,
     instance: &'static str,
+    other: Option<(&'static str, f64)>,
     outputs: &'static [(&'static str, Transition)],
 }
 
@@ -136,7 +146,9 @@ const RESET_FLOPS: [ResetFlop; 2] = [
         rising: true,
         release: Rise,
         reset_q_high: false,
+        file: "flops_reset.sp",
         instance: "X ck d rst q v 0 DFFRN",
+        other: None,
         outputs: &[("Q", Fall)],
     },
     // A falling-edge flip-flop with an active-high preset: Q rises and the
@@ -148,31 +160,41 @@ const RESET_FLOPS: [ResetFlop; 2] = [
         rising: false,
         release: Fall,
         reset_q_high: true,
+        file: "flops_reset.sp",
         instance: "X d ck rst q qn v 0 DFFNP",
+        other: None,
         outputs: &[("Q", Rise), ("QN", Fall)],
     },
 ];
 
-fn installed() -> bool {
-    match Command::new("ngspice").arg("-v").output() {
-        Ok(result) => {
-            assert!(result.status.success());
-            eprintln!(
-                "{}",
-                String::from_utf8_lossy(&result.stdout)
-                    .lines()
-                    .find(|s| s.contains("ngspice-"))
-                    .unwrap_or("ngspice")
-            );
-            true
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("skipping live flip-flop characterization test: ngspice absent from PATH");
-            false
-        }
-        Err(e) => panic!("ngspice -v: {e}"),
-    }
-}
+// The pins of DFFRP, a rising-edge flip-flop with an active-low clear and
+// an active-high preset, each measured with the other held inactive.
+const BOTH_PINS: [ResetFlop; 2] = [
+    ResetFlop {
+        cell: "DFFRP",
+        pin: "RN",
+        asserted: 0.0,
+        rising: true,
+        release: Rise,
+        reset_q_high: false,
+        file: "flops_both.sp",
+        instance: "X ck d rst other q qn v 0 DFFRP",
+        other: Some(("P", 0.0)),
+        outputs: &[("Q", Fall), ("QN", Rise)],
+    },
+    ResetFlop {
+        cell: "DFFRP",
+        pin: "P",
+        asserted: 1.2,
+        rising: true,
+        release: Fall,
+        reset_q_high: true,
+        file: "flops_both.sp",
+        instance: "X ck d other rst q qn v 0 DFFRP",
+        other: Some(("RN", 1.2)),
+        outputs: &[("Q", Rise), ("QN", Fall)],
+    },
+];
 
 fn simulator() -> Ngspice<'static> {
     Ngspice {
@@ -288,27 +310,7 @@ Cload q 0 {load_ff}f
 }
 
 fn run(deck: &str) -> Reading {
-    let mut child = Command::new("ngspice")
-        .args(["-n", "-b"])
-        .current_dir("tests/data")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(deck.as_bytes())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "{deck}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let log = String::from_utf8(output.stdout).unwrap();
+    let log = common::ngspice::run(deck);
     let reading = |name: &str| {
         log.lines().find_map(|line| {
             let (key, value) = line.split_once('=')?;
@@ -370,18 +372,21 @@ fn reset_deck(
     let output_edge = if flop.reset_q_high { "fall" } else { "rise" };
     let clock_edge = if flop.rising { "rise" } else { "fall" };
     let released = 1.2 - flop.asserted;
-    let end = 1000.0 + release_ramp + 300.0;
+    // The characterizer reads the final level a settling time after a
+    // horizon one settled margin and the release ramp past the edge.
+    let end = 700.0 + SETTINGS.settled_ps + release_ramp + simulator().settle_ps;
     format!(
         "\
 * hand-written reset check: {}, {}, margin {margin} ps
 .include models.sp
-.include flops_reset.sp
+.include {}
 .temp 25
 .options reltol=1e-5
 Vdd v 0 1.2
 Vck ck 0 PWL(0 {inactive} {clock})
 Vd d 0 {data}
 Vrst rst 0 PWL(0 {} {})
+{}
 {}
 Cload q 0 2f
 .tran 0.2p {end}p 0 0.2p
@@ -392,11 +397,20 @@ Cload q 0 2f
 ",
         flop.cell,
         if recovery { "recovery" } else { "removal" },
+        flop.file,
         flop.asserted,
         edge(release_at, flop.asserted, released, release_ramp),
+        other(flop),
         flop.instance,
         end - 0.1
     )
+}
+
+// The source holding the other asynchronous pin of a flip-flop with both at
+// its inactive level in a hand-written deck, if it has one.
+fn other(flop: &ResetFlop) -> String {
+    flop.other
+        .map_or_else(String::new, |(_, level)| format!("Vother other 0 {level}"))
 }
 
 // The criterion of the characterizer for the reset checks, restated for
@@ -453,13 +467,14 @@ fn assertion_deck(
         "\
 * hand-written assertion check: {}/{output} {driven}, ramp {ramp_ps} ps, load {load_ff} fF
 .include models.sp
-.include flops_reset.sp
+.include {}
 .temp 25
 .options reltol=1e-5
 Vdd v 0 1.2
 Vck ck 0 PWL(0 {inactive} {clock})
 Vd d 0 {data}
 Vrst rst 0 PWL(0 {released} {})
+{}
 {}
 Cload {node} 0 {load_ff}f
 .tran 0.2p {end}p 0 0.2p
@@ -471,7 +486,9 @@ Cload {node} 0 {load_ff}f
 .end
 ",
         flop.cell,
+        flop.file,
         edge(1000.0, released, flop.asserted, ramp_ps),
+        other(flop),
         flop.instance,
         end - 0.1
     )
@@ -494,9 +511,427 @@ fn asserted(
     ))
 }
 
+// The internal energy of one assertion by a hand-written deck, in fJ. Every
+// output carries `load_ff`, and the reset asserts long after the clock
+// returned. The supply charge from the start of the ramp to the end of the
+// run, times the supply, is corrected by the leakage this deck reads over
+// its own last nanosecond, and by C·V² for each output that rises.
+fn hand_assertion_energy(flop: &ResetFlop, ramp_ps: f64, load_ff: f64) -> f64 {
+    let (inactive, active) = if flop.rising { (0.0, 1.2) } else { (1.2, 0.0) };
+    let data = if flop.reset_q_high { 0.0 } else { 1.2 };
+    let released = 1.2 - flop.asserted;
+    let (start, ramp_end) = (2000.0, 2000.0 + ramp_ps);
+    let end = ramp_end + 4000.0;
+    let edge = |at: f64, from: f64, to: f64| {
+        let width = ramp(32.0);
+        format!("{}p {from} {}p {to}", at - width / 2.0, at + width / 2.0)
+    };
+    let loads: String = flop
+        .outputs
+        .iter()
+        .map(|(output, _)| {
+            let node = output.to_lowercase();
+            format!("Cload{node} {node} 0 {load_ff}f\n")
+        })
+        .collect();
+    let log = common::ngspice::run(&format!(
+        "\
+* hand-written assertion energy: {}/{}, ramp {ramp_ps} ps, load {load_ff} fF
+.include models.sp
+.include {}
+.temp 25
+.options reltol=1e-5
+Vdd v 0 1.2
+Vck ck 0 PWL(0 {inactive} {} {})
+Vd d 0 {data}
+Vrst rst 0 PWL(0 {released} {start}p {released} {ramp_end}p {})
+{}
+{}
+{loads}.tran 0.2p {end}p 0 0.2p
+.meas tran charge INTEG i(Vdd) FROM={start}p TO={end}p
+.meas tran leak AVG i(Vdd) FROM={}p TO={end}p
+.end
+",
+        flop.cell,
+        flop.pin,
+        flop.file,
+        edge(100.0, inactive, active),
+        edge(400.0, active, inactive),
+        flop.asserted,
+        other(flop),
+        flop.instance,
+        end - 1000.0
+    ));
+    let reading = |name: &str| {
+        log.lines()
+            .find_map(|line| {
+                let (key, value) = line.split_once('=')?;
+                (key.trim() == name)
+                    .then(|| value.split_whitespace().next()?.parse::<f64>().ok())?
+            })
+            .unwrap_or_else(|| panic!("no {name} in {log}"))
+    };
+    // The supply current is negative while the source delivers.
+    let supply_fj = -reading("charge") * 1e15 * 1.2;
+    let leakage_fj = -reading("leak") * 1.2 * (end - ramp_end) * 1000.0;
+    let rising = flop.outputs.iter().filter(|(_, e)| *e == Rise).count();
+    supply_fj - leakage_fj - rising as f64 * load_ff * 1.2 * 1.2
+}
+
+// The groups of one pin's assertion on the outputs: the table of each
+// output's edge alone, equal shares whose sum is the energy of the event.
+// The tolerance is far below the C·V² of the smallest load, 2.88 fJ at
+// 2 fF, which an omitted, misplaced or repeated load correction would miss
+// by.
+fn check_assertion_energy(lib: &Library, flop: &ResetFlop) {
+    const TOLERANCE_FJ: f64 = 0.1;
+    let cell = lib.cell(flop.cell).unwrap();
+    for &slew in SWEEP.slews_ps {
+        for &load in SWEEP.loads_ff {
+            let shares: Vec<f64> = flop
+                .outputs
+                .iter()
+                .map(|&(output, output_edge)| {
+                    let groups: Vec<_> = cell
+                        .pin(output)
+                        .unwrap()
+                        .internal_power
+                        .iter()
+                        .filter(|g| g.related_pin.as_deref() == Some(flop.pin))
+                        .collect();
+                    let [group] = groups.as_slice() else {
+                        panic!("{}/{output} {}: {groups:?}", flop.cell, flop.pin)
+                    };
+                    assert!(group.when.is_none());
+                    let (table, absent) = if output_edge == Rise {
+                        (&group.rise_power, &group.fall_power)
+                    } else {
+                        (&group.fall_power, &group.rise_power)
+                    };
+                    assert!(absent.is_none(), "{group:?}");
+                    let found = energy(table, slew, load);
+                    assert!(found.is_finite());
+                    found
+                })
+                .collect();
+            assert!(shares.iter().all(|&share| share == shares[0]));
+            let sum: f64 = shares.iter().sum();
+            let reference = hand_assertion_energy(flop, ramp(slew), load);
+            eprintln!(
+                "{}/{} slew {slew} load {load}: tables {sum:.4} fJ, hand-written {reference:.4} fJ ({:+.4})",
+                flop.cell,
+                flop.pin,
+                sum - reference
+            );
+            assert!(
+                (sum - reference).abs() <= TOLERANCE_FJ,
+                "{}/{} at slew {slew} and load {load}: {sum} vs {reference} fJ",
+                flop.cell,
+                flop.pin
+            );
+        }
+    }
+}
+
+// Invalid controls must be caught before even listing the first deck. The
+// empty source cannot simulate the valid first request in each batch.
+#[test]
+fn ngspice_rejects_invalid_assertion_controls_before_simulation() {
+    let lib = Library::from_ast(&parse(BOTH_SKELETON).unwrap()).unwrap();
+    let cell = lib.cell("DFFRP").unwrap();
+    let backend = Ngspice::new("");
+    for (pin, second, diagnostic) in [
+        (
+            "TYPO",
+            Some(("P", true)),
+            "TYPO is not a declared clear or preset pin",
+        ),
+        (
+            "RN",
+            Some(("TYPO", true)),
+            "TYPO is not a declared clear or preset pin",
+        ),
+        ("RN", Some(("RN", false)), "repeated asynchronous pin RN"),
+        ("D", None, "D is not a declared clear or preset pin"),
+        ("RN", Some(("P", false)), "active polarity of P"),
+    ] {
+        let invalid = Assertion {
+            pin,
+            asserted: second,
+            ..CLEAR_ASSERTION
+        };
+        let err = backend
+            .assert(cell, SWEEP.corner, &[CLEAR_ASSERTION, invalid])
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Invalid(detail) if detail.contains("DFFRP") && detail.contains(diagnostic)),
+            "{err}"
+        );
+    }
+    // The secondary preset needs its own source even when the request
+    // assigns another role to that same input.
+    let both = Assertion {
+        asserted: Some(("P", true)),
+        ..CLEAR_ASSERTION
+    };
+    for (clock, data, output, diagnostic) in [
+        ("CK", "P", "Q", "data shares asynchronous pin P"),
+        ("RN", "D", "Q", "clock shares asynchronous pin RN"),
+        ("CK", "D", "P", "output shares asynchronous pin P"),
+        ("D", "D", "Q", "clock and data share pin D"),
+        ("CK", "D", "D", "output pin D must have direction Output"),
+        (
+            "CK",
+            "MISSING",
+            "Q",
+            "data pin MISSING must have direction Input",
+        ),
+    ] {
+        let invalid = Assertion {
+            clock,
+            data,
+            output,
+            ..both
+        };
+        let err = backend
+            .assert(cell, SWEEP.corner, &[both, invalid])
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Invalid(detail) if detail.contains("DFFRP") && detail.contains(diagnostic)),
+            "{err}"
+        );
+    }
+    // A caller can also supply a cell assembled in memory. The ff group
+    // names RN, but the pin list has no terminal for the source to drive.
+    let mut missing_input = cell.clone();
+    missing_input.pins.retain(|pin| pin.name != "RN");
+    let err = backend
+        .assert(&missing_input, SWEEP.corner, &[CLEAR_ASSERTION])
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Invalid(detail) if detail.contains("DFFRP") && detail.contains("RN")),
+        "{err}"
+    );
+}
+
+#[test]
+fn ngspice_rejects_invalid_capture_controls_before_simulation() {
+    let lib = Library::from_ast(&parse(BOTH_SKELETON).unwrap()).unwrap();
+    let cell = lib.cell("DFFRP").unwrap();
+    let backend = Ngspice::new("");
+    let capture = Capture {
+        clock: "CK",
+        data: "D",
+        output: "Q",
+        clock_edge: Rise,
+        output_edge: Rise,
+        clock_at_ps: [20.0, 100.0, 200.0],
+        data_high: true,
+        data_at_ps: None,
+        horizon_ps: 260.0,
+        clock_ramp_ps: 10.0,
+        clock_return_ramp_ps: 10.0,
+        data_ramp_ps: 10.0,
+        load_ff: 2.0,
+        load_all_outputs: false,
+        rise_v: 0.6,
+        fall_v: 0.6,
+        output_v: 0.6,
+        slew_from_v: 0.12,
+        slew_to_v: 1.08,
+        reset: None,
+    };
+    let invalid = Capture {
+        reset: Some(Reset::Asserted {
+            pin: "TYPO",
+            active_high: true,
+        }),
+        ..capture
+    };
+    let err = backend
+        .capture(cell, SWEEP.corner, &[capture, invalid])
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Invalid(detail) if detail.contains("DFFRP") && detail.contains("TYPO")),
+        "{err}"
+    );
+    // Even an implicitly inactive control must keep its terminal.
+    let invalid = Capture {
+        data: "RN",
+        ..capture
+    };
+    let err = backend
+        .capture(cell, SWEEP.corner, &[capture, invalid])
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Invalid(detail) if detail.contains("DFFRP") && detail.contains("RN")),
+        "{err}"
+    );
+}
+
+// A declared control the deck cannot drive would be grounded, which asserts
+// an active-low clear under a request that never mentions it.
+#[test]
+fn ngspice_rejects_an_unreadable_control_that_no_request_names() {
+    let backend = Ngspice::new("");
+    let capture = Capture {
+        clock: "CK",
+        data: "D",
+        output: "Q",
+        clock_edge: Rise,
+        output_edge: Rise,
+        clock_at_ps: [20.0, 100.0, 200.0],
+        data_high: true,
+        data_at_ps: None,
+        horizon_ps: 260.0,
+        clock_ramp_ps: 10.0,
+        clock_return_ramp_ps: 10.0,
+        data_ramp_ps: 10.0,
+        load_ff: 2.0,
+        load_all_outputs: false,
+        rise_v: 0.6,
+        fall_v: 0.6,
+        output_v: 0.6,
+        slew_from_v: 0.12,
+        slew_to_v: 1.08,
+        reset: None,
+    };
+    let preset_only = Assertion {
+        pin: "P",
+        active_high: true,
+        asserted: None,
+        ..CLEAR_ASSERTION
+    };
+    for (clear, diagnostic) in [
+        ("!(RN & RN)", "expected clear of DFFRP to name one pin"),
+        ("P'", "to name two pins"),
+    ] {
+        let skeleton = BOTH_SKELETON.replace("clear : \"RN'\"", &format!("clear : \"{clear}\""));
+        assert_ne!(skeleton, BOTH_SKELETON);
+        let lib = Library::from_ast(&parse(&skeleton).unwrap()).unwrap();
+        let cell = lib.cell("DFFRP").unwrap();
+        for err in [
+            backend.capture(cell, SWEEP.corner, &[capture]).unwrap_err(),
+            backend
+                .assert(cell, SWEEP.corner, &[preset_only])
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(&err, Error::Invalid(detail) if detail.contains(diagnostic)),
+                "{clear}: {err}"
+            );
+        }
+    }
+    // A cell assembled in memory can lack the terminal the group names.
+    let lib = Library::from_ast(&parse(BOTH_SKELETON).unwrap()).unwrap();
+    let mut cell = lib.cell("DFFRP").unwrap().clone();
+    cell.pins.retain(|pin| pin.name != "RN");
+    let err = backend
+        .assert(&cell, SWEEP.corner, &[preset_only])
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Invalid(detail) if detail.contains("to name an input pin, not RN")),
+        "{err}"
+    );
+}
+
+#[test]
+fn ngspice_rejects_invalid_resting_controls_before_simulation() {
+    let lib = Library::from_ast(&parse(BOTH_SKELETON).unwrap()).unwrap();
+    let cell = lib.cell("DFFRP").unwrap();
+    let backend = Ngspice::new("");
+    let state = Rest {
+        clock: "CK",
+        data: "D",
+        clock_edge: Rise,
+        clock_high: false,
+        data_high: true,
+        state_high: true,
+        clock_ramp_ps: 10.0,
+        data_ramp_ps: 10.0,
+        resets: vec![("RN", true), ("P", false)],
+    };
+    for (resets, culprit) in [
+        (vec![("RN", true), ("TYPO", false)], "TYPO"),
+        (vec![("RN", true), ("RN", false)], "RN"),
+        (vec![("P", false)], "RN"),
+    ] {
+        let invalid = Rest {
+            resets,
+            ..state.clone()
+        };
+        let err = backend
+            .resting(cell, SWEEP.corner, &[state.clone(), invalid])
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Invalid(detail) if detail.contains("DFFRP") && detail.contains(culprit)),
+            "{err}"
+        );
+    }
+    let invalid = Rest {
+        clock: "P",
+        ..state.clone()
+    };
+    let err = backend
+        .resting(cell, SWEEP.corner, &[state, invalid])
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Invalid(detail) if detail.contains("clock shares asynchronous pin P")),
+        "{err}"
+    );
+}
+
+#[test]
+fn resting_with_both_controls_requires_the_declared_bit_and_output_levels() {
+    if !common::ngspice::installed("flip-flop characterization") {
+        return;
+    }
+    let lib = Library::from_ast(&parse(BOTH_SKELETON).unwrap()).unwrap();
+    let cell = lib.cell("DFFRP").unwrap();
+    let backend = Ngspice::new(BOTH_SOURCE);
+    let preset_wins = Rest {
+        clock: "CK",
+        data: "D",
+        clock_edge: Rise,
+        clock_high: false,
+        data_high: false,
+        state_high: true,
+        clock_ramp_ps: 10.0,
+        data_ramp_ps: 10.0,
+        resets: vec![("RN", false), ("P", true)],
+    };
+    let valid = std::slice::from_ref(&preset_wins);
+    let current = backend.resting(cell, SWEEP.corner, valid).unwrap();
+    assert!(matches!(&current[..], [amps] if amps.is_finite() && *amps > 0.0));
+
+    let impossible = Rest {
+        state_high: false,
+        ..preset_wins.clone()
+    };
+    let err = backend
+        .resting(cell, SWEEP.corner, &[impossible])
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Invalid(detail) if detail.contains("DFFRP") && detail.contains("IQ")),
+        "{err}"
+    );
+
+    // IQ still agrees with the requested bit, but the actual low QN
+    // disagrees with its output function when the declaration says H/H.
+    let high_high = BOTH_SKELETON.replace("clear_preset_var2 : L", "clear_preset_var2 : H");
+    let lib = Library::from_ast(&parse(&high_high).unwrap()).unwrap();
+    let err = backend
+        .resting(lib.cell("DFFRP").unwrap(), SWEEP.corner, valid)
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Measurement(detail) if detail.contains("DFFRP/QN")),
+        "{err}"
+    );
+}
+
 #[test]
 fn mos_flip_flops_capture_at_the_reported_margins() {
-    if !installed() {
+    if !common::ngspice::installed("flip-flop characterization") {
         return;
     }
     let started = std::time::Instant::now();
@@ -632,7 +1067,7 @@ fn mos_flip_flops_capture_at_the_reported_margins() {
 
 #[test]
 fn mos_flip_flops_recover_and_remove_at_the_reported_margins() {
-    if !installed() {
+    if !common::ngspice::installed("flip-flop characterization") {
         return;
     }
     let started = Instant::now();
@@ -755,7 +1190,16 @@ fn mos_flip_flops_recover_and_remove_at_the_reported_margins() {
             }
         }
         // The engine reads the library and reports both checks on it.
-        common::reset_checks(&lib, flop.cell, flop.pin, flop.rising, flop.release);
+        common::reset_checks(
+            &lib,
+            flop.cell,
+            "CK",
+            "D",
+            "Q",
+            flop.pin,
+            flop.rising,
+            flop.release,
+        );
     }
     // Every table point reports its runs, and its margin is the one written:
     // per cell, setup and hold over two data edges and recovery and removal
@@ -800,7 +1244,7 @@ fn mos_flip_flops_recover_and_remove_at_the_reported_margins() {
 // must be judged as late as its reference, however small its margin.
 #[test]
 fn loaded_output_hold_does_not_depend_on_the_margin() {
-    if !installed() {
+    if !common::ngspice::installed("flip-flop characterization") {
         return;
     }
     let sweep = Sweep {
@@ -863,7 +1307,7 @@ fn loaded_output_hold_does_not_depend_on_the_margin() {
 
 #[test]
 fn thresholds_outside_the_limit_are_errors_without_values() {
-    if !installed() {
+    if !common::ngspice::installed("flip-flop characterization") {
         return;
     }
     let skeleton = include_str!("data/flops_edges.lib");
@@ -906,7 +1350,7 @@ fn thresholds_outside_the_limit_are_errors_without_values() {
 // corners is 0.028 ps.
 #[test]
 fn mos_reset_flip_flops_assert_at_the_reported_delays() {
-    if !installed() {
+    if !common::ngspice::installed("flip-flop characterization") {
         return;
     }
     let started = Instant::now();
@@ -1010,17 +1454,338 @@ fn mos_reset_flip_flops_assert_at_the_reported_delays() {
                 }
             }
         }
+        check_assertion_energy(&lib, flop);
         // The engine reads the library and times a path from the pin through
         // each of its assertion arcs, at each slew of the grid.
         for &slew in SWEEP.slews_ps {
-            common::assertion_paths(&lib, flop.cell, flop.pin, &outputs, assertion, [slew, slew]);
+            common::assertion_paths(
+                &lib,
+                flop.cell,
+                "CK",
+                "D",
+                flop.pin,
+                &outputs,
+                assertion,
+                [slew, slew],
+                &[],
+            );
         }
     }
 }
 
+// DFFRP has both a clear and a preset. Each pin's recovery and removal
+// margins are confirmed with the other pin held inactive by three
+// hand-written decks at one resolution on either side of the reported
+// margin, each delay and transition of each pin's assertion against a
+// hand-written deck of its own, and both pins asserted together leave Q
+// high and QN low, as the skeleton states. Reproduce with ngspice on
+// `PATH`, from the workspace root:
+//
+// ```sh
+// cargo test -p chronos-char --test sequential_ngspice mos_flip_flop_with_clear_and_preset -- --nocapture
+// ```
+#[test]
+fn mos_flip_flop_with_clear_and_preset() {
+    if !common::ngspice::installed("flip-flop characterization") {
+        return;
+    }
+    let started = Instant::now();
+    let simulator = Ngspice {
+        step_ps: 0.2,
+        settle_ps: 150.0,
+        ..Ngspice::new(BOTH_SOURCE)
+    };
+    let (text, report) = characterize_with_report(BOTH_SKELETON, &SWEEP, &simulator).unwrap();
+    eprintln!(
+        "characterized DFFRP in {:.1} s",
+        started.elapsed().as_secs_f64()
+    );
+    let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
+    let cell = lib.cell("DFFRP").unwrap();
+    for pin in ["CK", "D", "RN", "P"] {
+        assert!(cell.pin(pin).unwrap().capacitance.is_some_and(|c| c > 0.0));
+    }
+    let resolution = SETTINGS.limits.resolution_ps;
+    let outputs: Vec<&str> = BOTH_PINS[0]
+        .outputs
+        .iter()
+        .map(|(output, _)| *output)
+        .collect();
+    for flop in &BOTH_PINS {
+        check_assertion_energy(&lib, flop);
+        let kinds = [TimingType::RecoveryRising, TimingType::RemovalRising];
+        for (kind, recovery) in [(kinds[0], true), (kinds[1], false)] {
+            let group = check(&lib, flop.cell, flop.pin, kind);
+            assert_eq!(group.related_pin.as_deref(), Some("CK"));
+            assert_eq!(
+                (
+                    group.rise_constraint.is_some(),
+                    group.fall_constraint.is_some()
+                ),
+                (flop.release == Rise, flop.release == Fall),
+                "{kind:?}"
+            );
+            let table = if flop.release == Rise {
+                &group.rise_constraint
+            } else {
+                &group.fall_constraint
+            };
+            for &clock_slew in SWEEP.slews_ps {
+                for &release_slew in SWEEP.slews_ps {
+                    let reported = value(table, clock_slew, release_slew);
+                    let stimulus = |margin: f64| {
+                        run(&reset_deck(
+                            flop,
+                            recovery,
+                            margin,
+                            (ramp(clock_slew), ramp(release_slew)),
+                        ))
+                    };
+                    let above = stimulus(reported + resolution);
+                    let below = stimulus(reported - resolution);
+                    let q_high = !flop.reset_q_high;
+                    if recovery {
+                        let settled = stimulus(200.0)
+                            .delay_ps
+                            .expect("the settled release captures");
+                        eprintln!(
+                            "{} recovery: {:.3} ps; settled {settled:.3} ps; +res delay {:?} final {:.3}; -res delay {:?} final {:.3}",
+                            flop.pin, reported, above.delay_ps, above.final_v, below.delay_ps, below.final_v
+                        );
+                        assert!(
+                            ends_at(&above, q_high),
+                            "{}: release at {reported} ps + resolution should capture: {:?}",
+                            flop.pin,
+                            above
+                        );
+                        assert!(
+                            !ends_at(&below, q_high),
+                            "{}: release at {reported} ps - resolution should not capture: {:?}",
+                            flop.pin,
+                            below
+                        );
+                    } else {
+                        eprintln!(
+                            "{} removal: {:.3} ps; +res delay {:?} final {:.3}; -res delay {:?} final {:.3}",
+                            flop.pin, reported, above.delay_ps, above.final_v, below.delay_ps, below.final_v
+                        );
+                        assert!(
+                            ends_at(&above, !q_high),
+                            "{}: release at {reported} ps + resolution should keep the reset: {:?}",
+                            flop.pin,
+                            above
+                        );
+                        assert!(
+                            !ends_at(&below, !q_high),
+                            "{}: release at {reported} ps - resolution should capture: {:?}",
+                            flop.pin,
+                            below
+                        );
+                    }
+                }
+            }
+        }
+        let assertion = flop.assertion();
+        for &(output, output_edge) in flop.outputs {
+            let pin = cell.pin(output).unwrap();
+            let arc = pin
+                .timing
+                .iter()
+                .find(|arc| arc.related_pin.as_deref() == Some(flop.pin))
+                .unwrap_or_else(|| panic!("the arc from {} of {}/{}", flop.pin, flop.cell, output));
+            assert_eq!(
+                arc.timing_type,
+                Some(if output_edge == Rise {
+                    TimingType::Preset
+                } else {
+                    TimingType::Clear
+                })
+            );
+            assert_eq!(
+                arc.timing_sense,
+                Some(if assertion == output_edge {
+                    TimingSense::PositiveUnate
+                } else {
+                    TimingSense::NegativeUnate
+                })
+            );
+            let (delay, transition) = if output_edge == Rise {
+                (&arc.cell_rise, &arc.rise_transition)
+            } else {
+                (&arc.cell_fall, &arc.fall_transition)
+            };
+            let rail = if (flop.reset_q_high) != (output == "QN") {
+                1.2
+            } else {
+                0.0
+            };
+            for &slew in SWEEP.slews_ps {
+                for &load in SWEEP.loads_ff {
+                    let reading = asserted(flop, output, output_edge, slew, load);
+                    let (delay_ps, slew_ps) = (
+                        reading.delay_ps.expect("the output crosses its threshold"),
+                        reading
+                            .slew_ps
+                            .expect("the output crosses both slew thresholds"),
+                    );
+                    assert!((reading.final_v - rail).abs() <= 0.05 * 1.2, "{flop:?}");
+                    let (d, t) = (value(delay, slew, load), value(transition, slew, load));
+                    eprintln!(
+                        "{}/{output} from {} {output_edge:?} slew {slew} load {load}: delay {d:.4} ps, hand-written {delay_ps:.4} ps ({:+.4}); transition {t:.4} ps, hand-written {slew_ps:.4} ps ({:+.4})",
+                        flop.cell, flop.pin, delay_ps - d, slew_ps - t
+                    );
+                    assert!((delay_ps - d).abs() <= ASSERTION_TOLERANCE_PS, "{flop:?}");
+                    assert!((slew_ps - t).abs() <= ASSERTION_TOLERANCE_PS, "{flop:?}");
+                }
+            }
+        }
+    }
+    // Every table point reports its runs, and its margin is the one
+    // written: setup and hold over two data edges and, per pin, recovery
+    // and removal over its one release edge.
+    assert_eq!(
+        report.searches.len(),
+        8 * SWEEP.slews_ps.len() * SWEEP.slews_ps.len()
+    );
+    for s in &report.searches {
+        let pin = BOTH_PINS.iter().find(|f| f.pin == s.pin);
+        let kind = match (s.check, pin) {
+            (Check::Setup, _) => TimingType::SetupRising,
+            (Check::Hold, _) => TimingType::HoldRising,
+            (Check::Recovery, _) => TimingType::RecoveryRising,
+            (Check::Removal, _) => TimingType::RemovalRising,
+        };
+        match s.check {
+            Check::Recovery | Check::Removal => {
+                assert_eq!(s.edge, pin.unwrap().release, "{s:?}");
+            }
+            Check::Setup | Check::Hold => assert!(pin.is_none() && s.pin == "D", "{s:?}"),
+        }
+        let group = check(&lib, &s.cell, &s.pin, kind);
+        let table = if s.edge == Rise {
+            &group.rise_constraint
+        } else {
+            &group.fall_constraint
+        };
+        assert_eq!(s.margin_ps, value(table, s.clock_slew_ps, s.data_slew_ps));
+        assert!((3..=24).contains(&s.runs), "{s:?}");
+    }
+    // Both pins assert on one ramp: the preset dominates, so Q ends high
+    // and QN low, which the characterizer's own check reads before any
+    // table. The initializing capture stores 0, so Q starts low.
+    let output_high = Assertion {
+        output: "Q",
+        output_edge: Rise,
+        data_high: false,
+        asserted: Some(("P", true)),
+        ..CLEAR_ASSERTION
+    };
+    let readings = simulator
+        .assert(
+            cell,
+            SWEEP.corner,
+            &[
+                output_high,
+                Assertion {
+                    output: "QN",
+                    output_edge: Fall,
+                    ..output_high
+                },
+            ],
+        )
+        .unwrap();
+    for (reading, rail) in readings.iter().zip([1.2, 0.0]) {
+        eprintln!("both asserted: {reading:?}");
+        assert!((reading.final_v - rail).abs() <= 0.05 * 1.2, "{reading:?}");
+    }
+    // The engine reads the library and times a design with it: both checks
+    // on each pin, and a path from each pin through each of its arcs.
+    for flop in &BOTH_PINS {
+        common::reset_checks(
+            &lib,
+            flop.cell,
+            "CK",
+            "D",
+            "Q",
+            flop.pin,
+            true,
+            flop.release,
+        );
+        for &slew in SWEEP.slews_ps {
+            common::assertion_paths(
+                &lib,
+                flop.cell,
+                "CK",
+                "D",
+                flop.pin,
+                &outputs,
+                flop.assertion(),
+                [slew, slew],
+                &[],
+            );
+        }
+    }
+    // Twenty leakage groups: eight with both pins inactive, four with the
+    // clear asserted alone, four with the preset alone and four with both,
+    // where IQ is high. Each realizable combination selects exactly one.
+    assert_eq!(cell.leakage_power.len(), 20);
+    for ck in [false, true] {
+        for d in [false, true] {
+            for (rn, p) in [(false, false), (false, true), (true, false), (true, true)] {
+                for iq in [false, true] {
+                    let forced = match (rn, p) {
+                        // RN low clears, P high presets, both preset.
+                        (false, false) => Some(false),
+                        (false, true) | (true, true) => Some(true),
+                        (true, false) => None,
+                    };
+                    let selected: Vec<_> = cell
+                        .leakage_power
+                        .iter()
+                        .filter(|group| {
+                            Expr::parse(group.when.as_deref().unwrap()).unwrap().eval(
+                                &|name: &str| {
+                                    Some(match name {
+                                        "CK" => ck,
+                                        "D" => d,
+                                        "IQ" => iq,
+                                        "RN" => rn,
+                                        "P" => p,
+                                        other => panic!("unexpected variable {other}"),
+                                    })
+                                },
+                            )
+                        })
+                        .collect();
+                    match forced {
+                        Some(state) if state != iq => assert!(selected.is_empty()),
+                        _ => assert_eq!(selected.len(), 1, "RN={rn} P={p} IQ={iq}"),
+                    }
+                }
+            }
+        }
+    }
+    // A skeleton stating the opposite, that the clear dominates, is refused
+    // before any table with the typed error naming both pins.
+    let wrong = BOTH_SKELETON
+        .replace("clear_preset_var1 : H;", "clear_preset_var1 : L;")
+        .replace("clear_preset_var2 : L;", "clear_preset_var2 : H;");
+    assert_ne!(wrong, BOTH_SKELETON);
+    let err = characterize(&wrong, &SWEEP, &Ngspice::new(BOTH_SOURCE)).unwrap_err();
+    eprintln!("clear stated to dominate: {err}");
+    assert!(
+        matches!(
+            &err,
+            Error::ResetLevels { cell, clear, preset, output, edge: Fall, reading }
+                if cell == "DFFRP" && clear == "RN" && preset == "P" && output == "Q" && *reading > 1.1
+        ),
+        "{err:?}"
+    );
+}
+
 #[test]
 fn reset_assertion_measures_the_edge_after_reset_feedthrough() {
-    if !installed() {
+    if !common::ngspice::installed("flip-flop characterization") {
         return;
     }
     let lib = Library::from_ast(&parse(RESET_SKELETON).unwrap()).unwrap();
@@ -1060,7 +1825,7 @@ fn reset_assertion_measures_the_edge_after_reset_feedthrough() {
 
 #[test]
 fn reset_assertion_measures_after_the_clock_feedthrough() {
-    if !installed() {
+    if !common::ngspice::installed("flip-flop characterization") {
         return;
     }
     // The falling clock couples into Q through Cfeed. At 2 fF the glitch
@@ -1123,7 +1888,7 @@ fn reset_assertion_measures_after_the_clock_feedthrough() {
 // with the measurement named, so no library is written.
 #[test]
 fn a_reversed_clear_polarity_gives_no_library() {
-    if !installed() {
+    if !common::ngspice::installed("flip-flop characterization") {
         return;
     }
     let simulator = Ngspice {
@@ -1194,6 +1959,24 @@ impl Simulator for PowerRecorded<'_> {
         self.backend.simulate(cell, corner, points)
     }
 
+    fn toggle(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        toggles: &[Toggle<'_>],
+    ) -> Result<Vec<Toggled>, Error> {
+        self.backend.toggle(cell, corner, toggles)
+    }
+
+    fn assert(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        assertions: &[Assertion<'_>],
+    ) -> Result<Vec<Outcome>, Error> {
+        self.backend.assert(cell, corner, assertions)
+    }
+
     fn capture(
         &self,
         cell: &Cell,
@@ -1201,7 +1984,12 @@ impl Simulator for PowerRecorded<'_> {
         captures: &[Capture<'_>],
     ) -> Result<Vec<Outcome>, Error> {
         let outcomes = self.backend.capture(cell, corner, captures)?;
-        for (c, o) in captures.iter().zip(&outcomes) {
+        // Only the power decks load every output.
+        for (c, o) in captures
+            .iter()
+            .zip(&outcomes)
+            .filter(|(c, _)| c.load_all_outputs)
+        {
             self.decks.borrow_mut().push(PowerDeck {
                 cell: cell.name.clone(),
                 output: c.output.to_owned(),
@@ -1384,27 +2172,7 @@ Cload q 0 {load_ff}f
 /// Run a hand-written deck and return the supply charge over the full
 /// cycle and over the capture edge alone, in fC, positive when consumed.
 fn cycle_charge(deck: &str) -> [f64; 2] {
-    let mut child = Command::new("ngspice")
-        .args(["-n", "-b"])
-        .current_dir("tests/data")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(deck.as_bytes())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "{deck}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let log = String::from_utf8(output.stdout).unwrap();
+    let log = common::ngspice::run(deck);
     ["cycle", "capture"].map(|name| {
         let reading = log.lines().find_map(|line| {
             let (key, value) = line.split_once('=')?;
@@ -1423,7 +2191,8 @@ fn cycle_charge(deck: &str) -> [f64; 2] {
 }
 
 /// The energy of an `internal_power` group of a pin selected by its
-/// condition, `None` for the group without one.
+/// condition, `None` for the clock-related group of an output, which states
+/// none. The groups an assertion adds there are checked on their own.
 fn group<'a>(lib: &'a Library, cell: &str, pin: &str, when: Option<&str>) -> &'a InternalPower {
     let found: Vec<_> = lib
         .cell(cell)
@@ -1433,6 +2202,7 @@ fn group<'a>(lib: &'a Library, cell: &str, pin: &str, when: Option<&str>) -> &'a
         .internal_power
         .iter()
         .filter(|g| g.when.as_deref() == when)
+        .filter(|g| when.is_some() || g.related_pin.as_deref() == Some("CK"))
         .collect();
     assert_eq!(
         found.len(),
@@ -1444,7 +2214,7 @@ fn group<'a>(lib: &'a Library, cell: &str, pin: &str, when: Option<&str>) -> &'a
 
 #[test]
 fn mos_flip_flop_power_reads_back_and_a_cycle_matches_an_independent_deck() {
-    if !installed() {
+    if !common::ngspice::installed("flip-flop characterization") {
         return;
     }
     let started = Instant::now();
@@ -1669,10 +2439,9 @@ fn mos_flip_flop_power_reads_back_and_a_cycle_matches_an_independent_deck() {
     check_opensta_hold_power(&text, &lib);
 }
 
-/// A consumer that weights the two stored-bit conditions should account
-/// for exactly one clock cycle when the output has no switching activity.
-fn check_opensta_hold_power(text: &str, lib: &Library) {
-    let executable = std::env::var_os("OPENSTA_BIN")
+/// The external `sta` of `OPENSTA_BIN` or `PATH`, when there is one.
+fn opensta() -> Option<std::ffi::OsString> {
+    let found = std::env::var_os("OPENSTA_BIN")
         .filter(|bin| !bin.is_empty())
         .or_else(|| {
             std::env::var_os("PATH").and_then(|path| {
@@ -1682,65 +2451,132 @@ fn check_opensta_hold_power(text: &str, lib: &Library) {
                     .map(|path| path.into_os_string())
             })
         });
-    let Some(executable) = executable else {
+    if found.is_none() {
         eprintln!("skipping flip-flop report_power: no sta executable; set OPENSTA_BIN");
-        return;
-    };
-    let dir = std::env::temp_dir().join(format!("chronos-flop-power-{}", std::process::id()));
+    }
+    found
+}
+
+/// Link one instance `u1` of `cell`, its pins `inputs` and `outputs` on
+/// ports of their own, against the library `text` in OpenSTA, clock `CK` at
+/// 2 ns and 8 ps, and report its sequential internal and switching power in
+/// watts under the given activities. Any error or warning fails.
+fn opensta_power(
+    executable: &std::ffi::OsStr,
+    text: &str,
+    cell: &str,
+    inputs: &[&str],
+    outputs: &[&str],
+    activity: &str,
+) -> (f64, f64) {
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "chronos-flop-power-{}-{}",
+        std::process::id(),
+        RUNS.fetch_add(1, Ordering::Relaxed)
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let liberty = dir.join("flops.lib");
     let verilog = dir.join("top.v");
     let tcl = dir.join("power.tcl");
     std::fs::write(&liberty, text).unwrap();
+    let ports: Vec<_> = inputs
+        .iter()
+        .chain(outputs)
+        .map(|p| p.to_lowercase())
+        .collect();
+    let connections: Vec<_> = inputs
+        .iter()
+        .chain(outputs)
+        .map(|p| format!(".{p}({})", p.to_lowercase()))
+        .collect();
+    let directions: String = inputs
+        .iter()
+        .map(|p| format!("input {}; ", p.to_lowercase()))
+        .chain(
+            outputs
+                .iter()
+                .map(|p| format!("output {}; ", p.to_lowercase())),
+        )
+        .collect();
     std::fs::write(
         &verilog,
-        "module top (ck, d, q); input ck, d; output q; DFF u1 (.CK(ck), .D(d), .Q(q)); endmodule\n",
+        format!(
+            "module top ({}); {directions}{cell} u1 ({}); endmodule\n",
+            ports.join(", "),
+            connections.join(", ")
+        ),
     )
     .unwrap();
-    // Sequential internal and switching power under the given activities.
-    let report_power = |activity: &str| {
-        std::fs::write(&tcl, format!(
-            "read_liberty {{{}}}\nread_verilog {{{}}}\nlink_design top\ncreate_clock -period 2000 [get_ports ck]\nset_clock_transition 8 [get_clocks *]\nset_load 2 [get_ports q]\n{activity}\nreport_power -digits 8\n",
-            liberty.display(), verilog.display()
-        )).unwrap();
-        let output = Command::new(&executable)
-            .args(["-no_init", "-no_splash", "-exit"])
-            .arg(&tcl)
-            .output()
-            .unwrap();
-        let report = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        eprintln!("{report}");
-        assert!(output.status.success(), "{report}");
-        assert!(
-            !report.lines().any(|line| {
-                let line = line.to_ascii_lowercase();
-                line.trim_start().starts_with("error") || line.contains("[error")
-            }),
-            "{report}"
-        );
-        report
-            .lines()
-            .find_map(|line| {
-                let mut columns = line.split_whitespace();
-                (columns.next()? == "Sequential").then(|| {
-                    let internal = columns.next().unwrap().parse::<f64>().unwrap();
-                    let switching = columns.next().unwrap().parse::<f64>().unwrap();
-                    (internal, switching)
-                })
+    let loads: String = outputs
+        .iter()
+        .map(|p| format!("set_load 2 [get_ports {}]\n", p.to_lowercase()))
+        .collect();
+    let slews: String = inputs
+        .iter()
+        .filter(|p| **p != "CK")
+        .map(|p| format!("set_input_transition 8 [get_ports {}]\n", p.to_lowercase()))
+        .collect();
+    std::fs::write(&tcl, format!(
+        "read_liberty {{{}}}\nread_verilog {{{}}}\nlink_design top\ncreate_clock -period 2000 [get_ports ck]\nset_clock_transition 8 [get_clocks *]\n{slews}{loads}{activity}\nreport_power -digits 8\n",
+        liberty.display(), verilog.display()
+    )).unwrap();
+    let output = Command::new(executable)
+        .args(["-no_init", "-no_splash", "-exit"])
+        .arg(&tcl)
+        .output()
+        .unwrap();
+    let report = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    eprintln!("{report}");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(output.status.success(), "{report}");
+    assert!(
+        !report.lines().any(|line| {
+            let line = line.to_ascii_lowercase();
+            ["error", "warning"].iter().any(|kind| {
+                line.trim_start().starts_with(kind) || line.contains(&format!("[{kind}"))
             })
-            .expect("sequential internal and switching power in watts")
+        }),
+        "{report}"
+    );
+    report
+        .lines()
+        .find_map(|line| {
+            let mut columns = line.split_whitespace();
+            (columns.next()? == "Sequential").then(|| {
+                let internal = columns.next().unwrap().parse::<f64>().unwrap();
+                let switching = columns.next().unwrap().parse::<f64>().unwrap();
+                (internal, switching)
+            })
+        })
+        .expect("sequential internal and switching power in watts")
+}
+
+/// The mean energy of the rise and the fall of one group at the OpenSTA
+/// check's slew and load, in fJ.
+fn mean_energy(lib: &Library, cell: &str, pin: &str, when: &str) -> f64 {
+    let g = group(lib, cell, pin, Some(when));
+    (energy(&g.rise_power, 8.0, 2.0) + energy(&g.fall_power, 8.0, 2.0)) / 2.0
+}
+
+/// A consumer that weights the two stored-bit conditions should account
+/// for exactly one clock cycle when the output has no switching activity.
+fn check_opensta_hold_power(text: &str, lib: &Library) {
+    let Some(executable) = opensta() else {
+        return;
     };
+    let report_power =
+        |activity: &str| opensta_power(&executable, text, "DFF", &["CK", "D"], &["Q"], activity);
     let (actual, switching) = report_power(
         "set_case_analysis 0 [get_ports d]\nset_power_activity -pins [get_pins u1/Q] -activity 0 -duty 0",
     );
     let (toggling, _) = report_power(
         "set_power_activity -pins [get_pins u1/D] -activity 1 -duty 0.5\nset_power_activity -pins [get_pins u1/Q] -activity 1 -duty 0.5",
     );
-    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(switching, 0.0, "a held output has no switching power");
 
     // OpenSTA may infer the held bit or weight both states. Either way its
@@ -1757,10 +2593,16 @@ fn check_opensta_hold_power(text: &str, lib: &Library) {
         "reported {actual} W, one hold cycle must be between {low} and {high} W"
     );
     // A Q that toggles every cycle adds one output edge per cycle, rise and
-    // fall in turn, to the clock's mean over both stored bits.
+    // fall in turn, to the clock's mean over both stored bits, and a D that
+    // toggles adds one data edge: the mean of its four groups, each at the
+    // probability of its clock level and stored bit.
     let q = group(lib, "DFF", "Q", None);
     let capture = (energy(&q.rise_power, 8.0, 2.0) + energy(&q.fall_power, 8.0, 2.0)) / 2.0;
-    let expected = (low + high) / 2.0 + capture * 1e-15 / 2e-9;
+    let data: f64 = ["!CK&!IQ", "!CK&IQ", "CK&!IQ", "CK&IQ"]
+        .iter()
+        .map(|when| mean_energy(lib, "DFF", "D", when) / 4.0)
+        .sum();
+    let expected = (low + high) / 2.0 + (capture + data) * 1e-15 / 2e-9;
     eprintln!("OpenSTA toggling DFF: {toggling:.8e} W; tables {expected:.8e} W");
     assert!(
         (toggling - expected).abs() <= 0.02 * expected,
@@ -1768,9 +2610,219 @@ fn check_opensta_hold_power(text: &str, lib: &Library) {
     );
 }
 
+/// The first reset flip-flop of the reset fixtures on its own.
+const CLEAR_ONLY: &str = r#"
+library (clear_only) {
+  time_unit : "1ps"; capacitive_load_unit (1, ff); voltage_unit : "1V";
+  current_unit : "1mA"; pulling_resistance_unit (1, kohm); leakage_power_unit : "1nW";
+  cell (DFFRN) {
+    ff (IQ, IQN) { clocked_on : "CK"; next_state : "D"; clear : "RN'"; }
+    pin (CK) { direction : input; }
+    pin (D) { direction : input; }
+    pin (RN) { direction : input; }
+    pin (Q) { direction : output; function : "IQ"; }
+  }
+}"#;
+
+// The restored tables and the raw supply integral of one waveform may differ
+// by this fraction of the integral.
+const WAVEFORM_TOLERANCE: f64 = 0.005;
+
+/// One `DFFRN` storing low with CK resting low and RN released, then: D
+/// rises and falls, RN asserts and releases, D rises, CK captures it and CK
+/// returns. Every edge takes `ramp_ps` and is followed by its own rest. The
+/// deck integrates the supply from the first of those edges to the end.
+fn input_edge_deck(ramp_ps: f64, load_ff: f64, rests: &[f64; 7]) -> (String, f64) {
+    // Initialize with a capture of the low data and leave it to settle.
+    let mut ck = vec![(0.0, 0.0)];
+    for (at, from, to) in [(100.0, 0.0, 1.2), (1100.0, 1.2, 0.0)] {
+        ck.extend([(at, from), (at + ramp_ps, to)]);
+    }
+    // Sources 0 and 1 are D and RN.
+    let mut sources = [vec![(0.0, 0.0)], vec![(0.0, 1.2)]];
+    let start = 4000.0;
+    let mut at = start;
+    let edges = [
+        (0, 0.0, 1.2),
+        (0, 1.2, 0.0),
+        (1, 1.2, 0.0),
+        (1, 0.0, 1.2),
+        (0, 0.0, 1.2),
+    ];
+    for ((source, from, to), rest) in edges.into_iter().zip(rests) {
+        sources[source].extend([(at, from), (at + ramp_ps, to)]);
+        at += ramp_ps + rest;
+    }
+    let [d, rn] = sources;
+    for ((from, to), rest) in [(0.0, 1.2), (1.2, 0.0)].into_iter().zip(&rests[5..]) {
+        ck.extend([(at, from), (at + ramp_ps, to)]);
+        at += ramp_ps + rest;
+    }
+    let pwl = |points: &[(f64, f64)]| {
+        points
+            .iter()
+            .map(|(at, v)| format!("{at}p {v}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let step = simulator().step_ps.min(ramp_ps / 100.0);
+    let deck = format!(
+        "\
+* hand-written input edges and one capture: {ramp_ps} ps ramps, {load_ff} fF
+.include models.sp
+.include flops_reset.sp
+.temp 25
+.options reltol=1e-5
+Vdd v 0 1.2
+Vck ck 0 PWL({})
+Vd d 0 PWL({})
+Vrn rn 0 PWL({})
+X ck d rn q v 0 DFFRN
+Cload q 0 {load_ff}f
+.meas tran supply INTEG i(Vdd) FROM={start}p TO={at}p
+.meas tran before FIND v(q) AT={start}p
+.meas tran after FIND v(q) AT={}p
+.tran {step}p {at}p 0 {step}p
+.end
+",
+        pwl(&ck),
+        pwl(&d),
+        pwl(&rn),
+        at - step,
+    );
+    (deck, at - start)
+}
+
+#[test]
+fn input_edges_and_a_capture_match_an_independent_supply_integral() {
+    if !common::ngspice::installed("flip-flop characterization") {
+        return;
+    }
+    let recorded = PowerRecorded {
+        backend: Ngspice {
+            source: RESET_SOURCE,
+            ..simulator()
+        },
+        decks: RefCell::default(),
+        resting: RefCell::default(),
+    };
+    let text = characterize_with_report(CLEAR_ONLY, &SWEEP, &recorded)
+        .unwrap()
+        .0;
+    let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
+    let volts = SWEEP.corner.voltage;
+    // The leakage of a state of the cell from the library, in watts.
+    let watts = |ck: bool, d: bool, rn: bool, iq: bool| {
+        let selected: Vec<_> = lib
+            .cell("DFFRN")
+            .unwrap()
+            .leakage_power
+            .iter()
+            .filter(|g| {
+                Expr::parse(g.when.as_deref().unwrap())
+                    .unwrap()
+                    .eval(&|name: &str| {
+                        Some(match name {
+                            "CK" => ck,
+                            "D" => d,
+                            "RN" => rn,
+                            "IQ" => iq,
+                            other => panic!("unexpected {other}"),
+                        })
+                    })
+            })
+            .map(|g| g.value)
+            .collect();
+        assert_eq!(selected.len(), 1);
+        selected[0]
+    };
+    for &slew in SWEEP.slews_ps {
+        for &load in SWEEP.loads_ff {
+            let table = |pin: &str, when: Option<&str>, edge: Transition| {
+                let g = group(&lib, "DFFRN", pin, when);
+                let table = if edge == Rise {
+                    &g.rise_power
+                } else {
+                    &g.fall_power
+                };
+                energy(table, slew, load)
+            };
+            let data = |edge| table("D", Some("!CK&RN&!IQ"), edge);
+            let clear = |edge| table("RN", Some("!CK&!D&!IQ"), edge);
+            let tables = [
+                data(Rise),
+                data(Fall),
+                clear(Fall),
+                clear(Rise),
+                data(Rise),
+                table("CK", Some("RN&!IQ"), Rise) + table("Q", None, Rise),
+                table("CK", Some("RN&IQ"), Fall),
+            ];
+            // The rests of the characterization: a settled margin and the
+            // backend's settling time after an input edge, and what the
+            // capture and hold decks left after the clock edges.
+            let input_rest = POWER_SETTLED_PS + simulator().settle_ps;
+            let capture = recorded.deck("DFFRN", "Q", Deck::Step, false, slew, load);
+            let hold = recorded.deck("DFFRN", "Q", Deck::Hold, true, slew, load);
+            let mut rests = [input_rest; 7];
+            rests[5] = capture.rest_ps[1];
+            rests[6] = hold.rest_ps[0];
+            // CK, D, RN and IQ in the rest after each edge.
+            let states = [
+                (false, true, true, false),
+                (false, false, true, false),
+                (false, false, false, false),
+                (false, false, true, false),
+                (false, true, true, false),
+                (true, true, true, true),
+                (false, true, true, true),
+            ];
+            let leakage: f64 = states
+                .iter()
+                .zip(rests)
+                .map(|(&(ck, d, rn, iq), rest)| 1000.0 * watts(ck, d, rn, iq) * rest)
+                .sum();
+            let restored = tables.iter().sum::<f64>() + leakage + load * volts * volts;
+
+            let (deck, window_ps) = input_edge_deck(ramp(slew), load, &rests);
+            let log = common::ngspice::run(&deck);
+            let read = |name: &str| {
+                log.lines()
+                    .find_map(|line| {
+                        let (key, value) = line.split_once('=')?;
+                        (key.trim() == name).then(|| {
+                            let value = value.split_whitespace().next().unwrap();
+                            value.parse::<f64>().unwrap()
+                        })
+                    })
+                    .unwrap_or_else(|| panic!("no {name} in {log}"))
+            };
+            assert!(read("before").abs() < 0.06, "Q starts low");
+            assert!((read("after") - volts).abs() < 0.06, "Q captured high");
+            // The supply current is negative while the source delivers.
+            let integral = -read("supply") * 1e15 * volts;
+            eprintln!(
+                "DFFRN input edges and capture at {slew} ps and {load} fF over {window_ps} ps: \
+                 restored tables {restored:.4} fJ, supply integral {integral:.4} fJ, difference \
+                 {:+.4} fJ; D {:.4}/{:.4}, RN {:.4}/{:.4} fJ rise/fall",
+                restored - integral,
+                data(Rise),
+                data(Fall),
+                clear(Rise),
+                clear(Fall),
+            );
+            assert!(
+                (restored - integral).abs() <= WAVEFORM_TOLERANCE * integral.abs(),
+                "tables {restored} vs integral {integral} fJ"
+            );
+        }
+    }
+    check_opensta_input_power(&text, &lib);
+}
+
 #[test]
 fn resting_leakage_requires_the_requested_bit_on_a_delayed_clock() {
-    if !installed() {
+    if !common::ngspice::installed("flip-flop characterization") {
         return;
     }
     // A high Q draws an extra 1 uA per volt, so the current independently
@@ -1810,7 +2862,7 @@ fn resting_leakage_requires_the_requested_bit_on_a_delayed_clock() {
             state_high,
             clock_ramp_ps: ramp(8.0),
             data_ramp_ps: ramp(8.0),
-            reset: None,
+            resets: Vec::new(),
         };
         let expected = if state_high {
             SWEEP.corner.voltage * 1e-6
@@ -1824,7 +2876,9 @@ fn resting_leakage_requires_the_requested_bit_on_a_delayed_clock() {
                 settle_ps,
                 ..backend
             };
-            let currents = backend.resting(cell, SWEEP.corner, &[state]).unwrap();
+            let currents = backend
+                .resting(cell, SWEEP.corner, std::slice::from_ref(&state))
+                .unwrap();
             assert!(
                 (currents[0] - expected).abs() < 1e-9,
                 "{state:?}: {currents:?}"
@@ -1833,7 +2887,9 @@ fn resting_leakage_requires_the_requested_bit_on_a_delayed_clock() {
 
         // A reversed output cannot be repaired by waiting. Its supply
         // current is still finite and plausible.
-        let err = broken.resting(cell, SWEEP.corner, &[state]).unwrap_err();
+        let err = broken
+            .resting(cell, SWEEP.corner, std::slice::from_ref(&state))
+            .unwrap_err();
         assert!(
             matches!(&err, Error::Measurement(s) if s.contains("LATE_SENSE/QN")),
             "{err}"
@@ -1843,7 +2899,7 @@ fn resting_leakage_requires_the_requested_bit_on_a_delayed_clock() {
 
 #[test]
 fn resting_decks_drive_physical_clock_and_reset_levels() {
-    if !installed() {
+    if !common::ngspice::installed("flip-flop characterization") {
         return;
     }
     // Independent current probes inside the real reset flip-flops' wrappers
@@ -1882,7 +2938,7 @@ fn resting_decks_drive_physical_clock_and_reset_levels() {
                     state_high: flop.reset_q_high,
                     clock_ramp_ps: 10.0,
                     data_ramp_ps: 10.0,
-                    reset: Some((flop.pin, reset_high)),
+                    resets: vec![(flop.pin, reset_high)],
                 });
             }
         }
@@ -1897,8 +2953,8 @@ fn resting_decks_drive_physical_clock_and_reset_levels() {
                     data_ramp_ps: ramp_ps,
                     // The data ramps too, where that cannot fight an
                     // asserted reset.
-                    data_high: state.data_high != (state.reset.unwrap().1 != (flop.asserted > 0.0)),
-                    ..*state
+                    data_high: state.data_high != (state.resets[0].1 != (flop.asserted > 0.0)),
+                    ..state.clone()
                 })
                 .collect();
             let backend = Ngspice {
@@ -1910,7 +2966,7 @@ fn resting_decks_drive_physical_clock_and_reset_levels() {
         for (state, measured) in states.iter().cycle().zip(currents) {
             let expected = SWEEP.corner.voltage
                 * (1e-6 * f64::from(u8::from(state.clock_high))
-                    + 2e-6 * f64::from(u8::from(state.reset.unwrap().1)));
+                    + 2e-6 * f64::from(u8::from(state.resets[0].1)));
             assert!(
                 (measured - expected).abs() < 1e-9,
                 "{} {state:?}: {measured} A vs {expected} A",
@@ -1922,7 +2978,7 @@ fn resting_decks_drive_physical_clock_and_reset_levels() {
 
 #[test]
 fn asymmetric_clock_ramps_measure_their_own_supply_windows() {
-    if !installed() {
+    if !common::ngspice::installed("flip-flop characterization") {
         return;
     }
     // A clock-dependent supply current is zero on both rails and integrates
@@ -1978,4 +3034,98 @@ Eq q g ck g 1
             );
         }
     }
+}
+
+/// OpenSTA reads the data and clear groups of `DFFRN` and counts each as
+/// its transition density times the sum over the groups of the probability
+/// of the `when` times the mean of the rise and fall energies.
+fn check_opensta_input_power(text: &str, lib: &Library) {
+    let Some(executable) = opensta() else {
+        return;
+    };
+    let power = |d: [f64; 2], rn: [f64; 2]| {
+        let activity = format!(
+            "set_power_activity -pins [get_pins u1/D] -activity {} -duty {}\n\
+             set_power_activity -pins [get_pins u1/RN] -activity {} -duty {}\n\
+             set_power_activity -pins [get_pins u1/Q] -activity 0 -duty 0",
+            d[0], d[1], rn[0], rn[1]
+        );
+        opensta_power(
+            &executable,
+            text,
+            "DFFRN",
+            &["CK", "D", "RN"],
+            &["Q"],
+            &activity,
+        )
+        .0
+    };
+    let watts = |fj: f64| fj * 1e-15 / 2e-9;
+    let close = |found: f64, expected: f64, what: &str| {
+        eprintln!("OpenSTA DFFRN {what} edges: {found:.8e} W; tables {expected:.8e} W");
+        assert!(
+            (found - expected).abs() <= 0.02 * expected.abs(),
+            "{what}: {found} vs {expected} W"
+        );
+    };
+    // One D transition per clock with RN released. The clock is high half
+    // the time and OpenSTA gives the stored bit the data's probability,
+    // here one half: each released D group has a quarter.
+    let data: f64 = ["!CK&RN&!IQ", "!CK&RN&IQ", "CK&RN&!IQ", "CK&RN&IQ"]
+        .iter()
+        .map(|when| mean_energy(lib, "DFFRN", "D", when) / 4.0)
+        .sum();
+    close(
+        power([1.0, 0.5], [0.0, 1.0]) - power([0.0, 0.5], [0.0, 1.0]),
+        watts(data),
+        "data",
+    );
+    // One RN transition per clock with D low, which makes OpenSTA hold the
+    // stored bit low: the two such groups share the clock's time.
+    let clear: f64 = ["!CK&!D&!IQ", "CK&!D&!IQ"]
+        .iter()
+        .map(|when| mean_energy(lib, "DFFRN", "RN", when) / 2.0)
+        .sum();
+    close(
+        power([0.0, 0.0], [1.0, 0.5]) - power([0.0, 0.0], [0.0, 0.5]),
+        watts(clear),
+        "clear",
+    );
+}
+
+#[test]
+fn an_input_edge_that_moves_an_output_is_a_measurement_error() {
+    if !common::ngspice::installed("flip-flop characterization") {
+        return;
+    }
+    let lib = Library::from_ast(&parse(RESET_SKELETON).unwrap()).unwrap();
+    let cell = lib.cell("DFFRN").unwrap();
+    // Asserting the clear while the cell stores high switches Q.
+    let toggle = Toggle {
+        from: Rest {
+            clock: "CK",
+            clock_edge: Rise,
+            data: "D",
+            clock_high: false,
+            data_high: true,
+            state_high: true,
+            clock_ramp_ps: 10.0,
+            data_ramp_ps: 10.0,
+            resets: vec![("RN", true)],
+        },
+        pin: "RN",
+        ramps_ps: [10.0; 2],
+        settle_ps: POWER_SETTLED_PS,
+        load_ff: 2.0,
+    };
+    let err = Ngspice {
+        source: RESET_SOURCE,
+        ..simulator()
+    }
+    .toggle(cell, SWEEP.corner, &[toggle])
+    .unwrap_err();
+    assert!(
+        matches!(&err, Error::Measurement(m) if m.contains("did not hold")),
+        "{err:?}"
+    );
 }

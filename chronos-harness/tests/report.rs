@@ -66,6 +66,26 @@ fn endpoints_are_sorted_and_slack_totals_derived() {
 }
 
 #[test]
+fn rounding_a_high_precision_report_updates_its_time_digits() {
+    let sample = common::sample();
+    let mut path = sample
+        .paths
+        .into_iter()
+        .find(|p| p.analysis == Analysis::Max)
+        .unwrap();
+    path.arrival_ps = 1.0000401;
+    path.required_ps = 1.0000599;
+    path.slack_ps = 0.0000198;
+    let mut report = TimingReport::from_paths(sample.design, sample.clocks, vec![path]);
+    report.time_digits = 7;
+    report.validate().unwrap();
+
+    report.round();
+    assert_eq!(report.time_digits, 4);
+    report.validate().unwrap();
+}
+
+#[test]
 fn validate_rejects_a_report_that_disagrees_with_itself() {
     let mut report = common::sample();
     report.worst_negative_slack_ps = -99.0;

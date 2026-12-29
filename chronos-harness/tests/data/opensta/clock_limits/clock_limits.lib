@@ -1,0 +1,183 @@
+/* A library of the harness's own for the minimum pulse width and minimum
+ * period checks: limits as pin attributes (FFA and LAT) and as timing groups
+ * (FFT), and a buffer and an inverter whose rising and falling delays differ. */
+library (clock_limits) {
+  delay_model : table_lookup;
+  time_unit : "1ps";
+  capacitive_load_unit (1, ff);
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  pulling_resistance_unit (1, kohm);
+  leakage_power_unit : "1nW";
+  lu_table_template (width) {
+    variable_1 : related_pin_transition;
+    index_1 ("0, 100");
+  }
+  cell (CKBUF) {
+    pin (A) { direction : input; capacitance : 1; }
+    pin (Z) {
+      direction : output;
+      function : "A";
+      timing () {
+        related_pin : "A";
+        timing_sense : positive_unate;
+        cell_rise (scalar) { values ("30"); }
+        cell_fall (scalar) { values ("18"); }
+        rise_transition (scalar) { values ("40"); }
+        fall_transition (scalar) { values ("20"); }
+      }
+    }
+  }
+  cell (CKINV) {
+    pin (A) { direction : input; capacitance : 1; }
+    pin (Z) {
+      direction : output;
+      function : "A'";
+      timing () {
+        related_pin : "A";
+        timing_sense : negative_unate;
+        cell_rise (scalar) { values ("14"); }
+        cell_fall (scalar) { values ("11"); }
+        rise_transition (scalar) { values ("12"); }
+        fall_transition (scalar) { values ("8"); }
+      }
+    }
+  }
+  cell (FFA) {
+    ff (IQ, IQN) { clocked_on : "CK"; next_state : "D"; }
+    pin (CK) {
+      direction : input;
+      clock : true;
+      capacitance : 1;
+      min_pulse_width_high : 40;
+      min_pulse_width_low : 45;
+      min_period : 90;
+    }
+    pin (D) {
+      direction : input;
+      capacitance : 1;
+      timing () {
+        related_pin : "CK";
+        timing_type : setup_rising;
+        rise_constraint (scalar) { values ("5"); }
+        fall_constraint (scalar) { values ("5"); }
+      }
+      timing () {
+        related_pin : "CK";
+        timing_type : hold_rising;
+        rise_constraint (scalar) { values ("5"); }
+        fall_constraint (scalar) { values ("5"); }
+      }
+    }
+    pin (Q) {
+      direction : output;
+      function : "IQ";
+      timing () {
+        related_pin : "CK";
+        timing_type : rising_edge;
+        timing_sense : non_unate;
+        cell_rise (scalar) { values ("20"); }
+        cell_fall (scalar) { values ("20"); }
+        rise_transition (scalar) { values ("10"); }
+        fall_transition (scalar) { values ("10"); }
+      }
+    }
+  }
+  cell (FFT) {
+    ff (IQ, IQN) { clocked_on : "CK"; next_state : "D"; }
+    pin (CK) {
+      direction : input;
+      clock : true;
+      capacitance : 1;
+      timing () {
+        related_pin : "CK";
+        timing_type : min_pulse_width;
+        rise_constraint (width) { values ("10, 110"); }
+        fall_constraint (width) { values ("20, 120"); }
+      }
+      timing () {
+        related_pin : "CK";
+        timing_type : minimum_period;
+        rise_constraint (scalar) { values ("120"); }
+        fall_constraint (scalar) { values ("120"); }
+      }
+    }
+    pin (D) {
+      direction : input;
+      capacitance : 1;
+      timing () {
+        related_pin : "CK";
+        timing_type : setup_rising;
+        rise_constraint (scalar) { values ("5"); }
+        fall_constraint (scalar) { values ("5"); }
+      }
+      timing () {
+        related_pin : "CK";
+        timing_type : hold_rising;
+        rise_constraint (scalar) { values ("5"); }
+        fall_constraint (scalar) { values ("5"); }
+      }
+    }
+    pin (Q) {
+      direction : output;
+      function : "IQ";
+      timing () {
+        related_pin : "CK";
+        timing_type : rising_edge;
+        timing_sense : non_unate;
+        cell_rise (scalar) { values ("20"); }
+        cell_fall (scalar) { values ("20"); }
+        rise_transition (scalar) { values ("10"); }
+        fall_transition (scalar) { values ("10"); }
+      }
+    }
+  }
+  cell (LAT) {
+    latch (IQ, IQN) { enable : "G"; data_in : "D"; }
+    pin (G) {
+      direction : input;
+      clock : true;
+      capacitance : 1;
+      min_pulse_width_high : 35;
+      min_pulse_width_low : 30;
+      min_period : 110;
+    }
+    pin (D) {
+      direction : input;
+      capacitance : 1;
+      timing () {
+        related_pin : "G";
+        timing_type : setup_falling;
+        rise_constraint (scalar) { values ("5"); }
+        fall_constraint (scalar) { values ("5"); }
+      }
+      timing () {
+        related_pin : "G";
+        timing_type : hold_falling;
+        rise_constraint (scalar) { values ("5"); }
+        fall_constraint (scalar) { values ("5"); }
+      }
+    }
+    pin (Q) {
+      direction : output;
+      function : "IQ";
+      timing () {
+        related_pin : "G";
+        timing_type : rising_edge;
+        timing_sense : non_unate;
+        cell_rise (scalar) { values ("20"); }
+        cell_fall (scalar) { values ("20"); }
+        rise_transition (scalar) { values ("10"); }
+        fall_transition (scalar) { values ("10"); }
+      }
+      timing () {
+        related_pin : "D";
+        timing_sense : positive_unate;
+        cell_rise (scalar) { values ("20"); }
+        cell_fall (scalar) { values ("20"); }
+        rise_transition (scalar) { values ("10"); }
+        fall_transition (scalar) { values ("10"); }
+      }
+    }
+  }
+}

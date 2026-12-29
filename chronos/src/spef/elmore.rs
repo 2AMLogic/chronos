@@ -128,7 +128,8 @@ impl Net {
             .map(|(name, node)| (name.to_owned(), wrap(first[node])))
             .collect();
         let pi = if pi {
-            Some(tree.driving_point_pi(&first)?)
+            let sqrt_second = tree.sqrt_second_moments_ps(&first)?;
+            Some(tree.driving_point_pi(&first, &sqrt_second)?)
         } else {
             None
         };
@@ -345,8 +346,11 @@ impl<'a> Tree<'a> {
     /// The pi model of the driving-point admittance at the root, from the
     /// first moment at every node and the second moment it gives
     /// ([`Net::driving_point_pi`] states the model).
-    pub(super) fn driving_point_pi(&self, first_ps: &[f64]) -> Result<PiModel, TreeError> {
-        let sqrt_second = self.sqrt_second_moments_ps(first_ps)?;
+    pub(super) fn driving_point_pi(
+        &self,
+        first_ps: &[f64],
+        sqrt_second: &[f64],
+    ) -> Result<PiModel, TreeError> {
         let overflow = || TreeError::MomentOverflow {
             node: self.names[self.order[0].node].into(),
         };
@@ -359,7 +363,7 @@ impl<'a> Tree<'a> {
         // even when multiplying its capacitance by its delay would overflow.
         let time = first_ps
             .iter()
-            .chain(&sqrt_second)
+            .chain(sqrt_second)
             .copied()
             .fold(0.0, f64::max);
         if time == 0.0 {

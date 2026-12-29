@@ -30,18 +30,39 @@
 //! `set_clock_latency` and `set_clock_uncertainty` take flags without
 //! values, one number and one query, for clocks or for the ports the
 //! clocks are defined on, in either order. `-min` with `-max` (or `-early`
-//! with `-late`), a flag twice, and the uncertainty between two clocks
-//! (`-from`, `-to`) are errors at the flag.
+//! with `-late`) and a flag twice are errors at the flag. The uncertainty
+//! between two clocks takes `-from` and `-to` in place of the query, each
+//! followed by clock names or a `[get_clocks ...]` query; the `-rise_` and
+//! `-fall_` forms of the two are errors at the flag.
+//!
+//! `set_clock_groups` takes one of `-asynchronous`, `-physically_exclusive`
+//! and `-logically_exclusive`, an optional `-name` and one or more `-group`,
+//! each followed by clock names or a `[get_clocks ...]` query.
+//!
+//! `set_timing_derate` takes flags without values and one number, the
+//! factor, which no unit scales. Exactly one of `-early` and `-late` is
+//! needed; `-clock`, `-data`, `-cell_delay` and `-net_delay` each once;
+//! `-cell_check`, a query and a second number are refused at themselves.
+//!
+//! `set_disable_timing` takes one query, for cells, pins or ports, and for
+//! cells the two pins of an arc with `-from` and `-to`.
+//!
+//! `set_case_analysis` takes a value, `0`, `zero`, `1` or `one`, and then one
+//! query for pins or ports, and no flag. The values `rise`, `rising`, `fall`
+//! and `falling`, which keep one edge, are not supported: each is an error at
+//! the value.
 //!
 //! Nothing here panics on input.
 
+use crate::graph::DisabledTiming;
 use crate::liberty::{Quantity, Span, Units};
 use crate::netlist::{NetId, Netlist, Terminal};
 
 use super::lexer::{self, Token, TokenKind};
 use super::model::{
-    self, Bound, Checks, Clock, ClockLatency, Constraints, Delay, Edge, FalsePath, LoadKind,
-    MinMax, MulticyclePath, Path, PathDelayBound, PathObjects, Reference, Selector,
+    self, Bound, Checks, Clock, ClockGroups, ClockLatency, ClockRatio, Constraints, Delay, Edge,
+    FalsePath, GeneratedClock, LoadKind, MinMax, MulticyclePath, Path, PathDelayBound, PathObjects,
+    Reference, Selector,
 };
 use super::{SdcError, SdcErrorKind};
 
@@ -408,6 +429,7 @@ impl<'a, 'n> Reader<'a, 'n> {
     ) -> Result<(), SdcError> {
         match name.text {
             "create_clock" => self.create_clock(sdc, name, args, end),
+            "create_generated_clock" => self.create_generated_clock(sdc, name, args, end),
             "set_propagated_clock" => self.set_propagated_clock(sdc, name, args, end),
             "set_input_delay" | "set_output_delay" | "set_input_transition" | "set_load" => {
                 self.constrain(sdc, name, args, end)
@@ -415,11 +437,201 @@ impl<'a, 'n> Reader<'a, 'n> {
             "set_false_path" | "set_multicycle_path" | "set_max_delay" | "set_min_delay" => {
                 self.exception(sdc, name, args, end)
             }
-            "set_clock_latency" | "set_clock_uncertainty" => {
+            "set_clock_latency" | "set_clock_uncertainty" | "set_clock_transition" => {
                 self.clock_command(sdc, name, args, end)
             }
+            "set_clock_groups" => self.set_clock_groups(sdc, name, args, end),
+            "set_timing_derate" => self.set_timing_derate(sdc, name, args, end),
+            "set_disable_timing" => self.disable_timing(sdc, name, args, end),
+            "set_case_analysis" => self.set_case_analysis(sdc, name, args, end),
             _ => Err(unknown_command(name)),
         }
+    }
+
+    /// Reads `set_case_analysis`: a logic value, then one query for pins or
+    /// ports.
+    fn set_case_analysis(
+        &self,
+        sdc: &mut Constraints<'n>,
+        command: Token<'a>,
+        args: Vec<Arg<'a>>,
+        end: Token<'a>,
+    ) -> Result<(), SdcError> {
+        const VALUE: &str = "a logic value: 0, zero, 1 or one";
+        const OBJECTS: &str = "a query for pins or ports, such as [get_ports ...]";
+        let mut args = args.into_iter();
+        let value = match args.next() {
+            Some(Arg::Literal(token)) => match token.text {
+                "0" | "zero" => false,
+                "1" | "one" => true,
+                "rise" | "rising" | "fall" | "falling" => {
+                    return Err(unexpected(
+                        format!("{VALUE}; a case that keeps one edge is not supported"),
+                        token,
+                    ))
+                }
+                _ => return Err(unexpected(VALUE, token)),
+            },
+            Some(Arg::Flag(flag)) => return Err(unknown_flag(command.text, flag)),
+            Some(Arg::Query { span, .. }) => {
+                return Err(SdcError::new(
+                    span,
+                    SdcErrorKind::Unexpected {
+                        expected: VALUE.to_owned(),
+                        found: "a query".to_owned(),
+                    },
+                ))
+            }
+            None => return Err(unexpected(VALUE, end)),
+        };
+        let terminals: Vec<Terminal> = match args.next() {
+            Some(Arg::Query { objects, span }) => match objects {
+                PathObjects::Pins(pins) => pins,
+                PathObjects::Ports(ports) => ports.into_iter().map(Terminal::Port).collect(),
+                other => {
+                    return Err(SdcError::new(
+                        span,
+                        SdcErrorKind::Unexpected {
+                            expected: OBJECTS.to_owned(),
+                            found: resolved(&other).to_owned(),
+                        },
+                    ))
+                }
+            },
+            Some(Arg::Flag(flag)) => return Err(unknown_flag(command.text, flag)),
+            Some(Arg::Literal(token)) => return Err(unexpected(OBJECTS, token)),
+            None => return Err(unexpected(OBJECTS, end)),
+        };
+        match args.next() {
+            None => {}
+            Some(Arg::Flag(flag)) => return Err(unknown_flag(command.text, flag)),
+            Some(Arg::Literal(token)) => return Err(unexpected("the end of the command", token)),
+            Some(Arg::Query { span, .. }) => {
+                return Err(SdcError::new(
+                    span,
+                    SdcErrorKind::Unexpected {
+                        expected: "the end of the command, which takes one query".to_owned(),
+                        found: "a second query".to_owned(),
+                    },
+                ))
+            }
+        }
+        for terminal in terminals {
+            sdc.set_case_analysis(terminal, value)
+                .map_err(|kind| SdcError::new(command.span, kind))?;
+        }
+        Ok(())
+    }
+
+    /// Reads `set_disable_timing`: one query for cells, pins or ports, and
+    /// with cells `-from` and `-to`, which name the two pins of an arc.
+    fn disable_timing(
+        &self,
+        sdc: &mut Constraints<'n>,
+        command: Token<'a>,
+        args: Vec<Arg<'a>>,
+        end: Token<'a>,
+    ) -> Result<(), SdcError> {
+        const EXPECTED: &str = "a query for cells, pins or ports, such as [get_cells ...]";
+        let (mut from, mut to) = (None, None);
+        let mut objects: Option<(&PathObjects, Span)> = None;
+        let mut at = 0;
+        while let Some(arg) = args.get(at) {
+            match arg {
+                Arg::Flag(flag) => {
+                    let slot = match flag.text {
+                        "-from" => &mut from,
+                        "-to" => &mut to,
+                        _ => return Err(unknown_flag(command.text, *flag)),
+                    };
+                    if slot.is_some() {
+                        return Err(duplicate_flag(command.text, *flag));
+                    }
+                    let pin = self.value(*flag, "a pin name of the cell", args.get(at + 1), end)?;
+                    *slot = Some((*flag, pin));
+                    at += 1;
+                }
+                Arg::Literal(token) => return Err(unexpected(EXPECTED, *token)),
+                Arg::Query {
+                    objects: found,
+                    span,
+                } => {
+                    if objects.replace((found, *span)).is_some() {
+                        return Err(SdcError::new(
+                            *span,
+                            SdcErrorKind::Unexpected {
+                                expected: "the end of the command, which takes one query"
+                                    .to_owned(),
+                                found: "a second query".to_owned(),
+                            },
+                        ));
+                    }
+                }
+            }
+            at += 1;
+        }
+        let (objects, span) = objects.ok_or_else(|| unexpected(EXPECTED, end))?;
+        let arc = match (from, to) {
+            (Some((_, from)), Some((_, to))) => Some((from, to)),
+            (None, None) => None,
+            (Some((flag, _)), None) => return Err(unexpected("-to with -from", flag)),
+            (None, Some((flag, _))) => return Err(unexpected("-from with -to", flag)),
+        };
+        let selected: Vec<DisabledTiming> = match (objects, arc) {
+            (PathObjects::Cells(cells), None) => cells
+                .iter()
+                .map(|&cell| DisabledTiming::Instance(cell))
+                .collect(),
+            (PathObjects::Cells(cells), Some((from, to))) => cells
+                .iter()
+                .map(|&instance| DisabledTiming::Arc {
+                    instance,
+                    from: from.text.to_owned(),
+                    to: to.text.to_owned(),
+                })
+                .collect(),
+            (PathObjects::Pins(pins), None) => pins
+                .iter()
+                .map(|&pin| DisabledTiming::Terminal(pin))
+                .collect(),
+            (PathObjects::Ports(ports), None) => ports
+                .iter()
+                .map(|&port| DisabledTiming::Terminal(Terminal::Port(port)))
+                .collect(),
+            (objects, arc) => {
+                let expected = if arc.is_some() {
+                    "a query for cells with -from and -to"
+                } else {
+                    EXPECTED
+                };
+                return Err(SdcError::new(
+                    span,
+                    SdcErrorKind::Unexpected {
+                        expected: expected.to_owned(),
+                        found: resolved(objects).to_owned(),
+                    },
+                ));
+            }
+        };
+        for disable in selected {
+            sdc.set_disable_timing(disable).map_err(|kind| {
+                // A pin that the cell does not have is at its name.
+                let at = match (&kind, arc) {
+                    (SdcErrorKind::UnknownPin { name }, Some((from, to))) => {
+                        let is_from = name.ends_with(&format!("/{}", from.text));
+                        if is_from {
+                            from.span
+                        } else {
+                            to.span
+                        }
+                    }
+                    (SdcErrorKind::NoTimingArc { .. }, _) => command.span,
+                    _ => span,
+                };
+                SdcError::new(at, kind)
+            })?;
+        }
+        Ok(())
     }
 
     /// The value of `flag`: the word after it.
@@ -547,7 +759,9 @@ impl<'a, 'n> Reader<'a, 'n> {
             sources: sources.iter().map(|&(net, _)| net).collect(),
             propagated: false,
             latency: ClockLatency::default(),
+            transition: Default::default(),
             uncertainty: MinMax::default(),
+            generated: None,
         };
         let span_of = |kind: &SdcErrorKind| match kind {
             SdcErrorKind::InvalidPeriod { .. } => period_token.span,
@@ -560,6 +774,134 @@ impl<'a, 'n> Reader<'a, 'n> {
         };
         sdc.create_clock(clock)
             .map_err(|kind| SdcError::new(span_of(&kind), kind))
+    }
+
+    fn create_generated_clock(
+        &self,
+        sdc: &mut Constraints<'n>,
+        command: Token<'a>,
+        args: Vec<Arg<'a>>,
+        end: Token<'a>,
+    ) -> Result<(), SdcError> {
+        let mut name: Option<Token<'a>> = None;
+        let mut master: Option<(String, Span)> = None;
+        let mut divide: Option<Token<'a>> = None;
+        let mut multiply: Option<Token<'a>> = None;
+        let mut invert: Option<Token<'a>> = None;
+        let mut source: Option<(Terminal, Span)> = None;
+        let mut target: Option<(Terminal, Span)> = None;
+        let mut at = 0;
+        while let Some(arg) = args.get(at) {
+            at += 1;
+            let flag = match arg {
+                Arg::Flag(flag) => *flag,
+                Arg::Literal(token) => {
+                    return Err(unexpected(
+                        "a flag, or a query such as [get_pins ...]",
+                        *token,
+                    ));
+                }
+                Arg::Query { objects, span } => {
+                    if target.is_some() {
+                        return Err(second_argument("the port or pin of the clock", *span));
+                    }
+                    target = Some((one_terminal(objects, *span)?, *span));
+                    continue;
+                }
+            };
+            let next = args.get(at);
+            match flag.text {
+                "-invert" => {
+                    if invert.replace(flag).is_some() {
+                        return Err(duplicate_flag(command.text, flag));
+                    }
+                    continue;
+                }
+                "-source" => {
+                    if source.is_some() {
+                        return Err(duplicate_flag(command.text, flag));
+                    }
+                    let Some(Arg::Query { objects, span }) = next else {
+                        return Err(SdcError::new(
+                            flag.span,
+                            SdcErrorKind::Unexpected {
+                                expected: "a port or pin query after -source".to_owned(),
+                                found: "no query".to_owned(),
+                            },
+                        ));
+                    };
+                    source = Some((one_terminal(objects, *span)?, *span));
+                }
+                "-master_clock" => {
+                    if master.is_some() {
+                        return Err(duplicate_flag(command.text, flag));
+                    }
+                    master = Some(match next {
+                        Some(Arg::Query {
+                            objects: PathObjects::Clocks(clocks),
+                            span,
+                        }) if clocks.len() == 1 => (clocks[0].clone(), *span),
+                        _ => {
+                            let token = self.value(flag, "a clock name", next, end)?;
+                            sdc.check_clock(Some(token.text))
+                                .map_err(|kind| SdcError::new(token.span, kind))?;
+                            (token.text.to_owned(), token.span)
+                        }
+                    });
+                }
+                "-name" | "-divide_by" | "-multiply_by" => {
+                    let (slot, what) = match flag.text {
+                        "-name" => (&mut name, "a clock name"),
+                        "-divide_by" => (&mut divide, "a factor"),
+                        _ => (&mut multiply, "a factor"),
+                    };
+                    if slot.is_some() {
+                        return Err(duplicate_flag(command.text, flag));
+                    }
+                    *slot = Some(self.value(flag, what, next, end)?);
+                }
+                _ => return Err(unknown_flag(command.text, flag)),
+            }
+            at += 1;
+        }
+        let factor = |token: Token<'a>| {
+            token
+                .text
+                .parse::<u32>()
+                .ok()
+                .filter(|&factor| factor > 0)
+                .ok_or_else(|| {
+                    SdcError::new(
+                        token.span,
+                        SdcErrorKind::InvalidFactor {
+                            text: token.text.to_owned(),
+                        },
+                    )
+                })
+        };
+        let ratio = match (divide, multiply) {
+            (Some(token), None) => ClockRatio::Divide(factor(token)?),
+            (None, Some(token)) => ClockRatio::Multiply(factor(token)?),
+            _ => return Err(unexpected("one of -divide_by and -multiply_by", end)),
+        };
+        let (source, _) = source.ok_or_else(|| unexpected("-source <port or pin>", end))?;
+        let (target, _) = target.ok_or_else(|| unexpected("the port or pin of the clock", end))?;
+        let (name, name_span) = match name {
+            Some(token) => (token.text.to_owned(), token.span),
+            None => (self.netlist.report_name(target), command.span),
+        };
+        let clock = Clock {
+            generated: Some(GeneratedClock {
+                target,
+                source,
+                master: master.map(|(name, _)| name),
+                ratio,
+                invert: invert.is_some(),
+            }),
+            ..Clock::new(name, 0.0)
+        };
+        sdc.create_clock(clock)
+            .map_err(|kind| SdcError::new(name_span, kind))
     }
 
     fn set_propagated_clock(
@@ -740,11 +1082,8 @@ impl<'a, 'n> Reader<'a, 'n> {
         Ok(())
     }
 
-    /// Reads `set_clock_latency` and `set_clock_uncertainty`, which share one
-    /// shape: flags without values, one number and one query for the clocks,
-    /// or for the ports the clocks are defined on, that the command applies
-    /// to. The uncertainty between two clocks, which `-from` or `-to`
-    /// writes, is not read.
+    /// Reads a clock command with flags, one number and a clock query.
+    /// Latency and uncertainty commands can also query clock source ports.
     fn clock_command(
         &self,
         sdc: &mut Constraints<'n>,
@@ -753,6 +1092,8 @@ impl<'a, 'n> Reader<'a, 'n> {
         end: Token<'a>,
     ) -> Result<(), SdcError> {
         let latency = command.text == "set_clock_latency";
+        let transition = command.text == "set_clock_transition";
+        let uncertainty = !latency && !transition;
         const CONDITIONS: &str = "-min and -max";
         const VARIATIONS: &str = "-early and -late";
         let mut condition = None;
@@ -762,44 +1103,65 @@ impl<'a, 'n> Reader<'a, 'n> {
         let mut source: Option<Token<'a>> = None;
         let mut number: Option<Token<'a>> = None;
         let mut objects: Option<(&PathObjects, Span)> = None;
-        for arg in &args {
+        let (mut from, mut to) = (None, None);
+        let mut at = 0;
+        while let Some(arg) = args.get(at) {
+            at += 1;
             match arg {
                 Arg::Flag(flag) => {
-                    if !latency
-                        && matches!(
-                            flag.text,
-                            "-from" | "-rise_from" | "-fall_from" | "-to" | "-rise_to" | "-fall_to"
-                        )
-                    {
-                        return Err(SdcError::new(
-                            flag.span,
-                            SdcErrorKind::InterclockUncertainty {
-                                command: command.text.to_owned(),
-                            },
-                        ));
+                    if uncertainty {
+                        match flag.text {
+                            "-from" | "-to" => {
+                                let slot = if flag.text == "-from" {
+                                    &mut from
+                                } else {
+                                    &mut to
+                                };
+                                if slot.is_some() {
+                                    return Err(duplicate_flag(command.text, *flag));
+                                }
+                                let clocks =
+                                    self.clock_list(sdc, command, *flag, args.get(at), end)?;
+                                *slot = Some((*flag, clocks));
+                                at += 1;
+                                continue;
+                            }
+                            "-rise_from" | "-fall_from" | "-rise_to" | "-fall_to" => {
+                                return Err(SdcError::new(
+                                    flag.span,
+                                    SdcErrorKind::EdgeUncertainty {
+                                        command: command.text.to_owned(),
+                                        flag: flag.text.to_owned(),
+                                    },
+                                ));
+                            }
+                            _ => {}
+                        }
                     }
-                    match (latency, flag.text) {
-                        (true, "-source") => {
+                    match flag.text {
+                        "-source" if latency => {
                             if source.replace(*flag).is_some() {
                                 return Err(duplicate_flag(command.text, *flag));
                             }
                         }
-                        (true, "-min") => {
+                        "-min" if !uncertainty => {
                             one_of(&mut condition, *flag, command.text, CONDITIONS, Bound::Min)?
                         }
-                        (true, "-max") => {
+                        "-max" if !uncertainty => {
                             one_of(&mut condition, *flag, command.text, CONDITIONS, Bound::Max)?
                         }
-                        (true, "-early") => {
+                        "-early" if latency => {
                             one_of(&mut variation, *flag, command.text, VARIATIONS, Bound::Min)?
                         }
-                        (true, "-late") => {
+                        "-late" if latency => {
                             one_of(&mut variation, *flag, command.text, VARIATIONS, Bound::Max)?
                         }
-                        (true, "-rise") => once(&mut edges, Edge::Rise, command, *flag)?,
-                        (true, "-fall") => once(&mut edges, Edge::Fall, command, *flag)?,
-                        (false, "-setup") => once(&mut checks, Checks::Setup, command, *flag)?,
-                        (false, "-hold") => once(&mut checks, Checks::Hold, command, *flag)?,
+                        "-rise" if !uncertainty => once(&mut edges, Edge::Rise, command, *flag)?,
+                        "-fall" if !uncertainty => once(&mut edges, Edge::Fall, command, *flag)?,
+                        "-setup" if uncertainty => {
+                            once(&mut checks, Checks::Setup, command, *flag)?
+                        }
+                        "-hold" if uncertainty => once(&mut checks, Checks::Hold, command, *flag)?,
                         _ => return Err(unknown_flag(command.text, *flag)),
                     }
                 }
@@ -807,13 +1169,47 @@ impl<'a, 'n> Reader<'a, 'n> {
             }
         }
         let number = number.ok_or_else(|| unexpected("a number", end))?;
-        let (objects, objects_span) = objects.ok_or_else(|| {
-            unexpected("a query for clocks or ports, such as [get_clocks ...]", end)
-        })?;
+        let expected_query = if transition {
+            "a query for clocks, such as [get_clocks ...]"
+        } else {
+            "a query for clocks or ports, such as [get_clocks ...]"
+        };
+        let pair = match (from, to) {
+            (Some((_, from)), Some((_, to))) => Some((from, to)),
+            (None, None) => None,
+            (Some((flag, _)), None) => return Err(unexpected("-to with -from", flag)),
+            (None, Some((flag, _))) => return Err(unexpected("-from with -to", flag)),
+        };
+        if let Some((from, to)) = pair {
+            if let Some((_, span)) = objects {
+                return Err(SdcError::new(
+                    span,
+                    SdcErrorKind::Unexpected {
+                        expected: "no object list beside -from and -to".to_owned(),
+                        found: "a query".to_owned(),
+                    },
+                ));
+            }
+            let value = self.number(number.text, Quantity::Time, number.span)?;
+            let bound = match checks.as_slice() {
+                [Checks::Setup] => Some(Bound::Max),
+                [Checks::Hold] => Some(Bound::Min),
+                _ => None,
+            };
+            for from in &from {
+                for to in &to {
+                    sdc.set_interclock_uncertainty(from, to, bound, value)
+                        .map_err(|kind| SdcError::new(number.span, kind))?;
+                }
+            }
+            return Ok(());
+        }
+        let (objects, objects_span) = objects.ok_or_else(|| unexpected(expected_query, end))?;
         let value = self.number(number.text, Quantity::Time, number.span)?;
         // A setup uncertainty is the late one and a hold uncertainty the
         // early one; a latency names its analyses itself.
         let bound = match (latency, checks.as_slice()) {
+            _ if transition => condition.map(|(_, bound)| bound),
             (true, _) => latency_bound(source.is_some(), condition, variation)?,
             (false, [Checks::Setup]) => Some(Bound::Max),
             (false, [Checks::Hold]) => Some(Bound::Min),
@@ -827,11 +1223,13 @@ impl<'a, 'n> Reader<'a, 'n> {
             PathObjects::Clocks(clocks) => clocks.iter().try_for_each(|clock| {
                 if latency {
                     sdc.set_clock_latency(clock, source.is_some(), bound, edge, value)
+                } else if transition {
+                    sdc.set_clock_transition(clock, bound, edge, value)
                 } else {
                     sdc.set_clock_uncertainty(clock, bound, value)
                 }
             }),
-            PathObjects::Ports(ports) => ports.iter().try_for_each(|&port| {
+            PathObjects::Ports(ports) if !transition => ports.iter().try_for_each(|&port| {
                 if latency {
                     // The port stands for the clocks defined on it.
                     let clocks: Vec<String> = sdc
@@ -851,7 +1249,7 @@ impl<'a, 'n> Reader<'a, 'n> {
                 }
             }),
             objects => Err(SdcErrorKind::Unexpected {
-                expected: "a query for clocks or ports, such as [get_clocks ...]".to_owned(),
+                expected: expected_query.to_owned(),
                 found: resolved(objects).to_owned(),
             }),
         };
@@ -862,6 +1260,177 @@ impl<'a, 'n> Reader<'a, 'n> {
             };
             SdcError::new(span, kind)
         })
+    }
+
+    /// The clocks `flag` names: the value after it, either names as words or
+    /// a `[get_clocks ...]` query.
+    fn clock_list(
+        &self,
+        sdc: &Constraints<'n>,
+        command: Token<'a>,
+        flag: Token<'a>,
+        next: Option<&Arg<'a>>,
+        end: Token<'a>,
+    ) -> Result<Vec<String>, SdcError> {
+        const EXPECTED: &str = "a clock name or [get_clocks ...]";
+        match next {
+            Some(Arg::Literal(token)) => self.clocks(std::slice::from_ref(token), *token, sdc),
+            Some(Arg::Query {
+                objects: PathObjects::Clocks(clocks),
+                ..
+            }) => Ok(clocks.clone()),
+            Some(Arg::Query { objects, span }) => Err(SdcError::new(
+                *span,
+                SdcErrorKind::Unexpected {
+                    expected: format!("{EXPECTED} after {} {}", command.text, flag.text),
+                    found: resolved(objects).to_owned(),
+                },
+            )),
+            Some(Arg::Flag(token)) => Err(unexpected(EXPECTED, *token)),
+            None => Err(unexpected(EXPECTED, end)),
+        }
+    }
+
+    /// Reads `set_clock_groups`: one relation flag, an optional `-name` and
+    /// the clocks of each `-group`.
+    fn set_clock_groups(
+        &self,
+        sdc: &mut Constraints<'n>,
+        command: Token<'a>,
+        args: Vec<Arg<'a>>,
+        end: Token<'a>,
+    ) -> Result<(), SdcError> {
+        const RELATIONS: &str = "-asynchronous, -physically_exclusive and -logically_exclusive";
+        let mut relation = None;
+        let mut name: Option<Token<'a>> = None;
+        let mut groups = ClockGroups::default();
+        // Where each group is written, for a clock that is in two.
+        let mut spans = Vec::new();
+        let mut at = 0;
+        while let Some(arg) = args.get(at) {
+            let flag = match arg {
+                Arg::Flag(flag) => *flag,
+                Arg::Literal(token) => return Err(unexpected("-group before clocks", *token)),
+                Arg::Query { span, .. } => {
+                    return Err(SdcError::new(
+                        *span,
+                        SdcErrorKind::Unexpected {
+                            expected: "-group before a query".to_owned(),
+                            found: "a query".to_owned(),
+                        },
+                    ));
+                }
+            };
+            at += 1;
+            match flag.text {
+                "-asynchronous" | "-physically_exclusive" | "-logically_exclusive" => {
+                    one_of(&mut relation, flag, command.text, RELATIONS, ())?
+                }
+                "-name" => {
+                    if name.is_some() {
+                        return Err(duplicate_flag(command.text, flag));
+                    }
+                    name = Some(self.value(flag, "a name", args.get(at), end)?);
+                    at += 1;
+                }
+                "-group" => {
+                    let value = args.get(at);
+                    groups
+                        .groups
+                        .push(self.clock_list(sdc, command, flag, value, end)?);
+                    spans.push(match value {
+                        Some(Arg::Literal(token)) => token.span,
+                        Some(Arg::Query { span, .. }) => *span,
+                        _ => flag.span,
+                    });
+                    at += 1;
+                }
+                _ => return Err(unknown_flag(command.text, flag)),
+            }
+        }
+        if relation.is_none() {
+            return Err(unexpected(
+                "-asynchronous, -physically_exclusive or -logically_exclusive",
+                end,
+            ));
+        }
+        if groups.groups.is_empty() {
+            return Err(unexpected("-group <clocks>", end));
+        }
+        groups.name = name.map(|token| token.text.to_owned());
+        let written = groups.groups.clone();
+        sdc.set_clock_groups(groups).map_err(|kind| {
+            // At the second group that names the clock.
+            let span = match &kind {
+                SdcErrorKind::ClockInTwoGroups { name } => written
+                    .iter()
+                    .zip(&spans)
+                    .filter(|(group, _)| group.contains(name))
+                    .nth(1)
+                    .map_or(command.span, |(_, span)| *span),
+                _ => command.span,
+            };
+            SdcError::new(span, kind)
+        })
+    }
+
+    /// Reads `set_timing_derate`: flags without values, and one number, the
+    /// dimensionless factor. Exactly one of `-early` and `-late` names the
+    /// analysis, as OpenSTA 3.1.0 requires; `-clock` and `-data` name the
+    /// paths and `-cell_delay` and `-net_delay` the kinds of delay, each flag
+    /// at most once, and the model sets both of a pair neither flag names.
+    /// `-cell_check` and an object list, whether a query or a second number,
+    /// are refused at the argument that states them.
+    fn set_timing_derate(
+        &self,
+        sdc: &mut Constraints<'n>,
+        command: Token<'a>,
+        args: Vec<Arg<'a>>,
+        end: Token<'a>,
+    ) -> Result<(), SdcError> {
+        const VARIATIONS: &str = "-early and -late";
+        let mut variation: Option<(Token<'a>, Bound)> = None;
+        let mut paths: Vec<&'a str> = Vec::new();
+        let mut delays: Vec<&'a str> = Vec::new();
+        let mut number: Option<Token<'a>> = None;
+        for arg in &args {
+            match arg {
+                Arg::Flag(flag) => match flag.text {
+                    "-early" => {
+                        one_of(&mut variation, *flag, command.text, VARIATIONS, Bound::Min)?
+                    }
+                    "-late" => one_of(&mut variation, *flag, command.text, VARIATIONS, Bound::Max)?,
+                    "-clock" | "-data" => once(&mut paths, &flag.text[1..], command, *flag)?,
+                    "-cell_delay" | "-net_delay" => {
+                        once(&mut delays, &flag.text[1..], command, *flag)?
+                    }
+                    "-cell_check" => {
+                        return Err(unsupported_derate(command, flag.span, "-cell_check"));
+                    }
+                    _ => return Err(unknown_flag(command.text, *flag)),
+                },
+                Arg::Query { span, .. } => {
+                    return Err(unsupported_derate(command, *span, "an object list"));
+                }
+                Arg::Literal(token) => {
+                    if number.replace(*token).is_some() {
+                        return Err(unsupported_derate(command, token.span, "an object list"));
+                    }
+                }
+            }
+        }
+        let (_, bound) = variation.ok_or_else(|| unexpected("-early or -late", end))?;
+        let number = number.ok_or_else(|| unexpected("a derate factor", end))?;
+        let factor = factor(number.text, number.span)?;
+        sdc.set_timing_derate(
+            Some(bound),
+            paths.contains(&"clock"),
+            paths.contains(&"data"),
+            delays.contains(&"cell_delay"),
+            delays.contains(&"net_delay"),
+            factor,
+        )
+        .map_err(|kind| SdcError::new(number.span, kind))
     }
 
     /// Reads `set_false_path`, `set_multicycle_path`, `set_max_delay` and
@@ -1101,6 +1670,23 @@ fn number_or_query<'a, 'p>(
         }
         Arg::Flag(token) => Err(unexpected("a number or an object query", *token)),
     }
+}
+
+/// `text` as a dimensionless factor: a finite decimal that the units of the
+/// library do not scale, unlike [`Reader::number`].
+fn factor(text: &str, span: Span) -> Result<f64, SdcError> {
+    is_number(text)
+        .then(|| text.parse::<f64>().ok())
+        .flatten()
+        .filter(|value| value.is_finite())
+        .ok_or_else(|| {
+            SdcError::new(
+                span,
+                SdcErrorKind::NotANumber {
+                    text: text.to_owned(),
+                },
+            )
+        })
 }
 
 /// Where a problem found by `set_input_delay` and the commands shaped like
@@ -1363,11 +1949,53 @@ fn unterminated(what: &'static str, open: Token<'_>, end: Token<'_>) -> SdcError
     )
 }
 
+/// The one port or pin a query of `create_generated_clock` names.
+fn one_terminal(objects: &PathObjects, span: Span) -> Result<Terminal, SdcError> {
+    let found = match objects {
+        PathObjects::Ports(ports) if ports.len() == 1 => Some(Terminal::Port(ports[0])),
+        PathObjects::Pins(pins) if pins.len() == 1 => Some(pins[0]),
+        _ => None,
+    };
+    found.ok_or_else(|| {
+        SdcError::new(
+            span,
+            SdcErrorKind::Unexpected {
+                expected: "a query for one port or pin".to_owned(),
+                found: match objects {
+                    PathObjects::Ports(_) => "a query for several ports or none".to_owned(),
+                    PathObjects::Pins(_) => "a query for several pins or none".to_owned(),
+                    _ => resolved(objects).to_owned(),
+                },
+            },
+        )
+    })
+}
+
+fn second_argument(what: &str, span: Span) -> SdcError {
+    SdcError::new(
+        span,
+        SdcErrorKind::Unexpected {
+            expected: format!("{what} once"),
+            found: "a second query".to_owned(),
+        },
+    )
+}
+
 fn unknown_command(command: Token<'_>) -> SdcError {
     SdcError::new(
         command.span,
         SdcErrorKind::UnknownCommand {
             command: command.text.to_owned(),
+        },
+    )
+}
+
+fn unsupported_derate(command: Token<'_>, span: Span, what: &'static str) -> SdcError {
+    SdcError::new(
+        span,
+        SdcErrorKind::UnsupportedDerate {
+            command: command.text.to_owned(),
+            what,
         },
     )
 }

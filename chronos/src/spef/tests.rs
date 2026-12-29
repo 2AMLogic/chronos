@@ -1,8 +1,8 @@
 use super::*;
-use std::ffi::OsStr;
+use crate::test_ngspice::{ngspice_on_path, no_ngspice};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Command;
 
 const HEADER: &str = r#"*SPEF "IEEE 1481-1999"
 *DESIGN "chip"
@@ -718,24 +718,6 @@ fn dense_moments(circuit: &Circuit) -> (Vec<f64>, Vec<f64>) {
     )
 }
 
-fn ngspice_on_path(caller: &Path, search_path: &OsStr) -> Option<(PathBuf, Output)> {
-    use std::io::ErrorKind::{NotFound, PermissionDenied};
-
-    let name = format!("ngspice{}", std::env::consts::EXE_SUFFIX);
-    for dir in std::env::split_paths(search_path) {
-        let path = caller.join(dir).join(&name);
-        if !path.is_file() {
-            continue;
-        }
-        match Command::new(&path).arg("--version").output() {
-            Ok(version) => return Some((path, version)),
-            Err(err) if matches!(err.kind(), PermissionDenied | NotFound) => continue,
-            Err(err) => panic!("could not run {}: {err}", path.display()),
-        }
-    }
-    None
-}
-
 struct ScratchDir(PathBuf);
 
 impl ScratchDir {
@@ -1073,7 +1055,7 @@ fn ngspice_step_responses_stay_within_the_stated_bounds() {
     let Some((ngspice, version)) =
         std::env::var_os("PATH").and_then(|path| ngspice_on_path(&caller, &path))
     else {
-        println!("skipping: ngspice is not on PATH, so the estimates were not compared with a simulated step response");
+        no_ngspice("the estimates were not compared with a simulated step response");
         return;
     };
     let dir = ScratchDir::new_in(&std::env::temp_dir());
@@ -1324,7 +1306,7 @@ fn ngspice_ramp_responses_of_a_trunk_dominated_tree_stay_within_the_stated_bound
     let Some((ngspice, version)) =
         std::env::var_os("PATH").and_then(|path| ngspice_on_path(&caller, &path))
     else {
-        println!("skipping: ngspice is not on PATH, so the ramp estimates were not compared with a simulation");
+        no_ngspice("the ramp estimates were not compared with a simulation");
         return;
     };
     let dir = ScratchDir::new_in(&std::env::temp_dir());

@@ -1,0 +1,71 @@
+CHRONOS_DESIGN	feedback
+CHRONOS_CLOCK	clk	200.000000
+Clock                   Period          Waveform
+----------------------------------------------------
+clk                   200.0000      0.0000  100.0000
+Startpoint: b (input port clocked by clk)
+Endpoint: y (output port clocked by clk)
+Path Group: clk
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock clk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              1.0000    1.0000 ^ input external delay
+     1    2.0000   20.0000    0.0000    1.0000 ^ b (in)
+                                                 b (net)
+                   20.0000    0.0000    1.0000 ^ u2/B (NAND2)
+     2    4.0000   16.0000   16.0000   17.0000 v u2/ZN (NAND2)
+                                                 n2 (net)
+                   16.0000    0.0000   17.0000 v u3/A (BUF)
+     1    4.0000   15.2000   21.2000   38.2000 v u3/Z (BUF)
+                                                 y (net)
+                   15.2000    0.0000   38.2000 v y (out)
+                                       38.2000   data arrival time
+
+                    0.0000    0.0000    0.0000   clock clk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              0.0000    0.0000   clock reconvergence pessimism
+                             -1.0000   -1.0000   output external delay
+                                       -1.0000   data required time
+-------------------------------------------------------------------------------------
+                                       -1.0000   data required time
+                                      -38.2000   data arrival time
+-------------------------------------------------------------------------------------
+                                       39.2000   slack (MET)
+
+
+Startpoint: b (input port clocked by clk)
+Endpoint: y (output port clocked by clk)
+Path Group: clk
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock clk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              1.0000    1.0000 v input external delay
+     1    2.0000   20.0000    0.0000    1.0000 v b (in)
+                                                 b (net)
+                   20.0000    0.0000    1.0000 v u2/B (NAND2)
+     2    4.0000   16.0000   20.4000   21.4000 ^ u2/ZN (NAND2)
+                                                 n2 (net)
+                   16.0000    0.0000   21.4000 ^ u3/A (BUF)
+     1    4.0000   15.2000   21.2000   42.6000 ^ u3/Z (BUF)
+                                                 y (net)
+                   15.2000    0.0000   42.6000 ^ y (out)
+                                       42.6000   data arrival time
+
+                    0.0000  200.0000  200.0000   clock clk (rise edge)
+                              0.0000  200.0000   clock network delay (ideal)
+                              0.0000  200.0000   clock reconvergence pessimism
+                             -1.0000  199.0000   output external delay
+                                      199.0000   data required time
+-------------------------------------------------------------------------------------
+                                      199.0000   data required time
+                                      -42.6000   data arrival time
+-------------------------------------------------------------------------------------
+                                      156.4000   slack (MET)
+
+

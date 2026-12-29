@@ -18,9 +18,16 @@ arcs, and matches the five fixtures without parasitics
 `false_reconverge`). A `set_false_path` removes a check, `set_multicycle_path`
 moves its capture edge, and `set_max_delay` and `set_min_delay` replace the
 clock requirement with a delay bound. The harness compares all four against
-OpenSTA on [43 constraint cases](fixtures/README.md#timing-exceptions).
-The SDC reader models clocks, I/O delays and timing
-exceptions. The SPEF reader computes Elmore delays and estimates delay and
+OpenSTA on [43 constraint cases](fixtures/README.md#timing-exceptions), and
+`set_timing_derate` scales the cell and wire delays of the launch and the
+capture side of a check as its factors state, compared on
+[8 derate cases](fixtures/README.md#timing-derates).
+A `set_disable_timing` leaves arcs out of the timing graph, which also cuts a
+combinational loop. A `set_case_analysis` holds pins and ports constant and
+prunes the paths that can no longer switch.
+The SDC reader models clocks, clock groups, uncertainty between two clocks,
+I/O delays and timing exceptions. The SPEF reader computes Elmore delays and
+estimates delay and
 slew from two moments. STA uses the extracted net load and, by default, the
 Elmore wire delay, and reproduces the hand derivation of a sixth fixture
 (`rc_pipeline`). By default a slew passes through a wire unchanged; a second
@@ -51,20 +58,55 @@ delay and finds setup and hold times by bisection, each capture judged by the
 captured level and a stated rise of the clock-to-output delay, and, for a
 flip-flop with an asynchronous clear or preset pin, recovery and removal
 times, judged by the captured level, and the leakage of every resting
-state and the energy of the clock edges of a flip-flop, in power groups
-conditional on the stored bit. For a cell with a `latch` group it
+state, the energy of the clock edges of a flip-flop, that of the output edges
+its clear or preset assertion causes, and that of the data,
+clear and preset edges that move no output, in power groups conditional on
+the stored bit. For a cell with a `latch` group it
 measures data-to-output and enable-to-output delay against hand-written decks
 and finds setup and hold times against the closing edge of the enable, judged
-by the captured level alone. The example includes an inverter, a NAND2, four
-D flip-flops, two D latches and a comparison of STA with a whole-chain
-simulation; the tests check the power tables against ideal-switch fixtures
-and read them back with OpenSTA. Latch power and power from a flip-flop's
-data or asynchronous pin transitions remain future work.
+by the captured level alone, and writes the leakage of every resting state,
+the energy of both enable edges conditional on the stored bit, and the
+energy of the data through the open latch. The example includes an inverter,
+a NAND2, four D flip-flops, two D latches and a comparison of STA with a
+whole-chain simulation; the tests check the power tables against
+ideal-switch fixtures and read them back with OpenSTA. The power of an output
+switched by a latch's clear or preset, and by a flip-flop's in states the
+characterizer does not simulate (the clock at its active level, the other pin
+held, or the release of one of two asserted pins), remains future work.
 
 The `chronos macro-model` command writes a black-box Liberty timing model of a
 block from its linked netlist, SDC constraints and SPEF, with a JSON summary of
 the checks the model hides. See
 [`fixtures/README.md`](fixtures/README.md#black-box-models) for its bounds.
+
+## Time a design
+
+The `chronos` command times your own Liberty library,
+gate-level Verilog, SDC and, optionally, SPEF. From the repository root:
+
+```sh
+cargo run -p chronos --bin chronos -- report \
+  --liberty fixtures/chronos_test_stdcells.lib \
+  --verilog fixtures/rc_pipeline/rc_pipeline.v \
+  --sdc fixtures/rc_pipeline/rc_pipeline.sdc \
+  --spef fixtures/rc_pipeline/rc_pipeline.spef \
+  --top rc_pipeline \
+  --out report.json
+```
+
+`report` writes the JSON timing report, `guidance` the JSON timing guidance for
+place and route, and `sdf` an SDF 3.0 file. All three take the options above.
+`--spef` is optional, and without `--top` the first module of the Verilog file
+is timed. `report` also takes `--no-clock-reconvergence` and `--wire-model`
+with `elmore` (the default), `two-moment`, `two-moment-ramp`,
+`effective-capacitance`, `effective-capacitance-ramp` or
+`effective-capacitance-ramp-wire`.
+
+The document goes to stdout; with `--out <file>` the same document goes to that
+file and stdout stays empty. The exit status is 0 when the analysis completed
+and the document is written, **even if slack is negative**, so read the slack
+from the document. A bad input, an invalid option or a failed write exits 1,
+with the reason on stderr.
 
 ## Why build this
 
@@ -84,7 +126,9 @@ parasitics. Building both in one clean-room Rust workspace gives us:
    internal energy, leakage).
 3. **Structured JSON timing paths.** Emit machine-readable slack histograms,
    critical-path breakdowns, and pin-load/slew diagnostics directly to agents
-   and [klayout-tools](https://github.com/2AMLogic/klayout-tools).
+   and [klayout-tools](https://github.com/2AMLogic/klayout-tools). The
+   histograms and breakdowns are in
+   [`docs/timing-diagnostics.md`](docs/timing-diagnostics.md).
 
 ## The plan
 
@@ -98,8 +142,9 @@ parasitics. Building both in one clean-room Rust workspace gives us:
    levelization, combinational loop detection, clock definitions, arrival/
    required/slack propagation, and setup/hold checks.
 4. **SDC exception and constraint evaluation.** `create_clock`,
-   `set_input_delay`, `set_output_delay`, `set_false_path`,
-   `set_multicycle_path`, `set_max_delay`, and `set_min_delay`.
+   `create_generated_clock`, `set_input_delay`, `set_output_delay`,
+   `set_false_path`, `set_multicycle_path`, `set_max_delay`, `set_min_delay`,
+   `set_timing_derate`, `set_disable_timing`, and `set_case_analysis`.
 5. **SPEF parasitic delay calculation.** IEEE 1481 SPEF ingestion (pairing with
    [pex](https://github.com/2AMLogic/pex)), Elmore and reduced-order RC tree
    delay/slew propagation, and SDF emission for

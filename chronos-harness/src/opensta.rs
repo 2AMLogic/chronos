@@ -76,6 +76,7 @@ impl std::error::Error for ParseError {}
 #[derive(Debug, Clone)]
 pub struct StaRun {
     top: String,
+    lef: Vec<PathBuf>,
     liberty: Vec<PathBuf>,
     verilog: Vec<PathBuf>,
     sdc: Option<PathBuf>,
@@ -84,6 +85,8 @@ pub struct StaRun {
     preset_clear_arcs: bool,
     sdf: Option<PathBuf>,
     write_sdf: Option<PathBuf>,
+    clock_limits: bool,
+    no_crpr: bool,
     digits: u32,
 }
 
@@ -92,6 +95,7 @@ impl StaRun {
     pub fn new(top: impl Into<String>) -> Self {
         Self {
             top: top.into(),
+            lef: Vec::new(),
             liberty: Vec::new(),
             verilog: Vec::new(),
             sdc: None,
@@ -100,6 +104,8 @@ impl StaRun {
             preset_clear_arcs: false,
             sdf: None,
             write_sdf: None,
+            clock_limits: false,
+            no_crpr: false,
             digits: DEFAULT_TIME_DIGITS,
         }
     }
@@ -124,6 +130,14 @@ impl StaRun {
     /// Name of the top-level module.
     pub fn top(&self) -> &str {
         &self.top
+    }
+
+    /// Adds a LEF file to read before the Liberty libraries, as OpenROAD
+    /// needs a technology and its cells to link a design. The `sta`
+    /// program reads no LEF file, so a run with one is for OpenROAD alone.
+    pub fn lef(mut self, path: impl Into<PathBuf>) -> Self {
+        self.lef.push(path.into());
+        self
     }
 
     /// Adds a Liberty library to read before linking.
@@ -192,24 +206,48 @@ impl StaRun {
         self
     }
 
+    /// Has the run report the minimum pulse width and minimum period checks
+    /// that fail, instead of reporting paths, for [`parse_clock_limits`] to
+    /// read. The program lists violations alone, so a limit it lists no row
+    /// for passes or is one it does not check.
+    pub fn clock_limits(mut self) -> Self {
+        self.clock_limits = true;
+        self
+    }
+
+    /// Has the program give back no clock reconvergence pessimism, which it
+    /// does by default and `chronos::sta` does not model. The run prints the
+    /// setting on a [`CRPR_LINE`] of its own.
+    pub fn without_crpr(mut self) -> Self {
+        self.no_crpr = true;
+        self
+    }
+
     /// Number of decimals the report and the SDF file print; at least 1.
     pub fn digits(mut self, digits: u32) -> Self {
         self.digits = digits.max(1);
         self
     }
 
-    /// The Tcl commands the run consists of: read, link, constrain, read
-    /// the parasitics, choose the delay calculator, search the `clear` and
-    /// `preset` arcs and read an SDF file if the run has them, then report
-    /// every endpoint's worst early and late path in ps and fF, or write
-    /// the run's SDF file.
+    /// The Tcl commands the run consists of: read the LEF files, read,
+    /// link, constrain, read the parasitics, choose the delay calculator,
+    /// search the `clear` and `preset` arcs and read an SDF file if the
+    /// run has them, then report every endpoint's worst early and late
+    /// path in ps and fF, or write the run's SDF file.
     pub fn command_file(&self) -> String {
         self.command_file_from(Path::new(""))
     }
 
     fn command_file_from(&self, base: &Path) -> String {
         let mut tcl = self.setup_tcl(base);
-        if self.write_sdf.is_none() {
+        if self.clock_limits {
+            for flag in ["-min_pulse_width", "-min_period"] {
+                tcl.push_str(&format!(
+                    "report_check_types {flag} -violators -digits {}\n",
+                    self.digits
+                ));
+            }
+        } else if self.write_sdf.is_none() {
             tcl.push_str(&self.clock_report_tcl());
             tcl.push_str(&format!(
                 "report_checks -path_delay min_max -format full_clock_expanded \
@@ -221,15 +259,21 @@ impl StaRun {
         tcl
     }
 
-    /// The commands a run starts with: read, link, constrain, read the
-    /// parasitics, choose the delay calculator, search the `clear` and
-    /// `preset` arcs and read an SDF file if the run has them, then write
-    /// its SDF file if it has one.
+    /// The commands a run starts with: read the LEF files, read, link,
+    /// constrain, read the parasitics, choose the delay calculator, search
+    /// the `clear` and `preset` arcs and read an SDF file if the run has
+    /// them, then write its SDF file if it has one.
     fn setup_tcl(&self, base: &Path) -> String {
         let mut tcl = format!(
             "set top {}\nputs \"CHRONOS_DESIGN\\t$top\"\n",
             tcl_word(&self.top)
         );
+        for lef in &self.lef {
+            tcl.push_str(&format!(
+                "read_lef {}\n",
+                tcl_word(&base.join(lef).to_string_lossy())
+            ));
+        }
         for lib in &self.liberty {
             tcl.push_str(&format!(
                 "read_liberty {}\n",
@@ -253,6 +297,11 @@ impl StaRun {
             tcl.push_str(&format!(
                 "read_spef {}\n",
                 tcl_word(&base.join(sdf).to_string_lossy())
+            ));
+        }
+        if self.no_crpr {
+            tcl.push_str(&format!(
+                "set sta_crpr_enabled 0\nputs \"{CRPR_LINE}\\t$sta_crpr_enabled\"\n"
             ));
         }
         if self.preset_clear_arcs {
@@ -480,7 +529,7 @@ impl OpenSta {
                 stderr: tail(diagnostic, 2000),
             });
         }
-        let (errors, warnings) = diagnostics(stdout.lines().chain(stderr.lines()));
+        let (errors, warnings) = diagnostics(&stdout, &stderr);
         let report = parse_report(&stdout)?;
         Ok(OracleOutput {
             report,
@@ -503,7 +552,7 @@ impl OpenSta {
         let output = self.guidance_output(run, pins, nets)?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let (errors, warnings) = diagnostics(stdout.lines().chain(stderr.lines()));
+        let (errors, warnings) = diagnostics(&stdout, &stderr);
         let guidance = match parse_guidance_queries(&stdout, pins, nets) {
             Ok(guidance) => guidance,
             Err(error) if errors.is_empty() && warnings.is_empty() => return Err(error.into()),
@@ -563,6 +612,21 @@ impl OpenSta {
             });
         }
         Ok(output)
+    }
+
+    /// Runs a [`StaRun::clock_limits`] run and returns the program's stdout,
+    /// for [`parse_clock_limits`] to read. Paths resolve as for
+    /// [`Self::report`].
+    pub fn clock_limits_raw(&self, run: &StaRun) -> Result<String, OracleError> {
+        let output = self.with_command_file(run, Command::output)?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if !output.status.success() {
+            return Err(OracleError::Failed {
+                status: output.status,
+                stderr: tail(&stdout, 2000),
+            });
+        }
+        Ok(stdout.into_owned())
     }
 
     /// Runs the same command file as [`Self::report`] and returns the exit
@@ -871,6 +935,54 @@ fn violator(line: &str, kind: LimitKind) -> Option<Violator> {
     })
 }
 
+/// A row of the program's pulse width or period violation tables.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OracleLimit {
+    /// The pin, as `instance/pin`.
+    pub pin: String,
+    /// `high_pulse`, `low_pulse` or `period`, as [`crate::report::LimitRow`]
+    /// names them.
+    pub kind: &'static str,
+    /// The least width or period, in ps.
+    pub required_ps: f64,
+    /// The width or period found, in ps.
+    pub actual_ps: f64,
+    /// The slack the program prints.
+    pub slack_ps: f64,
+}
+
+/// Reads the violation tables of a [`StaRun::clock_limits`] run: rows of a
+/// pin, `(high)` or `(low)`, the required and the actual width and the slack,
+/// and rows of a pin, the period, the minimum period and the slack. Other
+/// lines are passed over.
+pub fn parse_clock_limits(text: &str) -> Vec<OracleLimit> {
+    text.lines()
+        .filter(|line| line.trim_end().ends_with("(VIOLATED)"))
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pin = fields.next()?.to_owned();
+            let second = fields.next()?;
+            let (kind, first) = match second {
+                "(high)" => ("high_pulse", None),
+                "(low)" => ("low_pulse", None),
+                number => ("period", Some(number.parse::<f64>().ok()?)),
+            };
+            let mut numbers = first
+                .into_iter()
+                .chain(fields.filter_map(|field| field.parse::<f64>().ok()));
+            let (a, b, slack_ps) = (numbers.next()?, numbers.next()?, numbers.next()?);
+            let (required_ps, actual_ps) = if kind == "period" { (b, a) } else { (a, b) };
+            Some(OracleLimit {
+                pin,
+                kind,
+                required_ps,
+                actual_ps,
+                slack_ps,
+            })
+        })
+        .collect()
+}
+
 /// The last `limit` characters of a text.
 fn tail(text: &str, limit: usize) -> String {
     let start = text
@@ -880,21 +992,48 @@ fn tail(text: &str, limit: usize) -> String {
     text[start..].to_string()
 }
 
-fn diagnostics<'a>(lines: impl Iterator<Item = &'a str>) -> (Vec<String>, Vec<String>) {
+fn diagnostics(stdout: &str, stderr: &str) -> (Vec<String>, Vec<String>) {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
-    for line in lines {
-        let line = line.trim();
-        // A diagnostic record starts with its kind as a word of its own. A
-        // report line that merely starts with a clock or net named `ErrorClk`
-        // is not one.
-        if is_diagnostic(line, "Error") {
-            errors.push(line.to_string());
-        } else if is_diagnostic(line, "Warning") {
-            warnings.push(line.to_string());
+    for (kind, _, line) in diagnostic_records(stdout).chain(diagnostic_records(stderr)) {
+        match kind {
+            "error" => errors.push(line.to_string()),
+            _ => warnings.push(line.to_string()),
         }
     }
     (errors, warnings)
+}
+
+/// The error and warning records of one output stream of the program, each
+/// as its kind and code of [`diagnostic_record`] and the trimmed line. The
+/// rows of a report that start with a name of the design are not records,
+/// whatever the name: those of the clock table, where a clock may be named
+/// `Error` or `Error.bus`, and the `(net)` rows of a path.
+pub fn diagnostic_records(text: &str) -> impl Iterator<Item = (&'static str, &str, &str)> {
+    let mut clocks: Vec<Clock> = Vec::new();
+    let mut in_clock_table = false;
+    text.lines().filter_map(move |raw| {
+        let line = raw.trim();
+        if in_clock_table {
+            if is_separator(line) || matches!(parse_clock_row(line, &mut clocks), Ok(true)) {
+                return None;
+            }
+            in_clock_table = false;
+        }
+        if is_clock_table_header(line) {
+            in_clock_table = true;
+        }
+        if line.ends_with(" (net)") {
+            return None;
+        }
+        diagnostic_record(line).map(|(kind, code)| (kind, code, line))
+    })
+}
+
+/// True when `line` is the header of the table `report_clock_properties`
+/// prints.
+fn is_clock_table_header(line: &str) -> bool {
+    line.starts_with("Clock") && line.contains("Period") && line.contains("Waveform")
 }
 
 /// True when `line` begins with `kind` as a whole word, as a diagnostic
@@ -903,6 +1042,37 @@ fn is_diagnostic(line: &str, kind: &str) -> bool {
     line.strip_prefix(kind)
         .is_some_and(|rest| rest.starts_with(|c: char| !c.is_alphanumeric() && c != '_'))
 }
+
+/// Recognizes an error or warning record in a line the program printed, and
+/// returns its kind, `"error"` or `"warning"`, with its code. The code of a
+/// bracketed record is the whole bracket, such as `[WARNING ODB-0176]`; a
+/// record without one is its own code. The kind is a word of its own, so
+/// `ErrorClk` is not a record. This reads one line by itself; use
+/// [`diagnostic_records`] on the output of a run, which leaves out the
+/// report rows that a name alone would make look like records.
+pub fn diagnostic_record(line: &str) -> Option<(&'static str, &str)> {
+    let line = line.trim();
+    let (word, bracketed) = match line.strip_prefix('[') {
+        Some(rest) => (rest, true),
+        None => (line, false),
+    };
+    let kind = if is_diagnostic(word, if bracketed { "ERROR" } else { "Error" }) {
+        "error"
+    } else if is_diagnostic(word, if bracketed { "WARNING" } else { "Warning" }) {
+        "warning"
+    } else {
+        return None;
+    };
+    let code = match line.find(']') {
+        Some(end) if bracketed => &line[..=end],
+        _ => line,
+    };
+    Some((kind, code))
+}
+
+/// Starts the line a [`StaRun::without_crpr`] run prints its
+/// `sta_crpr_enabled` setting on.
+pub const CRPR_LINE: &str = "CHRONOS_CRPR";
 
 /// The marker a run prints before the name of the delay calculator it was
 /// told to use.
@@ -955,7 +1125,7 @@ fn read_run(text: &str) -> Result<Run, ParseError> {
             }
             in_clock_table = false;
         }
-        if line.starts_with("Clock") && line.contains("Period") && line.contains("Waveform") {
+        if is_clock_table_header(line) {
             in_clock_table = true;
         } else if let Some(name) = line.strip_prefix(DESIGN_LINE) {
             design = name.trim().to_string();
@@ -1107,15 +1277,32 @@ pub fn parse_checks(text: &str) -> Result<Vec<OracleCheck>, ParseError> {
         .collect())
 }
 
+/// The `clock reconvergence pessimism` row of the capture block: what the
+/// program gives back to a check between registers for the part of the
+/// clock network its launch and capture paths share, with the sign of its
+/// analysis.
+const RECONVERGENCE: &str = "clock reconvergence pessimism";
+
+/// The row the program prints in place of `clock uncertainty` for a margin
+/// stated between the launch and the capture clock. A chronos report states
+/// one term for either, so the parser reads it as `clock uncertainty`.
+const INTER_CLOCK: &str = "inter-clock uncertainty";
+
 /// The terms between the capture clock edge and the required time: the
 /// `library setup time`, `library hold time`, `library recovery time` or
-/// `library removal time` of a check, the external delay of an output and
-/// the clock uncertainty. A path delay bound precedes the clock rows.
+/// `library removal time` of a check, the external delay of an output, the
+/// clock uncertainty and the clock reconvergence pessimism. A path delay
+/// bound precedes the clock rows.
 fn is_adjustment(description: &str) -> bool {
     (description.starts_with("library ") && description.ends_with(" time"))
         || matches!(
             description,
-            "output external delay" | "clock uncertainty" | "max_delay" | "min_delay"
+            "output external delay"
+                | "clock uncertainty"
+                | INTER_CLOCK
+                | "max_delay"
+                | "min_delay"
+                | RECONVERGENCE
         )
 }
 
@@ -1554,10 +1741,21 @@ impl PathBuilder {
         } else if description.starts_with("slack ") {
             self.slack = time;
         } else if is_adjustment(description) && self.block != Block::Summary {
-            self.adjustments.push(Adjustment {
-                label: description.to_string(),
-                delay_ps: delay.ok_or(())?,
-            });
+            let delay = delay.ok_or(())?;
+            // The program prints a clock reconvergence pessimism row on
+            // every check, zero where it gives nothing back. A chronos
+            // report states no term for a zero credit, as none for a zero
+            // uncertainty, so a zero row is not kept.
+            if !matches!(description, RECONVERGENCE | INTER_CLOCK) || delay != 0.0 {
+                let label = match description {
+                    INTER_CLOCK => "clock uncertainty",
+                    other => other,
+                };
+                self.adjustments.push(Adjustment {
+                    label: label.to_string(),
+                    delay_ps: delay,
+                });
+            }
         } else if let Some(transition) = step.transition {
             let point = PathPoint {
                 pin: before_parenthesis(description),
@@ -1565,8 +1763,10 @@ impl PathBuilder {
                 arrival_ps: time.ok_or(())?,
                 delay_ps: delay.unwrap_or(0.0),
                 // The oracle labels clock latency on a reference row.
-                // Its pin rows give only the total increment.
+                // Its pin rows give only the total increment, and never the
+                // derate a `set_timing_derate` applied to it.
                 clock_latency_ps: None,
+                derate: None,
                 slew_ps: step.column(&self.layout.columns, "Slew"),
                 cap_ff: step.column(&self.layout.columns, "Cap"),
                 fanout: step

@@ -7,11 +7,23 @@
 //!
 //! * `create_clock -name <name> -period <value> [-waveform {<rise> <fall>}]`,
 //!   on ports or on no port for a virtual clock, and `set_propagated_clock`;
+//! * `create_generated_clock -source <port or pin>` with `-divide_by` or
+//!   `-multiply_by`, and optionally `-name`, `-master_clock` and `-invert`,
+//!   on one port or pin (see [Generated clocks](#generated-clocks));
 //! * `set_clock_latency`, with `-min` or `-max`, `-rise` or `-fall`,
 //!   and optionally `-source` with `-early` or `-late`, and
 //!   `set_clock_uncertainty`, with `-setup` or `-hold`: each takes one
 //!   number and the clocks, or the ports the clocks are defined on, it
 //!   applies to;
+//! * `set_clock_uncertainty`, with `-from` and `-to`, which name a launch and
+//!   a capture clock in place of the query, by name or with
+//!   `[get_clocks ...]`;
+//! * `set_clock_groups`, with `-asynchronous`, `-physically_exclusive` or
+//!   `-logically_exclusive`, an optional `-name` and one or more `-group`;
+//! * `set_clock_transition`, with `-min`, `-max`, `-rise` and `-fall`, on
+//!   clocks: the transition of an ideal clock at the pins it reaches, zero
+//!   unless stated. `set_input_transition` on the source port of an ideal
+//!   clock does not state it;
 //! * `set_input_delay` and `set_output_delay`, with `-min` or `-max` and with
 //!   `-clock`, and `set_input_transition`, with `-min`, `-max`, `-rise` and
 //!   `-fall`;
@@ -19,7 +31,12 @@
 //!   that of the wire;
 //! * `set_false_path`, `set_multicycle_path`, `set_max_delay` and
 //!   `set_min_delay`, the timing exceptions, which name the paths they apply
-//!   to with `-from`, `-through` and `-to`.
+//!   to with `-from`, `-through` and `-to`;
+//! * `set_timing_derate`, with `-early` or `-late`, with `-clock` or
+//!   `-data`, with `-cell_delay` or `-net_delay`, and one number: the factor
+//!   the delays of the whole design are scaled by;
+//! * `set_disable_timing`, which leaves timing out of the analysis, as
+//!   described below.
 //!
 //! Each command takes the objects it applies to from a query in brackets:
 //! `[get_ports ...]`, `[get_nets ...]`, `[get_clocks ...]`, `[all_inputs]` or
@@ -41,6 +58,46 @@
 //! paths in that order for each check. The same
 //! constraints can be built in Rust without a file, through the methods the
 //! reader uses.
+//!
+//! # Generated clocks
+//!
+//! `create_generated_clock` derives a clock from a master clock, as a clock
+//! divider does. The master is the clock that reaches `-source` through nets
+//! and combinational arcs; `-master_clock` chooses one where several do.
+//! Case analysis can block the master's insertion delay path. The generated
+//! clock still takes its period and waveform from that master.
+//! No master, several without `-master_clock`, and generated clocks that are
+//! each other's master are errors of the conversion to
+//! [`chronos::sta`](crate::sta), which finds the master in the netlist. The
+//! other options of the command (`-edges`, `-edge_shift`, `-duty_cycle`,
+//! `-add` and `-combinational`) are not read: each is an unknown flag.
+//! Other commands name a generated clock with `[get_clocks ...]`; its port
+//! does not stand for it as a port of `create_clock` does.
+//!
+//! The waveform follows OpenSTA 3.1.0. With a master rising at `r`, falling
+//! at `f`, of period `T`:
+//!
+//! * `-divide_by N`, `N` a power of two above one: rise `r`, fall
+//!   `r + N T / 2`, period `N T`;
+//! * `-divide_by N`, any other `N`: rise `N r`, fall `N f`, period `N T`;
+//! * `-multiply_by N`: rise `r / N`, fall `f / N`, period `T / N`;
+//! * `-invert`: the waveform above, `{a b}` of period `P`, becomes
+//!   `{b a+P}`.
+//!
+//! The generated clock starts at its port or pin, where incoming waveforms
+//! and data paths stop. An input delay relative to another clock can still
+//! launch data at a generated clock's input port. Where the master is
+//! propagated, the source latency of the generated clock is the master's
+//! source latency plus the delay of the path through the named `-source`
+//! terminal to the generated clock's port or pin, taken early and late for
+//! each edge. Both ideal and propagated generated clocks pay it. As in
+//! OpenSTA 3.1.0, an ideal master gives none, not even its own source
+//! latency. `set_clock_latency -source` on the generated clock replaces it.
+//! The default transition of an ideal generated clock is zero, which
+//! `set_clock_transition` overrides; a propagated one takes the transition at
+//! its pin. A `set_false_path` of both checks that names only `-through` pins
+//! also cuts the insertion delay paths through them, from the `-source`
+//! terminal on.
 //!
 //! `set_clock_latency` sets network latency by default and source latency
 //! with `-source`. The operating condition (`-min` or `-max`) and source
@@ -65,8 +122,91 @@
 //! port overrides each margin it states, including an explicit zero. An
 //! omitted margin comes from the clock regardless of command order.
 //! Other source ports and I/O delays keep their own applicable margins.
-//! The uncertainty between two clocks,
-//! written with `-from` or `-to`, is not read.
+//! The uncertainty between two clocks, written with `-from` and `-to`, is
+//! kept apart from the clock's own ([`Constraints::interclock_uncertainty`]):
+//! the margin it states replaces the capture clock's, and that of its source
+//! port, for checks of data the `-from` clock launches. Each names one clock
+//! or several. Its `-rise_from`, `-fall_from`, `-rise_to` and `-fall_to`
+//! forms are not read.
+//!
+//! `set_clock_groups` states clocks that have no timing relation
+//! ([`ClockGroups`]). The three relations time alike. A command needs exactly
+//! one of them; a clock in two of its groups is an error, and one with the
+//! `-name` of an earlier command takes its place. `-allow_paths` is not read.
+//!
+//! `set_timing_derate` states an on-chip variation margin as factors the
+//! analysis scales the delays by ([`TimingDerate`]). The factor is
+//! dimensionless, so the units of the library do not scale it, and it has
+//! to be finite and positive. Exactly one of `-early` and `-late` names the
+//! analysis the factor is for, as OpenSTA 3.1.0 requires: a command with
+//! neither or both is an error. `-clock` selects the delays of the clock
+//! network and `-data` those of the data paths, a register's clock-to-output
+//! arc included; `-cell_delay` selects the delay arcs of the cells and
+//! `-net_delay` the wires of the nets with extracted parasitics. A pair
+//! neither of which a command states selects both of its members, and a
+//! later command replaces what an earlier one set on the analyses, the paths
+//! and the kinds of delay it names, leaving the rest: distinct settings
+//! coexist, and what no command names stays at 1.0. `-cell_check`, which scales the values of
+//! the checks, and an object list, which derates the objects it names alone,
+//! are not read: each is an error at the argument that states it. The
+//! [module documentation of `chronos::sta`](crate::sta) says how the analysis
+//! applies the factors.
+//!
+//! `set_disable_timing` takes one query, and its forms select:
+//!
+//! * `[get_cells u1]`: every delay arc of the instance, the clock-to-output,
+//!   `clear` and `preset` arcs included. Its setup, hold, recovery and
+//!   removal checks stay.
+//! * `-from A -to Z [get_cells u1]`: the delay arcs and the checks of `u1`
+//!   from its cell's pin `A` to its pin `Z`, in that direction only; a check
+//!   leads from its clock pin, so `-from CK -to D` removes the setup and hold
+//!   checks of a flip-flop. `-from` and `-to` come together.
+//! * `[get_pins u1/A]`: what leaves the pin, which is the delay arcs it is
+//!   the related pin of, the net edges it drives and the checks timed against
+//!   it. So an input pin of a gate loses the paths through it from that
+//!   input, and an output pin the paths it drives. A checked data pin, which
+//!   nothing leaves, keeps its check.
+//! * `[get_ports p]`: what leaves the port, so an input port launches no
+//!   path, and a clock port no clock. An output port drives nothing in the
+//!   module, so naming it changes nothing.
+//!
+//! On unannotated wires the pin and port forms match OpenSTA 3.1.0 for slews
+//! too. A disabled cell arc takes no part in slew calculation. A load of a
+//! disabled output pin still receives the driver's slew through its wire
+//! model, unless that dependency would close a loop. A load of a disabled
+//! input port receives no transition. A check whose clock
+//! is cut off by any of these is not made. A query may name several objects.
+//! The arcs still load their nets. Library cells and library pins cannot be
+//! named.
+//!
+//! `set_case_analysis 0|1` fixes each pin or port that its query names to a
+//! logic value. A later command for the same object replaces the value; no
+//! command is an error for contradicting another or the logic. The values,
+//! with the constants of the netlist, propagate forward over the nets and
+//! through the `function` of each output pin, as
+//! [`build_with_case`](crate::graph::build_with_case) states. A value on a pin
+//! holds there against the one the logic gives it, which the analysis lists
+//! ([`TimingResult::case_conflicts`](crate::sta::TimingResult::case_conflicts)),
+//! as OpenSTA 3.1.0 warns of it. What follows is what OpenSTA 3.1.0 does:
+//!
+//! * A pin or port with a value neither launches nor receives a transition,
+//!   and a clock that reaches a clock pin no more makes no check there.
+//! * On an instance with such a pin, an arc keeps the sense its output's
+//!   `function` still has, and is gone where the output no longer depends on
+//!   its related pin or the arc has the opposite sense. An arc or check whose
+//!   `when` condition is false is gone, and one without a condition beside one
+//!   whose condition is true.
+//! * Clear and preset values prune only what leaves their own pins: a
+//!   flip-flop held in reset still launches from its clock.
+//! * Delay calculation still merges the output transition of every arc between
+//!   two pins without a value, the arcs no path crosses included.
+//!
+//! Known differences from OpenSTA 3.1.0: behind a latch whose enable is held
+//! open, OpenSTA gives the latch output no transition time and the next cell
+//! no delay, where the analysis here times both from the library; a clock pin
+//! tied to a constant in the netlist itself is reported as having no capture
+//! clock; and a `three_state` output is given no value. `rise` and `fall`
+//! values are not read.
 //!
 //! Nothing here panics on input. What cannot be read is an [`SdcError`] with
 //! the span of the token at fault.
@@ -80,11 +220,13 @@ use std::fmt;
 use crate::liberty::Library;
 use crate::netlist::Netlist;
 
+pub use crate::graph::DisabledTiming;
 pub use crate::liberty::{Pos, Span};
 pub use model::{
-    Bound, Checks, Clock, ClockLatency, Constraints, Delay, Edge, Exception, FalsePath, Latency,
-    LoadKind, Loads, MinMax, MulticyclePath, Path, PathDelayBound, PathObjects, PortConstraints,
-    Reference, RiseFall, Selector,
+    Bound, Checks, Clock, ClockGroups, ClockLatency, ClockRatio, Constraints, Delay, DelayDerate,
+    Edge, Exception, FalsePath, GeneratedClock, Latency, LoadKind, Loads, MinMax, MulticyclePath,
+    Path, PathDelayBound, PathDerate, PathObjects, PortConstraints, Reference, RiseFall, Selector,
+    TimingDerate,
 };
 
 /// Parses an SDC file into the constraints it puts on `netlist`, with the
@@ -99,9 +241,12 @@ pub use model::{
 /// finite decimal, a name that matches no port, net bit, clock, cell or pin,
 /// a clock defined twice or without a positive period, a waveform that is not
 /// a pair, an exception that names no path or whose multiplier is not a
-/// positive integer, a port without the direction its constraint needs, a
+/// positive integer, a derate without exactly one of `-early` and `-late`,
+/// with `-cell_check` or an object list, or whose factor is not a positive
+/// number, a port without the direction its constraint needs, a
 /// port that is not the source of a clock where `set_clock_latency` or
-/// `set_clock_uncertainty` needs one, or the uncertainty between two clocks.
+/// `set_clock_uncertainty` needs one, an edge-specific uncertainty between two
+/// clocks, or a clock in two groups of one `set_clock_groups`.
 /// The input is never panicked on.
 ///
 /// # Examples
@@ -254,6 +399,16 @@ pub enum SdcErrorKind {
     },
     /// A timing exception has no start, through or end selector.
     MissingPathSelector,
+    /// A `set_disable_timing` whose two pins the cell joins by no delay arc
+    /// and no timing check in that direction.
+    NoTimingArc {
+        /// The name of the instance.
+        instance: String,
+        /// The pin `-from` names.
+        from: String,
+        /// The pin `-to` names.
+        to: String,
+    },
     /// A net bit that is not a port, where a port is needed.
     NotAPort {
         /// The net bit.
@@ -274,10 +429,32 @@ pub enum SdcErrorKind {
         /// The port.
         port: String,
     },
-    /// The uncertainty between two clocks, which the reader does not take.
-    InterclockUncertainty {
+    /// An uncertainty between two clocks on one edge of either, which the
+    /// reader does not take.
+    EdgeUncertainty {
         /// The command, as written.
         command: String,
+        /// The option, as written.
+        flag: String,
+    },
+    /// `set_clock_groups` names a clock in two of its groups.
+    ClockInTwoGroups {
+        /// The name of the clock.
+        name: String,
+    },
+    /// A form of `set_timing_derate` the reader does not take: `-cell_check`
+    /// or an object list.
+    UnsupportedDerate {
+        /// The command, as written.
+        command: String,
+        /// What it states that is not read: `-cell_check` or
+        /// `an object list`.
+        what: &'static str,
+    },
+    /// A derate factor that is not finite or not positive.
+    InvalidDerate {
+        /// The factor, as written.
+        text: String,
     },
     /// A clock with the name of one defined before it.
     DuplicateClock {
@@ -292,6 +469,12 @@ pub enum SdcErrorKind {
     /// A waveform that is not a pair of finite edge times.
     InvalidWaveform {
         /// The waveform, as written.
+        text: String,
+    },
+    /// A factor of `-divide_by` or `-multiply_by` that is not a positive
+    /// integer.
+    InvalidFactor {
+        /// The factor, as written.
         text: String,
     },
     /// A path multiplier that is not a positive integer.
@@ -353,6 +536,10 @@ impl fmt::Display for SdcErrorKind {
             Self::AmbiguousPin { name } => {
                 write!(f, "pin name {name:?} matches multiple connections")
             }
+            Self::NoTimingArc { instance, from, to } => write!(
+                f,
+                "cell {instance:?} has no timing arc from pin {from:?} to pin {to:?}"
+            ),
             Self::MissingPathSelector => write!(f, "a timing exception needs a path selector"),
             Self::NotAPort { name } => write!(f, "{name:?} is not a port"),
             Self::NotAnInput { port } => write!(f, "port {port:?} is not an input"),
@@ -360,16 +547,29 @@ impl fmt::Display for SdcErrorKind {
             Self::NotAClockSource { port } => {
                 write!(f, "port {port:?} is not the source of a clock")
             }
-            Self::InterclockUncertainty { command } => write!(
+            Self::EdgeUncertainty { command, flag } => write!(
                 f,
-                "{command} between two clocks, with -from or -to, is not supported"
+                "{command} {flag} is not supported; name the clocks with -from and -to, \
+                 which apply to both edges"
             ),
+            Self::ClockInTwoGroups { name } => {
+                write!(f, "clock {name:?} is in two groups of one command")
+            }
+            Self::UnsupportedDerate { command, what } => {
+                write!(f, "{command} with {what} is not supported")
+            }
+            Self::InvalidDerate { text } => {
+                write!(f, "a derate factor is finite and positive, not {text}")
+            }
             Self::DuplicateClock { name } => write!(f, "clock {name:?} is defined twice"),
             Self::InvalidPeriod { text } => {
                 write!(f, "a clock period is finite and positive, not {text}")
             }
             Self::InvalidWaveform { text } => {
                 write!(f, "a waveform is a pair of finite edge times, not {text:?}")
+            }
+            Self::InvalidFactor { text } => {
+                write!(f, "a clock ratio is a positive integer, not {text:?}")
             }
             Self::InvalidMultiplier { text } => {
                 write!(f, "a path multiplier is a positive integer, not {text:?}")

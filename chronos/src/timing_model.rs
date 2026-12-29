@@ -28,18 +28,40 @@
 //!   inversion in the clock network makes the registers trigger on the falling
 //!   edge at the port. Its delay is measured from that edge at the port.
 //! * **Input constraints.** Each setup or hold check reached from an input
-//!   contributes to a `setup_*` or `hold_*` group against the clock port,
-//!   over the data slew at the input and the clock slew at the port. The
-//!   group keeps the tightest constraint over those checks and carries the
-//!   latency of the internal clock network: a setup value is the register's
-//!   setup time plus the data path to its pin, less the earliest clock latency
-//!   to that pin, and can be negative. The parent check gives the same
-//!   slack as the tightest flat check reached from that input.
+//!   through a combinational path contributes to a `setup_*` or `hold_*`
+//!   group against the clock port, over the data slew at the input and the
+//!   clock slew at the port. The group keeps the tightest constraint over
+//!   those checks and carries the latency of the internal clock network: a
+//!   setup value is the register's setup time plus the data path to its pin,
+//!   less the earliest clock latency to that pin, and can be negative. The
+//!   parent check gives the same slack as the tightest flat check reached
+//!   from that input.
+//! * **Reset ports.** The reset pin of a register, with a recovery or a
+//!   removal check or a `clear` or `preset` arc, puts its timing on each
+//!   input that drives it through combinational logic. A `recovery_*` and
+//!   a `removal_*` group against the clock port state, for each edge of the
+//!   input, the tightest late and the tightest early check that edge
+//!   reaches: the recovery or removal time of the pin, and the setup or
+//!   hold of the data pins the reset reaches through the arc, which the
+//!   edge asserting the reset launches. The two groups carry the internal
+//!   clock latency as the input constraints do. Those data checks are
+//!   stated in the two groups and not in groups of their own because the
+//!   reset asserts on one edge alone: the other edge has no check to state,
+//!   and a setup or hold group is read through both edges of its pin. A
+//!   group states the table of an edge alone where that edge alone is
+//!   checked, as a library states a reset pin. Where the reset reaches an
+//!   output port through the arc and no combinational path joins the two,
+//!   the view states a `clear` or `preset` arc from the input to that
+//!   output, with the one edge the arc drives, over the input slew and the
+//!   load at the output; where a combinational path joins them, the
+//!   combinational arc carries the worst arrival of either edge. The parent
+//!   check gives the same slack as the tightest flat check reached from that
+//!   input.
 //! * **Thresholds.** The view states the delay thresholds, the slew
 //!   thresholds and `slew_derate_from_library` of the leaf library, in its
 //!   own units of picoseconds and femtofarads.
 //!
-//! Nothing else crosses: no power, no function, no asynchronous reset.
+//! Nothing else crosses: no power, no function.
 //!
 //! # Boundary conditions
 //!
@@ -51,6 +73,14 @@
 //! and zero clock latency from SDC. Propagated delays inside the block
 //! contribute to the sequential tables. Hidden checks use the original
 //! timing constraints.
+//!
+//! Liberty delay tables carry nominal increments. A parent applies its
+//! design-wide timing derate once to each macro arc. For a combinational
+//! block this reproduces flat timing when all increments collapsed into
+//! that arc use the same factor. With extracted wires, cell and net factors
+//! must therefore agree for each path type and analysis. A sequential
+//! block's tables also fold in clock latency and check values. Flat timing
+//! for those blocks requires unit factors in extraction and in the parent.
 //!
 //! * **Combinational arcs** are indexed by the slew at `A` and the load at
 //!   `O`. At a sample every data input of the block has the slew of the row,
@@ -66,6 +96,10 @@
 //!   the load at the output, the other outputs at their reference loads.
 //! * **Input constraints** are indexed by the data slew at the input and the
 //!   clock slew at the port; each axis is swept independently of the other.
+//!   The recovery and removal groups of a reset port are too.
+//! * **Clear and preset arcs** from a reset port are indexed by the slew at
+//!   the port and the load at the output, the other outputs at their
+//!   reference loads.
 //! * **Timing** is the analysis of [`sta`](crate::sta) under
 //!   [`WireModel::Elmore`](crate::sta::WireModel::Elmore), the default: a
 //!   wire delays an edge by its Elmore delay and leaves its slew unchanged.
@@ -80,10 +114,17 @@
 //! worst slew at its input pin, and that slew at an internal pin depends on
 //! the slews of every input that reaches the pin, so a Liberty arc, indexed
 //! by the slew of its own related pin alone, reproduces the block only where
-//! those slews agree. Elsewhere the model interpolates: the tests of
-//! `chronos-harness` (`chronos-harness/tests/macro_model.rs`) measure the
-//! error of an off-grid slew and load and of unequal slews on the fixtures
-//! `comb_mux_adder`, `reg_to_reg` and `rc_pipeline`, and bound it there.
+//! those slews agree. The clock port is apart: its slew may differ from the
+//! data slews where no output edge depends on both, as in `reg_to_reg` and
+//! `async_reset`; where a reset reaches an output, the transition of the
+//! edge it drives depends on the clock slew as well, and the clock and the
+//! reset have to agree for the model to be exact. Elsewhere the model
+//! interpolates: the tests of `chronos-harness`
+//! (`chronos-harness/tests/macro_model.rs`) measure the error of an
+//! off-grid slew and load and of unequal slews on the fixtures
+//! `comb_mux_adder`, `reg_to_reg`, `rc_pipeline` and `async_reset`, and of
+//! unequal clock and reset slews on designs whose reset reaches an output,
+//! and bound them there.
 //!
 //! # Views
 //!
@@ -103,22 +144,29 @@
 //! with a value left out:
 //!
 //! * a timing exception (`set_false_path`, `set_multicycle_path`,
-//!   `set_max_delay`, `set_min_delay`) in the constraints;
+//!   `set_max_delay`, `set_min_delay`), clock groups or an uncertainty between
+//!   two clocks in the constraints;
+//! * a design-wide timing derate that cannot be applied to a macro arc
+//!   as a single factor ([`ModelError::TimingDerate`]);
 //! * no clock, or more than one; a generated clock is outside the SDC reader,
 //!   which refuses the file;
-//! * a register with an asynchronous clear or preset, and any recovery or
-//!   removal check;
 //! * a latch;
 //! * a timing group the model cannot state: one the analysis does not read,
 //!   a three-state, minimum-period, clock-tree or no-change arc; a `clear`
-//!   or `preset` arc, which the analysis reads for one output edge alone; or
-//!   one of `combinational_rise` or `combinational_fall` type, likewise. A
-//!   clock-to-output path must also produce both output edges;
+//!   or `preset` arc, or a recovery or removal check, on a cell without an
+//!   `ff` group; or one of `combinational_rise` or `combinational_fall`
+//!   type, likewise. A clock-to-output path must also produce both output
+//!   edges;
+//! * a reset pin that no input port drives through combinational logic: one
+//!   a register drives, or one reached through the clear or preset arc of
+//!   another register;
+//! * a recovery or removal check made against the other edge of the clock
+//!   than the registers capture on;
 //! * registers that capture, or launch, on different edges of the port, or a
 //!   clock network whose arcs are not unate;
-//! * a data input whose paths to a register's data pin arrive with both
-//!   polarities: the constraint of each of its edges would need a path the
-//!   analysis does not keep apart;
+//! * an input whose paths to a register pin arrive with both polarities: the
+//!   constraint of each of its edges would need a path the analysis does
+//!   not keep apart, whether the pin is a data pin or a reset pin;
 //! * a clock that reaches an output port through combinational logic;
 //! * an `inout` port, and an input or output port the SDC file does not
 //!   constrain.
@@ -181,7 +229,12 @@
 //!         OutputConstraint { clock: "vclk".to_owned(), delay_min: 1.0, delay_max: 5.0, pin_load: 3.0 },
 //!     )].into(),
 //!     wire_caps: Default::default(),
+//!     clock_groups: Vec::new(),
+//!     interclock_uncertainty: Default::default(),
 //!     exceptions: Vec::new(),
+//!     derate: Default::default(),
+//!     disabled: Vec::new(),
+//!     case_values: Vec::new(),
 //! };
 //! let model = extract(&MacroRequest {
 //!     netlist: &netlist,
@@ -226,7 +279,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
 use crate::graph::{build as build_graph, EdgeKind, GraphError, TimingGraph, VertexId};
-use crate::liberty::{self, Direction, Library, TimingSense, TimingType};
+use crate::liberty::{self, Direction, Library, Table, TimingArc, TimingSense, TimingType};
 use crate::netlist::{NetId, Netlist, Terminal};
 use crate::spef::Spef;
 use crate::sta::{
@@ -496,10 +549,10 @@ pub struct InputModel {
     /// Whether the pin is the clock of the cell.
     pub clock: bool,
     /// The input constraints on the pin, as `TimingType`s: setup before
-    /// hold.
+    /// hold, then recovery before removal.
     pub checks: Vec<TimingType>,
-    /// The outputs a combinational arc from this input reaches, in port
-    /// order.
+    /// The outputs an arc from this input reaches, in port order: a
+    /// combinational arc, or the `clear` or `preset` arc of a reset.
     pub combinational_outputs: Vec<String>,
 }
 
@@ -513,19 +566,20 @@ pub struct OutputModel {
     /// The edge of the clock port that launches the output, when a register
     /// drives it.
     pub launched_by: Option<Transition>,
-    /// The inputs a combinational arc to this output comes from, in port
-    /// order.
+    /// The inputs an arc to this output comes from, in port order: a
+    /// combinational arc, or the `clear` or `preset` arc of a reset.
     pub combinational_inputs: Vec<String>,
 }
 
 /// One hidden timing check: the worst path of one analysis to a register's
-/// data pin, where the model has no pin.
+/// data or reset pin, where the model has no pin.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HiddenCheck {
     /// The checked pin, as `instance/pin`.
     pub endpoint: String,
-    /// The check: `SetupRising`, `SetupFalling`, `HoldRising` or
-    /// `HoldFalling`.
+    /// The check: `SetupRising`, `SetupFalling`, `HoldRising`,
+    /// `HoldFalling`, `RecoveryRising`, `RecoveryFalling`, `RemovalRising`
+    /// or `RemovalFalling`.
     pub check: TimingType,
     /// The analysis the check is timed under.
     pub analysis: Analysis,
@@ -568,12 +622,18 @@ pub enum ModelError {
         /// `is -1 fF`.
         what: String,
     },
-    /// The constraints state a timing exception.
+    /// The constraints state a timing exception, a relation between clocks,
+    /// or disable timing.
     TimingException {
         /// The command that stated it: `set_false_path`,
-        /// `set_multicycle_path`, `set_max_delay` or `set_min_delay`.
+        /// `set_multicycle_path`, `set_max_delay`, `set_min_delay`,
+        /// `set_clock_groups`, `set_clock_uncertainty -from/-to` or
+        /// `set_disable_timing`.
         command: &'static str,
     },
+    /// Non-unit timing derates on a sequential block, or distinct cell and
+    /// net factors on a block with extracted wires.
+    TimingDerate,
     /// The block has no clock, or more than one.
     Clocks {
         /// The clocks the constraints define.
@@ -609,27 +669,27 @@ pub enum ModelError {
         /// The cell.
         cell: String,
     },
-    /// An instance of a cell whose `ff` group states a clear or a preset.
-    AsyncReset {
-        /// The instance.
-        instance: String,
-        /// The cell.
-        cell: String,
-    },
-    /// A recovery or removal check on a pin.
-    AsyncResetCheck {
-        /// The pin, as `instance/pin`.
-        pin: String,
-        /// The check.
-        timing_type: TimingType,
-    },
-    /// A timing group of an instantiated cell that the model does not read,
-    /// or that gives one output edge alone.
+    /// A timing group of an instantiated cell that the model does not read:
+    /// one the analysis does not time, or the clear or preset arc or the
+    /// recovery or removal check of a cell without an `ff` group.
     UnhandledArc {
         /// The pin the group sits on, as `instance/pin`.
         pin: String,
         /// Its `timing_type`, if any.
         timing_type: Option<TimingType>,
+    },
+    /// A reset pin that no input port drives through combinational logic.
+    ResetSource {
+        /// The pin, as `instance/pin`.
+        pin: String,
+    },
+    /// A recovery or removal check made against the other edge of the clock
+    /// than the registers capture on.
+    ResetCheckEdge {
+        /// The pin, as `instance/pin`.
+        pin: String,
+        /// The check.
+        timing_type: TimingType,
     },
     /// An instance of a cell with an `ff` group whose clock pin no delay arc
     /// or check of the cell names.
@@ -651,8 +711,8 @@ pub enum ModelError {
         /// The clock pin, as `instance/pin`.
         pin: String,
     },
-    /// The paths from an input to a register's data pin arrive with both
-    /// polarities.
+    /// The paths from an input to a register's data or reset pin arrive with
+    /// both polarities.
     AmbiguousPolarity {
         /// The input port.
         input: String,
@@ -691,6 +751,9 @@ impl fmt::Display for ModelError {
             Self::TimingException { command } => {
                 write!(f, "the constraints state a timing exception, {command}")
             }
+            Self::TimingDerate => f.write_str(
+                "non-unit timing derates require a combinational block with a common cell and net factor wherever the block has extracted wires",
+            ),
             Self::Clocks { found } => write!(
                 f,
                 "the block needs one clock and its constraints define {}: {}",
@@ -713,14 +776,6 @@ impl fmt::Display for ModelError {
             Self::Latch { instance, cell } => {
                 write!(f, "instance {instance:?} of cell {cell:?} is a latch")
             }
-            Self::AsyncReset { instance, cell } => write!(
-                f,
-                "instance {instance:?} of cell {cell:?} has an asynchronous clear or preset"
-            ),
-            Self::AsyncResetCheck {
-                pin,
-                timing_type,
-            } => write!(f, "a {timing_type:?} check on pin {pin:?}"),
             Self::UnhandledArc {
                 pin,
                 timing_type,
@@ -728,6 +783,15 @@ impl fmt::Display for ModelError {
                 Some(timing_type) => write!(f, "a {timing_type:?} arc on pin {pin:?}"),
                 None => write!(f, "an arc on pin {pin:?} that states no timing type"),
             },
+            Self::ResetSource { pin } => write!(
+                f,
+                "reset pin {pin:?} is driven by no input port through combinational logic"
+            ),
+            Self::ResetCheckEdge { pin, timing_type } => write!(
+                f,
+                "the {timing_type:?} check on pin {pin:?} is against the other edge of the clock \
+                 than its registers capture on"
+            ),
             Self::NoClockPin { instance, cell } => write!(
                 f,
                 "instance {instance:?} of cell {cell:?} has an ff group and no clock pin"
@@ -855,7 +919,34 @@ struct Port {
 /// A register of the block: an instance of a cell with an `ff` group.
 struct Register {
     clock_pin: VertexId,
+    /// The pins with a check other than the clock pin: the data pins, and
+    /// a reset pin with a recovery or removal check.
     data_pins: Vec<VertexId>,
+}
+
+/// A reset pin of a register: one with a recovery or removal check, or the
+/// related pin of a `clear` or `preset` arc.
+struct ResetPin {
+    /// The pin.
+    pin: VertexId,
+    /// The clear and preset arcs from the pin, as indices into
+    /// [`Block::reset_arcs`].
+    arcs: Vec<usize>,
+}
+
+/// A `clear` or `preset` arc of a register, as the path from its reset pin
+/// that it launches.
+struct ResetArc {
+    /// The reset pin the arc starts from.
+    pin: VertexId,
+    /// The edge the arc drives at its output: the falling one for `clear`,
+    /// the rising one for `preset`.
+    driven: Transition,
+    /// The edges at the reset pin that launch it, by the arc's sense.
+    launch: Vec<Transition>,
+    /// The polarity of the combinational paths from the pin the arc sits on
+    /// to every vertex, as [`Block::parity`] states it.
+    beyond: Vec<u8>,
 }
 
 /// The block as the model reads it: what crosses its boundary, and what is
@@ -872,6 +963,10 @@ struct Block<'a, 'lib> {
     /// The input the clock is defined on, as an index into `inputs`.
     clock_input: Option<usize>,
     registers: Vec<Register>,
+    /// The reset pins of the registers, in vertex order.
+    resets: Vec<ResetPin>,
+    /// The clear and preset arcs of the registers, in edge order.
+    reset_arcs: Vec<ResetArc>,
     /// The edge of the clock port its registers capture on.
     capture: Transition,
     /// The edge of the clock port its registers launch on.
@@ -881,6 +976,10 @@ struct Block<'a, 'lib> {
     /// where it gives a falling one, 3 where it gives either, and 0 where no
     /// combinational path leads.
     parity: Vec<Vec<u8>>,
+    /// For each input, the reset pins its combinational paths reach: an
+    /// index into `resets` with the polarity of the paths, as `parity`
+    /// states it.
+    drives: Vec<Vec<(usize, u8)>>,
     /// The load in fF of each output while another is swept.
     reference_loads: BTreeMap<String, f64>,
 }
@@ -922,6 +1021,26 @@ impl<'a, 'lib> Block<'a, 'lib> {
         if let Some(exception) = constraints.exceptions.first() {
             return Err(ModelError::TimingException {
                 command: exception_command(exception),
+            });
+        }
+        if !constraints.clock_groups.is_empty() {
+            return Err(ModelError::TimingException {
+                command: "set_clock_groups",
+            });
+        }
+        if !constraints.interclock_uncertainty.is_empty() {
+            return Err(ModelError::TimingException {
+                command: "set_clock_uncertainty -from/-to",
+            });
+        }
+        if !constraints.disabled.is_empty() {
+            return Err(ModelError::TimingException {
+                command: "set_disable_timing",
+            });
+        }
+        if !constraints.case_values.is_empty() {
+            return Err(ModelError::TimingException {
+                command: "set_case_analysis",
             });
         }
         let mut clocks = constraints.clocks.iter();
@@ -978,29 +1097,17 @@ impl<'a, 'lib> Block<'a, 'lib> {
             }
             for pin in &cell.cell.pins {
                 for arc in &pin.timing {
-                    if let Some(timing_type) = unsupported(arc.timing_type) {
-                        return Err(match timing_type {
-                            TimingType::RecoveryRising
-                            | TimingType::RecoveryFalling
-                            | TimingType::RemovalRising
-                            | TimingType::RemovalFalling => ModelError::AsyncResetCheck {
-                                pin: format!("{instance_name}/{}", pin.name),
-                                timing_type,
-                            },
-                            _ => ModelError::UnhandledArc {
-                                pin: format!("{instance_name}/{}", pin.name),
-                                timing_type: Some(timing_type),
-                            },
+                    if let Some(timing_type) = unsupported(arc.timing_type, cell.cell.ff.is_some())
+                    {
+                        return Err(ModelError::UnhandledArc {
+                            pin: format!("{instance_name}/{}", pin.name),
+                            timing_type: Some(timing_type),
                         });
                     }
                 }
             }
-            let Some(ff) = &cell.cell.ff else { continue };
-            if ff.clear.is_some() || ff.preset.is_some() {
-                return Err(ModelError::AsyncReset {
-                    instance: instance_name.to_owned(),
-                    cell: cell_name.to_owned(),
-                });
+            if cell.cell.ff.is_none() {
+                continue;
             }
             let of_instance = |v: usize| matches!(graph.vertices[v].terminal, Terminal::Pin { instance: i, .. } if i == instance);
             let Some(clock_pin) =
@@ -1029,6 +1136,14 @@ impl<'a, 'lib> Block<'a, 'lib> {
             .sources
             .first()
             .and_then(|source| inputs.iter().position(|input| &input.name == source));
+        let derate = constraints.derate;
+        let has_wires = request.spef.is_some_and(|spef| !spef.nets.is_empty());
+        let split_factors = [derate.early, derate.late]
+            .iter()
+            .any(|paths| paths.clock.cell != paths.clock.net || paths.data.cell != paths.data.net);
+        if (!registers.is_empty() && derate != Default::default()) || (has_wires && split_factors) {
+            return Err(ModelError::TimingDerate);
+        }
         let mut block = Self {
             netlist,
             library: request.library,
@@ -1040,9 +1155,12 @@ impl<'a, 'lib> Block<'a, 'lib> {
             outputs,
             clock_input,
             registers,
+            resets: Vec::new(),
+            reset_arcs: Vec::new(),
             capture: Transition::Rise,
             launch: Transition::Rise,
             parity: Vec::new(),
+            drives: Vec::new(),
             reference_loads,
         };
         if !block.registers.is_empty() {
@@ -1054,13 +1172,78 @@ impl<'a, 'lib> Block<'a, 'lib> {
             }
             block.edges()?;
         }
-        block.parity = (0..block.inputs.len()).map(|i| block.parities(i)).collect();
+        block.reset_arcs = block.find_reset_arcs();
+        block.resets = block.find_reset_pins();
+        block.parity = (0..block.inputs.len())
+            .map(|i| block.parities_from(block.inputs[i].vertex))
+            .collect();
+        block.drives = (0..block.inputs.len()).map(|i| block.drives(i)).collect();
+        block.check_resets()?;
         Ok(block)
     }
 
-    /// The polarity of the combinational paths from input `input` to every
+    /// The clear and preset arcs of the registers, in edge order, each with
+    /// the edges of its reset pin that launch it and the polarity of the
+    /// combinational paths from its output.
+    fn find_reset_arcs(&self) -> Vec<ResetArc> {
+        self.graph
+            .edges
+            .iter()
+            .filter_map(|edge| {
+                let EdgeKind::Arc { sense, arc } = &edge.kind else {
+                    return None;
+                };
+                // A clear arc drives its output low and a preset arc high,
+                // whichever tables it states, as the analysis reads them.
+                let driven = match arc.timing_type {
+                    Some(TimingType::Clear) => Transition::Fall,
+                    Some(TimingType::Preset) => Transition::Rise,
+                    _ => return None,
+                };
+                let launched_by = other(driven);
+                let launch = match sense {
+                    Some(TimingSense::PositiveUnate) => vec![driven],
+                    Some(TimingSense::NegativeUnate) => vec![launched_by],
+                    Some(TimingSense::NonUnate) | None => vec![launched_by, driven],
+                };
+                Some(ResetArc {
+                    pin: edge.from,
+                    driven,
+                    launch,
+                    beyond: self.parities_from(edge.to),
+                })
+            })
+            .collect()
+    }
+
+    /// The reset pins of the registers, in vertex order: the pins with a
+    /// recovery or removal check and the related pins of the clear and
+    /// preset arcs.
+    fn find_reset_pins(&self) -> Vec<ResetPin> {
+        let mut pins: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (index, arc) in self.reset_arcs.iter().enumerate() {
+            pins.entry(arc.pin.0).or_default().push(index);
+        }
+        for (v, vertex) in self.graph.vertices.iter().enumerate() {
+            if vertex
+                .checks
+                .iter()
+                .any(|check| is_reset_check(check.timing_type))
+            {
+                pins.entry(v).or_default();
+            }
+        }
+        pins.into_iter()
+            .map(|(pin, arcs)| ResetPin {
+                pin: VertexId(pin),
+                arcs,
+            })
+            .collect()
+    }
+
+    /// The polarity of the combinational paths from `start` to every
     /// vertex.
-    fn parities(&self, input: usize) -> Vec<u8> {
+    fn parities_from(&self, start: VertexId) -> Vec<u8> {
         let flip = |parity: u8| match parity {
             1 => 2,
             2 => 1,
@@ -1068,7 +1251,6 @@ impl<'a, 'lib> Block<'a, 'lib> {
         };
         let mut parity = vec![0; self.graph.vertices.len()];
         let mut queue = VecDeque::new();
-        let start = self.inputs[input].vertex;
         parity[start.0] = 1;
         queue.push_back(start);
         while let Some(v) = queue.pop_front() {
@@ -1076,9 +1258,11 @@ impl<'a, 'lib> Block<'a, 'lib> {
                 let edge = &self.graph.edges[e.0];
                 let mut next = parity[v.0];
                 if let EdgeKind::Arc { sense, arc } = &edge.kind {
-                    // The data a register launches starts at its clock pin: a
-                    // clock-to-output arc is no path from an input.
-                    if is_clock_to_output(arc.timing_type) {
+                    // The data a register launches starts at its clock pin:
+                    // a clock-to-output arc is no path from an input, and a
+                    // clear or preset arc is no combinational path: it is
+                    // read apart, from the reset pin that launches it.
+                    if is_clock_to_output(arc.timing_type) || is_clear_or_preset(arc.timing_type) {
                         continue;
                     }
                     next = match sense {
@@ -1096,11 +1280,53 @@ impl<'a, 'lib> Block<'a, 'lib> {
         parity
     }
 
+    /// The reset pins the combinational paths from `input` reach, each with
+    /// the polarity of those paths.
+    fn drives(&self, input: usize) -> Vec<(usize, u8)> {
+        self.resets
+            .iter()
+            .enumerate()
+            .map(|(index, reset)| (index, self.parity[input][reset.pin.0]))
+            .filter(|&(_, mask)| mask != 0)
+            .collect()
+    }
+
+    /// Refuses a reset pin no input port drives through combinational logic,
+    /// and a reset pin an input reaches with both polarities.
+    fn check_resets(&self) -> Result<(), ModelError> {
+        for (index, reset) in self.resets.iter().enumerate() {
+            if !self
+                .drives
+                .iter()
+                .any(|driven| driven.iter().any(|&(at, _)| at == index))
+            {
+                return Err(ModelError::ResetSource {
+                    pin: self.pin_name(reset.pin),
+                });
+            }
+        }
+        for (input, driven) in self.drives.iter().enumerate() {
+            if let Some(pin) = driven
+                .iter()
+                .find(|&&(_, mask)| mask == 3)
+                .map(|&(index, _)| self.resets[index].pin)
+            {
+                return Err(ModelError::AmbiguousPolarity {
+                    input: self.inputs[input].name.clone(),
+                    pin: self.pin_name(pin),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Finds the edges of the clock port its registers capture and launch
-    /// on, and refuses a clock network that is not unate or registers that
-    /// disagree.
+    /// on, and refuses a clock network that is not unate, registers that
+    /// disagree, and a reset pin checked against the other edge of the clock
+    /// than its register captures on.
     fn edges(&mut self) -> Result<(), ModelError> {
-        let parity = self.parities(self.clock_input.expect("checked by new"));
+        let parity =
+            self.parities_from(self.inputs[self.clock_input.expect("checked by new")].vertex);
         let mut edges = None;
         for register in &self.registers {
             let pin = register.clock_pin;
@@ -1112,12 +1338,39 @@ impl<'a, 'lib> Block<'a, 'lib> {
             }
             let inverted = mask == 2;
             // The edge the register captures on is that of its data pins'
-            // checks; a register without a check captures on its launch edge.
-            let captures_falling = register
-                .data_pins
-                .iter()
-                .filter_map(|&pin| self.graph.vertices[pin.0].checks.first())
-                .any(|check| clock_edge_of(check.timing_type) == Transition::Fall);
+            // checks, the setup and hold checks before the recovery and
+            // removal ones; a register without a check captures on its launch
+            // edge.
+            let first_checks = || {
+                register
+                    .data_pins
+                    .iter()
+                    .filter_map(|&pin| self.graph.vertices[pin.0].checks.first())
+            };
+            let data_checks = || first_checks().filter(|check| is_data_check(check.timing_type));
+            let data = data_checks().next().is_some().then(|| {
+                edge_of(
+                    data_checks().any(|check| clock_edge_of(check.timing_type) == Transition::Fall),
+                )
+            });
+            let reset = first_checks().find(|check| is_reset_check(check.timing_type));
+            if let (Some(data), Some(reset)) = (data, reset) {
+                if clock_edge_of(reset.timing_type) != data {
+                    let pin = register
+                        .data_pins
+                        .iter()
+                        .copied()
+                        .find(|&pin| self.graph.vertices[pin.0].checks.first() == Some(reset))
+                        .unwrap_or(pin);
+                    return Err(ModelError::ResetCheckEdge {
+                        pin: self.pin_name(pin),
+                        timing_type: reset.timing_type,
+                    });
+                }
+            }
+            let captures_falling = data
+                .or_else(|| reset.map(|check| clock_edge_of(check.timing_type)))
+                .is_some_and(|edge| edge == Transition::Fall);
             let here = (edge_of(inverted), edge_of(captures_falling != inverted));
             if edges.is_some_and(|found| found != here) {
                 return Err(ModelError::MixedClockEdges {
@@ -1182,10 +1435,22 @@ impl<'a, 'lib> Block<'a, 'lib> {
         loads: impl Fn(&str) -> f64,
     ) -> TimingConstraints {
         let mut constraints = reference.clone();
+        // The parent applies its design-wide factor to the whole macro arc.
+        constraints.derate = Default::default();
         // Measure from the block port. The parent supplies the ideal network
         // estimate, while a propagated clock still times the internal tree.
+        // An ideal clock states its own transition: it is the one the
+        // parent will drive the block with, the clock slew of the sample.
+        let edges = crate::sdc::RiseFall {
+            rise: clock_slew,
+            fall: clock_slew,
+        };
         for clock in constraints.clocks.values_mut() {
             clock.latency = Default::default();
+            clock.transition = sta::Latency {
+                min: edges,
+                max: edges,
+            };
         }
         for (ai, input) in self.inputs.iter().enumerate() {
             let slew = if Some(ai) == self.clock_input {
@@ -1232,8 +1497,8 @@ impl<'a, 'lib> Block<'a, 'lib> {
     }
 
     /// The hidden checks of the reference analysis: the worst path of each
-    /// analysis to every register data pin a path reaches. A clock that
-    /// reaches an output port is refused.
+    /// analysis to every register data and reset pin a path reaches. A clock
+    /// that reaches an output port is refused.
     fn hidden_checks(&self, timing: &TimingResult) -> Result<Vec<HiddenCheck>, ModelError> {
         let mut hidden = Vec::new();
         let clock_port = self.clock_input.map(|i| self.inputs[i].name.as_str());
@@ -1267,21 +1532,21 @@ impl<'a, 'lib> Block<'a, 'lib> {
         Ok(hidden)
     }
 
-    /// The register data pin a report names, with the first check on the pin
-    /// that is timed under `analysis`.
+    /// The register pin a report names, with the first check on the pin
+    /// that is timed under `analysis`: `None` for any other pin, and for a
+    /// pin none of whose checks `analysis` times.
     fn register_pin(&self, endpoint: &str, analysis: Analysis) -> Option<(VertexId, TimingType)> {
         self.registers
             .iter()
             .flat_map(|register| register.data_pins.iter().copied())
             .find(|&pin| self.pin_name(pin) == endpoint)
-            .map(|pin| {
-                let checks = &self.graph.vertices[pin.0].checks;
-                let timing_type = checks
+            .and_then(|pin| {
+                let timing_type = self.graph.vertices[pin.0]
+                    .checks
                     .iter()
                     .map(|check| check.timing_type)
-                    .find(|timing_type| timed_under(*timing_type, analysis))
-                    .unwrap_or(checks[0].timing_type);
-                (pin, timing_type)
+                    .find(|timing_type| timed_under(*timing_type, analysis))?;
+                Some((pin, timing_type))
             })
     }
 
@@ -1310,25 +1575,54 @@ impl<'a, 'lib> Block<'a, 'lib> {
                     );
                     for &ai in &data_inputs {
                         let mask = self.parity[ai][output.vertex.0];
-                        if mask == 0 {
+                        // A clear or preset arc from the input is stated alone
+                        // where no combinational path joins the two: the
+                        // tables of a combinational arc already carry the
+                        // worst arrival of either edge.
+                        let through = self.through_resets(ai, output.vertex);
+                        if mask == 0 && through.is_empty() {
                             continue;
                         }
                         let input = &self.inputs[ai];
                         let timing = self.sample(&constraints, DataSource::Input(input.vertex))?;
                         for analysis in [Analysis::Min, Analysis::Max] {
-                            let arrived = |edge| {
-                                Self::arrived(
-                                    timing.sampled_arrival(output.vertex, analysis, edge),
+                            if mask != 0 {
+                                let arrived = |edge| {
+                                    Self::arrived(
+                                        timing.sampled_arrival(output.vertex, analysis, edge),
+                                        analysis,
+                                        edge,
+                                        || format!("{} from {}", output.name, input.name),
+                                    )
+                                };
+                                let rise = arrived(Transition::Rise)?;
+                                let fall = arrived(Transition::Fall)?;
+                                tables
+                                    .comb_arc(analysis, &input.name, &output.name, mask)
+                                    .set((si, li), [rise.time, fall.time, rise.slew, fall.slew]);
+                            }
+                            for (edge, launched) in &through {
+                                let arrival = Self::arrived(
+                                    timing.sampled_arrival(output.vertex, analysis, *edge),
                                     analysis,
-                                    edge,
-                                    || format!("{} from {}", output.name, input.name),
-                                )
-                            };
-                            let rise = arrived(Transition::Rise)?;
-                            let fall = arrived(Transition::Fall)?;
-                            tables
-                                .comb_arc(analysis, &input.name, &output.name, mask)
-                                .set((si, li), [rise.time, fall.time, rise.slew, fall.slew]);
+                                    *edge,
+                                    || {
+                                        format!(
+                                            "{} from {} through a reset",
+                                            output.name, input.name
+                                        )
+                                    },
+                                )?;
+                                tables
+                                    .reset_arc(
+                                        analysis,
+                                        &input.name,
+                                        &output.name,
+                                        *edge,
+                                        sense(launched, *edge),
+                                    )
+                                    .set((si, li), [arrival.time, arrival.slew]);
+                            }
                         }
                     }
                     if self.clock_input.is_none() {
@@ -1372,7 +1666,7 @@ impl<'a, 'lib> Block<'a, 'lib> {
                 .flat_map(|register| register.data_pins.iter().copied())
                 .filter(|pin| self.parity[ai][pin.0] != 0)
                 .collect();
-            if reachable.is_empty() {
+            if reachable.is_empty() && self.drives[ai].is_empty() {
                 continue;
             }
             if let Some(&pin) = reachable.iter().find(|pin| self.parity[ai][pin.0] == 3) {
@@ -1386,24 +1680,30 @@ impl<'a, 'lib> Block<'a, 'lib> {
                     let constraints =
                         self.characterization(reference, data_slew, clock_slew, self.loads(None));
                     let timing = self.sample(&constraints, DataSource::Input(input.vertex))?;
+                    // Rows are clock slew, columns data slew.
+                    let at = (ci, si);
                     for &pin in &reachable {
                         let inverted = self.parity[ai][pin.0] == 2;
                         for check in &self.graph.vertices[pin.0].checks {
-                            let analysis = if timed_under(check.timing_type, Analysis::Max) {
-                                Analysis::Max
-                            } else {
-                                Analysis::Min
+                            let Some(family) = Family::of(check.timing_type) else {
+                                continue;
                             };
-                            let entries = tables.constraint(analysis, &input.name);
-                            for (input_edge, entry) in [Transition::Rise, Transition::Fall]
-                                .into_iter()
-                                .zip(entries)
-                            {
+                            let analysis = family.analysis();
+                            for input_edge in EDGES {
                                 let pin_edge = if inverted {
                                     other(input_edge)
                                 } else {
                                     input_edge
                                 };
+                                // A recovery or removal check constrains the
+                                // edge of the reset pin that ends or begins
+                                // the reset alone: its other edge states no
+                                // table and has no check.
+                                if family.is_reset()
+                                    && constraint_table(check.arc, pin_edge).is_none()
+                                {
+                                    continue;
+                                }
                                 let arrival = Self::arrived(
                                     timing.sampled_arrival(pin, analysis, pin_edge),
                                     analysis,
@@ -1413,9 +1713,61 @@ impl<'a, 'lib> Block<'a, 'lib> {
                                 let candidate = timing
                                     .sampled_constraint(pin, check, analysis, pin_edge, arrival)
                                     .map_err(ModelError::Analysis)?;
-                                // Rows are clock slew, columns data slew.
-                                let at = (ci, si);
-                                entry.set(at, candidate.max(entry.get(at)));
+                                tables.tighten(&input.name, family, input_edge, at, candidate);
+                            }
+                        }
+                    }
+                    // The data pins the reset reaches through a clear or
+                    // preset arc: checked for the edge of the input that
+                    // asserts the reset alone, and stated as recovery and
+                    // removal, as the module documentation says.
+                    for &(index, mask) in &self.drives[ai] {
+                        for &arc in &self.resets[index].arcs {
+                            let arc = &self.reset_arcs[arc];
+                            let launched: Vec<Transition> = arc
+                                .launch
+                                .iter()
+                                .map(|&edge| if mask == 2 { other(edge) } else { edge })
+                                .collect();
+                            for register in &self.registers {
+                                for &pin in &register.data_pins {
+                                    for pin_edge in carried(arc.beyond[pin.0], arc.driven) {
+                                        for check in &self.graph.vertices[pin.0].checks {
+                                            if !is_data_check(check.timing_type) {
+                                                continue;
+                                            }
+                                            let family = Family::of(check.timing_type)
+                                                .expect("a data check has its family");
+                                            let analysis = family.analysis();
+                                            let arrival = Self::arrived(
+                                                timing.sampled_arrival(pin, analysis, pin_edge),
+                                                analysis,
+                                                pin_edge,
+                                                || {
+                                                    format!(
+                                                        "{} from {} through a reset",
+                                                        self.pin_name(pin),
+                                                        input.name
+                                                    )
+                                                },
+                                            )?;
+                                            let candidate = timing
+                                                .sampled_constraint(
+                                                    pin, check, analysis, pin_edge, arrival,
+                                                )
+                                                .map_err(ModelError::Analysis)?;
+                                            for &input_edge in &launched {
+                                                tables.tighten(
+                                                    &input.name,
+                                                    family.through_reset(),
+                                                    input_edge,
+                                                    at,
+                                                    candidate,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1423,6 +1775,29 @@ impl<'a, 'lib> Block<'a, 'lib> {
             }
         }
         Ok(tables)
+    }
+
+    /// The edges of the input `ai` that reach `v` through the clear and
+    /// preset arcs of the reset pins it drives: each edge at `v` with the
+    /// edges of the input that launch it, the rising edge first.
+    fn through_resets(&self, ai: usize, v: VertexId) -> Vec<(Transition, [bool; 2])> {
+        let mut through: [Option<[bool; 2]>; 2] = [None, None];
+        for &(index, mask) in &self.drives[ai] {
+            for &arc in &self.resets[index].arcs {
+                let arc = &self.reset_arcs[arc];
+                for edge in carried(arc.beyond[v.0], arc.driven) {
+                    let launched = through[edge_index(edge)].get_or_insert([false; 2]);
+                    for &edge in &arc.launch {
+                        launched[edge_index(if mask == 2 { other(edge) } else { edge })] = true;
+                    }
+                }
+            }
+        }
+        EDGES
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, edge)| through[index].map(|launched| (edge, launched)))
+            .collect()
     }
 
     /// The time of the launch edge of the clock in its first cycle.
@@ -1504,11 +1879,22 @@ impl<'a, 'lib> Block<'a, 'lib> {
         out.push_str(&format!("  cell ({cell}) {{\n"));
 
         // The flip-flop group names the clock and one constrained data
-        // input: what a reader needs to know the cell is sequential.
+        // input: what a reader needs to know the cell is sequential. A data
+        // input with a setup or hold table is preferred to a reset port.
         let constrained = self
             .inputs
             .iter()
-            .find(|input| tables.constraints.contains_key(&input.name));
+            .find(|input| {
+                tables
+                    .constraints
+                    .get(&input.name)
+                    .is_some_and(Constraints::has_data_tables)
+            })
+            .or_else(|| {
+                self.inputs
+                    .iter()
+                    .find(|input| tables.constraints.contains_key(&input.name))
+            });
         if let (Some(data), false) = (constrained, self.registers.is_empty()) {
             out.push_str(&format!(
                 "    ff (IQ, IQN) {{\n      clocked_on : \"{clock_pin}\";\n      \
@@ -1526,23 +1912,31 @@ impl<'a, 'lib> Block<'a, 'lib> {
                 out.push_str("      clock : true;\n");
             }
             if let Some(constraint) = tables.constraints.get(&input.name) {
-                for (analysis, timing_type) in [
-                    (Analysis::Max, setup_type(self.capture)),
-                    (Analysis::Min, hold_type(self.capture)),
+                for family in [
+                    Family::Setup,
+                    Family::Hold,
+                    Family::Recovery,
+                    Family::Removal,
                 ] {
-                    let Some([rise, fall]) = constraint.get(&analysis) else {
+                    let entries = constraint.of(family);
+                    if entries.iter().all(Option::is_none) {
                         continue;
-                    };
+                    }
                     out.push_str(&format!(
                         "      timing () {{\n        related_pin : \"{clock_pin}\";\n        \
                          timing_type : \"{}\";\n",
-                        timing_name(timing_type)
+                        timing_name(family.timing_type(self.capture))
                     ));
-                    for (name, table) in [("rise_constraint", rise), ("fall_constraint", fall)] {
-                        out.push_str(&format!(
-                            "        {name} (constraint) {{\n          values ({});\n        }}\n",
-                            table.rows()
-                        ));
+                    for (name, table) in [
+                        ("rise_constraint", &entries[0]),
+                        ("fall_constraint", &entries[1]),
+                    ] {
+                        if let Some(table) = table {
+                            out.push_str(&format!(
+                                "        {name} (constraint) {{\n          values ({});\n        }}\n",
+                                table.rows()
+                            ));
+                        }
                     }
                     out.push_str("      }\n");
                 }
@@ -1554,12 +1948,15 @@ impl<'a, 'lib> Block<'a, 'lib> {
                 "    pin ({}) {{\n      direction : output;\n",
                 output.name
             ));
-            // The combinational groups in port order, then the clock.
-            let mut groups: Vec<(String, &DelayTables)> = self
+            // The combinational groups in port order, then the clock, then
+            // the clear and preset groups in port order.
+            let mut groups: Vec<(String, Vec<(&str, &Sampled)>)> = self
                 .inputs
                 .iter()
                 .filter_map(|input| {
-                    let arc = delays.comb.get(&(input.name.clone(), output.name.clone()))?;
+                    let arc = delays
+                        .comb
+                        .get(&(input.name.clone(), output.name.clone()))?;
                     Some((
                         format!(
                             "        related_pin : \"{}\";\n        timing_sense : \"{}\";\n        \
@@ -1567,7 +1964,7 @@ impl<'a, 'lib> Block<'a, 'lib> {
                             input.name,
                             sense_name(arc.sense)
                         ),
-                        &arc.delay,
+                        four(&arc.delay),
                     ))
                 })
                 .collect();
@@ -1578,17 +1975,44 @@ impl<'a, 'lib> Block<'a, 'lib> {
                          \"non_unate\";\n        timing_type : \"{}\";\n",
                         timing_name(launch_type(self.launch))
                     ),
-                    arc,
+                    four(arc),
                 ));
             }
-            for (header, delay) in &groups {
-                out.push_str(&format!("      timing () {{\n{header}"));
-                for (name, table) in [
-                    ("cell_rise", &delay.cell_rise),
-                    ("cell_fall", &delay.cell_fall),
-                    ("rise_transition", &delay.rise_transition),
-                    ("fall_transition", &delay.fall_transition),
+            for input in &self.inputs {
+                for (timing_type, edge, names) in [
+                    (
+                        TimingType::Clear,
+                        Transition::Fall,
+                        ["cell_fall", "fall_transition"],
+                    ),
+                    (
+                        TimingType::Preset,
+                        Transition::Rise,
+                        ["cell_rise", "rise_transition"],
+                    ),
                 ] {
+                    let Some(arc) =
+                        delays
+                            .reset
+                            .get(&(input.name.clone(), output.name.clone(), edge))
+                    else {
+                        continue;
+                    };
+                    groups.push((
+                        format!(
+                            "        related_pin : \"{}\";\n        timing_sense : \"{}\";\n        \
+                             timing_type : \"{}\";\n",
+                            input.name,
+                            sense_name(arc.sense),
+                            timing_name(timing_type)
+                        ),
+                        vec![(names[0], &arc.delay), (names[1], &arc.transition)],
+                    ));
+                }
+            }
+            for (header, tables) in &groups {
+                out.push_str(&format!("      timing () {{\n{header}"));
+                for (name, table) in tables {
                     out.push_str(&format!(
                         "        {name} (delay) {{\n          values ({});\n        }}\n",
                         table.rows()
@@ -1622,15 +2046,7 @@ impl<'a, 'lib> Block<'a, 'lib> {
             pin_of(name)
                 .into_iter()
                 .flat_map(|pin| pin.timing.iter().filter_map(|arc| arc.timing_type))
-                .filter(|timing_type| {
-                    matches!(
-                        timing_type,
-                        TimingType::SetupRising
-                            | TimingType::SetupFalling
-                            | TimingType::HoldRising
-                            | TimingType::HoldFalling
-                    )
-                })
+                .filter(|timing_type| Family::of(*timing_type).is_some())
                 .collect()
         };
         let clock_arc = |name: &str| {
@@ -1639,6 +2055,20 @@ impl<'a, 'lib> Block<'a, 'lib> {
                     .iter()
                     .any(|arc| is_clock_to_output(arc.timing_type))
             })
+        };
+        // Whether the late view states an arc from the input `input` to the
+        // output `output` that no register launches: a combinational arc, or
+        // a clear or preset arc.
+        let arc_from = |input: &str, output: &str| {
+            pin_of(output).is_some_and(|pin| {
+                pin.timing.iter().any(|arc| {
+                    arc.related_pin.as_deref() == Some(input)
+                        && !is_clock_to_output(arc.timing_type)
+                })
+            })
+        };
+        let from_input = |ai: usize, output: &Port| {
+            self.parity[ai][output.vertex.0] != 0 || arc_from(&self.inputs[ai].name, &output.name)
         };
         ModelSummary {
             cell: self.netlist.module.clone(),
@@ -1667,7 +2097,7 @@ impl<'a, 'lib> Block<'a, 'lib> {
                     combinational_outputs: self
                         .outputs
                         .iter()
-                        .filter(|output| self.parity[ai][output.vertex.0] != 0)
+                        .filter(|output| from_input(ai, output))
                         .filter(|_| Some(ai) != self.clock_input)
                         .map(|output| output.name.clone())
                         .collect(),
@@ -1684,7 +2114,7 @@ impl<'a, 'lib> Block<'a, 'lib> {
                         .inputs
                         .iter()
                         .enumerate()
-                        .filter(|(ai, _)| self.parity[*ai][output.vertex.0] != 0)
+                        .filter(|(ai, _)| from_input(*ai, output))
                         .filter(|(ai, _)| Some(*ai) != self.clock_input)
                         .map(|(_, input)| input.name.clone())
                         .collect(),
@@ -1694,26 +2124,149 @@ impl<'a, 'lib> Block<'a, 'lib> {
         }
     }
 }
-/// Whether a check of this type is timed under `analysis`: a setup check
-/// under `Max`, a hold check under `Min`.
+/// Whether a check of this type is timed under `analysis`: a setup or a
+/// recovery check under `Max`, a hold or a removal check under `Min`.
 fn timed_under(timing_type: TimingType, analysis: Analysis) -> bool {
     matches!(
         (timing_type, analysis),
         (
-            TimingType::SetupRising | TimingType::SetupFalling,
+            TimingType::SetupRising
+                | TimingType::SetupFalling
+                | TimingType::RecoveryRising
+                | TimingType::RecoveryFalling,
             Analysis::Max
         ) | (
-            TimingType::HoldRising | TimingType::HoldFalling,
+            TimingType::HoldRising
+                | TimingType::HoldFalling
+                | TimingType::RemovalRising
+                | TimingType::RemovalFalling,
             Analysis::Min
         )
     )
 }
 
-/// The clock edge a check of this type captures on.
+/// The clock edge a check of this type captures on: the one its name ends
+/// with.
 fn clock_edge_of(timing_type: TimingType) -> Transition {
     match timing_type {
-        TimingType::SetupFalling | TimingType::HoldFalling => Transition::Fall,
+        TimingType::SetupFalling
+        | TimingType::HoldFalling
+        | TimingType::RecoveryFalling
+        | TimingType::RemovalFalling => Transition::Fall,
         _ => Transition::Rise,
+    }
+}
+
+/// Whether a check of this type is a setup or a hold check.
+fn is_data_check(timing_type: TimingType) -> bool {
+    Family::of(timing_type).is_some_and(|family| !family.is_reset())
+}
+
+/// Whether a check of this type is a recovery or a removal check.
+fn is_reset_check(timing_type: TimingType) -> bool {
+    Family::of(timing_type).is_some_and(Family::is_reset)
+}
+
+/// Whether `timing_type` is that of a `clear` or `preset` arc.
+fn is_clear_or_preset(timing_type: Option<TimingType>) -> bool {
+    matches!(timing_type, Some(TimingType::Clear | TimingType::Preset))
+}
+
+/// The constraint table of the data edge `edge`.
+fn constraint_table(arc: &TimingArc, edge: Transition) -> Option<&Table> {
+    match edge {
+        Transition::Rise => arc.rise_constraint.as_ref(),
+        Transition::Fall => arc.fall_constraint.as_ref(),
+    }
+}
+
+/// The two edges, the rising one first.
+const EDGES: [Transition; 2] = [Transition::Rise, Transition::Fall];
+
+/// Where `edge` comes in [`EDGES`].
+fn edge_index(edge: Transition) -> usize {
+    match edge {
+        Transition::Rise => 0,
+        Transition::Fall => 1,
+    }
+}
+
+/// The edges a path carries at its end when it starts with `edge` and the
+/// polarity of the paths is `mask`, as [`Block::parity`] states it.
+fn carried(mask: u8, edge: Transition) -> Vec<Transition> {
+    match mask {
+        1 => vec![edge],
+        2 => vec![other(edge)],
+        3 => vec![other(edge), edge],
+        _ => Vec::new(),
+    }
+}
+
+/// The sense of an arc that the input edges `launched` carry to the output
+/// edge `edge`.
+fn sense(launched: &[bool; 2], edge: Transition) -> TimingSense {
+    match (launched[0], launched[1]) {
+        (true, true) => TimingSense::NonUnate,
+        _ if launched[edge_index(edge)] => TimingSense::PositiveUnate,
+        _ => TimingSense::NegativeUnate,
+    }
+}
+
+/// One of the four kinds of input constraint a view states, each timed
+/// under one analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Setup,
+    Hold,
+    Recovery,
+    Removal,
+}
+
+impl Family {
+    /// The family of a check of `timing_type`, if it is one a view states.
+    fn of(timing_type: TimingType) -> Option<Self> {
+        Some(match timing_type {
+            TimingType::SetupRising | TimingType::SetupFalling => Self::Setup,
+            TimingType::HoldRising | TimingType::HoldFalling => Self::Hold,
+            TimingType::RecoveryRising | TimingType::RecoveryFalling => Self::Recovery,
+            TimingType::RemovalRising | TimingType::RemovalFalling => Self::Removal,
+            _ => return None,
+        })
+    }
+
+    /// The analysis the family is timed under.
+    fn analysis(self) -> Analysis {
+        match self {
+            Self::Setup | Self::Recovery => Analysis::Max,
+            Self::Hold | Self::Removal => Analysis::Min,
+        }
+    }
+
+    /// Whether the family is that of a reset pin's check.
+    fn is_reset(self) -> bool {
+        matches!(self, Self::Recovery | Self::Removal)
+    }
+
+    /// The family a data check reached through a clear or preset arc is
+    /// stated as: the reset asserts on one edge of its input alone, so the
+    /// check has one edge alone, which only a recovery or removal group
+    /// states.
+    fn through_reset(self) -> Self {
+        match self {
+            Self::Setup => Self::Recovery,
+            Self::Hold => Self::Removal,
+            family => family,
+        }
+    }
+
+    /// The `timing_type` of the family on a register capturing on `capture`.
+    fn timing_type(self, capture: Transition) -> TimingType {
+        match self {
+            Self::Setup => setup_type(capture),
+            Self::Hold => hold_type(capture),
+            Self::Recovery => recovery_type(capture),
+            Self::Removal => removal_type(capture),
+        }
     }
 }
 
@@ -1742,19 +2295,15 @@ fn is_clock_to_output(timing_type: Option<TimingType>) -> bool {
     )
 }
 
-/// The `timing_type` of a timing group the model cannot state, if it is one.
-fn unsupported(timing_type: Option<TimingType>) -> Option<TimingType> {
+/// The `timing_type` of a timing group the model cannot state, if it is
+/// one. The reset pin's groups are stated on a cell with an `ff` group alone.
+fn unsupported(timing_type: Option<TimingType>, sequential: bool) -> Option<TimingType> {
     timing_type.filter(|timing_type| {
         !matches!(
             timing_type,
-            TimingType::Combinational
-                | TimingType::RisingEdge
-                | TimingType::FallingEdge
-                | TimingType::SetupRising
-                | TimingType::SetupFalling
-                | TimingType::HoldRising
-                | TimingType::HoldFalling
-        )
+            TimingType::Combinational | TimingType::RisingEdge | TimingType::FallingEdge
+        ) && Family::of(*timing_type).is_none()
+            && !(sequential && is_clear_or_preset(Some(*timing_type)))
     })
 }
 
@@ -1783,6 +2332,22 @@ fn hold_type(edge: Transition) -> TimingType {
     }
 }
 
+/// The recovery type that captures on `edge`.
+fn recovery_type(edge: Transition) -> TimingType {
+    match edge {
+        Transition::Rise => TimingType::RecoveryRising,
+        Transition::Fall => TimingType::RecoveryFalling,
+    }
+}
+
+/// The removal type that captures on `edge`.
+fn removal_type(edge: Transition) -> TimingType {
+    match edge {
+        Transition::Rise => TimingType::RemovalRising,
+        Transition::Fall => TimingType::RemovalFalling,
+    }
+}
+
 /// The name of a `timing_type` as Liberty writes it.
 fn timing_name(timing_type: TimingType) -> &'static str {
     match timing_type {
@@ -1795,6 +2360,7 @@ fn timing_name(timing_type: TimingType) -> &'static str {
         TimingType::ThreeStateDisable => "three_state_disable",
         TimingType::ThreeStateDisableRise => "three_state_disable_rise",
         TimingType::ThreeStateDisableFall => "three_state_disable_fall",
+        TimingType::ThreeStateEnable => "three_state_enable",
         TimingType::RisingEdge => "rising_edge",
         TimingType::FallingEdge => "falling_edge",
         TimingType::SetupRising => "setup_rising",
@@ -1806,9 +2372,12 @@ fn timing_name(timing_type: TimingType) -> &'static str {
         TimingType::RemovalRising => "removal_rising",
         TimingType::RemovalFalling => "removal_falling",
         TimingType::NonUnate => "non_unate",
+        TimingType::NonSeqSetupRising => "non_seq_setup_rising",
+        TimingType::NonSeqHoldRising => "non_seq_hold_rising",
         TimingType::Clear => "clear",
         TimingType::Preset => "preset",
         TimingType::MinimumPeriod => "minimum_period",
+        TimingType::MinPulseWidth => "min_pulse_width",
         TimingType::MaxClockTreePath => "max_clock_tree_path",
         TimingType::MinClockTreePath => "min_clock_tree_path",
         TimingType::NochangeHighHigh => "nochange_high_high",
@@ -1865,9 +2434,10 @@ fn axis(points: &[f64]) -> String {
 struct Tables {
     min: AnalysisTables,
     max: AnalysisTables,
-    /// Both views use the same setup (Max) and hold (Min) tables, with a
-    /// rising and a falling data edge for each check the block has.
-    constraints: BTreeMap<String, BTreeMap<Analysis, [Sampled; 2]>>,
+    /// Both views use the same constraint tables, with a rising and a
+    /// falling data edge for each kind of check the block has, where an edge
+    /// a check leaves out has none.
+    constraints: BTreeMap<String, Constraints>,
 }
 
 impl Tables {
@@ -1928,14 +2498,93 @@ impl Tables {
             .or_insert_with(|| DelayTables::zeros(&grid))
     }
 
-    fn constraint(&mut self, analysis: Analysis, input: &str) -> &mut [Sampled; 2] {
+    /// The tables of the `clear` or `preset` arc from `input` to `output`
+    /// that drives the edge `edge`.
+    fn reset_arc(
+        &mut self,
+        analysis: Analysis,
+        input: &str,
+        output: &str,
+        edge: Transition,
+        sense: TimingSense,
+    ) -> &mut ResetArcTables {
+        let tables = self.of_mut(analysis);
+        let grid = tables.grid;
+        tables
+            .reset
+            .entry((input.to_owned(), output.to_owned(), edge))
+            .or_insert_with(|| ResetArcTables {
+                sense,
+                delay: Sampled::zeros(grid.0, grid.1),
+                transition: Sampled::zeros(grid.0, grid.1),
+            })
+    }
+
+    /// Keeps the tighter of `value` and the value at `at` in the table of
+    /// `family` for the data edge `edge` of `input`.
+    fn tighten(
+        &mut self,
+        input: &str,
+        family: Family,
+        edge: Transition,
+        at: (usize, usize),
+        value: f64,
+    ) {
         let slews = self.max.grid.0;
         self.constraints
             .entry(input.to_owned())
             .or_default()
-            .entry(analysis)
-            .or_insert_with(|| std::array::from_fn(|_| Sampled::unfilled(slews, slews)))
+            .get_mut(family)[edge_index(edge)]
+        .get_or_insert_with(|| Sampled::unfilled(slews, slews))
+        .tighten(at, value);
     }
+}
+
+/// The constraint tables of one input: for each kind of check, the table of
+/// each data edge that is checked.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Constraints {
+    setup: [Option<Sampled>; 2],
+    hold: [Option<Sampled>; 2],
+    recovery: [Option<Sampled>; 2],
+    removal: [Option<Sampled>; 2],
+}
+
+impl Constraints {
+    /// The tables of `family`.
+    fn of(&self, family: Family) -> &[Option<Sampled>; 2] {
+        match family {
+            Family::Setup => &self.setup,
+            Family::Hold => &self.hold,
+            Family::Recovery => &self.recovery,
+            Family::Removal => &self.removal,
+        }
+    }
+
+    fn get_mut(&mut self, family: Family) -> &mut [Option<Sampled>; 2] {
+        match family {
+            Family::Setup => &mut self.setup,
+            Family::Hold => &mut self.hold,
+            Family::Recovery => &mut self.recovery,
+            Family::Removal => &mut self.removal,
+        }
+    }
+
+    /// Whether a setup or a hold table is stated.
+    fn has_data_tables(&self) -> bool {
+        self.setup.iter().any(Option::is_some) || self.hold.iter().any(Option::is_some)
+    }
+}
+
+/// The four tables of a delay arc that drives both edges, in the order a
+/// view states them.
+fn four(delay: &DelayTables) -> Vec<(&'static str, &Sampled)> {
+    vec![
+        ("cell_rise", &delay.cell_rise),
+        ("cell_fall", &delay.cell_fall),
+        ("rise_transition", &delay.rise_transition),
+        ("fall_transition", &delay.fall_transition),
+    ]
 }
 
 /// The tables of one analysis.
@@ -1944,6 +2593,8 @@ struct AnalysisTables {
     grid: (usize, usize),
     comb: BTreeMap<(String, String), CombArc>,
     clock: BTreeMap<String, DelayTables>,
+    /// The clear and preset arcs, by input, output and the edge driven.
+    reset: BTreeMap<(String, String, Transition), ResetArcTables>,
 }
 
 impl AnalysisTables {
@@ -1952,7 +2603,25 @@ impl AnalysisTables {
             grid: (grid.slews.len(), grid.loads.len()),
             comb: BTreeMap::new(),
             clock: BTreeMap::new(),
+            reset: BTreeMap::new(),
         }
+    }
+}
+
+/// The two tables of a `clear` or `preset` arc: the delay and the
+/// transition of the one edge it drives.
+#[derive(Debug, Clone, PartialEq)]
+struct ResetArcTables {
+    sense: TimingSense,
+    delay: Sampled,
+    transition: Sampled,
+}
+
+impl ResetArcTables {
+    /// States the delay and the slew of the edge at `at`.
+    fn set(&mut self, at: (usize, usize), [delay, transition]: [f64; 2]) {
+        self.delay.set(at, delay);
+        self.transition.set(at, transition);
     }
 }
 
@@ -2024,6 +2693,11 @@ impl Sampled {
 
     fn set(&mut self, (row, column): (usize, usize), value: f64) {
         self.values[row * self.columns + column] = value;
+    }
+
+    /// Keeps the larger of `value` and the value at `at`.
+    fn tighten(&mut self, at: (usize, usize), value: f64) {
+        self.set(at, value.max(self.get(at)));
     }
 
     /// The `values` attribute of the table: one quoted row per point of the

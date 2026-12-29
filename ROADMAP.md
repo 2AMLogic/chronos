@@ -75,8 +75,7 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    timed at three corners, two of them derived from the shared files by
    scaling their numbers ([`fixtures/README.md` §Corners](fixtures/README.md#corners)),
    and the merged view of `async_reset` agrees with three OpenSTA reports
-   of its corner libraries within 0.0001 ps. On-chip variation, derating,
-   common-path pessimism removal and parallel corners are not done.
+   of its corner libraries within 0.0001 ps. Parallel corners are not done.
 4. **SDC drives fixture timing, with timing exceptions.** The fixtures use
    `TimingConstraints::try_from` to analyze the clocks, I/O delays, transitions
    and loads in their committed `.sdc` files (#39, #56, #84). A vertex keeps
@@ -91,6 +90,17 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    [43 constraint cases](fixtures/README.md#timing-exceptions),
    each compared with OpenSTA 3.1.0 within 1e-4 ps
    ([`chronos-harness/tests/exceptions_sta.rs`](chronos-harness/tests/exceptions_sta.rs)).
+   A `set_disable_timing` removes instances, arcs, pins or ports from the
+   graph before it is levelized (#232), compared with OpenSTA 3.1.0 within
+   1e-4 ps in
+   [`chronos-harness/tests/disable_timing_sta.rs`](chronos-harness/tests/disable_timing_sta.rs).
+   A `set_case_analysis 0|1`, and the constants of the netlist, propagate
+   through the cells' `function` expressions and prune the arcs and checks
+   that can no longer switch, `when` conditions included (#255), compared with
+   OpenSTA 3.1.0 within 1e-4 ps in
+   [`chronos-harness/tests/case_analysis_sta.rs`](chronos-harness/tests/case_analysis_sta.rs).
+   The [SDC module documentation](chronos/src/sdc/mod.rs) lists the known
+   differences; `rise` and `fall` values are not read.
    The exception budget limits the bits of state along a path. Where paths
    reconverge, the states a vertex keeps double with every `-through`
    exception they branch on, so a vertex also keeps at most 8192 arrivals
@@ -112,8 +122,46 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    directories of `reg_to_reg`, `inv_chain` and `async_reset` agree with
    OpenSTA 3.1.0 within 1e-4 ps
    ([`chronos-harness/tests/clocks_sta.rs`](chronos-harness/tests/clocks_sta.rs)).
-   The uncertainty between two clocks, clock reconvergence pessimism and
-   variation derates are not modeled.
+   A check between clocks of two periods pairs their edges over the common
+   period of the two: setup and recovery the closest launch and capture
+   edges, hold and removal the matching pair, as OpenSTA 3.1.0 does; a data
+   arrival keeps the period of its launch clock, so paths launched by
+   clocks that share a phase but not a period never merge. Two clocks with
+   no common period within 1000 cycles of either are a
+   `StaError::NoCommonPeriod`, and a latch is timed within one period, a
+   `StaError::LatchClockPeriod` otherwise. A design of the harness's own
+   with the ratios 1:2, 2:1 and 2:3, I/O delays against virtual clocks of
+   other periods and four multicycle paths agrees with the oracle within
+   1e-4 ps
+   ([`chronos-harness/tests/multi_period_sta.rs`](chronos-harness/tests/multi_period_sta.rs)).
+   A check between two registers on a propagated clock is given the clock
+   reconvergence pessimism of its launch and capture clock paths back: the
+   lesser of the differences of the late and the early clock arrival at
+   the last common pin on the edge each path has there, a term of the path
+   after the uncertainty ([`Adjustment`](chronos/src/sta.rs)), with the
+   worst path to an endpoint chosen once it is paid
+   (`AnalysisOptions::clock_reconvergence`). Nothing is given back under an
+   ideal clock, between independent clock sources, or on a path with a
+   clock network on one side alone. Multiple waveforms at one launch pin
+   retain their own credit. Data passing an open latch starts a new setup
+   path at its D pin. Seven cases under the
+   `clocks/` directories and the branching clock of
+   [`chronos-harness/tests/clock_tree_sta.rs`](chronos-harness/tests/clock_tree_sta.rs)
+   agree with OpenSTA 3.1.0 within 1e-4 ps.
+   `set_timing_derate` scales the cell and the extracted net delays of the
+   clock and the data paths, late on the launch and data side of a setup
+   check and early on its capture side, the other way round for a hold
+   check, before the worst path is chosen, and states the factor at each
+   stage of the report; eight cases under `reg_to_reg/derates/`, three of
+   them with a companion SPEF wire, agree with OpenSTA 3.1.0 within 1e-4 ps
+   ([`chronos-harness/tests/derates_sta.rs`](chronos-harness/tests/derates_sta.rs)).
+   `set_clock_groups` suppresses the checks between clock groups and
+   `set_clock_uncertainty -from -to` states a margin for one launch and
+   capture clock; two- and three-clock cases agree with OpenSTA 3.1.0 within
+   1e-4 ps
+   ([`chronos-harness/tests/clock_groups_sta.rs`](chronos-harness/tests/clock_groups_sta.rs)).
+   Edge-specific uncertainty between clocks, the derate of the library checks
+   (`-cell_check`) and per-object derates are not modeled.
 5. **SPEF net load and wire delay in the analysis.** `chronos::spef`
    parses `*D_NET` blocks and computes Elmore tree delays (#41, #52).
    `chronos::sta::analyze_with_spef` matches the nets of a SPEF file to the
@@ -128,9 +176,9 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    `dmp_ceff_elmore` report by up to 4.2899 ps. The fixture documents the
    differences and reproducing commands
    ([`fixtures/rc_pipeline/README.md`](fixtures/rc_pipeline/README.md#comparison-with-opensta)).
-   Both wire models load a driver with the total capacitance of its net,
-   and STA takes one SPEF file per corner. By default a slew passes through
-   a wire unchanged.
+   The Elmore and two-moment wire models load a driver with the total
+   capacitance of its net, and STA takes one SPEF file per corner. By
+   default a slew passes through a wire unchanged.
 
    The SPEF module estimates each load's 50 % delay and 10–90 % slew from two
    moments (#91); its documentation gives the circuits, ngspice version and
@@ -196,6 +244,31 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    remains between it and the oracle
    ([`fixtures/rc_pipeline/README.md`](fixtures/rc_pipeline/README.md#the-effective-capacitance-model-behind-the-cells-own-ramp)).
 
+   `WireModel::EffectiveCapacitanceRampWire` times the wire behind the
+   fitted driver with the ramp model (#197). The driver is read as under
+   the fitted model, and the edge at the root of the wire is the slew that
+   model states at the driver, the transition table at its effective load,
+   as a linear edge; not the ramp of the fit, which is the ramp of the
+   source behind `Rd`. Where the fit gives a step the wire is driven the
+   same way by the slew the table states at the loads of the step, where
+   the solve falls back to the total the net is timed as under
+   `WireModel::TwoMomentRamp`, and a net without resistance is a lump
+   exactly. On `rc_pipeline` its arrivals are within 1.2058 ps of the
+   default report of OpenSTA 3.1.0 and its slews at the pins within
+   2.2025 ps, and its worst slack is 0.2824 ps from the oracle's, the
+   nearest of the six wire models and on the pessimistic side. ngspice-47
+   puts its wire delays 1.8 to 4.8 % high and the slews at the receivers
+   6.8 to 16.1 % low behind the fitted sources, since the root of a fitted
+   source is not a linear edge; on the trunk-dominated tree it is 9.6 %
+   high at the near-driver load and 19 to 20 % low in slew behind a
+   ramp-fitted driver, and 28 to 33 % low in delay and in slew behind a
+   driver that fits a step. Elmore stays the default: behind a driver that
+   fits a step the new model is a third low at every load of that tree, it
+   inherits the fitted solve's iteration and fallback, and what it adds is
+   the slews at the receivers, a refinement to select where the slew behind
+   a wire matters
+   ([`fixtures/rc_pipeline/README.md`](fixtures/rc_pipeline/README.md#the-fitted-driver-with-the-ramp-driven-wire)).
+
    `chronos::sdf` writes the delays and the checks of an analysis as an SDF 3.0
    file (#104). The analysis returns them as `TimingResult::annotations` in
    [`chronos/src/sta.rs`](chronos/src/sta.rs), which state every arc delay,
@@ -239,28 +312,40 @@ Also true on `main`:
   output loads and writes one NLDM library per analysis, with the block's
   ports, their capacitances, combinational and clock-to-output arcs and
   setup and hold constraints that carry the internal clock latency, plus a
-  JSON summary of the checks the model hides. The `chronos macro-model`
-  command writes the two views and the summary. A parent of two parallel
-  instances agrees with the flat netlist within 0.01 ps on every grid point
-  of the three fixtures it is tested on; the bounds off the grid and under
-  unequal slews are in [`fixtures/README.md`](fixtures/README.md#black-box-models).
+  JSON summary of the checks the model hides. A register with an
+  asynchronous clear or preset pin is modelled (#198): its reset port
+  states recovery and removal groups per data edge, which carry as well the
+  setup and hold of the data pins the reset reaches through the arc, and
+  a one-edge `clear` or `preset` arc to each output the reset reaches. The
+  `chronos macro-model` command writes the two views and the summary. A
+  parent of two parallel instances agrees with the flat netlist within
+  0.01 ps on every grid point of the four fixtures it is tested on, and of
+  designs of the harness's own whose reset reaches an output through the
+  arc; the bounds off the grid and under unequal slews are in
+  [`fixtures/README.md`](fixtures/README.md#black-box-models).
   The binary and the JSON are narrow to this feature: open question 3 stands.
 - The licence gate (cargo-deny, copyleft-notice scan, spec-route path check)
   runs in CI (#1, #11). No specification has been written under the spec
   route: [`docs/specs/`](docs/specs/README.md) holds only its README.
-- CI does not install OpenSTA or ngspice. The live-oracle test and the
-  ngspice tests of step responses, ramp-driven wires and cell characterization
-  skip there. CI runs the characterizer's arc discovery and stand-in simulator
-  tests and compares timing against the captured reports
+- CI builds ngspice-47 from its release tarball, checked by its hash and
+  cached per runner architecture (#200), and requires it, so the ngspice
+  tests of step responses, ramp-driven wires and cell characterization run
+  there and the log shows what each measured. CI does not install OpenSTA,
+  so the live-oracle test still skips there. CI runs the characterizer's
+  arc discovery and stand-in simulator tests and compares timing against the
+  captured reports
   ([`chronos-harness/tests/data/opensta/`](chronos-harness/tests/data/opensta/README.md)).
 - No speed claim has been made. The accuracy comparisons above cover
   `rc_pipeline` against OpenSTA (#90), two-moment delay and slew against
   ngspice step responses (#91), and the two-moment wire model on
   `rc_pipeline` against OpenSTA and against ngspice driven by the driver's
   ramp (#103), the ramp wire model against both and on a trunk-dominated
-  tree (#114), and the effective-capacitance model against both captured
-  calculators of `rc_pipeline` (#161), and its fitted source against the
-  same reports and against ngspice at the root of each tree (#171). The
+  tree (#114), the effective-capacitance model against both captured
+  calculators of `rc_pipeline` (#161), its fitted source against the same
+  reports and against ngspice at the root of each tree (#171), and the
+  fitted source with the ramp-driven wire against both reports, against
+  ngspice at every receiver behind the fitted sources, and on the
+  trunk-dominated tree behind two fitted drivers (#197). The
   [characterizer comparisons](chronos-char/README.md#reproduce-the-comparisons)
   cover the circuits and corner recorded there (#116)
   ([`CLAUDE.md`](CLAUDE.md), "No unmeasured performance claims").
@@ -269,43 +354,58 @@ Also true on `main`:
 
 The four timing exceptions of plan step 4 are implemented, and so is the
 effective capacitance of plan step 5 (#161), with the cell's own transition
-in its driver (#171). The default wire model has been weighed against it
-and stays Elmore. The `clear` and `preset` arcs of plan step 3 are timed
-(#172) and characterized for a flip-flop with one asynchronous pin (#188);
-what remains there is to let the black-box model extract a register that
-has one.
+in its driver (#171) and the ramp-driven wire behind it (#197). The default
+wire model has been weighed against each and stays Elmore. The engine times
+`clear` and `preset` arcs on flip-flops (#172) and extracts them in a block's
+black-box model (#198). The characterizer measures those arcs for flip-flops
+with one asynchronous pin (#188), flip-flops with both a clear and a preset,
+and latches with a clear, a preset, or both (#199), and writes the leakage
+and internal power of combinational cells (#174), flip-flops (#182) and
+latches (#217), with the data, clear and preset edges of flip-flops (#233)
+and latches (#256), and a latch's enable edges under a clear or preset,
+that change no output.
 
 ## Next
 
-The rest of plan step 5, each with a differential comparison:
-
-- Time the wire behind the fitted driver with the ramp model. Each is the
-  nearest to the default calculator of OpenSTA in its place on `rc_pipeline`:
-  the fitted source at the driver, the ramp-driven wire at the receivers
-  (#114), where the effective-capacitance model keeps Elmore's wires and
-  slews. A model with both, and the default weighed once more against it
-  (#161, #171), is the refinement to make.
+With the wire behind the fitted driver timed (#197), nothing remains of
+plan step 5 as the README states it. The next work is the first item of
+[Later](#later), each with a differential comparison:
 
 ## Later
 
-- **Extend the cell characterizer** (plan step 6) beyond combinational
-  cells, flip-flops and latches to the leakage and internal power of
-  latches, which depend on the stored state (combinational cells have
-  theirs, #174, and flip-flops theirs, #182), to latches with clear or
-  preset and to registers with both a clear and a preset, whose arcs to the
-  outputs a flip-flop with one of them has (#188)
+- **Extend the cell characterizer** (plan step 6) to the energy it leaves
+  out: the output edges a clear or preset causes on a latch, or on a flip-flop
+  with the clock at its active level, the other pin held or on the release of
+  one of two asserted pins, and the clock edges of a flip-flop while one is
+  asserted (combinational cells, flip-flops and
+  latches have their leakage and the energy of the edges that change their
+  outputs, #174, #182, #217; flip-flops and latches that of the input edges
+  that change none, #233, #256; flip-flops that of the output edges of an
+  assertion with the clock at rest, #263)
   ([`README.md` §Why build this](README.md#why-build-this), item 2).
-- **Structured JSON timing diagnostics from the engine**: slack histograms
-  and critical-path breakdowns (README §Why build this, item 3). The
+- **Structured JSON timing diagnostics from the engine** (README §Why build
+  this, item 3). Slack histograms and critical-path breakdowns are there
+  (#250, [`docs/timing-diagnostics.md`](docs/timing-diagnostics.md)). The
   per-net guidance a timing-driven flow needs is there (#148):
   `chronos::pnr_guidance` states the least slack over the paths through
   every pin, the load and slew headroom of every net, the pins that break a
   drive limit and the cells that can stand in for one another, with its
   JSON schema in `chronos-harness` and every net compared with the oracle.
-  Today both JSON schemas live in the harness crate.
+  Today these JSON schemas live in the harness crate.
 - **Open-PDK regression libraries** fetched by pinned reference, which
   [`CONTRIBUTING.md`](CONTRIBUTING.md) permits; today the tree holds one
-  one-cell IHP sg13g2 excerpt.
+  one-cell IHP sg13g2 excerpt. The first step is taken as an opt-in probe
+  outside CI (#216): `scripts/sky130-probe.sh` fetches the full
+  `sky130_fd_sc_hd__tt_025C_1v80.lib` by pinned reference and SHA-256, and
+  times a 1102-cell block of the repository's own with `chronos::sta` and
+  with OpenSTA 3.1.0 as separate engines
+  ([`chronos-harness/probes/sky130/README.md`](chronos-harness/probes/sky130/README.md)).
+  `chronos::sta` stops at the Liberty model, on `normalized_voltage`, four
+  `timing_type` values and the scalar template the format defines (#218),
+  and the Verilog reader stops on the constant pin connection and the
+  `assign` statements of the netlist (#219);
+  OpenSTA times the 888 endpoints. Comparing the two engines' slacks waits
+  on those; #220 takes the differences.
 
 ## Blocked and waiting
 

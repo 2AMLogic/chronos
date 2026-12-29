@@ -170,11 +170,49 @@ with OpenSTA 3.1.0 in the same way as the exception cases, by
 | `inv_chain/clocks/latency_uncertainty.sdc` | a virtual clock with 6 ps early and 9 ps late of source latency, 3 ps of network latency, and both uncertainties, which the input and the output delay pay |
 | `async_reset/clocks/uncertainty.sdc` | a propagated clock with 4 ps of source latency and both uncertainties, which the recovery and the removal check pay like setup and hold |
 | `async_reset/clocks/port_uncertainty.sdc` | the same stated on the clock's port: the checks pay it and the output delay of `dout` does not |
+| `reg_to_reg/clocks/source_latency_early_late.sdc` | a source latency of 8 ps early and 12 ps late on the rising edge, which the check from `ff1` to `ff2` is given back as clock reconvergence pessimism, and the input and the output path are not |
+| `async_reset/clocks/source_latency_early_late.sdc` | 4 ps early and 7 ps late, where the reset paths and the output path alone are reported and nothing is given back |
 
 The source latency of `reg_to_reg/clocks/latency_uncertainty.sdc` is the
-same early and late because OpenSTA 3.1.0 gives the difference of an early
-and a late source latency back at a check between two registers, as clock
-reconvergence pessimism, which `chronos::sta` does not model.
+same early and late. The `source_latency_early_late` cases state one that
+differs: OpenSTA 3.1.0 gives the difference back at a check between two
+registers as clock reconvergence pessimism, as `chronos::sta` does by
+default (`AnalysisOptions::clock_reconvergence`).
+
+## Generated clocks
+
+`create_generated_clock` is compared with OpenSTA 3.1.0 on a design kept with
+its reports under
+`chronos-harness/tests/data/opensta/generated_clocks/`, by
+`chronos-harness/tests/generated_clocks_sta.rs` within 0.0001 ps.
+
+## Timing derates
+
+`reg_to_reg/derates/` holds the cases of `set_timing_derate`, each the
+fixture's own constraints and the derate commands, compared with OpenSTA
+3.1.0 by `chronos-harness/tests/derates_sta.rs` within 0.0001 ps:
+
+| Case | States |
+|---|---|
+| `late_cell.sdc` | every cell delay of the late analysis at 1.1: the launch clock and the data of the setup check, and the capture clock of the hold check |
+| `early_cell.sdc` | every cell delay of the early analysis at 0.9: the capture clock of the setup check, and the launch clock and the data of the hold check |
+| `clock_cell.sdc` | the cell delays of the clock network alone at 1.1, late |
+| `data_cell.sdc` | the cell delays of the data paths alone at 1.1, late |
+| `repeated.sdc` | five commands, each setting what it names and leaving the rest |
+| `wire.sdc` | the parasitics of `n1` from `wire.spef` and no derate |
+| `wire_net.sdc` | the same wire with its delay at 1.2 late and 0.8 early, and no cell delay scaled |
+| `wire_cell.sdc` | the control: the same wire at its nominal delay under a late cell derate |
+
+`wire.spef` extracts `n1` alone: a 10 fF wire capacitance at `ubuf/A`
+behind a resistance of 0.25 ohm, so `u1` drives 12.0 fF and the wire delays
+`ubuf/A` by 0.003 ps. OpenSTA 3.1.0 times a driver into the whole
+capacitance of its net only while the resistance of the wire is a fraction
+of an ohm, and above it with an effective capacitance that the analysis
+does not apply by default
+([`rc_pipeline/README.md`](rc_pipeline/README.md#comparison-with-opensta));
+the wire stays below, so the two agree nominally within the tolerance and
+the comparison shows the derate of the wire alone. The three `wire` cases
+leave out the `set_load` of `n1`, which the SPEF file replaces.
 
 ## Units
 
@@ -247,7 +285,7 @@ slew as the library states it, and converts between these thresholds and the
 
 ## `golden.json`
 
-One JSON timing report in the schema of `chronos-harness/src/report.rs`: the
+One JSON timing report in the schema of `chronos/src/cli/report.rs`: the
 clocks, every endpoint's worst early and late path with its pins, arrival,
 slew, arc delay and required time, and the worst and total negative slack.
 
@@ -293,7 +331,7 @@ are in
 
 The JSON timing guidance that `chronos::pnr_guidance` makes of the analysis
 of the fixture, in the schema of
-[`../chronos-harness/src/guidance.rs`](../chronos-harness/src/guidance.rs):
+[`../chronos/src/cli/guidance.rs`](../chronos/src/cli/guidance.rs):
 for every net bit its load against the drive limit of its driver, the slew
 at its loads against their limits, the least setup and hold slack over the
 timed paths through it and its criticality, and for the design the worst and
@@ -318,28 +356,38 @@ library's sole buffer is included as a repeater candidate.
 
 ## Black-box models
 
-`comb_mux_adder`, `reg_to_reg` and `rc_pipeline` are also modeled as black
-boxes by [`chronos::timing_model`](../chronos/src/timing_model.rs): one
-Liberty cell per analysis, extracted by timing the block itself.
+`comb_mux_adder`, `reg_to_reg`, `rc_pipeline` and `async_reset` are also
+modeled as black boxes by
+[`chronos::timing_model`](../chronos/src/timing_model.rs): one Liberty cell
+per analysis, extracted by timing the block itself.
 `chronos-harness/tests/macro_model.rs` compares a parent of two parallel
 instances of a model, driven from parent ports, with the flat equivalent,
 where the child's loads and SPEF are mapped to the same terminals. These are
 fixture-specific comparisons; their bounds hold for these tables, which are
 linear in slew and load, and are not claims about other blocks.
 
+The Liberty tables contain nominal delays. For a combinational block, apply
+the design-wide derates in the parent. If the block has extracted wires,
+use the same factor for cell and net delays within each clock/data and
+early/late category. Extraction returns `ModelError::TimingDerate` for
+split factors on extracted wires or non-unit factors on a sequential block.
+
 | Fixture | Slews (ps) | Loads (fF) | On the grid | Off the grid | Unequal slews |
 |---|---|---|---|---|---|
 | `comb_mux_adder` | 10, 15, 20, 25, 30, 40 | 2, 4, 6, 8, 10, 12 | 576 comparisons, at most 0.01 ps | 22 ps and 7 fF: at most 0.2 ps, measured 0.0000 ps | `ci` at 25 ps, the rest at 20 ps, `sum` at 8 fF and `cout` at 6 fF: at most 1 ps, measured 0.012 ps under `Min` and 0.550 ps under `Max` |
 | `reg_to_reg` | 10, 20, 30, 40 | 5, 10, 15, 20 | 512 comparisons, at most 0.01 ps | 25 ps and 12 fF: at most 0.2 ps, measured 0.0000 ps | |
 | `rc_pipeline` | 10, 20, 30, 40 | 1, 2, 3, 4, 5, 10 | 2304 comparisons, at most 0.01 ps | 25 ps and `tap` at 2.5 fF: at most 0.2 ps, measured 0.0000 ps | |
+| `async_reset` | 10, 20, 30, 40 | 5, 10, 15, 20 | 768 comparisons, at most 0.01 ps, measured 0.0000 ps | | |
 
 - **On the grid.** Every data input of an instance has one slew, on both
   edges, a point of the slew axis; the clock and the data axes are swept
-  independently for setup and hold; each output is swept over the load axis
-  while the others hold their reference loads, the pin loads of the fixture's
-  SDC file. The comparison covers output arrivals, slews and slacks under
-  both analyses, and the worst setup and hold slack at the parent's data pins
-  against the flat checks at the register pins the paths start from.
+  independently for setup and hold, and for recovery and removal; each
+  output is swept over the load axis while the others hold their reference
+  loads, the pin loads of the fixture's SDC file. The comparison covers
+  output arrivals, slews and slacks under both analyses, and the worst
+  setup and hold slack at the parent's data pins, and the worst late and
+  early slack at its reset pins, against the flat checks at the register
+  pins the paths start from.
 - **Off the grid** is an in-range point between two grid points of each axis.
   The error is zero on these fixtures because their tables are bilinear, so
   the extracted tables are linear within each grid cell.
@@ -348,6 +396,37 @@ linear in slew and load, and are not claims about other blocks.
   carry the change the other inputs see.
 - **Views.** Timing the parent's `Min` paths with the `_max` view fails 72 of
   72 cases of `comb_mux_adder` by more than 0.01 ps.
+- **The reset port of `async_reset`.** `rn` drives `ff1/RN` for its recovery
+  and removal checks and, on its falling edge alone, `ff2/D` through the
+  clear arc. The view states no setup or hold group on `rn`: its late and
+  early checks are a `recovery_rising` group and a `removal_rising` group,
+  each table for the edge it is on. At 20 ps at both ports the recovery
+  table is 13.0125 + 22.4 − 22.7 = 12.7125 ps for the rising edge and
+  9.05 + 45.6 − 22.7 = 31.95 ps for the falling one, and the removal table
+  6.4125 + 22.4 − 22.7 = 6.7125 ps for the falling edge alone, as
+  [`async_reset/README.md`](async_reset/README.md) derives. The worst slack
+  at `rn` is the setup's, so the tables are read on their own. A design of
+  the harness's own with a set pin whose assertion reaches the data pin of a
+  second flip-flop through a `preset` arc, `preset_data`, is checked the
+  same way: its tables are read on their own, and a parent of two instances
+  agrees with the flat netlist on 768 comparisons within 0.01 ps, measured
+  0.0000 ps, the clock and the set swept independently.
+- **A reset reaching an output.** Four designs of the harness's own in
+  `chronos-harness/tests/macro_model.rs`: a flip-flop whose `Q` is the
+  output `dout` and whose reset pin comes from a port through a buffer, with
+  an active-low clear (`DFFRN`), an active-low preset, an active-high clear,
+  and a clear and a preset pin from two ports; the cells the shared library
+  lacks are written in the test to the formulas above. The view states one
+  `clear` or `preset` group from the reset port to `dout` with the tables of
+  the edge the arc drives alone, and the recovery and removal groups of the
+  port on the edges that release and assert the pin. At 10, 20, 30 and
+  40 ps on the clock and the resets alike and 5, 10, 15 and 20 fF: 192
+  comparisons each, 256 for both pins, at most 0.01 ps, measured 0.0000 ps.
+  With the clock and the resets at unequal slews, 10 and 40 ps one way and
+  the other at 20 fF, the arrivals and the slacks stay exact and the
+  transition of the driven edge errs by at most 0.1 ps, measured 0.05 ps:
+  each arc's transition table carries the other arc's contribution at the
+  slew they were sampled at together.
 - **`rc_pipeline`'s `tap`.** The summary is taken at a swept `tap` load from
   1 to 5 fF and its `ff2/D` setup and hold slacks agree with flat STA within
   0.01 ps at each. At 1 fF the internal `ff2/D` setup check fails by
@@ -363,7 +442,10 @@ cargo run -q -p chronos --bin chronos -- macro-model --liberty fixtures/chronos_
 
 The same test has OpenSTA read the `_max` view of `comb_mux_adder` and time
 the parent with it, against `chronos::sta` on the same view within 0.001 ps,
-and skips with a message when the oracle is absent.
+and skips with a message when the oracle is absent. Another has it read both
+views of `async_reset` and of the four reset designs, the latter with their
+clear and preset arcs enabled (`set sta_preset_clear_arcs_enabled 1`), the
+same way, and skips alike.
 
 ## The oracle
 
@@ -378,8 +460,12 @@ prints the JSON report parsed from the oracle's text, which is how the
 `golden.json` files of the fixtures without parasitics were produced and how
 to reproduce them. An `.sdc` file under a fixture's `exceptions/` directory
 in place of the fixture name runs one exception case, and one under its
-`clocks/` directory a clock latency and uncertainty case. `chronos_report` takes `--wire-model two-moment` for the
-report of `chronos::sta` under its other wire model. A fixture with a SPEF file is run with it, and
+`clocks/` directory a clock latency and uncertainty case. `chronos_report` takes `--wire-model <model>`
+(`two-moment`, `two-moment-ramp`, `effective-capacitance`,
+`effective-capacitance-ramp` or `effective-capacitance-ramp-wire`) for the
+report of `chronos::sta` under another wire model, and
+`--no-clock-reconvergence` for the report without the clock reconvergence
+pessimism given back to the checks between registers. A fixture with a SPEF file is run with it, and
 `--delay-calculator <name>` sets the oracle's delay calculator. The harness
 tests do the same comparison automatically whenever `OPENSTA_BIN` is set or
 `sta` is on `PATH`, and skip with a message otherwise. The committed reports

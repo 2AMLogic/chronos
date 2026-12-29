@@ -25,7 +25,9 @@
 pub mod compare;
 pub mod corners;
 pub mod design;
+pub mod diagnostics;
 pub mod fixtures;
-pub mod guidance;
 pub mod opensta;
-pub mod report;
+
+// The two formats are defined beside the `chronos` command that writes them.
+pub use chronos::cli::{guidance, report};

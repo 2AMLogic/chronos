@@ -11,7 +11,9 @@
 //! other as it was, and a delay of zero is a value, not the absence of one.
 //! A clock latency is kept apart by analysis and by the edge of the clock's
 //! source in the same way ([`Latency`]), and an uncertainty by the check
-//! that pays it.
+//! that pays it. A timing derate is a factor for each analysis, for the
+//! clock and the data paths and for the cell and the net delays
+//! ([`TimingDerate`]); one that no command sets is 1.0, not unset.
 //!
 //! The methods that change the constraints are the ones the reader uses, so
 //! constraints built in Rust without a file follow the same rules. Each
@@ -20,6 +22,9 @@
 //!
 //! Nothing here panics on input.
 
+use std::collections::BTreeMap;
+
+use crate::graph::{DisabledTiming, Role};
 use crate::liberty::Direction;
 use crate::netlist::{NetId, Netlist, Terminal};
 
@@ -43,12 +48,46 @@ pub struct Clock {
     pub propagated: bool,
     /// What `set_clock_latency` states for the clock.
     pub latency: ClockLatency,
+    /// What `set_clock_transition` states: the transition of the clock while
+    /// it is ideal, in picoseconds.
+    pub transition: Latency,
     /// `set_clock_uncertainty` on the clock itself: the setup uncertainty in
     /// `max` and the hold uncertainty in `min`. The checks it captures pay
     /// it unless their capture source port has an override
     /// ([`Constraints::set_port_clock_uncertainty`]). I/O references always
     /// use the clock's margins.
     pub uncertainty: MinMax<f64>,
+    /// How `create_generated_clock` derives the clock from another one, or
+    /// `None` for a clock of `create_clock`. A generated clock has no
+    /// [`Clock::sources`], and its [`Clock::period`] and [`Clock::waveform`]
+    /// are zero here: they come from its master, which is found in the
+    /// netlist when the constraints are converted for
+    /// [`chronos::sta`](crate::sta).
+    pub generated: Option<GeneratedClock>,
+}
+
+/// What `create_generated_clock` states of a clock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedClock {
+    /// The port or pin the clock is defined on.
+    pub target: Terminal,
+    /// `-source`: a port or pin that the master clock reaches.
+    pub source: Terminal,
+    /// `-master_clock`: which clock at `-source` is the master.
+    pub master: Option<String>,
+    /// `-divide_by` or `-multiply_by`.
+    pub ratio: ClockRatio,
+    /// `-invert`.
+    pub invert: bool,
+}
+
+/// How the frequency of a generated clock relates to that of its master.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClockRatio {
+    /// `-divide_by`.
+    Divide(u32),
+    /// `-multiply_by`.
+    Multiply(u32),
 }
 
 impl Clock {
@@ -62,7 +101,9 @@ impl Clock {
             sources: Vec::new(),
             propagated: false,
             latency: ClockLatency::default(),
+            transition: Latency::default(),
             uncertainty: MinMax::default(),
+            generated: None,
         }
     }
 }
@@ -105,6 +146,150 @@ pub struct ClockLatency {
     /// clock pays in place of the delay of its network, and a propagated
     /// clock does not: its timed network takes the place of it.
     pub network: Latency,
+}
+
+/// What `set_timing_derate` states for the design: a factor for the early
+/// and for the late analysis, for the delays of the clock paths and for
+/// those of the data paths. A factor is dimensionless, and every one is
+/// 1.0 until a command sets it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimingDerate {
+    /// The factors of the early analysis, which `-early` states.
+    pub early: PathDerate,
+    /// The factors of the late analysis, which `-late` states.
+    pub late: PathDerate,
+}
+
+impl Default for TimingDerate {
+    /// No factor set: 1.0 everywhere.
+    fn default() -> Self {
+        Self {
+            early: PathDerate::default(),
+            late: PathDerate::default(),
+        }
+    }
+}
+
+impl TimingDerate {
+    /// Sets the factors on the analyses `bound` names, or on both where it
+    /// is `None`: on the paths `clock` and `data` name, and on the delays
+    /// `cell` and `net` name. Where neither path is named, both are; where
+    /// neither kind of delay is named, both are. A later setting replaces
+    /// what an earlier one set there and leaves the rest.
+    pub fn set(
+        &mut self,
+        bound: Option<Bound>,
+        clock: bool,
+        data: bool,
+        cell: bool,
+        net: bool,
+        factor: f64,
+    ) {
+        let (clock, data) = if clock || data {
+            (clock, data)
+        } else {
+            (true, true)
+        };
+        let (cell, net) = if cell || net {
+            (cell, net)
+        } else {
+            (true, true)
+        };
+        for analysis in [Bound::Min, Bound::Max]
+            .into_iter()
+            .filter(|analysis| bound.is_none_or(|bound| bound == *analysis))
+        {
+            let paths = match analysis {
+                Bound::Min => &mut self.early,
+                Bound::Max => &mut self.late,
+            };
+            for (named, path) in [(clock, &mut paths.clock), (data, &mut paths.data)] {
+                if named {
+                    if cell {
+                        path.cell = factor;
+                    }
+                    if net {
+                        path.net = factor;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The factors of one analysis: for the delays of the clock network and
+/// for those of the data paths.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PathDerate {
+    /// `-clock`: the cell and the net delays of the clock network, from a
+    /// clock's source port to the clock pins of the registers.
+    pub clock: DelayDerate,
+    /// `-data`: the cell and the net delays of the data paths, the
+    /// clock-to-output arcs of the registers included.
+    pub data: DelayDerate,
+}
+
+impl Default for PathDerate {
+    /// No factor set: 1.0 everywhere.
+    fn default() -> Self {
+        Self {
+            clock: DelayDerate::default(),
+            data: DelayDerate::default(),
+        }
+    }
+}
+
+/// The factors for the cell delays and for the net delays of the paths a
+/// derate names.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DelayDerate {
+    /// `-cell_delay`: the delay arcs of the cells.
+    pub cell: f64,
+    /// `-net_delay`: the wires of the nets with extracted parasitics.
+    pub net: f64,
+}
+
+impl Default for DelayDerate {
+    /// No factor set: 1.0 for each.
+    fn default() -> Self {
+        Self {
+            cell: 1.0,
+            net: 1.0,
+        }
+    }
+}
+
+/// What one `set_clock_groups` command states: groups of clocks that have no
+/// timing relation. The `-asynchronous`, `-physically_exclusive` and
+/// `-logically_exclusive` forms time alike, so which one was written is not
+/// kept.
+///
+/// No check is made between two clocks of different groups, in either
+/// direction. A command of a single group cuts its clocks off from every
+/// clock outside it. Checks within a group are made, and with two or more
+/// groups so are those of a clock in none of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClockGroups {
+    /// What `-name` states.
+    pub name: Option<String>,
+    /// The clocks of each `-group`, by name.
+    pub groups: Vec<Vec<String>>,
+}
+
+impl ClockGroups {
+    /// Whether the command cuts the checks between the clocks `a` and `b`.
+    pub fn separates(&self, a: &str, b: &str) -> bool {
+        let group = |name: &str| {
+            self.groups
+                .iter()
+                .position(|group| group.iter().any(|clock| clock == name))
+        };
+        match (group(a), group(b)) {
+            (Some(a), Some(b)) => a != b,
+            (Some(_), None) | (None, Some(_)) => self.groups.len() == 1,
+            (None, None) => false,
+        }
+    }
 }
 
 /// An input or an output delay: a time relative to a clock edge. An input
@@ -355,8 +540,8 @@ pub enum Exception {
 /// use chronos::liberty::{parse as parse_library, Library};
 /// use chronos::netlist::{link, parse, NetId};
 /// use chronos::sdc::{
-///     Bound, Checks, Clock, Constraints, Delay, Exception, LoadKind, Loads, MulticyclePath,
-///     Path, PathObjects, SdcErrorKind, Selector,
+///     Bound, Checks, Clock, Constraints, Delay, DelayDerate, Exception, LoadKind, Loads,
+///     MulticyclePath, Path, PathObjects, PathDerate, SdcErrorKind, Selector, TimingDerate,
 /// };
 ///
 /// let library_src = r#"
@@ -379,6 +564,22 @@ pub enum Exception {
 /// let delay = Delay { value: 50.0, clock: Some("clk".to_owned()) };
 /// sdc.set_input_delay(NetId(0), Some(Bound::Max), delay)?;
 /// sdc.set_load(NetId(2), LoadKind::Wire, 4.0)?;
+/// // A derate is a factor of the late clock cells alone; the rest stays 1.0.
+/// sdc.set_timing_derate(Some(Bound::Max), true, false, true, false, 1.1)?;
+/// assert_eq!(
+///     sdc.derate,
+///     TimingDerate {
+///         early: PathDerate::default(),
+///         late: PathDerate {
+///             clock: DelayDerate { cell: 1.1, net: 1.0 },
+///             data: DelayDerate::default(),
+///         },
+///     }
+/// );
+/// assert_eq!(
+///     sdc.set_timing_derate(None, false, false, false, false, 0.0),
+///     Err(SdcErrorKind::InvalidDerate { text: "0".to_owned() })
+/// );
 /// // An exception names its path by the objects a query resolves to, and is
 /// // kept in the order it was added.
 /// let from = Selector {
@@ -424,11 +625,27 @@ pub struct Constraints<'n> {
     /// The constraints of each net bit, by [`NetId`]; `None` for a net bit
     /// that is not a port.
     ports: Vec<Option<PortConstraints>>,
-    /// The loads of each net bit, by [`NetId`].
+    /// Pin loads by net bit and wire loads by the first bit of each wire.
     net_loads: Vec<Loads>,
+    /// What `set_clock_groups` states, one entry per command still in force,
+    /// in the order the commands were read.
+    pub clock_groups: Vec<ClockGroups>,
+    /// What `set_clock_uncertainty -from -to` states, by the launch and the
+    /// capture clock: the setup uncertainty in `max` and the hold
+    /// uncertainty in `min`, each `None` where no command stated it.
+    pub interclock_uncertainty: BTreeMap<(String, String), MinMax<f64>>,
     /// The timing exceptions, in the order their commands were read. Which
     /// of them applies where they overlap is not decided here.
     pub exceptions: Vec<Exception>,
+    /// What `set_timing_derate` states for the design: 1.0 everywhere until
+    /// a command sets a factor.
+    pub derate: TimingDerate,
+    /// What `set_disable_timing` leaves out of the timing graph, each entry
+    /// once, in the order it was first named.
+    pub disabled: Vec<DisabledTiming>,
+    /// What `set_case_analysis` fixes: each port bit or pin once, with the
+    /// value of the last command that names it.
+    pub case_values: Vec<(Terminal, bool)>,
 }
 
 impl<'n> Constraints<'n> {
@@ -444,7 +661,12 @@ impl<'n> Constraints<'n> {
             clocks: Vec::new(),
             ports,
             net_loads: vec![Loads::default(); netlist.nets.len()],
+            clock_groups: Vec::new(),
+            interclock_uncertainty: BTreeMap::new(),
             exceptions: Vec::new(),
+            derate: TimingDerate::default(),
+            disabled: Vec::new(),
+            case_values: Vec::new(),
         }
     }
 
@@ -464,10 +686,14 @@ impl<'n> Constraints<'n> {
         self.ports.get(net.0)?.as_ref()
     }
 
-    /// The loads set on net bit `net`, or `None` when the netlist has no such
-    /// net bit.
+    /// The pin load of net bit `net` and the wire load shared by its aliases,
+    /// or `None` when the netlist has no such net bit.
     pub fn loads(&self, net: NetId) -> Option<Loads> {
-        self.net_loads.get(net.0).copied()
+        let head = self.netlist.wire_head(net)?;
+        Some(Loads {
+            wire: self.net_loads[head.0].wire,
+            pin: self.net_loads[net.0].pin,
+        })
     }
 
     /// Defines `clock`.
@@ -480,7 +706,7 @@ impl<'n> Constraints<'n> {
     /// already, and [`SdcErrorKind::NotAPort`] for a source that is not a port
     /// of the netlist.
     pub fn create_clock(&mut self, clock: Clock) -> Result<(), SdcErrorKind> {
-        if !clock.period.is_finite() || clock.period <= 0.0 {
+        if clock.generated.is_none() && (!clock.period.is_finite() || clock.period <= 0.0) {
             return Err(SdcErrorKind::InvalidPeriod {
                 text: clock.period.to_string(),
             });
@@ -572,6 +798,32 @@ impl<'n> Constraints<'n> {
         Ok(())
     }
 
+    /// Sets the ideal transition of the clock called `name`, on the analyses
+    /// `bound` names and the edges `edge` names, or on all of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::UnknownClock`] when no clock has the name and
+    /// [`SdcErrorKind::NotANumber`] for a transition that is not finite.
+    pub fn set_clock_transition(
+        &mut self,
+        name: &str,
+        bound: Option<Bound>,
+        edge: Option<Edge>,
+        value: f64,
+    ) -> Result<(), SdcErrorKind> {
+        let value = finite(value)?;
+        let clock = self
+            .clocks
+            .iter_mut()
+            .find(|clock| clock.name == name)
+            .ok_or_else(|| SdcErrorKind::UnknownClock {
+                name: name.to_owned(),
+            })?;
+        clock.transition.set(bound, edge, value);
+        Ok(())
+    }
+
     /// Sets the uncertainty of the clock called `name` on the checks `bound`
     /// names, or on both: `max` is the setup uncertainty and `min` the hold
     /// uncertainty. A later command replaces what an earlier one set there.
@@ -595,6 +847,64 @@ impl<'n> Constraints<'n> {
                 name: name.to_owned(),
             })?;
         clock.uncertainty.set(bound, value);
+        Ok(())
+    }
+
+    /// Sets the uncertainty of the paths the clock `from` launches and the
+    /// clock `to` captures, on the checks `bound` names, or on both, as
+    /// [`set_clock_uncertainty`](Self::set_clock_uncertainty) does for one
+    /// clock. A later command replaces what an earlier one set there.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::UnknownClock`] when no clock has either name
+    /// and [`SdcErrorKind::NotANumber`] for an uncertainty that is not
+    /// finite.
+    pub fn set_interclock_uncertainty(
+        &mut self,
+        from: &str,
+        to: &str,
+        bound: Option<Bound>,
+        value: f64,
+    ) -> Result<(), SdcErrorKind> {
+        let value = finite(value)?;
+        for name in [from, to] {
+            self.check_clock(Some(name))?;
+        }
+        self.interclock_uncertainty
+            .entry((from.to_owned(), to.to_owned()))
+            .or_default()
+            .set(bound, value);
+        Ok(())
+    }
+
+    /// Adds what a `set_clock_groups` command states. One with the name of an
+    /// earlier command takes its place. A clock a group names twice is kept
+    /// once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::UnknownClock`] for a name no clock has and
+    /// [`SdcErrorKind::ClockInTwoGroups`] for a clock in two of the groups.
+    pub fn set_clock_groups(&mut self, mut groups: ClockGroups) -> Result<(), SdcErrorKind> {
+        let mut seen = BTreeMap::new();
+        for (at, group) in groups.groups.iter_mut().enumerate() {
+            let mut kept: Vec<String> = Vec::new();
+            for name in group.drain(..) {
+                self.check_clock(Some(&name))?;
+                match seen.insert(name.clone(), at) {
+                    None => kept.push(name),
+                    Some(other) if other == at => {}
+                    Some(_) => return Err(SdcErrorKind::ClockInTwoGroups { name }),
+                }
+            }
+            *group = kept;
+        }
+        if groups.name.is_some() {
+            self.clock_groups
+                .retain(|earlier| earlier.name != groups.name);
+        }
+        self.clock_groups.push(groups);
         Ok(())
     }
 
@@ -634,6 +944,34 @@ impl<'n> Constraints<'n> {
             .and_then(Option::as_mut)
             .ok_or(SdcErrorKind::NotAPort { name })?;
         constraints.clock_uncertainty.set(bound, value);
+        Ok(())
+    }
+
+    /// Sets what `set_timing_derate` states for the design: the factor
+    /// `factor` on the analyses `bound` names, or on both, for the paths
+    /// `clock` and `data` name and the delays `cell` and `net` name, as
+    /// [`TimingDerate::set`] places it. A later command replaces what an
+    /// earlier one set there and leaves the rest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::InvalidDerate`] for a factor that is not
+    /// finite or not positive.
+    pub fn set_timing_derate(
+        &mut self,
+        bound: Option<Bound>,
+        clock: bool,
+        data: bool,
+        cell: bool,
+        net: bool,
+        factor: f64,
+    ) -> Result<(), SdcErrorKind> {
+        if !factor.is_finite() || factor <= 0.0 {
+            return Err(SdcErrorKind::InvalidDerate {
+                text: factor.to_string(),
+            });
+        }
+        self.derate.set(bound, clock, data, cell, net, factor);
         Ok(())
     }
 
@@ -711,7 +1049,8 @@ impl<'n> Constraints<'n> {
     }
 
     /// Sets the `kind` load of net bit `net` to `cap` femtofarads, leaving a
-    /// load of the other kind as it was.
+    /// load of the other kind as it was. A wire load replaces any wire load
+    /// set on the same wire, under any alias. Pin loads belong to each bit.
     ///
     /// # Errors
     ///
@@ -720,15 +1059,15 @@ impl<'n> Constraints<'n> {
     /// finite.
     pub fn set_load(&mut self, net: NetId, kind: LoadKind, cap: f64) -> Result<(), SdcErrorKind> {
         let cap = finite(cap)?;
-        let loads = self
-            .net_loads
-            .get_mut(net.0)
+        let head = self
+            .netlist
+            .wire_head(net)
             .ok_or_else(|| SdcErrorKind::UnknownNet {
                 name: format!("net bit #{}", net.0),
             })?;
         match kind {
-            LoadKind::Wire => loads.wire = Some(cap),
-            LoadKind::Pin => loads.pin = Some(cap),
+            LoadKind::Wire => self.net_loads[head.0].wire = Some(cap),
+            LoadKind::Pin => self.net_loads[net.0].pin = Some(cap),
         }
         Ok(())
     }
@@ -745,6 +1084,77 @@ impl<'n> Constraints<'n> {
     pub fn set_false_path(&mut self, exception: FalsePath) -> Result<(), SdcErrorKind> {
         self.check_path(&exception.path)?;
         self.exceptions.push(Exception::FalsePath(exception));
+        Ok(())
+    }
+
+    /// Fixes a port bit or an instance pin to a logic value, as
+    /// `set_case_analysis` does, replacing an earlier value of the same one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::UnknownPort`] or [`SdcErrorKind::UnknownPin`]
+    /// for an object the netlist does not have.
+    pub fn set_case_analysis(
+        &mut self,
+        terminal: Terminal,
+        value: bool,
+    ) -> Result<(), SdcErrorKind> {
+        match terminal {
+            Terminal::Port(net) => self.check_objects(&PathObjects::Ports(vec![net]))?,
+            pin => self.check_objects(&PathObjects::Pins(vec![pin]))?,
+        }
+        match self.case_values.iter_mut().find(|(at, _)| *at == terminal) {
+            Some(entry) => entry.1 = value,
+            None => self.case_values.push((terminal, value)),
+        }
+        Ok(())
+    }
+
+    /// Adds what a `set_disable_timing` command selects.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::UnknownCell`], [`SdcErrorKind::UnknownPin`] or
+    /// [`SdcErrorKind::UnknownPort`] for an object the netlist does not have,
+    /// and [`SdcErrorKind::NoTimingArc`] when the cell has no delay arc and
+    /// no timing check from the one pin to the other.
+    pub fn set_disable_timing(&mut self, disable: DisabledTiming) -> Result<(), SdcErrorKind> {
+        match &disable {
+            DisabledTiming::Instance(instance) => {
+                self.check_objects(&PathObjects::Cells(vec![*instance]))?
+            }
+            DisabledTiming::Arc { instance, from, to } => {
+                self.check_objects(&PathObjects::Cells(vec![*instance]))?;
+                let instance = &self.netlist.instances[*instance];
+                for pin in [from, to] {
+                    if instance.cell.pin(pin).is_none() {
+                        return Err(SdcErrorKind::UnknownPin {
+                            name: format!("{}/{pin}", instance.name),
+                        });
+                    }
+                }
+                let timed = instance.cell.pin(to).is_some_and(|pin| {
+                    pin.timing.iter().any(|arc| {
+                        arc.related_pin.as_ref() == Some(from)
+                            && Role::of(arc.timing_type, true).is_some()
+                    })
+                });
+                if !timed {
+                    return Err(SdcErrorKind::NoTimingArc {
+                        instance: instance.name.to_owned(),
+                        from: from.clone(),
+                        to: to.clone(),
+                    });
+                }
+            }
+            DisabledTiming::Terminal(Terminal::Port(net)) => {
+                self.check_objects(&PathObjects::Ports(vec![*net]))?
+            }
+            DisabledTiming::Terminal(pin) => self.check_objects(&PathObjects::Pins(vec![*pin]))?,
+        }
+        if !self.disabled.contains(&disable) {
+            self.disabled.push(disable);
+        }
         Ok(())
     }
 

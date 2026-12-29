@@ -18,9 +18,10 @@ use std::path::Path;
 use chronos::liberty::{parse as parse_library, Library, Pos, Span};
 use chronos::netlist::{link, parse as parse_netlist, NetId, Netlist, Terminal};
 use chronos::sdc::{
-    parse as parse_sdc, Bound, Checks, Clock, ClockLatency, Constraints, Delay, Edge, Exception,
-    FalsePath, Latency, LoadKind, Loads, MinMax, MulticyclePath, PathDelayBound, PathObjects,
-    Reference, RiseFall, SdcErrorKind, Selector,
+    parse as parse_sdc, Bound, Checks, Clock, ClockGroups, ClockLatency, Constraints, Delay,
+    DelayDerate, DisabledTiming, Edge, Exception, FalsePath, Latency, LoadKind, Loads, MinMax,
+    MulticyclePath, PathDelayBound, PathDerate, PathObjects, Reference, RiseFall, SdcErrorKind,
+    Selector, TimingDerate,
 };
 use common::{end, pos_at, span_of, text_at, within};
 
@@ -651,7 +652,11 @@ set_load 5 [get_nets {\\odd+net }]
     // Without `-name`, the clock takes the name of its first port.
     let sources = sdc.clock("d[2]").map(|clock| clock.sources.clone());
     assert_eq!(sources, Some(vec![net_id(&netlist, "d[2]")]));
-    for name in ["d[2]", "d[0]", "s[1]"] {
+    // Every port bit is one, connected or not: the ones no connection
+    // names are constrained with the others.
+    for name in [
+        "d[3]", "d[2]", "d[1]", "d[0]", "s[0]", "s[1]", "s[2]", "s[3]",
+    ] {
         let found = sdc.port(net_id(&netlist, name)).ok_or(name)?;
         assert_eq!(found.input_transition, transition(1.0), "{name}");
     }
@@ -694,14 +699,14 @@ set_load 5 [get_nets {\\odd+net }]
         })
     );
 
-    // A bit the linked design does not have is unknown, at the bit's name.
+    // A name the linked design does not have is unknown, at the name: a bit
+    // outside the bus, a net that is no port, or a bus named whole.
     let port = |name: &str| SdcErrorKind::UnknownPort {
         name: name.to_owned(),
     };
     for (command, kind, needle, n) in [
         ("set_load 1 [get_ports {d[9]}]", port("d[9]"), "d[9]", 0),
         ("set_load 1 [get_ports {w[0]}]", port("w[0]"), "w[0]", 0),
-        ("set_load 1 [get_ports {d[1]}]", port("d[1]"), "d[1]", 0),
         (
             "set_load 1 [get_nets {w}]",
             SdcErrorKind::UnknownNet {
@@ -729,6 +734,11 @@ set_load 5 [get_nets {\\odd+net }]
         );
         assert_eq!(text_at(command, error.span)?, needle, "{command}: {error}");
     }
+    // A bus is no port bit of its own, whichever of its bits are linked.
+    let command = "set_load 1 [get_ports {d}]";
+    let error = refused(command, &netlist, &library)?;
+    assert_eq!(error.kind, port("d"), "{error}");
+    assert_eq!(error.span, within(command, "{d}", 0, 1, 1)?);
     Ok(())
 }
 
@@ -747,12 +757,14 @@ fn constraints_can_be_built_in_rust_without_a_file() -> R<()> {
 
     sdc.create_clock(Clock::new("vclk", 100.0))?;
     sdc.create_clock(Clock {
+        generated: None,
         name: "in1".to_owned(),
         period: 50.0,
         waveform: [0.0, 25.0],
         sources: vec![in1],
         propagated: true,
         latency: ClockLatency::default(),
+        transition: Default::default(),
         uncertainty: MinMax::default(),
     })?;
     sdc.set_input_delay(in1, Some(Bound::Min), at(-1.5, Some("in1")))?;
@@ -1287,9 +1299,9 @@ fn unknown_commands_and_flags_are_errors_at_their_names() -> R<()> {
     };
     for (command, kind, needle) in [
         (
-            "set_clock_groups -asynchronous -group [get_clocks vclk]",
-            unknown("set_clock_groups"),
-            "set_clock_groups",
+            "set_clock_sense -positive [get_clocks vclk]",
+            unknown("set_clock_sense"),
+            "set_clock_sense",
         ),
         ("set_units -time ps", unknown("set_units"), "set_units"),
         (
@@ -3152,7 +3164,7 @@ fn a_latency_or_uncertainty_needs_a_clock_on_a_port_and_a_number() -> R<()> {
 }
 
 #[test]
-fn latency_and_uncertainty_flags_are_errors_at_the_token_at_fault() -> R<()> {
+fn clock_command_errors_point_at_the_token_at_fault() -> R<()> {
     let library = stdcells()?;
     let netlist = chain("reg_to_reg", &library)?;
     let prefix = "create_clock -name clk -period 100 [get_ports clk]\n";
@@ -3164,8 +3176,9 @@ fn latency_and_uncertainty_flags_are_errors_at_the_token_at_fault() -> R<()> {
         command: command.to_owned(),
         flag: flag.to_owned(),
     };
-    let interclock = || SdcErrorKind::InterclockUncertainty {
+    let edge = |flag: &str| SdcErrorKind::EdgeUncertainty {
         command: "set_clock_uncertainty".to_owned(),
+        flag: flag.to_owned(),
     };
     let query_for = |found: &str| {
         unexpected(
@@ -3199,7 +3212,8 @@ fn latency_and_uncertainty_flags_are_errors_at_the_token_at_fault() -> R<()> {
             "-min",
             0,
         ),
-        // The uncertainty between two clocks is refused by name.
+        // A latency is not stated between two clocks, and an uncertainty
+        // between them names both and takes no edge.
         (
             "set_clock_latency -from clk 5",
             flag("set_clock_latency", "-from"),
@@ -3207,15 +3221,55 @@ fn latency_and_uncertainty_flags_are_errors_at_the_token_at_fault() -> R<()> {
             0,
         ),
         (
-            "set_clock_uncertainty -from clk -to clk 5",
-            interclock(),
+            "set_clock_uncertainty -from clk 5",
+            unexpected("-to with -from", "'-from'"),
             "-from",
             0,
         ),
         (
+            "set_clock_uncertainty -to clk 5",
+            unexpected("-from with -to", "'-to'"),
+            "-to",
+            0,
+        ),
+        (
+            "set_clock_uncertainty -from nope -to clk 5",
+            SdcErrorKind::UnknownClock {
+                name: "nope".to_owned(),
+            },
+            "nope",
+            0,
+        ),
+        (
+            "set_clock_uncertainty -from clk -to [get_clocks nope] 5",
+            SdcErrorKind::UnknownClock {
+                name: "nope".to_owned(),
+            },
+            "nope",
+            0,
+        ),
+        (
+            "set_clock_uncertainty -rise_from [get_clocks clk] 5",
+            edge("-rise_from"),
+            "-rise_from",
+            0,
+        ),
+        (
+            "set_clock_uncertainty -fall_from [get_clocks clk] 5",
+            edge("-fall_from"),
+            "-fall_from",
+            0,
+        ),
+        (
             "set_clock_uncertainty -rise_to [get_clocks clk] 5",
-            interclock(),
+            edge("-rise_to"),
             "-rise_to",
+            0,
+        ),
+        (
+            "set_clock_uncertainty -fall_to [get_clocks clk] 5",
+            edge("-fall_to"),
+            "-fall_to",
             0,
         ),
         // Two analyses of one latency conflict, and a flag twice.
@@ -3328,6 +3382,15 @@ fn latency_and_uncertainty_flags_are_errors_at_the_token_at_fault() -> R<()> {
             "[get_pins u1/A]",
             0,
         ),
+        (
+            "set_clock_transition 6 [get_ports clk]",
+            unexpected(
+                "a query for clocks, such as [get_clocks ...]",
+                "a query for ports or nets",
+            ),
+            "[get_ports clk]",
+            0,
+        ),
     ] {
         let line_break = if command.ends_with('\n') { "" } else { "\n" };
         let src = format!("{prefix}{command}{line_break}");
@@ -3360,6 +3423,498 @@ fn latency_and_uncertainty_flags_are_errors_at_the_token_at_fault() -> R<()> {
         assert_eq!(error.span, expected, "{command:?}: {error}");
         if !needle.is_empty() {
             assert_eq!(text_at(&src, error.span)?, needle, "{command:?}: {error}");
+        }
+    }
+    Ok(())
+}
+
+/// The factors of both paths and both kinds of delay: `factor` everywhere.
+fn everywhere(factor: f64) -> PathDerate {
+    PathDerate {
+        clock: DelayDerate {
+            cell: factor,
+            net: factor,
+        },
+        data: DelayDerate {
+            cell: factor,
+            net: factor,
+        },
+    }
+}
+
+#[test]
+fn a_timing_derate_sets_what_it_names_and_leaves_the_rest() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("reg_to_reg", &library)?;
+    // A command that names neither path sets both, and one that names
+    // neither kind of delay sets both, as OpenSTA 3.1.0 does.
+    let sdc = parse_sdc("set_timing_derate -late 1.1", &netlist, &library)?;
+    assert_eq!(
+        sdc.derate,
+        TimingDerate {
+            early: PathDerate::default(),
+            late: everywhere(1.1),
+        }
+    );
+    let sdc = parse_sdc(
+        "set_timing_derate -early -clock -net_delay 0.9",
+        &netlist,
+        &library,
+    )?;
+    assert_eq!(
+        sdc.derate,
+        TimingDerate {
+            early: PathDerate {
+                clock: DelayDerate {
+                    cell: 1.0,
+                    net: 0.9
+                },
+                data: DelayDerate::default(),
+            },
+            late: PathDerate::default(),
+        }
+    );
+    // The factor is dimensionless and read in any decimal form.
+    for text in ["1.1", "1.10", "1.1e0", "11e-1"] {
+        let sdc = parse_sdc(
+            &format!("set_timing_derate -late -data {text}"),
+            &netlist,
+            &library,
+        )?;
+        assert_eq!(
+            sdc.derate.late.data,
+            DelayDerate {
+                cell: 1.1,
+                net: 1.1
+            },
+            "{text}"
+        );
+    }
+
+    // Repeated settings coexist: a later command replaces what an earlier
+    // one set on the paths and kinds of delay it names, and leaves the rest.
+    let sdc = parse_sdc(
+        "set_timing_derate -late -cell_delay 1.1\nset_timing_derate -late -clock -cell_delay 1.2\nset_timing_derate -late -net_delay 1.3\nset_timing_derate -early -cell_delay 0.9\nset_timing_derate -early -data -cell_delay 0.95",
+        &netlist,
+        &library,
+    )?;
+    assert_eq!(
+        sdc.derate,
+        TimingDerate {
+            early: PathDerate {
+                clock: DelayDerate {
+                    cell: 0.9,
+                    net: 1.0
+                },
+                data: DelayDerate {
+                    cell: 0.95,
+                    net: 1.0
+                },
+            },
+            late: PathDerate {
+                clock: DelayDerate {
+                    cell: 1.2,
+                    net: 1.3
+                },
+                data: DelayDerate {
+                    cell: 1.1,
+                    net: 1.3
+                },
+            },
+        }
+    );
+
+    // Built in Rust, a setting for both analyses at once.
+    let mut sdc = Constraints::new(&netlist);
+    sdc.set_timing_derate(None, false, true, true, false, 1.05)?;
+    assert_eq!(
+        sdc.derate,
+        TimingDerate {
+            early: PathDerate {
+                clock: DelayDerate::default(),
+                data: DelayDerate {
+                    cell: 1.05,
+                    net: 1.0
+                },
+            },
+            late: PathDerate {
+                clock: DelayDerate::default(),
+                data: DelayDerate {
+                    cell: 1.05,
+                    net: 1.0
+                },
+            },
+        }
+    );
+    assert_eq!(
+        sdc.set_timing_derate(Some(Bound::Max), true, false, false, true, f64::NAN),
+        Err(SdcErrorKind::InvalidDerate {
+            text: "NaN".to_owned()
+        })
+    );
+    assert_eq!(
+        sdc.set_timing_derate(Some(Bound::Max), true, false, false, true, f64::INFINITY),
+        Err(SdcErrorKind::InvalidDerate {
+            text: "inf".to_owned()
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn a_timing_derate_refuses_what_it_does_not_read_at_the_argument() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("reg_to_reg", &library)?;
+    let unsupported = |what| SdcErrorKind::UnsupportedDerate {
+        command: "set_timing_derate".to_owned(),
+        what,
+    };
+    let unknown = |flag: &str| SdcErrorKind::UnknownFlag {
+        command: "set_timing_derate".to_owned(),
+        flag: flag.to_owned(),
+    };
+    for (command, kind, needle, nth) in [
+        // Exactly one of -early and -late, as OpenSTA 3.1.0 requires.
+        (
+            "set_timing_derate -late -early -cell_delay 1.1",
+            SdcErrorKind::Unexpected {
+                expected: "one of -early and -late, not both".to_owned(),
+                found: "'-early'".to_owned(),
+            },
+            "-early",
+            0,
+        ),
+        (
+            "set_timing_derate -late -cell_delay",
+            SdcErrorKind::Unexpected {
+                expected: "a derate factor".to_owned(),
+                found: "end of input".to_owned(),
+            },
+            "",
+            0,
+        ),
+        // The checks are not derated, and the factors are design-wide.
+        (
+            "set_timing_derate -late -cell_check 1.1",
+            unsupported("-cell_check"),
+            "-cell_check",
+            0,
+        ),
+        (
+            "set_timing_derate -late -cell_delay 1.1 [get_cells u1]",
+            unsupported("an object list"),
+            "[get_cells u1]",
+            0,
+        ),
+        (
+            "set_timing_derate -late [get_cells u1] 1.1",
+            unsupported("an object list"),
+            "[get_cells u1]",
+            0,
+        ),
+        (
+            "set_timing_derate -late -cell_delay 1.1 1.2",
+            unsupported("an object list"),
+            "1.2",
+            0,
+        ),
+        // A flag the command has no -min or -max, and no -static.
+        (
+            "set_timing_derate -max -cell_delay 1.1",
+            unknown("-max"),
+            "-max",
+            0,
+        ),
+        (
+            "set_timing_derate -late -static -cell_delay 1.1",
+            unknown("-static"),
+            "-static",
+            0,
+        ),
+        (
+            "set_timing_derate -late -cell_delay -cell_delay 1.1",
+            SdcErrorKind::DuplicateFlag {
+                command: "set_timing_derate".to_owned(),
+                flag: "-cell_delay".to_owned(),
+            },
+            "-cell_delay",
+            1,
+        ),
+        (
+            "set_timing_derate -late -cell_delay abc",
+            SdcErrorKind::NotANumber {
+                text: "abc".to_owned(),
+            },
+            "abc",
+            0,
+        ),
+        // A factor is positive: OpenSTA 3.1.0 takes a negative or a zero
+        // one, and a delay cannot change sign or vanish under a margin.
+        (
+            "set_timing_derate -late -cell_delay -0.5",
+            SdcErrorKind::InvalidDerate {
+                text: "-0.5".to_owned(),
+            },
+            "-0.5",
+            0,
+        ),
+        (
+            "set_timing_derate -early 0",
+            SdcErrorKind::InvalidDerate {
+                text: "0".to_owned(),
+            },
+            "0",
+            0,
+        ),
+    ] {
+        let error = refused(command, &netlist, &library)?;
+        assert_eq!(error.kind, kind, "{command:?}: {error}");
+        let expected = if needle.is_empty() {
+            end(command)
+        } else {
+            span_of(command, needle, nth)?
+        };
+        assert_eq!(error.span, expected, "{command:?}: {error}");
+        if !needle.is_empty() {
+            assert_eq!(
+                text_at(command, error.span)?,
+                needle,
+                "{command:?}: {error}"
+            );
+        }
+        assert_eq!(
+            error.to_string(),
+            format!("{}: {}", error.span.start, error.kind)
+        );
+    }
+
+    // Neither -early nor -late is refused at the end of the command, and a
+    // later command is checked like an earlier one.
+    for command in ["set_timing_derate -cell_delay 1.1", "set_timing_derate 1.1"] {
+        let error = refused(command, &netlist, &library)?;
+        assert!(
+            matches!(
+                &error.kind,
+                SdcErrorKind::Unexpected { expected, found }
+                    if expected == "-early or -late" && found == "end of input"
+            ),
+            "{command:?}: {error}"
+        );
+        assert_eq!(error.span, end(command), "{command:?}: {error}");
+    }
+    let src = "set_timing_derate -late -cell_delay 1.1\nset_timing_derate -early 0";
+    let error = refused(src, &netlist, &library)?;
+    assert_eq!(
+        error.kind,
+        SdcErrorKind::InvalidDerate {
+            text: "0".to_owned()
+        }
+    );
+    assert_eq!(text_at(src, error.span)?, "0");
+    Ok(())
+}
+
+#[test]
+fn set_disable_timing_selects_instances_arcs_pins_and_ports() -> R<()> {
+    let library = stdcells()?;
+    let netlist = linked(
+        "module top(input a, input b, output y);
+         NAND2 u1(.A(a), .B(b), .ZN(y)); endmodule",
+        &library,
+    )?;
+    let sdc = parse_sdc(
+        "set_disable_timing [get_cells u1]
+         set_disable_timing -to ZN -from A [get_cells u1]
+         set_disable_timing [get_pins {u1/B u1/ZN}]
+         set_disable_timing [get_ports a]
+         set_disable_timing [get_ports a]",
+        &netlist,
+        &library,
+    )?;
+    let pin = |pin| DisabledTiming::Terminal(Terminal::Pin { instance: 0, pin });
+    assert_eq!(
+        sdc.disabled,
+        [
+            DisabledTiming::Instance(0),
+            DisabledTiming::Arc {
+                instance: 0,
+                from: "A".to_owned(),
+                to: "ZN".to_owned()
+            },
+            pin(1),
+            pin(2),
+            DisabledTiming::Terminal(Terminal::Port(net_id(&netlist, "a"))),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn set_disable_timing_names_what_it_cannot_select() -> R<()> {
+    let library = stdcells()?;
+    let netlist = linked(
+        "module top(input a, input b, output y);
+         NAND2 u1(.A(a), .B(b), .ZN(y)); endmodule",
+        &library,
+    )?;
+    let no_arc = |from: &str, to: &str| SdcErrorKind::NoTimingArc {
+        instance: "u1".to_owned(),
+        from: from.to_owned(),
+        to: to.to_owned(),
+    };
+    let unknown_pin = |name: &str| SdcErrorKind::UnknownPin {
+        name: name.to_owned(),
+    };
+    for (command, kind) in [
+        (
+            "set_disable_timing [get_cells u9]",
+            SdcErrorKind::UnknownCell { name: "u9".into() },
+        ),
+        ("set_disable_timing [get_pins u1/C]", unknown_pin("u1/C")),
+        ("set_disable_timing [get_ports p]", unknown_port("p")),
+        (
+            "set_disable_timing -from C -to ZN [get_cells u1]",
+            unknown_pin("u1/C"),
+        ),
+        (
+            "set_disable_timing -from A -to Q [get_cells u1]",
+            unknown_pin("u1/Q"),
+        ),
+        (
+            "set_disable_timing -from ZN -to A [get_cells u1]",
+            no_arc("ZN", "A"),
+        ),
+        (
+            "set_disable_timing -from A -to B [get_cells u1]",
+            no_arc("A", "B"),
+        ),
+        (
+            "set_disable_timing -from A [get_cells u1]",
+            unexpected("-to with -from", "'-from'"),
+        ),
+        (
+            "set_disable_timing -to ZN [get_cells u1]",
+            unexpected("-from with -to", "'-to'"),
+        ),
+        (
+            "set_disable_timing -from A -to ZN [get_pins u1/A]",
+            unexpected("a query for cells with -from and -to", "a query for pins"),
+        ),
+        (
+            "set_disable_timing [get_nets a]",
+            unexpected(
+                "a query for cells, pins or ports, such as [get_cells ...]",
+                "a query for ports or nets",
+            ),
+        ),
+    ] {
+        assert_eq!(
+            refused(command, &netlist, &library)?.kind,
+            kind,
+            "{command}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn clock_groups_and_uncertainty_between_clocks_are_read() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("reg_to_reg", &library)?;
+    let src = "create_clock -name a -period 100 [get_ports clk]
+create_clock -name b -period 100
+create_clock -name c -period 100
+set_clock_groups -asynchronous -name g -group [get_clocks a] -group {b c}
+set_clock_groups -physically_exclusive -group a
+set_clock_groups -logically_exclusive -name g -group [get_clocks {b b}] -group c
+set_clock_uncertainty -setup -from a -to [get_clocks {b c}] 5
+set_clock_uncertainty 2 -from [get_clocks a] -to b -hold
+set_clock_uncertainty -from b -to a 0
+";
+    let parsed = parse_sdc(src, &netlist, &library)?;
+    let group = |name: Option<&str>, groups: &[&[&str]]| ClockGroups {
+        name: name.map(str::to_owned),
+        groups: groups
+            .iter()
+            .map(|group| group.iter().map(|&clock| clock.to_owned()).collect())
+            .collect(),
+    };
+    // The second `-name g` takes the place of the first.
+    assert_eq!(
+        parsed.clock_groups,
+        [group(None, &[&["a"]]), group(Some("g"), &[&["b"], &["c"]])]
+    );
+    let margin = |from: &str, to: &str| {
+        let margin = parsed.interclock_uncertainty[&(from.to_owned(), to.to_owned())];
+        (margin.max, margin.min)
+    };
+    assert_eq!(margin("a", "b"), (Some(5.0), Some(2.0)));
+    assert_eq!(margin("a", "c"), (Some(5.0), None));
+    assert_eq!(margin("b", "a"), (Some(0.0), Some(0.0)));
+    assert_eq!(parsed.interclock_uncertainty.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn clock_groups_separate_in_both_directions() {
+    let groups = |groups: Vec<Vec<&str>>| ClockGroups {
+        name: None,
+        groups: groups
+            .iter()
+            .map(|group| group.iter().map(|&clock| clock.to_owned()).collect())
+            .collect(),
+    };
+    let one = groups(vec![vec!["a", "b"]]);
+    assert!(one.separates("a", "c") && one.separates("c", "b"));
+    assert!(!one.separates("a", "b") && !one.separates("c", "d"));
+    let two = groups(vec![vec!["a", "b"], vec!["c"]]);
+    assert!(two.separates("a", "c") && two.separates("c", "b"));
+    assert!(!two.separates("a", "b") && !two.separates("a", "d"));
+    assert!(!two.separates("d", "c"));
+}
+
+#[test]
+fn clock_group_errors_point_at_the_token_at_fault() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("reg_to_reg", &library)?;
+    let prefix = "create_clock -name clk -period 100 [get_ports clk]\n";
+    for (command, message, needle, nth) in [
+        (
+            "set_clock_groups -asynchronous -group clk -group nope",
+            "no clock \"nope\"",
+            "nope",
+            0,
+        ),
+        (
+            "set_clock_groups -asynchronous -group [get_clocks clk] -group [get_clocks clk]",
+            "clock \"clk\" is in two groups of one command",
+            "[get_clocks clk]",
+            1,
+        ),
+        ("set_clock_groups -group clk", "-asynchronous", "", 0),
+        (
+            "set_clock_groups -asynchronous -logically_exclusive -group clk",
+            "not both",
+            "-logically_exclusive",
+            0,
+        ),
+        ("set_clock_groups -asynchronous", "-group", "", 0),
+        (
+            "set_clock_groups -asynchronous -allow_paths -group clk",
+            "-allow_paths",
+            "-allow_paths",
+            0,
+        ),
+    ] {
+        let src = format!("{prefix}{command}");
+        let error = refused(&src, &netlist, &library)?;
+        assert!(
+            error.kind.to_string().contains(message),
+            "{command}: {}",
+            error.kind
+        );
+        if !needle.is_empty() {
+            assert_eq!(error.span, span_of(&src, needle, nth)?, "{command}");
         }
     }
     Ok(())

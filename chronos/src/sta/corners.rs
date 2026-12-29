@@ -22,8 +22,9 @@
 //! early and its late path apart; the corners are reduced over the timed
 //! paths of each, their edges and clocks alike.
 //!
-//! On-chip variation and derating, common-path pessimism removal, and
-//! running the corners in parallel are not done here.
+//! The derates of the constraints and the analysis options apply within a
+//! corner as they do in a standalone run. Running the corners in parallel is
+//! not done here.
 //!
 //! Nothing here panics on input. What cannot be analyzed is a
 //! [`CornerError`].
@@ -186,6 +187,7 @@ impl<'lib> Corner<'lib> {
 ///     )].into(),
 ///     wire_caps: Default::default(),
 ///     exceptions: Vec::new(),
+///     ..Default::default()
 /// };
 /// let timing = analyze_corners(
 ///     module,
@@ -313,7 +315,12 @@ fn analyze_bound<'lib>(
             }
             None => {
                 let netlist = first.take().expect("taken by the first corner alone");
-                bound.insert(CornerGraph::build(netlist, options)?)
+                bound.insert(CornerGraph::build_with_case(
+                    netlist,
+                    options,
+                    &constraints.disabled,
+                    &constraints.case_values,
+                )?)
             }
         };
         let (result, checks) = analyze_with_checks(

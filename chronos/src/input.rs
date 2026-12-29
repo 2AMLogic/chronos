@@ -1,0 +1,83 @@
+//! The design a command reads, from the files it is given.
+//!
+//! Every diagnostic names the file at fault. Where the reader of that file
+//! states a position, it follows the path as `path:line:column: message`.
+
+use std::fmt::Display;
+use std::path::{Path, PathBuf};
+
+use chronos::liberty::{parse as parse_library, Library};
+use chronos::netlist::{link, parse as parse_verilog, Netlist};
+use chronos::sdc;
+use chronos::spef::{self, Spef};
+use chronos::sta::TimingConstraints;
+
+/// The files of one design.
+pub struct DesignFiles {
+    pub liberty: PathBuf,
+    pub verilog: PathBuf,
+    pub sdc: PathBuf,
+    pub spef: Option<PathBuf>,
+    /// The module to time; the first of the Verilog file without it.
+    pub top: Option<String>,
+}
+
+/// A design as read and linked.
+pub struct Design<'a> {
+    pub library: &'a Library,
+    pub netlist: Netlist<'a>,
+    pub constraints: TimingConstraints,
+    pub spef: Option<Spef>,
+}
+
+impl DesignFiles {
+    /// What `with` makes of the design in these files. The netlist borrows
+    /// the library and the Verilog text, so it lives for the call alone.
+    pub fn with_design<T>(
+        &self,
+        with: impl FnOnce(&Design<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let liberty = read(&self.liberty)?;
+        let library = parse_library(&liberty).map_err(located(&self.liberty))?;
+        let library = Library::from_ast(&library).map_err(located(&self.liberty))?;
+        let verilog = read(&self.verilog)?;
+        let source = parse_verilog(&verilog).map_err(located(&self.verilog))?;
+        let module = match &self.top {
+            Some(name) => source
+                .module(name)
+                .ok_or_else(|| format!("no module {name:?} in {}", self.verilog.display()))?,
+            None => source
+                .modules
+                .first()
+                .ok_or_else(|| format!("no module in {}", self.verilog.display()))?,
+        };
+        let netlist = link(module, &library).map_err(located(&self.verilog))?;
+        let text = read(&self.sdc)?;
+        let sdc = sdc::parse(&text, &netlist, &library).map_err(located(&self.sdc))?;
+        let constraints = TimingConstraints::try_from(&sdc).map_err(named(&self.sdc))?;
+        let spef = match &self.spef {
+            Some(path) => Some(spef::parse(&read(path)?).map_err(located(path))?),
+            None => None,
+        };
+        with(&Design {
+            library: &library,
+            netlist,
+            constraints,
+            spef,
+        })
+    }
+}
+
+fn read(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(named(path))
+}
+
+/// An error that starts with its `line:column`, in the file at `path`.
+fn located<E: Display>(path: &Path) -> impl Fn(E) -> String + '_ {
+    move |error| format!("{}:{error}", path.display())
+}
+
+/// An error about the file at `path` that states no position.
+pub fn named<E: Display>(path: &Path) -> impl Fn(E) -> String + '_ {
+    move |error| format!("{}: {error}", path.display())
+}

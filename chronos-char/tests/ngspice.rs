@@ -1,30 +1,11 @@
+mod common;
+
 use chronos::liberty::{parse, Cell, Library, PowerTable, Table};
 use chronos_char::{
     characterize, Corner, Error, Measurement, Ngspice, SetupHold, Simulator, Stimulus, Sweep,
 };
 use std::cell::RefCell;
 use std::process::Command;
-
-fn installed() -> bool {
-    match Command::new("ngspice").arg("-v").output() {
-        Ok(result) => {
-            assert!(result.status.success());
-            eprintln!(
-                "{}",
-                String::from_utf8_lossy(&result.stdout)
-                    .lines()
-                    .find(|s| s.contains("ngspice-"))
-                    .unwrap_or("ngspice")
-            );
-            true
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("skipping live characterization test: ngspice absent from PATH");
-            false
-        }
-        Err(e) => panic!("ngspice -v: {e}"),
-    }
-}
 
 const BUFFER: &str = r#"
 library (rc) {
@@ -100,7 +81,7 @@ fn energy(table: &Option<PowerTable>, slew: f64, load: f64) -> f64 {
 
 #[test]
 fn controlled_source_matches_ramp_response() {
-    if !installed() {
+    if !common::ngspice::installed("characterization") {
         return;
     }
     let sim = Ngspice {
@@ -149,7 +130,7 @@ fn controlled_source_matches_ramp_response() {
 
 #[test]
 fn stuck_output_is_a_measurement_error() {
-    if !installed() {
+    if !common::ngspice::installed("characterization") {
         return;
     }
     let stuck = RC.replace("in vss 1", "in vss 0");
@@ -169,7 +150,7 @@ fn ngspice_cell_names_must_be_distinct_ignoring_case() {
 
 #[test]
 fn ignored_subcircuit_cannot_supply_buffer_measurements() {
-    if !installed() {
+    if !common::ngspice::installed("characterization") {
         return;
     }
     let slow = ".include tests/data/slow-buffer.sp";
@@ -221,7 +202,7 @@ fn ps(log: &str, name: &str) -> f64 {
 
 #[test]
 fn global_model_nodes_are_isolated_from_the_bench_and_other_stimuli() {
-    if !installed() {
+    if !common::ngspice::installed("characterization") {
         return;
     }
     let grid = Sweep {
@@ -477,7 +458,15 @@ fn check_readback(
             }
         );
         for (group, amperes) in cell.leakage_power.iter().zip(amperes) {
-            assert_eq!(group.value, amperes * GRID.corner.voltage);
+            // Sixteen significant digits round-trip the written
+            // value to within an ulp or two.
+            let watts = amperes * GRID.corner.voltage;
+            assert!(
+                (group.value - watts).abs() <= 1e-12 * watts.abs(),
+                "{}: {} vs {watts}",
+                group.when.as_deref().unwrap_or(""),
+                group.value
+            );
         }
         // One internal_power group per arc, with the energy of each sample.
         let output = cell.pin("Y").unwrap();
@@ -513,7 +502,7 @@ fn check_readback(
 
 #[test]
 fn mos_tables_and_chain() {
-    if !installed() {
+    if !common::ngspice::installed("characterization") {
         return;
     }
     let sim = Recorded {
@@ -548,7 +537,7 @@ const POWER_GRID: Sweep = Sweep {
 
 #[test]
 fn internal_energy_of_an_ideal_inverter_matches_its_closed_form() {
-    if !installed() {
+    if !common::ngspice::installed("characterization") {
         return;
     }
     let lib = Library::from_ast(
@@ -613,7 +602,7 @@ fn leak_watts(a: bool, b: bool) -> f64 {
 
 #[test]
 fn leakage_matches_the_resistive_paths_in_every_state() {
-    if !installed() {
+    if !common::ngspice::installed("characterization") {
         return;
     }
     let lib = Library::from_ast(
@@ -661,7 +650,7 @@ fn opensta() -> Option<Command> {
 
 #[test]
 fn opensta_reads_the_power_groups_without_a_warning() {
-    if !installed() {
+    if !common::ngspice::installed("characterization") {
         return;
     }
     let Some(mut sta) = opensta() else {

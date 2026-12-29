@@ -51,6 +51,7 @@
 //! The nets are listed by name. With [`max_nets`](GuidanceOptions::max_nets)
 //! the most critical ones come first, by criticality and then by name, and
 //! the list is cut to that many; the summary says how many there are.
+//! Every name of a wire reports the same guidance over its driver and sinks.
 //!
 //! [`cell_groups`] clusters the cells of a library that a sizing pass can
 //! choose between: the cells whose pins have the same names and directions,
@@ -65,7 +66,9 @@
 //! outputs. Only groups of two cells or more are listed. [`buffer_cells`]
 //! lists single-input, non-inverting buffers for repeater insertion,
 //! including singletons.
-//! Both lists exclude cells marked `dont_use`. In a library with delay
+//! Both lists exclude cells marked `dont_use`, and cells with an arc that
+//! [`crate::sta`] would time from a table over a coordinate it cannot supply,
+//! such as `normalized_voltage`. In a library with delay
 //! tables they also exclude a cell with an output that has no delay arc,
 //! and a list with any measured drive resistance leaves out the cells
 //! without one: an unknown drive has no rank.
@@ -79,7 +82,7 @@ use crate::liberty::{
     Cell, ClearPreset, Direction, Expr, Library, Pin, Table, TimingSense, TimingType, Variable,
 };
 use crate::netlist::{Netlist, Terminal};
-use crate::sta::{Analysis, TimingConstraints, TimingResult};
+use crate::sta::{supports_coordinates, Analysis, TimingConstraints, TimingResult};
 
 /// The timing guidance of a design for placement and routing.
 ///
@@ -147,7 +150,11 @@ use crate::sta::{Analysis, TimingConstraints, TimingResult};
 ///     outputs: [("b".to_owned(), OutputConstraint {
 ///         clock: "vclk".to_owned(), delay_min: 1.0, delay_max: 5.0, pin_load: 12.0,
 ///     })].into(),
-///     wire_caps: Default::default(), exceptions: Vec::new(),
+///     clock_groups: Vec::new(),
+///     interclock_uncertainty: Default::default(),
+///     wire_caps: Default::default(), exceptions: Vec::new(), disabled: Vec::new(),
+///     case_values: Vec::new(),
+///     derate: Default::default(),
 /// };
 /// let timing = analyze(&netlist, &constraints)?;
 /// let result = guidance(&netlist, &library, &constraints, &timing, &GuidanceOptions::default())?;
@@ -224,14 +231,12 @@ pub fn guidance(
         .map(|slew| (slew.pin.as_str(), slew.slew))
         .collect();
     let mut nets = Vec::with_capacity(netlist.nets.len());
-    for (bit, load) in netlist.nets.iter().zip(&result.loads) {
+    for aliases in netlist.wires() {
+        let head = aliases[0];
+        let (bit, load) = (&netlist.nets[head.0], &result.loads[head.0]);
         let name = |terminal| netlist.report_name(terminal);
-        let pins = || {
-            bit.driver
-                .iter()
-                .chain(&bit.loads)
-                .map(|terminal| name(*terminal))
-        };
+        let loads = || netlist.wire_loads(head).map(|(_, terminal)| terminal);
+        let pins = || bit.driver.into_iter().chain(loads()).map(name);
         let worst = |analysis: usize| {
             pins()
                 .filter_map(|pin| slacks.get(pin.as_str()).and_then(|at| at[analysis]))
@@ -250,10 +255,10 @@ pub fn guidance(
             .filter(|pin| matches!(pin.direction, Direction::Output | Direction::Inout));
         let max_cap_limit_ff = drives.and_then(|pin| library.max_capacitance(pin));
         let cap_slack_ff = max_cap_limit_ff.map(|limit| limit - load.cap_ff);
-        let sinks = bit.loads.iter().map(|load| {
+        let sinks = loads().map(|load| {
             (
-                slews.get(name(*load).as_str()).copied(),
-                pin_of(*load).and_then(|pin| library.max_transition(pin)),
+                slews.get(name(load).as_str()).copied(),
+                pin_of(load).and_then(|pin| library.max_transition(pin)),
             )
         });
         let worst_sink_slew_ps = sinks.clone().filter_map(|(slew, _)| slew).reduce(f64::max);
@@ -264,9 +269,13 @@ pub fn guidance(
         let slew_slack_ps = sinks
             .filter_map(|(slew, limit)| Some(limit? - slew?))
             .reduce(f64::min);
-        nets.push(NetGuidance {
-            net_name: bit.name.clone(),
-            driver_pin: bit.driver.map(name),
+        let driver_pin = bit.driver.map(name);
+        let criticality = setup
+            .zip(reference)
+            .map(|(slack, reference)| criticality(slack, reference, options.criticality_exponent));
+        nets.extend(aliases.iter().map(|net| NetGuidance {
+            net_name: netlist.nets[net.0].name.clone(),
+            driver_pin: driver_pin.clone(),
             sink_count: load.fanout,
             total_load_ff: load.cap_ff,
             max_cap_limit_ff,
@@ -276,10 +285,8 @@ pub fn guidance(
             slew_slack_ps,
             worst_setup_slack_ps: setup,
             worst_hold_slack_ps: hold,
-            criticality: setup.zip(reference).map(|(slack, reference)| {
-                criticality(slack, reference, options.criticality_exponent)
-            }),
-        });
+            criticality,
+        }));
     }
     let net_count = nets.len();
     let nets_truncated = options.max_nets.is_some_and(|max| nets.len() > max);
@@ -453,6 +460,7 @@ pub fn buffer_cells(library: &Library) -> Vec<CellDrive> {
 
 /// In a library with delay tables, candidates need a delay arc on every output.
 /// A library without delay tables still supplies unranked functional matches.
+/// A cell with a table that [`crate::sta`] cannot read is never a candidate.
 fn characterized_cells(library: &Library) -> impl Iterator<Item = &Cell> {
     let delays = |pin: &Pin| {
         pin.timing
@@ -460,13 +468,20 @@ fn characterized_cells(library: &Library) -> impl Iterator<Item = &Cell> {
             .any(|arc| arc.cell_rise.is_some() || arc.cell_fall.is_some())
     };
     let timed_library = library.cells.iter().flat_map(|cell| &cell.pins).any(delays);
+    let readable = |cell: &Cell| {
+        cell.pins
+            .iter()
+            .flat_map(|pin| &pin.timing)
+            .all(supports_coordinates)
+    };
     library.cells.iter().filter(move |cell| {
-        !timed_library
-            || cell
-                .pins
-                .iter()
-                .filter(|pin| pin.direction == Direction::Output)
-                .all(delays)
+        readable(cell)
+            && (!timed_library
+                || cell
+                    .pins
+                    .iter()
+                    .filter(|pin| pin.direction == Direction::Output)
+                    .all(delays))
     })
 }
 
@@ -582,6 +597,7 @@ fn load_slope(table: &Table) -> Option<f64> {
         }
     };
     match table {
+        Table::Scalar(_) => None,
         Table::One { variable_1, table } => match variable_1 {
             Variable::TotalOutputNetCapacitance => along(table.axis(), table.values()),
             _ => None,
@@ -1051,6 +1067,68 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert_eq!(names(&groups[0].cells), ["strong", "weak"]);
         assert_eq!(names(&buffer_cells(&library)), ["strong", "weak"]);
+    }
+
+    #[test]
+    fn candidates_are_the_cells_the_analysis_can_time() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::netlist::{link, parse};
+        use crate::sta::{analyze, StaError};
+
+        let buffer = |name: &str, delay: &str, transition: &str| {
+            format!(
+                "cell ({name}) {{ pin (A) {{ direction : input; capacitance : 1; }}
+                   pin (Z) {{ direction : output; function : \"A\";
+                     timing () {{ related_pin : \"A\"; timing_sense : positive_unate;
+                       cell_rise ({delay}) {{ values ( \"10, 20\", \"30, 80\" ); }}
+                       cell_fall ({delay}) {{ values ( \"10, 20\", \"30, 80\" ); }}
+                       rise_transition ({transition}) {{ values ( \"10, 20\", \"30, 80\" ); }}
+                       fall_transition ({transition}) {{ values ( \"10, 20\", \"30, 80\" ); }}
+                     }} }} }}"
+            )
+        };
+        let library = library(&format!(
+            "library (t) {{ {UNITS}
+              lu_table_template (d) {{ variable_1 : input_net_transition;
+                variable_2 : total_output_net_capacitance;
+                index_1 ( \"5, 50\" ); index_2 ( \"1, 3\" ); }}
+              lu_table_template (v) {{ variable_1 : normalized_voltage;
+                variable_2 : total_output_net_capacitance;
+                index_1 ( \"0, 1\" ); index_2 ( \"1, 11\" ); }}
+              {} {} {} {} }}",
+            buffer("BUF", "d", "d"),
+            buffer("BUF_X", "d", "d"),
+            buffer("BUF_V", "v", "d"),
+            buffer("BUF_T", "d", "v"),
+        ));
+        let timing = |cell: &str| {
+            let source =
+                format!("module top (a, b); input a; output b; {cell} u (.A(a), .Z(b)); endmodule");
+            let modules = parse(&source).unwrap().modules;
+            let netlist = link(&modules[0], &library).unwrap();
+            let constraints = TimingConstraints::default();
+            analyze(&netlist, &constraints).map(|result| {
+                let options = GuidanceOptions {
+                    cell_groups: true,
+                    ..GuidanceOptions::default()
+                };
+                guidance(&netlist, &library, &constraints, &result, &options).unwrap()
+            })
+        };
+        let guidance = timing("BUF")?;
+        let names = |cells: &[CellDrive]| -> Vec<String> {
+            cells.iter().map(|cell| cell.name.clone()).collect()
+        };
+        assert_eq!(guidance.cell_groups.len(), 1);
+        assert_eq!(names(&guidance.cell_groups[0].cells), ["BUF", "BUF_X"]);
+        assert_eq!(names(&guidance.buffer_cells), ["BUF", "BUF_X"]);
+        // The two left out are those the analysis refuses.
+        for cell in ["BUF_V", "BUF_T"] {
+            assert!(
+                matches!(timing(cell), Err(StaError::DelayVariable { .. })),
+                "{cell}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

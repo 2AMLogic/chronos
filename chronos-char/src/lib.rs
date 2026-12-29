@@ -9,27 +9,40 @@
 //! each edge ([`internal_energy`]), and writes both as power groups.
 //!
 //! A cell with an `ff` group is an edge-triggered flip-flop with one clock
-//! and one data input, and at most one asynchronous clear or preset pin. It
-//! receives clock-to-output delay and slew tables over clock slew and output
-//! load, and setup and hold tables over clock slew and data slew that
-//! [`search`] finds by bisection. A clear or preset pin is held inactive for
-//! those tables; its recovery and removal tables over clock slew and release
-//! slew come from the same search. [`SetupHold`] states when a capture
-//! passes. The assertion of the pin, once a capture has settled the state
-//! opposite to the reset state and the clock is at rest, gives each output a
-//! delay and slew table over assertion slew and load: a `clear` arc where
-//! the output falls and a `preset` arc where it rises. A flip-flop's power
-//! is the leakage of every resting state, by the levels of the clock and
-//! data pins and the stored bit, and the energy of each clock edge with the
-//! data stable: a conditional `internal_power` group per stored bit on the
+//! and one data input, and up to one asynchronous clear and one preset pin.
+//! It receives clock-to-output delay and slew tables over clock slew and
+//! output load, and setup and hold tables over clock slew and data slew that
+//! [`search`] finds by bisection. The clear and preset pins are held
+//! inactive for those tables; each one's recovery and removal tables over
+//! clock slew and release slew come from the same search, measured with the
+//! other inactive. [`SetupHold`] states when a capture passes. The assertion
+//! of a pin, once a capture has settled the state opposite to the reset
+//! state and the clock is at rest, gives each output a delay and slew table
+//! over assertion slew and load: a `clear` arc where the output falls and a
+//! `preset` arc where it rises. A flip-flop's power is the leakage of every
+//! resting state, by the levels of the clock, data and asynchronous pins
+//! and the stored bit, and the energy of each clock edge with the data
+//! stable: a conditional `internal_power` group per stored bit on the
 //! clock pin and on each output.
 //!
 //! A cell with a `latch` group is a level-sensitive latch with one enable
-//! and one data input and no asynchronous pins. Its data-to-output tables
-//! are combinational measurements with the latch open. Its enable-to-output
-//! tables come from captures on the opening edge of the enable, and its
-//! setup and hold tables against the closing edge from the same search,
-//! judged by the captured level alone.
+//! and one data input, and up to one asynchronous clear and one preset pin.
+//! Its data-to-output tables are combinational measurements with the latch
+//! open. Its enable-to-output tables come from captures on the opening edge
+//! of the enable, and its setup and hold tables against the closing edge
+//! from the same search, judged by the captured level alone. A clear or
+//! preset pin gets the assertion, recovery and removal tables of a
+//! flip-flop's, against the closing edge. A latch's power is the leakage of
+//! every realizable resting state, by the levels of the enable, data and
+//! asynchronous pins and the stored bit, which an open latch takes from its
+//! data; the energy of both enable edges with the output unchanged, as a
+//! conditional `internal_power` group per stored bit on the enable pin and
+//! a share of an opening edge that changes the output on each output; and
+//! the energy of the data through the open latch, from the runs of the
+//! data-to-output tables, on each output related to the data.
+//!
+//! Every asynchronous pin of a cell rests at its inactive level in a deck
+//! that does not name it.
 //!
 //! The runner is separate from the timing engine. See the crate README for
 //! the SPICE interface, measurement conventions and reproducible comparisons.
@@ -48,7 +61,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use chronos::liberty::{
-    parse, Cell, Group, Item, LibertyError, Library, SlewThresholds, TimingSense,
+    parse, Cell, Direction, Group, Item, LibertyError, Library, Pin, SlewThresholds, TimingSense,
 };
 use chronos::sta::Transition::{self, Fall, Rise};
 
@@ -68,8 +81,9 @@ pub struct Sweep<'a> {
     /// flip-flop they are the clock slews of every table, the data slews of
     /// the setup and hold tables, the release slews of the recovery and
     /// removal tables and the assertion slews of the tables from its clear
-    /// or preset pin. For a latch they are the enable slews of every table
-    /// and the data slews of its setup and hold tables.
+    /// or preset pins. For a latch they are the enable slews of every
+    /// table, the data slews of its setup and hold tables and the release
+    /// and assertion slews of its clear or preset pins.
     pub slews_ps: &'a [f64],
     /// External capacitive loads in fF.
     pub loads_ff: &'a [f64],
@@ -131,13 +145,20 @@ impl SetupHold {
 pub struct Stimulus<'a> {
     pub input: &'a str,
     pub output: &'a str,
-    /// Side inputs tied to supply. Other side inputs are grounded.
+    /// Side inputs held at the supply voltage. Other side inputs are
+    /// grounded.
     pub high: &'a [&'a str],
+    /// Drive each pin in `high` from a source of its own instead of tying
+    /// it to the supply, so that its current is not in the supply charge.
+    pub high_apart: bool,
     pub input_edge: Transition,
     pub output_edge: Transition,
     /// Full rail-to-rail duration, in ps.
     pub ramp_ps: f64,
     pub load_ff: f64,
+    /// Further output pins that each carry `load_ff` as well, for a reading
+    /// of the whole cell's supply charge with all its outputs loaded.
+    pub also_loaded: &'a [&'a str],
     pub input_v: f64,
     pub output_v: f64,
     /// The first and last slew crossings in time order.
@@ -193,8 +214,9 @@ pub fn internal_energy(
 /// `data_high` until its first transition, changes at the first crossing of
 /// `data_at_ps` and returns at the second when there is one, or holds it
 /// throughout when `data_at_ps` is `None`. An asynchronous clear or preset
-/// pin, when `reset` names one, is driven as that says: inactive, asserted
-/// throughout, or asserted until a release. Active clock ramps take
+/// pin, when `reset` names one, is driven as that says: asserted throughout,
+/// or asserted until a release; every asynchronous pin of the cell it does
+/// not name rests at its inactive level. Active clock ramps take
 /// `clock_ramp_ps`, the return takes `clock_return_ramp_ps`, and data ramps
 /// take `data_ramp_ps`. The output is left to settle past `horizon_ps`
 /// before its final level is read.
@@ -237,17 +259,16 @@ pub struct Capture<'a> {
     /// The first and last slew crossings in time order.
     pub slew_from_v: f64,
     pub slew_to_v: f64,
-    /// The asynchronous clear or preset pin of the cell, when it has one.
+    /// The asynchronous clear or preset pin of the cell that asserts in the
+    /// capture, when one does.
     pub reset: Option<Reset<'a>>,
 }
 
-/// How a capture drives the asynchronous clear or preset pin of a cell,
-/// which asserts its reset while the pin is high when `active_high` and
-/// while it is low otherwise.
+/// How a capture drives the asynchronous clear or preset pin of a cell that
+/// asserts in it, which asserts its reset while the pin is high when
+/// `active_high` and while it is low otherwise.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Reset<'a> {
-    /// Held at its inactive level throughout.
-    Inactive { pin: &'a str, active_high: bool },
     /// Held asserted throughout.
     Asserted { pin: &'a str, active_high: bool },
     /// Asserted from the start until the threshold crossing `release_at_ps`
@@ -264,8 +285,7 @@ impl Reset<'_> {
     /// The pin and whether it asserts while high.
     pub fn pin(&self) -> (&str, bool) {
         match *self {
-            Self::Inactive { pin, active_high }
-            | Self::Asserted { pin, active_high }
+            Self::Asserted { pin, active_high }
             | Self::Released {
                 pin, active_high, ..
             } => (pin, active_high),
@@ -290,24 +310,27 @@ impl Reset<'_> {
 /// cell, with the clock at rest: the deck of the delay from the pin to an
 /// output.
 ///
-/// The clock rests at its inactive level, takes its active edge at
-/// `clock_at_ps[0]`, which captures `data_high`, and returns to the
-/// inactive level at `clock_at_ps[1]`, then rests again. The data holds
+/// The clock takes `clock_edge` at `clock_at_ps[0]` and returns to its
+/// starting level at `clock_at_ps[1]`. For a flip-flop the first edge
+/// captures the data. For a latch the return opens or closes the latch
+/// according to which enable level the assertion exercises. The data holds
 /// `data_high` throughout. Once the clock and output have settled, the pin
 /// moves from its inactive level over a ramp of `ramp_ps` ps that crosses
 /// the input threshold at `assert_at_ps`, then holds the asserted level.
 /// The output settles past `horizon_ps` before its final level is read.
+/// Every asynchronous pin of the cell other than `pin` and `asserted` rests
+/// at its inactive level. The same deck gives the energy of the event: the
+/// supply charge from the start of the assertion ramp to the end of the run.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Assertion<'a> {
     pub clock: &'a str,
     pub data: &'a str,
     pub output: &'a str,
-    /// The clock edge that captures.
+    /// The first clock or enable edge.
     pub clock_edge: Transition,
     /// The edge the output takes when the pin asserts.
     pub output_edge: Transition,
-    /// The crossings of the initializing active clock edge and of the
-    /// inactive edge that follows it.
+    /// The crossings of the initializing edge and the return edge.
     pub clock_at_ps: [f64; 2],
     /// The level of the data throughout.
     pub data_high: bool,
@@ -315,6 +338,11 @@ pub struct Assertion<'a> {
     /// high when `active_high` and while it is low otherwise.
     pub pin: &'a str,
     pub active_high: bool,
+    /// The other asynchronous pin of a cell with both a clear and a preset,
+    /// given by name and active polarity. Its ramp has the same rail-to-rail
+    /// duration and threshold crossing time as the first pin's ramp.
+    /// `None` leaves every other pin inactive.
+    pub asserted: Option<(&'a str, bool)>,
     /// The crossing of the assertion, which enters the asserted level, and
     /// the full rail-to-rail duration of its ramp, in ps.
     pub assert_at_ps: f64,
@@ -324,6 +352,9 @@ pub struct Assertion<'a> {
     /// The full rail-to-rail duration of each clock ramp, in ps.
     pub clock_ramp_ps: f64,
     pub load_ff: f64,
+    /// Load every output equally for cell-wide energy measurements. Timing
+    /// assertions load only the observed output.
+    pub load_all_outputs: bool,
     /// The input threshold voltages of a rising and a falling crossing.
     pub rise_v: f64,
     pub fall_v: f64,
@@ -363,16 +394,23 @@ pub struct Outcome {
     /// from the start of the return ramp to the start of the next ramp of
     /// the deck, the second from the start of the measured ramp to the end
     /// of the run. Each still holds the leakage current the cell draws over
-    /// the rest that follows its ramp, of `rest_ps` picoseconds.
+    /// the rest that follows its ramp, of `rest_ps` picoseconds. An
+    /// assertion has no return window: its second window runs from the
+    /// start of the assertion ramp to the end of the run.
     pub supply_fc: [f64; 2],
     /// How long the cell rested after the return ramp, within its window,
-    /// and after the measured ramp until the end of the run, in ps.
+    /// and after the measured ramp, or the assertion ramp, until the end of
+    /// the run, in ps.
     pub rest_ps: [f64; 2],
 }
 
-/// A resting state of a flip-flop: the level its clock and data pins hold
-/// and the bit it stores.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// A resting state of a sequential cell: the level its clock and data pins
+/// hold and the bit it stores. For a latch, `clock` is its enable,
+/// `clock_edge` the edge that opens it, and an open latch stores its data
+/// unless an asynchronous pin is asserted, so a state with the enable at
+/// the level that opens the latch and the pins inactive must have
+/// `data_high` equal to `state_high`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Rest<'a> {
     /// The clock pin.
     pub clock: &'a str,
@@ -389,9 +427,41 @@ pub struct Rest<'a> {
     /// The durations in ps of the ramps that bring the cell to the state.
     pub clock_ramp_ps: f64,
     pub data_ramp_ps: f64,
-    /// The asynchronous clear or preset pin and its physical level (high
-    /// if true), held throughout the measurement, when the cell has one.
-    pub reset: Option<(&'a str, bool)>,
+    /// Each asynchronous clear or preset pin of the cell and its physical
+    /// level (high if true), held throughout the measurement, in the order
+    /// the cell declares its pins; empty when the cell has none.
+    pub resets: Vec<(&'a str, bool)>,
+}
+
+/// One input of a sequential cell moving away from a resting state and back
+/// while the cell holds its stored bit and every output: the deck of the
+/// internal energy of the input's own edges.
+///
+/// The cell is brought to `from` as for a resting measurement. `pin`, the
+/// data pin, an asynchronous pin or the enable of a latch (the `clock` of
+/// `from`), then takes the other level over a ramp
+/// of `ramps_ps[0]` ps, rests, and returns over a ramp of `ramps_ps[1]` ps.
+/// Every other input keeps its level. Each edge is followed by a rest of at
+/// least `settle_ps`, and every output carries `load_ff`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Toggle<'a> {
+    pub from: Rest<'a>,
+    pub pin: &'a str,
+    pub ramps_ps: [f64; 2],
+    pub settle_ps: f64,
+    pub load_ff: f64,
+}
+
+/// What one [`Toggle`] drew from the supply, for its first edge and then its
+/// return edge.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Toggled {
+    /// Charge in femtocoulombs, positive when the cell consumes, from the
+    /// start of each ramp to the start of the next one, or to the end of the
+    /// run. It still holds the leakage current of the rest in `rest_ps`.
+    pub supply_fc: [f64; 2],
+    /// How long the cell rested after each ramp within its window, in ps.
+    pub rest_ps: [f64; 2],
 }
 
 /// Simulate independent transitions. Return one measurement per stimulus,
@@ -427,18 +497,39 @@ pub trait Simulator {
     /// Bring a sequential cell to each resting state in `states` and find
     /// the current it then draws from the supply at rest, in amperes, one
     /// per state in request order. The outputs carry no load. Verify that
-    /// they show the requested bit throughout the current measurement and
-    /// return a measurement error if the cell did not hold that bit.
+    /// they show the state each one requests throughout the current
+    /// measurement and return a measurement error if the cell did not hold
+    /// it: the stored bit, or the state its asynchronous pins hold it in.
+    /// For a latch the clock of a state is its enable and its edge the one
+    /// that opens the latch; a state with the enable at that level must
+    /// have the bit equal to the data unless a pin is asserted, and with a
+    /// pin asserted the bit must be the state the pin forces, whatever the
+    /// data.
+    ///
+    /// The default returns [`Error::RestingUnsupported`]. A flip-flop then
+    /// fails, and a latch is written with its timing tables alone. Any other
+    /// error fails either cell.
     fn resting(
         &self,
         _cell: &Cell,
         _corner: Corner,
         _states: &[Rest<'_>],
     ) -> Result<Vec<f64>, Error> {
+        Err(Error::RestingUnsupported)
+    }
+
+    /// Simulate isolated input edges of a sequential cell, one outcome per
+    /// toggle in request order. The outputs must show the levels of the
+    /// starting state before the first edge and after each edge, and never
+    /// change logic level in between; return a measurement error otherwise.
+    fn toggle(
+        &self,
+        _cell: &Cell,
+        _corner: Corner,
+        _toggles: &[Toggle<'_>],
+    ) -> Result<Vec<Toggled>, Error> {
         Err(Error::Simulation(
-            "power tables need a simulator that measures the leakage of a resting \
-             state"
-                .into(),
+            "power tables need a simulator that toggles the input pins".into(),
         ))
     }
 
@@ -463,7 +554,10 @@ pub trait Simulator {
     /// transition into the reset state, searching from the start of the
     /// assertion ramp. If the output has not settled at the opposite rail
     /// at that point or the transition cannot be measured, return an
-    /// outcome without a delay.
+    /// outcome without a delay. Also return in `supply_fc[1]` the supply
+    /// charge from the start of the assertion ramp to the end of the run,
+    /// and in `rest_ps[1]` the time from the end of the ramp to the end of
+    /// the run, from which the energy of the event is read.
     fn assert(
         &self,
         _cell: &Cell,
@@ -487,6 +581,8 @@ pub enum Error {
     },
     AmbiguousSubcircuit(String),
     Simulation(String),
+    /// The simulator does not measure the leakage of sequential resting states.
+    RestingUnsupported,
     Measurement(String),
     /// A setup, hold, recovery or removal search found no margin with one
     /// verdict up to its limit, so the table point has no value.
@@ -525,6 +621,21 @@ pub enum Error {
         /// The edge the output was to take.
         edge: Transition,
     },
+    /// With both the clear and the preset of a cell asserted, an output did
+    /// not end at the level its function gives on the `clear_preset_var1`
+    /// and `clear_preset_var2` attributes.
+    ResetLevels {
+        cell: String,
+        /// The clear and the preset pin.
+        clear: String,
+        preset: String,
+        /// The output that did not take its level.
+        output: String,
+        /// The level the output was to take.
+        edge: Transition,
+        /// The voltage it ended at.
+        reading: f64,
+    },
 }
 
 impl fmt::Display for Error {
@@ -542,6 +653,10 @@ impl fmt::Display for Error {
                 )
             }
             Self::Simulation(s) => write!(f, "simulation failed: {s}"),
+            Self::RestingUnsupported => write!(
+                f,
+                "simulation failed: power tables need a simulator that measures the leakage of a resting state"
+            ),
             Self::Measurement(s) => write!(f, "measurement failed: {s}"),
             Self::NoBracket {
                 cell,
@@ -572,6 +687,18 @@ impl fmt::Display for Error {
                 f,
                 "{cell}/{output} {edge}: could not measure the output transition when {pin} asserted"
             ),
+            Self::ResetLevels {
+                cell,
+                clear,
+                preset,
+                output,
+                edge,
+                reading,
+            } => write!(
+                f,
+                "{cell}/{output}: ends at {reading} V with {clear} and {preset} asserted, where its \
+                 clear_preset_var levels make it {edge}"
+            ),
         }
     }
 }
@@ -586,7 +713,7 @@ impl From<LibertyError> for Error {
 
 /// A constraint table of a sequential cell: setup or hold on the data pin
 /// of a flip-flop or a latch, or recovery or removal on the asynchronous
-/// clear or preset pin of a flip-flop.
+/// clear or preset pin of either.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Check {
     Setup,
@@ -758,10 +885,13 @@ struct Timing<'a> {
 }
 
 /// One `internal_power` group: on the output of an arc, with its input as
-/// the related pin. The internal energy in femtojoules of the rising and
+/// the related pin, or on an input pin that is its own related pin. The internal energy in femtojoules of the rising and
 /// the falling output edge at each grid point, in the order of
-/// [`Timing::values`]. A flip-flop's clock-pin groups name the stored bit,
-/// and the released reset when there is one, in `when`.
+/// [`Timing::values`]. A flip-flop's clock-pin groups and a latch's
+/// enable-pin groups name the stored bit, and the released reset when
+/// there is one, in `when`; those of a flip-flop's or latch's data, clear
+/// and preset pins, and of a latch's enable while a clear or preset is
+/// asserted, name every other input and the stored bit.
 struct Power<'a> {
     pin: &'a str,
     related: &'a str,
@@ -852,47 +982,81 @@ fn condition(inputs: &[&str], mask: usize) -> String {
 ///
 /// A cell with an `ff` group is a flip-flop with one clock and one data
 /// input, each output equal to the state or its inverse, and at most one
-/// asynchronous clear or preset pin, which names one pin. It gets
+/// asynchronous clear and one preset pin, each naming one pin. It gets
 /// clock-to-output tables over clock slew and load, with the data switching
 /// at the clock's slew, and setup and hold tables over clock slew and data
 /// slew, searched as [`Sweep::setup_hold`] says over the first output, which
-/// carries the smallest load of the sweep. The clear or preset pin is held
-/// inactive for all of these and gets recovery and removal tables over
-/// clock slew and release slew from the same search: the table of its
-/// release edge alone. Its input capacitance is the charge of its release
-/// in the settled reference of recovery. Its assertion, with the clock at
-/// rest after a capture of the state opposite to the reset state, gives
-/// each output a delay and slew table over assertion slew and load, the
-/// table of the output edge it drives alone: a `clear` arc where the output
-/// falls and a `preset` arc where it rises, `positive_unate` when the
-/// assertion and the output edge have the same direction and
-/// `negative_unate` otherwise. Failure to measure a transition between the
-/// expected rails is [`Error::NoAssertion`]. It gets no power group.
+/// carries the smallest load of the sweep. The clear and preset pins are
+/// held inactive for all of these and each gets recovery and removal tables
+/// over clock slew and release slew from the same search, with the other
+/// pin inactive: the table of its release edge alone. Its input capacitance
+/// is the charge of its release in the settled reference of recovery. Its
+/// assertion, with the clock at rest after a capture of the state opposite
+/// to the reset state, gives each output a delay and slew table over
+/// assertion slew and load, the table of the output edge it drives alone: a
+/// `clear` arc where the output falls and a `preset` arc where it rises,
+/// `positive_unate` when the assertion and the output edge have the same
+/// direction and `negative_unate` otherwise. Failure to measure a
+/// transition between the expected rails is [`Error::NoAssertion`]. It gets
+/// no power group. A cell with both pins states what its two state
+/// variables are while both assert in `clear_preset_var1` and
+/// `clear_preset_var2`: each `L` or `H`, and one alone means the other
+/// variable is its inverse. A `N`, `T` or `X` value states no level and is
+/// refused. Before any table, the bench captures each data level and asserts
+/// both pins together. In each case every output must settle at the level
+/// its function gives on those two values. A mismatch is [`Error::ResetLevels`].
 ///
 /// Leakage is measured for every realizable combination of clock, data,
-/// clear or preset level and stored bit. A `leakage_power` group holds
-/// each resting state. Clock energy is measured with data stable around
-/// the edges and reset inactive. The clock pin gets one `internal_power`
-/// group per stored bit, with each holding edge's energy, under a `when`
-/// that also requires the reset released: no clock energy is stated for an
-/// asserted reset. Each output gets one unconditional group with its equal
-/// share of the capture energy beyond that hold, on each edge. The power decks load all outputs equally at
+/// clear and preset levels and stored bit: with the pins inactive, with one
+/// asserted and the bit at its reset state, and with both asserted and the
+/// first state variable at its `clear_preset_var1` level. A `leakage_power`
+/// group holds each resting state. Clock energy is measured with data
+/// stable around the edges and the pins inactive. The clock pin gets one
+/// `internal_power` group per stored bit, with each holding edge's energy,
+/// under a `when` that also requires every asynchronous pin inactive: no
+/// clock energy is stated for an asserted reset. Each output gets one
+/// unconditional group with its equal share of the capture energy beyond
+/// that hold, on each edge. The power decks load all outputs equally at
 /// the table load. Every energy follows [`internal_energy`]: supply charge
 /// around the edge, less the leakage of the rest that follows it, less
 /// C·V² for each rising loaded output.
 ///
 /// A cell with a `latch` group is a level-sensitive latch with one enable
 /// and one data input, each output equal to the state or its inverse and
-/// no asynchronous pin. `enable` names the enable, negated when the latch is
-/// open while the pin is low (`E'` or `!E`), and `data_in` the data. The
-/// data-to-output tables are combinational measurements over data slew and
-/// load with the latch open. The enable-to-output tables, over enable slew
+/// at most one asynchronous clear and one preset pin. `enable` names the
+/// enable, negated when the latch is open while the pin is low (`E'` or
+/// `!E`), and `data_in` the data. The data-to-output tables are
+/// combinational measurements over data slew and load with the latch open
+/// and the pins inactive. The enable-to-output tables, over enable slew
 /// and load, come from captures on the opening edge of the enable with the
-/// data changed while the latch was closed, at the enable's slew. The setup
-/// and hold tables over enable slew and data slew are searched as
+/// data changed while the latch was closed, at the enable's slew. The
+/// setup and hold tables over enable slew and data slew are searched as
 /// [`Sweep::setup_hold`] says against the closing edge, on the first output
-/// at the smallest load, and judged by the captured level alone. It gets no
-/// power group.
+/// at the smallest load, and judged by the captured level alone. A clear or
+/// preset pin gets its assertion tables and its recovery and removal
+/// tables against the closing edge as a flip-flop's do against its clock,
+/// and the declared levels under simultaneous clear and preset are checked
+/// with the latch open and closed, at each data level.
+///
+/// Leakage is measured for every realizable resting state by the enable,
+/// data and asynchronous pin levels and the stored bit. An open latch
+/// stores its data, so with the enable at its open level and the pins
+/// inactive there is one state per data level: six states without a reset.
+/// A pin asserted alone holds the bit at its reset state and both the first
+/// state variable at its `clear_preset_var1` level, as for a flip-flop,
+/// whether the latch is open or closed and at either data level. A
+/// `leakage_power` group holds each resting state. Enable energy is
+/// measured with the data at the stored bit and the pins inactive, as for
+/// a flip-flop's clock: the hold decks open and close the latch on the bit
+/// and the step decks open it onto the other bit. The enable pin gets one
+/// `internal_power` group per stored bit with the energy of each edge,
+/// under a `when` that also requires every asynchronous pin inactive, and
+/// each output gets one unconditional group with its share of the opening
+/// edge beyond the hold. Each output also gets one group related to the
+/// data: its equal share of the internal energy of the data through the
+/// open latch, the whole cell's with every output loaded. Every energy
+/// follows [`internal_energy`]. A simulator that does not implement
+/// [`Simulator::resting`] gets a latch's timing tables alone.
 ///
 /// Returns an error on unsupported cells, bad axes, unused inputs or any
 /// failed simulation or measurement.
@@ -968,6 +1132,65 @@ fn groups<'a>(items: &'a [Item<'a>], name: &'static str) -> impl Iterator<Item =
         Item::Group(group) if group.name == name => Some(group),
         _ => None,
     })
+}
+
+/// Reject the raw cell constructs that the scalar writer cannot represent.
+/// `state` names the state group a sequential planner accepts.
+fn validate_cell(cell: &Cell, group: &Group, state: Option<&'static str>) -> Result<(), Error> {
+    // Some groups (e.g. statetable and bus) are absent from the typed
+    // model. Do not turn those into unconditional scalar timing arcs.
+    for item in &group.items {
+        if let Item::Group(child) = item {
+            if !matches!(child.name, "pin" | "pg_pin") && Some(child.name) != state {
+                return Err(Error::Invalid(format!(
+                    "unsupported {} group in {}",
+                    child.name, cell.name
+                )));
+            }
+        }
+    }
+    if groups(&group.items, "pin").any(|p| {
+        p.items
+            .iter()
+            .any(|item| matches!(item, Item::Attr(a) if a.name == "three_state"))
+    }) {
+        return Err(Error::Invalid(format!(
+            "three-state output in {}",
+            cell.name
+        )));
+    }
+    identifier(&cell.name)?;
+    // The writer emits no `pg_pin` groups, so a function of the supply pins
+    // would name pins the library does not declare.
+    let mut states = state
+        .into_iter()
+        .flat_map(|name| groups(&group.items, name));
+    if states.any(|g| {
+        g.items
+            .iter()
+            .any(|item| matches!(item, Item::Attr(a) if a.name == "power_down_function"))
+    }) {
+        return Err(Error::Invalid(format!(
+            "unsupported power_down_function in {}",
+            cell.name
+        )));
+    }
+    Ok(())
+}
+
+/// The input pin names and the output pins of a cell, in declaration order.
+fn partition_pins(cell: &Cell) -> Result<(Vec<&str>, Vec<&Pin>), Error> {
+    let mut inputs = Vec::new();
+    let mut outputs = Vec::new();
+    for pin in &cell.pins {
+        identifier(&pin.name)?;
+        match pin.direction {
+            Direction::Input => inputs.push(pin.name.as_str()),
+            Direction::Output => outputs.push(pin),
+            _ => return Err(Error::Invalid(format!("unsupported pin {}", pin.name))),
+        }
+    }
+    Ok((inputs, outputs))
 }
 
 struct Job<'a> {
@@ -1229,10 +1452,12 @@ impl Job<'_> {
                         input,
                         output,
                         high,
+                        high_apart: false,
                         input_edge,
                         output_edge,
                         ramp_ps,
                         load_ff,
+                        also_loaded: &[],
                         input_v: volts(if input_edge == Rise {
                             t.input_rise
                         } else {

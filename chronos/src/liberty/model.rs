@@ -72,11 +72,12 @@ impl Library {
     ///
     /// The file must hold exactly one `library` group; statements beside it,
     /// such as `define ( ... ) ;`, are not looked at. The group must give all
-    /// six unit attributes and a template for every timing table that names
-    /// one. A power table that names a template must find a
-    /// `power_lut_template` of that name, or a `lu_table_template` of it;
-    /// `scalar`, the format's predefined template of one value, needs none.
-    /// Power tables support at most two axes, including template overrides.
+    /// six unit attributes and a template for every table that names one:
+    /// a timing table names a `lu_table_template`, and a power table a
+    /// `power_lut_template` of its name or a `lu_table_template` of it.
+    /// `scalar`, the format's predefined template of one value, needs none,
+    /// for a table of either kind. Power tables support at most two axes,
+    /// including template overrides.
     ///
     /// The five slew attributes are read as written, each at its default
     /// where the group does not state it ([`SlewThresholds`]). A threshold
@@ -533,9 +534,11 @@ const TIMING_TEMPLATE: &str = "lu_table_template";
 /// The name of the group that templates power tables.
 const POWER_TEMPLATE: &str = "power_lut_template";
 
-/// The name of the power template that the format defines beforehand: one
-/// value and no axis, for a pin whose energy depends on nothing (Liberty User
-/// Guide, ch. 8, "Scalar power_lut_template Group").
+/// The name of the template that the format defines beforehand, for either
+/// kind of table: one value and no axis, for a pin whose energy, delay,
+/// transition or constraint depends on nothing (Liberty User Guide, ch. 8,
+/// "Scalar power_lut_template Group"). A table of either kind that names it
+/// needs no template group.
 const SCALAR: &str = "scalar";
 
 /// A `lu_table_template` or `power_lut_template` group: the axes that the
@@ -1213,6 +1216,9 @@ pub struct Pin {
     /// The `function` attribute: the value of the pin in terms of the cell's
     /// pins and the state variables of its `ff` and `latch` groups.
     pub function: Option<Expr>,
+    /// Whether the pin states a `three_state` attribute: its `function` is
+    /// then not the whole of its value.
+    pub tristate: bool,
     /// The `capacitance` attribute, in femtofarads.
     pub capacitance: Option<f64>,
     /// The `rise_capacitance` attribute, in femtofarads.
@@ -1229,6 +1235,19 @@ pub struct Pin {
     /// The `fanout_load` attribute: what the pin counts for at its driver,
     /// a dimensionless number.
     pub fanout_load: Option<f64>,
+    /// The `min_pulse_width_high` attribute, in picoseconds: the least time
+    /// the pin may stay high.
+    pub min_pulse_width_high: Option<f64>,
+    /// The `min_pulse_width_low` attribute, in picoseconds: the least time
+    /// the pin may stay low.
+    pub min_pulse_width_low: Option<f64>,
+    /// The `min_period` attribute, in picoseconds: the least clock period at
+    /// the pin.
+    pub min_period: Option<f64>,
+    /// The `min_pulse_width` groups of the pin, in file order.
+    pub min_pulse_width: Vec<MinPulseWidth>,
+    /// The `minimum_period` groups of the pin, in file order.
+    pub minimum_period: Vec<MinimumPeriod>,
     /// The `related_power_pin` attribute: the supply pin that powers this
     /// signal pin.
     pub related_power_pin: Option<String>,
@@ -1266,9 +1285,17 @@ impl Pin {
         let function = expression(&group.items, "function", names)?;
         let mut timing = Vec::new();
         let mut internal_power = Vec::new();
+        let mut min_pulse_width = Vec::new();
+        let mut minimum_period = Vec::new();
         for item in &group.items {
             if let Item::Group(group) = item {
                 match group.name {
+                    "min_pulse_width" => {
+                        min_pulse_width.push(MinPulseWidth::from_group(group, units)?)
+                    }
+                    "minimum_period" => {
+                        minimum_period.push(MinimumPeriod::from_group(group, units)?)
+                    }
                     "timing" => timing.push(TimingArc::from_group(group, units, templates)?),
                     "internal_power" => {
                         internal_power.push(InternalPower::from_group(group, units, templates)?)
@@ -1281,6 +1308,11 @@ impl Pin {
             name,
             direction,
             function,
+            tristate: group.items.iter().any(|item| match item {
+                Item::Attr(attr) => attr.name == "three_state",
+                Item::ComplexAttr(attr) => attr.name == "three_state",
+                Item::Group(_) => false,
+            }),
             capacitance: optional(&group.items, "capacitance", units.capacitance)?,
             rise_capacitance: optional(&group.items, "rise_capacitance", units.capacitance)?,
             fall_capacitance: optional(&group.items, "fall_capacitance", units.capacitance)?,
@@ -1288,10 +1320,56 @@ impl Pin {
             max_capacitance: optional(&group.items, "max_capacitance", units.capacitance)?,
             max_fanout: optional(&group.items, "max_fanout", Scale::IDENTITY)?,
             fanout_load: optional(&group.items, "fanout_load", Scale::IDENTITY)?,
+            min_pulse_width_high: optional(&group.items, "min_pulse_width_high", units.time)?,
+            min_pulse_width_low: optional(&group.items, "min_pulse_width_low", units.time)?,
+            min_period: optional(&group.items, "min_period", units.time)?,
+            min_pulse_width,
+            minimum_period,
             related_power_pin: text(&group.items, "related_power_pin")?,
             related_ground_pin: text(&group.items, "related_ground_pin")?,
             timing,
             internal_power,
+        })
+    }
+}
+
+/// A `min_pulse_width` group of a pin (Liberty Reference Manual, "pin Group
+/// Description and Syntax", "min_pulse_width Group").
+#[derive(Debug, Clone, PartialEq)]
+pub struct MinPulseWidth {
+    /// The `constraint_high` attribute, in picoseconds.
+    pub constraint_high: Option<f64>,
+    /// The `constraint_low` attribute, in picoseconds.
+    pub constraint_low: Option<f64>,
+    /// The `when` condition, as written.
+    pub when: Option<String>,
+}
+
+impl MinPulseWidth {
+    fn from_group(group: &Group<'_>, units: Units) -> Result<Self, LibertyError> {
+        Ok(Self {
+            constraint_high: optional(&group.items, "constraint_high", units.time)?,
+            constraint_low: optional(&group.items, "constraint_low", units.time)?,
+            when: text(&group.items, "when")?,
+        })
+    }
+}
+
+/// A `minimum_period` group of a pin (Liberty Reference Manual, "pin Group
+/// Description and Syntax", "minimum_period Group").
+#[derive(Debug, Clone, PartialEq)]
+pub struct MinimumPeriod {
+    /// The `constraint` attribute, in picoseconds.
+    pub constraint: Option<f64>,
+    /// The `when` condition, as written.
+    pub when: Option<String>,
+}
+
+impl MinimumPeriod {
+    fn from_group(group: &Group<'_>, units: Units) -> Result<Self, LibertyError> {
+        Ok(Self {
+            constraint: optional(&group.items, "constraint", units.time)?,
+            when: text(&group.items, "when")?,
         })
     }
 }
@@ -1730,39 +1808,11 @@ impl PowerTable {
             return Err(LibertyError::ThirdPowerAxis { span });
         }
         if reference.unquoted() == SCALAR {
-            return Self::scalar(group, kind, units);
+            return Ok(Self::Scalar(scalar(group, kind, units)?));
         }
         Ok(Self::Table(Table::from_reference(
             group, reference, kind, units, templates,
         )?))
-    }
-
-    /// Reads one scalar value. An explicit singleton `index_1` still
-    /// denotes just one point and has no axis unit to scale.
-    fn scalar(group: &Group<'_>, kind: TableKind, units: Units) -> Result<Self, LibertyError> {
-        if let Some(index) = complex(&group.items, "index_1")? {
-            if numbers(Scale::IDENTITY, index)?.len() != 1 {
-                return Err(LibertyError::ScalarPowerIndex { span: index.span });
-            }
-        }
-        if let Some(index) = complex(&group.items, "index_2")? {
-            return Err(LibertyError::ScalarPowerIndex { span: index.span });
-        }
-        let values = complex(&group.items, "values")?.ok_or(LibertyError::MissingAttribute {
-            group: kind.name(),
-            attribute: "values",
-            span: group.name_span,
-        })?;
-        let span = values.span;
-        let values = numbers(units.energy(), values)?;
-        match values[..] {
-            [value] => Ok(Self::Scalar(value)),
-            _ => Err(LibertyError::ValueCount {
-                expected: 1,
-                found: values.len(),
-                span,
-            }),
-        }
     }
 
     /// The NLDM table, or `None` for the one value of a `scalar` table.
@@ -1791,7 +1841,12 @@ impl PowerTable {
 ///
 /// The model records what the file says and fills in no default: every
 /// attribute and every table is optional. The tables are in canonical units,
-/// with their axes taken from the table itself or from its template.
+/// picoseconds, with their axes taken from the table itself or from its
+/// template; one that names the predefined `scalar` template keeps its one
+/// value alone. An arc of a `timing_type` the analysis does not time, such
+/// as `min_pulse_width` or `three_state_enable`, is read like any other: it
+/// keeps its type and its tables, and the graph alone decides what it does
+/// with them.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TimingArc {
     /// The `related_pin` attribute.
@@ -1800,6 +1855,10 @@ pub struct TimingArc {
     pub timing_sense: Option<TimingSense>,
     /// The `timing_type` attribute.
     pub timing_type: Option<TimingType>,
+    /// The `when` attribute: the state of the cell's other pins in which the
+    /// arc applies. One that is not an expression of the `function` grammar is
+    /// read as a condition that nothing decides.
+    pub when: Option<Expr>,
     /// The `cell_rise` table.
     pub cell_rise: Option<Table>,
     /// The `cell_fall` table.
@@ -1824,6 +1883,9 @@ impl TimingArc {
             related_pin: related_pin(&group.items)?,
             timing_sense: keyword(&group.items, "timing_sense", TimingSense::from_name)?,
             timing_type: keyword(&group.items, "timing_type", TimingType::from_name)?,
+            // No pin has an empty name, so it stays unknown.
+            when: text(&group.items, "when")?
+                .map(|when| Expr::parse(&when).unwrap_or_else(|_| Expr::Var(String::new()))),
             ..Self::default()
         };
         for item in &group.items {
@@ -1917,6 +1979,9 @@ fn optional(
 /// hold.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Table {
+    /// The one value of a timing table that names the predefined `scalar`
+    /// template: no axis, and the same value whatever it is read at.
+    Scalar(f64),
     /// A table over one variable.
     One {
         /// What the axis holds.
@@ -1937,13 +2002,20 @@ pub enum Table {
 
 impl Table {
     /// Reads a table group, `kind` saying which table it is.
+    ///
+    /// A group that names the predefined `scalar` template holds one value
+    /// and needs no template group.
     fn from_group(
         group: &Group<'_>,
         kind: TableKind,
         units: Units,
         templates: Templates<'_>,
     ) -> Result<Self, LibertyError> {
-        Self::from_reference(group, reference(group, kind)?, kind, units, templates)
+        let reference = reference(group, kind)?;
+        if reference.unquoted() == SCALAR {
+            return Ok(Self::Scalar(scalar(group, kind, units)?));
+        }
+        Self::from_reference(group, reference, kind, units, templates)
     }
 
     /// Reads a table group that names the template `reference`: its argument,
@@ -2064,59 +2136,100 @@ impl Table {
         })
     }
 
-    /// What the first axis holds.
-    pub fn variable_1(&self) -> Variable {
+    /// What the first axis holds, or `None` for a [`scalar`](Self::Scalar)
+    /// table, which has no axis.
+    pub fn variable_1(&self) -> Option<Variable> {
         match self {
-            Self::One { variable_1, .. } | Self::Two { variable_1, .. } => *variable_1,
+            Self::One { variable_1, .. } | Self::Two { variable_1, .. } => Some(*variable_1),
+            Self::Scalar(_) => None,
         }
     }
 
-    /// What the second axis holds, or `None` for a one-dimensional table.
+    /// What the second axis holds, or `None` for a one-dimensional or a
+    /// [`scalar`](Self::Scalar) table.
     pub fn variable_2(&self) -> Option<Variable> {
         match self {
-            Self::One { .. } => None,
+            Self::One { .. } | Self::Scalar(_) => None,
             Self::Two { variable_2, .. } => Some(*variable_2),
         }
     }
 
     /// The points of the first axis, strictly increasing and in canonical
-    /// units.
+    /// units; none for a [`scalar`](Self::Scalar) table.
     pub fn axis1(&self) -> &[f64] {
         match self {
             Self::One { table, .. } => table.axis(),
             Self::Two { table, .. } => table.axis1(),
+            Self::Scalar(_) => &[],
         }
     }
 
     /// The points of the second axis, strictly increasing and in canonical
-    /// units, or `None` for a one-dimensional table.
+    /// units, or `None` for a one-dimensional or a [`scalar`](Self::Scalar)
+    /// table.
     pub fn axis2(&self) -> Option<&[f64]> {
         match self {
-            Self::One { .. } => None,
+            Self::One { .. } | Self::Scalar(_) => None,
             Self::Two { table, .. } => Some(table.axis2()),
         }
     }
 
     /// The table values, in canonical units. A two-dimensional table keeps
-    /// them row by row, one row per point of the first axis.
+    /// them row by row, one row per point of the first axis; a
+    /// [`scalar`](Self::Scalar) table has one.
     pub fn values(&self) -> &[f64] {
         match self {
             Self::One { table, .. } => table.values(),
             Self::Two { table, .. } => table.values(),
+            Self::Scalar(value) => std::slice::from_ref(value),
         }
     }
 
     /// Evaluates the table at `x` along the first axis and `y` along the
     /// second, both in canonical units.
     ///
-    /// A one-dimensional table reads `x` alone. Between axis points the value
-    /// is interpolated and beyond them extrapolated, as [`Table1d::eval`] and
-    /// [`Table2d::eval`] do.
+    /// A one-dimensional table reads `x` alone, and a
+    /// [`scalar`](Self::Scalar) table reads neither. Between axis points the
+    /// value is interpolated and beyond them extrapolated, as [`Table1d::eval`]
+    /// and [`Table2d::eval`] do.
     pub fn eval(&self, x: f64, y: f64) -> f64 {
         match self {
             Self::One { table, .. } => table.eval(x),
             Self::Two { table, .. } => table.eval(x, y),
+            Self::Scalar(value) => *value,
         }
+    }
+}
+
+/// The one value of a table that names the predefined `scalar` template, in
+/// the unit of its `kind`. An explicit singleton `index_1` still denotes
+/// just one point and has no axis unit to scale.
+fn scalar(group: &Group<'_>, kind: TableKind, units: Units) -> Result<f64, LibertyError> {
+    if let Some(span) = third_axis(&group.items) {
+        return Err(LibertyError::ScalarIndex { span });
+    }
+    if let Some(index) = complex(&group.items, "index_1")? {
+        if numbers(Scale::IDENTITY, index)?.len() != 1 {
+            return Err(LibertyError::ScalarIndex { span: index.span });
+        }
+    }
+    if let Some(index) = complex(&group.items, "index_2")? {
+        return Err(LibertyError::ScalarIndex { span: index.span });
+    }
+    let values = complex(&group.items, "values")?.ok_or(LibertyError::MissingAttribute {
+        group: kind.name(),
+        attribute: "values",
+        span: group.name_span,
+    })?;
+    let span = values.span;
+    let values = numbers(kind.scale(units), values)?;
+    match values[..] {
+        [value] => Ok(value),
+        _ => Err(LibertyError::ValueCount {
+            expected: 1,
+            found: values.len(),
+            span,
+        }),
     }
 }
 
@@ -2236,9 +2349,13 @@ impl TableKind {
 /// What a table axis holds, which decides the unit its points are written in.
 ///
 /// The first four are names a `lu_table_template` uses (Liberty User Guide,
-/// ch. 7, "lu_table_template Group") and the last two those a
+/// ch. 7, "lu_table_template Group") and the next two those a
 /// `power_lut_template` uses (ch. 8, "power_lut_template Group"). The reader
-/// takes any of them in a template of either kind.
+/// takes any of them in a template of either kind. The last is the second
+/// axis of a `driver_waveform` template, which the SKY130 libraries declare
+/// as a `lu_table_template` beside their timing templates: the voltage at
+/// the driving pin as a fraction of the supply, so its points are plain
+/// numbers that no library unit scales.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Variable {
     /// The transition at the input of the arc.
@@ -2255,6 +2372,10 @@ pub enum Variable {
     /// The load of the net of the output that the `internal_power` group's
     /// `equal_or_opposite_output` names, as a `power_lut_template` names it.
     EqualOrOppositeOutputNetCapacitance,
+    /// The voltage at a pin as a fraction of the supply voltage, as a
+    /// `driver_waveform` template names it. Its points are scaled by no
+    /// library unit.
+    NormalizedVoltage,
 }
 
 impl Variable {
@@ -2267,6 +2388,7 @@ impl Variable {
             "related_pin_transition" => Self::RelatedPinTransition,
             "input_transition_time" => Self::InputTransitionTime,
             "equal_or_opposite_output_net_capacitance" => Self::EqualOrOppositeOutputNetCapacitance,
+            "normalized_voltage" => Self::NormalizedVoltage,
             _ => return None,
         })
     }
@@ -2281,6 +2403,7 @@ impl Variable {
             Self::TotalOutputNetCapacitance | Self::EqualOrOppositeOutputNetCapacitance => {
                 Quantity::Capacitance
             }
+            Self::NormalizedVoltage => Quantity::Dimensionless,
         }
     }
 }
@@ -2356,6 +2479,8 @@ pub enum TimingType {
     ThreeStateDisableRise,
     /// `three_state_disable_fall`.
     ThreeStateDisableFall,
+    /// `three_state_enable`.
+    ThreeStateEnable,
     /// `rising_edge`.
     RisingEdge,
     /// `falling_edge`.
@@ -2378,12 +2503,20 @@ pub enum TimingType {
     RemovalFalling,
     /// `non_unate`.
     NonUnate,
+    /// `non_seq_setup_rising`: a non-sequential setup check between two
+    /// pins of one cell, such as the set and reset of a flip-flop.
+    NonSeqSetupRising,
+    /// `non_seq_hold_rising`: a non-sequential hold check between two pins
+    /// of one cell.
+    NonSeqHoldRising,
     /// `clear`.
     Clear,
     /// `preset`.
     Preset,
     /// `minimum_period`.
     MinimumPeriod,
+    /// `min_pulse_width`.
+    MinPulseWidth,
     /// `max_clock_tree_path`.
     MaxClockTreePath,
     /// `min_clock_tree_path`.
@@ -2411,6 +2544,7 @@ impl TimingType {
             "three_state_disable" => Self::ThreeStateDisable,
             "three_state_disable_rise" => Self::ThreeStateDisableRise,
             "three_state_disable_fall" => Self::ThreeStateDisableFall,
+            "three_state_enable" => Self::ThreeStateEnable,
             "rising_edge" => Self::RisingEdge,
             "falling_edge" => Self::FallingEdge,
             "setup_rising" => Self::SetupRising,
@@ -2422,9 +2556,12 @@ impl TimingType {
             "removal_rising" => Self::RemovalRising,
             "removal_falling" => Self::RemovalFalling,
             "non_unate" => Self::NonUnate,
+            "non_seq_setup_rising" => Self::NonSeqSetupRising,
+            "non_seq_hold_rising" => Self::NonSeqHoldRising,
             "clear" => Self::Clear,
             "preset" => Self::Preset,
             "minimum_period" => Self::MinimumPeriod,
+            "min_pulse_width" => Self::MinPulseWidth,
             "max_clock_tree_path" => Self::MaxClockTreePath,
             "min_clock_tree_path" => Self::MinClockTreePath,
             "nochange_high_high" => Self::NochangeHighHigh,
@@ -2551,8 +2688,9 @@ pub enum LibertyError {
         /// The third variable or index declaration.
         span: Span,
     },
-    /// A scalar power table gives indices incompatible with a single point.
-    ScalarPowerIndex {
+    /// A scalar table, of timing or of power, gives indices incompatible
+    /// with a single point.
+    ScalarIndex {
         /// The index declaration.
         span: Span,
     },
@@ -2640,7 +2778,7 @@ impl LibertyError {
             | Self::DuplicateName { span, .. }
             | Self::MissingTemplate { span, .. }
             | Self::ThirdPowerAxis { span }
-            | Self::ScalarPowerIndex { span }
+            | Self::ScalarIndex { span }
             | Self::ValueCount { span, .. }
             | Self::InvalidTable { span, .. }
             | Self::StateVariables { span, .. }
@@ -2703,8 +2841,8 @@ impl fmt::Display for LibertyError {
                 write!(f, "no {groups} named {template:?}, referenced by {table}")
             }
             Self::ThirdPowerAxis { .. } => f.write_str("power tables support at most two axes"),
-            Self::ScalarPowerIndex { .. } => {
-                f.write_str("a scalar power table allows only an optional index_1 with one point")
+            Self::ScalarIndex { .. } => {
+                f.write_str("a scalar table allows only an optional index_1 with one point")
             }
             Self::ValueCount {
                 expected, found, ..

@@ -3,10 +3,10 @@
 //! `.global` ones, cannot couple two measurements. Decks go to ngspice on
 //! stdin.
 
-use super::flop::{at_rail, state_outputs};
+use super::flop::{at_rail, control_pins, named_pin, resets, state_outputs, ResetPin};
 use super::{
     flop, identifier, other, ramp_lead, Assertion, Capture, Corner, Error, Measurement, Outcome,
-    Reset, Rest, Simulator, Stimulus,
+    Reset, Rest, Simulator, Stimulus, Toggle, Toggled,
 };
 use chronos::liberty::{Cell, Direction};
 use chronos::sta::Transition::{self, Fall, Rise};
@@ -34,7 +34,17 @@ const ASSERTION_CROSSINGS: [(&str, &str); 3] = [
 /// The ngspice backend. Use only trusted SPICE input, including any files
 /// referenced by `.include`. Subcircuit terminals are in Liberty pin order
 /// followed by supply and ground. Each transient runs separately after a
-/// listing-only invocation for the group of stimuli.
+/// listing-only invocation for the group of stimuli. Before listing a
+/// sequential batch, the backend checks that every declared `clear` and
+/// `preset` names its own input pin, and that each requested asynchronous
+/// control is one of them, with the declared polarity for a capture or
+/// assertion. Clock, data, observed output and controls must have distinct
+/// terminals of the appropriate direction. When clear and preset are both
+/// asserted, a resting request must specify the forced value of the first
+/// state variable. A latch with an asynchronous pin asserted must request
+/// that pin's reset state at either enable level, and one resting open with
+/// no pin asserted must request its data as the stored bit.
+/// Invalid requests return [`Error::Invalid`] before simulation.
 pub struct Ngspice<'a> {
     /// Model and subcircuit definitions, without a title, analyses or `.end`.
     pub source: &'a str,
@@ -84,6 +94,22 @@ impl<'a> Ngspice<'a> {
         .unwrap();
         if p.load_ff > 0.0 {
             writeln!(deck, "C{prefix}load {output} 0 {}f", p.load_ff).unwrap();
+            for (j, pin) in cell.pins.iter().enumerate() {
+                if p.also_loaded.contains(&pin.name.as_str()) {
+                    writeln!(deck, "C{prefix}load{j} {prefix}unused{j} 0 {}f", p.load_ff).unwrap();
+                }
+            }
+        }
+        let high_apart = |name: &str| p.high_apart && name != p.input && p.high.contains(&name);
+        for (j, pin) in cell.pins.iter().enumerate() {
+            if high_apart(&pin.name) {
+                writeln!(
+                    deck,
+                    "V{prefix}high{j} {prefix}high{j} 0 {}",
+                    corner.voltage
+                )
+                .unwrap();
+            }
         }
         write!(deck, "X{prefix}cell").unwrap();
         for (j, pin) in cell.pins.iter().enumerate() {
@@ -93,6 +119,8 @@ impl<'a> Ngspice<'a> {
                 write!(deck, " {output}").unwrap();
             } else if pin.direction == Direction::Output {
                 write!(deck, " {prefix}unused{j}").unwrap();
+            } else if high_apart(&pin.name) {
+                write!(deck, " {prefix}high{j}").unwrap();
             } else if p.high.contains(&pin.name.as_str()) {
                 write!(deck, " {supply}").unwrap();
             } else {
@@ -161,7 +189,11 @@ impl<'a> Ngspice<'a> {
     // the capture decks. The clock then returns and, when the state rests
     // at the active level, captures the same bit again, so that the stored
     // bit is set wherever the clock rests. Last, the data takes its level:
-    // the cell holds the stored bit against it. After the settling time the
+    // the cell holds the stored bit against it. For a latch the clock is
+    // the enable and its active edge the opening one: the initializing edge
+    // opens the latch to `state_high`, the return closes it on that bit,
+    // and an open rest opens it again with the data already at the bit.
+    // After the settling time the
     // cell rests `rest_ps`, and the supply current is averaged over the
     // latter half of that rest, by which time the charge an edge left on the
     // cell's nodes has returned to the supply.
@@ -170,6 +202,7 @@ impl<'a> Ngspice<'a> {
         cell: &Cell,
         corner: Corner,
         r: &Rest<'_>,
+        toggle: Option<&Toggle<'_>>,
         prefix: &str,
     ) -> Result<String, Error> {
         let volts = corner.voltage;
@@ -218,19 +251,46 @@ impl<'a> Ngspice<'a> {
         } else {
             returned + r.clock_ramp_ps / 2.0
         };
-        let until = last + self.settle_ps + self.rest_ps;
+        let rested = last + self.settle_ps + self.rest_ps;
         let mut step = self.step_ps.min(r.clock_ramp_ps / 100.0);
         if steps {
             step = step.min(r.data_ramp_ps / 100.0);
         }
+        // A toggle follows the resting state: the start and end of each of
+        // its two ramps.
+        let mut until = rested;
+        let mut ramps = [(0.0, 0.0); 2];
+        if let Some(toggle) = toggle {
+            for (window, ramp_ps) in ramps.iter_mut().zip(toggle.ramps_ps) {
+                *window = (until, until + ramp_ps);
+                until += ramp_ps + toggle.settle_ps + self.settle_ps;
+                step = step.min(ramp_ps / 100.0);
+            }
+        }
+        // The source of the toggled pin leaves `from` and returns to it.
+        let toggled = |points: &mut Vec<(f64, f64)>, from: f64| {
+            let to = volts - from;
+            for ((start, end), (from, to)) in ramps.into_iter().zip([(from, to), (to, from)]) {
+                points.extend([(start, from), (end, to)]);
+            }
+        };
+        if toggle.is_some_and(|toggle| toggle.pin == r.data) {
+            toggled(&mut transitions, data_to);
+        }
+        if toggle.is_some_and(|toggle| toggle.pin == r.clock) {
+            toggled(&mut edges, level(r.clock_high));
+        }
         let supply = format!("{prefix}supply");
         let clock = format!("{prefix}ck");
         let data = format!("{prefix}d");
-        let reset = format!("{prefix}rst");
         let mut deck = format!(
             "chronos resting-state characterization\n{}\n.temp {}\nV{prefix}dd {supply} 0 {volts}\n",
             self.source, corner.temperature
         );
+        // The charge of one edge is a few femtocoulombs.
+        if toggle.is_some() {
+            deck.push_str(".options reltol=1e-5\n");
+        }
         writeln!(
             deck,
             "V{clock} {clock} 0 PWL({})\nV{data} {data} 0 PWL({})",
@@ -238,9 +298,26 @@ impl<'a> Ngspice<'a> {
             pwl(&data, &transitions)?
         )
         .unwrap();
-        if let Some((_, high)) = r.reset {
-            writeln!(deck, "V{reset} {reset} 0 {}", level(high)).unwrap();
+        let resets: Vec<_> = r
+            .resets
+            .iter()
+            .enumerate()
+            .map(|(index, &(name, high))| (name, reset_node(prefix, index), high))
+            .collect();
+        for (name, node, high) in &resets {
+            let waveform = if toggle.is_some_and(|toggle| toggle.pin == *name) {
+                let mut points = vec![(0.0, level(*high))];
+                toggled(&mut points, level(*high));
+                format!("PWL({})", pwl(node, &points)?)
+            } else {
+                level(*high).to_string()
+            };
+            writeln!(deck, "V{node} {node} 0 {waveform}").unwrap();
         }
+        let nodes: Vec<_> = resets
+            .iter()
+            .map(|(name, node, _)| (*name, node.as_str()))
+            .collect();
         let mut outputs = Vec::new();
         write!(deck, "X{prefix}cell").unwrap();
         for (j, pin) in cell.pins.iter().enumerate() {
@@ -248,8 +325,8 @@ impl<'a> Ngspice<'a> {
                 write!(deck, " {clock}").unwrap();
             } else if pin.name == r.data {
                 write!(deck, " {data}").unwrap();
-            } else if r.reset.is_some_and(|(name, _)| name == pin.name) {
-                write!(deck, " {reset}").unwrap();
+            } else if let Some((_, node)) = nodes.iter().find(|(name, _)| *name == pin.name) {
+                write!(deck, " {node}").unwrap();
             } else if pin.direction == Direction::Output {
                 let node = format!("{prefix}out{j}");
                 write!(deck, " {node}").unwrap();
@@ -259,6 +336,35 @@ impl<'a> Ngspice<'a> {
             }
         }
         writeln!(deck, " {supply} 0 {}", cell.name).unwrap();
+        if let Some(toggle) = toggle {
+            for (i, node) in outputs.iter().enumerate() {
+                if toggle.load_ff > 0.0 {
+                    writeln!(deck, "C{prefix}load{i} {node} 0 {}f", toggle.load_ff).unwrap();
+                }
+                // The level before the first edge and after each of the
+                // two, and the excursion from the first edge on.
+                let [(first, _), (second, _)] = ramps;
+                let last = until - step;
+                writeln!(
+                    deck,
+                    ".meas tran before{i} FIND v({node}) AT={first}p\n\
+                     .meas tran between{i} FIND v({node}) AT={second}p\n\
+                     .meas tran after{i} FIND v({node}) AT={last}p\n\
+                     .meas tran min{i} MIN v({node}) FROM={first}p TO={until}p\n\
+                     .meas tran max{i} MAX v({node}) FROM={first}p TO={until}p"
+                )
+                .unwrap();
+            }
+            let [(first, _), (second, _)] = ramps;
+            writeln!(
+                deck,
+                ".meas tran e_out INTEG i(V{prefix}dd) FROM={first}p TO={second}p\n\
+                 .meas tran e_back INTEG i(V{prefix}dd) FROM={second}p TO={until}p\n\
+                 .tran {step}p {until}p 0 {step}p"
+            )
+            .unwrap();
+            return Ok(deck);
+        }
         let window = format!("FROM={}p TO={until}p", until - self.rest_ps / 2.0);
         for (i, node) in outputs.iter().enumerate() {
             writeln!(deck, ".meas tran min{i} MIN v({node}) {window}").unwrap();
@@ -277,6 +383,8 @@ impl<'a> Ngspice<'a> {
         cell: &Cell,
         corner: Corner,
         c: &Capture,
+        controls: &Controls<'_>,
+        reset_index: Option<usize>,
         prefix: &str,
     ) -> Result<String, Error> {
         let volts = corner.voltage;
@@ -354,33 +462,42 @@ impl<'a> Ngspice<'a> {
         writeln!(deck, "V{clock} {clock} 0 PWL({})", pwl(c.clock, &edges)?).unwrap();
         writeln!(deck, "V{data} {data} 0 PWL({})", pwl(c.data, &transitions)?).unwrap();
         // A clear or preset pin asserts its reset at one rail and releases to
-        // the other over one ramp.
-        let reset = format!("{prefix}rst");
-        if let Some(pin) = c.reset {
-            let (_, active_high) = pin.pin();
-            let asserted = if active_high { volts } else { 0.0 };
+        // the other over one ramp; one the capture does not name rests
+        // inactive.
+        let resets: Vec<_> = controls
+            .pins
+            .iter()
+            .enumerate()
+            .map(|(index, &(pin, active_high))| (pin, reset_node(prefix, index), active_high))
+            .collect();
+        let nodes: Vec<_> = resets
+            .iter()
+            .map(|(name, node, _)| (*name, node.as_str()))
+            .collect();
+        for (name, node, active_high) in &resets {
+            let asserted = if *active_high { volts } else { 0.0 };
             let inactive = volts - asserted;
-            let waveform = match pin {
-                Reset::Released {
+            let waveform = match c.reset.filter(|reset| reset.pin().0 == *name) {
+                Some(Reset::Released {
                     release_at_ps,
                     ramp_ps,
                     ..
-                } => {
+                }) => {
                     let mut points = vec![(0.0, asserted)];
                     ramp(
                         &mut points,
                         release_at_ps,
-                        lead(if active_high { Fall } else { Rise }),
+                        lead(if *active_high { Fall } else { Rise }),
                         asserted,
                         inactive,
                         ramp_ps,
                     );
-                    format!("PWL({})", pwl(&reset, &points)?)
+                    format!("PWL({})", pwl(node, &points)?)
                 }
-                Reset::Asserted { .. } => format!("{asserted}"),
-                Reset::Inactive { .. } => format!("{inactive}"),
+                Some(Reset::Asserted { .. }) => format!("{asserted}"),
+                _ => format!("{inactive}"),
             };
-            writeln!(deck, "V{reset} {reset} 0 {waveform}").unwrap();
+            writeln!(deck, "V{node} {node} 0 {waveform}").unwrap();
         }
         for (j, pin) in cell.pins.iter().enumerate() {
             if c.load_ff > 0.0
@@ -395,15 +512,7 @@ impl<'a> Ngspice<'a> {
                 writeln!(deck, "C{prefix}load{j} {node} 0 {}f", c.load_ff).unwrap();
             }
         }
-        instance(
-            &mut deck,
-            cell,
-            prefix,
-            c.clock,
-            c.data,
-            c.output,
-            c.reset.as_ref().map(|reset| reset.pin().0),
-        );
+        instance(&mut deck, cell, prefix, c.clock, c.data, c.output, &nodes);
         // Each target is the first output crossing after the clock returned,
         // long after the initializing capture settled.
         let clock_v = if c.clock_edge == Rise {
@@ -449,9 +558,13 @@ impl<'a> Ngspice<'a> {
         let returning: Vec<f64> = c.data_at_ps.and_then(|(_, at)| at).into_iter().collect();
         let (clock_from, clock_to) = window(measured, c.clock_ramp_ps, &returning);
         for (key, source, bounds) in [
-            ("q_ck", &clock, Some((clock_from, clock_to))),
-            ("q_d", &data, data_window),
-            ("q_r", &reset, release),
+            ("q_ck", clock.as_str(), Some((clock_from, clock_to))),
+            ("q_d", data.as_str(), data_window),
+            (
+                "q_r",
+                reset_index.map_or("", |i| resets[i].1.as_str()),
+                release,
+            ),
         ] {
             if let Some((from, to)) = bounds {
                 writeln!(
@@ -487,6 +600,8 @@ impl<'a> Ngspice<'a> {
         cell: &Cell,
         corner: Corner,
         a: &Assertion,
+        controls: &Controls<'_>,
+        primary: usize,
         prefix: &str,
     ) -> Result<String, Error> {
         let volts = corner.voltage;
@@ -507,7 +622,6 @@ impl<'a> Ngspice<'a> {
         let clock = format!("{prefix}ck");
         let data = format!("{prefix}d");
         let output = format!("{prefix}q");
-        let reset = format!("{prefix}rst");
         let mut deck = format!(
             "chronos sequential characterization\n{}\n.temp {}\n.options reltol=1e-5\nV{prefix}dd {supply} 0 {volts}\n",
             self.source, corner.temperature
@@ -522,33 +636,46 @@ impl<'a> Ngspice<'a> {
         writeln!(deck, "V{clock} {clock} 0 PWL({})", pwl(&clock, &edges)?).unwrap();
         let level = if a.data_high { volts } else { 0.0 };
         writeln!(deck, "V{data} {data} 0 {level}").unwrap();
-        // The pin asserts its reset at one rail, from the other over one ramp.
+        // The pin asserts its reset at one rail, from the other over one
+        // ramp. A second asserting pin crosses its own threshold at the
+        // same time. Every other asynchronous pin rests inactive.
         let assertion = if a.active_high { Rise } else { Fall };
-        let asserted = if a.active_high { volts } else { 0.0 };
-        let inactive = volts - asserted;
-        let mut points = vec![(0.0, inactive)];
-        ramp(
-            &mut points,
-            a.assert_at_ps,
-            lead(assertion),
-            inactive,
-            asserted,
-            a.ramp_ps,
-        );
-        writeln!(deck, "V{reset} {reset} 0 PWL({})", pwl(&reset, &points)?).unwrap();
-        let assert_start = points[1].0;
+        let assert_start = a.assert_at_ps - lead(assertion) * a.ramp_ps;
+        let mut nodes = Vec::new();
+        for (index, &(pin, active_high)) in controls.pins.iter().enumerate() {
+            let node = reset_node(prefix, index);
+            let asserted = if active_high { volts } else { 0.0 };
+            let inactive = volts - asserted;
+            let source = if index == primary || a.asserted.is_some_and(|(name, _)| name == pin) {
+                let mut points = vec![(0.0, inactive)];
+                ramp(
+                    &mut points,
+                    a.assert_at_ps,
+                    lead(if active_high { Rise } else { Fall }),
+                    inactive,
+                    asserted,
+                    a.ramp_ps,
+                );
+                format!("PWL({})", pwl(&node, &points)?)
+            } else {
+                format!("{inactive}")
+            };
+            writeln!(deck, "V{node} {node} 0 {source}").unwrap();
+            nodes.push((pin, node));
+        }
+        let reset = &nodes[primary].1;
         if a.load_ff > 0.0 {
             writeln!(deck, "C{prefix}load {output} 0 {}f", a.load_ff).unwrap();
+            if a.load_all_outputs {
+                for (j, pin) in cell.pins.iter().enumerate() {
+                    if pin.direction == Direction::Output && pin.name != a.output {
+                        writeln!(deck, "C{prefix}load{j} {prefix}unused{j} 0 {}f", a.load_ff)
+                            .unwrap();
+                    }
+                }
+            }
         }
-        instance(
-            &mut deck,
-            cell,
-            prefix,
-            a.clock,
-            a.data,
-            a.output,
-            Some(a.pin),
-        );
+        instance(&mut deck, cell, prefix, a.clock, a.data, a.output, &nodes);
         // Search from the start of the assertion ramp. Each time is
         // relative to the input crossing, so it can be negative. Use the
         // last crossings in both directions to distinguish the transition
@@ -574,12 +701,25 @@ impl<'a> Ngspice<'a> {
         .unwrap();
         writeln!(
             deck,
+            ".meas tran e_a INTEG i(V{prefix}dd) FROM={assert_start}p TO={end}p"
+        )
+        .unwrap();
+        writeln!(
+            deck,
             ".meas tran initial FIND v({output}) AT={assert_start}p"
         )
         .unwrap();
-        // The last solver point can fall just short of the stop time.
-        writeln!(deck, ".meas tran final FIND v({output}) AT={}p", end - step).unwrap();
-        writeln!(deck, ".tran {step}p {end}p 0 {step}p").unwrap();
+        // The last solver point can fall short of the stop time. For the
+        // simultaneous level check, allow the full settling interval and
+        // run one step past the sample. Single-pin arc decks keep their
+        // original measurement window.
+        let (sample, stop) = if a.asserted.is_some() {
+            (end, end + step)
+        } else {
+            (end - step, end)
+        };
+        writeln!(deck, ".meas tran final FIND v({output}) AT={sample}p").unwrap();
+        writeln!(deck, ".tran {step}p {stop}p 0 {step}p").unwrap();
         Ok(deck)
     }
 
@@ -603,9 +743,8 @@ impl<'a> Ngspice<'a> {
     // Looking for an unused prefix also keeps generated instance and device
     // names clear of the model, without a second implementation of SPICE syntax.
     fn testbench_prefix(&self, mut probe: String) -> Result<String, Error> {
-        probe.push_str(".control\nlisting deck\nquit\n.endc\n.end\n");
-        let output = run(&probe).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
-        let log = simulator_log(&output)?;
+        probe.push_str(".control\nlisting deck\nquit\n.endc\n");
+        let log = execute(probe)?;
         unused_prefix(&log)
     }
 }
@@ -679,9 +818,9 @@ fn pwl(pin: &str, points: &[(f64, f64)]) -> Result<String, Error> {
 }
 
 /// Append the instance of a sequential cell to `deck`: the Liberty pins
-/// `clock`, `data`, `output` and the asynchronous `reset` on the testbench
-/// nodes of `prefix`, every other output on a spare node and every other
-/// input grounded, then supply and ground.
+/// `clock`, `data` and `output` on the testbench nodes of `prefix`, each
+/// asynchronous pin in `resets` on the node beside it, every other output
+/// on a spare node and every other input grounded, then supply and ground.
 fn instance(
     deck: &mut String,
     cell: &Cell,
@@ -689,7 +828,7 @@ fn instance(
     clock: &str,
     data: &str,
     output: &str,
-    reset: Option<&str>,
+    resets: &[(&str, impl std::fmt::Display)],
 ) {
     write!(deck, "X{prefix}cell").unwrap();
     for (j, pin) in cell.pins.iter().enumerate() {
@@ -699,8 +838,8 @@ fn instance(
             write!(deck, " {prefix}d").unwrap();
         } else if pin.name == output {
             write!(deck, " {prefix}q").unwrap();
-        } else if reset == Some(pin.name.as_str()) {
-            write!(deck, " {prefix}rst").unwrap();
+        } else if let Some((_, node)) = resets.iter().find(|(name, _)| *name == pin.name) {
+            write!(deck, " {node}").unwrap();
         } else if pin.direction == Direction::Output {
             write!(deck, " {prefix}unused{j}").unwrap();
         } else {
@@ -708,6 +847,125 @@ fn instance(
         }
     }
     writeln!(deck, " {prefix}supply 0 {}", cell.name).unwrap();
+}
+
+/// Resolve requests to the cell's declared clear and preset before the
+/// backend starts ngspice, including for the listing-only probe.
+struct Controls<'a> {
+    cell: &'a Cell,
+    pins: Vec<(&'a str, bool)>,
+}
+
+impl<'a> Controls<'a> {
+    fn new(cell: &'a Cell) -> Result<Self, Error> {
+        Ok(Self {
+            cell,
+            pins: control_pins(cell)?,
+        })
+    }
+
+    fn check_terminals(&self, clock: &str, data: &str, output: Option<&str>) -> Result<(), Error> {
+        let cell = self.cell;
+        if clock == data {
+            return Err(Error::Invalid(format!(
+                "{}: clock and data share pin {clock}",
+                cell.name
+            )));
+        }
+        let inputs = [
+            ("clock", clock, Direction::Input),
+            ("data", data, Direction::Input),
+        ];
+        for (role, name, direction) in inputs
+            .into_iter()
+            .chain(output.map(|pin| ("output", pin, Direction::Output)))
+        {
+            if self.pins.iter().any(|&(pin, _)| pin == name) {
+                return Err(Error::Invalid(format!(
+                    "{}: {role} shares asynchronous pin {name}",
+                    cell.name
+                )));
+            }
+            if cell.pin(name).is_none_or(|pin| pin.direction != direction) {
+                return Err(Error::Invalid(format!(
+                    "{}: {role} pin {name} must have direction {direction:?}",
+                    cell.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn index(&self, name: &str) -> Result<usize, Error> {
+        self.pins
+            .iter()
+            .position(|&(pin, _)| pin == name)
+            .ok_or_else(|| {
+                Error::Invalid(format!(
+                    "{}: {name} is not a declared clear or preset pin",
+                    self.cell.name
+                ))
+            })
+    }
+
+    fn active_index(&self, (name, active_high): (&str, bool)) -> Result<usize, Error> {
+        let index = self.index(name)?;
+        if self.pins[index].1 != active_high {
+            return Err(Error::Invalid(format!(
+                "{}: active polarity of {name} disagrees with its declaration",
+                self.cell.name
+            )));
+        }
+        Ok(index)
+    }
+
+    fn assertion_index(&self, a: &Assertion<'_>) -> Result<usize, Error> {
+        self.check_terminals(a.clock, a.data, Some(a.output))?;
+        let primary = self.active_index((a.pin, a.active_high))?;
+        if let Some(second) = a.asserted {
+            if second.0 == a.pin {
+                return Err(self.repeated(a.pin));
+            }
+            self.active_index(second)?;
+        }
+        Ok(primary)
+    }
+
+    fn repeated(&self, name: &str) -> Error {
+        Error::Invalid(format!(
+            "{}: repeated asynchronous pin {name}",
+            self.cell.name
+        ))
+    }
+
+    fn check_rest(&self, r: &Rest<'_>) -> Result<(), Error> {
+        self.check_terminals(r.clock, r.data, None)?;
+        for (i, &(name, _)) in r.resets.iter().enumerate() {
+            self.index(name)?;
+            if r.resets[..i].iter().any(|&(pin, _)| pin == name) {
+                return Err(self.repeated(name));
+            }
+        }
+        for &(name, _) in &self.pins {
+            if !r.resets.iter().any(|&(pin, _)| pin == name) {
+                return Err(Error::Invalid(format!(
+                    "{}: missing resting level for {name}",
+                    self.cell.name
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+// A distinct source for each asynchronous pin, keeping the existing name
+// for the first (and hence for every single-control deck).
+fn reset_node(prefix: &str, index: usize) -> String {
+    if index == 0 {
+        format!("{prefix}rst")
+    } else {
+        format!("{prefix}rst{index}")
+    }
 }
 
 fn unused_prefix(listing: &str) -> Result<String, Error> {
@@ -750,10 +1008,7 @@ impl Simulator for Ngspice<'_> {
         points
             .iter()
             .map(|p| {
-                let mut deck = self.deck_body(cell, corner, p, &prefix);
-                deck.push_str(".end\n");
-                let output = run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
-                let log = simulator_log(&output)?;
+                let log = execute(self.deck_body(cell, corner, p, &prefix))?;
                 let read = |key| {
                     measurement(&log, key).ok_or_else(|| {
                         Error::Measurement(format!("{} {p:?}: missing or invalid {key}", cell.name))
@@ -780,10 +1035,7 @@ impl Simulator for Ngspice<'_> {
         states
             .iter()
             .map(|high| {
-                let mut deck = self.leakage_body(cell, corner, high, &prefix);
-                deck.push_str(".end\n");
-                let output = run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
-                let log = simulator_log(&output)?;
+                let log = execute(self.leakage_body(cell, corner, high, &prefix))?;
                 measurement(&log, "leakage").map_or_else(
                     || {
                         Err(Error::Measurement(format!(
@@ -806,17 +1058,28 @@ impl Simulator for Ngspice<'_> {
     ) -> Result<Vec<Outcome>, Error> {
         identifier(&cell.name)?;
         self.check()?;
-        let Some(first) = captures.first() else {
-            return Ok(Vec::new());
-        };
-        let prefix = self.testbench_prefix(self.capture_body(cell, corner, first, "probe_")?)?;
-        captures
+        let controls = Controls::new(cell)?;
+        let requests: Vec<_> = captures
             .iter()
             .map(|c| {
-                let mut deck = self.capture_body(cell, corner, c, &prefix)?;
-                deck.push_str(".end\n");
-                let output = run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
-                let log = simulator_log(&output)?;
+                controls.check_terminals(c.clock, c.data, Some(c.output))?;
+                let index = c
+                    .reset
+                    .map(|reset| controls.active_index(reset.pin()))
+                    .transpose()?;
+                Ok((c, index))
+            })
+            .collect::<Result<_, Error>>()?;
+        let Some(&(first, index)) = requests.first() else {
+            return Ok(Vec::new());
+        };
+        let prefix = self.testbench_prefix(
+            self.capture_body(cell, corner, first, &controls, index, "probe_")?,
+        )?;
+        requests
+            .into_iter()
+            .map(|(c, index)| {
+                let log = execute(self.capture_body(cell, corner, c, &controls, index, &prefix)?)?;
                 let supply = supply_windows(c, corner.voltage, c.horizon_ps + self.settle_ps);
                 let (return_fc, return_rest) = match supply.returned {
                     Some(_) => (
@@ -860,17 +1123,22 @@ impl Simulator for Ngspice<'_> {
     ) -> Result<Vec<Outcome>, Error> {
         identifier(&cell.name)?;
         self.check()?;
-        let Some(first) = assertions.first() else {
+        let controls = Controls::new(cell)?;
+        let requests: Vec<_> = assertions
+            .iter()
+            .map(|a| Ok((a, controls.assertion_index(a)?)))
+            .collect::<Result<_, Error>>()?;
+        let Some(&(first, primary)) = requests.first() else {
             return Ok(Vec::new());
         };
-        let prefix = self.testbench_prefix(self.assertion_body(cell, corner, first, "probe_")?)?;
-        assertions
-            .iter()
-            .map(|a| {
-                let mut deck = self.assertion_body(cell, corner, a, &prefix)?;
-                deck.push_str(".end\n");
-                let output = run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
-                let log = simulator_log(&output)?;
+        let prefix = self.testbench_prefix(
+            self.assertion_body(cell, corner, first, &controls, primary, "probe_")?,
+        )?;
+        requests
+            .into_iter()
+            .map(|(a, primary)| {
+                let log =
+                    execute(self.assertion_body(cell, corner, a, &controls, primary, &prefix)?)?;
                 let initial_v = measurement(&log, "initial").ok_or_else(|| {
                     Error::Measurement(format!(
                         "{} {a:?}: missing or invalid initial voltage",
@@ -880,6 +1148,22 @@ impl Simulator for Ngspice<'_> {
                 // The clock only captures beforehand and the data never
                 // moves: the assertion alone has a charge.
                 let mut reading = outcome(&log, cell, a, [false, false, true])?;
+                let charge_fc = measurement(&log, "e_a").ok_or_else(|| {
+                    Error::Measurement(format!(
+                        "{} {a:?}: missing or invalid supply charge",
+                        cell.name
+                    ))
+                })? * 1e15;
+                // The supply current is negative while the source delivers.
+                reading.supply_fc = [0.0, -charge_fc];
+                let lead = ramp_lead(
+                    if a.active_high { Rise } else { Fall },
+                    a.rise_v,
+                    a.fall_v,
+                    corner.voltage,
+                );
+                let ramp_end = a.assert_at_ps + (1.0 - lead) * a.ramp_ps;
+                reading.rest_ps = [0.0, a.horizon_ps + self.settle_ps - ramp_end];
                 if !flop::at_rail(initial_v, other(a.output_edge), corner.voltage)
                     || assertion_has_reversal(&log)
                 {
@@ -897,24 +1181,9 @@ impl Simulator for Ngspice<'_> {
         let Some(first) = states.first() else {
             return Ok(Vec::new());
         };
-        let ff = cell.ff.as_ref().ok_or_else(|| {
-            Error::Invalid(format!(
-                "{}: expected a flip-flop for resting leakage",
-                cell.name
-            ))
-        })?;
-        let pins = cell
-            .pins
-            .iter()
-            .filter(|pin| pin.direction == Direction::Output);
-        let outputs = state_outputs(cell, "ff", &ff.variable1, &ff.variable2, pins)?;
-        if outputs.is_empty() {
-            return Err(Error::Invalid(format!(
-                "{}: no output shows the stored bit",
-                cell.name
-            )));
-        }
-        let prefix = self.testbench_prefix(self.resting_body(cell, corner, first, "probe_")?)?;
+        let requests = resting_requests(cell, states.iter())?;
+        let prefix =
+            self.testbench_prefix(self.resting_body(cell, corner, first, None, "probe_")?)?;
         // A delayed internal clock can still be open when D changes. On a
         // failed measurement, allow one extra rest interval between ramps
         // and before sampling, then require the same rail checks again.
@@ -922,16 +1191,84 @@ impl Simulator for Ngspice<'_> {
             settle_ps: self.settle_ps + self.rest_ps,
             ..*self
         };
-        states
-            .iter()
-            .map(|r| {
+        requests
+            .into_iter()
+            .map(|(r, expected)| {
                 let measure = |backend: &Self| {
-                    let mut deck = backend.resting_body(cell, corner, r, &prefix)?;
-                    deck.push_str(".end\n");
-                    let output =
-                        run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
-                    let log = simulator_log(&output)?;
-                    resting_current(&log, &cell.name, &outputs, r, corner.voltage)
+                    let log = execute(backend.resting_body(cell, corner, r, None, &prefix)?)?;
+                    resting_current(&log, &cell.name, &expected, r, corner.voltage)
+                };
+                match measure(self) {
+                    Err(Error::Measurement(_)) => measure(&longer),
+                    result => result,
+                }
+            })
+            .collect()
+    }
+
+    fn toggle(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        toggles: &[Toggle<'_>],
+    ) -> Result<Vec<Toggled>, Error> {
+        identifier(&cell.name)?;
+        self.check()?;
+        let Some(first) = toggles.first() else {
+            return Ok(Vec::new());
+        };
+        let latch = cell.ff.is_none() && cell.latches.len() == 1;
+        let requests = resting_requests(cell, toggles.iter().map(|toggle| &toggle.from))?;
+        for toggle in toggles {
+            let r = &toggle.from;
+            if toggle.pin != r.data
+                && !(latch && toggle.pin == r.clock)
+                && !r.resets.iter().any(|&(pin, _)| pin == toggle.pin)
+            {
+                return Err(Error::Invalid(format!(
+                    "{}: {} is neither the data, an asynchronous pin nor a latch's enable \
+                     of the state",
+                    cell.name, toggle.pin
+                )));
+            }
+            if !toggle
+                .ramps_ps
+                .iter()
+                .chain([&toggle.settle_ps])
+                .all(|ps| ps.is_finite() && *ps > 0.0)
+                || !toggle.load_ff.is_finite()
+                || toggle.load_ff < 0.0
+            {
+                return Err(Error::Invalid(format!("{}: {toggle:?}", cell.name)));
+            }
+        }
+        let prefix = self.testbench_prefix(self.resting_body(
+            cell,
+            corner,
+            &first.from,
+            Some(first),
+            "probe_",
+        )?)?;
+        // As for a resting state, allow a delayed internal clock one extra
+        // rest interval before giving up.
+        let longer = Self {
+            settle_ps: self.settle_ps + self.rest_ps,
+            ..*self
+        };
+        toggles
+            .iter()
+            .zip(requests)
+            .map(|(toggle, (r, expected))| {
+                let measure = |backend: &Self| {
+                    let log =
+                        execute(backend.resting_body(cell, corner, r, Some(toggle), &prefix)?)?;
+                    toggled_charges(&log, &cell.name, &expected, toggle, corner.voltage).map(
+                        |supply_fc| Toggled {
+                            supply_fc,
+                            // Each window runs from the start of its ramp.
+                            rest_ps: [toggle.settle_ps + backend.settle_ps; 2],
+                        },
+                    )
                 };
                 match measure(self) {
                     Err(Error::Measurement(_)) => measure(&longer),
@@ -942,8 +1279,146 @@ impl Simulator for Ngspice<'_> {
     }
 }
 
-// Check the state over the same window as the supply measurement. An output
-// that reaches its rail only at the end cannot validate the whole average.
+/// A resting state with the level each output must show in it.
+type Expected<'r, 'c, 'p> = (&'r Rest<'p>, Vec<(&'c str, bool)>);
+
+/// Check each resting state of a flip-flop or latch and find the level each output
+/// must show in it.
+fn resting_requests<'r, 'c, 'p: 'r>(
+    cell: &'c Cell,
+    states: impl Iterator<Item = &'r Rest<'p>>,
+) -> Result<Vec<Expected<'r, 'c, 'p>>, Error> {
+    // A flip-flop, or a latch with the enable as the clock of its
+    // resting decks and its opening edge as the active one.
+    let (group, variable1, variable2, clear, preset, var1, var2) = match cell.ff.as_ref() {
+        Some(ff) => (
+            "ff",
+            &ff.variable1,
+            &ff.variable2,
+            &ff.clear,
+            &ff.preset,
+            ff.clear_preset_var1,
+            ff.clear_preset_var2,
+        ),
+        None => match cell.latches.as_slice() {
+            [latch] => (
+                "latch",
+                &latch.variable1,
+                &latch.variable2,
+                &latch.clear,
+                &latch.preset,
+                latch.clear_preset_var1,
+                latch.clear_preset_var2,
+            ),
+            _ => {
+                return Err(Error::Invalid(format!(
+                    "{}: expected a flip-flop or a latch for resting leakage",
+                    cell.name
+                )))
+            }
+        },
+    };
+    let pins = cell
+        .pins
+        .iter()
+        .filter(|pin| pin.direction == Direction::Output);
+    let resets = resets(cell, clear.as_ref(), preset.as_ref(), var1, var2)?;
+    let outputs = state_outputs(cell, group, variable1, variable2, resets.both, pins)?;
+    if outputs.is_empty() {
+        return Err(Error::Invalid(format!(
+            "{}: no output shows the stored bit",
+            cell.name
+        )));
+    }
+    // The edge that opens a latch, whose open rest stores its data.
+    // A cell with a flip-flop group takes the flip-flop's rests.
+    let opening = cell
+        .latches
+        .first()
+        .filter(|_| cell.ff.is_none())
+        .map(|latch| {
+            latch
+                .enable
+                .as_ref()
+                .and_then(named_pin)
+                .map(|(_, inverted)| !inverted)
+                .ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "{}: expected enable to name one enable pin",
+                        cell.name
+                    ))
+                })
+        })
+        .transpose()?;
+    // The level each output must show in a resting state: the stored
+    // bit, or, with every asynchronous pin asserted, the level the
+    // group states for both together.
+    let controls = Controls::new(cell)?;
+    states
+        .map(|r| {
+            controls.check_rest(r)?;
+            let both = resets
+                .both
+                .filter(|_| controls.pins.iter().all(|pin| r.resets.contains(pin)));
+            if let Some((forced, _)) = both.filter(|&(first, _)| first != r.state_high) {
+                return Err(Error::Invalid(format!(
+                    "{}: asserted clear and preset force {} to {forced}, requested {}",
+                    cell.name, variable1, r.state_high
+                )));
+            }
+            // An asserted pin holds a latch at its reset state at either
+            // enable level: a pin alone forces the bit to its reset
+            // state, and both to the level the group states for the
+            // first variable. An open latch with no pin asserted stores
+            // its data.
+            if let Some(rises) = opening {
+                let asserted: Vec<&ResetPin<'_>> = resets
+                    .iter()
+                    .filter(|reset| {
+                        r.resets
+                            .iter()
+                            .any(|&(pin, high)| pin == reset.pin && high == reset.active_high)
+                    })
+                    .collect();
+                let forced = match asserted.as_slice() {
+                    [] => None,
+                    [one] => Some(one.state_high),
+                    _ => resets.both.map(|(first, _)| first),
+                };
+                if asserted.is_empty() && r.clock_high == rises && r.data_high != r.state_high {
+                    return Err(Error::Invalid(format!(
+                        "{}: an open latch stores its data, requested {} {} with D {}",
+                        cell.name, variable1, r.state_high, r.data_high
+                    )));
+                }
+                if forced.is_some_and(|forced| forced != r.state_high) {
+                    let pins: Vec<&str> = asserted.iter().map(|reset| reset.pin).collect();
+                    return Err(Error::Invalid(format!(
+                        "{}: {} asserted holds the latch state at {}",
+                        cell.name,
+                        pins.join(" and "),
+                        forced.expect("a forced state")
+                    )));
+                }
+            }
+            let expected = outputs
+                .iter()
+                .map(|output| {
+                    let high = match output.both_high {
+                        Some(high) if both.is_some() => high,
+                        _ => r.state_high != output.inverting,
+                    };
+                    (output.pin, high)
+                })
+                .collect();
+            Ok((r, expected))
+        })
+        .collect()
+}
+
+// Check the state over the same window as the supply measurement: each
+// output must stay at the level expected of it. An output that reaches its
+// rail only at the end cannot validate the whole average.
 fn resting_current(
     log: &str,
     cell: &str,
@@ -956,8 +1431,7 @@ fn resting_current(
             Error::Measurement(format!("{cell} {state:?}: missing or invalid {key}"))
         })
     };
-    for (i, &(pin, inverting)) in outputs.iter().enumerate() {
-        let high = state.state_high != inverting;
+    for (i, &(pin, high)) in outputs.iter().enumerate() {
         let edge = if high { Rise } else { Fall };
         let min = read(&format!("min{i}"))?;
         let max = read(&format!("max{i}"))?;
@@ -970,6 +1444,48 @@ fn resting_current(
     }
     // The supply current is negative while the source delivers.
     Ok(-read("resting")?)
+}
+
+// The supply charges of a toggle, in fC. Each output must show its level
+// before the first edge and after each edge, and stay on that side of half
+// the supply in between, or the edge did not hold it.
+fn toggled_charges(
+    log: &str,
+    cell: &str,
+    outputs: &[(&str, bool)],
+    toggle: &Toggle<'_>,
+    voltage: f64,
+) -> Result<[f64; 2], Error> {
+    let read = |key: &str| {
+        measurement(log, key).ok_or_else(|| {
+            Error::Measurement(format!("{cell} {toggle:?}: missing or invalid {key}"))
+        })
+    };
+    for (i, &(pin, high)) in outputs.iter().enumerate() {
+        let edge = if high { Rise } else { Fall };
+        for key in ["before", "between", "after"] {
+            let reading = read(&format!("{key}{i}"))?;
+            if !at_rail(reading, edge, voltage) {
+                return Err(Error::Measurement(format!(
+                    "{cell}/{pin} {toggle:?}: the output did not hold, {reading} V {key} the edges"
+                )));
+            }
+        }
+        let worst = read(&format!("{}{i}", if high { "min" } else { "max" }))?;
+        if (worst > voltage / 2.0) != high {
+            return Err(Error::Measurement(format!(
+                "{cell}/{pin} {toggle:?}: the output did not hold, it reached {worst} V"
+            )));
+        }
+    }
+    // The supply current is negative while the source delivers.
+    Ok([-read("e_out")? * 1e15, -read("e_back")? * 1e15])
+}
+
+fn execute(mut deck: String) -> Result<String, Error> {
+    deck.push_str(".end\n");
+    let output = run(&deck).map_err(|e| Error::Simulation(format!("ngspice: {e}")))?;
+    Ok(simulator_log(&output)?.into_owned())
 }
 
 fn run(deck: &str) -> std::io::Result<Output> {
@@ -1090,10 +1606,10 @@ mod tests {
             state_high: true,
             clock_ramp_ps: 10.0,
             data_ramp_ps: 10.0,
-            reset: None,
+            resets: Vec::new(),
         };
         let read =
-            |log: &str| resting_current(log, "DFF", &[("Q", false), ("QN", true)], &state, 1.2);
+            |log: &str| resting_current(log, "DFF", &[("Q", true), ("QN", false)], &state, 1.2);
         let log = "min0 = 1.19\nmax0 = 1.21\nmin1 = -0.01\nmax1 = 0.01\nresting = -2e-9\n";
         assert_eq!(read(log).unwrap(), 2e-9);
         for (from, to) in [

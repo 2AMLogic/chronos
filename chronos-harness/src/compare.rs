@@ -6,7 +6,10 @@
 //! [`Difference`] naming the field, for example
 //! `path out1 max point u1/ZN arrival_ps`.
 
-use crate::report::{Endpoint, PathPoint, PathReport, TimingReport};
+use crate::report::{
+    Analysis, Endpoint, LimitReport, LimitRow, PathPoint, PathReport, TimingReport, UncheckedRow,
+};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
@@ -202,7 +205,68 @@ pub fn compare(left: &TimingReport, right: &TimingReport, tolerance: Tolerance) 
             (None, None) => {}
         }
     }
+    // Older JSON reports, and the oracle's, may state no clock limits.
+    if let (Some(a), Some(b)) = (&left.clock_limits, &right.clock_limits) {
+        compare_clock_limits(a, b, tolerance, &mut out);
+    }
     Differences(out)
+}
+
+fn compare_clock_limits(
+    left: &LimitReport,
+    right: &LimitReport,
+    tolerance: Tolerance,
+    out: &mut Vec<Difference>,
+) {
+    note_name(
+        out,
+        "clock_limits status".to_string(),
+        &left.status,
+        &right.status,
+    );
+
+    let check_key = |c: &LimitRow| (c.pin.clone(), c.kind.clone(), c.clock.clone());
+    let check_item = |c: &LimitRow| format!("clock limit {} {} {}", c.pin, c.kind, c.clock);
+    for (a, b) in match_by(&left.checks, &right.checks, check_key) {
+        match (a, b) {
+            (Some(a), Some(b)) => {
+                let item = check_item(a);
+                for (field, x, y) in [
+                    ("required_ps", a.required_ps, b.required_ps),
+                    ("actual_ps", a.actual_ps, b.actual_ps),
+                    ("slack_ps", a.slack_ps, b.slack_ps),
+                ] {
+                    note_number(out, format!("{item} {field}"), x, y, tolerance.ps);
+                }
+            }
+            (Some(a), None) => out.push(only(Side::Left, check_item(a))),
+            (None, Some(b)) => out.push(only(Side::Right, check_item(b))),
+            (None, None) => {}
+        }
+    }
+
+    let unchecked_key = |u: &UncheckedRow| {
+        (
+            u.pin.clone(),
+            u.kind.clone(),
+            u.clock.clone(),
+            u.reason.clone(),
+        )
+    };
+    let unchecked_item = |u: &UncheckedRow| {
+        let clock = u.clock.as_deref().unwrap_or("-");
+        format!(
+            "unchecked limit {} {} {clock} ({})",
+            u.pin, u.kind, u.reason
+        )
+    };
+    for (a, b) in match_by(&left.unchecked, &right.unchecked, unchecked_key) {
+        match (a, b) {
+            (Some(a), None) => out.push(only(Side::Left, unchecked_item(a))),
+            (None, Some(b)) => out.push(only(Side::Right, unchecked_item(b))),
+            _ => {}
+        }
+    }
 }
 
 fn only(side: Side, item: String) -> Difference {
@@ -416,6 +480,11 @@ fn compare_points(
             if let (Some(a), Some(b)) = (x.clock_latency_ps, y.clock_latency_ps) {
                 note_number(out, field("clock_latency_ps"), a, b, tolerance.ps);
             }
+            // The oracle states no derate; where both reports do, the
+            // factors are the same number or the stages disagree.
+            if let (Some(a), Some(b)) = (x.derate, y.derate) {
+                note_number(out, field("derate"), a, b, 0.0);
+            }
             note_optional(out, field("slew_ps"), x.slew_ps, y.slew_ps, tolerance.ps);
             match (x.fanout, y.fanout) {
                 (Some(x), Some(y)) => {
@@ -427,4 +496,155 @@ fn compare_points(
             }
         },
     );
+}
+
+/// An endpoint of a report: a checked pin under one analysis.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct EndpointKey {
+    /// The pin: an output port, or the data or the reset pin of a
+    /// flip-flop.
+    pub pin: String,
+    /// The analysis.
+    pub analysis: Analysis,
+}
+
+impl EndpointKey {
+    fn of(endpoint: &Endpoint) -> Self {
+        Self {
+            pin: endpoint.pin.clone(),
+            analysis: endpoint.analysis,
+        }
+    }
+}
+
+/// The least slack of one endpoint in each of two reports.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SlackDifference {
+    /// The endpoint.
+    pub endpoint: EndpointKey,
+    /// The slack of the left report in ps.
+    pub left_ps: f64,
+    /// The slack of the right report in ps.
+    pub right_ps: f64,
+    /// `left_ps` less `right_ps`.
+    pub diff_ps: f64,
+}
+
+/// How far the least slacks of the matched endpoints of one analysis are
+/// apart.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnalysisStatistics {
+    /// The analysis.
+    pub analysis: Analysis,
+    /// How many endpoints the two reports share under it.
+    pub matched: usize,
+    /// The largest absolute slack difference of a matched endpoint, in ps.
+    pub max_abs_diff_ps: f64,
+    /// The median absolute slack difference of a matched endpoint, in ps:
+    /// the mean of the two middle ones when the count is even. Zero when
+    /// nothing is matched.
+    pub median_abs_diff_ps: f64,
+    /// The matched endpoints whose absolute slack difference is above the
+    /// threshold, the largest first.
+    pub beyond_threshold: Vec<SlackDifference>,
+}
+
+/// The least slack of every endpoint of two reports, matched by pin and
+/// analysis.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SlackStatistics {
+    /// The smallest absolute slack difference in ps that is reported under
+    /// [`AnalysisStatistics::beyond_threshold`].
+    pub threshold_ps: f64,
+    /// Endpoints present in both reports, over both analyses.
+    pub matched: usize,
+    /// Endpoints present in the left report only, sorted by pin and
+    /// analysis.
+    pub only_left: Vec<EndpointKey>,
+    /// Endpoints present in the right report only, sorted by pin and
+    /// analysis.
+    pub only_right: Vec<EndpointKey>,
+    /// The statistics of the early analysis, then of the late one.
+    pub analyses: Vec<AnalysisStatistics>,
+}
+
+/// Matches the endpoints of two reports by pin and analysis and states,
+/// per analysis, how far their least slacks are apart. A difference whose
+/// absolute value is above `threshold_ps` is listed; the maximum and the
+/// median are over every matched endpoint of the analysis, listed or not.
+///
+/// Unlike [`compare`], which states every field of a report that differs,
+/// this reduces a design to the one number each of its endpoints is
+/// checked by, which is what a comparison of two engines on a block of
+/// many hundred endpoints states.
+pub fn slack_statistics(
+    left: &TimingReport,
+    right: &TimingReport,
+    threshold_ps: f64,
+) -> SlackStatistics {
+    let keys = |report: &TimingReport| -> BTreeMap<EndpointKey, f64> {
+        report
+            .endpoints
+            .iter()
+            .map(|e| (EndpointKey::of(e), e.slack_ps))
+            .collect()
+    };
+    let (left, right) = (keys(left), keys(right));
+    let only = |side: &BTreeMap<EndpointKey, f64>, other: &BTreeMap<EndpointKey, f64>| {
+        side.keys()
+            .filter(|key| !other.contains_key(*key))
+            .cloned()
+            .collect()
+    };
+    let matched = left
+        .iter()
+        .filter_map(|(key, slack)| right.get(key).map(|other| (key, *slack, *other)))
+        .collect::<Vec<_>>();
+    let analyses = [Analysis::Min, Analysis::Max]
+        .into_iter()
+        .map(|analysis| {
+            let mut differences = matched
+                .iter()
+                .filter(|(key, _, _)| key.analysis == analysis)
+                .map(|(key, left_ps, right_ps)| SlackDifference {
+                    endpoint: (*key).clone(),
+                    left_ps: *left_ps,
+                    right_ps: *right_ps,
+                    diff_ps: left_ps - right_ps,
+                })
+                .collect::<Vec<_>>();
+            differences.sort_by(|a, b| {
+                b.diff_ps
+                    .abs()
+                    .total_cmp(&a.diff_ps.abs())
+                    .then_with(|| a.endpoint.cmp(&b.endpoint))
+            });
+            let mut absolute = differences
+                .iter()
+                .map(|d| d.diff_ps.abs())
+                .collect::<Vec<_>>();
+            absolute.sort_by(f64::total_cmp);
+            let max_abs_diff_ps = absolute.last().copied().unwrap_or(0.0);
+            let median_abs_diff_ps = match absolute.len() {
+                0 => 0.0,
+                n if n % 2 == 1 => absolute[n / 2],
+                n => (absolute[n / 2 - 1] + absolute[n / 2]) / 2.0,
+            };
+            differences.retain(|d| d.diff_ps.abs() > threshold_ps);
+            AnalysisStatistics {
+                analysis,
+                matched: absolute.len(),
+                max_abs_diff_ps,
+                median_abs_diff_ps,
+                beyond_threshold: differences,
+            }
+        })
+        .collect();
+    SlackStatistics {
+        threshold_ps,
+        matched: matched.len(),
+        only_left: only(&left, &right),
+        only_right: only(&right, &left),
+        analyses,
+    }
 }
