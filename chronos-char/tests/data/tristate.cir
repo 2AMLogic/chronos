@@ -1,0 +1,63 @@
+Tri-state references at 16 ps input slew and 8 fF: data, enable and disable
+.include models.sp
+.include tristate.sp
+.temp 25
+.options reltol=1e-5
+Vdd v 0 1.2
+* EBUF data: enabled, A pulses.
+Va a 0 pulse(0 1.2 50p 20p 20p 2980p 8n)
+Xd a v yd v 0 EBUF
+Cd yd 0 8f
+* EBUF enable and disable, EN pulses; data 1 pulled down, data 0 pulled up.
+Ven en 0 pulse(0 1.2 50p 20p 20p 2980p 8n)
+Xh v en yh v 0 EBUF
+Ch yh 0 8f
+Rh yh 0 100k
+Xl 0 en yl v 0 EBUF
+Cl yl 0 8f
+Rl yl v 100k
+* EINV the same, with its active-low enable.
+Venb enb 0 pulse(1.2 0 50p 20p 20p 2980p 8n)
+Xih 0 enb zh v 0 EINV
+Cih zh 0 8f
+Rih zh 0 100k
+Xil v enb zl v 0 EINV
+Cil zl 0 8f
+Ril zl v 100k
+* EBUF released: its output ramped by its own source, both edges, both data.
+Vr0 r0 0 pwl(0 0 100p 0 105p 1.2 1000p 1.2 1005p 0)
+Xr0 0 0 r0 v 0 EBUF
+Vr1 r1 0 pwl(0 0 100p 0 105p 1.2 1000p 1.2 1005p 0)
+Xr1 v 0 r1 v 0 EBUF
+* EBUF released with A and EN low: the output held at each rail, each
+* instance on a supply of its own.
+Vlo lo 0 1.2
+Xlo 0 0 0 lo 0 EBUF
+Vhi hi 0 1.2
+Xhi 0 0 hi hi 0 EBUF
+.tran 0.1p 6n
+.meas tran d_r trig v(a) val=0.6 rise=1 targ v(yd) val=0.6 rise=1
+.meas tran d_f trig v(a) val=0.6 fall=1 targ v(yd) val=0.6 fall=1
+.meas tran s_r trig v(yd) val=0.12 rise=1 targ v(yd) val=1.08 rise=1
+.meas tran s_f trig v(yd) val=1.08 fall=1 targ v(yd) val=0.12 fall=1
+.meas tran een_r trig v(en) val=0.6 rise=1 targ v(yh) val=0.6 rise=1
+.meas tran een_f trig v(en) val=0.6 rise=1 targ v(yl) val=0.6 fall=1
+.meas tran ees_r trig v(yh) val=0.12 rise=1 targ v(yh) val=1.08 rise=1
+.meas tran ees_f trig v(yl) val=1.08 fall=1 targ v(yl) val=0.12 fall=1
+* Released when the output has moved a tenth of the supply off its rail.
+.meas tran edis_f trig v(en) val=0.6 fall=1 targ v(yh) val=1.08 fall=last
+.meas tran edis_r trig v(en) val=0.6 fall=1 targ v(yl) val=0.12 rise=last
+.meas tran ien_r trig v(enb) val=0.6 fall=1 targ v(zh) val=0.6 rise=1
+.meas tran ien_f trig v(enb) val=0.6 fall=1 targ v(zl) val=0.6 fall=1
+.meas tran ies_r trig v(zh) val=0.12 rise=1 targ v(zh) val=1.08 rise=1
+.meas tran ies_f trig v(zl) val=1.08 fall=1 targ v(zl) val=0.12 fall=1
+* Released when the output has moved a tenth of the supply off its rail.
+.meas tran idis_f trig v(enb) val=0.6 rise=1 targ v(zh) val=1.08 fall=last
+.meas tran idis_r trig v(enb) val=0.6 rise=1 targ v(zl) val=0.12 rise=last
+.meas tran q0_r integ i(vr0) from=0 to=605p
+.meas tran q0_f integ i(vr0) from=990p to=1505p
+.meas tran q1_r integ i(vr1) from=0 to=605p
+.meas tran q1_f integ i(vr1) from=990p to=1505p
+.meas tran i_lo avg i(vlo) from=2n to=2.9n
+.meas tran i_hi avg i(vhi) from=2n to=2.9n
+.end

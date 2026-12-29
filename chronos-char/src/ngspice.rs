@@ -5,8 +5,8 @@
 
 use super::flop::{at_rail, control_pins, named_pin, resets, state_outputs, ResetPin};
 use super::{
-    flop, identifier, other, ramp_lead, Assertion, Capture, Corner, Error, Measurement, Outcome,
-    Reset, Rest, Simulator, Stimulus, Toggle, Toggled,
+    flop, identifier, other, ramp_lead, Assertion, Capture, Corner, Error, Held, Measurement,
+    Outcome, Reset, Rest, Simulator, Stimulus, Toggle, Toggled,
 };
 use chronos::liberty::{Cell, Direction};
 use chronos::sta::Transition::{self, Fall, Rise};
@@ -64,6 +64,11 @@ pub struct Ngspice<'a> {
     /// so a transistor-level cell needs microseconds, not nanoseconds. The
     /// time step of this deck may grow to a thousandth of this rest.
     pub leakage_rest_ps: f64,
+    /// The resistance in ohms of the pull on a three-state output while its
+    /// enable and disable arcs are measured. It sets the disable delay, and
+    /// must be weak against the driver: the output starts each release
+    /// within 5 % of the supply of the rail it drives.
+    pub pull_ohms: f64,
 }
 
 impl<'a> Ngspice<'a> {
@@ -74,6 +79,7 @@ impl<'a> Ngspice<'a> {
             settle_ps: 500.0,
             rest_ps: 2000.0,
             leakage_rest_ps: 1e8,
+            pull_ohms: 1e5,
         }
     }
 
@@ -81,7 +87,16 @@ impl<'a> Ngspice<'a> {
         // Start at the DC operating point, with a short flat lead-in.
         let start = LEAD_IN_PS;
         let end = start + p.ramp_ps;
-        let until = end + self.settle_ps;
+        // A release also takes the pull's time constant with the load, in
+        // ohms times fF, a thousandth of which is ps.
+        let release = p.pull.is_some_and(|pull| pull.release);
+        let until = end
+            + self.settle_ps
+            + if release {
+                self.pull_ohms * p.load_ff / 1000.0
+            } else {
+                0.0
+            };
         let step = self.step_ps.min(p.ramp_ps / 100.0);
         let (before, after) = if p.input_edge == Rise {
             (0.0, corner.voltage)
@@ -107,6 +122,11 @@ impl<'a> Ngspice<'a> {
                     writeln!(deck, "C{prefix}load{j} {prefix}unused{j} 0 {}f", p.load_ff).unwrap();
                 }
             }
+        }
+        if let Some(pull) = p.pull {
+            let rail = if pull.to_supply { &supply } else { "0" };
+            writeln!(deck, "R{prefix}pull {output} {rail} {}", self.pull_ohms).unwrap();
+            writeln!(deck, ".meas tran initial FIND v({output}) AT={start}p").unwrap();
         }
         let high_apart = |name: &str| p.high_apart && name != p.input && p.high.contains(&name);
         for (j, pin) in cell.pins.iter().enumerate() {
@@ -137,18 +157,23 @@ impl<'a> Ngspice<'a> {
         }
         writeln!(deck, " {supply} 0 {}", cell.name).unwrap();
         let edge = p.output_edge;
+        // The enable edge can couple the output past the release level
+        // before the driver lets go, so a release takes the last crossing.
+        let crossing = if release { "LAST" } else { "1" };
         writeln!(
             deck,
-            ".meas tran delay TRIG v({input}) VAL={} {}=1 TARG v({output}) VAL={} {edge}=1",
+            ".meas tran delay TRIG v({input}) VAL={} {}=1 TARG v({output}) VAL={} {edge}={crossing}",
             p.input_v, p.input_edge, p.output_v
         )
         .unwrap();
-        writeln!(
-            deck,
-            ".meas tran slew TRIG v({output}) VAL={} {edge}=1 TARG v({output}) VAL={} {edge}=1",
-            p.slew_from_v, p.slew_to_v
-        )
-        .unwrap();
+        if !release {
+            writeln!(
+                deck,
+                ".meas tran slew TRIG v({output}) VAL={} {edge}=1 TARG v({output}) VAL={} {edge}=1",
+                p.slew_from_v, p.slew_to_v
+            )
+            .unwrap();
+        }
         writeln!(
             deck,
             ".meas tran charge INTEG i(V{input}) FROM=0 TO={until}p"
@@ -192,6 +217,98 @@ impl<'a> Ngspice<'a> {
         )
         .unwrap();
         deck
+    }
+
+    // A released output tied to a rail, or ramped to it from the other.
+    // With `ramp_ps` the deck reads the charge of the output's source, and
+    // without it the supply current of the operating point.
+    fn held_body(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        state: &Held<'_>,
+        ramp_ps: Option<f64>,
+        prefix: &str,
+    ) -> String {
+        let supply = format!("{prefix}supply");
+        let output = format!("{prefix}out");
+        let mut deck = format!(
+            "chronos released-output characterization\n{}\n.temp {}\n.options reltol=1e-5\nV{prefix}dd {supply} 0 {}\n",
+            self.source, corner.temperature, corner.voltage
+        );
+        if let Some(ramp_ps) = ramp_ps {
+            let (from, to) = if state.output_high {
+                (0.0, corner.voltage)
+            } else {
+                (corner.voltage, 0.0)
+            };
+            writeln!(
+                deck,
+                "V{output} {output} 0 PWL(0 {from} {LEAD_IN_PS}p {from} {}p {to})",
+                LEAD_IN_PS + ramp_ps
+            )
+            .unwrap();
+        }
+        write!(deck, "X{prefix}cell").unwrap();
+        for pin in &cell.pins {
+            if pin.name == state.output {
+                match ramp_ps {
+                    Some(_) => write!(deck, " {output}").unwrap(),
+                    None if state.output_high => write!(deck, " {supply}").unwrap(),
+                    None => deck.push_str(" 0"),
+                }
+            } else if state.high.contains(&pin.name.as_str()) {
+                write!(deck, " {supply}").unwrap();
+            } else {
+                deck.push_str(" 0");
+            }
+        }
+        writeln!(deck, " {supply} 0 {}", cell.name).unwrap();
+        let (measure, until, step) = match ramp_ps {
+            Some(ramp_ps) => (
+                format!("charge INTEG i(V{output})"),
+                LEAD_IN_PS + ramp_ps + self.settle_ps,
+                self.step_ps.min(ramp_ps / 100.0),
+            ),
+            None => (
+                format!("leakage AVG i(V{prefix}dd)"),
+                OPERATING_POINT_PS,
+                OPERATING_POINT_PS / 10.0,
+            ),
+        };
+        writeln!(
+            deck,
+            ".meas tran {measure} FROM=0 TO={until}p\n.tran {step}p {until}p 0 {step}p"
+        )
+        .unwrap();
+        deck
+    }
+
+    // Run one held deck per state and read `key` from each.
+    fn held(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        states: &[Held<'_>],
+        ramp_ps: Option<f64>,
+        key: &str,
+    ) -> Result<Vec<f64>, Error> {
+        identifier(&cell.name)?;
+        self.check()?;
+        let Some(first) = states.first() else {
+            return Ok(Vec::new());
+        };
+        let prefix =
+            self.testbench_prefix(self.held_body(cell, corner, first, ramp_ps, "probe_"))?;
+        states
+            .iter()
+            .map(|state| {
+                let log = execute(self.held_body(cell, corner, state, ramp_ps, &prefix))?;
+                measurement(&log, key).ok_or_else(|| {
+                    Error::Measurement(format!("{} {state:?}: missing or invalid {key}", cell.name))
+                })
+            })
+            .collect()
     }
 
     // One resting state of a sequential cell. The cell starts at its
@@ -749,6 +866,8 @@ impl<'a> Ngspice<'a> {
             || self.rest_ps <= 0.0
             || !self.leakage_rest_ps.is_finite()
             || self.leakage_rest_ps <= 0.0
+            || !self.pull_ohms.is_finite()
+            || self.pull_ohms <= 0.0
         {
             return Err(Error::Invalid(
                 "ngspice transient step or settling time".into(),
@@ -1033,9 +1152,21 @@ impl Simulator for Ngspice<'_> {
                         Error::Measurement(format!("{} {p:?}: missing or invalid {key}", cell.name))
                     })
                 };
+                if let Some(pull) = p.pull {
+                    // An enable starts at the pull's rail and a release at
+                    // the rail it leaves: opposite to where the edge ends.
+                    let initial = read("initial")?;
+                    if !flop::at_rail(initial, other(p.output_edge), corner.voltage) {
+                        return Err(Error::Measurement(format!(
+                            "{} {p:?}: the output starts at {initial} V under {pull:?}",
+                            cell.name
+                        )));
+                    }
+                }
+                let release = p.pull.is_some_and(|pull| pull.release);
                 Ok(Measurement {
                     delay_ps: read("delay")? * 1e12,
-                    slew_ps: read("slew")? * 1e12,
+                    slew_ps: if release { 0.0 } else { read("slew")? * 1e12 },
                     charge_fc: read("charge")? * 1e15,
                     supply_fc: -read("supply")? * 1e15,
                     rest_ps: [LEAD_IN_PS, self.settle_ps],
@@ -1067,6 +1198,28 @@ impl Simulator for Ngspice<'_> {
                 )
             })
             .collect()
+    }
+
+    fn held_leakage(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        states: &[Held<'_>],
+    ) -> Result<Vec<f64>, Error> {
+        // The supply current is negative while the source delivers.
+        let amperes = self.held(cell, corner, states, None, "leakage")?;
+        Ok(amperes.into_iter().map(|a| -a).collect())
+    }
+
+    fn held_charge(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        ramp_ps: f64,
+        states: &[Held<'_>],
+    ) -> Result<Vec<f64>, Error> {
+        let coulombs = self.held(cell, corner, states, Some(ramp_ps), "charge")?;
+        Ok(coulombs.into_iter().map(|c| c * 1e15).collect())
     }
 
     fn capture(

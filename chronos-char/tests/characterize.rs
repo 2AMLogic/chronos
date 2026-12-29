@@ -265,9 +265,19 @@ fn unsupported_cells_cannot_silently_lose_functionality() {
         LIB.replace("A ^ B", "Y"),
         LIB.replace("A ^ B", "0"),
         LIB.replace("pin (Y)", "statetable (A, Q) {} pin (Y)"),
+        // A condition naming something other than the inputs, one that
+        // never switches, and one that leaves no data arc.
         LIB.replace(
             "direction : output;",
-            "direction : output; three_state : \"B\";",
+            "direction : output; three_state : \"C\";",
+        ),
+        LIB.replace(
+            "direction : output;",
+            "direction : output; three_state : \"Y\";",
+        ),
+        LIB.replace(
+            "direction : output;",
+            "direction : output; three_state : \"0\";",
         ),
         LIB.replace("pin (B)", "bus (D) {} pin (B)"),
     ] {
