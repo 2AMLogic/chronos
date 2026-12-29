@@ -1,0 +1,273 @@
+CHRONOS_DESIGN	latches
+CHRONOS_CLOCK	p1	100.000000
+CHRONOS_SOURCE	p1	ck1
+CHRONOS_CLOCK	p2	100.000000
+CHRONOS_SOURCE	p2	ck2
+Clock                   Period          Waveform
+----------------------------------------------------
+p1                    100.0000      0.0000   40.0000
+p2                    100.0000     50.0000   90.0000
+Startpoint: l3 (positive level-sensitive latch clocked by p1)
+Endpoint: z (output port clocked by p1)
+Path Group: p1
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock p1 (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                    0.0000    0.0000    0.0000 ^ l3/E (DLAT)
+     1    3.0000    1.0000    1.0000    1.0000 ^ l3/Q (DLAT)
+                                                 z (net)
+                    1.0000    0.0000    1.0000 ^ z (out)
+                                        1.0000   data arrival time
+
+                    0.0000    0.0000    0.0000   clock p1 (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              0.0000    0.0000   clock reconvergence pessimism
+                              0.0000    0.0000   output external delay
+                                        0.0000   data required time
+-------------------------------------------------------------------------------------
+                                        0.0000   data required time
+                                       -1.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                        1.0000   slack (MET)
+
+
+Startpoint: l2 (positive level-sensitive latch clocked by p2)
+Endpoint: l3 (positive level-sensitive latch clocked by p1)
+Path Group: p1
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000   50.0000   50.0000   clock p2 (rise edge)
+                              0.0000   50.0000   clock network delay (ideal)
+                    0.0000    0.0000   50.0000 ^ l2/E (DLAT)
+     1    1.0000    1.0000    1.0000   51.0000 ^ l2/Q (DLAT)
+                                                 q2 (net)
+                    1.0000    0.0000   51.0000 ^ g2/A (BUF45)
+     1    1.0000    1.0000   45.0000   96.0000 ^ g2/Z (BUF45)
+                                                 n2 (net)
+                    1.0000    0.0000   96.0000 ^ l3/D (DLAT)
+                                       96.0000   data arrival time
+
+                    0.0000   40.0000   40.0000   clock p1 (fall edge)
+                              0.0000   40.0000   clock network delay (ideal)
+                              0.0000   40.0000   clock reconvergence pessimism
+                                       40.0000 v l3/E (DLAT)
+                              0.0000   40.0000   library hold time
+                                       40.0000   data required time
+-------------------------------------------------------------------------------------
+                                       40.0000   data required time
+                                      -96.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       56.0000   slack (MET)
+
+
+Startpoint: d (input port clocked by p1)
+Endpoint: l1 (positive level-sensitive latch clocked by p1)
+Path Group: p1
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000  100.0000  100.0000   clock p1 (rise edge)
+                              0.0000  100.0000   clock network delay (ideal)
+                              1.0000  101.0000 ^ input external delay
+     1    1.0000   10.0000    0.0000  101.0000 ^ d (in)
+                                                 d (net)
+                   10.0000    0.0000  101.0000 ^ l1/D (DLAT)
+                                      101.0000   data arrival time
+
+                    0.0000   40.0000   40.0000   clock p1 (fall edge)
+                              0.0000   40.0000   clock network delay (ideal)
+                              0.0000   40.0000   clock reconvergence pessimism
+                                       40.0000 v l1/E (DLAT)
+                              0.0000   40.0000   library hold time
+                                       40.0000   data required time
+-------------------------------------------------------------------------------------
+                                       40.0000   data required time
+                                     -101.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       61.0000   slack (MET)
+
+
+Startpoint: l1 (positive level-sensitive latch clocked by p1)
+Endpoint: l2 (positive level-sensitive latch clocked by p2)
+Path Group: p2
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000  100.0000  100.0000   clock p1 (rise edge)
+                              0.0000  100.0000   clock network delay (ideal)
+                    0.0000    0.0000  100.0000 ^ l1/E (DLAT)
+     1    1.0000    1.0000    1.0000  101.0000 ^ l1/Q (DLAT)
+                                                 q1 (net)
+                    1.0000    0.0000  101.0000 ^ g1/A (BUF60)
+     1    1.0000    1.0000   60.0000  161.0000 ^ g1/Z (BUF60)
+                                                 n1 (net)
+                    1.0000    0.0000  161.0000 ^ l2/D (DLAT)
+                                      161.0000   data arrival time
+
+                    0.0000   90.0000   90.0000   clock p2 (fall edge)
+                              0.0000   90.0000   clock network delay (ideal)
+                              0.0000   90.0000   clock reconvergence pessimism
+                                       90.0000 v l2/E (DLAT)
+                              0.0000   90.0000   library hold time
+                                       90.0000   data required time
+-------------------------------------------------------------------------------------
+                                       90.0000   data required time
+                                     -161.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       71.0000   slack (MET)
+
+
+Startpoint: l2 (positive level-sensitive latch clocked by p2)
+Endpoint: l3 (positive level-sensitive latch clocked by p1)
+Path Group: p1
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000   50.0000   50.0000   clock p2 (rise edge)
+                              0.0000   50.0000   clock network delay (ideal)
+                             12.0000   62.0000   time given to startpoint
+                    1.0000    0.0000   62.0000 ^ l2/D (DLAT)
+     1    1.0000    1.0000    1.0000   63.0000 ^ l2/Q (DLAT)
+                                                 q2 (net)
+                    1.0000    0.0000   63.0000 ^ g2/A (BUF45)
+     1    1.0000    1.0000   45.0000  108.0000 ^ g2/Z (BUF45)
+                                                 n2 (net)
+                    1.0000    0.0000  108.0000 ^ l3/D (DLAT)
+                                      108.0000   data arrival time
+
+                    0.0000  100.0000  100.0000   clock p1 (rise edge)
+                              0.0000  100.0000   clock network delay (ideal)
+                              0.0000  100.0000   clock reconvergence pessimism
+                                      100.0000 ^ l3/E (DLAT)
+                              8.0000  108.0000   time borrowed from endpoint
+                                      108.0000   data required time
+-------------------------------------------------------------------------------------
+                                      108.0000   data required time
+                                     -108.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                        0.0000   slack (MET)
+
+Time Borrowing Information
+----------------------------------------------
+p1 pulse width                         40.0000
+library setup time                    -10.0000
+----------------------------------------------
+max time borrow                        30.0000
+actual time borrow                      8.0000
+----------------------------------------------
+
+
+Startpoint: d (input port clocked by p1)
+Endpoint: l1 (positive level-sensitive latch clocked by p1)
+Path Group: p1
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock p1 (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              1.0000    1.0000 ^ input external delay
+     1    1.0000   10.0000    0.0000    1.0000 ^ d (in)
+                                                 d (net)
+                   10.0000    0.0000    1.0000 ^ l1/D (DLAT)
+                                        1.0000   data arrival time
+
+                    0.0000    0.0000    0.0000   clock p1 (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              0.0000    0.0000   clock reconvergence pessimism
+                                        0.0000 ^ l1/E (DLAT)
+                              1.0000    1.0000   time borrowed from endpoint
+                                        1.0000   data required time
+-------------------------------------------------------------------------------------
+                                        1.0000   data required time
+                                       -1.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                        0.0000   slack (MET)
+
+Time Borrowing Information
+----------------------------------------------
+p1 pulse width                         40.0000
+library setup time                    -10.0000
+----------------------------------------------
+max time borrow                        30.0000
+actual time borrow                      1.0000
+----------------------------------------------
+
+
+Startpoint: l3 (positive level-sensitive latch clocked by p1)
+Endpoint: z (output port clocked by p1)
+Path Group: p1
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock p1 (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              8.0000    8.0000   time given to startpoint
+                    1.0000    0.0000    8.0000 ^ l3/D (DLAT)
+     1    3.0000    1.0000    1.0000    9.0000 ^ l3/Q (DLAT)
+                                                 z (net)
+                    1.0000    0.0000    9.0000 ^ z (out)
+                                        9.0000   data arrival time
+
+                    0.0000  100.0000  100.0000   clock p1 (rise edge)
+                              0.0000  100.0000   clock network delay (ideal)
+                              0.0000  100.0000   clock reconvergence pessimism
+                              0.0000  100.0000   output external delay
+                                      100.0000   data required time
+-------------------------------------------------------------------------------------
+                                      100.0000   data required time
+                                       -9.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       91.0000   slack (MET)
+
+
+Startpoint: l1 (positive level-sensitive latch clocked by p1)
+Endpoint: l2 (positive level-sensitive latch clocked by p2)
+Path Group: p2
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock p1 (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              1.0000    1.0000   time given to startpoint
+                   10.0000    0.0000    1.0000 ^ l1/D (DLAT)
+     1    1.0000    1.0000    1.0000    2.0000 ^ l1/Q (DLAT)
+                                                 q1 (net)
+                    1.0000    0.0000    2.0000 ^ g1/A (BUF60)
+     1    1.0000    1.0000   60.0000   62.0000 ^ g1/Z (BUF60)
+                                                 n1 (net)
+                    1.0000    0.0000   62.0000 ^ l2/D (DLAT)
+                                       62.0000   data arrival time
+
+                    0.0000   50.0000   50.0000   clock p2 (rise edge)
+                              0.0000   50.0000   clock network delay (ideal)
+                              0.0000   50.0000   clock reconvergence pessimism
+                                       50.0000 ^ l2/E (DLAT)
+                             12.0000   62.0000   time borrowed from endpoint
+                                       62.0000   data required time
+-------------------------------------------------------------------------------------
+                                       62.0000   data required time
+                                      -62.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                        0.0000   slack (MET)
+
+Time Borrowing Information
+----------------------------------------------
+p2 pulse width                         40.0000
+library setup time                    -10.0000
+----------------------------------------------
+max time borrow                        30.0000
+actual time borrow                     12.0000
+----------------------------------------------
+
+

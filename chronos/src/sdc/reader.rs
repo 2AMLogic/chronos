@@ -2158,7 +2158,9 @@ impl<'a, 'n> Reader<'a, 'n> {
         let mut variation: Option<(Token<'a>, Bound)> = None;
         let mut paths: Vec<&'a str> = Vec::new();
         let mut delays: Vec<&'a str> = Vec::new();
+        let mut flags: Vec<Token<'a>> = Vec::new();
         let mut number: Option<Token<'a>> = None;
+        let mut list: Option<(&PathObjects, Span)> = None;
         for arg in &args {
             match arg {
                 Arg::Flag(flag) => match flag.text {
@@ -2167,20 +2169,24 @@ impl<'a, 'n> Reader<'a, 'n> {
                     }
                     "-late" => one_of(&mut variation, *flag, command.text, VARIATIONS, Bound::Max)?,
                     "-clock" | "-data" => once(&mut paths, &flag.text[1..], command, *flag)?,
-                    "-cell_delay" | "-net_delay" => {
-                        once(&mut delays, &flag.text[1..], command, *flag)?
-                    }
-                    "-cell_check" => {
-                        return Err(unsupported_derate(command, flag.span, "-cell_check"));
+                    "-cell_delay" | "-net_delay" | "-cell_check" => {
+                        once(&mut delays, &flag.text[1..], command, *flag)?;
+                        flags.push(*flag);
                     }
                     _ => return Err(unknown_flag(command.text, *flag)),
                 },
-                Arg::Query { span, .. } => {
-                    return Err(unsupported_derate(command, *span, "an object list"));
+                Arg::Query { objects, span } => {
+                    if list.replace((objects, *span)).is_some() {
+                        return Err(unsupported_derate(command, *span, "a second object list"));
+                    }
                 }
                 Arg::Literal(token) => {
                     if number.replace(*token).is_some() {
-                        return Err(unsupported_derate(command, token.span, "an object list"));
+                        return Err(unsupported_derate(
+                            command,
+                            token.span,
+                            "an object named outside get_cells or get_nets",
+                        ));
                     }
                 }
             }
@@ -2188,15 +2194,70 @@ impl<'a, 'n> Reader<'a, 'n> {
         let (_, bound) = variation.ok_or_else(|| unexpected("-early or -late", end))?;
         let number = number.ok_or_else(|| unexpected("a derate factor", end))?;
         let factor = factor(number.text, number.span)?;
-        sdc.set_timing_derate(
-            Some(bound),
-            paths.contains(&"clock"),
-            paths.contains(&"data"),
-            delays.contains(&"cell_delay"),
-            delays.contains(&"net_delay"),
-            factor,
-        )
-        .map_err(|kind| SdcError::new(number.span, kind))
+        let clock = paths.contains(&"clock");
+        let data = paths.contains(&"data");
+        let cell = delays.contains(&"cell_delay");
+        let net = delays.contains(&"net_delay");
+        let check = delays.contains(&"cell_check");
+        let flag_span = |name: &str| {
+            flags
+                .iter()
+                .find(|flag| &flag.text[1..] == name)
+                .map_or(command.span, |flag| flag.span)
+        };
+        // A check is timed with the data paths: alone on the clock paths it
+        // would set nothing.
+        if check && !cell && !net && clock && !data {
+            return Err(unsupported_derate(
+                command,
+                flag_span("cell_check"),
+                "-cell_check on the clock paths alone",
+            ));
+        }
+        let set = match list {
+            None => {
+                let mut set = Ok(());
+                // Without a delay or a check named, both delays are.
+                if cell || net || !check {
+                    set = sdc.set_timing_derate(Some(bound), clock, data, cell, net, factor);
+                }
+                if check && (data || !clock) {
+                    set = set.and_then(|()| sdc.set_timing_check_derate(Some(bound), factor));
+                }
+                set
+            }
+            Some((PathObjects::Cells(cells), _)) => {
+                if net {
+                    return Err(unsupported_derate(
+                        command,
+                        flag_span("net_delay"),
+                        "-net_delay on cells",
+                    ));
+                }
+                let delay = cell || !check;
+                sdc.set_cell_derate(cells, Some(bound), clock, data, delay, check, factor)
+            }
+            Some((PathObjects::Nets(nets), _)) => {
+                for (named, name, what) in [
+                    (cell, "cell_delay", "-cell_delay on nets"),
+                    (check, "cell_check", "-cell_check on nets"),
+                ] {
+                    if named {
+                        return Err(unsupported_derate(command, flag_span(name), what));
+                    }
+                }
+                sdc.set_net_derate(nets, Some(bound), clock, data, factor)
+            }
+            Some((objects, span)) => {
+                let what = match objects {
+                    PathObjects::Ports(_) => "a list of ports",
+                    PathObjects::Pins(_) => "a list of pins",
+                    _ => "a list of clocks",
+                };
+                return Err(unsupported_derate(command, span, what));
+            }
+        };
+        set.map_err(|kind| SdcError::new(number.span, kind))
     }
 
     /// Reads `set_false_path`, `set_multicycle_path`, `set_max_delay` and

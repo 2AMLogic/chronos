@@ -21,7 +21,8 @@ clock requirement with a delay bound. The harness compares all four against
 OpenSTA on [43 constraint cases](fixtures/README.md#timing-exceptions), and
 `set_timing_derate` scales the cell and wire delays of the launch and the
 capture side of a check as its factors state, compared on
-[8 derate cases](fixtures/README.md#timing-derates).
+[15 derate cases](fixtures/README.md#timing-derates), with factors on the
+library checks and on named cells and nets.
 A `set_disable_timing` leaves arcs out of the timing graph, which also cuts a
 combinational loop. A `set_case_analysis` holds pins and ports constant and
 prunes the paths that can no longer switch.

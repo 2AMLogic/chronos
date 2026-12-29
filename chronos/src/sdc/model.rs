@@ -152,12 +152,42 @@ pub struct ClockLatency {
 /// and for the late analysis, for the delays of the clock paths and for
 /// those of the data paths. A factor is dimensionless, and every one is
 /// 1.0 until a command sets it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TimingDerate {
     /// The factors of the early analysis, which `-early` states.
     pub early: PathDerate,
     /// The factors of the late analysis, which `-late` states.
     pub late: PathDerate,
+    /// What the commands naming cells state, by the index of the instance in
+    /// [`Netlist::instances`]: its cell delay arcs and its library checks.
+    pub instances: BTreeMap<usize, ObjectDerate>,
+    /// What the commands naming nets state: the delay of each net's
+    /// extracted wire.
+    pub nets: BTreeMap<NetId, ObjectDerate>,
+}
+
+/// The factors stated on one cell instance or one net, for each analysis.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ObjectDerate {
+    /// What `-early` states.
+    pub early: LocalDerate,
+    /// What `-late` states.
+    pub late: LocalDerate,
+}
+
+/// The factors of one analysis on one object. Each is `None` until a command
+/// naming the object sets it, and the design-wide factor applies until then.
+/// A factor set here overrides the design-wide one, whichever command came
+/// first.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LocalDerate {
+    /// The delay on a clock path: the cell delay of an instance, or the wire
+    /// delay of a net.
+    pub clock: Option<f64>,
+    /// The same delay on a data path.
+    pub data: Option<f64>,
+    /// The library check values of an instance. Unused on a net.
+    pub check: Option<f64>,
 }
 
 impl Default for TimingDerate {
@@ -166,6 +196,8 @@ impl Default for TimingDerate {
         Self {
             early: PathDerate::default(),
             late: PathDerate::default(),
+            instances: BTreeMap::new(),
+            nets: BTreeMap::new(),
         }
     }
 }
@@ -215,6 +247,47 @@ impl TimingDerate {
             }
         }
     }
+
+    /// Sets the factor on the library checks of every instance, for the
+    /// analyses `bound` names, or for both.
+    pub fn set_check(&mut self, bound: Option<Bound>, factor: f64) {
+        if bound != Some(Bound::Max) {
+            self.early.check = factor;
+        }
+        if bound != Some(Bound::Min) {
+            self.late.check = factor;
+        }
+    }
+}
+
+impl ObjectDerate {
+    /// Sets on the analyses `bound` names, or on both, the factor of the
+    /// delays on the paths `clock` and `data` name (both where neither is
+    /// named) if `delay`, and of the checks if `check`.
+    fn set(
+        &mut self,
+        bound: Option<Bound>,
+        clock: bool,
+        data: bool,
+        delay: bool,
+        check: bool,
+        factor: f64,
+    ) {
+        for (skipped, local) in [(Bound::Max, &mut self.early), (Bound::Min, &mut self.late)] {
+            if bound == Some(skipped) {
+                continue;
+            }
+            if delay && (clock || !data) {
+                local.clock = Some(factor);
+            }
+            if delay && (data || !clock) {
+                local.data = Some(factor);
+            }
+            if check {
+                local.check = Some(factor);
+            }
+        }
+    }
 }
 
 /// The factors of one analysis: for the delays of the clock network and
@@ -227,6 +300,9 @@ pub struct PathDerate {
     /// `-data`: the cell and the net delays of the data paths, the
     /// clock-to-output arcs of the registers included.
     pub data: DelayDerate,
+    /// `-cell_check`: the values of the library checks, which belong to the
+    /// data paths.
+    pub check: f64,
 }
 
 impl Default for PathDerate {
@@ -235,6 +311,7 @@ impl Default for PathDerate {
         Self {
             clock: DelayDerate::default(),
             data: DelayDerate::default(),
+            check: 1.0,
         }
     }
 }
@@ -802,7 +879,9 @@ pub enum Exception {
 ///         late: PathDerate {
 ///             clock: DelayDerate { cell: 1.1, net: 1.0 },
 ///             data: DelayDerate::default(),
+///             check: 1.0,
 ///         },
+///         ..TimingDerate::default()
 ///     }
 /// );
 /// assert_eq!(
@@ -880,6 +959,17 @@ pub struct Constraints<'n> {
     /// What `set_clock_gating_check` states, each field of a scope with the
     /// value of the last command that sets it.
     pub clock_gating: ClockGating,
+}
+
+/// A derate factor scales a delay or a margin, which must keep its sign.
+fn derate_factor(factor: f64) -> Result<(), SdcErrorKind> {
+    if factor.is_finite() && factor > 0.0 {
+        Ok(())
+    } else {
+        Err(SdcErrorKind::InvalidDerate {
+            text: factor.to_string(),
+        })
+    }
 }
 
 impl<'n> Constraints<'n> {
@@ -1202,12 +1292,82 @@ impl<'n> Constraints<'n> {
         net: bool,
         factor: f64,
     ) -> Result<(), SdcErrorKind> {
-        if !factor.is_finite() || factor <= 0.0 {
-            return Err(SdcErrorKind::InvalidDerate {
-                text: factor.to_string(),
-            });
-        }
+        derate_factor(factor)?;
         self.derate.set(bound, clock, data, cell, net, factor);
+        Ok(())
+    }
+
+    /// Sets the design-wide factor on the library checks, as `set_timing_derate
+    /// -cell_check` states it, on the analyses `bound` names, or on both.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::InvalidDerate`] for a factor that is not
+    /// finite or not positive.
+    pub fn set_timing_check_derate(
+        &mut self,
+        bound: Option<Bound>,
+        factor: f64,
+    ) -> Result<(), SdcErrorKind> {
+        derate_factor(factor)?;
+        self.derate.set_check(bound, factor);
+        Ok(())
+    }
+
+    /// Sets the factor on the cell instances `cells`: on their delay arcs on
+    /// the paths `clock` and `data` name if `delay`, and on their library
+    /// checks if `check`. Where neither path is named, both are. A check
+    /// belongs to the data paths, so `check` sets nothing when `clock` alone
+    /// is named.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::InvalidDerate`] for a factor that is not
+    /// finite or not positive, and [`SdcErrorKind::UnknownCell`] for an index
+    /// the netlist does not hold. Nothing is set on an error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_cell_derate(
+        &mut self,
+        cells: &[usize],
+        bound: Option<Bound>,
+        clock: bool,
+        data: bool,
+        delay: bool,
+        check: bool,
+        factor: f64,
+    ) -> Result<(), SdcErrorKind> {
+        derate_factor(factor)?;
+        self.check_objects(&PathObjects::Cells(cells.to_vec()))?;
+        let check = check && (data || !clock);
+        for &cell in cells {
+            let object = self.derate.instances.entry(cell).or_default();
+            object.set(bound, clock, data, delay, check, factor);
+        }
+        Ok(())
+    }
+
+    /// Sets the factor on the wire delay of the nets `nets`, on the paths
+    /// `clock` and `data` name, or on both.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::InvalidDerate`] for a factor that is not
+    /// finite or not positive, and [`SdcErrorKind::UnknownNet`] for a net the
+    /// netlist does not hold. Nothing is set on an error.
+    pub fn set_net_derate(
+        &mut self,
+        nets: &[NetId],
+        bound: Option<Bound>,
+        clock: bool,
+        data: bool,
+        factor: f64,
+    ) -> Result<(), SdcErrorKind> {
+        derate_factor(factor)?;
+        self.check_objects(&PathObjects::Nets(nets.to_vec()))?;
+        for &net in nets {
+            let object = self.derate.nets.entry(net).or_default();
+            object.set(bound, clock, data, true, false, factor);
+        }
         Ok(())
     }
 

@@ -1144,12 +1144,17 @@ impl<'a, 'lib> Block<'a, 'lib> {
             .sources
             .first()
             .and_then(|source| inputs.iter().position(|input| &input.name == source));
-        let derate = constraints.derate;
+        let derate = &constraints.derate;
         let has_wires = request.spef.is_some_and(|spef| !spef.nets.is_empty());
         let split_factors = [derate.early, derate.late]
             .iter()
             .any(|paths| paths.clock.cell != paths.clock.net || paths.data.cell != paths.data.net);
-        if (!registers.is_empty() && derate != Default::default()) || (has_wires && split_factors) {
+        // A block's model cannot keep a factor stated on one of its objects.
+        let local = !derate.instances.is_empty() || !derate.nets.is_empty();
+        if local
+            || (!registers.is_empty() && *derate != Default::default())
+            || (has_wires && split_factors)
+        {
             return Err(ModelError::TimingDerate);
         }
         let mut block = Self {

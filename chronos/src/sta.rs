@@ -723,21 +723,32 @@
 //! A register launches data at its output, with the data factor on the
 //! clock-to-output arc and the logic behind it. The
 //! edges of the clock waveform, the source latency, the network latency of
-//! an ideal clock, the I/O delays, the uncertainty, the slews and the values
-//! of the checks keep their own semantics and are not scaled, as in OpenSTA
-//! 3.1.0. A net without extracted parasitics has no wire delay to scale. A
+//! an ideal clock, the I/O delays, the uncertainty and the slews keep their
+//! own semantics and are not scaled, as in OpenSTA 3.1.0. A net without extracted parasitics has no wire delay to scale. A
 //! factor that is not a positive number is a [`StaError::InvalidDerate`].
 //! An unrepresentable delay or arrival is a [`StaError::NonFinite`].
+//!
+//! `-cell_check` scales the value a library check states, once: a setup or a
+//! recovery check by the late factor, a hold or a removal check by the early
+//! one, and the setup time a latch holds back from what it can lend by the
+//! late one. The margins of `set_clock_gating_check` are not library values
+//! and are not scaled. A factor stated on a cell instance or a net
+//! ([`TimingDerate::instances`](crate::sdc::TimingDerate::instances),
+//! [`TimingDerate::nets`](crate::sdc::TimingDerate::nets)) takes the place of
+//! the design-wide one for the arcs and checks of that instance, or the wire
+//! of that net.
 //!
 //! A reported path states at each pin the factor that scaled its stage
 //! ([`PathPoint::derate`]) beside the scaled increment
 //! ([`PathPoint::delay`]), so that the reference terms, the increments and
-//! the adjustments still reconstruct the arrival and the required times.
+//! the adjustments still reconstruct the arrival and the required times. It
+//! states the factor of a scaled check value in [`Path::check_derate`].
 //! Without a derate no stage states a factor, and the reports are those of
 //! the analysis without one.
 //!
 //! OpenSTA 3.1.0 agrees with this on the cases of
-//! `chronos-harness/tests/derates_sta.rs` within 1e-4 ps. It takes exactly
+//! `chronos-harness/tests/derates_sta.rs`, `clock_tree_sta.rs` and
+//! `latches_sta.rs` within 1e-4 ps. It takes exactly
 //! one of `-early` and `-late`, as the reader does.
 //!
 //! The clock arrivals that [clock reconvergence
@@ -747,7 +758,7 @@
 //! difference back.
 //!
 //! An [`Annotations`] delay is the delay of the cell or the wire before any
-//! derate.
+//! derate, and an annotated check value is likewise the unscaled one.
 //!
 //! # Timing exceptions
 //!
@@ -881,7 +892,8 @@ use crate::liberty::{
 use crate::netlist::{NetId, Netlist, Terminal};
 use crate::sdc::{
     self, Bound as SdcBound, ClockGating, ClockGroups, DrivingCell, DrivingCells, Edge as SdcEdge,
-    Exception, MinMax as SdcMinMax, RiseFall, SdcErrorKind, TimingDerate,
+    Exception, LocalDerate, MinMax as SdcMinMax, ObjectDerate, RiseFall, SdcErrorKind,
+    TimingDerate,
 };
 use crate::spef::{combine_slews_ps, PiModel, Spef};
 
@@ -2423,6 +2435,10 @@ pub struct Path {
     pub capture: f64,
     /// What turns the capture time into the required time.
     pub adjustments: Vec<Adjustment>,
+    /// The factor `set_timing_derate -cell_check` scaled the library check
+    /// value of this path by, where a factor other than 1.0 did. The check's
+    /// term in [`adjustments`](Self::adjustments) is the scaled value.
+    pub check_derate: Option<f64>,
     /// The time at the launch port before the first pin or arc delay.
     /// Absent when the trace begins at an internal pin without a clock.
     pub launch_reference: Option<PathReference>,
@@ -3711,6 +3727,8 @@ struct Times {
     /// At the data pin of a latch under `Max`, the time the data borrowed
     /// from the latch and the most the latch can lend, in ps.
     borrow: Option<(f64, f64)>,
+    /// The factor other than 1.0 that scaled the library check value.
+    check_derate: Option<f64>,
 }
 
 /// The pins of a path from its start to its endpoint, each with the edge of
@@ -4570,6 +4588,28 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         Ok(values)
     }
 
+    /// Checks the factors stated on single cells and nets.
+    fn check_object_derates(&self) -> Result<(), StaError> {
+        let derate = &self.constraints.derate;
+        let cells = derate
+            .instances
+            .iter()
+            .map(|(cell, object)| (format!("instance #{cell}"), object));
+        let nets = derate
+            .nets
+            .iter()
+            .map(|(net, object)| (format!("net bit #{}", net.0), object));
+        for (name, object) in cells.chain(nets) {
+            for analysis in ANALYSES {
+                let local = object_analysis(object, analysis);
+                for factor in [local.clock, local.data, local.check].into_iter().flatten() {
+                    positive_derate(format!("{analysis} derate of {name}"), factor)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Checks that every clock has a positive period and an edge and that
     /// every number of the constraints is finite.
     fn check_numbers(&self) -> Result<(), StaError> {
@@ -4638,18 +4678,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             (Analysis::Min, &derate.early),
             (Analysis::Max, &derate.late),
         ] {
+            positive_derate(format!("{analysis} cell check derate"), paths.check)?;
             for (path, delays) in [("clock", &paths.clock), ("data", &paths.data)] {
                 for (delay, factor) in [("cell delay", delays.cell), ("net delay", delays.net)] {
-                    let what = format!("{analysis} {path} {delay} derate");
-                    if finite(factor, &what)? <= 0.0 {
-                        return Err(StaError::InvalidDerate {
-                            what,
-                            value: factor,
-                        });
-                    }
+                    positive_derate(format!("{analysis} {path} {delay} derate"), factor)?;
                 }
             }
         }
+        self.check_object_derates()?;
         for ((from, to), margins) in &self.constraints.interclock_uncertainty {
             for (value, analysis) in [(margins.max, "setup"), (margins.min, "hold")] {
                 if let Some(value) = value {
@@ -6053,9 +6089,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         else {
             return Ok(0.0);
         };
-        Ok(self
+        let value = self
             .constraint(latch.data, check, edge, closing.slew, source.slew)?
-            .unwrap_or(0.0))
+            .unwrap_or(0.0);
+        self.finite_at(
+            latch.data,
+            "scaled setup time",
+            value * self.check_derate(latch.data, Analysis::Max),
+        )
     }
 
     /// Only a waveform on an ideal network bypasses the physical delay.
@@ -6144,13 +6185,48 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             Analysis::Max => &derate.late,
         };
         let paths = if clock { &paths.clock } else { &paths.data };
+        // A factor stated on the net or on the cell overrides the design's.
+        let local = |object: Option<&ObjectDerate>| {
+            let local = object_analysis(object?, analysis);
+            if clock {
+                local.clock
+            } else {
+                local.data
+            }
+        };
         match &edge.kind {
-            EdgeKind::Net(_) => match self.wire_to.get(edge.to.0) {
-                Some(wire) if wire.iter().any(Option::is_some) => paths.net,
+            EdgeKind::Net(net) => match self.wire_to.get(edge.to.0) {
+                Some(wire) if wire.iter().any(Option::is_some) => {
+                    local(derate.nets.get(net)).unwrap_or(paths.net)
+                }
                 _ => 1.0,
             },
-            EdgeKind::Arc { .. } => paths.cell,
+            EdgeKind::Arc { .. } => {
+                let instance = match self.terminal(edge.to.0) {
+                    Terminal::Pin { instance, .. } => derate.instances.get(&instance),
+                    Terminal::Port(_) => None,
+                };
+                local(instance).unwrap_or(paths.cell)
+            }
         }
+    }
+
+    /// The factor on the library check values of the pin `v` under
+    /// `analysis`: a setup or a recovery check takes the late factor, a hold
+    /// or a removal check the early one.
+    fn check_derate(&self, v: VertexId, analysis: Analysis) -> f64 {
+        let derate = &self.constraints.derate;
+        let local = match self.terminal(v.0) {
+            Terminal::Pin { instance, .. } => derate
+                .instances
+                .get(&instance)
+                .and_then(|object| object_analysis(object, analysis).check),
+            Terminal::Port(_) => None,
+        };
+        local.unwrap_or(match analysis {
+            Analysis::Min => derate.early.check,
+            Analysis::Max => derate.late.check,
+        })
     }
 
     /// The ideal network latency the waveform `source` pays on the edge `e`:
@@ -6821,9 +6897,19 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 };
                 let launch = self.launch_clock(analysis, endpoint.vertex, edge, data);
                 for &capture in &captures {
+                    let mut check_derate = 1.0;
                     let value = match capture.check {
                         Checked::Library { check, .. } => {
+                            check_derate = self.check_derate(endpoint.vertex, analysis);
                             self.constraint(endpoint.vertex, check, edge, capture.slew, data.slew)?
+                                .map(|value| {
+                                    self.finite_at(
+                                        endpoint.vertex,
+                                        "scaled check value",
+                                        value * check_derate,
+                                    )
+                                })
+                                .transpose()?
                         }
                         Checked::Gating {
                             clock,
@@ -6909,6 +6995,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                                 value,
                             )
                         });
+                    times.check_derate = (check_derate != 1.0).then_some(check_derate);
                     visit(tag, edge, data, capture, times);
                 }
             }
@@ -7044,6 +7131,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             capture_shift,
             adjustments,
             borrow: None,
+            check_derate: None,
         })
     }
 
@@ -7480,6 +7568,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             slack: times.slack,
             capture: times.capture,
             adjustments: times.adjustments,
+            check_derate: times.check_derate,
             launch_reference,
             capture_reference,
             points,
@@ -7657,6 +7746,22 @@ fn clock_edge_of(timing_type: TimingType) -> Transition {
         | TimingType::RecoveryFalling
         | TimingType::RemovalFalling => Transition::Fall,
         _ => Transition::Rise,
+    }
+}
+
+/// Refuses a derate factor that is not a positive number.
+fn positive_derate(what: String, value: f64) -> Result<(), StaError> {
+    if finite(value, &what)? <= 0.0 {
+        return Err(StaError::InvalidDerate { what, value });
+    }
+    Ok(())
+}
+
+/// What a derate stated on one object says of `analysis`.
+fn object_analysis(object: &ObjectDerate, analysis: Analysis) -> &LocalDerate {
+    match analysis {
+        Analysis::Min => &object.early,
+        Analysis::Max => &object.late,
     }
 }
 

@@ -1,0 +1,238 @@
+/* latches.lib with a 5 ps setup time at DLAT/D, for the derate of a borrow limit. */
+/* latches.lib
+ *
+ * The cells of the latches design of the harness: a positive level-sensitive
+ * latch and two buffers. Every table is constant in its indices, so that a
+ * number can be derived by hand exactly: the latch's data-to-output and
+ * enable-to-output arcs both take 1 ps whatever the input transition and the
+ * load, every transition is 1 ps, and the setup and hold times are zero.
+ * The latch is open while E is high, so it opens as E rises and closes as E
+ * falls; its output's `function` names the state the `latch` group declares,
+ * which is how the oracle tells a latch from a flip-flop. Every number is
+ * arbitrary; MIT licensed, like the rest of the repository.
+ */
+library ( "latches" ) {
+  delay_model : "table_lookup";
+  time_unit : "1ps";
+  capacitive_load_unit ( 1, ff );
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  pulling_resistance_unit ( 1, kohm );
+  leakage_power_unit : "1nW";
+  nom_process : 1.0;
+  nom_voltage : 1.0;
+  nom_temperature : 25.0;
+  default_max_transition : 100.0;
+  operating_conditions ( typical ) {
+    process : 1.0;
+    voltage : 1.0;
+    temperature : 25.0;
+  }
+  default_operating_conditions : typical;
+  input_threshold_pct_rise : 50.0;
+  input_threshold_pct_fall : 50.0;
+  output_threshold_pct_rise : 50.0;
+  output_threshold_pct_fall : 50.0;
+  slew_lower_threshold_pct_rise : 20.0;
+  slew_upper_threshold_pct_rise : 80.0;
+  slew_lower_threshold_pct_fall : 20.0;
+  slew_upper_threshold_pct_fall : 80.0;
+  slew_derate_from_library : 1.0;
+  lu_table_template ( delay_2x2 ) {
+    variable_1 : input_net_transition;
+    variable_2 : total_output_net_capacitance;
+    index_1 ( "5.0, 50.0" );
+    index_2 ( "1.0, 20.0" );
+  }
+  lu_table_template ( constraint_2x2 ) {
+    variable_1 : related_pin_transition;
+    variable_2 : constrained_pin_transition;
+    index_1 ( "5.0, 50.0" );
+    index_2 ( "5.0, 50.0" );
+  }
+
+  /* Positive level-sensitive latch: Q follows D while E is high and holds
+   * the level E falling captures. Q = IQ. */
+  cell ( DLAT ) {
+    area : 4.0;
+    latch ( IQ, IQN ) {
+      enable : "E";
+      data_in : "D";
+    }
+    pin ( E ) {
+      direction : "input";
+      clock : true;
+      capacitance : 1.0;
+      max_transition : 100.0;
+    }
+    pin ( D ) {
+      direction : "input";
+      capacitance : 1.0;
+      max_transition : 100.0;
+      timing () {
+        related_pin : "E";
+        timing_type : setup_falling;
+        rise_constraint ( constraint_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "5.0, 50.0" );
+          values ( "5.0, 5.0", "5.0, 5.0" );
+        }
+        fall_constraint ( constraint_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "5.0, 50.0" );
+          values ( "5.0, 5.0", "5.0, 5.0" );
+        }
+      }
+      timing () {
+        related_pin : "E";
+        timing_type : hold_falling;
+        rise_constraint ( constraint_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "5.0, 50.0" );
+          values ( "0.0, 0.0", "0.0, 0.0" );
+        }
+        fall_constraint ( constraint_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "5.0, 50.0" );
+          values ( "0.0, 0.0", "0.0, 0.0" );
+        }
+      }
+    }
+    pin ( Q ) {
+      direction : "output";
+      function : "IQ";
+      max_capacitance : 50.0;
+      max_transition : 100.0;
+      timing () {
+        related_pin : "D";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "1.0, 1.0", "1.0, 1.0" );
+        }
+        cell_fall ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "1.0, 1.0", "1.0, 1.0" );
+        }
+        rise_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "1.0, 1.0", "1.0, 1.0" );
+        }
+        fall_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "1.0, 1.0", "1.0, 1.0" );
+        }
+      }
+      timing () {
+        related_pin : "E";
+        timing_sense : non_unate;
+        timing_type : rising_edge;
+        cell_rise ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "1.0, 1.0", "1.0, 1.0" );
+        }
+        cell_fall ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "1.0, 1.0", "1.0, 1.0" );
+        }
+        rise_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "1.0, 1.0", "1.0, 1.0" );
+        }
+        fall_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "1.0, 1.0", "1.0, 1.0" );
+        }
+      }
+    }
+  }
+
+  /* Buffers of a constant delay, 60 ps and 45 ps, with a 1 ps transition. */
+  cell ( BUF60 ) {
+    area : 1.0;
+    pin ( A ) {
+      direction : "input";
+      capacitance : 1.0;
+      max_transition : 100.0;
+    }
+    pin ( Z ) {
+      direction : "output";
+      function : "A";
+      max_capacitance : 50.0;
+      max_transition : 100.0;
+      timing () {
+        related_pin : "A";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "60.0, 60.0", "60.0, 60.0" );
+        }
+        cell_fall ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "60.0, 60.0", "60.0, 60.0" );
+        }
+        rise_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "1.0, 1.0", "1.0, 1.0" );
+        }
+        fall_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "1.0, 1.0", "1.0, 1.0" );
+        }
+      }
+    }
+  }
+  cell ( BUF45 ) {
+    area : 1.0;
+    pin ( A ) {
+      direction : "input";
+      capacitance : 1.0;
+      max_transition : 100.0;
+    }
+    pin ( Z ) {
+      direction : "output";
+      function : "A";
+      max_capacitance : 50.0;
+      max_transition : 100.0;
+      timing () {
+        related_pin : "A";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "45.0, 45.0", "45.0, 45.0" );
+        }
+        cell_fall ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "45.0, 45.0", "45.0, 45.0" );
+        }
+        rise_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "1.0, 1.0", "1.0, 1.0" );
+        }
+        fall_transition ( delay_2x2 ) {
+          index_1 ( "5.0, 50.0" );
+          index_2 ( "1.0, 20.0" );
+          values ( "1.0, 1.0", "1.0, 1.0" );
+        }
+      }
+    }
+  }
+}

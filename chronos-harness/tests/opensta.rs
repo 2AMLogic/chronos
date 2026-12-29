@@ -495,7 +495,8 @@ fn parses_the_captured_async_reset_report() {
         recovery.adjustments,
         [Adjustment {
             label: "library recovery time".to_string(),
-            delay_ps: -13.0125
+            delay_ps: -13.0125,
+            derate: None,
         }]
     );
 
@@ -511,7 +512,8 @@ fn parses_the_captured_async_reset_report() {
         removal.adjustments,
         [Adjustment {
             label: "library removal time".to_string(),
-            delay_ps: 6.4125
+            delay_ps: 6.4125,
+            derate: None,
         }]
     );
 
@@ -552,7 +554,8 @@ fn parses_the_captured_async_reset_report() {
         setup.adjustments,
         [Adjustment {
             label: "library setup time".to_string(),
-            delay_ps: -9.05
+            delay_ps: -9.05,
+            derate: None,
         }]
     );
     report.validate().unwrap();
@@ -892,7 +895,8 @@ fn path_rows_whose_fixed_width_fields_touch_are_read() {
         max.adjustments,
         [Adjustment {
             label: "output external delay".to_string(),
-            delay_ps: -50.0
+            delay_ps: -50.0,
+            derate: None,
         }]
     );
     assert_eq!(

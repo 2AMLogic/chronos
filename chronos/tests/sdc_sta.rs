@@ -2557,6 +2557,12 @@ fn a_timing_derate_scales_the_delays_before_the_worst_path_is_selected() {
         analyze(&netlist, &invalid),
         Err(StaError::InvalidDerate { ref what, value: -1.0 }) if what == "min data net delay derate"
     ));
+    let mut invalid = TimingConstraints::try_from(&constraints).unwrap();
+    invalid.derate.instances.entry(0).or_default().late.check = Some(0.0);
+    assert!(matches!(
+        analyze(&netlist, &invalid),
+        Err(StaError::InvalidDerate { ref what, value: 0.0 }) if what == "max derate of instance #0"
+    ));
 }
 
 #[test]

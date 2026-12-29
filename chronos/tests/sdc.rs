@@ -20,8 +20,8 @@ use chronos::netlist::{link, parse as parse_netlist, NetId, Netlist, Terminal};
 use chronos::sdc::{
     parse as parse_sdc, Bound, Checks, Clock, ClockGroups, ClockLatency, Constraints, Delay,
     DelayDerate, DisabledTiming, DrivingCell, Edge, Exception, FalsePath, Latency, LoadKind, Loads,
-    MinMax, MulticyclePath, PathDelayBound, PathDerate, PathObjects, Reference, RiseFall,
-    SdcErrorKind, Selector, TimingDerate,
+    LocalDerate, MinMax, MulticyclePath, ObjectDerate, PathDelayBound, PathDerate, PathObjects,
+    Reference, RiseFall, SdcErrorKind, Selector, TimingDerate,
 };
 use common::{end, pos_at, span_of, text_at, within};
 
@@ -3478,6 +3478,7 @@ fn everywhere(factor: f64) -> PathDerate {
             cell: factor,
             net: factor,
         },
+        check: 1.0,
     }
 }
 
@@ -3493,6 +3494,7 @@ fn a_timing_derate_sets_what_it_names_and_leaves_the_rest() -> R<()> {
         TimingDerate {
             early: PathDerate::default(),
             late: everywhere(1.1),
+            ..TimingDerate::default()
         }
     );
     let sdc = parse_sdc(
@@ -3509,8 +3511,10 @@ fn a_timing_derate_sets_what_it_names_and_leaves_the_rest() -> R<()> {
                     net: 0.9
                 },
                 data: DelayDerate::default(),
+                check: 1.0,
             },
             late: PathDerate::default(),
+            ..TimingDerate::default()
         }
     );
     // The factor is dimensionless and read in any decimal form.
@@ -3549,6 +3553,7 @@ fn a_timing_derate_sets_what_it_names_and_leaves_the_rest() -> R<()> {
                     cell: 0.95,
                     net: 1.0
                 },
+                check: 1.0,
             },
             late: PathDerate {
                 clock: DelayDerate {
@@ -3559,7 +3564,9 @@ fn a_timing_derate_sets_what_it_names_and_leaves_the_rest() -> R<()> {
                     cell: 1.1,
                     net: 1.3
                 },
+                check: 1.0,
             },
+            ..TimingDerate::default()
         }
     );
 
@@ -3575,6 +3582,7 @@ fn a_timing_derate_sets_what_it_names_and_leaves_the_rest() -> R<()> {
                     cell: 1.05,
                     net: 1.0
                 },
+                check: 1.0,
             },
             late: PathDerate {
                 clock: DelayDerate::default(),
@@ -3582,7 +3590,9 @@ fn a_timing_derate_sets_what_it_names_and_leaves_the_rest() -> R<()> {
                     cell: 1.05,
                     net: 1.0
                 },
+                check: 1.0,
             },
+            ..TimingDerate::default()
         }
     );
     assert_eq!(
@@ -3597,6 +3607,111 @@ fn a_timing_derate_sets_what_it_names_and_leaves_the_rest() -> R<()> {
             text: "inf".to_owned()
         })
     );
+    Ok(())
+}
+
+#[test]
+fn a_timing_derate_on_objects_or_checks_sets_them_alone() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("reg_to_reg", &library)?;
+    let cell = |name: &str| {
+        netlist
+            .instances
+            .iter()
+            .position(|instance| instance.name == name)
+            .ok_or_else(|| format!("no instance {name}"))
+    };
+    let net = |name: &str| {
+        netlist
+            .nets
+            .iter()
+            .position(|bit| bit.name == name)
+            .map(NetId)
+            .ok_or_else(|| format!("no net {name}"))
+    };
+    let both = |factor| LocalDerate {
+        clock: Some(factor),
+        data: Some(factor),
+        check: None,
+    };
+
+    let sdc = parse_sdc(
+        "set_timing_derate -late 1.2 [get_cells {u1 ubuf}]\nset_timing_derate -early -net_delay 0.8 [get_nets {n1 n2}]\nset_timing_derate -late -data 1.3 [get_cells u1]",
+        &netlist,
+        &library,
+    )?;
+    // Nothing design-wide is set.
+    assert_eq!(sdc.derate.early, PathDerate::default());
+    assert_eq!(sdc.derate.late, PathDerate::default());
+    let late = |local| ObjectDerate {
+        late: local,
+        ..ObjectDerate::default()
+    };
+    let u1 = LocalDerate {
+        data: Some(1.3),
+        ..both(1.2)
+    };
+    assert_eq!(
+        sdc.derate.instances,
+        [(cell("u1")?, late(u1)), (cell("ubuf")?, late(both(1.2)))]
+            .into_iter()
+            .collect()
+    );
+    let early = ObjectDerate {
+        early: both(0.8),
+        ..ObjectDerate::default()
+    };
+    assert_eq!(
+        sdc.derate.nets,
+        [(net("n1")?, early), (net("n2")?, early)]
+            .into_iter()
+            .collect()
+    );
+
+    // -cell_check alone leaves every delay as it was; with -clock beside a
+    // delay it sets no check, which belongs to the data paths.
+    let sdc = parse_sdc(
+        "set_timing_derate -early -cell_check 0.9\nset_timing_derate -late -data -cell_check 1.1\nset_timing_derate -late -cell_check 1.4 [get_cells ff2]\nset_timing_derate -early -clock -cell_check -cell_delay 0.7 [get_cells ff1]",
+        &netlist,
+        &library,
+    )?;
+    assert_eq!((sdc.derate.early.check, sdc.derate.late.check), (0.9, 1.1));
+    assert_eq!(sdc.derate.early.data, DelayDerate::default());
+    assert_eq!(sdc.derate.late.data, DelayDerate::default());
+    let ff2 = LocalDerate {
+        check: Some(1.4),
+        ..LocalDerate::default()
+    };
+    assert_eq!(sdc.derate.instances[&cell("ff2")?], late(ff2));
+    let ff1 = LocalDerate {
+        clock: Some(0.7),
+        ..LocalDerate::default()
+    };
+    assert_eq!(sdc.derate.instances[&cell("ff1")?].early, ff1);
+
+    // A list that fails to resolve sets nothing, design-wide or local.
+    let mut sdc = Constraints::new(&netlist);
+    assert!(sdc
+        .set_cell_derate(&[0, 999], None, false, false, true, false, 1.1)
+        .is_err());
+    assert!(sdc
+        .set_net_derate(&[NetId(999)], None, false, false, 1.1)
+        .is_err());
+    assert_eq!(sdc.derate, TimingDerate::default());
+    for command in [
+        "set_timing_derate -late 1.1 [get_cells {u1 nothing}]",
+        "set_timing_derate -late 1.1 [get_nets nothing]",
+        "set_timing_derate -late 1.1 [get_cells {}]",
+    ] {
+        assert!(parse_sdc(command, &netlist, &library).is_err(), "{command}");
+    }
+    let error = parse_sdc(
+        "set_timing_derate -late 1.1 [get_lib_cells BUF]",
+        &netlist,
+        &library,
+    )
+    .expect_err("get_lib_cells is not read");
+    assert!(error.to_string().contains("get_lib_cells"), "{error}");
     Ok(())
 }
 
@@ -3632,28 +3747,58 @@ fn a_timing_derate_refuses_what_it_does_not_read_at_the_argument() -> R<()> {
             "",
             0,
         ),
-        // The checks are not derated, and the factors are design-wide.
+        // What an object list cannot be, and what its kind of object has not.
         (
-            "set_timing_derate -late -cell_check 1.1",
-            unsupported("-cell_check"),
+            "set_timing_derate -late -net_delay 1.1 [get_cells u1]",
+            unsupported("-net_delay on cells"),
+            "-net_delay",
+            0,
+        ),
+        (
+            "set_timing_derate -late -cell_delay 1.1 [get_nets n1]",
+            unsupported("-cell_delay on nets"),
+            "-cell_delay",
+            0,
+        ),
+        (
+            "set_timing_derate -late -cell_check 1.1 [get_nets n1]",
+            unsupported("-cell_check on nets"),
             "-cell_check",
             0,
         ),
         (
-            "set_timing_derate -late -cell_delay 1.1 [get_cells u1]",
-            unsupported("an object list"),
-            "[get_cells u1]",
+            "set_timing_derate -late -clock -cell_check 1.1",
+            unsupported("-cell_check on the clock paths alone"),
+            "-cell_check",
             0,
         ),
         (
-            "set_timing_derate -late [get_cells u1] 1.1",
-            unsupported("an object list"),
-            "[get_cells u1]",
+            "set_timing_derate -late 1.1 [get_ports din]",
+            unsupported("a list of ports"),
+            "[get_ports din]",
+            0,
+        ),
+        (
+            "set_timing_derate -late 1.1 [get_pins u1/A]",
+            unsupported("a list of pins"),
+            "[get_pins u1/A]",
+            0,
+        ),
+        (
+            "set_timing_derate -late 1.1 [all_clocks]",
+            unsupported("a list of clocks"),
+            "[all_clocks]",
+            0,
+        ),
+        (
+            "set_timing_derate -late 1.1 [get_cells u1] [get_cells ubuf]",
+            unsupported("a second object list"),
+            "[get_cells ubuf]",
             0,
         ),
         (
             "set_timing_derate -late -cell_delay 1.1 1.2",
-            unsupported("an object list"),
+            unsupported("an object named outside get_cells or get_nets"),
             "1.2",
             0,
         ),

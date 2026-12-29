@@ -113,8 +113,9 @@ constraints, one case per file, and `../README.md#timing-derates` lists
 them. A factor scales the incremental delay of each stage before the worst
 path is chosen: a late factor the launch clock and the data stages of a
 setup check, an early factor its capture clock, and a hold check exchanges
-early and late. The clock edges, the input and output delays, the slews and
-the values of the checks are not scaled.
+early and late. The clock edges, the input and output delays and the slews
+are not scaled. The values of the checks are scaled by `-cell_check` alone,
+and a `get_cells` or `get_nets` list limits a factor to what it names.
 
 With every late cell delay at 1.1 (`late_cell.sdc`), the setup check at
 `ff2/D` launches at 22.7 * 1.1 = 24.97 ps, arrives at 24.97 + 1.1 * 80.09 =

@@ -99,3 +99,7 @@ relation rather than equality at those three endpoints. The oracle reports
 the borrow of the latch a path ends at alone, and a path through a latch as
 a path starting at that latch; `chronos::sta` reports the borrows of every
 latch along the path, which `z` max shows with all three.
+
+`latches_setup.lib` states 5 ps of setup time at `DLAT/D` in place of zero,
+and `latches_setup.sdc` adds `set_timing_derate -late -cell_check 2`: the
+latches can lend 10 ps less than their 40, in both tools.
