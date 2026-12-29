@@ -258,7 +258,26 @@ pub fn build_with_case<'lib>(
     case: &[(Terminal, bool)],
 ) -> Result<TimingGraph<'lib>, GraphError> {
     let values = case::Values::propagate(netlist, case);
-    Builder::new(netlist, *options, disabled, values).run()
+    let mut graph = Builder::new(netlist, *options, disabled, values).build()?;
+    if let Some(cycle) = graph.levelize() {
+        let cycle = cycle
+            .into_iter()
+            .map(|v| netlist.name(graph.vertices[v.0].terminal))
+            .collect();
+        return Err(GraphError::Loop { cycle });
+    }
+    Ok(graph)
+}
+
+/// Connectivity for generated-clock master discovery. A case value can block
+/// the master's insertion delay path while the clock still derives its
+/// waveform from that master.
+pub(crate) fn build_unlevelized<'lib>(
+    netlist: &Netlist<'lib>,
+    options: &GraphOptions,
+    disabled: &[DisabledTiming],
+) -> Result<TimingGraph<'lib>, GraphError> {
+    Builder::new(netlist, *options, disabled, case::Values::default()).build()
 }
 
 /// Timing that a graph leaves out, as `set_disable_timing` selects it. The
@@ -820,18 +839,11 @@ impl<'net, 'lib> Builder<'net, 'lib> {
         }
     }
 
-    fn run(mut self) -> Result<TimingGraph<'lib>, GraphError> {
+    fn build(mut self) -> Result<TimingGraph<'lib>, GraphError> {
         self.add_vertices();
         self.add_net_edges();
         self.add_arcs()?;
         self.add_latches();
-        if let Some(cycle) = self.graph.levelize() {
-            let cycle = cycle
-                .into_iter()
-                .map(|v| self.netlist.name(self.graph.vertices[v.0].terminal))
-                .collect();
-            return Err(GraphError::Loop { cycle });
-        }
         self.graph.case_conflicts = self.values.conflicts;
         Ok(self.graph)
     }
