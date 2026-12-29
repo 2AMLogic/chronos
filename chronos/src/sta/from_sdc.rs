@@ -17,7 +17,9 @@ use super::{
 /// Why an SDC constraint cannot be expressed in the analysis model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SdcConversionError {
-    /// A required input delay or input transition is missing.
+    /// A data input has a transition or driving cell but no delay to time it.
+    MissingInputDelay { port: String },
+    /// A required input transition bound is missing.
     MissingBound {
         port: String,
         quantity: &'static str,
@@ -65,6 +67,10 @@ pub enum SdcConversionError {
 impl fmt::Display for SdcConversionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::MissingInputDelay { port } => write!(
+                f,
+                "input port {port:?} needs set_input_delay or a path delay bound"
+            ),
             Self::MissingBound {
                 port,
                 quantity,
@@ -138,10 +144,10 @@ impl std::error::Error for SdcConversionError {}
 ///
 /// # Errors
 ///
-/// Returns a [`SdcConversionError`] for missing transitions, unequal min/max
-/// slew on one edge and pin loads outside a timed output. A driving cell on
-/// one analysis alone is no error: the other analysis keeps the transition
-/// of `set_input_transition`. Timing exceptions
+/// Returns a [`SdcConversionError`] for a missing input delay or transition,
+/// unequal min/max slew on one edge and pin loads outside a timed output.
+/// A driving cell on one analysis alone is no error: the other analysis
+/// keeps the transition of `set_input_transition`. Timing exceptions
 /// are carried over in command order for the analysis to apply, and so is
 /// what `set_timing_derate` states, as the factors themselves.
 /// Each I/O delay keeps its clock edge and the bounds stated on each data
@@ -369,10 +375,8 @@ fn input(
     } else if has_bounds {
         InputReference::PathDelayOnly
     } else {
-        return Err(SdcConversionError::MissingBound {
+        return Err(SdcConversionError::MissingInputDelay {
             port: name.to_owned(),
-            quantity: "set_input_delay",
-            bound: Analysis::Min,
         });
     };
     // The transition of one edge for the analyses no driving cell drives.

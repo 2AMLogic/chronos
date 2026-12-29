@@ -77,13 +77,25 @@ fn equal_clock_waveforms_allow_distinct_names_and_explicit_zero_bounds() {
 fn partial_constraints_name_the_missing_bound() {
     for (commands, port, quantity, bound) in [
         ("set_input_delay -max 0 -clock v [get_ports a]", "a", "set_input_transition -rise", Analysis::Min),
-        ("set_input_transition 0 [get_ports a]", "a", "set_input_delay", Analysis::Min),
         ("set_input_delay 0 -clock v [get_ports a]", "a", "set_input_transition -rise", Analysis::Min),
         ("set_input_delay 0 -clock v [get_ports a]\nset_input_transition -rise 2 [get_ports a]\nset_input_transition -min -fall 4 [get_ports a]", "a", "set_input_transition -fall", Analysis::Max),
         ("create_clock -period 10 [get_ports clk]", "clk", "set_input_transition -rise", Analysis::Min),
         ("create_clock -period 10 [get_ports clk]\nset_input_delay -min 0 -clock clk [get_ports clk]", "clk", "set_input_transition -rise", Analysis::Min),
     ] {
         assert_eq!(convert(commands), Err(Error::MissingBound { port: port.into(), quantity, bound }), "{commands}");
+    }
+}
+
+#[test]
+fn an_input_transition_or_driving_cell_alone_needs_an_input_delay() {
+    for command in [
+        "set_input_transition 0 [get_ports a]",
+        "set_driving_cell -lib_cell BUF -pin Z [get_ports a]",
+    ] {
+        assert_eq!(
+            convert(command),
+            Err(Error::MissingInputDelay { port: "a".into() })
+        );
     }
 }
 
@@ -530,6 +542,36 @@ fn input_delays_select_the_launch_clock_of_each_analysis() {
     let min = slack(&result, "y", Analysis::Min, -15.0);
     assert_eq!(min.adjustments[0], Adjustment::MinDelay(30.0));
     assert!(result.unmatched.is_empty());
+}
+
+#[test]
+fn equal_phase_input_delays_report_the_winning_launch_reference() {
+    let result = time_design(
+        "module top (input a, output y); assign y = a; endmodule",
+        "create_clock -name A -period 100
+         create_clock -name B -period 100
+         set_clock_latency -source 10 [get_clocks A]
+         set_input_transition 10 [get_ports a]
+         set_input_delay 5 -clock A [get_ports a]
+         set_input_delay 20 -clock B -add_delay [get_ports a]
+         set_output_delay 0 -clock A [get_ports y]",
+    );
+    // A launches at 10 + 5 ps and B at 0 + 20 ps. The wire adds no delay.
+    for (analysis, expected_slack, latency, delay) in [
+        (Analysis::Min, 5.0, 10.0, 5.0),
+        (Analysis::Max, 90.0, 0.0, 20.0),
+    ] {
+        let path = slack(&result, "y", analysis, expected_slack);
+        let launch = path.launch_reference.unwrap();
+        assert_eq!(
+            (launch.edge, launch.latency, launch.input_delay),
+            (0.0, latency, delay)
+        );
+        assert_eq!(
+            path.arrival,
+            launch.edge + launch.latency + launch.input_delay
+        );
+    }
 }
 
 #[test]

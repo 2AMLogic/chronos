@@ -1791,6 +1791,15 @@ pub struct TimingConstraints {
 }
 
 impl TimingConstraints {
+    fn delay_clock(&self, port: &str, clock: &str) -> Result<&Clock, StaError> {
+        self.clocks
+            .get(clock)
+            .ok_or_else(|| StaError::UnknownClock {
+                port: port.to_owned(),
+                clock: clock.to_owned(),
+            })
+    }
+
     fn has_delay_bounds(&self) -> bool {
         self.exceptions
             .iter()
@@ -4756,12 +4765,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             match &input.reference {
                 InputReference::Clocked(delays) => {
                     for delay in delays {
-                        let clock = constraints.clocks.get(&delay.clock).ok_or_else(|| {
-                            StaError::UnknownClock {
-                                port: name.clone(),
-                                clock: delay.clock.clone(),
-                            }
-                        })?;
+                        let clock = constraints.delay_clock(name, &delay.clock)?;
                         if sources.get(&vertex).copied() != Some(delay.clock.as_str()) {
                             at.push(Start {
                                 slew,
@@ -4861,12 +4865,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 return Err(StaError::UnknownOutputPort { port: name.clone() });
             };
             for delay in &constraint.delays {
-                if !self.constraints.clocks.contains_key(&delay.clock) {
-                    return Err(StaError::UnknownClock {
-                        port: name.clone(),
-                        clock: delay.clock.clone(),
-                    });
-                }
+                self.constraints.delay_clock(name, &delay.clock)?;
             }
             endpoints.insert(
                 name.clone(),
@@ -5680,13 +5679,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 *slot = Some(candidate);
             }
             Some(kept) => {
+                let slew = analysis.worst(kept.slew, candidate.slew);
                 if !analysis.is_worse(kept.time, candidate.time) {
-                    kept.time = candidate.time;
-                    kept.via = candidate.via;
-                    // It states what `time` already holds, so goes with it.
-                    kept.network = candidate.network;
+                    *kept = candidate;
                 }
-                kept.slew = analysis.worst(kept.slew, candidate.slew);
+                kept.slew = slew;
             }
         }
         Ok(())
@@ -6569,7 +6566,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             .chain(output.is_empty().then_some(None))
         {
             let reference = if let Some(delay) = delay {
-                let clock = &self.constraints.clocks[&delay.clock];
+                let clock = self.constraints.delay_clock(&endpoint.pin, &delay.clock)?;
                 let edge = Transition::from(delay.clock_edge);
                 let Some(at) = PathReference::io(clock, edge, analysis.opposite(), 0.0) else {
                     continue;
