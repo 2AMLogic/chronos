@@ -1083,10 +1083,17 @@ fn mos_latches_with_reset_pins() {
                 }
             })
             .collect();
-        let enable = &cell.pin("E").unwrap().internal_power;
-        let whens: Vec<_> = enable.iter().map(|g| g.when.clone().unwrap()).collect();
-        assert_eq!(whens.len(), 2, "{}", latch.cell);
-        for (g, stored) in enable.iter().zip(["!IQ", "IQ"]) {
+        // The groups of the enable under an asserted pin name the data, and
+        // are compared with decks of their own.
+        let enable: Vec<_> = cell
+            .pin("E")
+            .unwrap()
+            .internal_power
+            .iter()
+            .filter(|g| !stated(g.when.as_deref().unwrap()).contains_key("D"))
+            .collect();
+        assert_eq!(enable.len(), 2, "{}", latch.cell);
+        for (g, stored) in enable.into_iter().zip(["!IQ", "IQ"]) {
             assert_eq!(g.related_pin.as_deref(), Some("E"));
             let expected: Vec<String> = inactive
                 .iter()
