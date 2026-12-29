@@ -1183,6 +1183,7 @@ fn mos_latches_with_reset_pins() {
         horizon_ps: 830.0,
         clock_ramp_ps: 40.0,
         load_ff: 2.0,
+        load_all_outputs: false,
         rise_v: 0.6,
         fall_v: 0.6,
         output_v: 0.6,

@@ -75,6 +75,7 @@ const CLEAR_ASSERTION: Assertion<'static> = Assertion {
     horizon_ps: 830.0,
     clock_ramp_ps: 40.0,
     load_ff: 2.0,
+    load_all_outputs: false,
     rise_v: 0.6,
     fall_v: 0.6,
     output_v: 0.6,
@@ -508,6 +509,128 @@ fn asserted(
         ramp(slew),
         load_ff,
     ))
+}
+
+// The internal energy of one assertion by a hand-written deck, in fJ. Every
+// output carries `load_ff`, and the reset asserts long after the clock
+// returned. The supply charge from the start of the ramp to the end of the
+// run, times the supply, is corrected by the leakage this deck reads over
+// its own last nanosecond, and by C·V² for each output that rises.
+fn hand_assertion_energy(flop: &ResetFlop, ramp_ps: f64, load_ff: f64) -> f64 {
+    let (inactive, active) = if flop.rising { (0.0, 1.2) } else { (1.2, 0.0) };
+    let data = if flop.reset_q_high { 0.0 } else { 1.2 };
+    let released = 1.2 - flop.asserted;
+    let (start, ramp_end) = (2000.0, 2000.0 + ramp_ps);
+    let end = ramp_end + 4000.0;
+    let edge = |at: f64, from: f64, to: f64| {
+        let width = ramp(32.0);
+        format!("{}p {from} {}p {to}", at - width / 2.0, at + width / 2.0)
+    };
+    let loads: String = flop
+        .outputs
+        .iter()
+        .map(|(output, _)| {
+            let node = output.to_lowercase();
+            format!("Cload{node} {node} 0 {load_ff}f\n")
+        })
+        .collect();
+    let log = common::ngspice::run(&format!(
+        "\
+* hand-written assertion energy: {}/{}, ramp {ramp_ps} ps, load {load_ff} fF
+.include models.sp
+.include {}
+.temp 25
+.options reltol=1e-5
+Vdd v 0 1.2
+Vck ck 0 PWL(0 {inactive} {} {})
+Vd d 0 {data}
+Vrst rst 0 PWL(0 {released} {start}p {released} {ramp_end}p {})
+{}
+{}
+{loads}.tran 0.2p {end}p 0 0.2p
+.meas tran charge INTEG i(Vdd) FROM={start}p TO={end}p
+.meas tran leak AVG i(Vdd) FROM={}p TO={end}p
+.end
+",
+        flop.cell,
+        flop.pin,
+        flop.file,
+        edge(100.0, inactive, active),
+        edge(400.0, active, inactive),
+        flop.asserted,
+        other(flop),
+        flop.instance,
+        end - 1000.0
+    ));
+    let reading = |name: &str| {
+        log.lines()
+            .find_map(|line| {
+                let (key, value) = line.split_once('=')?;
+                (key.trim() == name)
+                    .then(|| value.split_whitespace().next()?.parse::<f64>().ok())?
+            })
+            .unwrap_or_else(|| panic!("no {name} in {log}"))
+    };
+    // The supply current is negative while the source delivers.
+    let supply_fj = -reading("charge") * 1e15 * 1.2;
+    let leakage_fj = -reading("leak") * 1.2 * (end - ramp_end) * 1000.0;
+    let rising = flop.outputs.iter().filter(|(_, e)| *e == Rise).count();
+    supply_fj - leakage_fj - rising as f64 * load_ff * 1.2 * 1.2
+}
+
+// The groups of one pin's assertion on the outputs: the table of each
+// output's edge alone, equal shares whose sum is the energy of the event.
+// The tolerance is far below the C·V² of the smallest load, 2.88 fJ at
+// 2 fF, which an omitted, misplaced or repeated load correction would miss
+// by.
+fn check_assertion_energy(lib: &Library, flop: &ResetFlop) {
+    const TOLERANCE_FJ: f64 = 0.1;
+    let cell = lib.cell(flop.cell).unwrap();
+    for &slew in SWEEP.slews_ps {
+        for &load in SWEEP.loads_ff {
+            let shares: Vec<f64> = flop
+                .outputs
+                .iter()
+                .map(|&(output, output_edge)| {
+                    let groups: Vec<_> = cell
+                        .pin(output)
+                        .unwrap()
+                        .internal_power
+                        .iter()
+                        .filter(|g| g.related_pin.as_deref() == Some(flop.pin))
+                        .collect();
+                    let [group] = groups.as_slice() else {
+                        panic!("{}/{output} {}: {groups:?}", flop.cell, flop.pin)
+                    };
+                    assert!(group.when.is_none());
+                    let (table, absent) = if output_edge == Rise {
+                        (&group.rise_power, &group.fall_power)
+                    } else {
+                        (&group.fall_power, &group.rise_power)
+                    };
+                    assert!(absent.is_none(), "{group:?}");
+                    let found = energy(table, slew, load);
+                    assert!(found.is_finite());
+                    found
+                })
+                .collect();
+            assert!(shares.iter().all(|&share| share == shares[0]));
+            let sum: f64 = shares.iter().sum();
+            let reference = hand_assertion_energy(flop, ramp(slew), load);
+            eprintln!(
+                "{}/{} slew {slew} load {load}: tables {sum:.4} fJ, hand-written {reference:.4} fJ ({:+.4})",
+                flop.cell,
+                flop.pin,
+                sum - reference
+            );
+            assert!(
+                (sum - reference).abs() <= TOLERANCE_FJ,
+                "{}/{} at slew {slew} and load {load}: {sum} vs {reference} fJ",
+                flop.cell,
+                flop.pin
+            );
+        }
+    }
 }
 
 // Invalid controls must be caught before even listing the first deck. The
@@ -1331,6 +1454,7 @@ fn mos_reset_flip_flops_assert_at_the_reported_delays() {
                 }
             }
         }
+        check_assertion_energy(&lib, flop);
         // The engine reads the library and times a path from the pin through
         // each of its assertion arcs, at each slew of the grid.
         for &slew in SWEEP.slews_ps {
@@ -1388,6 +1512,7 @@ fn mos_flip_flop_with_clear_and_preset() {
         .map(|(output, _)| *output)
         .collect();
     for flop in &BOTH_PINS {
+        check_assertion_energy(&lib, flop);
         let kinds = [TimingType::RecoveryRising, TimingType::RemovalRising];
         for (kind, recovery) in [(kinds[0], true), (kinds[1], false)] {
             let group = check(&lib, flop.cell, flop.pin, kind);
@@ -2066,7 +2191,8 @@ fn cycle_charge(deck: &str) -> [f64; 2] {
 }
 
 /// The energy of an `internal_power` group of a pin selected by its
-/// condition, `None` for the group without one.
+/// condition, `None` for the clock-related group of an output, which states
+/// none. The groups an assertion adds there are checked on their own.
 fn group<'a>(lib: &'a Library, cell: &str, pin: &str, when: Option<&str>) -> &'a InternalPower {
     let found: Vec<_> = lib
         .cell(cell)
@@ -2076,6 +2202,7 @@ fn group<'a>(lib: &'a Library, cell: &str, pin: &str, when: Option<&str>) -> &'a
         .internal_power
         .iter()
         .filter(|g| g.when.as_deref() == when)
+        .filter(|g| when.is_some() || g.related_pin.as_deref() == Some("CK"))
         .collect();
     assert_eq!(
         found.len(),

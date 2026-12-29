@@ -666,6 +666,14 @@ impl<'a> Ngspice<'a> {
         let reset = &nodes[primary].1;
         if a.load_ff > 0.0 {
             writeln!(deck, "C{prefix}load {output} 0 {}f", a.load_ff).unwrap();
+            if a.load_all_outputs {
+                for (j, pin) in cell.pins.iter().enumerate() {
+                    if pin.direction == Direction::Output && pin.name != a.output {
+                        writeln!(deck, "C{prefix}load{j} {prefix}unused{j} 0 {}f", a.load_ff)
+                            .unwrap();
+                    }
+                }
+            }
         }
         instance(&mut deck, cell, prefix, a.clock, a.data, a.output, &nodes);
         // Search from the start of the assertion ramp. Each time is
@@ -689,6 +697,11 @@ impl<'a> Ngspice<'a> {
         writeln!(
             deck,
             ".meas tran q_r INTEG i(V{reset}) FROM={assert_start}p TO={end}p"
+        )
+        .unwrap();
+        writeln!(
+            deck,
+            ".meas tran e_a INTEG i(V{prefix}dd) FROM={assert_start}p TO={end}p"
         )
         .unwrap();
         writeln!(
@@ -1135,6 +1148,22 @@ impl Simulator for Ngspice<'_> {
                 // The clock only captures beforehand and the data never
                 // moves: the assertion alone has a charge.
                 let mut reading = outcome(&log, cell, a, [false, false, true])?;
+                let charge_fc = measurement(&log, "e_a").ok_or_else(|| {
+                    Error::Measurement(format!(
+                        "{} {a:?}: missing or invalid supply charge",
+                        cell.name
+                    ))
+                })? * 1e15;
+                // The supply current is negative while the source delivers.
+                reading.supply_fc = [0.0, -charge_fc];
+                let lead = ramp_lead(
+                    if a.active_high { Rise } else { Fall },
+                    a.rise_v,
+                    a.fall_v,
+                    corner.voltage,
+                );
+                let ramp_end = a.assert_at_ps + (1.0 - lead) * a.ramp_ps;
+                reading.rest_ps = [0.0, a.horizon_ps + self.settle_ps - ramp_end];
                 if !flop::at_rail(initial_v, other(a.output_edge), corner.voltage)
                     || assertion_has_reversal(&log)
                 {
