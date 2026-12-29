@@ -895,8 +895,8 @@ use exceptions::{Capture, Origin, Requirement, Tag};
 /// Returns a [`StaError::Graph`] when the netlist has no timing graph, for
 /// one because of a combinational loop, or a loop closed by a `clear` or
 /// `preset` arc; a
-/// [`StaError::NoCaptureClock`] when the clock pin of a check is reached by
-/// no clock when there are no delay bounds, a
+/// [`StaError::NoCaptureClock`] when a sequential check has neither a
+/// capture clock nor a delay bound, a
 /// [`StaError::NoEdges`], a [`StaError::NonPositivePeriod`] or a
 /// [`StaError::NonFinite`] when a constraint or a computed time is nonfinite, and a
 /// [`StaError::InvalidDerate`] for a timing derate that is not positive; a
@@ -2778,8 +2778,7 @@ pub enum StaError {
     /// The netlist has no timing graph: [`build`](crate::graph::build)
     /// refused it.
     Graph(GraphError),
-    /// A pin carries a check whose clock pin no clock reaches, so the check
-    /// has no edge to capture on.
+    /// A sequential check has no clock edge to capture on.
     NoCaptureClock {
         /// The checked pin, as `instance.pin`.
         pin: String,
@@ -6224,8 +6223,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// The constraint of the check `check` on `v` for the data edge `edge`:
     /// its table at the transition `clock` of the clock edge and the
     /// transition `data` of the data edge, each along the axis that holds it.
-    /// A recovery or removal check has none for a data edge whose table the
-    /// arc does not state.
+    /// Recovery, removal and non-sequential checks use only the data edges
+    /// with constraint tables.
     fn constraint(
         &self,
         v: VertexId,
@@ -6485,8 +6484,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// The paths to a pin with checks: for each of its data edges in each
     /// state of the exceptions and each check the analysis times, the path
     /// with the least slack, against each capture clock edge under the other
-    /// analysis, subject to any timing exceptions. A data edge that a
-    /// recovery or removal check has no table for is not checked by it.
+    /// analysis, subject to any timing exceptions. Recovery, removal and
+    /// non-sequential checks cover the data edges with constraint tables.
     ///
     /// The least slack of each kind of check among these paths is stated in
     /// `checks`, so that a setup and a recovery check at one pin, which this
@@ -6494,9 +6493,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     ///
     /// # Errors
     ///
-    /// Returns a [`StaError::NoCaptureClock`] when the clock pin of a check
-    /// the analysis times is reached by no clock and there are no delay
-    /// bounds, whether or not anything reaches the checked pin.
+    /// Returns a [`StaError::NoCaptureClock`] for a sequential check with
+    /// neither a capture clock nor a delay bound, even if its data pin is idle.
     fn check_path(
         &self,
         endpoint: &Endpoint<'_>,
@@ -6586,8 +6584,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     ///
     /// # Errors
     ///
-    /// Returns a [`StaError::NoCaptureClock`] when the clock pin of a check
-    /// is reached by no clock and there are no delay bounds.
+    /// Returns a [`StaError::NoCaptureClock`] for a sequential check with
+    /// neither a capture clock nor a delay bound.
     fn captures(
         &self,
         v: VertexId,

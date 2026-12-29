@@ -677,7 +677,7 @@ impl Edge<'_> {
 /// A timing check kept on a pin: a setup, hold, recovery or removal arc.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimingCheck<'lib> {
-    /// The related pin the edge at this pin is checked against: the clock.
+    /// The related pin at which the capture edge is measured.
     pub related: VertexId,
     /// Which check it is.
     pub timing_type: TimingType,
