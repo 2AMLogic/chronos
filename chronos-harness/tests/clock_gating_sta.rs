@@ -41,13 +41,19 @@ fn read(name: &str) -> R<String> {
 }
 
 fn analyze(design: &str) -> R<TimingReport> {
-    let liberty = read("clock_gating.lib")?;
-    let library = Library::from_ast(&parse_library(&liberty)?)?;
-    let verilog = read(&format!("{design}.v"))?;
-    let modules = parse(&verilog)?;
+    analyze_text(
+        design,
+        &read("clock_gating.lib")?,
+        &read(&format!("{design}.v"))?,
+        &read(&format!("{design}.sdc"))?,
+    )
+}
+
+fn analyze_text(design: &str, liberty: &str, verilog: &str, sdc: &str) -> R<TimingReport> {
+    let library = Library::from_ast(&parse_library(liberty)?)?;
+    let modules = parse(verilog)?;
     let netlist = link(modules.module(design).ok_or("no module")?, &library)?;
-    let sdc = read(&format!("{design}.sdc"))?;
-    let constraints = sta::TimingConstraints::try_from(&sdc::parse(&sdc, &netlist, &library)?)?;
+    let constraints = sta::TimingConstraints::try_from(&sdc::parse(sdc, &netlist, &library)?)?;
     let result = sta::analyze(&netlist, &constraints)?;
     Ok(TimingReport::from_sta(
         &netlist.module,
@@ -154,6 +160,153 @@ fn a_data_only_gate_and_a_constant_enable_are_not_checked() -> R<()> {
     Ok(())
 }
 
+#[track_caller]
+fn check_slacks(report: &TimingReport, pin: &str, setup: f64, hold: f64) {
+    for (analysis, kind, slack) in [
+        (Analysis::Max, CheckKind::GatingSetup, setup),
+        (Analysis::Min, CheckKind::GatingHold, hold),
+    ] {
+        let path = path(report, pin, analysis).unwrap_or_else(|| panic!("no {kind} at {pin}"));
+        assert_eq!(path.check, Some(kind));
+        near(path.slack_ps, slack);
+    }
+}
+
+#[test]
+fn clock_gating_and_pulse_width_limits_are_both_checked() -> R<()> {
+    let liberty = read("clock_gating.lib")?;
+    let verilog = read("gates.v")?;
+    let sdc = read("gates.sdc")?;
+    for limits in [
+        "min_pulse_width_high : 1; min_pulse_width_low : 1;",
+        r#"timing () {
+            timing_type : min_pulse_width;
+            related_pin : "A";
+            rise_constraint ( scalar ) { values ( "1" ); }
+            fall_constraint ( scalar ) { values ( "1" ); }
+        }"#,
+    ] {
+        let liberty = liberty.replacen(
+            "capacitance : 1.0; }",
+            &format!("capacitance : 1.0; {limits} }}"),
+            1,
+        );
+        let report = analyze_text("gates", &liberty, &verilog, &sdc)?;
+        let limits = report
+            .clock_limits
+            .as_ref()
+            .ok_or("no pulse-width results")?;
+        let rows: Vec<_> = limits
+            .checks
+            .iter()
+            .filter(|row| row.pin == "g_and/A")
+            .collect();
+        assert_eq!(rows.len(), 2);
+        for (row, (kind, width)) in rows
+            .into_iter()
+            .zip([("high_pulse", 40.0), ("low_pulse", 60.0)])
+        {
+            assert_eq!(row.kind, kind);
+            near(row.required_ps, 1.0);
+            near(row.actual_ps, width);
+        }
+        check_slacks(&report, "g_and/B", -42.0, -12.0);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_forwarded_ideal_clock_is_a_clock_consumer_even_with_an_output_delay() -> R<()> {
+    let liberty = read("clock_gating.lib")?;
+    let verilog = read("gates.v")?;
+    let sdc = read("gates.sdc")?;
+    let sdc = format!(
+        "{sdc}\ncreate_generated_clock -name forwarded -source [get_ports clk] -divide_by 1 [get_ports data]"
+    );
+    for sdc in [sdc.replace("q_tied data", "q_tied"), sdc] {
+        let report = analyze_text("gates", &liberty, &verilog, &sdc)?;
+        check_slacks(&report, "g_data/B", -42.0, -12.0);
+        for analysis in [Analysis::Max, Analysis::Min] {
+            let capture = path(&report, "g_data/B", analysis).map(|path| path.clock.as_str());
+            assert_eq!(capture, Some("clk"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_gate_without_an_output_function_is_unchecked_until_its_level_is_set() -> R<()> {
+    let liberty = read("clock_gating.lib")?.replacen(r#"function : "A&B";"#, "", 1);
+    let verilog = read("gates.v")?;
+    let sdc = read("gates.sdc")?;
+    let report = analyze_text("gates", &liberty, &verilog, &sdc)?;
+    for analysis in [Analysis::Max, Analysis::Min] {
+        assert!(path(&report, "g_and/B", analysis).is_none());
+    }
+    assert_eq!(report.unchecked_clock_gates.len(), 1);
+    assert_eq!(report.unchecked_clock_gates[0].enable, "g_and/B");
+    assert_eq!(report.unchecked_clock_gates[0].clock, "g_and/A");
+
+    let sdc = format!("{sdc}\nset_clock_gating_check -setup 4 -high [get_cells g_and]");
+    let report = analyze_text("gates", &liberty, &verilog, &sdc)?;
+    assert!(report.unchecked_clock_gates.is_empty());
+    check_slacks(&report, "g_and/B", -42.0, -12.0);
+    Ok(())
+}
+
+#[test]
+fn all_clock_outputs_contribute_regardless_of_their_liberty_order() -> R<()> {
+    let liberty = read("clock_gating.lib")?;
+    let (and_cell, _) = liberty.split_once("  cell ( OR2 )").ok_or("no OR2 cell")?;
+    let (_, and_output) = and_cell
+        .split_once("    pin ( Z )")
+        .ok_or("no AND2/Z pin")?;
+    let (and_output, _) = and_output
+        .rsplit_once("\n  }")
+        .ok_or("no end of AND2 cell")?;
+    let and_output = format!("    pin ( Z ){and_output}\n");
+    let or_output = and_output
+        .replace("pin ( Z )", "pin ( Y )")
+        .replace("A&B", "A|B");
+    let verilog = read("gates.v")?
+        .replace(".Z(gand) );", ".Z(gand), .Y(gor) );")
+        .lines()
+        .filter(|line| !line.contains("OR2  g_or"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let sdc = read("gates.sdc")?;
+    let (sdc, _) = sdc
+        .split_once("set_clock_gating_check -fall")
+        .ok_or("no pin margin")?;
+    let except_setup = format!("{sdc}\nset_false_path -setup -rise_to [get_clocks clk]");
+    for outputs in [
+        format!("{and_output}{or_output}"),
+        format!("{or_output}{and_output}"),
+    ] {
+        let liberty = liberty.replacen(&and_output, &outputs, 1);
+        let report = analyze_text("gates", &liberty, &verilog, sdc)?;
+        check_slacks(&report, "g_and/B", -42.0, -12.0);
+        // Suppress the AND's setup edge so the OR wins setup and the AND
+        // still wins hold.
+        let report = analyze_text("gates", &liberty, &verilog, &except_setup)?;
+        check_slacks(&report, "g_and/B", -2.0, -12.0);
+    }
+
+    let unknown_output = or_output.replace(r#"function : "A|B";"#, "");
+    let mixed = liberty.replacen(&and_output, &format!("{and_output}{unknown_output}"), 1);
+    let report = analyze_text("gates", &mixed, &verilog, sdc)?;
+    check_slacks(&report, "g_and/B", -42.0, -12.0);
+    assert_eq!(report.unchecked_clock_gates.len(), 1);
+    assert_eq!(report.unchecked_clock_gates[0].enable, "g_and/B");
+
+    // If only the OR clocks a register, it supplies both reference edges.
+    let liberty = liberty.replacen(&and_output, &format!("{and_output}{or_output}"), 1);
+    let verilog = verilog.replace(".CK(gand)", ".CK(gor)");
+    let report = analyze_text("gates", &liberty, &verilog, sdc)?;
+    check_slacks(&report, "g_and/B", -2.0, 28.0);
+    Ok(())
+}
+
 /// The kinds are written as `gating_setup` and `gating_hold`, and only there.
 #[test]
 fn the_report_names_the_gating_checks() -> R<()> {
@@ -215,18 +368,12 @@ set_input_delay 1 -clock vclk [get_ports d]
 ";
 
 fn functions(sdc_text: &str) -> R<TimingReport> {
-    let liberty = read("clock_gating.lib")?;
-    let library = Library::from_ast(&parse_library(&liberty)?)?;
-    let modules = parse(FUNCTIONS)?;
-    let netlist = link(modules.module("functions").ok_or("no module")?, &library)?;
-    let text = format!("{BASE}{sdc_text}");
-    let constraints = sta::TimingConstraints::try_from(&sdc::parse(&text, &netlist, &library)?)?;
-    let result = sta::analyze(&netlist, &constraints)?;
-    Ok(TimingReport::from_sta(
-        &netlist.module,
-        &constraints,
-        &result,
-    ))
+    analyze_text(
+        "functions",
+        &read("clock_gating.lib")?,
+        FUNCTIONS,
+        &format!("{BASE}{sdc_text}"),
+    )
 }
 
 /// The required times of the setup and the hold check at `pin`.

@@ -17,9 +17,9 @@
 //! `clock gating setup time` or `clock gating hold time`, that of a
 //! library-defined integrated gate `library setup time` or
 //! `library hold time`. A [`TimingReport`] lists in `unchecked_clock_gates`
-//! each gate that could not be checked, as `enable` and `clock` pins. The
-//! rows of a multi-corner report name the kinds `gating_setup` and
-//! `gating_hold` in their `check`.
+//! each gate with a clocking output whose active level could not be
+//! determined, as its `enable` and `clock` pins. The rows of a multi-corner
+//! report use `gating_setup` and `gating_hold` in their `check` field.
 
 use crate::sta;
 use serde::{Deserialize, Serialize};
@@ -515,14 +515,13 @@ pub struct TimingReport {
     /// state them, such as one parsed from the oracle's path report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock_limits: Option<LimitReport>,
-    /// The clock gates whose enable is not checked, because the function of
-    /// the gate does not say which level of the clock it passes. Absent when
-    /// there is none.
+    /// Gates with at least one clocking output whose active level could
+    /// not be determined. Omitted when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unchecked_clock_gates: Vec<UncheckedGate>,
 }
 
-/// A clock gate whose enable is not checked.
+/// A clock gate with an unresolved active level on a clocking output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UncheckedGate {
     /// The enable pin, `instance/pin`.

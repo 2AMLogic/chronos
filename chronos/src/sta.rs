@@ -464,11 +464,13 @@
 //! and a hold check ([`CheckKind::GatingHold`], under [`Analysis::Min`])
 //! against the clock at the other input. An AND or a NAND checks setup
 //! against the rise of the clock there and hold against its fall, an OR or a
-//! NOR the other way round, as the function of the output says. A function
-//! that passes the clock at no one level, such as an exclusive OR, is listed
-//! in [`TimingResult::unchecked_gates`] unless `set_clock_gating_check -high`
-//! or `-low` names the level. A gate whose output is data alone, and one
-//! whose enable is constant or itself clocked, has no check.
+//! NOR the other way round, as the output function says. Each output that
+//! feeds clocking contributes its checks, and each analysis reports the
+//! least slack at the enable. An output with a missing or ambiguous function
+//! puts the gate in [`TimingResult::unchecked_gates`] unless
+//! `set_clock_gating_check -high` or `-low` names the level. Outputs whose
+//! levels are known still contribute checks. A gate whose output is data
+//! alone, and one whose enable is constant or itself clocked, has no check.
 //!
 //! The margins come from [`TimingConstraints::clock_gating`], by check and by
 //! the transition of the enable, from the first of these that states one: the
@@ -2090,9 +2092,8 @@ pub struct TimingResult {
     /// timing check, or an output or bidirectional port, whether or not the
     /// constraints give it an output delay.
     pub untimed: Vec<UntimedEndpoint>,
-    /// The clock gates whose enable is not checked because the function of
-    /// the gate does not say which level of the clock it passes, sorted by
-    /// the enable pin.
+    /// The clock gates with at least one clocking output whose active level
+    /// could not be determined, sorted by enable pin.
     pub unchecked_gates: Vec<UncheckedClockGate>,
     /// The delay of every arc and wire and the value of every check that an
     /// arrival reaches, under both analyses: what a back-annotation states.
@@ -3776,7 +3777,7 @@ pub(crate) struct Analyzer<'a, 'lib> {
     /// The least slack at each endpoint under each kind of check and each
     /// analysis, as [`Analyzer::run`] states it: empty until it has run.
     check_slacks: Vec<CheckSlack>,
-    /// The inferred clock gating check of each enable pin, once the clock
+    /// The inferred clock gating checks of each enable pin, once the clock
     /// network has been swept.
     gating: BTreeMap<VertexId, GatingCheck>,
     /// Whether a check gives back the clock reconvergence pessimism of its

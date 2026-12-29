@@ -1,30 +1,32 @@
 //! The checks inferred at the enables of clock gates.
 //!
-//! A gate here is a combinational cell with two input pins whose output is a
-//! function of both. It gates a clock when a clock arrives at one input, none
-//! at the other, the enable, and the clock goes on from the output to the
-//! clock pin of a sequential cell or to the source of a generated clock. The
+//! A gate here is a combinational cell with two input pins and an output
+//! that depends on both. The function identifies that dependency, or the
+//! timing arcs do when the function is missing. The cell gates a clock
+//! when a clock arrives at one input, none at the other, the enable, and
+//! the output feeds a sequential clock pin or a generated clock source. The
 //! level of the clock at which the output does not depend on the enable says
 //! which edges the enable must hold between: the low level of an AND or a
 //! NAND, so that setup is checked against the rise of the clock and hold
 //! against its fall, and the high level of an OR or a NOR, with the two edges
-//! the other way round. A function with no such level, such as an exclusive
-//! OR, leaves the gate unchecked unless `set_clock_gating_check` states
+//! the other way round. Each clocking output can contribute a pair of checks.
+//! A missing function or one with no such level, such as an exclusive OR,
+//! leaves that output unchecked unless `set_clock_gating_check` states
 //! `-high` or `-low` for it.
 
 use std::collections::BTreeMap;
 
 use super::{
     clock_to_output, Analysis, Analyzer, CaptureEdge, Checked, End, Endpoint, Transition, VertexId,
+    EDGES,
 };
-use crate::graph::EdgeKind;
+use crate::graph::{EdgeKind, Role};
 use crate::liberty::{Cell, Direction, Expr};
 use crate::netlist::Terminal;
 use crate::sdc::{ActiveLevel, ClockGatingScope, ClockGatingSettings};
 
-/// A clock gate whose enable is not checked: the function of the gate passes
-/// the clock at no one level, and no `set_clock_gating_check -high` or `-low`
-/// says which is meant.
+/// A clock gate with at least one clocking output whose active level could
+/// not be determined from its function or an explicit override.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UncheckedClockGate {
     /// The enable pin, `instance/pin`.
@@ -33,21 +35,15 @@ pub struct UncheckedClockGate {
     pub clock: String,
 }
 
-/// The check inferred at one enable pin.
+/// The checks inferred at one enable pin.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct GatingCheck {
     /// The clock input of the gate.
     clock: VertexId,
     instance: usize,
-    /// The level of the clock during which the enable must hold.
-    active: ActiveLevel,
-}
-
-/// The pins of a two-input gate, by their index among the instance's `pins`,
-/// and the functions of its outputs.
-struct Gate<'a> {
-    inputs: [usize; 2],
-    outputs: Vec<(usize, &'a Expr)>,
+    /// One flag per clock transition. Hold uses the opposite edge of each
+    /// setup check.
+    setup_edges: [bool; 2],
 }
 
 /// Whether `cell` is a latch-based integrated clock gate, whose enable the
@@ -58,45 +54,28 @@ fn latch_gate(cell: &Cell) -> bool {
         .is_some_and(|kind| kind.trim_start().starts_with("latch"))
 }
 
-/// The two-input gate `cell` is, its pins numbered as `pins` lists them.
-fn gate<'a>(cell: &'a Cell, pins: &[&str]) -> Option<Gate<'a>> {
+/// The inputs of a two-input combinational cell.
+fn gate_inputs(cell: &Cell) -> Option<[&str; 2]> {
     if cell.ff.is_some()
         || !cell.latches.is_empty()
         || latch_gate(cell)
         || cell.has_unmodeled_pins
-        || cell
-            .pins
-            .iter()
-            .any(|pin| pin.timing.iter().any(|arc| arc.rise_constraint.is_some()))
+        || cell.pins.iter().flat_map(|pin| &pin.timing).any(|arc| {
+            matches!(
+                Role::of(arc.timing_type, true),
+                Some(Role::Check(_) | Role::ClockToOutput | Role::ClearPreset)
+            )
+        })
     {
         return None;
     }
-    let inputs: Vec<&str> = cell
+    let mut inputs = cell
         .pins
         .iter()
         .filter(|pin| pin.direction == Direction::Input)
-        .map(|pin| pin.name.as_str())
-        .collect();
-    let [a, b] = inputs.as_slice() else {
-        return None;
-    };
-    let at = |name: &str| pins.iter().position(|pin| *pin == name);
-    let outputs = cell
-        .pins
-        .iter()
-        .filter(|pin| pin.direction == Direction::Output && !pin.tristate)
-        .filter_map(|pin| {
-            let function = pin.function.as_ref()?;
-            let both = function.all_variables(&|name| name == *a || name == *b)
-                && !function.all_variables(&|name| name != *a)
-                && !function.all_variables(&|name| name != *b);
-            both.then(|| at(&pin.name).map(|at| (at, function)))?
-        })
-        .collect();
-    Some(Gate {
-        inputs: [at(a)?, at(b)?],
-        outputs,
-    })
+        .map(|pin| pin.name.as_str());
+    let pair = [inputs.next()?, inputs.next()?];
+    inputs.next().is_none().then_some(pair)
 }
 
 /// The level of the clock during which the enable must hold: the one opposite
@@ -224,12 +203,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             }
         }
         for (index, instance) in self.netlist.instances.iter().enumerate() {
-            let pins: Vec<&str> = instance.pins.iter().map(|c| c.pin.name.as_str()).collect();
-            let (Some(first), Some(gate)) = (first[index], gate(instance.cell, &pins)) else {
+            let (Some(first), Some([a, b])) = (first[index], gate_inputs(instance.cell)) else {
+                continue;
+            };
+            let at = |name: &str| instance.pins.iter().position(|p| p.pin.name == name);
+            let (Some(a), Some(b)) = (at(a), at(b)) else {
                 continue;
             };
             let vertex = |pin: usize| VertexId(first + pin);
-            let [a, b] = gate.inputs;
             let (clock, enable) = match (self.has_clock_at(vertex(a)), self.has_clock_at(vertex(b)))
             {
                 (true, false) => (a, b),
@@ -240,38 +221,66 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             if at_enable.fanin.is_empty() || self.is_constant(at_enable) {
                 continue;
             }
-            // The first output that carries the clock to a clock pin.
-            let Some(&(_, function)) = gate.outputs.iter().find(|&&(output, _)| {
-                feeds[vertex(output).0]
-                    && self.graph.vertices[vertex(clock).0]
-                        .fanout
-                        .iter()
-                        .any(|e| self.graph.edges[e.0].to == vertex(output))
-            }) else {
-                continue;
-            };
+            let clock_name = instance.pins[clock].pin.name.as_str();
+            let enable_name = instance.pins[enable].pin.name.as_str();
             let (enable, clock) = (vertex(enable), vertex(clock));
-            let name = |v: VertexId| self.netlist.report_name(self.graph.vertices[v.0].terminal);
             let stated = self
                 .gating_settings(enable, clock, index, None)
                 .find_map(|settings| settings.active);
-            let active = stated
-                .or_else(|| active_level(function, pins[clock.0 - first], pins[enable.0 - first]));
-            match active {
-                Some(active) => {
-                    gating.insert(
-                        enable,
-                        GatingCheck {
-                            clock,
-                            instance: index,
-                            active,
-                        },
-                    );
+            let mut setup_edges = [false; 2];
+            let mut has_unchecked_output = false;
+            for (output, connection) in instance.pins.iter().enumerate() {
+                let pin = connection.pin;
+                let output = vertex(output);
+                let arc_from = |input| {
+                    self.graph.vertices[output.0]
+                        .fanin
+                        .iter()
+                        .any(|e| self.graph.edges[e.0].from == input)
+                };
+                if pin.direction != Direction::Output
+                    || pin.tristate
+                    || !feeds[output.0]
+                    || !arc_from(clock)
+                {
+                    continue;
                 }
-                None => unchecked.push(UncheckedClockGate {
+
+                let inferred = match &pin.function {
+                    Some(function)
+                        if function
+                            .all_variables(&|name| name == clock_name || name == enable_name)
+                            && !function.all_variables(&|name| name != clock_name)
+                            && !function.all_variables(&|name| name != enable_name) =>
+                    {
+                        active_level(function, clock_name, enable_name)
+                    }
+                    None if arc_from(enable) => None,
+                    _ => continue,
+                };
+                match stated.or(inferred) {
+                    Some(ActiveLevel::High) => setup_edges[Transition::Rise.index()] = true,
+                    Some(ActiveLevel::Low) => setup_edges[Transition::Fall.index()] = true,
+                    None => has_unchecked_output = true,
+                }
+            }
+            if has_unchecked_output {
+                let name =
+                    |v: VertexId| self.netlist.report_name(self.graph.vertices[v.0].terminal);
+                unchecked.push(UncheckedClockGate {
                     enable: name(enable),
                     clock: name(clock),
-                }),
+                });
+            }
+            if setup_edges.contains(&true) {
+                gating.insert(
+                    enable,
+                    GatingCheck {
+                        clock,
+                        instance: index,
+                        setup_edges,
+                    },
+                );
             }
         }
         for &enable in gating.keys() {
@@ -305,32 +314,36 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let Some(&GatingCheck {
             clock,
             instance,
-            active,
+            setup_edges,
         }) = self.gating.get(&v)
         else {
             return;
         };
-        let clock_edge = match (active, analysis) {
-            (ActiveLevel::High, Analysis::Max) | (ActiveLevel::Low, Analysis::Min) => {
-                Transition::Rise
-            }
-            _ => Transition::Fall,
-        };
-        for arrival in self.arrivals[analysis.opposite().index()][clock.0].on_edge(clock_edge) {
-            let Some((launch, source_edge)) = arrival.tag.clock() else {
-                continue;
+        let arrivals = &self.arrivals[analysis.opposite().index()][clock.0];
+        for clock_edge in EDGES {
+            let setup_edge = match analysis {
+                Analysis::Max => clock_edge,
+                Analysis::Min => clock_edge.opposite(),
             };
-            captures.push(CaptureEdge {
-                check: Checked::Gating {
-                    clock,
-                    instance,
-                    analysis,
-                },
-                clock_edge,
-                clock: Some((arrival, self.launches[launch], source_edge)),
-                window: None,
-                slew: arrival.slew,
-            });
+            if !setup_edges[setup_edge.index()] {
+                continue;
+            }
+            for arrival in arrivals.on_edge(clock_edge) {
+                let Some((launch, source_edge)) = arrival.tag.clock() else {
+                    continue;
+                };
+                captures.push(CaptureEdge {
+                    check: Checked::Gating {
+                        clock,
+                        instance,
+                        analysis,
+                    },
+                    clock_edge,
+                    clock: Some((arrival, self.launches[launch], source_edge)),
+                    window: None,
+                    slew: arrival.slew,
+                });
+            }
         }
     }
 }
