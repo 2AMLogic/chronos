@@ -22,6 +22,8 @@
 //!
 //! Nothing here panics on input.
 
+use std::collections::BTreeMap;
+
 use crate::graph::{DisabledTiming, Role};
 use crate::liberty::Direction;
 use crate::netlist::{NetId, Netlist, Terminal};
@@ -253,6 +255,39 @@ impl Default for DelayDerate {
         Self {
             cell: 1.0,
             net: 1.0,
+        }
+    }
+}
+
+/// What one `set_clock_groups` command states: groups of clocks that have no
+/// timing relation. The `-asynchronous`, `-physically_exclusive` and
+/// `-logically_exclusive` forms time alike, so which one was written is not
+/// kept.
+///
+/// No check is made between two clocks of different groups, in either
+/// direction. A command of a single group cuts its clocks off from every
+/// clock outside it. Checks within a group are made, and with two or more
+/// groups so are those of a clock in none of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClockGroups {
+    /// What `-name` states.
+    pub name: Option<String>,
+    /// The clocks of each `-group`, by name.
+    pub groups: Vec<Vec<String>>,
+}
+
+impl ClockGroups {
+    /// Whether the command cuts the checks between the clocks `a` and `b`.
+    pub fn separates(&self, a: &str, b: &str) -> bool {
+        let group = |name: &str| {
+            self.groups
+                .iter()
+                .position(|group| group.iter().any(|clock| clock == name))
+        };
+        match (group(a), group(b)) {
+            (Some(a), Some(b)) => a != b,
+            (Some(_), None) | (None, Some(_)) => self.groups.len() == 1,
+            (None, None) => false,
         }
     }
 }
@@ -592,6 +627,13 @@ pub struct Constraints<'n> {
     ports: Vec<Option<PortConstraints>>,
     /// Pin loads by net bit and wire loads by the first bit of each wire.
     net_loads: Vec<Loads>,
+    /// What `set_clock_groups` states, one entry per command still in force,
+    /// in the order the commands were read.
+    pub clock_groups: Vec<ClockGroups>,
+    /// What `set_clock_uncertainty -from -to` states, by the launch and the
+    /// capture clock: the setup uncertainty in `max` and the hold
+    /// uncertainty in `min`, each `None` where no command stated it.
+    pub interclock_uncertainty: BTreeMap<(String, String), MinMax<f64>>,
     /// The timing exceptions, in the order their commands were read. Which
     /// of them applies where they overlap is not decided here.
     pub exceptions: Vec<Exception>,
@@ -616,6 +658,8 @@ impl<'n> Constraints<'n> {
             clocks: Vec::new(),
             ports,
             net_loads: vec![Loads::default(); netlist.nets.len()],
+            clock_groups: Vec::new(),
+            interclock_uncertainty: BTreeMap::new(),
             exceptions: Vec::new(),
             derate: TimingDerate::default(),
             disabled: Vec::new(),
@@ -799,6 +843,64 @@ impl<'n> Constraints<'n> {
                 name: name.to_owned(),
             })?;
         clock.uncertainty.set(bound, value);
+        Ok(())
+    }
+
+    /// Sets the uncertainty of the paths the clock `from` launches and the
+    /// clock `to` captures, on the checks `bound` names, or on both, as
+    /// [`set_clock_uncertainty`](Self::set_clock_uncertainty) does for one
+    /// clock. A later command replaces what an earlier one set there.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::UnknownClock`] when no clock has either name
+    /// and [`SdcErrorKind::NotANumber`] for an uncertainty that is not
+    /// finite.
+    pub fn set_interclock_uncertainty(
+        &mut self,
+        from: &str,
+        to: &str,
+        bound: Option<Bound>,
+        value: f64,
+    ) -> Result<(), SdcErrorKind> {
+        let value = finite(value)?;
+        for name in [from, to] {
+            self.check_clock(Some(name))?;
+        }
+        self.interclock_uncertainty
+            .entry((from.to_owned(), to.to_owned()))
+            .or_default()
+            .set(bound, value);
+        Ok(())
+    }
+
+    /// Adds what a `set_clock_groups` command states. One with the name of an
+    /// earlier command takes its place. A clock a group names twice is kept
+    /// once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::UnknownClock`] for a name no clock has and
+    /// [`SdcErrorKind::ClockInTwoGroups`] for a clock in two of the groups.
+    pub fn set_clock_groups(&mut self, mut groups: ClockGroups) -> Result<(), SdcErrorKind> {
+        let mut seen = BTreeMap::new();
+        for (at, group) in groups.groups.iter_mut().enumerate() {
+            let mut kept: Vec<String> = Vec::new();
+            for name in group.drain(..) {
+                self.check_clock(Some(&name))?;
+                match seen.insert(name.clone(), at) {
+                    None => kept.push(name),
+                    Some(other) if other == at => {}
+                    Some(_) => return Err(SdcErrorKind::ClockInTwoGroups { name }),
+                }
+            }
+            *group = kept;
+        }
+        if groups.name.is_some() {
+            self.clock_groups
+                .retain(|earlier| earlier.name != groups.name);
+        }
+        self.clock_groups.push(groups);
         Ok(())
     }
 

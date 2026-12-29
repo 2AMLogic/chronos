@@ -436,6 +436,31 @@
 //! Without delay bounds, a check whose clock pin no clock reaches returns
 //! [`StaError::NoCaptureClock`].
 //!
+//! # Clock groups and uncertainty between clocks
+//!
+//! No setup, hold, recovery, removal or output check is made between two
+//! clocks that [`TimingConstraints::clock_groups`] separates, in either
+//! direction, whatever their periods: two clocks with no common period are no
+//! error across groups. The launch clock of a path is that of the register,
+//! of the input delay, of the enable of a latch it passed, or of the clock
+//! itself where its waveform is timed as data. The groups cut checks, not
+//! the circuit: data from another group still passes a transparent latch, as
+//! in OpenSTA 3.1.0, and counts from the enable from there on. Between clocks
+//! of two periods it stops at the latch instead, which cannot time it. An
+//! exception does not bring a suppressed check back: OpenSTA 3.1.0 agrees at a pin with checks, but still
+//! times a `set_max_delay` across groups at an output port, which this
+//! analysis does not.
+//!
+//! [`TimingConstraints::interclock_uncertainty`] states a margin for one
+//! launch and one capture clock. It replaces the capture clock's uncertainty,
+//! and that of its source port, under the analyses it states, including with
+//! an explicit zero. Elsewhere the ordinary margins stay. At a latch it
+//! takes the place of the ordinary setup uncertainty in the borrow limit too.
+//!
+//! Arrivals that an endpoint would treat differently on either account are
+//! kept apart, so of two launch clocks with one waveform that reconverge the
+//! worse arrival of one cannot hide the check of the other.
+//!
 //! # Clock latency and uncertainty
 //!
 //! `set_clock_latency` states a clock's latency ([`Clock::latency`]) for
@@ -720,11 +745,12 @@ use crate::liberty::{
     Direction, Pin, SlewThresholds, Table, TimingArc, TimingSense, TimingType, Variable,
 };
 use crate::netlist::{NetId, Netlist, Terminal};
-use crate::sdc::{Exception, RiseFall, TimingDerate};
+use crate::sdc::{ClockGroups, Exception, MinMax as SdcMinMax, RiseFall, TimingDerate};
 use crate::spef::{combine_slews_ps, PiModel, Spef};
 
 mod ceff;
 mod clock_paths;
+mod clock_relations;
 mod edges;
 mod exceptions;
 mod from_sdc;
@@ -741,6 +767,7 @@ pub use parasitics::{AnnotationError, WireModel};
 use slew::SlewScale;
 
 use clock_paths::ClockUses;
+use clock_relations::ClockRelations;
 use edges::{paired_edges, unclocked_edges, ClockEdge, PairError, MAX_COMMON_CYCLES};
 use exceptions::{Capture, Origin, Requirement, Tag};
 
@@ -850,6 +877,8 @@ use exceptions::{Capture, Origin, Requirement, Tag};
 ///         },
 ///     )].into(),
 ///     wire_caps: Default::default(),
+///     clock_groups: Vec::new(),
+///     interclock_uncertainty: Default::default(),
 ///     exceptions: Vec::new(),
 ///     derate: Default::default(),
 ///     disabled: Vec::new(),
@@ -936,6 +965,8 @@ pub fn analyze(
 /// let netlist_src = "module top (a, b);\n  input a;\n  output b;\n  wire n;\n  INV u1 (.A(a), .ZN(n));\n  INV u2 (.A(n), .ZN(b));\nendmodule\n";
 /// let netlist = link(&parse(netlist_src)?.modules[0], &library)?;
 /// # let constraints = TimingConstraints {
+/// #     clock_groups: Vec::new(),
+/// #     interclock_uncertainty: Default::default(),
 /// #     exceptions: Vec::new(),
 /// #     derate: Default::default(),
 /// #     disabled: Vec::new(),
@@ -1187,6 +1218,8 @@ impl Default for AnalysisOptions {
 /// let netlist_src = "module top (a, b);\n  input a;\n  output b;\n  wire n;\n  INV u1 (.A(a), .ZN(n));\n  INV u2 (.A(n), .ZN(b));\nendmodule\n";
 /// let netlist = link(&parse(netlist_src)?.modules[0], &library)?;
 /// # let constraints = TimingConstraints {
+/// #     clock_groups: Vec::new(),
+/// #     interclock_uncertainty: Default::default(),
 /// #     exceptions: Vec::new(),
 /// #     derate: Default::default(),
 /// #     disabled: Vec::new(),
@@ -1410,6 +1443,8 @@ pub(crate) fn analyze_with_graph<'a, 'lib>(
 ///         },
 ///     )].into(),
 ///     wire_caps: Default::default(),
+///     clock_groups: Vec::new(),
+///     interclock_uncertainty: Default::default(),
 ///     exceptions: Vec::new(),
 ///     derate: Default::default(),
 ///     disabled: Vec::new(),
@@ -1556,6 +1591,16 @@ pub struct TimingConstraints {
     /// The wire capacitance in fF, by any name of the wire. If more than
     /// one alias is present, their capacitances must agree.
     pub wire_caps: BTreeMap<String, f64>,
+    /// What `set_clock_groups` states: no check is made between two clocks
+    /// that any entry [separates](ClockGroups::separates). The [module
+    /// documentation](self#clock-groups-and-uncertainty-between-clocks) says
+    /// which paths that leaves out. A name that is no clock selects nothing.
+    pub clock_groups: Vec<ClockGroups>,
+    /// What `set_clock_uncertainty -from -to` states, by the launch and the
+    /// capture clock: the setup uncertainty in `max` and the hold
+    /// uncertainty in `min`. A stated one replaces the capture clock's own,
+    /// or that of its source port, for that pair; `None` leaves it in place.
+    pub interclock_uncertainty: BTreeMap<(String, String), SdcMinMax<f64>>,
     /// The four SDC timing exceptions in command order. Unsupported
     /// selectors return [`StaError::UnsupportedException`].
     pub exceptions: Vec<Exception>,
@@ -2950,6 +2995,9 @@ enum ArrivalTag {
         /// The origin selected for macro characterization.
         selected: bool,
         launch: Option<LaunchEvent>,
+        /// The class of the launching clock under [`ClockRelations`], which
+        /// keeps apart data that endpoints treat differently.
+        relation: usize,
     },
 }
 
@@ -3146,6 +3194,16 @@ struct LatchWindow {
 }
 
 impl LatchWindow {
+    /// The window as data in the state `tag` sees it from the clock
+    /// `enable`: an uncertainty stated between the two clocks replaces the
+    /// enable's own.
+    fn between(mut self, relations: &ClockRelations, tag: ArrivalTag, enable: &str) -> Self {
+        if let Some(stated) = relations.margin(tag, enable, Analysis::Max) {
+            self.uncertainty = stated;
+        }
+        self
+    }
+
     /// Borrowed time and its limit on the cycle of this setup capture.
     fn borrow(self, arrival: f64, capture: f64, setup: f64) -> (f64, f64) {
         let borrowed = (arrival - (capture - self.width)).max(0.0);
@@ -3332,6 +3390,8 @@ pub(crate) struct Analyzer<'a, 'lib> {
     /// The timing exceptions, laid out for matching.
     exceptions: exceptions::Exceptions,
     has_delay_bounds: bool,
+    /// The clock groups and the uncertainties between clocks.
+    relations: ClockRelations,
     /// The extracted parasitics, if the analysis was given any.
     spef: Option<&'a Spef>,
     /// How the wire of an annotated net bit acts on an edge.
@@ -3393,6 +3453,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         Ok(Self {
             exceptions: exceptions::Exceptions::new(&constraints.exceptions, netlist, &terminals)?,
             has_delay_bounds: constraints.has_delay_bounds(),
+            relations: ClockRelations::new(constraints),
             netlist,
             graph,
             constraints,
@@ -4160,6 +4221,16 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 }
             }
         }
+        for ((from, to), margins) in &self.constraints.interclock_uncertainty {
+            for (value, analysis) in [(margins.max, "setup"), (margins.min, "hold")] {
+                if let Some(value) = value {
+                    finite(
+                        value,
+                        &format!("{analysis} uncertainty from clock {from:?} to clock {to:?}"),
+                    )?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -4689,6 +4760,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     origin: DataOrigin::BoundOnly,
                     selected: false,
                     launch: None,
+                    relation: self.relations.class(None),
                 };
                 if candidates.is_empty() {
                     // Nothing drives the clock pin: the path starts with no slew.
@@ -4802,6 +4874,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                                 .map(|phase| ClockEdge::new(phase, waveform.clock.period)),
                             selected: false,
                             launch: event,
+                            relation: self.relations.class(Some(waveform.name)),
                         };
                         offer(tag, slew)?;
                     }
@@ -4831,6 +4904,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                         },
                         selected: selected_source == Some(DataSource::Input(v)),
                         launch: None,
+                        relation: self.relations.class(clock),
                     };
                     offer(tag, slew)?;
                 }
@@ -5037,6 +5111,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 },
                 selected: selected_source == Some(DataSource::Registers),
                 launch: self.launch_event(source_tag, edge.from, from, None),
+                relation: self.relations.class(clock.map(|(name, _)| name)),
             }
         } else {
             source_tag
@@ -5100,6 +5175,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             origin,
             selectors,
             selected,
+            relation,
             ..
         } = source.tag
         else {
@@ -5118,6 +5194,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             .launch_edge(source.tag)
             .filter(|data| data.period != period)
         {
+            // Data from a clock in another group is checked against nothing
+            // here, so periods that cannot be timed are no error: it stops.
+            if self.relations.suppressed(relation, enable.name) {
+                return Ok([None, None]);
+            }
             return Err(StaError::LatchClockPeriod {
                 pin: self
                     .netlist
@@ -5151,6 +5232,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 selected,
                 counts_from,
                 launch,
+                relation: self.relations.class(Some(enable.name)),
             },
             slew,
             delay: delay + wait,
@@ -5286,6 +5368,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             let Some(window) = self.latch_window(latch, launch, closing) else {
                 continue;
             };
+            let window = window.between(&self.relations, source.tag, self.launches[launch].name);
             let setup = self.setup_time(latch, via.from, &closing, &source)?;
             let capture_time = self.latch_capture(latch, &closing, self.launch_edge(source.tag))?;
             let (borrowed, limit) = window.borrow(source.time, capture_time, setup);
@@ -5787,7 +5870,6 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 edge: Transition::Rise,
             }
         });
-        let uncertainty = output.and_then(|(_, clock)| clock.uncertainty.adjustment(analysis));
         for &(tag, slots) in &self.arrivals[analysis.index()][endpoint.vertex.0].states {
             for edge in EDGES {
                 let Some(arrival) = slots[edge.index()] else {
@@ -5798,6 +5880,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 else {
                     continue;
                 };
+                if reference.is_some_and(|to| self.relations.separates(tag, to.name)) {
+                    continue;
+                }
+                let uncertainty = output.and_then(|(constraint, clock)| {
+                    self.relations
+                        .uncertainty(tag, &constraint.clock, analysis, clock.uncertainty)
+                        .adjustment(analysis)
+                });
                 // A path delay bound at a port is the requirement itself:
                 // no latency of the output's reference moves it.
                 let capture = match requirement {
@@ -6047,6 +6137,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     else {
                         continue;
                     };
+                    // A false path, a multicycle path or a delay bound that
+                    // matches is counted above all the same.
+                    if capture
+                        .clock
+                        .is_some_and(|(_, to, _)| self.relations.separates(data.tag, to.name))
+                    {
+                        continue;
+                    }
                     let capture_clock =
                         capture.clock.map(|(at, launch, source_edge)| CaptureClock {
                             time: at.time,
@@ -6070,10 +6168,13 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                         }
                     }
                     // The capturing clock pays its uncertainty, or the one
-                    // stated on its source port.
-                    let uncertainty = capture
-                        .clock
-                        .and_then(|(_, launch, _)| launch.uncertainty.adjustment(analysis));
+                    // stated on its source port, unless one is stated between
+                    // the launching clock and it.
+                    let uncertainty = capture.clock.and_then(|(_, to, _)| {
+                        self.relations
+                            .uncertainty(data.tag, to.name, analysis, to.uncertainty)
+                            .adjustment(analysis)
+                    });
                     let mut times = self.times(
                         analysis,
                         &endpoint.pin,
@@ -6088,7 +6189,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     )?;
                     times.borrow = capture
                         .window
-                        .map(|window| window.borrow(data.time, times.capture, value));
+                        .zip(capture.clock)
+                        .map(|(window, (_, to, _))| {
+                            window.between(&self.relations, data.tag, to.name).borrow(
+                                data.time,
+                                times.capture,
+                                value,
+                            )
+                        });
                     visit(tag, edge, data, capture, times);
                 }
             }
@@ -7034,6 +7142,8 @@ mod tests {
                 .map(|&name| (name.to_owned(), output.clone()))
                 .collect(),
             wire_caps: BTreeMap::new(),
+            clock_groups: Vec::new(),
+            interclock_uncertainty: Default::default(),
             exceptions: Vec::new(),
             derate: Default::default(),
             disabled: Vec::new(),
@@ -7302,6 +7412,8 @@ mod tests {
             )]
             .into(),
             wire_caps: BTreeMap::new(),
+            clock_groups: Vec::new(),
+            interclock_uncertainty: Default::default(),
             exceptions: Vec::new(),
             derate: Default::default(),
             disabled: Vec::new(),
@@ -12041,6 +12153,8 @@ mod tests {
             )]
             .into(),
             wire_caps: BTreeMap::new(),
+            clock_groups: Vec::new(),
+            interclock_uncertainty: Default::default(),
             exceptions: Vec::new(),
             derate: Default::default(),
             disabled: Vec::new(),
