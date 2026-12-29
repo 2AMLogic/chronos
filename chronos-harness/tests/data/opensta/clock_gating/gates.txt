@@ -1,0 +1,511 @@
+CHRONOS_DESIGN	gates
+CHRONOS_CLOCK	clk	100.000000
+CHRONOS_SOURCE	clk	clk
+CHRONOS_CLOCK	vclk	100.000000
+Clock                   Period          Waveform
+----------------------------------------------------
+clk                   100.0000     10.0000   50.0000
+vclk                  100.0000      0.0000   50.0000
+Startpoint: en_and (input port clocked by vclk)
+Endpoint: g_and (rising clock gating-check end-point clocked by clk)
+Path Group: gated clock
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000  100.0000  100.0000   clock vclk (rise edge)
+                              0.0000  100.0000   clock network delay (ideal)
+                            -55.0000   45.0000 ^ input external delay
+     2    2.0000    1.0000    0.0000   45.0000 ^ en_and (in)
+                                                 en_and (net)
+                    1.0000    0.0000   45.0000 ^ g_and/B (AND2)
+                                       45.0000   data arrival time
+
+                    0.0000   50.0000   50.0000   clock clk (fall edge)
+                              0.0000   50.0000   clock network delay (ideal)
+                              0.0000   50.0000   clock reconvergence pessimism
+                                       50.0000 v g_and/A (AND2)
+                              7.0000   57.0000   clock gating hold time
+                                       57.0000   data required time
+-------------------------------------------------------------------------------------
+                                       57.0000   data required time
+                                      -45.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                      -12.0000   slack (VIOLATED)
+
+
+Startpoint: en_or (input port clocked by vclk)
+Endpoint: g_or (falling clock gating-check end-point clocked by clk)
+Path Group: gated clock
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000  100.0000  100.0000   clock vclk (rise edge)
+                              0.0000  100.0000   clock network delay (ideal)
+                              9.0000  109.0000 ^ input external delay
+     1    1.0000    1.0000    0.0000  109.0000 ^ en_or (in)
+                                                 en_or (net)
+                    1.0000    0.0000  109.0000 ^ g_or/B (OR2)
+                                      109.0000   data arrival time
+
+                    0.0000   10.0000   10.0000   clock clk (rise edge)
+                              0.0000   10.0000   clock network delay (ideal)
+                              0.0000   10.0000   clock reconvergence pessimism
+                                       10.0000 ^ g_or/A (OR2)
+                              7.0000   17.0000   clock gating hold time
+                                       17.0000   data required time
+-------------------------------------------------------------------------------------
+                                       17.0000   data required time
+                                     -109.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       92.0000   slack (MET)
+
+
+Startpoint: d (input port clocked by vclk)
+Endpoint: f_and (rising edge-triggered flip-flop clocked by clk)
+Path Group: clk
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000  100.0000  100.0000   clock vclk (rise edge)
+                              0.0000  100.0000   clock network delay (ideal)
+                              1.0000  101.0000 ^ input external delay
+     3    3.0000    1.0000    0.0000  101.0000 ^ d (in)
+                                                 d (net)
+                    1.0000    0.0000  101.0000 ^ f_and/D (DFF)
+                                      101.0000   data arrival time
+
+                    0.0000   10.0000   10.0000   clock clk (rise edge)
+                              0.0000   10.0000   clock network delay (ideal)
+                              0.0000   10.0000   clock reconvergence pessimism
+                                       10.0000 ^ f_and/CK (DFF)
+                              2.0000   12.0000   library hold time
+                                       12.0000   data required time
+-------------------------------------------------------------------------------------
+                                       12.0000   data required time
+                                     -101.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       89.0000   slack (MET)
+
+
+Startpoint: d (input port clocked by vclk)
+Endpoint: f_or (rising edge-triggered flip-flop clocked by clk)
+Path Group: clk
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000  100.0000  100.0000   clock vclk (rise edge)
+                              0.0000  100.0000   clock network delay (ideal)
+                              1.0000  101.0000 ^ input external delay
+     3    3.0000    1.0000    0.0000  101.0000 ^ d (in)
+                                                 d (net)
+                    1.0000    0.0000  101.0000 ^ f_or/D (DFF)
+                                      101.0000   data arrival time
+
+                    0.0000   10.0000   10.0000   clock clk (rise edge)
+                              0.0000   10.0000   clock network delay (ideal)
+                              0.0000   10.0000   clock reconvergence pessimism
+                                       10.0000 ^ f_or/CK (DFF)
+                              2.0000   12.0000   library hold time
+                                       12.0000   data required time
+-------------------------------------------------------------------------------------
+                                       12.0000   data required time
+                                     -101.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       89.0000   slack (MET)
+
+
+Startpoint: d (input port clocked by vclk)
+Endpoint: f_tied (rising edge-triggered flip-flop clocked by clk)
+Path Group: clk
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000  100.0000  100.0000   clock vclk (rise edge)
+                              0.0000  100.0000   clock network delay (ideal)
+                              1.0000  101.0000 ^ input external delay
+     3    3.0000    1.0000    0.0000  101.0000 ^ d (in)
+                                                 d (net)
+                    1.0000    0.0000  101.0000 ^ f_tied/D (DFF)
+                                      101.0000   data arrival time
+
+                    0.0000   10.0000   10.0000   clock clk (rise edge)
+                              0.0000   10.0000   clock network delay (ideal)
+                              0.0000   10.0000   clock reconvergence pessimism
+                                       10.0000 ^ f_tied/CK (DFF)
+                              2.0000   12.0000   library hold time
+                                       12.0000   data required time
+-------------------------------------------------------------------------------------
+                                       12.0000   data required time
+                                     -101.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       89.0000   slack (MET)
+
+
+Startpoint: en_and (input port clocked by vclk)
+Endpoint: data (output port clocked by vclk)
+Path Group: vclk
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock vclk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                            -55.0000  -55.0000 ^ input external delay
+     2    2.0000    1.0000    0.0000  -55.0000 ^ en_and (in)
+                                                 en_and (net)
+                    1.0000    0.0000  -55.0000 ^ g_data/B (AND2)
+     1    0.0000    1.0000    2.0000  -53.0000 ^ g_data/Z (AND2)
+                                                 data (net)
+                    1.0000    0.0000  -53.0000 ^ data (out)
+                                      -53.0000   data arrival time
+
+                    0.0000    0.0000    0.0000   clock vclk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              0.0000    0.0000   clock reconvergence pessimism
+                              0.0000    0.0000   output external delay
+                                        0.0000   data required time
+-------------------------------------------------------------------------------------
+                                        0.0000   data required time
+                                       53.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                      -53.0000   slack (VIOLATED)
+
+
+Startpoint: f_and (rising edge-triggered flip-flop clocked by clk)
+Endpoint: q_and (output port clocked by vclk)
+Path Group: vclk
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000   10.0000   10.0000   clock clk (rise edge)
+                              0.0000   10.0000   clock network delay (ideal)
+                    0.0000    0.0000   10.0000 ^ f_and/CK (DFF)
+     1    0.0000    1.0000    5.0000   15.0000 ^ f_and/Q (DFF)
+                                                 q_and (net)
+                    1.0000    0.0000   15.0000 ^ q_and (out)
+                                       15.0000   data arrival time
+
+                    0.0000    0.0000    0.0000   clock vclk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              0.0000    0.0000   clock reconvergence pessimism
+                              0.0000    0.0000   output external delay
+                                        0.0000   data required time
+-------------------------------------------------------------------------------------
+                                        0.0000   data required time
+                                      -15.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       15.0000   slack (MET)
+
+
+Startpoint: f_or (rising edge-triggered flip-flop clocked by clk)
+Endpoint: q_or (output port clocked by vclk)
+Path Group: vclk
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000   10.0000   10.0000   clock clk (rise edge)
+                              0.0000   10.0000   clock network delay (ideal)
+                    0.0000    0.0000   10.0000 ^ f_or/CK (DFF)
+     1    0.0000    1.0000    5.0000   15.0000 ^ f_or/Q (DFF)
+                                                 q_or (net)
+                    1.0000    0.0000   15.0000 ^ q_or (out)
+                                       15.0000   data arrival time
+
+                    0.0000    0.0000    0.0000   clock vclk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              0.0000    0.0000   clock reconvergence pessimism
+                              0.0000    0.0000   output external delay
+                                        0.0000   data required time
+-------------------------------------------------------------------------------------
+                                        0.0000   data required time
+                                      -15.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       15.0000   slack (MET)
+
+
+Startpoint: f_tied (rising edge-triggered flip-flop clocked by clk)
+Endpoint: q_tied (output port clocked by vclk)
+Path Group: vclk
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000   10.0000   10.0000   clock clk (rise edge)
+                              0.0000   10.0000   clock network delay (ideal)
+                    0.0000    0.0000   10.0000 ^ f_tied/CK (DFF)
+     1    0.0000    1.0000    5.0000   15.0000 ^ f_tied/Q (DFF)
+                                                 q_tied (net)
+                    1.0000    0.0000   15.0000 ^ q_tied (out)
+                                       15.0000   data arrival time
+
+                    0.0000    0.0000    0.0000   clock vclk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              0.0000    0.0000   clock reconvergence pessimism
+                              0.0000    0.0000   output external delay
+                                        0.0000   data required time
+-------------------------------------------------------------------------------------
+                                        0.0000   data required time
+                                      -15.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       15.0000   slack (MET)
+
+
+Startpoint: en_and (input port clocked by vclk)
+Endpoint: g_and (rising clock gating-check end-point clocked by clk)
+Path Group: gated clock
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock vclk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                             48.0000   48.0000 ^ input external delay
+     2    2.0000    1.0000    0.0000   48.0000 ^ en_and (in)
+                                                 en_and (net)
+                    1.0000    0.0000   48.0000 ^ g_and/B (AND2)
+                                       48.0000   data arrival time
+
+                    0.0000   10.0000   10.0000   clock clk (rise edge)
+                              0.0000   10.0000   clock network delay (ideal)
+                              0.0000   10.0000   clock reconvergence pessimism
+                                       10.0000 ^ g_and/A (AND2)
+                             -4.0000    6.0000   clock gating setup time
+                                        6.0000   data required time
+-------------------------------------------------------------------------------------
+                                        6.0000   data required time
+                                      -48.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                      -42.0000   slack (VIOLATED)
+
+
+Startpoint: en_or (input port clocked by vclk)
+Endpoint: g_or (falling clock gating-check end-point clocked by clk)
+Path Group: gated clock
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock vclk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                             58.0000   58.0000 v input external delay
+     1    1.0000    1.0000    0.0000   58.0000 v en_or (in)
+                                                 en_or (net)
+                    1.0000    0.0000   58.0000 v g_or/B (OR2)
+                                       58.0000   data arrival time
+
+                    0.0000   50.0000   50.0000   clock clk (fall edge)
+                              0.0000   50.0000   clock network delay (ideal)
+                              0.0000   50.0000   clock reconvergence pessimism
+                                       50.0000 v g_or/A (OR2)
+                             -6.0000   44.0000   clock gating setup time
+                                       44.0000   data required time
+-------------------------------------------------------------------------------------
+                                       44.0000   data required time
+                                      -58.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                      -14.0000   slack (VIOLATED)
+
+
+Startpoint: d (input port clocked by vclk)
+Endpoint: f_and (rising edge-triggered flip-flop clocked by clk)
+Path Group: clk
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock vclk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              1.0000    1.0000 ^ input external delay
+     3    3.0000    1.0000    0.0000    1.0000 ^ d (in)
+                                                 d (net)
+                    1.0000    0.0000    1.0000 ^ f_and/D (DFF)
+                                        1.0000   data arrival time
+
+                    0.0000   10.0000   10.0000   clock clk (rise edge)
+                              0.0000   10.0000   clock network delay (ideal)
+                              0.0000   10.0000   clock reconvergence pessimism
+                                       10.0000 ^ f_and/CK (DFF)
+                             -4.0000    6.0000   library setup time
+                                        6.0000   data required time
+-------------------------------------------------------------------------------------
+                                        6.0000   data required time
+                                       -1.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                        5.0000   slack (MET)
+
+
+Startpoint: d (input port clocked by vclk)
+Endpoint: f_or (rising edge-triggered flip-flop clocked by clk)
+Path Group: clk
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock vclk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              1.0000    1.0000 ^ input external delay
+     3    3.0000    1.0000    0.0000    1.0000 ^ d (in)
+                                                 d (net)
+                    1.0000    0.0000    1.0000 ^ f_or/D (DFF)
+                                        1.0000   data arrival time
+
+                    0.0000   10.0000   10.0000   clock clk (rise edge)
+                              0.0000   10.0000   clock network delay (ideal)
+                              0.0000   10.0000   clock reconvergence pessimism
+                                       10.0000 ^ f_or/CK (DFF)
+                             -4.0000    6.0000   library setup time
+                                        6.0000   data required time
+-------------------------------------------------------------------------------------
+                                        6.0000   data required time
+                                       -1.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                        5.0000   slack (MET)
+
+
+Startpoint: d (input port clocked by vclk)
+Endpoint: f_tied (rising edge-triggered flip-flop clocked by clk)
+Path Group: clk
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock vclk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              1.0000    1.0000 ^ input external delay
+     3    3.0000    1.0000    0.0000    1.0000 ^ d (in)
+                                                 d (net)
+                    1.0000    0.0000    1.0000 ^ f_tied/D (DFF)
+                                        1.0000   data arrival time
+
+                    0.0000   10.0000   10.0000   clock clk (rise edge)
+                              0.0000   10.0000   clock network delay (ideal)
+                              0.0000   10.0000   clock reconvergence pessimism
+                                       10.0000 ^ f_tied/CK (DFF)
+                             -4.0000    6.0000   library setup time
+                                        6.0000   data required time
+-------------------------------------------------------------------------------------
+                                        6.0000   data required time
+                                       -1.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                        5.0000   slack (MET)
+
+
+Startpoint: clk (clock source 'clk')
+Endpoint: data (output port clocked by vclk)
+Path Group: vclk
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000   50.0000   50.0000   clock clk (fall edge)
+     1    1.0000    1.0000    0.0000   50.0000 v clk (in)
+                                                 clk (net)
+                    1.0000    0.0000   50.0000 v cbuf/A (BUF)
+     4    4.0000    1.0000    3.0000   53.0000 v cbuf/Z (BUF)
+                                                 cb (net)
+                    1.0000    0.0000   53.0000 v g_data/A (AND2)
+     1    0.0000    1.0000    2.0000   55.0000 v g_data/Z (AND2)
+                                                 data (net)
+                    1.0000    0.0000   55.0000 v data (out)
+                                       55.0000   data arrival time
+
+                    0.0000  100.0000  100.0000   clock vclk (rise edge)
+                              0.0000  100.0000   clock network delay (ideal)
+                              0.0000  100.0000   clock reconvergence pessimism
+                              0.0000  100.0000   output external delay
+                                      100.0000   data required time
+-------------------------------------------------------------------------------------
+                                      100.0000   data required time
+                                      -55.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       45.0000   slack (MET)
+
+
+Startpoint: f_and (rising edge-triggered flip-flop clocked by clk)
+Endpoint: q_and (output port clocked by vclk)
+Path Group: vclk
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000   10.0000   10.0000   clock clk (rise edge)
+                              0.0000   10.0000   clock network delay (ideal)
+                    0.0000    0.0000   10.0000 ^ f_and/CK (DFF)
+     1    0.0000    1.0000    5.0000   15.0000 ^ f_and/Q (DFF)
+                                                 q_and (net)
+                    1.0000    0.0000   15.0000 ^ q_and (out)
+                                       15.0000   data arrival time
+
+                    0.0000  100.0000  100.0000   clock vclk (rise edge)
+                              0.0000  100.0000   clock network delay (ideal)
+                              0.0000  100.0000   clock reconvergence pessimism
+                              0.0000  100.0000   output external delay
+                                      100.0000   data required time
+-------------------------------------------------------------------------------------
+                                      100.0000   data required time
+                                      -15.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       85.0000   slack (MET)
+
+
+Startpoint: f_or (rising edge-triggered flip-flop clocked by clk)
+Endpoint: q_or (output port clocked by vclk)
+Path Group: vclk
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000   10.0000   10.0000   clock clk (rise edge)
+                              0.0000   10.0000   clock network delay (ideal)
+                    0.0000    0.0000   10.0000 ^ f_or/CK (DFF)
+     1    0.0000    1.0000    5.0000   15.0000 ^ f_or/Q (DFF)
+                                                 q_or (net)
+                    1.0000    0.0000   15.0000 ^ q_or (out)
+                                       15.0000   data arrival time
+
+                    0.0000  100.0000  100.0000   clock vclk (rise edge)
+                              0.0000  100.0000   clock network delay (ideal)
+                              0.0000  100.0000   clock reconvergence pessimism
+                              0.0000  100.0000   output external delay
+                                      100.0000   data required time
+-------------------------------------------------------------------------------------
+                                      100.0000   data required time
+                                      -15.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       85.0000   slack (MET)
+
+
+Startpoint: f_tied (rising edge-triggered flip-flop clocked by clk)
+Endpoint: q_tied (output port clocked by vclk)
+Path Group: vclk
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000   10.0000   10.0000   clock clk (rise edge)
+                              0.0000   10.0000   clock network delay (ideal)
+                    0.0000    0.0000   10.0000 ^ f_tied/CK (DFF)
+     1    0.0000    1.0000    5.0000   15.0000 ^ f_tied/Q (DFF)
+                                                 q_tied (net)
+                    1.0000    0.0000   15.0000 ^ q_tied (out)
+                                       15.0000   data arrival time
+
+                    0.0000  100.0000  100.0000   clock vclk (rise edge)
+                              0.0000  100.0000   clock network delay (ideal)
+                              0.0000  100.0000   clock reconvergence pessimism
+                              0.0000  100.0000   output external delay
+                                      100.0000   data required time
+-------------------------------------------------------------------------------------
+                                      100.0000   data required time
+                                      -15.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       85.0000   slack (MET)
+
+

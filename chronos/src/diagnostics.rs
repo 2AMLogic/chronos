@@ -56,8 +56,8 @@ use std::fmt;
 
 use crate::netlist::Netlist;
 use crate::sta::{
-    Adjustment, Analysis, LatchBorrow, Path, PathPoint, PathReference, PointSource, TimingResult,
-    Transition,
+    Adjustment, Analysis, CheckKind as StaCheck, LatchBorrow, Path, PathPoint, PathReference,
+    PointSource, TimingResult, Transition,
 };
 
 /// The most bin edges [`DiagnosticsOptions::bin_edges_ps`] takes: one fewer
@@ -242,6 +242,10 @@ pub enum CheckKind {
     Removal,
     /// External output delay.
     OutputDelay,
+    /// Setup margin of a clock gate's enable.
+    GatingSetup,
+    /// Hold margin of a clock gate's enable.
+    GatingHold,
 }
 
 /// Which clock or data part of the path a stage is in.
@@ -392,8 +396,16 @@ fn breakdown(path: &Path, cells: &BTreeMap<&str, &str>) -> PathBreakdown {
             Adjustment::SetupReconvergence(_) | Adjustment::HoldReconvergence(_) => {
                 margins.reconvergence_credit_ps = Some(signed);
             }
+            Adjustment::Setup(_) if path.check == Some(StaCheck::GatingSetup) => {
+                margins.check = check(CheckKind::GatingSetup)
+            }
+            Adjustment::Hold(_) if path.check == Some(StaCheck::GatingHold) => {
+                margins.check = check(CheckKind::GatingHold)
+            }
             Adjustment::Setup(_) => margins.check = check(CheckKind::Setup),
             Adjustment::Hold(_) => margins.check = check(CheckKind::Hold),
+            Adjustment::GatingSetup(_) => margins.check = check(CheckKind::GatingSetup),
+            Adjustment::GatingHold(_) => margins.check = check(CheckKind::GatingHold),
             Adjustment::Recovery(_) => margins.check = check(CheckKind::Recovery),
             Adjustment::Removal(_) => margins.check = check(CheckKind::Removal),
             Adjustment::OutputDelay(_) => margins.check = check(CheckKind::OutputDelay),

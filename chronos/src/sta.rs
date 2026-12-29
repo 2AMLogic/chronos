@@ -455,6 +455,39 @@
 //! limit less the borrowed time, and `chronos-harness/tests/latches_sta.rs`
 //! checks that relation against the oracle.
 //!
+//! # Clock gating
+//!
+//! A gate with two input pins gates a clock when a clock arrives at one
+//! input, none at the other, the enable, and its output goes on to the clock
+//! pin of a sequential cell or the source of a generated clock. The enable
+//! gets a setup check ([`CheckKind::GatingSetup`], under [`Analysis::Max`])
+//! and a hold check ([`CheckKind::GatingHold`], under [`Analysis::Min`])
+//! against the clock at the other input. An AND or a NAND checks setup
+//! against the rise of the clock there and hold against its fall, an OR or a
+//! NOR the other way round, as the function of the output says. A function
+//! that passes the clock at no one level, such as an exclusive OR, is listed
+//! in [`TimingResult::unchecked_gates`] unless `set_clock_gating_check -high`
+//! or `-low` names the level. A gate whose output is data alone, and one
+//! whose enable is constant or itself clocked, has no check.
+//!
+//! The margins come from [`TimingConstraints::clock_gating`], by check and by
+//! the transition of the enable, from the first of these that states one: the
+//! enable pin, the instance, the clock input pin, the capturing clock and the
+//! design; otherwise zero. The level a `-high` or `-low` states is read from
+//! the enable pin, the instance or the clock pin in that order, apart from
+//! the margins: a margin stated on a pin does not undo the level stated on its
+//! instance, as it does in OpenSTA 3.1.0. A setup margin is an
+//! [`Adjustment::GatingSetup`], a hold margin an [`Adjustment::GatingHold`].
+//! The checks otherwise take uncertainty, reconvergence credit and timing
+//! exceptions as any check does.
+//!
+//! A latch-based integrated clock gate, a cell whose
+//! `clock_gating_integrated_cell` begins with `latch`, gets no inferred pair.
+//! The `setup_*` and `hold_*` groups of its `clock_gate_enable_pin` or
+//! `clock_gate_test_pin` are timed as the library states them, against the
+//! clock edge and with the table of the data transition, and are of the two
+//! gating kinds. `set_clock_gating_check` does not apply to them.
+//!
 //! # The slack at a pin
 //!
 //! The result also states the least slack over the timed paths through each
@@ -822,12 +855,13 @@ use crate::liberty::{
 };
 use crate::netlist::{NetId, Netlist, Terminal};
 use crate::sdc::{
-    self, Bound as SdcBound, ClockGroups, DrivingCell, DrivingCells, Edge as SdcEdge, Exception,
-    MinMax as SdcMinMax, RiseFall, SdcErrorKind, TimingDerate,
+    self, Bound as SdcBound, ClockGating, ClockGroups, DrivingCell, DrivingCells, Edge as SdcEdge,
+    Exception, MinMax as SdcMinMax, RiseFall, SdcErrorKind, TimingDerate,
 };
 use crate::spef::{combine_slews_ps, PiModel, Spef};
 
 mod ceff;
+mod clock_gating;
 mod clock_paths;
 mod clock_relations;
 mod corners;
@@ -838,6 +872,8 @@ mod generated;
 mod limits;
 mod parasitics;
 mod slew;
+use clock_gating::GatingCheck;
+pub use clock_gating::UncheckedClockGate;
 pub use corners::{
     analyze_corners, analyze_linked_corners, Corner, CornerError, CornerResult, MergedRow,
     MergedView, MultiCornerResult,
@@ -972,6 +1008,7 @@ use exceptions::{Capture, Origin, Requirement, Tag};
 ///     derate: Default::default(),
 ///     disabled: Vec::new(),
 ///     case_values: Vec::new(),
+///     clock_gating: Default::default(),
 ///     drive_limits: Default::default(),
 /// };
 /// let timing = analyze(&netlist, &constraints)?;
@@ -1062,6 +1099,7 @@ pub fn analyze(
 /// #     derate: Default::default(),
 /// #     disabled: Vec::new(),
 /// #     case_values: Vec::new(),
+/// #     clock_gating: Default::default(),
 /// #     drive_limits: Default::default(),
 /// #     clocks: [(
 /// #         "vclk".to_owned(),
@@ -1318,6 +1356,7 @@ impl Default for AnalysisOptions {
 /// #     derate: Default::default(),
 /// #     disabled: Vec::new(),
 /// #     case_values: Vec::new(),
+/// #     clock_gating: Default::default(),
 /// #     drive_limits: Default::default(),
 /// #     clocks: [(
 /// #         "vclk".to_owned(),
@@ -1563,6 +1602,7 @@ pub(crate) fn analyze_with_checks<'a, 'lib>(
 ///     derate: Default::default(),
 ///     disabled: Vec::new(),
 ///     case_values: Vec::new(),
+///     clock_gating: Default::default(),
 ///     drive_limits: Default::default(),
 /// };
 /// let detail = analyze_detailed(&netlist, &constraints, None, &AnalysisOptions::default())?;
@@ -1736,6 +1776,9 @@ pub struct TimingConstraints {
     /// which [`build_with_case`] propagates; a later entry for one of them
     /// replaces an earlier one.
     pub case_values: Vec<(Terminal, bool)>,
+    /// What `set_clock_gating_check` states for the checks inferred at the
+    /// enables of clock gates; [`ClockGating::default`] states nothing.
+    pub clock_gating: ClockGating,
 }
 
 impl TimingConstraints {
@@ -2047,6 +2090,10 @@ pub struct TimingResult {
     /// timing check, or an output or bidirectional port, whether or not the
     /// constraints give it an output delay.
     pub untimed: Vec<UntimedEndpoint>,
+    /// The clock gates whose enable is not checked because the function of
+    /// the gate does not say which level of the clock it passes, sorted by
+    /// the enable pin.
+    pub unchecked_gates: Vec<UncheckedClockGate>,
     /// The delay of every arc and wire and the value of every check that an
     /// arrival reaches, under both analyses: what a back-annotation states.
     pub annotations: Annotations,
@@ -2325,6 +2372,10 @@ impl TimingResult {
 pub struct Path {
     /// The analysis the path was timed with.
     pub analysis: Analysis,
+    /// The kind of the check the path is timed against:
+    /// [`CheckKind::Output`] at an output port, and `None` at a pin that
+    /// only a path delay bound of no kind times.
+    pub check: Option<CheckKind>,
     /// Where the path starts: an input port, or the instance that launches it
     /// through a clock-to-output arc.
     pub startpoint: String,
@@ -2398,6 +2449,12 @@ pub enum CheckKind {
     Removal,
     /// The external delay of an output port, timed under both analyses.
     Output,
+    /// The setup check of a clock gate's enable, timed under
+    /// [`Analysis::Max`].
+    GatingSetup,
+    /// The hold check of a clock gate's enable, timed under
+    /// [`Analysis::Min`].
+    GatingHold,
 }
 
 impl CheckKind {
@@ -2423,6 +2480,8 @@ impl fmt::Display for CheckKind {
             Self::Recovery => "recovery",
             Self::Removal => "removal",
             Self::Output => "output",
+            Self::GatingSetup => "gating setup",
+            Self::GatingHold => "gating hold",
         })
     }
 }
@@ -2507,6 +2566,12 @@ pub enum Adjustment {
     Recovery(f64),
     /// The removal time of a check in ps, which adds to the capture time.
     Removal(f64),
+    /// The setup margin of an inferred clock gating check in ps, which comes
+    /// off the capture time.
+    GatingSetup(f64),
+    /// The hold margin of an inferred clock gating check in ps, which adds to
+    /// the capture time.
+    GatingHold(f64),
     /// The setup clock uncertainty in ps, which comes off the capture time
     /// of a setup or a recovery check and of the late analysis of an output.
     SetupUncertainty(f64),
@@ -2532,12 +2597,14 @@ impl Adjustment {
             Self::OutputDelay(delay)
             | Self::Setup(delay)
             | Self::Recovery(delay)
+            | Self::GatingSetup(delay)
             | Self::SetupUncertainty(delay)
             | Self::HoldReconvergence(delay) => -delay,
             Self::MaxDelay(delay)
             | Self::MinDelay(delay)
             | Self::Hold(delay)
             | Self::Removal(delay)
+            | Self::GatingHold(delay)
             | Self::HoldUncertainty(delay)
             | Self::SetupReconvergence(delay) => delay,
         }
@@ -3461,6 +3528,64 @@ enum End<'a> {
     Checks,
 }
 
+/// A check a capture edge is for: one the library states on the pin, or the
+/// one inferred at the enable of a clock gate.
+#[derive(Debug, Clone, Copy)]
+enum Checked<'a, 'lib> {
+    Library {
+        check: &'a TimingCheck<'lib>,
+        /// Whether it is the check of an integrated clock gate's enable.
+        gating: bool,
+    },
+    Gating {
+        /// The clock input of the gate.
+        clock: VertexId,
+        instance: usize,
+        analysis: Analysis,
+    },
+}
+
+impl Checked<'_, '_> {
+    /// The pin the capturing clock is read at.
+    fn related(self) -> VertexId {
+        match self {
+            Self::Library { check, .. } => check.related,
+            Self::Gating { clock, .. } => clock,
+        }
+    }
+
+    fn kind(self) -> Option<CheckKind> {
+        match self {
+            Self::Library { check, gating } => {
+                CheckKind::of(check.timing_type).map(|kind| match kind {
+                    CheckKind::Setup if gating => CheckKind::GatingSetup,
+                    CheckKind::Hold if gating => CheckKind::GatingHold,
+                    kind => kind,
+                })
+            }
+            Self::Gating { analysis, .. } => Some(match analysis {
+                Analysis::Max => CheckKind::GatingSetup,
+                Analysis::Min => CheckKind::GatingHold,
+            }),
+        }
+    }
+
+    /// The term the check of `value` ps adds to the required time.
+    fn adjustment(self, value: f64) -> Adjustment {
+        match self {
+            Self::Library { check, .. } => check_adjustment(check.timing_type, value),
+            Self::Gating {
+                analysis: Analysis::Max,
+                ..
+            } => Adjustment::GatingSetup(value),
+            Self::Gating {
+                analysis: Analysis::Min,
+                ..
+            } => Adjustment::GatingHold(value),
+        }
+    }
+}
+
 /// A capture clock edge a check on a pin is made against: the check, the
 /// edge of the clock, the arrival of the clock at the related pin with its
 /// clock and source edge, and the transition the check's tables read. Where
@@ -3469,7 +3594,7 @@ enum End<'a> {
 /// clock reaches the pin.
 #[derive(Debug, Clone, Copy)]
 struct CaptureEdge<'a, 'lib> {
-    check: &'a TimingCheck<'lib>,
+    check: Checked<'a, 'lib>,
     clock_edge: Transition,
     clock: Option<(Arrival, Launch<'a>, Transition)>,
     window: Option<LatchWindow>,
@@ -3651,6 +3776,9 @@ pub(crate) struct Analyzer<'a, 'lib> {
     /// The least slack at each endpoint under each kind of check and each
     /// analysis, as [`Analyzer::run`] states it: empty until it has run.
     check_slacks: Vec<CheckSlack>,
+    /// The inferred clock gating check of each enable pin, once the clock
+    /// network has been swept.
+    gating: BTreeMap<VertexId, GatingCheck>,
     /// Whether a check gives back the clock reconvergence pessimism of its
     /// clock paths ([`AnalysisOptions::clock_reconvergence`]).
     clock_reconvergence: bool,
@@ -3717,6 +3845,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             max_arrivals_per_vertex: options.max_arrivals_per_vertex,
             max_latch_passes: options.max_latch_passes,
             check_slacks: Vec::new(),
+            gating: BTreeMap::new(),
             clock_reconvergence: options.clock_reconvergence,
             separate_launches,
             source_paths: Vec::new(),
@@ -3945,8 +4074,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     fn run(&mut self) -> Result<TimingResult, StaError> {
         self.check_numbers()?;
         self.starts = self.find_starts()?;
-        let endpoints = self.endpoints()?;
+        let mut endpoints = self.endpoints()?;
         self.propagate(&endpoints, None)?;
+        let unchecked_gates = self.infer_gating(&mut endpoints);
         self.source_paths = self.source_paths()?;
         let mut paths = Vec::new();
         let mut checks = Vec::new();
@@ -4025,6 +4155,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 .collect(),
             paths,
             untimed,
+            unchecked_gates,
             unmatched,
             annotations,
             slacks,
@@ -6291,7 +6422,16 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         };
         let clock = output.map(|(constraint, _)| constraint.clock.as_str());
         let borrows = self.crossed_borrows(analysis, &data)?;
-        let path = self.assemble(endpoint, analysis, clock, data, Vec::new(), times, borrows);
+        let path = self.assemble(
+            endpoint,
+            analysis,
+            Some(CheckKind::Output),
+            clock,
+            data,
+            Vec::new(),
+            times,
+            borrows,
+        );
         if let Some(path) = &path {
             checks.push(CheckSlack {
                 endpoint: path.endpoint.clone(),
@@ -6438,7 +6578,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         seen: &mut [bool],
         checks: &mut Vec<CheckSlack>,
     ) -> Result<Option<Path>, StaError> {
-        type Kept<'a> = (Trace, Trace, Option<&'a str>, Times);
+        type Kept<'a> = (Trace, Trace, Option<&'a str>, Times, Option<CheckKind>);
         let mut worst: Option<Kept<'_>> = None;
         let mut by_kind: BTreeMap<CheckKind, f64> = BTreeMap::new();
         self.check_times(
@@ -6453,7 +6593,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     Some((clock, _, _)) => {
                         let Some(points) = self.trace(
                             analysis.opposite(),
-                            capture.check.related,
+                            capture.check.related(),
                             capture.clock_edge,
                             clock,
                         ) else {
@@ -6467,7 +6607,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 // The last of equal slacks is kept, so a rising edge wins
                 // over a falling one.
                 let slack = times.slack;
-                let kind = CheckKind::of(capture.check.timing_type);
+                let kind = capture.check.kind();
                 if let Some(kind) = kind {
                     by_kind
                         .entry(kind)
@@ -6478,11 +6618,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     .as_ref()
                     .is_none_or(|kept| kept.3.slack >= times.slack)
                 {
-                    worst = Some((data, capture_points, clock, times));
+                    worst = Some((data, capture_points, clock, times, kind));
                 }
             },
         )?;
-        let Some((data, capture_points, clock, times)) = worst else {
+        let Some((data, capture_points, clock, times, kind)) = worst else {
             return Ok(None);
         };
         checks.extend(by_kind.into_iter().map(|(check, slack)| CheckSlack {
@@ -6504,6 +6644,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         Ok(self.assemble(
             endpoint,
             analysis,
+            kind,
             clock,
             data,
             capture_points,
@@ -6538,6 +6679,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             let clock_edge = clock_edge_of(check.timing_type);
             let at_pin = &capture[check.related.0];
             let before = captures.len();
+            let gating = self.is_gate_enable(v);
+            let checked = Checked::Library { check, gating };
             for clock in at_pin.on_edge(clock_edge) {
                 if let Some((launch, source_edge)) = clock.tag.clock() {
                     // The data pin of a latch captures on its closing edge;
@@ -6546,13 +6689,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     let window = self.graph.vertices[v.0]
                         .latch
                         .filter(|latch| {
-                            analysis == Analysis::Max
+                            !gating
+                                && analysis == Analysis::Max
                                 && check.related == latch.enable
                                 && clock_edge == latch.opens.opposite()
                         })
                         .and_then(|latch| self.latch_window(latch, launch, clock));
                     captures.push(CaptureEdge {
-                        check,
+                        check: checked,
                         clock_edge,
                         clock: Some((clock, self.launches[launch], source_edge)),
                         window,
@@ -6577,7 +6721,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     .worst(analysis.opposite(), clock_edge)
                     .map_or(0.0, |at| at.slew);
                 captures.push(CaptureEdge {
-                    check,
+                    check: checked,
                     clock_edge,
                     clock: None,
                     window: None,
@@ -6585,6 +6729,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 });
             }
         }
+        self.gating_captures(v, analysis, &mut captures);
         Ok(captures)
     }
 
@@ -6607,14 +6752,24 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 };
                 let launch = self.launch_clock(analysis, endpoint.vertex, edge, data);
                 for &capture in &captures {
-                    let Some(value) = self.constraint(
-                        endpoint.vertex,
-                        capture.check,
-                        edge,
-                        capture.slew,
-                        data.slew,
-                    )?
-                    else {
+                    let value = match capture.check {
+                        Checked::Library { check, .. } => {
+                            self.constraint(endpoint.vertex, check, edge, capture.slew, data.slew)?
+                        }
+                        Checked::Gating {
+                            clock,
+                            instance,
+                            analysis,
+                        } => Some(self.gating_margin(
+                            endpoint.vertex,
+                            clock,
+                            instance,
+                            capture.clock.map(|(_, to, _)| to.name),
+                            analysis,
+                            edge,
+                        )),
+                    };
+                    let Some(value) = value else {
                         continue;
                     };
                     let capture_clock = capture
@@ -6672,7 +6827,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                         Terms {
                             uncertainty,
                             reconvergence: self.reconvergence(launch.as_ref(), &capture, analysis),
-                            check: check_adjustment(capture.check.timing_type, value),
+                            check: capture.check.adjustment(value),
                         },
                     )?;
                     times.borrow = capture
@@ -6918,7 +7073,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         // launch path crosses too.
         let Some(capture_chain) = self.clock_chain(
             analysis.opposite(),
-            (capture.check.related, capture.clock_edge, at),
+            (capture.check.related(), capture.clock_edge, at),
         ) else {
             return 0.0;
         };
@@ -7189,6 +7344,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         &self,
         endpoint: &Endpoint<'_>,
         analysis: Analysis,
+        check: Option<CheckKind>,
         clock: Option<&str>,
         data: Trace,
         capture: Trace,
@@ -7238,6 +7394,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         };
         Some(Path {
             analysis,
+            check,
             startpoint: self.startpoint(&data),
             endpoint: endpoint.pin.clone(),
             clock: clock.unwrap_or_default().to_owned(),
@@ -7691,6 +7848,7 @@ mod tests {
             derate: Default::default(),
             disabled: Vec::new(),
             case_values: Vec::new(),
+            clock_gating: Default::default(),
             drive_limits: Default::default(),
         }
     }
@@ -7966,6 +8124,7 @@ mod tests {
             derate: Default::default(),
             disabled: Vec::new(),
             case_values: Vec::new(),
+            clock_gating: Default::default(),
             drive_limits: Default::default(),
         }
     }
@@ -12711,6 +12870,7 @@ mod tests {
             derate: Default::default(),
             disabled: Vec::new(),
             case_values: Vec::new(),
+            clock_gating: Default::default(),
             drive_limits: Default::default(),
         }
     }

@@ -94,6 +94,8 @@ pub enum CheckKind {
     Recovery,
     Removal,
     OutputDelay,
+    GatingSetup,
+    GatingHold,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,6 +201,8 @@ fn breakdown(path: &engine::PathBreakdown) -> BreakdownReport {
                     engine::CheckKind::Recovery => CheckKind::Recovery,
                     engine::CheckKind::Removal => CheckKind::Removal,
                     engine::CheckKind::OutputDelay => CheckKind::OutputDelay,
+                    engine::CheckKind::GatingSetup => CheckKind::GatingSetup,
+                    engine::CheckKind::GatingHold => CheckKind::GatingHold,
                 },
                 delay_ps,
             }),

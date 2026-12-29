@@ -9,6 +9,17 @@
 //! declaration order and every list is a `Vec`, never a map, so the same
 //! report always produces the same JSON text. Times are picoseconds and
 //! capacitances femtofarads, whatever units the source used.
+//!
+//! The checks of clock gates add two fields, each absent from a design without
+//! them. A [`PathReport`] against the enable of a clock gate has `check`,
+//! `"gating_setup"` (under `max`) or `"gating_hold"` (under `min`); no other
+//! path has the field. The term of an inferred check is labelled
+//! `clock gating setup time` or `clock gating hold time`, that of a
+//! library-defined integrated gate `library setup time` or
+//! `library hold time`. A [`TimingReport`] lists in `unchecked_clock_gates`
+//! each gate that could not be checked, as `enable` and `clock` pins. The
+//! rows of a multi-corner report name the kinds `gating_setup` and
+//! `gating_hold` in their `check`.
 
 use crate::sta;
 use serde::{Deserialize, Serialize};
@@ -180,6 +191,10 @@ pub struct BorrowReport {
 pub struct PathReport {
     /// Analysis the path was timed with.
     pub analysis: Analysis,
+    /// `gating_setup` or `gating_hold` for the check of a clock gate's
+    /// enable. Absent for every other path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<CheckKind>,
     /// Where the path starts: an input port, or the instance name of the
     /// launching flip-flop.
     pub startpoint: String,
@@ -237,6 +252,12 @@ pub enum CheckKind {
     Removal,
     /// The external delay of an output port, under `min` and under `max`.
     Output,
+    /// The setup check of a clock gate's enable, under `max`.
+    #[serde(rename = "gating_setup")]
+    GatingSetup,
+    /// The hold check of a clock gate's enable, under `min`.
+    #[serde(rename = "gating_hold")]
+    GatingHold,
 }
 
 impl From<sta::CheckKind> for CheckKind {
@@ -247,6 +268,8 @@ impl From<sta::CheckKind> for CheckKind {
             sta::CheckKind::Recovery => Self::Recovery,
             sta::CheckKind::Removal => Self::Removal,
             sta::CheckKind::Output => Self::Output,
+            sta::CheckKind::GatingSetup => Self::GatingSetup,
+            sta::CheckKind::GatingHold => Self::GatingHold,
         }
     }
 }
@@ -259,6 +282,8 @@ impl fmt::Display for CheckKind {
             Self::Recovery => "recovery",
             Self::Removal => "removal",
             Self::Output => "output",
+            Self::GatingSetup => "gating_setup",
+            Self::GatingHold => "gating_hold",
         })
     }
 }
@@ -490,6 +515,20 @@ pub struct TimingReport {
     /// state them, such as one parsed from the oracle's path report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock_limits: Option<LimitReport>,
+    /// The clock gates whose enable is not checked, because the function of
+    /// the gate does not say which level of the clock it passes. Absent when
+    /// there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked_clock_gates: Vec<UncheckedGate>,
+}
+
+/// A clock gate whose enable is not checked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UncheckedGate {
+    /// The enable pin, `instance/pin`.
+    pub enable: String,
+    /// The pin of the gate the clock arrives at, `instance/pin`.
+    pub clock: String,
 }
 
 impl TimingReport {
@@ -534,6 +573,7 @@ impl TimingReport {
             paths,
             time_digits: DEFAULT_TIME_DIGITS,
             clock_limits: None,
+            unchecked_clock_gates: Vec::new(),
         }
     }
 
@@ -559,6 +599,14 @@ impl TimingReport {
         let paths = result.paths.iter().map(sta_path).collect();
         let mut report = Self::from_paths(design, clocks, paths);
         report.clock_limits = Some(LimitReport::from(&result.clock_limits));
+        report.unchecked_clock_gates = result
+            .unchecked_gates
+            .iter()
+            .map(|gate| UncheckedGate {
+                enable: gate.enable.clone(),
+                clock: gate.clock.clone(),
+            })
+            .collect();
         report
     }
 
@@ -706,6 +754,15 @@ fn sta_path(path: &sta::Path) -> PathReport {
     };
     PathReport {
         analysis,
+        check: path
+            .check
+            .filter(|kind| {
+                matches!(
+                    kind,
+                    sta::CheckKind::GatingSetup | sta::CheckKind::GatingHold
+                )
+            })
+            .map(Into::into),
         startpoint: path.startpoint.clone(),
         endpoint: path.endpoint.clone(),
         clock: path.clock.clone(),
@@ -728,6 +785,8 @@ fn sta_path(path: &sta::Path) -> PathReport {
                     sta::Adjustment::Hold(_) => "library hold time",
                     sta::Adjustment::Recovery(_) => "library recovery time",
                     sta::Adjustment::Removal(_) => "library removal time",
+                    sta::Adjustment::GatingSetup(_) => "clock gating setup time",
+                    sta::Adjustment::GatingHold(_) => "clock gating hold time",
                     // The oracle states both uncertainties under one label,
                     // with the sign of the analysis; the credit likewise.
                     sta::Adjustment::SetupUncertainty(_) | sta::Adjustment::HoldUncertainty(_) => {

@@ -1,0 +1,291 @@
+/* clock_gating.lib
+ *
+ * The cells of the clock gating designs of the harness: two-input gates, a
+ * buffer, a flip-flop, a latch that is open while its enable is low, and a
+ * latch-based integrated clock gate. Every table is a scalar, so that each
+ * number can be derived by hand. Every number is arbitrary; MIT licensed,
+ * like the rest of the repository.
+ */
+library ( "clock_gating" ) {
+  delay_model : "table_lookup";
+  time_unit : "1ps";
+  capacitive_load_unit ( 1, ff );
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  pulling_resistance_unit ( 1, kohm );
+  leakage_power_unit : "1nW";
+  input_threshold_pct_rise : 50.0;
+  input_threshold_pct_fall : 50.0;
+  output_threshold_pct_rise : 50.0;
+  output_threshold_pct_fall : 50.0;
+  slew_lower_threshold_pct_rise : 20.0;
+  slew_upper_threshold_pct_rise : 80.0;
+  slew_lower_threshold_pct_fall : 20.0;
+  slew_upper_threshold_pct_fall : 80.0;
+  cell ( AND2 ) {
+    area : 1.0;
+    pin ( A ) { direction : "input"; capacitance : 1.0; }
+    pin ( B ) { direction : "input"; capacitance : 1.0; }
+    pin ( Z ) {
+      direction : "output"; function : "A&B";
+      timing () {
+        related_pin : "A";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise ( scalar ) { values ( "2.0" ); }
+        cell_fall ( scalar ) { values ( "2.0" ); }
+        rise_transition ( scalar ) { values ( "1.0" ); }
+        fall_transition ( scalar ) { values ( "1.0" ); }
+      }
+      timing () {
+        related_pin : "B";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise ( scalar ) { values ( "2.0" ); }
+        cell_fall ( scalar ) { values ( "2.0" ); }
+        rise_transition ( scalar ) { values ( "1.0" ); }
+        fall_transition ( scalar ) { values ( "1.0" ); }
+      }
+    }
+  }
+  cell ( OR2 ) {
+    area : 1.0;
+    pin ( A ) { direction : "input"; capacitance : 1.0; }
+    pin ( B ) { direction : "input"; capacitance : 1.0; }
+    pin ( Z ) {
+      direction : "output"; function : "A|B";
+      timing () {
+        related_pin : "A";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise ( scalar ) { values ( "2.0" ); }
+        cell_fall ( scalar ) { values ( "2.0" ); }
+        rise_transition ( scalar ) { values ( "1.0" ); }
+        fall_transition ( scalar ) { values ( "1.0" ); }
+      }
+      timing () {
+        related_pin : "B";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise ( scalar ) { values ( "2.0" ); }
+        cell_fall ( scalar ) { values ( "2.0" ); }
+        rise_transition ( scalar ) { values ( "1.0" ); }
+        fall_transition ( scalar ) { values ( "1.0" ); }
+      }
+    }
+  }
+  cell ( NAND2 ) {
+    area : 1.0;
+    pin ( A ) { direction : "input"; capacitance : 1.0; }
+    pin ( B ) { direction : "input"; capacitance : 1.0; }
+    pin ( Z ) {
+      direction : "output"; function : "!(A&B)";
+      timing () {
+        related_pin : "A";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        cell_rise ( scalar ) { values ( "2.0" ); }
+        cell_fall ( scalar ) { values ( "2.0" ); }
+        rise_transition ( scalar ) { values ( "1.0" ); }
+        fall_transition ( scalar ) { values ( "1.0" ); }
+      }
+      timing () {
+        related_pin : "B";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        cell_rise ( scalar ) { values ( "2.0" ); }
+        cell_fall ( scalar ) { values ( "2.0" ); }
+        rise_transition ( scalar ) { values ( "1.0" ); }
+        fall_transition ( scalar ) { values ( "1.0" ); }
+      }
+    }
+  }
+  cell ( NOR2 ) {
+    area : 1.0;
+    pin ( A ) { direction : "input"; capacitance : 1.0; }
+    pin ( B ) { direction : "input"; capacitance : 1.0; }
+    pin ( Z ) {
+      direction : "output"; function : "!(A|B)";
+      timing () {
+        related_pin : "A";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        cell_rise ( scalar ) { values ( "2.0" ); }
+        cell_fall ( scalar ) { values ( "2.0" ); }
+        rise_transition ( scalar ) { values ( "1.0" ); }
+        fall_transition ( scalar ) { values ( "1.0" ); }
+      }
+      timing () {
+        related_pin : "B";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        cell_rise ( scalar ) { values ( "2.0" ); }
+        cell_fall ( scalar ) { values ( "2.0" ); }
+        rise_transition ( scalar ) { values ( "1.0" ); }
+        fall_transition ( scalar ) { values ( "1.0" ); }
+      }
+    }
+  }
+  cell ( XOR2 ) {
+    area : 1.0;
+    pin ( A ) { direction : "input"; capacitance : 1.0; }
+    pin ( B ) { direction : "input"; capacitance : 1.0; }
+    pin ( Z ) {
+      direction : "output"; function : "A^B";
+      timing () {
+        related_pin : "A";
+        timing_sense : non_unate;
+        timing_type : combinational;
+        cell_rise ( scalar ) { values ( "2.0" ); }
+        cell_fall ( scalar ) { values ( "2.0" ); }
+        rise_transition ( scalar ) { values ( "1.0" ); }
+        fall_transition ( scalar ) { values ( "1.0" ); }
+      }
+      timing () {
+        related_pin : "B";
+        timing_sense : non_unate;
+        timing_type : combinational;
+        cell_rise ( scalar ) { values ( "2.0" ); }
+        cell_fall ( scalar ) { values ( "2.0" ); }
+        rise_transition ( scalar ) { values ( "1.0" ); }
+        fall_transition ( scalar ) { values ( "1.0" ); }
+      }
+    }
+  }
+  cell ( BUF ) {
+    area : 1.0;
+    pin ( A ) { direction : "input"; capacitance : 1.0; }
+    pin ( Z ) {
+      direction : "output"; function : "A";
+      timing () {
+        related_pin : "A";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise ( scalar ) { values ( "3.0" ); }
+        cell_fall ( scalar ) { values ( "3.0" ); }
+        rise_transition ( scalar ) { values ( "1.0" ); }
+        fall_transition ( scalar ) { values ( "1.0" ); }
+      }
+    }
+  }
+  cell ( INV ) {
+    area : 1.0;
+    pin ( A ) { direction : "input"; capacitance : 1.0; }
+    pin ( Z ) {
+      direction : "output"; function : "!A";
+      timing () {
+        related_pin : "A";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        cell_rise ( scalar ) { values ( "1.0" ); }
+        cell_fall ( scalar ) { values ( "1.0" ); }
+        rise_transition ( scalar ) { values ( "1.0" ); }
+        fall_transition ( scalar ) { values ( "1.0" ); }
+      }
+    }
+  }
+  cell ( DFF ) {
+    area : 1.0;
+    ff ( IQ, IQN ) { clocked_on : "CK"; next_state : "D"; }
+    pin ( CK ) { direction : "input"; capacitance : 1.0; clock : true; }
+    pin ( D ) { direction : "input"; capacitance : 1.0;
+      timing () {
+        related_pin : "CK";
+        timing_type : setup_rising;
+        rise_constraint ( scalar ) { values ( "4.0" ); }
+        fall_constraint ( scalar ) { values ( "4.0" ); }
+      }
+      timing () {
+        related_pin : "CK";
+        timing_type : hold_rising;
+        rise_constraint ( scalar ) { values ( "2.0" ); }
+        fall_constraint ( scalar ) { values ( "2.0" ); }
+      }
+    }
+    pin ( Q ) {
+      direction : "output"; function : "IQ";
+      timing () {
+        related_pin : "CK";
+        timing_sense : non_unate;
+        timing_type : rising_edge;
+        cell_rise ( scalar ) { values ( "5.0" ); }
+        cell_fall ( scalar ) { values ( "5.0" ); }
+        rise_transition ( scalar ) { values ( "1.0" ); }
+        fall_transition ( scalar ) { values ( "1.0" ); }
+      }
+    }
+  }
+  cell ( DLATN ) {
+    area : 1.0;
+    latch ( IQ, IQN ) { enable : "!GN"; data_in : "D"; }
+    pin ( GN ) { direction : "input"; capacitance : 1.0; clock : true; }
+    pin ( D ) { direction : "input"; capacitance : 1.0;
+      timing () {
+        related_pin : "GN";
+        timing_type : setup_rising;
+        rise_constraint ( scalar ) { values ( "0.0" ); }
+        fall_constraint ( scalar ) { values ( "0.0" ); }
+      }
+      timing () {
+        related_pin : "GN";
+        timing_type : hold_rising;
+        rise_constraint ( scalar ) { values ( "0.0" ); }
+        fall_constraint ( scalar ) { values ( "0.0" ); }
+      }
+    }
+    pin ( Q ) {
+      direction : "output"; function : "IQ";
+      timing () {
+        related_pin : "D";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise ( scalar ) { values ( "1.0" ); }
+        cell_fall ( scalar ) { values ( "1.0" ); }
+        rise_transition ( scalar ) { values ( "1.0" ); }
+        fall_transition ( scalar ) { values ( "1.0" ); }
+      }
+      timing () {
+        related_pin : "GN";
+        timing_sense : non_unate;
+        timing_type : falling_edge;
+        cell_rise ( scalar ) { values ( "1.0" ); }
+        cell_fall ( scalar ) { values ( "1.0" ); }
+        rise_transition ( scalar ) { values ( "1.0" ); }
+        fall_transition ( scalar ) { values ( "1.0" ); }
+      }
+    }
+  }
+  cell ( ICG ) {
+    area : 1.0;
+    clock_gating_integrated_cell : "latch_posedge";
+    statetable ( "CK EN", "IQ" ) { table : "L L : - : L, L H : - : H, H - : - : N"; }
+    pin ( CK ) { direction : "input"; capacitance : 1.0; clock : true; clock_gate_clock_pin : true; }
+    pin ( EN ) { direction : "input"; capacitance : 1.0; clock_gate_enable_pin : true;
+      timing () {
+        related_pin : "CK";
+        timing_type : setup_rising;
+        rise_constraint ( scalar ) { values ( "9.0" ); }
+        fall_constraint ( scalar ) { values ( "12.0" ); }
+      }
+      timing () {
+        related_pin : "CK";
+        timing_type : hold_rising;
+        rise_constraint ( scalar ) { values ( "17.0" ); }
+        fall_constraint ( scalar ) { values ( "14.0" ); }
+      }
+    }
+    pin ( IQ ) { direction : "internal"; internal_node : "IQ"; }
+    pin ( GCLK ) {
+      direction : "output"; state_function : "CK * IQ"; clock_gate_out_pin : true;
+      timing () {
+        related_pin : "CK";
+        timing_sense : positive_unate;
+        timing_type : combinational;
+        cell_rise ( scalar ) { values ( "2.0" ); }
+        cell_fall ( scalar ) { values ( "2.0" ); }
+        rise_transition ( scalar ) { values ( "1.0" ); }
+        fall_transition ( scalar ) { values ( "1.0" ); }
+      }
+    }
+  }
+}

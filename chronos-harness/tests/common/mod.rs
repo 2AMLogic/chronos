@@ -40,6 +40,7 @@ pub fn point(
 pub fn sample() -> TimingReport {
     let max = PathReport {
         analysis: Analysis::Max,
+        check: None,
         startpoint: "in1".to_string(),
         endpoint: "out1".to_string(),
         clock: "vclk".to_string(),
@@ -62,6 +63,7 @@ pub fn sample() -> TimingReport {
     };
     let min = PathReport {
         analysis: Analysis::Min,
+        check: None,
         slack_ps: 197.0,
         required_ps: -30.0,
         adjustments: vec![Adjustment {
