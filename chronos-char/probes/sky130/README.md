@@ -107,7 +107,8 @@ Not matched or not known to match:
 - **Input waveform.** `chronos-char` drives a linear rail-to-rail ramp,
   whose 20–80 % time is the stated slew. The published library declares a
   `normalized_driver_waveform`; the probe does not reproduce it.
-- **Time step.** At most the smaller of 1 ps and a hundredth of the ramp.
+- **Time step.** At most the smaller of 1 ps and a hundredth of the ramp,
+  except in the flip-flop's leakage decks (below).
 - **Constraint criterion.** A capture passes when `Q` ends within 5 % of the
   supply at its new rail and its clock-to-`Q` delay is at most 1.10 times
   the settled delay. Data and clock are linear ramps of the two table slews.
@@ -123,7 +124,12 @@ Not matched or not known to match:
 - **Leakage.** The current drawn from `VPWR` (the well included) at each
   input or resting state, times 1.8 V. Current supplied by the sources that
   drive the inputs is not counted. States are matched by their `when`
-  literals, with the stored bit `IQ` read as `Q`. The aggregate reported is
+  literals, with the stored bit `IQ` read as `Q`. A combinational state is
+  its operating point. A flip-flop state is reached by a transient and read
+  50 to 100 µs after its last edge, with a time step of up to 100 ns: read
+  2 ns after it, as `chronos-char` did before this probe, seven of the
+  eight states of `dfxtp_1` drew 4 to 14 nW, because a node left between
+  off transistors settles only as the inverse of the time. The aggregate reported is
   the unweighted mean over the states; `cell_leakage_power` in the generated
   libraries is the largest state instead.
 - **`gmin`.** ngspice's default of 1e-12 S passes picowatts at 1.8 V, more
