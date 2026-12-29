@@ -7749,7 +7749,6 @@ fn clock_edge_of(timing_type: TimingType) -> Transition {
     }
 }
 
-/// The required-time adjustment for a timed check.
 /// Refuses a derate factor that is not a positive number.
 fn positive_derate(what: String, value: f64) -> Result<(), StaError> {
     if finite(value, &what)? <= 0.0 {
@@ -7766,6 +7765,7 @@ fn object_analysis(object: &ObjectDerate, analysis: Analysis) -> &LocalDerate {
     }
 }
 
+/// The required-time adjustment for a timed check.
 fn check_adjustment(timing_type: TimingType, value: f64) -> Adjustment {
     match timing_type {
         TimingType::NonSeqSetupRising => Adjustment::NonSeqSetup(value),
