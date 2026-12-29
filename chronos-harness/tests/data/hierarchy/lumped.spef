@@ -1,0 +1,74 @@
+// Hierarchical names, no resistance. MIT licensed.
+*SPEF "IEEE 1481-1999"
+*DESIGN "top"
+*DATE "synthetic"
+*VENDOR "chronos"
+*PROGRAM "written by hand"
+*VERSION "1"
+*DESIGN_FLOW "PIN_CAP NONE"
+*DIVIDER /
+*DELIMITER :
+*BUS_DELIMITER [ ]
+*T_UNIT 1 PS
+*C_UNIT 1 FF
+*R_UNIT 1 KOHM
+*L_UNIT 1 HENRY
+
+*D_NET u_div/q 3
+*CONN
+*I u_div/r:Q O
+*I u_div/i:A I
+*I u_div/out:A I
+*CAP
+1 u_div/i:A 1.5
+2 u_div/out:A 1.5
+*RES
+1 u_div/r:Q u_div/i:A 0
+2 u_div/r:Q u_div/out:A 0
+*END
+
+*D_NET gck 6
+*CONN
+*I u_div/out:Z O
+*I u_g/r0:CK I
+*I u_g/r1:CK I
+*CAP
+1 u_g/r0:CK 3.0
+2 u_g/r1:CK 3.0
+*RES
+1 u_div/out:Z u_g/r0:CK 0
+2 u_div/out:Z u_g/r1:CK 0
+*END
+
+*D_NET s[0] 4
+*CONN
+*I u_a/u0:ZN O
+*I u_b/r0:D I
+*I u_g/r1:D I
+*CAP
+1 u_b/r0:D 2.0
+2 u_g/r1:D 2.0
+*RES
+1 u_a/u0:ZN u_b/r0:D 0
+2 u_a/u0:ZN u_g/r1:D 0
+*END
+
+*D_NET u_a/n[1] 5
+*CONN
+*I u_a/r1:Q O
+*I u_a/u1:A I
+*CAP
+1 u_a/u1:A 5.0
+*RES
+1 u_a/r1:Q u_a/u1:A 0
+*END
+
+*D_NET t[1] 2.5
+*CONN
+*I u_b/u1:Z O
+*I u_mix:B I
+*CAP
+1 u_mix:B 2.5
+*RES
+1 u_b/u1:Z u_mix:B 0
+*END

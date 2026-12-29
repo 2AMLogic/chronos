@@ -15,7 +15,7 @@ use std::process::ExitCode;
 
 use chronos::graph::{EdgeKind, TimingGraph, VertexId};
 use chronos::liberty::{parse as parse_library, Direction, Library, TimingSense};
-use chronos::netlist::{link, parse as parse_verilog, Design, Module, Netlist, Terminal};
+use chronos::netlist::{link_design, parse as parse_verilog, Design, Module, Netlist, Terminal};
 use chronos::sta::{
     analyze_and_build_graph, Adjustment, Analysis, AnalysisOptions, ClockLimits, LimitKind,
     LimitStatus, Path, PathPoint, StaError, TimingConstraints, TimingResult, Transition,
@@ -378,7 +378,8 @@ pub fn run_sta_json(stdin_text: &str) -> Result<String, String> {
 
     let design = parse_verilog(&req.verilog).map_err(|e| format!("[verilog] {e}"))?;
     let module = select_top_module(&design)?;
-    let netlist = link(module, &library).map_err(|e| format!("[link] {e}"))?;
+    let netlist =
+        link_design(&design, Some(module.name), &library).map_err(|e| format!("[link] {e}"))?;
 
     let sdc_parsed = sdc::parse(&req.sdc, &netlist, &library).map_err(|e| format!("[sdc] {e}"))?;
     let mut constraints =

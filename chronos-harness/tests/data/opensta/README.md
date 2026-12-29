@@ -426,6 +426,10 @@ the hold check on `ff2/D` states two different ends, and reading an SDF file
 the oracle takes the max end, from its own file as from ours, so the two
 reports it reads them into are compared with each other instead.
 
+`hierarchy.<case>.txt` is the report of a hierarchical design of
+`../hierarchy/`, taken with the same executable by the ignored test of
+`tests/hierarchy_sta.rs`, whose documentation gives the command.
+
 `generated_clocks/` holds a design of its own, `divider.v`, with its
 constraint files and, for each `<case>.sdc`, the report `<case>.txt` of the
 `sta` executable of the `openroad/orfs` image named above:

@@ -1,0 +1,257 @@
+CHRONOS_DESIGN	top
+CHRONOS_CLOCK	v	200.000000
+Clock                   Period          Waveform
+----------------------------------------------------
+v                     200.0000      0.0000  100.0000
+Startpoint: t (input port clocked by v)
+Endpoint: q[1] (output port clocked by v)
+Path Group: v
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock v (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                             10.0000   10.0000 ^ input external delay
+     2    4.0000   20.0000    0.0000   10.0000 ^ t (in)
+                                                 t (net)
+                   20.0000    0.0000   10.0000 ^ u_sub/u_leaf/u_buf/A (BUF)
+     1    0.0000   14.0000   20.0000   30.0000 ^ u_sub/u_leaf/u_buf/Z (BUF)
+                                                 q[1] (net)
+                   14.0000    0.0000   30.0000 ^ q[1] (out)
+                                       30.0000   data arrival time
+
+                    0.0000    0.0000    0.0000   clock v (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              0.0000    0.0000   clock reconvergence pessimism
+                             -5.0000   -5.0000   output external delay
+                                       -5.0000   data required time
+-------------------------------------------------------------------------------------
+                                       -5.0000   data required time
+                                      -30.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       35.0000   slack (MET)
+
+
+Startpoint: x[0] (input port clocked by v)
+Endpoint: q[0] (output port clocked by v)
+Path Group: v
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock v (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                             10.0000   10.0000 ^ input external delay
+     2    4.0000   20.0000    0.0000   10.0000 ^ x[0] (in)
+                                                 x[0] (net)
+                   20.0000    0.0000   10.0000 ^ u_sub/u_leaf/u_inv/A (INV)
+     1    0.0000   14.0000   21.0000   31.0000 v u_sub/u_leaf/u_inv/ZN (INV)
+                                                 q[0] (net)
+                   14.0000    0.0000   31.0000 v q[0] (out)
+                                       31.0000   data arrival time
+
+                    0.0000    0.0000    0.0000   clock v (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              0.0000    0.0000   clock reconvergence pessimism
+                             -5.0000   -5.0000   output external delay
+                                       -5.0000   data required time
+-------------------------------------------------------------------------------------
+                                       -5.0000   data required time
+                                      -31.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       36.0000   slack (MET)
+
+
+Startpoint: t (input port clocked by v)
+Endpoint: r (output port clocked by v)
+Path Group: v
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock v (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                             10.0000   10.0000 ^ input external delay
+     2    4.0000   20.0000    0.0000   10.0000 ^ t (in)
+                                                 t (net)
+                   20.0000    0.0000   10.0000 ^ u_sub/u_leaf/u_leaf/B (NAND2)
+     2    6.0000   17.0000   17.0000   27.0000 v u_sub/u_leaf/u_leaf/ZN (NAND2)
+                                                 n (net)
+                   17.0000    0.0000   27.0000 v last/A (BUF)
+     1    6.0000   16.4000   22.7000   49.7000 v last/Z (BUF)
+                                                 r (net)
+                   16.4000    0.0000   49.7000 v r (out)
+                                       49.7000   data arrival time
+
+                    0.0000    0.0000    0.0000   clock v (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              0.0000    0.0000   clock reconvergence pessimism
+                             -5.0000   -5.0000   output external delay
+                                       -5.0000   data required time
+-------------------------------------------------------------------------------------
+                                       -5.0000   data required time
+                                      -49.7000   data arrival time
+-------------------------------------------------------------------------------------
+                                       54.7000   slack (MET)
+
+
+Startpoint: x[1] (input port clocked by v)
+Endpoint: s (output port clocked by v)
+Path Group: v
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock v (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                             10.0000   10.0000 ^ input external delay
+     3    6.0000   20.0000    0.0000   10.0000 ^ x[1] (in)
+                                                 x[1] (net)
+                   20.0000    0.0000   10.0000 ^ u_two/u_leaf/u_buf/A (BUF)
+     1    6.0000   17.0000   23.6000   33.6000 ^ u_two/u_leaf/u_buf/Z (BUF)
+                                                 k[1] (net)
+                   17.0000    0.0000   33.6000 ^ u_k/B (NAND2)
+     1    6.0000   16.0000   16.2500   49.8500 v u_k/ZN (NAND2)
+                                                 s (net)
+                   16.0000    0.0000   49.8500 v s (out)
+                                       49.8500   data arrival time
+
+                    0.0000    0.0000    0.0000   clock v (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              0.0000    0.0000   clock reconvergence pessimism
+                             -5.0000   -5.0000   output external delay
+                                       -5.0000   data required time
+-------------------------------------------------------------------------------------
+                                       -5.0000   data required time
+                                      -49.8500   data arrival time
+-------------------------------------------------------------------------------------
+                                       54.8500   slack (MET)
+
+
+Startpoint: x[0] (input port clocked by v)
+Endpoint: s (output port clocked by v)
+Path Group: v
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock v (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                             10.0000   10.0000 v input external delay
+     2    4.0000   20.0000    0.0000   10.0000 v x[0] (in)
+                                                 x[0] (net)
+                   20.0000    0.0000   10.0000 v u_two/u_leaf/u_inv/A (INV)
+     1    2.0000   15.0000   29.6000   39.6000 ^ u_two/u_leaf/u_inv/ZN (INV)
+                                                 k[0] (net)
+                   15.0000    0.0000   39.6000 ^ u_k/A (NAND2)
+     1    6.0000   16.4000   15.7500   55.3500 v u_k/ZN (NAND2)
+                                                 s (net)
+                   16.4000    0.0000   55.3500 v s (out)
+                                       55.3500   data arrival time
+
+                    0.0000  200.0000  200.0000   clock v (rise edge)
+                              0.0000  200.0000   clock network delay (ideal)
+                              0.0000  200.0000   clock reconvergence pessimism
+                             -5.0000  195.0000   output external delay
+                                      195.0000   data required time
+-------------------------------------------------------------------------------------
+                                      195.0000   data required time
+                                      -55.3500   data arrival time
+-------------------------------------------------------------------------------------
+                                      139.6500   slack (MET)
+
+
+Startpoint: t (input port clocked by v)
+Endpoint: r (output port clocked by v)
+Path Group: v
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock v (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                             10.0000   10.0000 v input external delay
+     2    4.0000   20.0000    0.0000   10.0000 v t (in)
+                                                 t (net)
+                   20.0000    0.0000   10.0000 v u_sub/u_leaf/u_leaf/B (NAND2)
+     2    6.0000   17.0000   21.6000   31.6000 ^ u_sub/u_leaf/u_leaf/ZN (NAND2)
+                                                 n (net)
+                   17.0000    0.0000   31.6000 ^ last/A (BUF)
+     1    6.0000   16.4000   22.7000   54.3000 ^ last/Z (BUF)
+                                                 r (net)
+                   16.4000    0.0000   54.3000 ^ r (out)
+                                       54.3000   data arrival time
+
+                    0.0000  200.0000  200.0000   clock v (rise edge)
+                              0.0000  200.0000   clock network delay (ideal)
+                              0.0000  200.0000   clock reconvergence pessimism
+                             -5.0000  195.0000   output external delay
+                                      195.0000   data required time
+-------------------------------------------------------------------------------------
+                                      195.0000   data required time
+                                      -54.3000   data arrival time
+-------------------------------------------------------------------------------------
+                                      140.7000   slack (MET)
+
+
+Startpoint: x[0] (input port clocked by v)
+Endpoint: q[0] (output port clocked by v)
+Path Group: v
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock v (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                             10.0000   10.0000 v input external delay
+     2    4.0000   20.0000    0.0000   10.0000 v x[0] (in)
+                                                 x[0] (net)
+                   20.0000    0.0000   10.0000 v u_sub/u_leaf/u_inv/A (INV)
+     1    0.0000   14.0000   28.0000   38.0000 ^ u_sub/u_leaf/u_inv/ZN (INV)
+                                                 q[0] (net)
+                   14.0000    0.0000   38.0000 ^ q[0] (out)
+                                       38.0000   data arrival time
+
+                    0.0000  200.0000  200.0000   clock v (rise edge)
+                              0.0000  200.0000   clock network delay (ideal)
+                              0.0000  200.0000   clock reconvergence pessimism
+                             -5.0000  195.0000   output external delay
+                                      195.0000   data required time
+-------------------------------------------------------------------------------------
+                                      195.0000   data required time
+                                      -38.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                      157.0000   slack (MET)
+
+
+Startpoint: t (input port clocked by v)
+Endpoint: q[1] (output port clocked by v)
+Path Group: v
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock v (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                             10.0000   10.0000 ^ input external delay
+     2    4.0000   20.0000    0.0000   10.0000 ^ t (in)
+                                                 t (net)
+                   20.0000    0.0000   10.0000 ^ u_sub/u_leaf/u_buf/A (BUF)
+     1    0.0000   14.0000   20.0000   30.0000 ^ u_sub/u_leaf/u_buf/Z (BUF)
+                                                 q[1] (net)
+                   14.0000    0.0000   30.0000 ^ q[1] (out)
+                                       30.0000   data arrival time
+
+                    0.0000  200.0000  200.0000   clock v (rise edge)
+                              0.0000  200.0000   clock network delay (ideal)
+                              0.0000  200.0000   clock reconvergence pessimism
+                             -5.0000  195.0000   output external delay
+                                      195.0000   data required time
+-------------------------------------------------------------------------------------
+                                      195.0000   data required time
+                                      -30.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                      165.0000   slack (MET)
+
+
