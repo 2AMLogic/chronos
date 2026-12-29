@@ -46,12 +46,15 @@
 //! energy of the data through the open latch. That energy is the whole
 //! cell's with every output loaded: the runs of the data-to-output tables
 //! serve a latch with one output, and further runs one with several.
+//! The data, clear and preset pins take the groups a flip-flop gives them,
+//! for the edges that move neither the bit nor an output, and the enable pin
+//! takes such groups for its edges while a clear or preset is asserted.
 //! A simulator that measures no resting state gets the timing tables alone.
 
 use super::flop::{
-    assertion_tables, both_asserted, captured, captured_ok, delay_tables, hold_and_step, kept,
-    named_pin, recovery_removal_tables, resets, rest_condition, setup_hold_tables, state_outputs,
-    term, Bench, Data, Output, Pins, ResetPin, Resets, Trial,
+    assertion_tables, both_asserted, captured, captured_ok, delay_tables, hold_and_step,
+    input_powers, kept, named_pin, recovery_removal_tables, resets, rest_condition,
+    setup_hold_tables, state_outputs, term, Bench, Data, Output, Pins, ResetPin, Resets, Trial,
 };
 use super::write;
 use super::{
@@ -366,7 +369,7 @@ struct Edges {
 /// transition, over the sweep in `through`.
 fn power<'a>(
     job: &Job<'_>,
-    latch: &Latch<'a>,
+    latch: &'a Latch<'a>,
     model: &LibertyLatch,
     through: &Through<'_>,
 ) -> Result<(Option<Leakage>, Vec<Power<'a>>), Error> {
@@ -381,7 +384,7 @@ fn power<'a>(
     let closed = 1 - open;
     // The asynchronous pins in the order the cell declares them, as the
     // conditions name the inputs.
-    let mut pins: Vec<&ResetPin<'_>> = latch.resets.iter().collect();
+    let mut pins: Vec<&ResetPin<'a>> = latch.resets.iter().collect();
     pins.sort_by_key(|reset| {
         cell.pins
             .iter()
@@ -395,7 +398,7 @@ fn power<'a>(
     // The levels of the pins with each set of them asserted by name: one
     // pin alone, forcing its reset state, or both, forcing the state the
     // group states.
-    let asserted = |asserting: &[&str]| -> Vec<(&str, bool)> {
+    let asserted = |asserting: &[&str]| -> Vec<(&'a str, bool)> {
         pins.iter()
             .map(|reset| {
                 (
@@ -469,7 +472,7 @@ fn power<'a>(
             * volts,
         states: Vec::new(),
     };
-    for (rest, a) in states.iter().zip(amperes) {
+    for (rest, &a) in states.iter().zip(&amperes) {
         if rest.resets == inactive {
             current[usize::from(rest.clock_high)][usize::from(rest.data_high)]
                 [usize::from(rest.state_high)] = a;
@@ -685,5 +688,18 @@ fn power<'a>(
             fall: Some(fall),
         });
     }
+    // The edges that move neither the bit nor an output: the data against a
+    // closed latch or an asserted pin, the asynchronous pins, and the enable
+    // while a pin is asserted.
+    powers.extend(input_powers(
+        job,
+        latch.data,
+        &model.variable1,
+        &latch.outputs,
+        &pins,
+        &states,
+        &amperes,
+        Some(opening),
+    )?);
     Ok((Some(leakage), powers))
 }
