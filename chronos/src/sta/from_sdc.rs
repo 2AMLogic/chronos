@@ -5,7 +5,7 @@ use std::fmt;
 
 use crate::liberty::Direction;
 use crate::netlist::{NetId, Terminal};
-use crate::sdc::{self, Constraints, Delay, MinMax, PortConstraints, RiseFall};
+use crate::sdc::{self, Constraints, IoDelay, MinMax, PortConstraints, RiseFall};
 
 mod generated;
 
@@ -17,7 +17,7 @@ use super::{
 /// Why an SDC constraint cannot be expressed in the analysis model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SdcConversionError {
-    /// A timed port needs a value for both analyses.
+    /// A required input delay or input transition is missing.
     MissingBound {
         port: String,
         quantity: &'static str,
@@ -32,12 +32,6 @@ pub enum SdcConversionError {
     MissingClock { port: String, command: &'static str },
     /// A delay refers to a clock absent from the model.
     UnknownClock { port: String, clock: String },
-    /// An output constraint holds one clock for both analyses.
-    DifferentOutputClocks {
-        port: String,
-        min: String,
-        max: String,
-    },
     /// Only an output-delay constraint can carry an external pin load.
     PinLoadWithoutOutputDelay { net: String },
     /// Clock names must be distinct in the analysis clock map.
@@ -84,10 +78,6 @@ impl fmt::Display for SdcConversionError {
             Self::UnknownClock { port, clock } => {
                 write!(f, "delay on {port:?} names undefined clock {clock:?}")
             }
-            Self::DifferentOutputClocks { port, min, max } => write!(
-                f,
-                "output {port:?} uses clock {min:?} for -min and {max:?} for -max"
-            ),
             Self::PinLoadWithoutOutputDelay { net } => write!(
                 f,
                 "set_load -pin_load on {net:?} requires an output delay on that port"
@@ -148,16 +138,14 @@ impl std::error::Error for SdcConversionError {}
 ///
 /// # Errors
 ///
-/// Returns a [`SdcConversionError`] for partial bounds, unequal min/max
+/// Returns a [`SdcConversionError`] for missing transitions, unequal min/max
 /// slew on one edge and pin loads outside a timed output. A driving cell on
 /// one analysis alone is no error: the other analysis keeps the transition
 /// of `set_input_transition`. Timing exceptions
 /// are carried over in command order for the analysis to apply, and so is
 /// what `set_timing_derate` states, as the factors themselves.
-/// I/O delays count from the rising edge of their clock, wherever the
-/// waveform puts it. Outputs need one clock for both bounds. Each input
-/// delay keeps its own reference clock, whatever its period: the analysis
-/// pairs the edges of two clocks over their common period.
+/// Each I/O delay keeps its clock edge and the bounds stated on each data
+/// transition. The analysis pairs launch and capture over their common period.
 impl TryFrom<&Constraints<'_>> for TimingConstraints {
     type Error = SdcConversionError;
 
@@ -215,8 +203,11 @@ impl TryFrom<&Constraints<'_>> for TimingConstraints {
                 timing.wire_caps.insert(bit.name.clone(), wire);
             }
             match sdc.port(id).map(|p| &p.output_delay) {
-                Some(delay) if delay.min.is_some() || delay.max.is_some() => {
-                    let output = output(sdc, &bit.name, delay, loads.pin.unwrap_or(0.0))?;
+                Some(delay) if !delay.is_empty() => {
+                    let output = OutputConstraint {
+                        delays: io_delays(sdc, &bit.name, "set_output_delay", delay)?,
+                        pin_load: loads.pin.unwrap_or(0.0),
+                    };
                     timing.outputs.insert(bit.name.clone(), output);
                 }
                 _ if loads.pin.is_some() => {
@@ -324,64 +315,35 @@ fn uncertainty(uncertainty: MinMax<f64>) -> Uncertainty {
     }
 }
 
-fn output(
+fn io_delays(
     sdc: &Constraints<'_>,
-    name: &str,
-    delay: &MinMax<Delay>,
-    pin_load: f64,
-) -> Result<OutputConstraint, SdcConversionError> {
-    let (min, max) = bounds(delay, name, "set_output_delay")?;
-    let early = delay_clock(sdc, min, name, "set_output_delay")?;
-    let late = delay_clock(sdc, max, name, "set_output_delay")?;
-    if early.name != late.name {
-        return Err(SdcConversionError::DifferentOutputClocks {
-            port: name.to_owned(),
-            min: early.name.clone(),
-            max: late.name.clone(),
-        });
-    }
-    Ok(OutputConstraint {
-        clock: early.name.clone(),
-        delay_min: min.value,
-        delay_max: max.value,
-        pin_load,
-    })
-}
-
-fn bounds<'a, T>(
-    values: &'a MinMax<T>,
-    port: &str,
-    quantity: &'static str,
-) -> Result<(&'a T, &'a T), SdcConversionError> {
-    let missing = |bound| SdcConversionError::MissingBound {
-        port: port.to_owned(),
-        quantity,
-        bound,
-    };
-    Ok((
-        values.min.as_ref().ok_or_else(|| missing(Analysis::Min))?,
-        values.max.as_ref().ok_or_else(|| missing(Analysis::Max))?,
-    ))
-}
-
-fn delay_clock<'a>(
-    sdc: &'a Constraints<'_>,
-    delay: &Delay,
     port: &str,
     command: &'static str,
-) -> Result<&'a sdc::Clock, SdcConversionError> {
-    let name = delay
-        .clock
-        .as_deref()
-        .ok_or_else(|| SdcConversionError::MissingClock {
-            port: port.to_owned(),
-            command,
-        })?;
-    sdc.clock(name)
-        .ok_or_else(|| SdcConversionError::UnknownClock {
-            port: port.to_owned(),
-            clock: name.to_owned(),
+    delays: &[IoDelay<Option<String>>],
+) -> Result<Vec<IoDelay>, SdcConversionError> {
+    delays
+        .iter()
+        .map(|delay| {
+            let name = delay
+                .clock
+                .as_ref()
+                .ok_or_else(|| SdcConversionError::MissingClock {
+                    port: port.to_owned(),
+                    command,
+                })?;
+            if sdc.clock(name).is_none() {
+                return Err(SdcConversionError::UnknownClock {
+                    port: port.to_owned(),
+                    clock: name.clone(),
+                });
+            }
+            Ok(IoDelay {
+                clock: name.clone(),
+                clock_edge: delay.clock_edge,
+                values: delay.values,
+            })
         })
+        .collect()
 }
 
 fn input(
@@ -392,7 +354,7 @@ fn input(
     has_bounds: bool,
 ) -> Result<Option<InputConstraint>, SdcConversionError> {
     let delays = &port.input_delay;
-    let no_delay = delays.min.is_none() && delays.max.is_none();
+    let no_delay = delays.is_empty();
     if !clock_source
         && no_delay
         && port.input_transition == Default::default()
@@ -400,25 +362,18 @@ fn input(
     {
         return Ok(None);
     }
-    let (arrival_min, arrival_max, reference) = if no_delay && clock_source {
-        (0.0, 0.0, InputReference::Unclocked)
-    } else if no_delay && has_bounds {
-        (0.0, 0.0, InputReference::PathDelayOnly)
+    let reference = if !no_delay {
+        InputReference::Clocked(io_delays(sdc, name, "set_input_delay", delays)?)
+    } else if clock_source {
+        InputReference::Unclocked { min: 0.0, max: 0.0 }
+    } else if has_bounds {
+        InputReference::PathDelayOnly
     } else {
-        let (min, max) = bounds(delays, name, "set_input_delay")?;
-        let launch_clock = |delay| -> Result<String, SdcConversionError> {
-            Ok(delay_clock(sdc, delay, name, "set_input_delay")?
-                .name
-                .clone())
-        };
-        (
-            min.value,
-            max.value,
-            InputReference::Clocks {
-                min: launch_clock(min)?,
-                max: launch_clock(max)?,
-            },
-        )
+        return Err(SdcConversionError::MissingBound {
+            port: name.to_owned(),
+            quantity: "set_input_delay",
+            bound: Analysis::Min,
+        });
     };
     // The transition of one edge for the analyses no driving cell drives.
     // Under an analysis one drives, the analysis reads the cell's own
@@ -467,8 +422,6 @@ fn input(
         }
     };
     Ok(Some(InputConstraint {
-        arrival_min,
-        arrival_max,
         transition_rise: slew(
             &port.input_transition.rise,
             sdc::Edge::Rise,

@@ -4,7 +4,7 @@
 //! only the other input to the gate matches the timing exception.
 
 use super::{
-    carries, clock_to_output, exceptions, Analyzer, Edge, End, Endpoint, Exception, InputReference,
+    carries, clock_to_output, exceptions, Analysis, Analyzer, Edge, End, Endpoint, Exception,
     StartSource, Transition, VertexId, EDGES_BY_INDEX,
 };
 use crate::graph::EdgeKind;
@@ -110,10 +110,12 @@ impl Analyzer<'_, '_> {
         // clock-to-Q edge takes a waveform as input and produces data.
         let mut uses = vec![[ClockUses::default(); 2]; self.starts.len()];
         for &v in &self.graph.order {
-            let start = self.starts[v.0];
+            let starts = &self.starts[v.0];
             // A generated clock's pin takes nothing from what drives it.
             let generated = self.generated_at(v).is_some();
-            let clock_port = start.is_some_and(|s| matches!(s.source, StartSource::Clock(_)));
+            let clock_port = starts
+                .first()
+                .is_some_and(|s| matches!(s.source, StartSource::Clock(..)));
             let physical_root = !clock_port && self.delay_root(&self.graph.vertices[v.0]);
             for to in EDGES_BY_INDEX {
                 let mut at = ClockUses {
@@ -121,15 +123,21 @@ impl Analyzer<'_, '_> {
                     physical: physical_root,
                     ..ClockUses::default()
                 };
-                if let Some(start) = start {
+                for start in starts {
                     match start.source {
-                        StartSource::Clock(launch) => {
+                        StartSource::Clock(launch, _) => {
                             at.waveform = self.launches[launch].clock.edge(to).is_some();
                             at.clock_data = at.waveform;
                         }
-                        StartSource::Input(reference) => {
-                            at.data = *reference != InputReference::PathDelayOnly
+                        StartSource::Delay(delay, _) => {
+                            at.data |= [Analysis::Min, Analysis::Max].iter().any(|&a| {
+                                delay
+                                    .value(super::sdc_edge(to), super::sdc_bound(a))
+                                    .is_some()
+                            });
                         }
+                        StartSource::Unclocked(_) => at.data = true,
+                        StartSource::PathDelayOnly => {}
                     }
                 }
                 // A disabled output passes a transition to its load without
@@ -178,10 +186,10 @@ impl Analyzer<'_, '_> {
             for to in EDGES_BY_INDEX {
                 let at = &mut uses[v.0][to.index()];
                 match endpoint.kind {
-                    End::Output(None) if at.clock_data && !at.data => {
+                    End::Output([]) if at.clock_data && !at.data => {
                         clock_only_outputs.push((v, to))
                     }
-                    End::Output(None) => {}
+                    End::Output([]) => {}
                     _ => at.data = true,
                 }
             }

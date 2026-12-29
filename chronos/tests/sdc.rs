@@ -84,6 +84,27 @@ fn at(value: f64, clock: Option<&str>) -> Delay {
     }
 }
 
+/// An unqualified port constraint has at most one rising-clock reference
+/// and identical bounds on both data transitions.
+fn single(delays: &[chronos::sdc::IoDelay<Option<String>>]) -> MinMax<Delay> {
+    if delays.is_empty() {
+        return MinMax::default();
+    }
+    let [delay] = delays else {
+        panic!("multiple delays: {delays:?}")
+    };
+    assert_eq!(delay.clock_edge, Edge::Rise);
+    assert_eq!(delay.values.rise, delay.values.fall);
+    let at_clock = |value| Delay {
+        value,
+        clock: delay.clock.clone(),
+    };
+    MinMax {
+        min: delay.values.rise.min.map(at_clock),
+        max: delay.values.rise.max.map(at_clock),
+    }
+}
+
 /// A constraint that holds `value` on both bounds.
 fn both<T: Clone>(value: T) -> MinMax<T> {
     MinMax {
@@ -242,37 +263,41 @@ fn fixture_inputs_and_outputs_have_their_delays_and_transitions() -> R<()> {
     let sdc = parse_sdc(&fixture("inv_chain", "sdc")?, &netlist, &library)?;
     // One command with neither `-min` nor `-max` fills both bounds.
     let in1 = sdc.port(net_id(&netlist, "in1")).ok_or("in1")?;
-    assert_eq!(in1.input_delay, both(at(50.0, Some("vclk"))));
+    assert_eq!(single(&in1.input_delay), both(at(50.0, Some("vclk"))));
     assert_eq!(in1.input_transition, transition(20.0));
-    assert_eq!(in1.output_delay, none.0);
+    assert_eq!(single(&in1.output_delay), none.0);
     // The `-min` command of the file leaves the late bound to the `-max` one.
     let out1 = sdc.port(net_id(&netlist, "out1")).ok_or("out1")?;
-    assert_eq!(out1.output_delay.min, Some(at(30.0, Some("vclk"))));
-    assert_eq!(out1.output_delay.max, Some(at(50.0, Some("vclk"))));
-    assert_eq!((out1.input_delay.clone(), out1.input_transition), none);
+    assert_eq!(single(&out1.output_delay).min, Some(at(30.0, Some("vclk"))));
+    assert_eq!(single(&out1.output_delay).max, Some(at(50.0, Some("vclk"))));
+    assert_eq!((single(&out1.input_delay), out1.input_transition), none);
 
     let netlist = chain("comb_mux_adder", &library)?;
     let sdc = parse_sdc(&fixture("comb_mux_adder", "sdc")?, &netlist, &library)?;
     for (port, arrival) in [("a", 20.0), ("b", 30.0), ("sel", 40.0), ("ci", 10.0)] {
         let found = sdc.port(net_id(&netlist, port)).ok_or(port)?;
-        assert_eq!(found.input_delay, both(at(arrival, Some("vclk"))), "{port}");
+        assert_eq!(
+            single(&found.input_delay),
+            both(at(arrival, Some("vclk"))),
+            "{port}"
+        );
         assert_eq!(found.input_transition, transition(20.0), "{port}");
-        assert_eq!(found.output_delay, none.0, "{port}");
+        assert_eq!(single(&found.output_delay), none.0, "{port}");
     }
     for port in ["sum", "cout"] {
         let found = sdc.port(net_id(&netlist, port)).ok_or(port)?;
         assert_eq!(
-            found.output_delay.min,
+            single(&found.output_delay).min,
             Some(at(20.0, Some("vclk"))),
             "{port}"
         );
         assert_eq!(
-            found.output_delay.max,
+            single(&found.output_delay).max,
             Some(at(60.0, Some("vclk"))),
             "{port}"
         );
         assert_eq!(
-            (found.input_delay.clone(), found.input_transition),
+            (single(&found.input_delay), found.input_transition),
             none,
             "{port}"
         );
@@ -283,12 +308,12 @@ fn fixture_inputs_and_outputs_have_their_delays_and_transitions() -> R<()> {
     for (port, arrival) in [("clk", None), ("din", Some(50.0))] {
         let found = sdc.port(net_id(&netlist, port)).ok_or(port)?;
         let expected = arrival.map_or_else(MinMax::default, |value| both(at(value, Some("clk"))));
-        assert_eq!(found.input_delay, expected, "{port}");
+        assert_eq!(single(&found.input_delay), expected, "{port}");
         assert_eq!(found.input_transition, transition(20.0), "{port}");
     }
     let dout = sdc.port(net_id(&netlist, "dout")).ok_or("dout")?;
-    assert_eq!(dout.output_delay.min, Some(at(20.0, Some("clk"))));
-    assert_eq!(dout.output_delay.max, Some(at(10.0, Some("clk"))));
+    assert_eq!(single(&dout.output_delay).min, Some(at(20.0, Some("clk"))));
+    assert_eq!(single(&dout.output_delay).max, Some(at(10.0, Some("clk"))));
     assert_eq!(dout.input_transition, RiseFall::default());
 
     // A net bit that is not a port has no port constraints.
@@ -422,13 +447,16 @@ fn the_units_of_the_library_scale_every_number_once() -> R<()> {
         let clock = sdc.clock("clk").ok_or("clk")?;
         assert_eq!((clock.period, clock.waveform), (100.0, [0.0, 25.0]));
         let input = sdc.port(a).ok_or("a")?;
-        assert_eq!(input.input_delay, both(at(50.0, Some("clk"))));
+        assert_eq!(single(&input.input_delay), both(at(50.0, Some("clk"))));
         assert_eq!(input.input_transition.fall.min, Some(12.5));
         assert_eq!(input.input_transition.fall.max, None);
         assert_eq!(input.input_transition.rise, MinMax::default());
         let output = sdc.port(b).ok_or("b")?;
-        assert_eq!(output.output_delay.min, Some(at(-10.0, Some("clk"))));
-        assert_eq!(output.output_delay.max, None);
+        assert_eq!(
+            single(&output.output_delay).min,
+            Some(at(-10.0, Some("clk")))
+        );
+        assert_eq!(single(&output.output_delay).max, None);
         assert_eq!(
             sdc.loads(n),
             Some(Loads {
@@ -522,20 +550,20 @@ fn a_bound_or_edge_a_command_names_is_set_on_its_own() -> R<()> {
 
     // A later command for one bound keeps what an earlier one set on the other.
     let src = format!(
-        "{prefix}set_input_delay -max 1 -clock clk [get_ports in1]\nset_input_delay -min -2 [get_ports in1]\n"
+        "{prefix}set_input_delay -max 1 -clock clk [get_ports in1]\nset_input_delay -min -2 -clock clk [get_ports in1]\n"
     );
     let sdc = parse_sdc(&src, &netlist, &library)?;
     let found = sdc.port(in1).ok_or("in1")?;
-    assert_eq!(found.input_delay.min, Some(at(-2.0, None)));
-    assert_eq!(found.input_delay.max, Some(at(1.0, Some("clk"))));
-    assert_eq!(found.output_delay, MinMax::default());
+    assert_eq!(single(&found.input_delay).min, Some(at(-2.0, Some("clk"))));
+    assert_eq!(single(&found.input_delay).max, Some(at(1.0, Some("clk"))));
+    assert_eq!(single(&found.output_delay), MinMax::default());
 
     // A delay of zero is a set bound, not an unset one.
     let src = format!("{prefix}set_output_delay -max 0 -clock clk [get_ports out1]\n");
     let sdc = parse_sdc(&src, &netlist, &library)?;
     let found = sdc.port(out1).ok_or("out1")?;
-    assert_eq!(found.output_delay.max, Some(at(0.0, Some("clk"))));
-    assert_eq!(found.output_delay.min, None);
+    assert_eq!(single(&found.output_delay).max, Some(at(0.0, Some("clk"))));
+    assert_eq!(single(&found.output_delay).min, None);
 
     // An edge of the transition is set apart from the other edge and bound.
     let src = format!(
@@ -563,7 +591,7 @@ fn a_bound_or_edge_a_command_names_is_set_on_its_own() -> R<()> {
     let sdc = parse_sdc(&src, &netlist, &library)?;
     let found = sdc.port(in1).ok_or("in1")?;
     assert_eq!(found.input_transition, transition(6.0));
-    assert_eq!(found.input_delay, both(at(7.0, None)));
+    assert_eq!(single(&found.input_delay), both(at(7.0, None)));
     Ok(())
 }
 
@@ -644,7 +672,7 @@ set_input_delay {2.5} -clock {vclk} [ get_ports in1 ]
     };
     assert_eq!(sdc.loads(net_id(&netlist, "out1")), Some(out1));
     let in1 = sdc.port(net_id(&netlist, "in1")).ok_or("in1")?;
-    assert_eq!(in1.input_delay, both(at(2.5, Some("vclk"))));
+    assert_eq!(single(&in1.input_delay), both(at(2.5, Some("vclk"))));
 
     // A `#` inside a command is a word, as in Tcl, not a comment.
     let src = "set_load 4 # not a comment\n";
@@ -817,8 +845,8 @@ fn constraints_can_be_built_in_rust_without_a_file() -> R<()> {
         ([in1].as_slice(), true)
     );
     let found = sdc.port(in1).ok_or("in1")?;
-    assert_eq!(found.input_delay.min, Some(at(-1.5, Some("in1"))));
-    assert_eq!(found.input_delay.max, None);
+    assert_eq!(single(&found.input_delay).min, Some(at(-1.5, Some("in1"))));
+    assert_eq!(single(&found.input_delay).max, None);
     assert_eq!(found.input_transition.rise, both(20.0));
     assert_eq!(found.input_transition.fall, MinMax::default());
     assert_eq!(
@@ -1369,9 +1397,9 @@ fn unknown_commands_and_flags_are_errors_at_their_names() -> R<()> {
             "-clock",
         ),
         (
-            "set_input_delay -rise 5 [get_ports in1]",
-            flag("set_input_delay", "-rise"),
-            "-rise",
+            "set_input_delay -rising 5 [get_ports in1]",
+            flag("set_input_delay", "-rising"),
+            "-rising",
         ),
         (
             "set_output_delay -pin_load 5 [get_ports out1]",
@@ -4606,9 +4634,9 @@ fn add_delay_widens_the_bounds_of_one_clock() -> R<()> {
             let sdc = parse_sdc(&src, &netlist, &library)?;
             let port = sdc.port(net_id(&netlist, port)).ok_or("no port")?;
             Ok(if command == "set_input_delay" {
-                port.input_delay.clone()
+                single(&port.input_delay)
             } else {
-                port.output_delay.clone()
+                single(&port.output_delay)
             })
         };
         let expected = |min: f64, max: f64| MinMax {
@@ -4633,24 +4661,12 @@ fn add_delay_widens_the_bounds_of_one_clock() -> R<()> {
         }
         assert_eq!(read(&["7 -clock clk -add_delay"])?, expected(7.0, 7.0));
 
-        // Another clock on an occupied bound cannot be kept, so is refused,
-        // and at the flag.
-        for added in ["7 -max -clock v", "7 -clock v", "7 -max"] {
-            let src = format!(
-                "{clocks}{command} 50 -max -clock clk [get_ports {port}]\n\
-                 {command} {added} -add_delay [get_ports {port}]\n"
-            );
-            let error = refused(&src, &netlist, &library)?;
-            assert_eq!(
-                error.kind,
-                SdcErrorKind::RetainedDelay {
-                    port: port.to_owned(),
-                    clock: Some("clk".to_owned()),
-                },
-                "{src}"
-            );
-            assert_eq!(text_at(&src, error.span)?, "-add_delay", "{src}");
-        }
+        let src =
+            format!("{clocks}{command} 1 -clock clk -clock_fall -clock_fall [get_ports {port}]");
+        let error = refused(&src, &netlist, &library)?;
+        assert!(matches!(error.kind, SdcErrorKind::DuplicateFlag { .. }));
+        assert_eq!(text_at(&src, error.span)?, "-clock_fall");
+        assert_eq!(error.span.start.offset, src.rfind("-clock_fall").unwrap());
     }
     Ok(())
 }

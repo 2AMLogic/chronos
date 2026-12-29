@@ -129,19 +129,15 @@ const CHAIN: &str = "module top (a, b);\n  input a;\n  output b;\n  wire n;\n  I
 /// 5 ps of external delay and drives 3 fF.
 fn combinational(inputs: &[&str], outputs: &[&str]) -> TimingConstraints {
     let input = InputConstraint {
-        arrival_min: 10.0,
-        arrival_max: 10.0,
         transition_rise: 10.0,
         transition_fall: 10.0,
         driving_cell: Default::default(),
-        reference: InputReference::Unclocked,
+        reference: InputReference::Unclocked {
+            min: 10.0,
+            max: 10.0,
+        },
     };
-    let output = OutputConstraint {
-        clock: "vclk".to_owned(),
-        delay_min: 5.0,
-        delay_max: 5.0,
-        pin_load: 3.0,
-    };
+    let output = OutputConstraint::new("vclk", 5.0, 5.0, 3.0);
     TimingConstraints {
         clocks: [(
             "vclk".to_owned(),
@@ -318,12 +314,13 @@ const CLOCK_NET: &str = "*D_NET ck 3\n*CONN\n*I ckbuf:Z O\n*I ff1:CK I\n*I ff2:C
 /// external delay and 3 fF.
 fn sequential(propagation: ClockPropagation) -> TimingConstraints {
     let edge = |arrival| InputConstraint {
-        arrival_min: arrival,
-        arrival_max: arrival,
         transition_rise: 20.0,
         transition_fall: 20.0,
         driving_cell: Default::default(),
-        reference: InputReference::Unclocked,
+        reference: InputReference::Unclocked {
+            min: arrival,
+            max: arrival,
+        },
     };
     TimingConstraints {
         clocks: [(
@@ -355,12 +352,7 @@ fn sequential(propagation: ClockPropagation) -> TimingConstraints {
         .into(),
         outputs: [(
             "dout".to_owned(),
-            OutputConstraint {
-                clock: "clk".to_owned(),
-                delay_min: 5.0,
-                delay_max: 5.0,
-                pin_load: 3.0,
-            },
+            OutputConstraint::new("clk", 5.0, 5.0, 3.0),
         )]
         .into(),
         wire_caps: BTreeMap::new(),
@@ -2318,8 +2310,10 @@ fn clock_to_q_annotation_selects_the_clock_by_arrival_at_q() {
             },
         );
         let input = constraints.inputs.get_mut(name).unwrap();
-        input.arrival_min = arrival;
-        input.arrival_max = arrival;
+        input.reference = InputReference::Unclocked {
+            min: arrival,
+            max: arrival,
+        };
         input.transition_rise = slew;
     }
     let spef =

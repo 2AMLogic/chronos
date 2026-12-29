@@ -84,12 +84,13 @@ fn fixture<'lib>(library: &'lib Library, name: &str) -> (Netlist<'lib>, TimingCo
 
 fn input(arrival: f64, transition: f64) -> InputConstraint {
     InputConstraint {
-        arrival_min: arrival,
-        arrival_max: arrival,
         transition_rise: transition,
         transition_fall: transition,
         driving_cell: Default::default(),
-        reference: InputReference::Unclocked,
+        reference: InputReference::Unclocked {
+            min: arrival,
+            max: arrival,
+        },
     }
 }
 
@@ -126,12 +127,7 @@ fn combinational(inputs: &[&str], outputs: &[&str]) -> TimingConstraints {
             .map(|&name| {
                 (
                     name.to_owned(),
-                    OutputConstraint {
-                        clock: "vclk".to_owned(),
-                        delay_min: 5.0,
-                        delay_max: 5.0,
-                        pin_load: 3.0,
-                    },
+                    OutputConstraint::new("vclk", 5.0, 5.0, 3.0),
                 )
             })
             .collect(),
@@ -946,12 +942,7 @@ fn ideal_clock() -> TimingConstraints {
         .into(),
         outputs: [(
             "dout".to_owned(),
-            OutputConstraint {
-                clock: "clk".to_owned(),
-                delay_min: 1.0,
-                delay_max: 5.0,
-                pin_load: 3.0,
-            },
+            OutputConstraint::new("clk", 1.0, 5.0, 3.0),
         )]
         .into(),
         wire_caps: BTreeMap::new(),

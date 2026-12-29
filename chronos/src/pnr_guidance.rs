@@ -137,13 +137,11 @@ use crate::sta::{supports_coordinates, Analysis, TimingConstraints, TimingResult
 ///         propagation: ClockPropagation::Ideal, sources: Vec::new(), ..Default::default()
 ///     })].into(),
 ///     inputs: [("a".to_owned(), InputConstraint {
-///         arrival_min: 10.0, arrival_max: 10.0, transition_rise: 10.0, transition_fall: 10.0,
+///         transition_rise: 10.0, transition_fall: 10.0,
 ///         driving_cell: Default::default(),
-///         reference: InputReference::clock("vclk"),
+///         reference: InputReference::clock("vclk", 10.0, 10.0),
 ///     })].into(),
-///     outputs: [("b".to_owned(), OutputConstraint {
-///         clock: "vclk".to_owned(), delay_min: 1.0, delay_max: 5.0, pin_load: 12.0,
-///     })].into(),
+///     outputs: [("b".to_owned(), OutputConstraint::new("vclk", 1.0, 5.0, 12.0))].into(),
 ///     clock_groups: Vec::new(),
 ///     interclock_uncertainty: Default::default(),
 ///     wire_caps: Default::default(), exceptions: Vec::new(), disabled: Vec::new(),

@@ -1,0 +1,98 @@
+CHRONOS_DESIGN	io_delays
+Clock                   Period          Waveform
+----------------------------------------------------
+A                       100.00        8.00     41.00
+B                       100.00       14.00     71.00
+Startpoint: in1 (input port clocked by B)
+Endpoint: out1 (output port clocked by A)
+Path Group: A
+Path Type: min
+      Delay        Time   Description
+-----------------------------------------------------------------
+  71.000000   71.000000   clock B (fall edge)
+   4.000000   75.000000   clock network delay (propagated)
+ -23.000000   52.000000 ^ input external delay
+   0.000000   52.000000 ^ in1 (in)
+  20.000002   72.000000 ^ u_data/Z (BUF)
+   0.000000   72.000000 ^ out1 (out)
+              72.000000   data arrival time
+  41.000000   41.000000   clock A (fall edge)
+   5.000000   46.000000   clock network delay (propagated)
+   0.000000   46.000000   clock reconvergence pessimism
+ -18.000000   27.999998   output external delay
+              27.999998   data required time
+-----------------------------------------------------------------
+              27.999998   data required time
+             -72.000000   data arrival time
+-----------------------------------------------------------------
+              44.000004   slack (MET)
+Startpoint: in1 (input port clocked by B)
+Endpoint: out1 (output port clocked by B)
+Path Group: B
+Path Type: min
+      Delay        Time   Description
+-----------------------------------------------------------------
+  71.000000   71.000000   clock B (fall edge)
+   4.000000   75.000000   clock network delay (propagated)
+ -23.000000   52.000000 ^ input external delay
+   0.000000   52.000000 ^ in1 (in)
+  20.000002   72.000000 ^ u_data/Z (BUF)
+   0.000000   72.000000 ^ out1 (out)
+              72.000000   data arrival time
+  14.000000   14.000000   clock B (rise edge)
+   1.000000   15.000000   clock network delay (propagated)
+   0.000000   15.000000   clock reconvergence pessimism
+  17.000000   32.000000   output external delay
+              32.000000   data required time
+-----------------------------------------------------------------
+              32.000000   data required time
+             -72.000000   data arrival time
+-----------------------------------------------------------------
+              40.000004   slack (MET)
+Startpoint: in1 (input port clocked by B)
+Endpoint: out1 (output port clocked by A)
+Path Group: A
+Path Type: max
+      Delay        Time   Description
+-----------------------------------------------------------------
+  71.000000   71.000000   clock B (fall edge)
+   4.000000   75.000000   clock network delay (propagated)
+  31.000002  106.000000 v input external delay
+   0.000000  106.000000 v in1 (in)
+  20.000002  126.000000 v u_data/Z (BUF)
+   0.000000  126.000000 v out1 (out)
+             126.000000   data arrival time
+ 141.000000  141.000000   clock A (fall edge)
+   5.000000  146.000000   clock network delay (propagated)
+-180.000000  -33.999996   inter-clock uncertainty
+   0.000000  -33.999996   clock reconvergence pessimism
+  -3.000000  -36.999996   output external delay
+             -36.999996   data required time
+-----------------------------------------------------------------
+             -36.999996   data required time
+            -126.000000   data arrival time
+-----------------------------------------------------------------
+            -163.000000   slack (VIOLATED)
+Startpoint: in1 (input port clocked by A)
+Endpoint: out1 (output port clocked by B)
+Path Group: B
+Path Type: max
+      Delay        Time   Description
+-----------------------------------------------------------------
+   8.000000    8.000000   clock A (rise edge)
+   2.000000   10.000000   clock network delay (propagated)
+  19.000000   29.000000 v input external delay
+   0.000000   29.000000 v in1 (in)
+  19.999998   49.000000 v u_data/Z (BUF)
+   0.000000   49.000000 v out1 (out)
+              49.000000   data arrival time
+  14.000000   14.000000   clock B (rise edge)
+   1.000000   15.000000   clock network delay (propagated)
+   0.000000   15.000000   clock reconvergence pessimism
+ -35.000000  -20.000000   output external delay
+             -20.000000   data required time
+-----------------------------------------------------------------
+             -20.000000   data required time
+             -49.000000   data arrival time
+-----------------------------------------------------------------
+             -69.000000   slack (VIOLATED)

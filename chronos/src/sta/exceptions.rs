@@ -213,36 +213,19 @@ pub(super) struct Exceptions {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Origin<'a> {
     pin: Terminal,
-    clock: Option<&'a str>,
     edge: Transition,
-    launch: Transition,
+    clock: Option<(&'a str, Transition)>,
 }
 
 impl<'a> Origin<'a> {
-    /// The start of a path an input port launches: at the port, launched by
-    /// the rising edge of its clock.
-    pub(super) fn input(pin: Terminal, clock: Option<&'a str>, edge: Transition) -> Self {
-        Self {
-            pin,
-            clock,
-            edge,
-            launch: Transition::Rise,
-        }
-    }
-
-    /// The pin selector sees the register's clock pin edge. The clock
-    /// selector sees the source edge, whose polarity can differ.
-    pub(super) fn register(
+    /// Pin selectors match the edge at the port or register clock pin.
+    /// Clock selectors match the reference clock and its source edge.
+    pub(super) fn new(
         pin: Terminal,
         edge: Transition,
         clock: Option<(&'a str, Transition)>,
     ) -> Self {
-        Self {
-            pin,
-            clock: clock.map(|(name, _)| name),
-            edge,
-            launch: clock.map_or(edge, |(_, source_edge)| source_edge),
-        }
+        Self { pin, edge, clock }
     }
 }
 
@@ -464,13 +447,7 @@ impl Exceptions {
             .iter()
             .filter(|entry| {
                 entry.path.from.as_ref().is_some_and(|from| {
-                    matches_endpoint(
-                        netlist,
-                        from,
-                        origin.pin,
-                        origin.edge,
-                        origin.clock.map(|name| (name, origin.launch)),
-                    )
+                    matches_endpoint(netlist, from, origin.pin, origin.edge, origin.clock)
                 })
             })
             .map(|entry| 1 << entry.offset)

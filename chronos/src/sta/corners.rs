@@ -179,19 +179,19 @@ impl<'lib> Corner<'lib> {
 ///     )].into(),
 ///     inputs: [
 ///         ("clk".to_owned(), InputConstraint {
-///             arrival_min: 0.0, arrival_max: 0.0, transition_rise: 20.0, transition_fall: 20.0,
+///             transition_rise: 20.0, transition_fall: 20.0,
 ///             driving_cell: Default::default(),
-///             reference: InputReference::Unclocked,
+///             reference: InputReference::Unclocked { min: 0.0, max: 0.0 },
 ///         }),
 ///         ("din".to_owned(), InputConstraint {
-///             arrival_min: 10.0, arrival_max: 10.0, transition_rise: 10.0, transition_fall: 10.0,
+///             transition_rise: 10.0, transition_fall: 10.0,
 ///             driving_cell: Default::default(),
-///             reference: InputReference::clock("clk"),
+///             reference: InputReference::clock("clk", 10.0, 10.0),
 ///         }),
 ///     ].into(),
 ///     outputs: [(
 ///         "dout".to_owned(),
-///         OutputConstraint { clock: "clk".to_owned(), delay_min: 1.0, delay_max: 5.0, pin_load: 3.0 },
+///         OutputConstraint::new("clk", 1.0, 5.0, 3.0),
 ///     )].into(),
 ///     wire_caps: Default::default(),
 ///     exceptions: Vec::new(),

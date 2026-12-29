@@ -1,0 +1,51 @@
+CHRONOS_DESIGN	io_delays
+Clock                   Period          Waveform
+----------------------------------------------------
+A                       100.00        8.00     41.00
+B                       100.00       14.00     71.00
+Startpoint: in1 (input port clocked by A)
+Endpoint: out1 (output port clocked by A)
+Path Group: A
+Path Type: min
+      Delay        Time   Description
+-----------------------------------------------------------------
+ 108.000000  108.000000   clock A (rise edge)
+   5.000000  113.000000   clock network delay (ideal)
+   9.000000  122.000008 ^ input external delay
+   0.000000  122.000008 ^ in1 (in)
+  19.999989  142.000000 ^ u_data/Z (BUF)
+   0.000000  142.000000 ^ out1 (out)
+             142.000000   data arrival time
+  41.000004   41.000004   clock A (fall edge)
+  12.000000   53.000000   clock network delay (ideal)
+   0.000000   53.000000   clock reconvergence pessimism
+ -18.000000   34.999996   output external delay
+              34.999996   data required time
+-----------------------------------------------------------------
+              34.999996   data required time
+            -142.000000   data arrival time
+-----------------------------------------------------------------
+             107.000008   slack (MET)
+Startpoint: in1 (input port clocked by A)
+Endpoint: out1 (output port clocked by A)
+Path Group: A
+Path Type: max
+      Delay        Time   Description
+-----------------------------------------------------------------
+   8.000000    8.000000   clock A (rise edge)
+   5.000000   13.000000   clock network delay (ideal)
+   9.000000   22.000000 ^ input external delay
+   0.000000   22.000000 ^ in1 (in)
+  20.000000   42.000000 ^ u_data/Z (BUF)
+   0.000000   42.000000 ^ out1 (out)
+              42.000000   data arrival time
+  41.000000   41.000000   clock A (fall edge)
+  12.000000   53.000000   clock network delay (ideal)
+   0.000000   53.000000   clock reconvergence pessimism
+ -18.000000   35.000000   output external delay
+              35.000000   data required time
+-----------------------------------------------------------------
+              35.000000   data required time
+             -42.000000   data arrival time
+-----------------------------------------------------------------
+              -7.000001   slack (VIOLATED)

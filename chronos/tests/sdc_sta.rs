@@ -41,12 +41,10 @@ fn clock_sources_start_at_zero_and_unconstrained_ports_stay_absent() {
     assert_eq!(
         c.inputs["clk"],
         InputConstraint {
-            arrival_min: 0.0,
-            arrival_max: 0.0,
             transition_rise: 2.0,
             transition_fall: 3.0,
             driving_cell: Default::default(),
-            reference: InputReference::Unclocked
+            reference: InputReference::Unclocked { min: 0.0, max: 0.0 }
         }
     );
     assert_eq!(c.clocks["real"].sources, ["clk"]);
@@ -69,22 +67,21 @@ fn equal_clock_waveforms_allow_distinct_names_and_explicit_zero_bounds() {
     )
     .unwrap();
     let a = &c.inputs["a"];
-    assert_eq!((a.arrival_min, a.arrival_max), (-2.0, 0.0));
+    assert_eq!(a.reference, InputReference::clock("v", -2.0, 0.0));
     assert_eq!(c.outputs["b"].pin_load, 0.0);
-    assert_eq!(c.outputs["b"].delay_min, -3.0);
+    assert_eq!(c.outputs["b"].delays[0].values.rise.min, Some(-3.0));
     assert!(c.wire_caps.is_empty());
 }
 
 #[test]
 fn partial_constraints_name_the_missing_bound() {
     for (commands, port, quantity, bound) in [
-        ("set_input_delay -max 0 -clock v [get_ports a]", "a", "set_input_delay", Analysis::Min),
+        ("set_input_delay -max 0 -clock v [get_ports a]", "a", "set_input_transition -rise", Analysis::Min),
         ("set_input_transition 0 [get_ports a]", "a", "set_input_delay", Analysis::Min),
         ("set_input_delay 0 -clock v [get_ports a]", "a", "set_input_transition -rise", Analysis::Min),
         ("set_input_delay 0 -clock v [get_ports a]\nset_input_transition -rise 2 [get_ports a]\nset_input_transition -min -fall 4 [get_ports a]", "a", "set_input_transition -fall", Analysis::Max),
-        ("set_output_delay -min 0 -clock v [get_ports b]", "b", "set_output_delay", Analysis::Max),
         ("create_clock -period 10 [get_ports clk]", "clk", "set_input_transition -rise", Analysis::Min),
-        ("create_clock -period 10 [get_ports clk]\nset_input_delay -min 0 -clock clk [get_ports clk]", "clk", "set_input_delay", Analysis::Max),
+        ("create_clock -period 10 [get_ports clk]\nset_input_delay -min 0 -clock clk [get_ports clk]", "clk", "set_input_transition -rise", Analysis::Min),
     ] {
         assert_eq!(convert(commands), Err(Error::MissingBound { port: port.into(), quantity, bound }), "{commands}");
     }
@@ -187,28 +184,31 @@ fn io_delays_need_a_clock_and_count_from_its_rising_edge() {
         let c = convert(&commands).unwrap();
         assert_eq!(c.clocks["shifted"].waveform, [5.0, 55.0]);
         if command == "set_input_delay" {
-            assert_eq!(c.inputs["a"].reference, InputReference::clock("shifted"));
+            assert_eq!(
+                c.inputs["a"].reference,
+                InputReference::clock("shifted", 1.0, 1.0)
+            );
         } else {
-            assert_eq!(c.outputs["b"].clock, "shifted");
+            assert_eq!(c.outputs["b"].delays[0].clock, "shifted");
         }
     }
 }
 
 #[test]
-fn output_min_and_max_must_share_the_same_clock() {
-    let err = convert(
+fn replacement_on_a_new_clock_drops_the_previous_reference() {
+    let c = convert(
         "create_clock -name other -period 100
         set_output_delay 2 -clock v [get_ports b]
         set_output_delay -max 3 -clock other [get_ports b]",
     )
-    .unwrap_err();
+    .unwrap();
+    let [delay] = c.outputs["b"].delays.as_slice() else {
+        panic!("expected only other")
+    };
+    assert_eq!(delay.clock, "other");
     assert_eq!(
-        err,
-        Error::DifferentOutputClocks {
-            port: "b".into(),
-            min: "v".into(),
-            max: "other".into()
-        }
+        (delay.values.rise.min, delay.values.rise.max),
+        (None, Some(3.0))
     );
 }
 
@@ -226,7 +226,10 @@ fn an_input_delay_may_name_a_clock_of_another_period_than_the_capture() {
         )
     };
     let c = convert(&commands(50)).unwrap();
-    assert_eq!(c.inputs["a"].reference, InputReference::clock("v"));
+    assert_eq!(
+        c.inputs["a"].reference,
+        InputReference::clock("v", 1.0, 1.0)
+    );
     let library = stdcells();
     let design = parse_design(DESIGN).unwrap();
     let netlist = link(&design.modules[0], &library).unwrap();
@@ -282,7 +285,10 @@ fn an_output_delay_may_name_a_clock_of_another_period_than_the_launch() {
 fn input_delay_may_use_a_clock_of_the_same_period_and_another_waveform() {
     let commands = "create_clock -name cap -period 100 -waveform {0 30} [get_ports clk]\nset_input_transition 1 [get_ports clk]\nset_input_delay 1 -clock v [get_ports a]\nset_input_transition 1 [get_ports a]";
     let c = convert(commands).unwrap();
-    assert_eq!(c.inputs["a"].reference, InputReference::clock("v"));
+    assert_eq!(
+        c.inputs["a"].reference,
+        InputReference::clock("v", 1.0, 1.0)
+    );
 }
 
 #[test]
@@ -514,7 +520,7 @@ fn input_delays_select_the_launch_clock_of_each_analysis() {
          create_clock -name B -period 100
          set_input_transition 0 [get_ports a]
          set_input_delay -min 0 -clock A [get_ports a]
-         set_input_delay -max 0 -clock B [get_ports a]
+         set_input_delay -add_delay -max 0 -clock B [get_ports a]
          set_output_delay 0 -clock A [get_ports y]
          set_max_delay 1 -from [get_clocks B] -to [get_ports y]
          set_min_delay 30 -from [get_clocks A] -to [get_ports y]",
@@ -756,13 +762,19 @@ fn an_input_port_keeps_the_clock_its_arrival_counts_from() {
     let c =
         convert("set_input_delay 0 -clock v [get_ports a]\nset_input_transition 1 [get_ports a]")
             .unwrap();
-    assert_eq!(c.inputs["a"].reference, InputReference::clock("v"));
+    assert_eq!(
+        c.inputs["a"].reference,
+        InputReference::clock("v", 0.0, 0.0)
+    );
     // The source port of a clock is launched by no clock of a delay.
     let c = convert(
         "create_clock -name real -period 100 [get_ports clk]\nset_input_transition 1 [get_ports clk]",
     )
     .unwrap();
-    assert_eq!(c.inputs["clk"].reference, InputReference::Unclocked);
+    assert_eq!(
+        c.inputs["clk"].reference,
+        InputReference::Unclocked { min: 0.0, max: 0.0 }
+    );
 }
 
 #[test]
@@ -2824,7 +2836,10 @@ fn a_driving_cell_takes_the_place_of_the_transition_whatever_the_order() {
     )
     .unwrap();
     assert!(c.inputs["clk"].driving_cell.is_set());
-    assert_eq!(c.inputs["clk"].reference, InputReference::Unclocked);
+    assert_eq!(
+        c.inputs["clk"].reference,
+        InputReference::Unclocked { min: 0.0, max: 0.0 }
+    );
 }
 
 #[test]
