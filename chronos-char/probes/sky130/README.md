@@ -14,7 +14,9 @@ The script fetches the inputs into `target/pdk/`, checks every SHA-256 on
 a fresh download and on a cached copy alike, and stops with the name of the
 file when one differs. It writes `run.log`, `report.md` and one `.lib` per
 cell to `target/sky130-char-probe/`. The cells run one after another, one
-ngspice process at a time. There is **no numerical agreement threshold**:
+single-threaded ngspice process at a time (`OMP_THREAD_LIMIT=1`): on a busy
+host, ngspice's default OpenMP threads can slow these small decks a
+hundredfold. There is **no numerical agreement threshold**:
 the probe reports differences and passes no verdict on them.
 
 [`results.md`](results.md) is the record of one run and its report.
@@ -25,7 +27,7 @@ The hashes are in the script.
 
 | Input | Upstream and revision |
 |---|---|
-| `sky130_fd_sc_hd__tt_025C_1v80.lib` | OpenROAD-flow-scripts at `b5dceb3c08fd30c9a1c5c0587bc6a57e0392080a`, the pin shared with [`scripts/sky130-probe.sh`](../../../scripts/sky130-fetch.sh) |
+| `sky130_fd_sc_hd__tt_025C_1v80.lib` | OpenROAD-flow-scripts at `b5dceb3c08fd30c9a1c5c0587bc6a57e0392080a`, the pin shared with [`scripts/sky130-probe.sh`](../../../scripts/sky130-probe.sh) |
 | `sky130_fd_sc_hd__{inv_1,nand2_1,dfxtp_1}.spice` | `google/skywater-pdk-libs-sky130_fd_sc_hd` at `ac7fb61f06e6470b94e8afdf7c25268f62fbd7b1`, `cells/{inv,nand2,dfxtp}/` |
 | `sky130_fd_pr__{nfet_01v8,pfet_01v8_hvt}__{mismatch.corner,tt.corner,tt.pm3}.spice` | `google/skywater-pdk-libs-sky130_fd_pr` at `f62031a1be9aefe902d6d54cddd6f59b57627436`, `cells/<device>/` |
 

@@ -29,6 +29,9 @@ CELLS="https://raw.githubusercontent.com/google/skywater-pdk-libs-sky130_fd_sc_h
 MODELS="https://raw.githubusercontent.com/google/skywater-pdk-libs-sky130_fd_pr/$PR_REV/cells"
 
 command -v ngspice >/dev/null || { echo "ngspice is needed" >&2; exit 1; }
+# One ngspice thread. These decks are a few dozen transistors, and on a busy
+# host the spinning of ngspice's OpenMP workers can slow a run a hundredfold.
+export OMP_THREAD_LIMIT=1
 
 fetch "$LIB" "$LIB_SHA256" "$ORFS/lib/$LIB"
 
@@ -62,6 +65,7 @@ mkdir -p "$OUT_DIR"
     echo "ngspice: $(ngspice --version | grep -m1 -o 'ngspice-[0-9.]*')"
     echo "rustc: $(rustc --version), cargo: $(cargo --version), profile: release"
     echo "host: $(uname -srmo), $(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2 | sed 's/^ *//'), $(nproc) cpus"
+    echo "OMP_THREAD_LIMIT: $OMP_THREAD_LIMIT"
     echo "load average at start: $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)"
 } | tee "$OUT_DIR/run.log"
 
