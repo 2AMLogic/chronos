@@ -15,7 +15,7 @@ use std::error::Error;
 use std::path::Path;
 
 use chronos::liberty::{parse as parse_library, Library};
-use chronos::netlist::{link, parse, Module, Netlist};
+use chronos::netlist::{link, link_design, parse, Module, Netlist};
 use chronos::sdc;
 use chronos::spef;
 use chronos::sta::{self, AnalysisOptions, MultiCornerResult, TimingConstraints, TimingResult};
@@ -45,10 +45,7 @@ pub fn with_design<T>(
 ) -> Result<T, Box<dyn Error>> {
     let source = std::fs::read_to_string(fixture.verilog())?;
     let design = parse(&source)?;
-    let module = design
-        .module(fixture.top())
-        .ok_or("the fixture is missing its module")?;
-    let netlist = link(module, library)?;
+    let netlist = link_design(&design, Some(fixture.top()), library)?;
     let source = std::fs::read_to_string(sdc)?;
     let constraints = TimingConstraints::try_from(&sdc::parse(&source, &netlist, library)?)?;
     with(&netlist, constraints)

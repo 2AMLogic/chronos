@@ -420,7 +420,9 @@ pub enum PathObjects {
     /// `get_cells` names.
     Cells(Vec<usize>),
     /// Connections of instances, each once, as [`Terminal::Pin`]: what
-    /// `get_pins` names by the instance and by the connection.
+    /// `get_pins` names by the instance and by the connection. In a `-through`
+    /// stage a module pin expands to the loads reached across the boundary,
+    /// which may include [`Terminal::Port`].
     Pins(Vec<Terminal>),
 }
 
@@ -1212,11 +1214,19 @@ impl<'n> Constraints<'n> {
         if !path.has_selector() {
             return Err(SdcErrorKind::MissingPathSelector);
         }
-        path.from
-            .iter()
-            .chain(&path.through)
-            .chain(path.to.iter())
-            .try_for_each(|selector| self.check_objects(&selector.objects))
+        if let Some(from) = &path.from {
+            self.check_objects(&from.objects)?;
+        }
+        for stage in &path.through {
+            match &stage.objects {
+                PathObjects::Pins(pins) => self.check_pins(pins, true)?,
+                objects => self.check_objects(objects)?,
+            }
+        }
+        if let Some(to) = &path.to {
+            self.check_objects(&to.objects)?;
+        }
+        Ok(())
     }
 
     fn check_objects(&self, objects: &PathObjects) -> Result<(), SdcErrorKind> {
@@ -1242,26 +1252,30 @@ impl<'n> Constraints<'n> {
                         name: format!("instance #{cell}"),
                     })
             }),
-            PathObjects::Pins(pins) => pins.iter().try_for_each(|pin| match *pin {
-                // A port is not a pin of an instance.
-                Terminal::Port(net) => Err(SdcErrorKind::UnknownPin {
-                    name: self
-                        .netlist
-                        .nets
-                        .get(net.0)
-                        .map_or_else(|| format!("port bit #{}", net.0), |bit| bit.name.clone()),
-                }),
-                Terminal::Pin { instance, pin } => self
-                    .netlist
-                    .instances
-                    .get(instance)
-                    .and_then(|cell| cell.pins.get(pin))
-                    .map(|_| ())
-                    .ok_or_else(|| SdcErrorKind::UnknownPin {
-                        name: format!("pin #{pin} of instance #{instance}"),
-                    }),
-            }),
+            PathObjects::Pins(pins) => self.check_pins(pins, false),
         }
+    }
+
+    fn check_pins(&self, pins: &[Terminal], through: bool) -> Result<(), SdcErrorKind> {
+        pins.iter().try_for_each(|pin| match *pin {
+            Terminal::Port(net) if through && self.port(net).is_some() => Ok(()),
+            Terminal::Port(net) => Err(SdcErrorKind::UnknownPin {
+                name: self
+                    .netlist
+                    .nets
+                    .get(net.0)
+                    .map_or_else(|| format!("port bit #{}", net.0), |bit| bit.name.clone()),
+            }),
+            Terminal::Pin { instance, pin } => self
+                .netlist
+                .instances
+                .get(instance)
+                .and_then(|cell| cell.pins.get(pin))
+                .map(|_| ())
+                .ok_or_else(|| SdcErrorKind::UnknownPin {
+                    name: format!("pin #{pin} of instance #{instance}"),
+                }),
+        })
     }
 
     pub(super) fn check_clock(&self, clock: Option<&str>) -> Result<(), SdcErrorKind> {
