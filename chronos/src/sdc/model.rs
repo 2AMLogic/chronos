@@ -595,6 +595,62 @@ pub enum PathObjects {
     /// stage a module pin expands to the loads reached across the boundary,
     /// which may include [`Terminal::Port`].
     Pins(Vec<Terminal>),
+    /// Objects of several kinds, as a `[list ...]` of queries names them:
+    /// each member one of the variants above, of a kind of its own, and
+    /// none of them [`Clocks`](Self::Clocks).
+    /// An object is named when a member names it.
+    Any(Vec<PathObjects>),
+}
+
+impl PathObjects {
+    /// What the queries of a list name together: one member for each kind,
+    /// each object once, or that member alone where there is one kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::MixedList`] for clocks beside other objects,
+    /// or for a member that is itself [`Any`](Self::Any).
+    pub(crate) fn union(queries: Vec<PathObjects>) -> Result<Self, SdcErrorKind> {
+        fn append<T: PartialEq>(into: &mut Vec<T>, from: Vec<T>) {
+            for item in from {
+                if !into.contains(&item) {
+                    into.push(item);
+                }
+            }
+        }
+        let mut members: Vec<PathObjects> = Vec::new();
+        for query in queries {
+            let same = members
+                .iter_mut()
+                .find(|member| std::mem::discriminant(*member) == std::mem::discriminant(&query));
+            match (same, query) {
+                (_, Self::Any(_)) => return Err(SdcErrorKind::MixedList),
+                (None, query) => members.push(query),
+                (Some(Self::Nets(into)), Self::Nets(from))
+                | (Some(Self::Ports(into)), Self::Ports(from)) => append(into, from),
+                (Some(Self::Clocks(into)), Self::Clocks(from)) => append(into, from),
+                (Some(Self::Cells(into)), Self::Cells(from)) => append(into, from),
+                (Some(Self::Pins(into)), Self::Pins(from)) => append(into, from),
+                _ => unreachable!("members of one kind"),
+            }
+        }
+        if members.len() == 1 {
+            return Ok(members.swap_remove(0));
+        }
+        if members.iter().any(|m| matches!(m, Self::Clocks(_))) {
+            return Err(SdcErrorKind::MixedList);
+        }
+        Ok(Self::Any(members))
+    }
+
+    /// The kinds of objects named: the members of [`Any`](Self::Any), or
+    /// these objects themselves.
+    pub(crate) fn members(&self) -> &[PathObjects] {
+        match self {
+            Self::Any(members) => members,
+            one => std::slice::from_ref(one),
+        }
+    }
 }
 
 /// One `-from`, `-through` or `-to` of a timing exception: the objects it
@@ -1446,9 +1502,11 @@ impl<'n> Constraints<'n> {
             self.check_objects(&from.objects)?;
         }
         for stage in &path.through {
-            match &stage.objects {
-                PathObjects::Pins(pins) => self.check_pins(pins, true)?,
-                objects => self.check_objects(objects)?,
+            for objects in stage.objects.members() {
+                match objects {
+                    PathObjects::Pins(pins) => self.check_pins(pins, true)?,
+                    objects => self.check_objects(objects)?,
+                }
             }
         }
         if let Some(to) = &path.to {
@@ -1481,6 +1539,10 @@ impl<'n> Constraints<'n> {
                     })
             }),
             PathObjects::Pins(pins) => self.check_pins(pins, false),
+            PathObjects::Any(members) => members.iter().try_for_each(|member| match member {
+                PathObjects::Any(_) | PathObjects::Clocks(_) => Err(SdcErrorKind::MixedList),
+                member => self.check_objects(member),
+            }),
         }
     }
 
@@ -1504,6 +1566,61 @@ impl<'n> Constraints<'n> {
                     name: format!("pin #{pin} of instance #{instance}"),
                 }),
         })
+    }
+
+    /// Adds `delay` to the input delay of the port of net bit `port`, on the
+    /// bounds that `bound` names or on both, as `set_input_delay -add_delay`
+    /// does. A bound that has a delay for the same clock keeps the earlier
+    /// arrival as its minimum and the later one as its maximum.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`Constraints::set_input_delay`] returns, and
+    /// [`SdcErrorKind::RetainedDelay`] where a bound holds a delay for
+    /// another clock, which leaves both bounds as they were.
+    pub fn add_input_delay(
+        &mut self,
+        port: NetId,
+        bound: Option<Bound>,
+        delay: Delay,
+    ) -> Result<(), SdcErrorKind> {
+        finite(delay.value)?;
+        self.check_clock(delay.clock.as_deref())?;
+        let name = self.netlist.nets.get(port.0).map(|bit| bit.name.clone());
+        let constraints =
+            self.port_mut(port, is_input, |port| SdcErrorKind::NotAnInput { port })?;
+        add_delay(
+            &mut constraints.input_delay,
+            bound,
+            delay,
+            name.unwrap_or_default(),
+        )
+    }
+
+    /// [`Constraints::add_input_delay`] for the output delay of a port.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`Constraints::set_output_delay`] returns, and
+    /// [`SdcErrorKind::RetainedDelay`] as
+    /// [`add_input_delay`](Self::add_input_delay) does.
+    pub fn add_output_delay(
+        &mut self,
+        port: NetId,
+        bound: Option<Bound>,
+        delay: Delay,
+    ) -> Result<(), SdcErrorKind> {
+        finite(delay.value)?;
+        self.check_clock(delay.clock.as_deref())?;
+        let name = self.netlist.nets.get(port.0).map(|bit| bit.name.clone());
+        let constraints =
+            self.port_mut(port, is_output, |port| SdcErrorKind::NotAnOutput { port })?;
+        add_delay(
+            &mut constraints.output_delay,
+            bound,
+            delay,
+            name.unwrap_or_default(),
+        )
     }
 
     pub(super) fn check_clock(&self, clock: Option<&str>) -> Result<(), SdcErrorKind> {
@@ -1536,6 +1653,38 @@ impl<'n> Constraints<'n> {
                 name: format!("net bit #{}", net.0),
             })
     }
+}
+
+/// Merges `delay` into the bounds of `delays` that `bound` names, or both.
+fn add_delay(
+    delays: &mut MinMax<Delay>,
+    bound: Option<Bound>,
+    delay: Delay,
+    port: String,
+) -> Result<(), SdcErrorKind> {
+    let mut merged = delays.clone();
+    for (analysis, slot) in [(Bound::Min, &mut merged.min), (Bound::Max, &mut merged.max)] {
+        if bound.is_some_and(|named| named != analysis) {
+            continue;
+        }
+        match slot {
+            None => *slot = Some(delay.clone()),
+            Some(held) if held.clock == delay.clock => {
+                held.value = match analysis {
+                    Bound::Min => held.value.min(delay.value),
+                    Bound::Max => held.value.max(delay.value),
+                };
+            }
+            Some(held) => {
+                return Err(SdcErrorKind::RetainedDelay {
+                    port,
+                    clock: held.clock.clone(),
+                })
+            }
+        }
+    }
+    *delays = merged;
+    Ok(())
 }
 
 /// Whether a port of `direction` takes data into the module, as `all_inputs`

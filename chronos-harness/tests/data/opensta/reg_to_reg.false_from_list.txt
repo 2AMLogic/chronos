@@ -1,0 +1,70 @@
+CHRONOS_DESIGN	reg_to_reg
+CHRONOS_CLOCK	clk	100.000000
+CHRONOS_SOURCE	clk	clk
+Clock                   Period          Waveform
+----------------------------------------------------
+clk                   100.0000      0.0000   50.0000
+Startpoint: ff2 (rising edge-triggered flip-flop clocked by clk)
+Endpoint: dout (output port clocked by clk)
+Path Group: clk
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock clk (rise edge)
+                              0.0000    0.0000   clock source latency
+     2    4.0000   20.0000    0.0000    0.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000    0.0000 ^ ckbuf2/A (BUF)
+     1   10.5000   19.2500   26.3000   26.3000 ^ ckbuf2/Z (BUF)
+                                                 clk2 (net)
+                   19.2500    0.0000   26.3000 ^ ff2/CK (DFF)
+     1   12.0000   19.8500   34.9750   61.2750 v ff2/Q (DFF)
+                                                 dout (net)
+                   19.8500    0.0000   61.2750 v dout (out)
+                                       61.2750   data arrival time
+
+                              0.0000    0.0000   clock clk (rise edge)
+                              0.0000    0.0000   clock network delay (propagated)
+                              0.0000    0.0000   clock reconvergence pessimism
+                            -20.0000  -20.0000   output external delay
+                                      -20.0000   data required time
+-------------------------------------------------------------------------------------
+                                      -20.0000   data required time
+                                      -61.2750   data arrival time
+-------------------------------------------------------------------------------------
+                                       81.2750   slack (MET)
+
+
+Startpoint: ff2 (rising edge-triggered flip-flop clocked by clk)
+Endpoint: dout (output port clocked by clk)
+Path Group: clk
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock clk (rise edge)
+                              0.0000    0.0000   clock source latency
+     2    4.0000   20.0000    0.0000    0.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000    0.0000 ^ ckbuf2/A (BUF)
+     1   10.5000   19.2500   26.3000   26.3000 ^ ckbuf2/Z (BUF)
+                                                 clk2 (net)
+                   19.2500    0.0000   26.3000 ^ ff2/CK (DFF)
+     1   12.0000   19.8500   37.9750   64.2750 ^ ff2/Q (DFF)
+                                                 dout (net)
+                   19.8500    0.0000   64.2750 ^ dout (out)
+                                       64.2750   data arrival time
+
+                            100.0000  100.0000   clock clk (rise edge)
+                              0.0000  100.0000   clock network delay (propagated)
+                              0.0000  100.0000   clock reconvergence pessimism
+                            -10.0000   90.0000   output external delay
+                                       90.0000   data required time
+-------------------------------------------------------------------------------------
+                                       90.0000   data required time
+                                      -64.2750   data arrival time
+-------------------------------------------------------------------------------------
+                                       25.7250   slack (MET)
+
+

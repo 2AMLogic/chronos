@@ -477,6 +477,24 @@ pub enum SdcErrorKind {
         /// The pin `-to` names.
         to: String,
     },
+    /// A `set_units` unit that is not the unit of the library.
+    UnitMismatch {
+        /// The flag: `-time` or `-capacitance`.
+        flag: String,
+        /// The unit, as written.
+        unit: String,
+    },
+    /// An `-add_delay` for a bound that holds a delay for another clock: a
+    /// bound holds one delay.
+    RetainedDelay {
+        /// The port.
+        port: String,
+        /// The clock of the delay the bound holds, if it names one.
+        clock: Option<String>,
+    },
+    /// A list of queries that mixes clocks with other objects, or a
+    /// [`PathObjects::Any`] that holds another.
+    MixedList,
     /// A net bit that is not a port, where a port is needed.
     NotAPort {
         /// The net bit.
@@ -628,6 +646,24 @@ impl fmt::Display for SdcErrorKind {
                 "cell {instance:?} has no timing arc from pin {from:?} to pin {to:?}"
             ),
             Self::MissingPathSelector => write!(f, "a timing exception needs a path selector"),
+            Self::UnitMismatch { flag, unit } => write!(
+                f,
+                "set_units {flag} {unit:?} is not the unit of the liberty library"
+            ),
+            Self::RetainedDelay { port, clock } => {
+                write!(f, "port {port:?} already has a delay ")?;
+                match clock {
+                    Some(clock) => write!(f, "for clock {clock:?}")?,
+                    None => write!(f, "with no clock")?,
+                }
+                write!(
+                    f,
+                    "; -add_delay cannot keep delays for two clocks on one bound"
+                )
+            }
+            Self::MixedList => {
+                f.write_str("a list cannot mix clocks with other objects, or hold another list")
+            }
             Self::NotAPort { name } => write!(f, "{name:?} is not a port"),
             Self::NotAnInput { port } => write!(f, "port {port:?} is not an input"),
             Self::NotAnOutput { port } => write!(f, "port {port:?} is not an output"),

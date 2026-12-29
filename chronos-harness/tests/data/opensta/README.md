@@ -44,6 +44,12 @@ OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- fi
 ```
 
 `tests/exceptions_sta.rs` compares the analysis of each case with its file.
+The three `*_list` cases, whose selectors are a `[list ...]` of queries, were
+captured with the OpenSTA 3.1.0 embedded in the `openroad` of the image named
+above, after a `read_lef` of the abstract cells that
+`scripts/write-sdc-capture.sh` generates, which that executable needs to link a
+design. The `read_lef` log line is not part of the captured reports; the same
+run printed `reg_to_reg.false_from_cell.txt` again byte for byte.
 `reg_to_reg.false_from_clock.txt` holds no path: the exception takes them
 all.
 

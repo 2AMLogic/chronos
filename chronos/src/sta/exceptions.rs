@@ -376,9 +376,13 @@ impl Exceptions {
                 return Err(unsupported(format!("the {} flag", flag(edge))));
             }
             for (flag, selector) in [("from", path.from.as_ref()), ("to", path.to.as_ref())] {
-                if let Some(PathObjects::Nets(nets) | PathObjects::Ports(nets)) =
-                    selector.map(|selector| &selector.objects)
+                for members in selector
+                    .into_iter()
+                    .flat_map(|selector| selector.objects.members())
                 {
+                    let (PathObjects::Nets(nets) | PathObjects::Ports(nets)) = members else {
+                        continue;
+                    };
                     for &net in nets {
                         let bit = netlist.nets.get(net.0);
                         if !bit.is_some_and(|bit| bit.port.is_some()) {
@@ -394,7 +398,8 @@ impl Exceptions {
             if path
                 .through
                 .iter()
-                .any(|selector| matches!(selector.objects, PathObjects::Clocks(_)))
+                .flat_map(|selector| selector.objects.members())
+                .any(|objects| matches!(objects, PathObjects::Clocks(_)))
             {
                 return Err(unsupported("-through naming a clock".to_owned()));
             }
@@ -683,7 +688,14 @@ pub(super) fn matches_stage(
 pub(super) fn wire_selectors(netlist: &Netlist<'_>, path: &Path) -> Path {
     let mut path = path.clone();
     for selector in &mut path.through {
-        if let PathObjects::Nets(nets) = &mut selector.objects {
+        let members = match &mut selector.objects {
+            PathObjects::Any(members) => members.as_mut_slice(),
+            one => std::slice::from_mut(one),
+        };
+        for objects in members {
+            let PathObjects::Nets(nets) = objects else {
+                continue;
+            };
             *nets = nets
                 .iter()
                 .filter_map(|&net| netlist.wire_head(net))
@@ -712,6 +724,9 @@ fn matches_pin(netlist: &Netlist<'_>, objects: &PathObjects, terminal: Terminal)
             Terminal::Port(_) => false,
         },
         PathObjects::Clocks(_) => false,
+        PathObjects::Any(members) => members
+            .iter()
+            .any(|member| matches_pin(netlist, member, terminal)),
     }
 }
 
@@ -722,6 +737,9 @@ fn matches_end(netlist: &Netlist<'_>, objects: &PathObjects, terminal: Terminal)
         PathObjects::Nets(nets) => {
             matches!(terminal, Terminal::Port(net) if nets.contains(&net))
         }
+        PathObjects::Any(members) => members
+            .iter()
+            .any(|member| matches_end(netlist, member, terminal)),
         _ => matches_pin(netlist, objects, terminal),
     }
 }
@@ -731,6 +749,11 @@ fn matches_end(netlist: &Netlist<'_>, objects: &PathObjects, terminal: Terminal)
 /// pins it drives. A path that only ends at an input of the cell does not go
 /// through it.
 fn matches_through(netlist: &Netlist<'_>, objects: &PathObjects, terminal: Terminal) -> bool {
+    if let PathObjects::Any(members) = objects {
+        return members
+            .iter()
+            .any(|member| matches_through(netlist, member, terminal));
+    }
     let driving = match (objects, terminal) {
         (PathObjects::Cells(_), Terminal::Pin { instance, pin }) => netlist
             .instances
@@ -860,6 +883,25 @@ fn divide_objects(a: &PathObjects, b: &PathObjects) -> Option<(PathObjects, Opti
         (!both.is_empty()).then(|| (wrap(both), (!rest.is_empty()).then(|| wrap(rest))))
     }
 
+    if matches!(a, PathObjects::Any(_)) || matches!(b, PathObjects::Any(_)) {
+        let (mut both, mut rest) = (Vec::new(), Vec::new());
+        for member in a.members() {
+            let shared = b
+                .members()
+                .iter()
+                .find_map(|other| divide_objects(member, other));
+            match shared {
+                Some((shared, kept)) => {
+                    both.push(shared);
+                    rest.extend(kept);
+                }
+                None => rest.push(member.clone()),
+            }
+        }
+        // Parts of the members of a list, which holds no clocks.
+        let union = |parts| PathObjects::union(parts).expect("members of a list");
+        return (!both.is_empty()).then(|| (union(both), (!rest.is_empty()).then(|| union(rest))));
+    }
     match (a, b) {
         (PathObjects::Nets(a), PathObjects::Nets(b)) => split(a, b, PathObjects::Nets),
         (PathObjects::Ports(a), PathObjects::Ports(b)) => split(a, b, PathObjects::Ports),
@@ -966,14 +1008,21 @@ pub(super) fn describe(netlist: &Netlist<'_>, exception: &Exception) -> String {
 }
 
 /// The objects of a selector as the queries that name them.
-fn objects(netlist: &Netlist<'_>, objects: &PathObjects) -> String {
+fn objects(netlist: &Netlist<'_>, named: &PathObjects) -> String {
+    if let PathObjects::Any(members) = named {
+        let queries: String = members
+            .iter()
+            .map(|member| objects(netlist, member))
+            .collect();
+        return format!(" [list{queries}]");
+    }
     let name_of_net = |net: &NetId| {
         netlist
             .nets
             .get(net.0)
             .map_or_else(|| format!("net bit #{}", net.0), |bit| bit.name.clone())
     };
-    match objects {
+    match named {
         PathObjects::Ports(ports) => format!(
             " [get_ports {}]",
             ports.iter().map(&name_of_net).collect::<Vec<_>>().join(" ")
@@ -1048,5 +1097,6 @@ fn objects(netlist: &Netlist<'_>, objects: &PathObjects) -> String {
                 )
             }
         }
+        PathObjects::Any(_) => unreachable!("written above"),
     }
 }

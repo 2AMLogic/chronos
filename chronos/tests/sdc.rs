@@ -1183,9 +1183,12 @@ fn missing_and_misplaced_arguments_are_errors_at_the_point_of_trouble() -> R<()>
         ),
         // A flag's value is a word, not a query or another flag.
         (
-            "set_input_delay 5 -clock [get_clocks vclk] [get_ports in1]",
-            unexpected("a clock name", "a query after -clock"),
-            "-clock",
+            "set_input_delay 5 -clock [get_ports in1] [get_ports in1]",
+            unexpected(
+                "a clock name or [get_clocks ...]",
+                "a query for ports or nets",
+            ),
+            "[get_ports in1]",
         ),
         (
             "set_input_delay 5 -clock -min [get_ports in1]",
@@ -1340,7 +1343,6 @@ fn unknown_commands_and_flags_are_errors_at_their_names() -> R<()> {
             unknown("set_clock_sense"),
             "set_clock_sense",
         ),
-        ("set_units -time ps", unknown("set_units"), "set_units"),
         (
             "set_load 4 [get_lib_pins INV/A]",
             unknown("get_lib_pins"),
@@ -4342,5 +4344,266 @@ fn a_driving_cell_is_refused_without_the_pin_of_a_cell_of_several_outputs() -> R
             .map(|cell| cell.pin.as_str())),
         Some("ZN")
     );
+    Ok(())
+}
+
+// The forms `write_sdc` writes (fixtures/write_sdc/). The captures themselves
+// are compared with the committed files in `write_sdc.rs`.
+
+#[test]
+fn current_design_names_the_linked_design() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("inv_chain", &library)?;
+    let empty = parse_sdc("", &netlist, &library)?;
+    for src in ["current_design inv_chain\n", "current_design {inv_chain}\n"] {
+        assert_eq!(parse_sdc(src, &netlist, &library)?, empty, "{src}");
+    }
+    let expected = "the name of the linked design, 'inv_chain'";
+    for (command, kind, needle) in [
+        (
+            "current_design reg_to_reg",
+            unexpected(expected, "'reg_to_reg'"),
+            "reg_to_reg",
+        ),
+        (
+            "current_design [get_ports in1]",
+            unexpected(expected, "a query"),
+            "[get_ports in1]",
+        ),
+        (
+            "current_design inv_chain inv_chain",
+            unexpected("the end of the command", "'inv_chain'"),
+            " inv_chain",
+        ),
+    ] {
+        let needle = needle.trim_start();
+        let n = usize::from(command.ends_with("inv_chain inv_chain"));
+        refused_command(&netlist, &library, command, kind, needle, n)?;
+    }
+    refused("current_design\n", &netlist, &library)?;
+    Ok(())
+}
+
+#[test]
+fn a_delay_takes_its_clock_as_a_name_or_a_query_for_one_clock() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("reg_to_reg", &library)?;
+    let clocks = "create_clock -name a -period 100\ncreate_clock -name b -period 50\n";
+    let read = |rest: &str| parse_sdc(&format!("{clocks}{rest}\n"), &netlist, &library);
+    for command in ["set_input_delay", "set_output_delay"] {
+        let port = if command == "set_input_delay" {
+            "din"
+        } else {
+            "dout"
+        };
+        let named = read(&format!("{command} 5 -clock a [get_ports {port}]"))?;
+        for query in ["[get_clocks a]", "[get_clocks {a}]"] {
+            let queried = read(&format!("{command} 5 -clock {query} [get_ports {port}]"))?;
+            assert_eq!(queried, named, "{command} {query}");
+        }
+        for (query, at_clock) in [
+            ("[get_clocks {a b}]", "[get_clocks {a b}]"),
+            ("[get_clocks {}]", "{}"),
+            ("[get_clocks missing]", "missing"),
+            ("missing", "missing"),
+        ] {
+            let src = format!("{clocks}{command} 5 -clock {query} [get_ports {port}]\n");
+            let error = refused(&src, &netlist, &library)?;
+            assert_eq!(text_at(&src, error.span)?, at_clock, "{src}: {error}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_uncertainty_takes_a_clock_name_in_place_of_its_query() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("reg_to_reg", &library)?;
+    let clock = "create_clock -name clk -period 100 [get_ports clk]\n";
+    let read = |rest: &str| parse_sdc(&format!("{clock}{rest}\n"), &netlist, &library);
+    for check in ["-setup", "-hold"] {
+        let queried = read(&format!(
+            "set_clock_uncertainty {check} 0.1 [get_clocks clk]"
+        ))?;
+        assert_eq!(
+            read(&format!("set_clock_uncertainty {check} 0.1 clk"))?,
+            queried
+        );
+        assert_ne!(queried, read("")?);
+    }
+    for (rest, at_fault) in [
+        ("set_clock_uncertainty 0.1 missing", "missing"),
+        ("set_clock_uncertainty 0.1 clk clk2", "clk2"),
+        (
+            "set_clock_uncertainty 0.1 clk [get_clocks clk]",
+            "[get_clocks clk]",
+        ),
+        ("set_clock_latency 0.1 clk", "clk"),
+    ] {
+        let src = format!("{clock}{rest}\n");
+        let error = refused(&src, &netlist, &library)?;
+        assert_eq!(text_at(&src, error.span)?, at_fault, "{src}: {error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn add_delay_widens_the_bounds_of_one_clock() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("reg_to_reg", &library)?;
+    let clocks = "create_clock -name clk -period 100\ncreate_clock -name v -period 100\n";
+    for (command, port) in [("set_input_delay", "din"), ("set_output_delay", "dout")] {
+        let read = |delays: &[&str]| -> R<MinMax<Delay>> {
+            let mut src = clocks.to_owned();
+            for delay in delays {
+                src.push_str(&format!("{command} {delay} [get_ports {port}]\n"));
+            }
+            let sdc = parse_sdc(&src, &netlist, &library)?;
+            let port = sdc.port(net_id(&netlist, port)).ok_or("no port")?;
+            Ok(if command == "set_input_delay" {
+                port.input_delay.clone()
+            } else {
+                port.output_delay.clone()
+            })
+        };
+        let expected = |min: f64, max: f64| MinMax {
+            min: Some(at(min, Some("clk"))),
+            max: Some(at(max, Some("clk"))),
+        };
+        let set = ["50 -max -clock clk", "5 -min -clock clk"];
+        // As the oracle does: the larger maximum and the smaller minimum.
+        for (added, min, max) in [
+            ("60 -max", 5.0, 60.0),
+            ("30 -max", 5.0, 50.0),
+            ("9 -min", 5.0, 50.0),
+            ("2 -min", 2.0, 50.0),
+            ("70", 5.0, 70.0),
+        ] {
+            let added = format!("{added} -clock clk -add_delay");
+            assert_eq!(
+                read(&[set[0], set[1], &added])?,
+                expected(min, max),
+                "{command} {added}"
+            );
+        }
+        assert_eq!(read(&["7 -clock clk -add_delay"])?, expected(7.0, 7.0));
+
+        // Another clock on an occupied bound cannot be kept, so is refused,
+        // and at the flag.
+        for added in ["7 -max -clock v", "7 -clock v", "7 -max"] {
+            let src = format!(
+                "{clocks}{command} 50 -max -clock clk [get_ports {port}]\n\
+                 {command} {added} -add_delay [get_ports {port}]\n"
+            );
+            let error = refused(&src, &netlist, &library)?;
+            assert_eq!(
+                error.kind,
+                SdcErrorKind::RetainedDelay {
+                    port: port.to_owned(),
+                    clock: Some("clk".to_owned()),
+                },
+                "{src}"
+            );
+            assert_eq!(text_at(&src, error.span)?, "-add_delay", "{src}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn set_units_has_to_state_the_units_of_the_library() -> R<()> {
+    for (time, cap, matching, other_time, other_cap) in [
+        ("1ps", "1, ff", "-time ps -capacitance fF", "ns", "pF"),
+        ("1ns", "1, pf", "-time ns -capacitance pF", "ps", "fF"),
+    ] {
+        let library = library(&format!(
+            "library (u) {{\n  time_unit : \"{time}\"; capacitive_load_unit ({cap}); voltage_unit : \"1V\";\n  current_unit : \"1mA\"; pulling_resistance_unit (1, kohm); leakage_power_unit : \"1nW\";\n  cell (INV) {{ pin (A) {{ direction : input; }} pin (ZN) {{ direction : output; }} }}\n}}\n"
+        ))?;
+        let netlist = linked(CHAIN, &library)?;
+        let numbers = "create_clock -name c -period 7\nset_load 3 [get_nets n]\n";
+        let declared = format!("set_units {matching}\n{numbers}");
+        assert_eq!(
+            parse_sdc(&declared, &netlist, &library)?,
+            parse_sdc(numbers, &netlist, &library)?,
+            "{declared}"
+        );
+        for (flag, unit) in [("-time", other_time), ("-capacitance", other_cap)] {
+            let src = format!("set_units {flag} {unit}\n");
+            let error = refused(&src, &netlist, &library)?;
+            assert_eq!(
+                error.kind,
+                SdcErrorKind::UnitMismatch {
+                    flag: flag.to_owned(),
+                    unit: unit.to_owned(),
+                },
+                "{src}"
+            );
+            assert_eq!(text_at(&src, error.span)?, unit, "{src}");
+        }
+        for src in [
+            "set_units\n",
+            "set_units -time\n",
+            "set_units -time parsec\n",
+            "set_units -voltage V\n",
+            "set_units -time ps -time ps\n",
+            "set_units ps\n",
+        ] {
+            refused(src, &netlist, &library)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_list_in_a_selector_names_what_its_queries_name() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("reg_to_reg", &library)?;
+    let read = |selectors: &str| {
+        let src = format!(
+            "create_clock -name clk -period 100 [get_ports clk]\nset_false_path {selectors}\n"
+        );
+        parse_sdc(&src, &netlist, &library)
+    };
+    // One kind is that kind, each object once.
+    assert_eq!(
+        read("-from [list [get_ports din] [get_ports {din clk}]]")?,
+        read("-from [get_ports {din clk}]")?
+    );
+    let mixed = read("-from [list [get_ports {din}] \\\n    [get_cells {ff1}]]")?;
+    let [Exception::FalsePath(FalsePath { path, .. })] = mixed.exceptions.as_slice() else {
+        return Err("one false path".into());
+    };
+    let Some(Selector {
+        objects: PathObjects::Any(members),
+        ..
+    }) = &path.from
+    else {
+        return Err("a selector of two kinds".into());
+    };
+    assert!(matches!(
+        members.as_slice(),
+        [PathObjects::Ports(_), PathObjects::Cells(_)]
+    ));
+    for selectors in [
+        "-from [list [get_ports din] [get_clocks clk]]",
+        "-from [list]",
+        "-from [list din]",
+        "-from [list [list [get_ports din]]]",
+        "-from [list [get_ports din]",
+        "-from [list [get_ports *]]",
+        "-from [list $port]",
+        "-from [list [expr 1]]",
+    ] {
+        assert!(read(selectors).is_err(), "{selectors}");
+    }
+    // A list names the objects of a selector, and nothing else.
+    for command in [
+        "set_load 1 [list [get_ports dout]]",
+        "set_input_delay 1 [list [get_ports din]]",
+        "set_propagated_clock [list [get_clocks clk]]",
+    ] {
+        let src = format!("create_clock -name clk -period 100\n{command}\n");
+        refused(&src, &netlist, &library)?;
+    }
     Ok(())
 }
