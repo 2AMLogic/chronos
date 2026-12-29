@@ -1005,6 +1005,12 @@ impl Simulator for Fake {
         Ok(toggles
             .iter()
             .map(|t| {
+                if t.outputs_after.is_some() {
+                    return Toggled {
+                        supply_fc: [11.0, 23.0],
+                        rest_ps: [0.0; 2],
+                    };
+                }
                 let r = &t.from;
                 assert!(t.settle_ps >= 2000.0, "{t:?}");
                 let mut levels: BTreeMap<&str, bool> = r.resets.iter().copied().collect();
@@ -1841,6 +1847,7 @@ fn input_power_groups_select_one_value_for_each_passive_edge_and_no_other() {
                 })
                 .collect()
         };
+        let mut reset_tables = common::ResetTables::default();
         let (mut held, mut changed) = (0, 0);
         for &pin in &inputs {
             let mut found = groups(&lib, latch.cell, pin, pin);
@@ -1867,6 +1874,16 @@ fn input_power_groups_select_one_value_for_each_passive_edge_and_no_other() {
                     *after.get_mut(pin).unwrap() ^= true;
                     let after_state =
                         forced(&after).unwrap_or(if open(&after) { after["D"] } else { state });
+                    if let Some(reset) = latch.pins.iter().find(|p| p.name == pin) {
+                        reset_tables.edge(
+                            cell,
+                            pin,
+                            &levels,
+                            after[pin] == reset.active_high,
+                            &outputs(&levels, state),
+                            &outputs(&after, after_state),
+                        );
+                    }
                     let holds = state == after_state
                         && outputs(&levels, state) == outputs(&after, after_state);
                     let selected: Vec<_> = found
@@ -1927,6 +1944,7 @@ fn input_power_groups_select_one_value_for_each_passive_edge_and_no_other() {
                 }
             }
         }
+        reset_tables.check(cell, &SWEEP);
         // Without a pin: the data against the closed latch, both ways for
         // each bit. The open latch passes every data edge.
         if latch.pins.is_empty() {
@@ -2032,18 +2050,20 @@ fn enable_and_output_power_groups_follow_the_energies_and_split_each_edge_once()
                 share(false),
                 format!("{}/{pin} data fall", latch.cell),
             );
-            // Every group of the output names the data or the enable.
-            let all =
-                groups(&lib, latch.cell, pin, "D").len() + groups(&lib, latch.cell, pin, "E").len();
-            assert_eq!(
-                lib.cell(latch.cell)
-                    .unwrap()
-                    .pin(pin)
-                    .unwrap()
-                    .internal_power
-                    .len(),
-                all
-            );
+            for group in &lib
+                .cell(latch.cell)
+                .unwrap()
+                .pin(pin)
+                .unwrap()
+                .internal_power
+            {
+                let related = group.related_pin.as_deref().unwrap();
+                assert!(
+                    related == "D"
+                        || related == "E"
+                        || latch.pins.iter().any(|p| p.name == related)
+                );
+            }
         }
         // Each enable edge is accounted once: the opening edge through the
         // enable pin's group, a change through the output groups, the

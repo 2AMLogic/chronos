@@ -7,6 +7,7 @@
 //! its runner for hand-written decks, shared by the live targets.
 
 pub mod ngspice;
+pub mod power_deck;
 
 use chronos::liberty::{Expr, Library, Table, TimingType};
 use chronos::sta::{self, Adjustment, Analysis, Transition};
@@ -679,5 +680,98 @@ fn timed_under(kind: Option<TimingType>, analysis: sta::Analysis) -> Option<bool
         (Some(SetupRising | SetupFalling), sta::Analysis::Max) => Some(true),
         (Some(HoldRising | HoldFalling), sta::Analysis::Min) => Some(false),
         _ => None,
+    }
+}
+
+type OutputTableKey = (String, String, String, bool);
+/// Collect the conditional output tables expected from a fixture's truth table.
+/// Both stand-ins return 11 fC on assertion and 23 fC on release.
+#[derive(Default)]
+#[allow(dead_code)]
+pub struct ResetTables(std::collections::BTreeMap<OutputTableKey, (f64, usize, usize)>);
+
+#[allow(dead_code)]
+impl ResetTables {
+    pub fn edge(
+        &mut self,
+        cell: &chronos::liberty::Cell,
+        pin: &str,
+        levels: &std::collections::BTreeMap<&str, bool>,
+        asserting: bool,
+        before: &[bool],
+        after: &[bool],
+    ) {
+        use chronos::liberty::Direction;
+        let switching = before.iter().zip(after).filter(|(a, b)| a != b).count();
+        let rising = before
+            .iter()
+            .zip(after)
+            .filter(|(a, b)| !**a && **b)
+            .count();
+        let when = cell
+            .pins
+            .iter()
+            .filter(|p| p.direction == Direction::Input && p.name != pin)
+            .map(|p| {
+                if levels[p.name.as_str()] {
+                    p.name.clone()
+                } else {
+                    format!("!{}", p.name)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        let outputs = cell
+            .pins
+            .iter()
+            .filter(|p| p.direction == Direction::Output);
+        for ((output, a), b) in outputs.zip(before).zip(after) {
+            if a != b {
+                self.0.insert(
+                    (output.name.clone(), pin.to_owned(), when.clone(), *b),
+                    (if asserting { 11.0 } else { 23.0 }, rising, switching),
+                );
+            }
+        }
+    }
+
+    pub fn check(mut self, cell: &chronos::liberty::Cell, sweep: &chronos_char::Sweep<'_>) {
+        for pin in &cell.pins {
+            let mut keys = std::collections::BTreeSet::new();
+            for g in &pin.internal_power {
+                assert!(
+                    keys.insert((&g.related_pin, &g.when)),
+                    "{}/{}: duplicate group {g:?}",
+                    cell.name,
+                    pin.name
+                );
+                let Some(when) = &g.when else { continue };
+                if pin.direction != chronos::liberty::Direction::Output {
+                    continue;
+                }
+                let related = g.related_pin.as_ref().unwrap();
+                for (rise, table) in [(true, &g.rise_power), (false, &g.fall_power)] {
+                    let Some(table) = table else { continue };
+                    let key = (pin.name.clone(), related.clone(), when.clone(), rise);
+                    let (charge, rising, switching) = self
+                        .0
+                        .remove(&key)
+                        .unwrap_or_else(|| panic!("{}: unexpected {key:?}", cell.name));
+                    for &slew in sweep.slews_ps {
+                        for &load in sweep.loads_ff {
+                            let volts = sweep.corner.voltage;
+                            let share = (charge * volts - rising as f64 * load * volts * volts)
+                                / switching as f64;
+                            assert!(
+                                (share - table.eval(slew, load)).abs() < 1e-9,
+                                "{} {key:?} at {slew} ps/{load} fF",
+                                cell.name
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(self.0.is_empty(), "{}: missing {:?}", cell.name, self.0);
     }
 }

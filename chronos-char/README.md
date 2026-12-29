@@ -9,14 +9,15 @@ for a flip-flop with an asynchronous clear, a preset or both, the delay and
 transition from each pin's assertion to each output and its recovery and
 removal times, besides the leakage of every resting state of a flip-flop,
 the energy of its clock edges, that of the output edges a clear or preset
-assertion causes and that of the data, clear and preset edges that move no
-output. For a latch it measures data-to-output
+assertion or release causes and that of the data, clear and preset edges
+that move no output. For a latch it measures data-to-output
 and enable-to-output delay and transition and setup and hold times against
 the closing edge of the enable, the same assertion, recovery and removal
 tables for an asynchronous clear or preset pin, the leakage of every
 resting state, the energy of both enable edges and of an opening edge that
-changes the output, the energy of the data through the open latch, and
-that of the data, clear, preset and enable edges that move no output.
+changes the output, the energy of the data through the open latch,
+the output energy of clear and preset edges, and the energy of input edges
+that move no output.
 For a tri-state buffer or inverter it also measures enable and disable
 delay and the capacitance of the released output (see [Three-state
 cells](#three-state-cells)).
@@ -431,8 +432,8 @@ behind it, the settled reference plus the trials of the search.
 ### Power of a flip-flop
 
 The power of a flip-flop depends on its stored bit. Leakage includes the
-asserted clear and preset states. Clock energy is measured with the
-asynchronous pins inactive and data stable around every measured edge.
+asserted clear and preset states. Clock energy is measured with the data stable around every measured edge,
+including while one or both asynchronous pins are asserted.
 
 - **Leakage.** Every realizable resting state has its own deck. The clock
   and data can each rest at either physical level, with either stored bit
@@ -482,13 +483,13 @@ asynchronous pins inactive and data stable around every measured edge.
   less C·V² for **each** loaded output that rises and zero for each that
   falls. This uses the same [`internal_energy`](src/lib.rs) calculation
   as a combinational arc, with no rest before the ramp.
-- **The groups.** The clock pin has two `internal_power` groups, one per
+- **The groups.** With reset released, the clock pin has two `internal_power` groups, one per
   stored bit (`when : "!IQ"` and `when : "IQ"`), containing both holding
   clock edges. They were measured with the asynchronous pins inactive, so
   with one the conditions require that too (`RN&!IQ`, `!P&IQ`), and with
-  both, every pin (`RN&!P&!IQ`, `RN&!P&IQ`). No clock energy is stated for
-  an asserted clear or preset: a consumer selects no group there and so
-  does not count the clock's energy during reset. The
+  both, every pin (`RN&!P&!IQ`, `RN&!P&IQ`). While a clear or preset is asserted, the
+  clock has a group per held data level and forced bit, with the charge of
+  each clock edge measured under that combination of pin levels. The
   additional cell-wide capture energy, above the hold energy of the old
   bit, is divided equally among the output pins. Each output has one
   group without a `when`, holding its share on the rise and on the fall:
@@ -505,8 +506,8 @@ asynchronous pins inactive and data stable around every measured edge.
   energy allocation is calibrated with equal simultaneous loads; a
   two-dimensional Liberty table cannot describe arbitrary combinations
   of different output loads.
-- **Assertion edges.** An output that a clear or preset assertion switches
-  has one more `internal_power` group per such pin, with that pin as its
+- **Assertions with the clock at rest and the other pin released.** An
+  output that a clear or preset assertion switches has one more `internal_power` group per such pin, with that pin as its
   `related_pin` and no `when`, as the timing arc has none. It states the
   table of the output's edge alone: `fall_power` for an output that falls,
   such as Q on a clear, and `rise_power` for one that rises, such as QN on a
@@ -542,7 +543,7 @@ asynchronous pins inactive and data stable around every measured edge.
   asserted state is realizable with the same bit and every output at the
   same level: in a dual-control cell that includes an edge of one pin while
   the other holds the state both force. An edge that changes the bit or an
-  output selects no group.
+  output selects no such input group.
 - **Their decks.** One deck per group and grid point brings the cell to the
   starting state as a resting-state deck does, moves the pin over a ramp of
   the table's slew, rests, and moves it back. Each rest is at least 2 ns of
@@ -554,13 +555,25 @@ asynchronous pins inactive and data stable around every measured edge.
   times the supply less the leakage of the state the edge rests in, with no
   load deducted. It is signed: a rising D with the clock low reads about
   −4.5 fJ on `DFFRN` and the fall 18.9 fJ.
-- **Scope.** The clock power groups cover the inactive-reset case. The
-  assertion groups are measured with the clock at its inactive level and the
-  other asynchronous pin inactive, and their lack of a `when` is no claim
-  about other states. Unmeasured are an output edge a pin causes with the
-  clock at its active level or with the other pin held, one caused by
-  releasing a pin while the other is held, simultaneous input transitions and
-  clock edges during reset. Latches have no assertion energy.
+- **Conditional reset energy.** With the clock at its active level, or
+  the other asynchronous pin held asserted at either clock level, the
+  characterizer pulses each clear or preset in turn. A release that lets
+  the other asserted pin drive an output has its own measured energy.
+  Each output that switches gets a group related to the pulsed pin. Its
+  `when` names the clock, data and other asynchronous pin in declaration
+  order. The output edge selects the table. For example, on a rising-edge
+  flip-flop with an active-low clear, Q's falling table under `CK&D`
+  measures the clear asserting with clock and data high. The original
+  clock-at-rest assertion group remains unconditional.
+- **Allocation and scope.** Each pulse loads every output equally. Each
+  edge's energy is the integral of supply current times voltage, corrected
+  for the following state's leakage and C·V² per rising output. Only the
+  outputs that switch share that energy, equally. The tables cover one
+  moving input at a time. The single- and dual-control fixture tests compare
+  the new output and clock entries with separate ngspice decks at each
+  grid point (`mos_reset_flip_flops_assert_at_the_reported_delays` and
+  `mos_flip_flop_with_clear_and_preset` in `sequential_ngspice`).
+
 
 ## Latches
 
@@ -741,11 +754,16 @@ that move no output have decks of their own.
 - **Without resting states.** A `Simulator` that does not implement
   `resting` gets a latch's timing tables with no leakage or power groups. A
   resting measurement that is implemented and fails is an error.
-- **Scope.** No energy is stated for an output edge that clear or preset
-  causes, or for inputs that switch together.
+- **Clear and preset output edges.** The pulse and allocation follow the
+  flip-flop rule above, with the physical enable level in the condition.
+  An assertion can switch a closed or an open latch. Releasing the last
+  asserted pin lets an open latch follow D again. With the other pin held,
+  the declared both-asserted levels determine which outputs switch on
+  assertion and release. The `mos_latches_with_reset_pins` test compares
+  the tables for `LATHR` and `LATLRP` with hand-written decks.
 
-Minimum pulse width, scan cells, the energy of a flip-flop's output
-switching by clear or preset, a latch the engine reads as transparent when
+Simultaneous input energy, minimum pulse width, scan cells,
+a latch the engine reads as transparent when
 it has a `clear` or `preset` (its data-to-output arc is timed as
 combinational), conditional timing groups, current-source models and a
 capsaicin backend are outside this implementation.
@@ -897,8 +915,8 @@ the preset's pull-down wins: the skeleton states `clear_preset_var1 : H`
 and `clear_preset_var2 : L`. The stand-in tests cover both polarities, a
 falling clock, the omitted, `N`, `T` and `X` values, the both-asserted
 check against each output's function with the two values equal as well as
-complementary, the twenty leakage conditions, the clock energy stated only
-with both pins inactive, and the STA paths and checks of each pin. The
+complementary, the twenty leakage conditions, clock energy under each
+reset combination, and the STA paths and checks of each pin. The
 [live test](tests/sequential_ngspice.rs) confirms every recovery and
 removal point of each pin with hand-written decks, the other pin held
 inactive, compares each assertion delay and transition of both pins on

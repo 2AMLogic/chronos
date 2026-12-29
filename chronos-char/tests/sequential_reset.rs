@@ -533,6 +533,12 @@ impl Simulator for Fake {
         Ok(toggles
             .iter()
             .map(|t| {
+                if t.outputs_after.is_some() {
+                    return Toggled {
+                        supply_fc: [11.0, 23.0],
+                        rest_ps: [0.0; 2],
+                    };
+                }
                 let mut state = t.from.clone();
                 let supply_fc = [0, 1].map(|_| {
                     let mut levels: BTreeMap<&str, bool> = state.resets.iter().copied().collect();
@@ -541,6 +547,8 @@ impl Simulator for Fake {
                     let energy = edge_energy(t.pin, &levels, state.state_high);
                     if t.pin == "D" {
                         state.data_high = !state.data_high;
+                    } else if t.pin == "CK" {
+                        state.clock_high = !state.clock_high;
                     } else {
                         let reset = state.resets.iter_mut().find(|r| r.0 == t.pin).unwrap();
                         reset.1 = !reset.1;
@@ -1813,42 +1821,66 @@ fn leakage_groups_cover_asserted_and_inactive_clear_and_preset_states() {
 }
 
 #[test]
-fn clock_power_groups_are_selected_only_with_the_resets_released() {
+fn clock_power_groups_select_each_realisable_reset_and_data_state() {
     let text = characterize(LIB, &SWEEP, &Fake::new()).unwrap();
     let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
     for flop in &FLOPS {
-        let cell = lib.cell(flop.cell).unwrap();
-        let clock = &cell.pins.iter().find(|p| p.name == "CK").unwrap();
-        for levels in 0..1 << flop.pins.len() {
-            for iq in [false, true] {
-                let selected = clock
-                    .internal_power
-                    .iter()
-                    .filter(|group| {
-                        Expr::parse(group.when.as_deref().unwrap())
-                            .unwrap()
-                            .eval(&|name: &str| {
-                                Some(match name {
-                                    "IQ" => iq,
-                                    other => {
-                                        let i = flop
-                                            .pins
-                                            .iter()
-                                            .position(|pin| pin.name == other)
-                                            .unwrap_or_else(|| {
-                                                panic!("unexpected variable {other}")
-                                            });
-                                        levels & (1 << i) != 0
-                                    }
-                                })
-                            })
-                    })
-                    .count();
-                // The energies were measured with every pin inactive.
-                let released = (0..flop.pins.len())
-                    .all(|i| (levels & (1 << i) != 0) != flop.pins[i].active_high);
-                let expected = usize::from(released);
-                assert_eq!(selected, expected, "{} levels={levels} IQ={iq}", flop.cell);
+        let clock = lib.cell(flop.cell).unwrap().pin("CK").unwrap();
+        for code in 0..1 << flop.pins.len() {
+            let mut levels: BTreeMap<&str, bool> = flop
+                .pins
+                .iter()
+                .enumerate()
+                .map(|(i, pin)| (pin.name, code & (1 << i) != 0))
+                .collect();
+            let asserted: Vec<_> = flop
+                .pins
+                .iter()
+                .filter(|pin| levels[pin.name] == pin.active_high)
+                .collect();
+            let forced = match asserted.as_slice() {
+                [] => None,
+                [pin] => Some(pin.state_high),
+                _ => Some(flop.both.unwrap().0),
+            };
+            for data in [false, true] {
+                levels.insert("D", data);
+                for iq in [false, true] {
+                    levels.insert("IQ", iq);
+                    let selected: Vec<_> = clock
+                        .internal_power
+                        .iter()
+                        .filter(|g| {
+                            Expr::parse(g.when.as_deref().unwrap())
+                                .unwrap()
+                                .eval(&|name| Some(levels[name]))
+                        })
+                        .collect();
+                    assert_eq!(
+                        selected.len(),
+                        usize::from(forced.is_none_or(|bit| bit == iq)),
+                        "{} {levels:?}",
+                        flop.cell
+                    );
+                    if let Some(bit) = forced.filter(|bit| *bit == iq) {
+                        let group = selected[0];
+                        assert_eq!(group.related_pin.as_deref(), Some("CK"));
+                        for (initial, table) in
+                            [(false, &group.rise_power), (true, &group.fall_power)]
+                        {
+                            levels.insert("CK", initial);
+                            let expected = edge_energy("CK", &levels, bit);
+                            for &slew in SWEEP.slews_ps {
+                                for &load in SWEEP.loads_ff {
+                                    assert!(
+                                        (table.as_ref().unwrap().eval(slew, load) - expected).abs()
+                                            < 1e-9
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1870,7 +1902,7 @@ fn assertion_power_groups_share_the_event_energy_between_the_outputs() {
                 let groups: Vec<_> = output
                     .internal_power
                     .iter()
-                    .filter(|g| g.related_pin.as_deref() == Some(reset.name))
+                    .filter(|g| g.related_pin.as_deref() == Some(reset.name) && g.when.is_none())
                     .collect();
                 let [group] = groups.as_slice() else {
                     panic!("{}/{} {}: {groups:?}", flop.cell, output.name, reset.name)
@@ -1958,6 +1990,7 @@ fn input_power_groups_select_one_value_for_each_holding_edge_and_no_other() {
                 })
                 .collect()
         };
+        let mut reset_tables = common::ResetTables::default();
         let (mut held, mut changed) = (0, 0);
         for &pin in inputs.iter().filter(|&&pin| pin != "CK") {
             let groups = &cell
@@ -1979,6 +2012,22 @@ fn input_power_groups_select_one_value_for_each_holding_edge_and_no_other() {
                     let mut after = levels.clone();
                     *after.get_mut(pin).unwrap() ^= true;
                     let after_state = forced(&after).unwrap_or(state);
+                    if let Some(reset) = flop.pins.iter().find(|p| p.name == pin).filter(|_| {
+                        levels["CK"] == flop.rising
+                            || flop
+                                .pins
+                                .iter()
+                                .any(|p| p.name != pin && levels[p.name] == p.active_high)
+                    }) {
+                        reset_tables.edge(
+                            cell,
+                            pin,
+                            &levels,
+                            after[pin] == reset.active_high,
+                            &outputs(&levels, state),
+                            &outputs(&after, after_state),
+                        );
+                    }
                     let holds = state == after_state
                         && outputs(&levels, state) == outputs(&after, after_state);
                     let selected: Vec<_> = groups
@@ -2024,6 +2073,7 @@ fn input_power_groups_select_one_value_for_each_holding_edge_and_no_other() {
                 }
             }
         }
+        reset_tables.check(cell, &SWEEP);
         // Eight data edges with the pins released, and more with them.
         assert!(held > 8, "{}: {held}", flop.cell);
         assert!(changed > 0, "{}", flop.cell);
@@ -2073,12 +2123,24 @@ fn a_resting_state_with_both_pins_asserted_follows_the_first_variable() {
         preset.iter().all(|when| when.ends_with("&IQ")),
         "{preset:?}"
     );
-    // The clock energy is stated only with both pins inactive.
+    // Clock groups with a pin asserted also name the held data and forced bit.
     let clock = cell.pin("CK").unwrap();
     let whens: Vec<_> = clock
         .internal_power
         .iter()
         .map(|group| group.when.clone().unwrap())
         .collect();
-    assert_eq!(whens, ["!P&RN&!IQ", "!P&RN&IQ"]);
+    assert_eq!(
+        whens,
+        [
+            "!P&RN&!IQ",
+            "!P&RN&IQ",
+            "!P&!D&!RN&!IQ",
+            "P&!D&!RN&!IQ",
+            "P&!D&RN&IQ",
+            "!P&D&!RN&!IQ",
+            "P&D&!RN&!IQ",
+            "P&D&RN&IQ"
+        ]
+    );
 }

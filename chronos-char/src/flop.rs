@@ -59,9 +59,10 @@
 //! energy is the supply charge less the leakage of the asserted rest and the
 //! load energy of each output that rises, divided equally between the
 //! outputs. Each group states the table of its output's edge alone. The
-//! clock rests inactive and the other asynchronous pin is inactive: an
-//! output edge caused with the clock at its other level, with the other pin
-//! held, or by releasing one of two asserted pins is not measured.
+//! unconditional group is measured with the clock and the other control
+//! inactive. Conditional groups use reset pulses at the active clock level
+//! and with the other control held. A switching release gets the table of
+//! its own output edge. A clock pulsed under reset draws its own input energy.
 //!
 //! The tables from a pin's assertion to each output are direct measurements
 //! on the grid of the clock-to-output tables, the assertion slew in place
@@ -1580,7 +1581,7 @@ pub(super) fn term(pin: &str, high: bool) -> String {
 /// bit. `switching` leaves one pin out, whose own edges the condition is for.
 pub(super) fn rest_condition(
     cell: &Cell,
-    state: &str,
+    state: Option<&str>,
     rest: &Rest<'_>,
     switching: Option<&str>,
 ) -> String {
@@ -1601,7 +1602,7 @@ pub(super) fn rest_condition(
             };
             term(&pin.name, high)
         })
-        .chain([term(state, rest.state_high)])
+        .chain(state.map(|name| term(name, rest.state_high)))
         .collect::<Vec<_>>()
         .join("&")
 }
@@ -1755,9 +1756,10 @@ fn power<'a>(
             current[usize::from(rest.clock_high)][usize::from(rest.data_high)]
                 [usize::from(rest.state_high)] = a;
         }
-        leakage
-            .states
-            .push((rest_condition(cell, &ff.variable1, rest, None), a * volts));
+        leakage.states.push((
+            rest_condition(cell, Some(&ff.variable1), rest, None),
+            a * volts,
+        ));
     }
 
     // Subtract the leakage of the rest that follows the edge and the
@@ -1967,174 +1969,262 @@ fn power<'a>(
             });
         }
     }
-    powers.extend(input_powers(
+    powers.extend(pulse_powers(
         job,
-        flop.data,
         &ff.variable1,
         &flop.outputs,
         &pins,
         &states,
         &amperes,
-        None,
     )?);
     Ok((leakage, powers))
 }
 
-/// The groups of the data, clear and preset pins: the energy of each edge
-/// that holds the stored bit and every output, from the resting states in
-/// `states` with their currents in `amperes`. `data` is the data pin,
-/// `variable` the name of the stored bit and `pins` the asynchronous pins in
-/// the order of [`Rest::resets`]. A latch also names the edge that opens it
-/// in `opening`, and its enable pin then takes groups for the edges it makes
-/// while an asynchronous pin is asserted.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn input_powers<'a>(
+/// The three resting states of a pulse. Releasing a reset can leave a
+/// closed latch or a flip-flop storing a different bit from the initial one.
+struct Pulse<'a> {
+    pin: &'a str,
+    first: Transition,
+    from: usize,
+    to: usize,
+    back: usize,
+}
+
+/// Power on an input that toggles without changing the bit or any outputs,
+/// or on the outputs that switch in response to an isolated reset edge.
+pub(super) fn pulse_powers<'a>(
     job: &Job<'_>,
-    data: &'a str,
     variable: &str,
     outputs: &[Output<'a>],
     pins: &[&ResetPin<'a>],
     states: &[Rest<'a>],
     amperes: &[f64],
-    opening: Option<Transition>,
 ) -> Result<Vec<Power<'a>>, Error> {
     let cell = job.cell;
-    let sweep = job.sweep;
-    let t = job.thresholds;
-    let volts = sweep.corner.voltage;
-    // The level of each output in a resting state.
-    let levels = |rest: &Rest<'_>| -> Vec<bool> {
-        let both = pins.len() == 2
-            && pins
+    let latch = cell.ff.is_none();
+    let asserted = |r: &Rest<'_>| {
+        pins.iter()
+            .zip(&r.resets)
+            .filter(|(pin, (_, high))| pin.active_high == *high)
+            .count()
+    };
+    let levels: Vec<Vec<bool>> = states
+        .iter()
+        .map(|r| {
+            let both = asserted(r) == 2;
+            outputs
                 .iter()
-                .zip(&rest.resets)
-                .all(|(pin, &(_, high))| high == pin.active_high);
-        outputs
-            .iter()
-            .map(|output| match output.both_high {
-                Some(high) if both => high,
-                _ => rest.state_high != output.inverting,
-            })
-            .collect()
-    };
-    // Each toggle to measure: the switching pin, the state it starts from
-    // and returns to, the state in between, and the direction of its first
-    // edge. A case is taken only where both states are realizable with the
-    // same bit and output levels. The data starts at the stored bit; an open
-    // latch with no pin asserted has no state with the data against it. An
-    // asynchronous pin starts released and asserts; its release is the edge
-    // back. A latch's enable starts closed, with a pin asserted.
-    let same = |a: &Rest<'_>, b: &Rest<'_>| {
-        (a.clock_high, a.data_high, a.state_high) == (b.clock_high, b.data_high, b.state_high)
-            && a.resets == b.resets
-    };
-    let index = |rest: &Rest<'_>| states.iter().position(|state| same(state, rest));
-    let mut cases = Vec::new();
-    let mut case = |pin: &'a str, from: usize, other: Rest<'a>, first: Transition| {
-        if let Some(to) = index(&other) {
-            if levels(&states[from]) == levels(&states[to]) {
-                cases.push((pin, from, to, first));
-            }
-        }
-    };
+                .map(|output| {
+                    if both {
+                        output.both_high.expect("both controls asserted")
+                    } else {
+                        r.state_high != output.inverting
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let index = |r: &Rest<'_>| states.iter().position(|s| s == r);
+    let mut pulses = Vec::new();
     for (from, state) in states.iter().enumerate() {
-        if state.data_high != state.state_high {
-            continue;
+        let mut holding = |pin, first, other: Rest<'a>| {
+            if let Some(to) = index(&other) {
+                pulses.push(Pulse {
+                    pin,
+                    first,
+                    from,
+                    to,
+                    back: from,
+                });
+            }
+        };
+        if state.data_high == state.state_high {
+            let mut toggled = state.clone();
+            toggled.data_high = !state.data_high;
+            holding(
+                state.data,
+                if state.data_high { Fall } else { Rise },
+                toggled,
+            );
         }
-        let mut toggled = state.clone();
-        toggled.data_high = !state.data_high;
-        let first = if state.data_high { Fall } else { Rise };
-        case(data, from, toggled, first);
-    }
-    for (i, reset) in pins.iter().enumerate() {
-        for (from, state) in states.iter().enumerate() {
+        let active = state.clock_high == (state.clock_edge == Rise);
+        let held = asserted(state) > 0;
+        if held && !active {
+            let mut toggled = state.clone();
+            toggled.clock_high = !state.clock_high;
+            holding(state.clock, state.clock_edge, toggled);
+        }
+        for (i, reset) in pins.iter().enumerate() {
             if state.resets[i].1 == reset.active_high {
                 continue;
             }
-            let mut asserted = state.clone();
-            asserted.resets[i].1 = reset.active_high;
-            case(reset.pin, from, asserted, reset.assertion_edge());
-        }
-    }
-    if let Some(opening) = opening {
-        for (from, state) in states.iter().enumerate() {
-            let asserted = pins
+            let mut driven = state.resets.clone();
+            driven[i].1 = reset.active_high;
+            // An asserted control (or both together) forces a unique rest.
+            let to = states
                 .iter()
-                .zip(&state.resets)
-                .any(|(pin, &(_, high))| high == pin.active_high);
-            // Closed is the level the opening edge leaves.
-            if !asserted || state.clock_high == (opening == Rise) {
+                .position(|s| {
+                    s.clock_high == state.clock_high
+                        && s.data_high == state.data_high
+                        && s.resets == driven
+                })
+                .expect("a resting state for every asserted combination");
+            let keeps_bit = states[to].state_high == state.state_high;
+            let keeps_outputs = levels[to] == levels[from];
+            if keeps_outputs && !keeps_bit {
+                // The bit changes internally, but no external output switches.
                 continue;
             }
-            let mut opened = state.clone();
-            opened.clock_high = !state.clock_high;
-            case(state.clock, from, opened, opening);
+            if !keeps_outputs && !latch && !active && !held {
+                // The original unconditional flip-flop assertion group covers this edge.
+                continue;
+            }
+            let back = if held || (latch && active) || keeps_bit {
+                from
+            } else {
+                let mut released = state.clone();
+                released.state_high = states[to].state_high;
+                index(&released).expect("the cell retains the reset bit")
+            };
+            pulses.push(Pulse {
+                pin: reset.pin,
+                first: reset.assertion_edge(),
+                from,
+                to,
+                back,
+            });
         }
     }
 
-    let settle_ps = sweep.setup_hold.settled_ps.max(POWER_SETTLED_PS);
-    let mut powers: Vec<Power<'a>> = Vec::new();
-    for (pin, from, to, first) in cases {
-        let when = rest_condition(cell, variable, &states[from], Some(pin));
-        let mut values = [Vec::new(), Vec::new()];
-        for &slew in sweep.slews_ps {
-            let ramps_ps = [t.ramp_ps(slew, first)?, t.ramp_ps(slew, other(first))?];
-            for &load_ff in sweep.loads_ff {
-                let toggle = Toggle {
-                    from: states[from].clone(),
-                    pin,
-                    ramps_ps,
-                    settle_ps,
-                    load_ff,
-                };
-                let outcomes =
-                    job.simulator
-                        .toggle(cell, sweep.corner, std::slice::from_ref(&toggle))?;
-                let [outcome] = outcomes.as_slice() else {
-                    return Err(Error::Measurement(format!(
-                        "{} {toggle:?}: expected one outcome, got {}",
-                        cell.name,
-                        outcomes.len()
-                    )));
-                };
-                // The first edge rests in the other state, the return in
-                // the starting one. No load is charged: no output moves.
-                for (i, rest) in [to, from].into_iter().enumerate() {
-                    let (supply_fc, rest_ps) = (outcome.supply_fc[i], outcome.rest_ps[i]);
-                    let energy = internal_energy(
-                        volts,
-                        supply_fc,
-                        [0.0, rest_ps],
-                        0.0,
-                        amperes[rest],
-                        false,
-                        0.0,
+    let mut powers = Vec::new();
+    for Pulse {
+        pin,
+        first,
+        from,
+        to,
+        back,
+    } in pulses
+    {
+        let start = &states[from];
+        let currents = [amperes[to], amperes[back]];
+        if levels[from] == levels[to] && levels[to] == levels[back] {
+            let [out, back] = pulse_energies(job, start, pin, first, None, currents, [0; 2])?;
+            let (rise, fall) = if first == Rise {
+                (out, back)
+            } else {
+                (back, out)
+            };
+            powers.push(Power {
+                pin,
+                related: pin,
+                when: Some(rest_condition(cell, Some(variable), start, Some(pin))),
+                rise: Some(rise),
+                fall: Some(fall),
+            });
+            continue;
+        }
+        let after: Vec<_> = levels[to]
+            .iter()
+            .zip(&levels[back])
+            .map(|(&a, &b)| [a, b])
+            .collect();
+        let transitions = [(&levels[from], &levels[to]), (&levels[to], &levels[back])];
+        let rising = transitions.map(|(a, b)| a.iter().zip(b).filter(|(a, b)| !**a && **b).count());
+        let switching = transitions.map(|(a, b)| a.iter().zip(b).filter(|(a, b)| a != b).count());
+        let energies = pulse_energies(job, start, pin, first, Some(&after), currents, rising)?;
+        let when = rest_condition(cell, None, start, Some(pin));
+        for (i, output) in outputs.iter().enumerate() {
+            let mut power = Power {
+                pin: output.pin,
+                related: pin,
+                when: Some(when.clone()),
+                rise: None,
+                fall: None,
+            };
+            for (phase, (a, b)) in transitions.iter().enumerate() {
+                if a[i] != b[i] {
+                    let table = if b[i] {
+                        &mut power.rise
+                    } else {
+                        &mut power.fall
+                    };
+                    *table = Some(
+                        energies[phase]
+                            .iter()
+                            .map(|e| e / switching[phase] as f64)
+                            .collect(),
                     );
-                    if !energy.is_finite() || !rest_ps.is_finite() || rest_ps < 0.0 {
-                        return Err(Error::Measurement(format!(
-                            "{}/{pin}: supply charge {supply_fc} fC over a rest of {rest_ps} ps",
-                            cell.name
-                        )));
-                    }
-                    values[i].push(energy);
                 }
             }
+            if power.rise.is_some() || power.fall.is_some() {
+                powers.push(power);
+            }
         }
-        let [out, back] = values;
-        let (rise, fall) = if first == Rise {
-            (out, back)
-        } else {
-            (back, out)
-        };
-        powers.push(Power {
-            pin,
-            related: pin,
-            when: Some(when),
-            rise: Some(rise),
-            fall: Some(fall),
-        });
     }
     Ok(powers)
+}
+
+/// Cell-wide energy of each edge, from the measured supply charge less
+/// the leakage of its following rest and the load of every output that rises.
+fn pulse_energies(
+    job: &Job<'_>,
+    from: &Rest<'_>,
+    pin: &str,
+    first: Transition,
+    outputs_after: Option<&[[bool; 2]]>,
+    amperes: [f64; 2],
+    rising: [usize; 2],
+) -> Result<[Vec<f64>; 2], Error> {
+    let sweep = job.sweep;
+    let mut pulses = Vec::new();
+    for &slew in sweep.slews_ps {
+        let ramps_ps = [
+            job.thresholds.ramp_ps(slew, first)?,
+            job.thresholds.ramp_ps(slew, other(first))?,
+        ];
+        for &load_ff in sweep.loads_ff {
+            pulses.push(Toggle {
+                from: from.clone(),
+                pin,
+                outputs_after,
+                ramps_ps,
+                load_ff,
+                settle_ps: sweep.setup_hold.settled_ps.max(POWER_SETTLED_PS),
+            });
+        }
+    }
+    let readings = job.simulator.toggle(job.cell, sweep.corner, &pulses)?;
+    if readings.len() != pulses.len() {
+        return Err(Error::Measurement(format!(
+            "{}/{pin}: expected {} toggle outcomes, got {}",
+            job.cell.name,
+            pulses.len(),
+            readings.len()
+        )));
+    }
+    let mut values = [Vec::new(), Vec::new()];
+    for (pulse, reading) in pulses.iter().zip(readings) {
+        for phase in 0..2 {
+            let rest_ps = reading.rest_ps[phase];
+            let energy = internal_energy(
+                sweep.corner.voltage,
+                reading.supply_fc[phase],
+                [0.0, rest_ps],
+                0.0,
+                amperes[phase],
+                rising[phase] != 0,
+                pulse.load_ff * rising[phase] as f64,
+            );
+            if !energy.is_finite() || !rest_ps.is_finite() || rest_ps < 0.0 {
+                return Err(Error::Measurement(format!(
+                    "{}/{pin}: invalid energy from {reading:?}",
+                    job.cell.name
+                )));
+            }
+            values[phase].push(energy);
+        }
+    }
+    Ok(values)
 }
 
 #[cfg(test)]

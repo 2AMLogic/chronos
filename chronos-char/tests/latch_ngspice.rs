@@ -843,6 +843,12 @@ fn mos_latches_with_reset_pins() {
     let resolution = SETTINGS.limits.resolution_ps;
     for latch in &RESET_LATCHES {
         let cell = lib.cell(latch.cell).unwrap();
+        common::power_deck::check_reset_power(
+            cell,
+            &SWEEP,
+            "latch_reset.sp",
+            latch.opening == Rise,
+        );
         let closing = latch.closing();
         let kinds = match closing {
             Rise => (TimingType::RecoveryRising, TimingType::RemovalRising),
@@ -987,7 +993,7 @@ fn mos_latches_with_reset_pins() {
     // eighteen for LATLRP, each realizable state of the enable, the data,
     // the pins and the bit selecting exactly one, an asserted pin holding
     // its state at either data level.
-    // The enable states its energies only with every pin inactive, and
+    // The enable has two stored-bit groups with every pin inactive, and
     // each output has a group related to the data and one related to the
     // enable.
     for latch in &RESET_LATCHES {
@@ -1109,13 +1115,18 @@ fn mos_latches_with_reset_pins() {
             assert!(g.rise_power.is_some() && g.fall_power.is_some());
         }
         for (output, _) in latch.outputs {
-            let groups = &cell.pin(output).unwrap().internal_power;
+            let groups: Vec<_> = cell
+                .pin(output)
+                .unwrap()
+                .internal_power
+                .iter()
+                .filter(|g| g.when.is_none())
+                .collect();
             let related: Vec<_> = groups
                 .iter()
                 .map(|g| g.related_pin.as_deref().unwrap())
                 .collect();
             assert_eq!(related, ["D", "E"], "{}/{output}", latch.cell);
-            assert!(groups.iter().all(|g| g.when.is_none()));
             assert!(groups
                 .iter()
                 .all(|g| g.rise_power.is_some() && g.fall_power.is_some()));
@@ -2330,150 +2341,7 @@ fn a_tied_high_pin_s_current_stays_out_of_the_data_energy() {
     }
 }
 
-// The rest after the measured edge of a hand-written input deck, in ps, and
-// the tail of it over which the deck averages the current of the new state.
-const INPUT_REST: f64 = 1000.0;
-const INPUT_TAIL: f64 = 300.0;
-// A table entry and the hand-written deck may differ by this much, in fJ.
-const INPUT_TOLERANCE: f64 = 0.05;
-
-/// The energy in fJ of one edge of the input `pin` of a latch from the state
-/// `levels` (every other input and the stored bit), on a hand-written deck
-/// of its own timeline. With the data at the stored bit, the enable opens at
-/// 100 ps, closes at 300 ps and, for a state with the latch open, opens
-/// again at 500 ps; the data takes its level at 700 ps; the measured ramp
-/// starts at 1500 ps. An asynchronous pin that is not switching holds its
-/// level throughout. The energy is the supply integral from the start of
-/// the ramp less the current at the end of the run over the rest after the
-/// ramp. No output may leave its rail in that window.
-#[allow(clippy::too_many_arguments)]
-fn input_edge_energy(
-    file: &str,
-    cell: &str,
-    opens_high: bool,
-    pin: &str,
-    rises: bool,
-    levels: &BTreeMap<String, bool>,
-    slew: f64,
-    load: f64,
-) -> f64 {
-    let volts = SWEEP.corner.voltage;
-    let ramp_ps = ramp(slew);
-    let v = |high: bool| if high { volts } else { 0.0 };
-    let (before, after) = (v(!rises), v(rises));
-    let (closed, open) = (v(!opens_high), v(opens_high));
-    let state = v(levels["IQ"]);
-    let (at, end) = (1500.0, 1500.0 + ramp_ps + INPUT_REST);
-    let point = |at: f64, from: f64, to: f64| format!("{at}p {from} {}p {to}", at + ramp_ps);
-    let measured = point(at, before, after);
-    // The enable's level in the state, or before its measured edge.
-    let enable_level = if pin == "E" { !rises } else { levels["E"] };
-    let mut enable = vec![
-        format!("0 {closed}"),
-        point(100.0, closed, open),
-        point(300.0, open, closed),
-    ];
-    if v(enable_level) == open {
-        enable.push(point(500.0, closed, open));
-    }
-    if pin == "E" {
-        enable.push(measured.clone());
-    }
-    let data_level = v(if pin == "D" { !rises } else { levels["D"] });
-    let mut data = vec![format!("0 {state}"), point(700.0, state, data_level)];
-    if pin == "D" {
-        data.push(measured.clone());
-    }
-    let mut sources = format!(
-        "Ve e 0 PWL({})\nVd d 0 PWL({})\n",
-        enable.join(" "),
-        data.join(" ")
-    );
-    // The terminals of each fixture cell, then the supplies.
-    let (nodes, outputs): (&str, &[&str]) = match cell {
-        "LATH" => ("e d q", &["q"]),
-        "LATL" => ("d e q qn", &["q", "qn"]),
-        "LATHR" => ("e d rn q", &["q"]),
-        "LATLRP" => ("d rn e p q qn", &["q", "qn"]),
-        other => panic!("unexpected {other}"),
-    };
-    for (name, node) in [("RN", "rn"), ("P", "p")] {
-        if !nodes.split(' ').any(|n| n == node) {
-            continue;
-        }
-        if pin == name {
-            sources += &format!("V{node} {node} 0 PWL(0 {before} {measured})\n");
-        } else {
-            sources += &format!("V{node} {node} 0 {}\n", v(levels[name]));
-        }
-    }
-    let loads: String = outputs
-        .iter()
-        .map(|node| format!("Cload{node} {node} 0 {load}f\n"))
-        .collect();
-    let mut measures = vec![
-        format!(".meas tran supply INTEG i(Vdd) FROM={at}p TO={end}p"),
-        format!(
-            ".meas tran rest AVG i(Vdd) FROM={}p TO={end}p",
-            end - INPUT_TAIL
-        ),
-    ];
-    for node in outputs {
-        measures.push(format!(
-            ".meas tran min{node} MIN v({node}) FROM={at}p TO={end}p"
-        ));
-        measures.push(format!(
-            ".meas tran max{node} MAX v({node}) FROM={at}p TO={end}p"
-        ));
-    }
-    let step = (ramp_ps / 100.0).max(STEP).min(ramp_ps / 40.0);
-    let text = format!(
-        "* hand-written input edge: {cell} {pin} rises={rises} {levels:?}, {slew} ps, {load} fF
-.include models.sp
-.include {file}
-.temp 25
-.options reltol=1e-5
-Vdd v 0 {volts}
-{sources}X {nodes} v 0 {cell}
-{loads}.tran {step}p {end}p 0 {step}p
-{}
-.end
-",
-        measures.join("\n")
-    );
-    let log = common::ngspice::run(&text);
-    let read = |name: &str| {
-        log.lines()
-            .find_map(|line| {
-                let (key, value) = line.split_once('=')?;
-                (key.trim() == name)
-                    .then(|| value.split_whitespace().next()?.parse::<f64>().ok())?
-            })
-            .unwrap_or_else(|| panic!("no {name} in {log}"))
-    };
-    for node in outputs {
-        // Each output stays on one side of half the supply.
-        let (min, max) = (read(&format!("min{node}")), read(&format!("max{node}")));
-        assert!(
-            max < volts / 2.0 || min > volts / 2.0,
-            "{cell} {pin} rises={rises} {levels:?}: {node} moved, {min}..{max} V"
-        );
-    }
-    // The supply current is negative while the source delivers; fJ from C.
-    -(read("supply") - read("rest") * INPUT_REST * 1e-12) * volts * 1e15
-}
-
-/// The levels a `when` condition states, by name.
-fn stated(when: &str) -> BTreeMap<String, bool> {
-    when.split('&')
-        .map(|term| {
-            (
-                term.trim_start_matches('!').to_owned(),
-                !term.starts_with('!'),
-            )
-        })
-        .collect()
-}
+use common::power_deck::{input_edge_energy, stated};
 
 // Every entry of the data, clear, preset and enable groups of the edges
 // that move no output, for latches with no asynchronous pin, a clear, and a
@@ -2529,7 +2397,7 @@ fn mos_latch_input_edges_match_hand_written_decks() {
                                 let table = if rises { &g.rise_power } else { &g.fall_power };
                                 let found = energy(table, slew, load);
                                 let deck = input_edge_energy(
-                                    file, cell, opens_high, pin, rises, &levels, slew, load,
+                                    file, cell, opens_high, pin, rises, &levels, slew, load, None,
                                 );
                                 worst = worst.max((found - deck).abs());
                                 if slew == 8.0 && load == 2.0 {
@@ -2539,7 +2407,7 @@ fn mos_latch_input_edges_match_hand_written_decks() {
                                     );
                                 }
                                 assert!(
-                                    (found - deck).abs() <= INPUT_TOLERANCE,
+                                    (found - deck).abs() <= 0.05,
                                     "{cell}/{pin} `{when}` rises={rises} at {slew} ps and {load} fF: \
                                      table {found} vs deck {deck} fJ"
                                 );
