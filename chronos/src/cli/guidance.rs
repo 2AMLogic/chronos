@@ -1,4 +1,4 @@
-//! The JSON timing-guidance schema: what [`chronos::pnr_guidance`] states
+//! The JSON timing-guidance schema: what [`crate::pnr_guidance`] states
 //! for a design, as a deterministic JSON document for a timing-driven
 //! placement and routing flow.
 //!
@@ -9,7 +9,7 @@
 //! state is `null`, never zero: an unconstrained net has no slack, and a pin
 //! without a limit has none.
 
-use chronos::pnr_guidance::{CellDrive, Guidance, Limit, LimitViolation, NetGuidance};
+use crate::pnr_guidance::{CellDrive, Guidance, Limit, LimitViolation, NetGuidance};
 use serde::{Deserialize, Serialize};
 
 /// The timing guidance of one design.

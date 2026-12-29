@@ -68,6 +68,35 @@ block from its linked netlist, SDC constraints and SPEF, with a JSON summary of
 the checks the model hides. See
 [`fixtures/README.md`](fixtures/README.md#black-box-models) for its bounds.
 
+## Time a design
+
+The `chronos` command times your own Liberty library,
+gate-level Verilog, SDC and, optionally, SPEF. From the repository root:
+
+```sh
+cargo run -p chronos --bin chronos -- report \
+  --liberty fixtures/chronos_test_stdcells.lib \
+  --verilog fixtures/rc_pipeline/rc_pipeline.v \
+  --sdc fixtures/rc_pipeline/rc_pipeline.sdc \
+  --spef fixtures/rc_pipeline/rc_pipeline.spef \
+  --top rc_pipeline \
+  --out report.json
+```
+
+`report` writes the JSON timing report, `guidance` the JSON timing guidance for
+place and route, and `sdf` an SDF 3.0 file. All three take the options above.
+`--spef` is optional, and without `--top` the first module of the Verilog file
+is timed. `report` also takes `--no-clock-reconvergence` and `--wire-model`
+with `elmore` (the default), `two-moment`, `two-moment-ramp`,
+`effective-capacitance`, `effective-capacitance-ramp` or
+`effective-capacitance-ramp-wire`.
+
+The document goes to stdout; with `--out <file>` the same document goes to that
+file and stdout stays empty. The exit status is 0 when the analysis completed
+and the document is written, **even if slack is negative**, so read the slack
+from the document. A bad input, an invalid option or a failed write exits 1,
+with the reason on stderr.
+
 ## Why build this
 
 Digital and mixed-signal flows need two tightly coupled timing capabilities:

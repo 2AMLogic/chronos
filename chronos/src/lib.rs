@@ -47,6 +47,9 @@ mod cursor;
 #[cfg(test)]
 mod test_ngspice;
 
+#[cfg(feature = "cli")]
+#[doc(hidden)]
+pub mod cli;
 pub mod diagnostics;
 pub mod graph;
 pub mod liberty;
