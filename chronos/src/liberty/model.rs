@@ -771,13 +771,9 @@ impl Cell {
             };
             match inner.name {
                 "pin" => {
-                    has_unmodeled_pins |= inner.items.iter().any(|item| match item {
-                        Item::Attr(attr) => attr.name == "three_state",
-                        Item::ComplexAttr(attr) => attr.name == "three_state",
-                        Item::Group(_) => false,
-                    });
                     let name_span = inner.name_span;
                     let pin = Pin::from_group(inner, units, templates, &names)?;
+                    has_unmodeled_pins |= pin.tristate;
                     if pins.iter().any(|other| other.name == pin.name) {
                         return Err(LibertyError::DuplicateName {
                             group: "pin",
@@ -1222,6 +1218,8 @@ pub struct Pin {
     /// Whether the pin states a `three_state` attribute: its `function` is
     /// then not the whole of its value.
     pub tristate: bool,
+    /// The Boolean condition under which the output is high impedance.
+    pub three_state: Option<Expr>,
     /// The `capacitance` attribute, in femtofarads.
     pub capacitance: Option<f64>,
     /// The `rise_capacitance` attribute, in femtofarads.
@@ -1263,6 +1261,36 @@ pub struct Pin {
 }
 
 impl Pin {
+    /// The arc's sense before case analysis. A three-state control arc
+    /// without an explicit sense uses the polarity of the control in the
+    /// high-impedance condition. If it is absent from that expression
+    /// there is no edge. An ordinary arc keeps its stated sense.
+    pub(crate) fn arc_sense(&self, arc: &TimingArc) -> Option<Option<TimingSense>> {
+        if arc.timing_sense.is_some()
+            || !arc
+                .timing_type
+                .is_some_and(TimingType::is_three_state_control)
+        {
+            return Some(arc.timing_sense);
+        }
+        let (Some(condition), Some(related)) = (&self.three_state, &arc.related_pin) else {
+            return Some(None);
+        };
+        let (positive, negative) = condition.polarities(related);
+        // A disable enters high impedance. An enable leaves it.
+        let edges = if arc.timing_type == Some(TimingType::ThreeStateDisable) {
+            (positive, negative)
+        } else {
+            (negative, positive)
+        };
+        Some(Some(match edges {
+            (true, false) => TimingSense::PositiveUnate,
+            (false, true) => TimingSense::NegativeUnate,
+            (true, true) => TimingSense::NonUnate,
+            (false, false) => return None,
+        }))
+    }
+
     /// Table 1 of the Liberty Reference Manual R-2020.09 assigns the three
     /// library-wide maximum drive limits to output pins.
     fn output_default(&self, limit: Option<f64>) -> Option<f64> {
@@ -1286,6 +1314,7 @@ impl Pin {
             },
         )?;
         let function = expression(&group.items, "function", names)?;
+        let three_state = attribute(&group.items, "three_state")?;
         let mut timing = Vec::new();
         let mut internal_power = Vec::new();
         let mut min_pulse_width = Vec::new();
@@ -1311,11 +1340,11 @@ impl Pin {
             name,
             direction,
             function,
-            tristate: group.items.iter().any(|item| match item {
-                Item::Attr(attr) => attr.name == "three_state",
-                Item::ComplexAttr(attr) => attr.name == "three_state",
-                Item::Group(_) => false,
-            }),
+            tristate: three_state.is_some(),
+            three_state: match three_state {
+                Some(Attribute::Simple(attr)) => Some(parsed(attr, "three_state", names)?),
+                _ => None,
+            },
             capacitance: optional(&group.items, "capacitance", units.capacitance)?,
             rise_capacitance: optional(&group.items, "rise_capacitance", units.capacitance)?,
             fall_capacitance: optional(&group.items, "fall_capacitance", units.capacitance)?,
@@ -1847,7 +1876,7 @@ impl PowerTable {
 /// picoseconds, with their axes taken from the table itself or from its
 /// template; one that names the predefined `scalar` template keeps its one
 /// value alone. An arc of a `timing_type` the analysis does not time, such
-/// as `min_pulse_width` or `three_state_enable`, is read like any other: it
+/// as `max_clock_tree_path`, is read like any other: it
 /// keeps its type and its tables, and the graph alone decides what it does
 /// with them.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -2535,6 +2564,14 @@ pub enum TimingType {
 }
 
 impl TimingType {
+    pub(crate) fn is_non_sequential(self) -> bool {
+        matches!(self, Self::NonSeqSetupRising | Self::NonSeqHoldRising)
+    }
+
+    pub(crate) fn is_three_state_control(self) -> bool {
+        matches!(self, Self::ThreeStateEnable | Self::ThreeStateDisable)
+    }
+
     /// The type that a `timing_type` attribute names.
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {

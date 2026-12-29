@@ -17,27 +17,22 @@
 //!
 //! A setup, hold, recovery or removal arc is not an edge: it propagates
 //! nothing. It is kept as a [`TimingCheck`] on its pin, against the related
-//! pin. The related pin of a check or of a clock-to-output arc is the clock
-//! pin of a sequential cell. Timing starts at an input port and at such a
-//! clock pin, and ends at an output port and at a pin with a check; an
-//! `inout` port is both.
+//! pin. A sequential check or a clock-to-output arc makes its related pin
+//! a clock pin and a timing startpoint. A non-sequential check
+//! (`non_seq_setup_rising` or `non_seq_hold_rising`) checks against the
+//! rising edge of a clock reaching its related pin, without making it a
+//! startpoint. Timing also starts at input ports and ends at output ports
+//! and pins with checks. An `inout` port is both.
 //!
-//! Any other timing group is passed over: it is neither an edge nor a check.
-//! That is every `three_state_*` arc, `three_state_enable` and
-//! `three_state_disable` included; the non-sequential checks
-//! `non_seq_setup_rising` and `non_seq_hold_rising`, which a cell states
-//! between two of its own pins, such as the set and the reset of a
-//! flip-flop; and `max_clock_tree_path`, `min_clock_tree_path` and the
-//! `nochange_*` checks. A `min_pulse_width` or `minimum_period` group is
-//! neither an edge nor a check of the graph either, but it is not ignored:
-//! the analysis reads it from the cell, beside the pin's attributes and
-//! groups of the same limits ([`crate::sta`]).
-//! OpenSTA 3.1.0 differs: it times a `three_state_enable` and a
-//! `three_state_disable` arc as a delay from the enable pin to the output,
-//! and a `non_seq_*` arc as a setup or hold check between its two pins when
-//! the related pin carries a clock. A path through such an arc, or a
-//! violation of such a check, that OpenSTA reports is therefore absent from
-//! the analysis here.
+//! A `three_state_enable` or `three_state_disable` delay arc connects the
+//! enable pin to the output. Its sense selects the input edges that can
+//! produce either output edge. A net with several drivers is refused by
+//! [`crate::netlist::link`], including one with two tri-state drivers.
+//!
+//! Other three-state groups, `max_clock_tree_path`, `min_clock_tree_path`
+//! and the `nochange_*` checks are passed over. The analysis reads
+//! `min_pulse_width` and `minimum_period` groups from the cell itself
+//! ([`crate::sta`]).
 //!
 //! The levels follow Kahn's algorithm (A. B. Kahn, "Topological sorting of
 //! large networks", Communications of the ACM 5(11), 1962). A vertex that no
@@ -558,9 +553,11 @@ pub struct Vertex<'lib> {
     /// The direction of the port or of the pin.
     pub direction: Direction,
     /// Whether the pin is the clock of a sequential cell: the related pin of a
-    /// clock-to-output arc or of a check of its cell. The enable of a latch
+    /// clock-to-output arc or of a sequential check of its cell. The enable of a latch
     /// is one. A port is never one.
     pub clock: bool,
+    /// A clock reaching this pin can capture a non-sequential check.
+    pub(crate) non_seq_reference: bool,
     /// The logic value that case analysis or a constant of the netlist fixes
     /// the terminal to. Such a terminal never switches.
     pub constant: Option<bool>,
@@ -607,6 +604,7 @@ impl Vertex<'_> {
             terminal,
             direction,
             clock: false,
+            non_seq_reference: false,
             constant: None,
             latch: None,
             checks: Vec::new(),
@@ -617,6 +615,11 @@ impl Vertex<'_> {
             fanin: Vec::new(),
             fanout: Vec::new(),
         }
+    }
+
+    /// Whether an arriving clock waveform is consumed at this pin.
+    pub(crate) fn takes_clock(&self, edge: Transition) -> bool {
+        self.clock || (self.non_seq_reference && edge == Transition::Rise)
     }
 
     /// Whether the vertex is a port bit, as opposed to an instance pin.
@@ -665,10 +668,16 @@ pub enum EdgeKind<'lib> {
     },
 }
 
+impl Edge<'_> {
+    pub(crate) fn is_three_state_control(&self) -> bool {
+        matches!(&self.kind, EdgeKind::Arc { arc, .. } if arc.timing_type.is_some_and(TimingType::is_three_state_control))
+    }
+}
+
 /// A timing check kept on a pin: a setup, hold, recovery or removal arc.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimingCheck<'lib> {
-    /// The related pin the edge at this pin is checked against: the clock.
+    /// The related pin at which the capture edge is measured.
     pub related: VertexId,
     /// Which check it is.
     pub timing_type: TimingType,
@@ -819,6 +828,8 @@ fn enable_pin(expr: &Expr) -> Option<(&str, bool)> {
 pub(crate) enum Role {
     /// A combinational delay arc, which an edge carries.
     Combinational,
+    /// A delay from a three-state control pin to its output.
+    ThreeState,
     /// The clock-to-output arc of a sequential cell, which an edge carries.
     ClockToOutput,
     /// The `clear` or `preset` arc of a sequential cell, which an edge
@@ -841,6 +852,7 @@ impl Role {
                 | TimingType::CombinationalFall,
             ) => Some(Self::Combinational),
             Some(TimingType::RisingEdge | TimingType::FallingEdge) => Some(Self::ClockToOutput),
+            Some(t) if t.is_three_state_control() => Some(Self::ThreeState),
             Some(TimingType::Clear | TimingType::Preset) if clear_preset_arcs => {
                 Some(Self::ClearPreset)
             }
@@ -852,7 +864,9 @@ impl Role {
                 | TimingType::RecoveryRising
                 | TimingType::RecoveryFalling
                 | TimingType::RemovalRising
-                | TimingType::RemovalFalling),
+                | TimingType::RemovalFalling
+                | TimingType::NonSeqSetupRising
+                | TimingType::NonSeqHoldRising),
             ) => Some(Self::Check(timing_type)),
             Some(_) => None,
         }
@@ -861,7 +875,8 @@ impl Role {
     /// Whether the related pin of such an arc is the clock of a sequential
     /// cell.
     fn is_clocked(self) -> bool {
-        matches!(self, Self::ClockToOutput | Self::Check(_))
+        matches!(self, Self::ClockToOutput)
+            || matches!(self, Self::Check(t) if !t.is_non_sequential())
     }
 }
 
@@ -925,6 +940,7 @@ fn arc_sense(
     pin: &str,
     arc: &TimingArc,
     role: Role,
+    base: Option<TimingSense>,
 ) -> Option<Option<TimingSense>> {
     let instance = &netlist.instances[index];
     let related = arc.related_pin.as_deref()?;
@@ -953,7 +969,7 @@ fn arc_sense(
     {
         None
     } else {
-        values.arc(index, instance, pin, arc, role)
+        values.arc(index, instance, pin, arc, role, base)
     }
 }
 
@@ -1106,7 +1122,7 @@ impl<'net, 'lib> Builder<'net, 'lib> {
         for (index, instance) in self.netlist.instances.iter().enumerate() {
             for pin in &instance.cell.pins {
                 for arc in &pin.timing {
-                    self.add_arc(index, &pin.name, arc)?;
+                    self.add_arc(index, pin, arc)?;
                 }
             }
         }
@@ -1141,10 +1157,16 @@ impl<'net, 'lib> Builder<'net, 'lib> {
     /// Joins the pins of the instance at `index` along `arc`, the timing group
     /// that sits on its cell's pin `pin`, and marks the pin the arc makes a
     /// clock.
-    fn add_arc(&mut self, index: usize, pin: &str, arc: &'lib TimingArc) -> Result<(), GraphError> {
+    fn add_arc(
+        &mut self,
+        index: usize,
+        cell_pin: &Pin,
+        arc: &'lib TimingArc,
+    ) -> Result<(), GraphError> {
         let Some(role) = Role::of(arc.timing_type, self.options.clear_preset_arcs) else {
             return Ok(());
         };
+        let pin = cell_pin.name.as_str();
         let instance = &self.netlist.instances[index];
         let related = related_pin(instance, pin, arc)?;
         let first_pin = self.first_pin[index];
@@ -1158,49 +1180,44 @@ impl<'net, 'lib> Builder<'net, 'lib> {
         let (Some(from), Some(to)) = (from, to) else {
             return Ok(());
         };
+        let Some(base) = cell_pin.arc_sense(arc) else {
+            return Ok(());
+        };
         let fixed = [from, to].map(|v| self.graph.vertices[v.0].constant.is_some());
         let constant = |v: VertexId| if v == from { fixed[0] } else { fixed[1] };
         let check = matches!(role, Role::Check(_));
-        let sense = arc_sense(self.netlist, &self.values, index, pin, arc, role);
+        let sense = arc_sense(self.netlist, &self.values, index, pin, arc, role, base);
         // A pin whose arcs the constants remove is no root of delay
         // calculation.
         if sense.is_none() && !check {
             self.graph.vertices[to.0].cut = true;
         }
         let disabled = self.is_disabled(index, related, pin, from, role);
-        if !check
-            && !disabled
-            && sense != Some(arc.timing_sense)
-            && !constant(from)
-            && !constant(to)
-        {
+        if !check && !disabled && sense != Some(base) && !constant(from) && !constant(to) {
             let id = self.graph.slew_edges.len();
-            let kind = EdgeKind::Arc {
-                sense: arc.timing_sense,
-                arc,
-            };
+            let kind = EdgeKind::Arc { sense: base, arc };
             self.graph.slew_edges.push(Edge { from, to, kind });
             self.graph.vertices[to.0].slew_arcs.push(id);
         }
         let Some(sense) = sense.filter(|_| !disabled) else {
             if !matches!(role, Role::Check(_)) {
-                let kind = EdgeKind::Arc {
-                    sense: arc.timing_sense,
-                    arc,
-                };
+                let kind = EdgeKind::Arc { sense: base, arc };
                 self.graph.removed.push(Edge { from, to, kind });
             }
             return Ok(());
         };
         match role {
-            Role::Combinational | Role::ClockToOutput | Role::ClearPreset => {
+            Role::Combinational | Role::ThreeState | Role::ClockToOutput | Role::ClearPreset => {
                 self.add_edge(from, to, EdgeKind::Arc { sense, arc })
             }
-            Role::Check(timing_type) => self.graph.vertices[to.0].checks.push(TimingCheck {
-                related: from,
-                timing_type,
-                arc,
-            }),
+            Role::Check(timing_type) => {
+                self.graph.vertices[from.0].non_seq_reference |= timing_type.is_non_sequential();
+                self.graph.vertices[to.0].checks.push(TimingCheck {
+                    related: from,
+                    timing_type,
+                    arc,
+                });
+            }
         }
         Ok(())
     }
@@ -1407,10 +1424,11 @@ fn rebind_edges<'lib>(
                 return None;
             };
             let binding = bindings[&ptr::from_ref(*arc)];
-            // A sense the constants narrowed stays; one the library states
-            // is read from the new library.
-            if *sense == arc.timing_sense {
-                *sense = binding.arc.timing_sense;
+            // Compatible arcs have the same effective sense, but a corner
+            // can spell non-unate explicitly or leave it implicit. Keep
+            // any positive or negative sense selected by case analysis.
+            if matches!(sense, None | Some(TimingSense::NonUnate)) {
+                *sense = binding.sense;
             }
             *arc = binding.arc;
             let Terminal::Pin { instance, .. } = vertices[edge.to.0].terminal else {
@@ -1604,6 +1622,8 @@ type ArcBindings<'lib> = HashMap<*const TimingArc, Binding<'lib>>;
 #[derive(Debug, Clone, Copy)]
 struct Binding<'lib> {
     arc: &'lib TimingArc,
+    /// The sense at the new corner before case analysis.
+    sense: Option<TimingSense>,
     /// Where its pin is among the pins of its cell.
     pin: usize,
     /// Where it is among the `timing` groups of its pin.
@@ -1721,11 +1741,16 @@ fn check_constants(
                 {
                     continue;
                 }
-                let left = |netlist, values, arc: &TimingArc| {
-                    arc_sense(netlist, values, index, &pin.name, arc, role)
+                let Some(base) = pin.arc_sense(arc) else {
+                    continue;
+                };
+                let left = |netlist, values, arc: &TimingArc, base| {
+                    arc_sense(netlist, values, index, &pin.name, arc, role, base)
                         .map(|sense| sense.unwrap_or(TimingSense::NonUnate))
                 };
-                if left(reference, &before, arc) != left(netlist, &after, binding.arc) {
+                if left(reference, &before, arc, base)
+                    != left(netlist, &after, binding.arc, binding.sense)
+                {
                     return Err(differs());
                 }
             }
@@ -1764,11 +1789,15 @@ fn match_cell<'lib>(
         let mut extra = None;
         for (group, arc) in read_arcs(pin, clear, joined) {
             // Arcs of one identity pair up in the order they are stated.
-            match unmatched.iter().position(|(_, a)| same_arc(a, arc)) {
+            match unmatched
+                .iter()
+                .position(|(_, a)| same_arc(other, a, pin, arc))
+            {
                 Some(found) => {
                     let (_, a) = unmatched.remove(found);
                     let binding = Binding {
                         arc,
+                        sense: pin.arc_sense(arc).flatten(),
                         pin: at,
                         group,
                     };
@@ -1813,10 +1842,16 @@ fn read_arcs<'a: 'j, 'j>(
 /// Whether two timing groups are the same arc in two libraries: whether they
 /// state the same related pin and `when` condition, and the graph and the
 /// analysis read the same `timing_sense` and `timing_type` from them.
-fn same_arc(a: &TimingArc, b: &TimingArc) -> bool {
-    let sense = |arc: &TimingArc| arc.timing_sense.unwrap_or(TimingSense::NonUnate);
+fn same_arc(first: &Pin, a: &TimingArc, second: &Pin, b: &TimingArc) -> bool {
+    let sense = |pin: &Pin, arc: &TimingArc| {
+        pin.arc_sense(arc)
+            .map(|s| s.unwrap_or(TimingSense::NonUnate))
+    };
     let kind = |arc: &TimingArc| arc.timing_type.unwrap_or(TimingType::Combinational);
-    a.related_pin == b.related_pin && a.when == b.when && sense(a) == sense(b) && kind(a) == kind(b)
+    a.related_pin == b.related_pin
+        && a.when == b.when
+        && sense(first, a) == sense(second, b)
+        && kind(a) == kind(b)
 }
 
 #[cfg(test)]
@@ -1841,6 +1876,12 @@ mod tests {
                 );
             }
             assert_eq!(Role::of(None, clear_preset_arcs), Some(Role::Combinational));
+            for control in [ThreeStateEnable, ThreeStateDisable] {
+                assert_eq!(
+                    Role::of(Some(control), clear_preset_arcs),
+                    Some(Role::ThreeState)
+                );
+            }
             for clock_to_output in [RisingEdge, FallingEdge] {
                 assert_eq!(
                     Role::of(Some(clock_to_output), clear_preset_arcs),
@@ -1850,6 +1891,8 @@ mod tests {
             for check in [
                 SetupRising,
                 SetupFalling,
+                NonSeqSetupRising,
+                NonSeqHoldRising,
                 HoldRising,
                 HoldFalling,
                 RecoveryRising,
@@ -1866,13 +1909,9 @@ mod tests {
                 ThreeStateStable,
                 ThreeStateRise,
                 ThreeStateFall,
-                ThreeStateDisable,
                 ThreeStateDisableRise,
                 ThreeStateDisableFall,
-                ThreeStateEnable,
                 NonUnate,
-                NonSeqSetupRising,
-                NonSeqHoldRising,
                 MinimumPeriod,
                 MinPulseWidth,
                 MaxClockTreePath,
@@ -1902,6 +1941,10 @@ mod tests {
         assert!(Role::Check(TimingType::SetupRising).is_clocked());
         assert!(!Role::Combinational.is_clocked());
         assert!(!Role::ClearPreset.is_clocked());
+        assert!(!Role::ThreeState.is_clocked());
+        for kind in [TimingType::NonSeqSetupRising, TimingType::NonSeqHoldRising] {
+            assert!(!Role::Check(kind).is_clocked());
+        }
     }
 
     /// A flop with a `clear` or a `preset` arc of `timing_type` and `sense`
