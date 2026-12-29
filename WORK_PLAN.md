@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-27T18:21:53Z (snapshot; compare against live labels)_
+_Generated: 2026-12-29T00:44:19Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -24,7 +24,8 @@ _None._
 
 `loom:important`; taken before unlabelled work.
 
-_None._
+- **#231**: Read create_generated_clock and time paths of a divided clock
+- **#249**: Add a `chronos` command that times a design and prints the JSON report
 
 ## Ready
 
@@ -42,16 +43,19 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#171**: Drive the effective-capacitance model with the cell's own transition, then choose the default wire model
-- **#172**: Analyze propagation through clear and preset arcs
-- **#173**: Characterize latches
-- **#174**: Characterize leakage and internal power
+- **#196**: Run all corners in one timing analysis over a shared graph
+- **#231**: Read create_generated_clock and time paths of a divided clock
+- **#249**: Add a `chronos` command that times a design and prints the JSON report
+- **#252**: Characterize a few SKY130 cells and compare them with the published Liberty
+- **#255**: Read set_case_analysis in SDC and propagate constant pin/port values through STA
+- **#256**: Characterize passive data, clear and preset pin internal energy on latches in chronos-char
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-_None._
+- **#245**: feat(sdc): read create_generated_clock and time divided clocks
+- **#259**: Read set_case_analysis in SDC and propagate constants through STA
 
 ## Approved (Awaiting Merge)
 
@@ -63,15 +67,24 @@ _None._
 
 Issues carrying `loom:curated`.
 
-- **#171**: Drive the effective-capacitance model with the cell's own transition, then choose the default wire model *(curated)*
-- **#172**: Analyze propagation through clear and preset arcs *(curated)*
-- **#173**: Characterize latches *(curated)*
-- **#174**: Characterize leakage and internal power *(curated)*
+- **#196**: Run all corners in one timing analysis over a shared graph *(curated)*
+- **#231**: Read create_generated_clock and time paths of a divided clock *(curated)*
+- **#249**: Add a `chronos` command that times a design and prints the JSON report *(curated)*
+- **#252**: Characterize a few SKY130 cells and compare them with the published Liberty *(curated)*
+- **#255**: Read set_case_analysis in SDC and propagate constant pin/port values through STA *(curated)*
+- **#256**: Characterize passive data, clear and preset pin internal energy on latches in chronos-char *(curated)*
 
 ## Proposed (Architect / Hermit)
 
 - **#159**: Remove the detailed STA API that lost its only caller (analyze_detailed) *(hermit)* *(held)*
 - **#165**: Return the linked netlist and constraints from the harness fixture loader *(hermit)* *(held)*
+- **#177**: Remove the graph fields chronos-wasm emits that the workbench never reads *(hermit)* *(held)*
+- **#240**: Reuse STA's capture-edge and analysis rules in macro-model extraction *(hermit)*
+- **#242**: Compute per-wire routing guidance in one sink pass *(hermit)*
+- **#244**: Share the sequential characterizer’s resting-state enumeration *(hermit)*
+- **#246**: Declare Liberty timing_type names beside their enum variants *(hermit)*
+- **#247**: Share the Liberty table and arc readers copied across chronos-char tests *(hermit)*
+- **#248**: Share the oracle agreement assertion and live-oracle skip across chronos-harness tests *(hermit)*
 
 ## Epics
 
@@ -83,13 +96,13 @@ _None._
 |------|-------|
 | Operator merge-risk holds | 0 |
 | Very important | 0 |
-| Important | 0 |
+| Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 4 |
+| In Progress (`loom:building`) | 6 |
 | Held, no other bucket | 1 |
-| PRs awaiting review | 0 |
+| PRs awaiting review | 2 |
 | Approved PRs awaiting merge | 0 |
-| Curated | 4 |
-| Architect / Hermit proposals | 2 |
+| Curated | 6 |
+| Architect / Hermit proposals | 9 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->

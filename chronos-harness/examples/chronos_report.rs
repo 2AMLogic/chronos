@@ -25,7 +25,7 @@
 use chronos::sta::{AnalysisOptions, WireModel};
 use chronos_harness::design;
 use chronos_harness::fixtures::{self, Fixture};
-use chronos_harness::report::{PathPoint, TimingReport};
+use chronos_harness::report::TimingReport;
 use std::error::Error;
 use std::process::ExitCode;
 
@@ -103,52 +103,8 @@ fn report(
     design::with_design(fixture, &library, fixture.sdc(), |netlist, constraints| {
         let result = design::analyze(netlist, fixture, &constraints, &options)?;
         let mut report = TimingReport::from_sta(&netlist.module, &constraints, &result);
-        report.worst_negative_slack_ps = rounded(report.worst_negative_slack_ps);
-        report.total_negative_slack_ps = rounded(report.total_negative_slack_ps);
-        for endpoint in &mut report.endpoints {
-            endpoint.slack_ps = rounded(endpoint.slack_ps);
-            endpoint.arrival_ps = rounded(endpoint.arrival_ps);
-            endpoint.required_ps = rounded(endpoint.required_ps);
-        }
-        for path in &mut report.paths {
-            path.slack_ps = rounded(path.slack_ps);
-            path.arrival_ps = rounded(path.arrival_ps);
-            path.required_ps = rounded(path.required_ps);
-            for reference in path
-                .launch_reference
-                .iter_mut()
-                .chain(&mut path.capture_reference)
-            {
-                reference.edge_ps = rounded(reference.edge_ps);
-                reference.latency_ps = rounded(reference.latency_ps);
-                reference.input_delay_ps = rounded(reference.input_delay_ps);
-            }
-            for point in path.points.iter_mut().chain(&mut path.capture_points) {
-                round_point(point);
-            }
-            for adjustment in &mut path.adjustments {
-                adjustment.delay_ps = rounded(adjustment.delay_ps);
-            }
-        }
-        for row in report.clock_limits.iter_mut().flat_map(|l| &mut l.checks) {
-            row.required_ps = rounded(row.required_ps);
-            row.actual_ps = rounded(row.actual_ps);
-            row.slack_ps = rounded(row.slack_ps);
-        }
+        report.round();
         report.validate()?;
         Ok(report)
     })
-}
-
-fn round_point(point: &mut PathPoint) {
-    point.arrival_ps = rounded(point.arrival_ps);
-    point.delay_ps = rounded(point.delay_ps);
-    point.clock_latency_ps = point.clock_latency_ps.map(rounded);
-    point.slew_ps = point.slew_ps.map(rounded);
-    point.cap_ff = point.cap_ff.map(rounded);
-}
-
-/// `value` to the nearest 0.0001.
-fn rounded(value: f64) -> f64 {
-    (value * 1e4).round() / 1e4
 }

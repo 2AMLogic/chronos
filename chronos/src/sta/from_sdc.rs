@@ -4,8 +4,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use crate::liberty::Direction;
-use crate::netlist::NetId;
+use crate::netlist::{NetId, Terminal};
 use crate::sdc::{self, Constraints, Delay, MinMax, PortConstraints, RiseFall};
+
+mod generated;
 
 use super::{
     Analysis, Clock, ClockLatency, ClockPropagation, InputConstraint, InputReference, Latency,
@@ -46,6 +48,24 @@ pub enum SdcConversionError {
     SharedClockSource { clock: String, port: String },
     /// A clock uncertainty on a port that sources no clock.
     PortWithoutClock { port: String },
+    /// No clock reaches the `-source` of a generated clock, or the clock of
+    /// its `-master_clock` does not.
+    MissingMaster { clock: String },
+    /// Several clocks reach the `-source` of a generated clock that names no
+    /// `-master_clock`.
+    AmbiguousMaster { clock: String, masters: Vec<String> },
+    /// Generated clocks that derive from each other.
+    GeneratedClockLoop { clocks: Vec<String> },
+    /// The port or pin of a generated clock sources another clock already.
+    SharedGeneratedSource { clock: String, pin: String },
+    /// A generated clock names a terminal absent from the linked netlist.
+    InvalidGeneratedTerminal {
+        clock: String,
+        role: &'static str,
+        terminal: Terminal,
+    },
+    /// The netlist has no timing graph to find a master clock in.
+    ClockGraph { reason: String },
 }
 
 impl fmt::Display for SdcConversionError {
@@ -81,6 +101,32 @@ impl fmt::Display for SdcConversionError {
                 f,
                 "the source {port:?} of clock {clock:?} is already in use"
             ),
+            Self::MissingMaster { clock } => write!(
+                f,
+                "no master clock reaches the -source of generated clock {clock:?}"
+            ),
+            Self::AmbiguousMaster { clock, masters } => write!(
+                f,
+                "generated clock {clock:?} needs -master_clock: {masters:?} reach its -source"
+            ),
+            Self::GeneratedClockLoop { clocks } => {
+                write!(f, "generated clocks {clocks:?} form a loop")
+            }
+            Self::SharedGeneratedSource { clock, pin } => write!(
+                f,
+                "the pin {pin:?} of generated clock {clock:?} is already in use"
+            ),
+            Self::InvalidGeneratedTerminal {
+                clock,
+                role,
+                terminal,
+            } => write!(
+                f,
+                "generated clock {clock:?} has invalid {role} terminal {terminal:?}"
+            ),
+            Self::ClockGraph { reason } => {
+                write!(f, "no timing graph to find a master clock in: {reason}")
+            }
             Self::PortWithoutClock { port } => write!(
                 f,
                 "the clock uncertainty on {port:?} needs a clock defined on the port"
@@ -117,13 +163,19 @@ impl TryFrom<&Constraints<'_>> for TimingConstraints {
             exceptions: sdc.exceptions.clone(),
             derate: sdc.derate,
             disabled: sdc.disabled.clone(),
+            case_values: sdc.case_values.clone(),
             ..Self::default()
         };
 
         let netlist = sdc.netlist();
         let nets = &netlist.nets;
         let mut sources = HashSet::new();
+        let mut generated = Vec::new();
         for clock in &sdc.clocks {
+            if clock.generated.is_some() {
+                generated.push(clock);
+                continue;
+            }
             let converted = convert_clock(clock, sdc, &mut sources)?;
             if timing
                 .clocks
@@ -135,6 +187,19 @@ impl TryFrom<&Constraints<'_>> for TimingConstraints {
                 });
             }
         }
+
+        if !generated.is_empty() {
+            generated::convert(sdc, &generated, &mut timing.clocks)?;
+        }
+        let generated_inputs: HashSet<_> = generated
+            .into_iter()
+            .filter_map(|clock| {
+                let Terminal::Port(id) = clock.generated.as_ref()?.target else {
+                    return None;
+                };
+                matches!(nets[id.0].port, Some(Direction::Input | Direction::Inout)).then_some(id)
+            })
+            .collect();
 
         for (i, bit) in nets.iter().enumerate() {
             let id = NetId(i);
@@ -160,12 +225,14 @@ impl TryFrom<&Constraints<'_>> for TimingConstraints {
         for (i, bit) in nets.iter().enumerate() {
             let id = NetId(i);
             let Some(port) = sdc.port(id) else { continue };
-            if port.clock_uncertainty != MinMax::default() && !sources.contains(&id) {
+            let clock_source = sources.contains(&id);
+            if port.clock_uncertainty != MinMax::default() && !clock_source {
                 return Err(SdcConversionError::PortWithoutClock {
                     port: bit.name.clone(),
                 });
             }
-            if let Some(input) = input(sdc, &bit.name, port, sources.contains(&id), has_bounds)? {
+            let needs_clock_transition = clock_source || generated_inputs.contains(&id);
+            if let Some(input) = input(sdc, &bit.name, port, needs_clock_transition, has_bounds)? {
                 timing.inputs.insert(bit.name.clone(), input);
             }
         }
@@ -209,6 +276,7 @@ fn convert_clock(
         }
     }
     Ok(Clock {
+        generated: None,
         period: clock.period,
         waveform: clock.waveform.to_vec(),
         propagation: if clock.propagated {

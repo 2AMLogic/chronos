@@ -69,8 +69,12 @@
 //! Nothing here panics on input. A netlist that cannot give a graph is a
 //! [`GraphError`].
 
+mod case;
+
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
+
+pub use case::CaseConflict;
 
 use crate::liberty::{Direction, Expr, TimingArc, TimingSense, TimingType};
 use crate::netlist::{NetId, Netlist, Terminal};
@@ -226,7 +230,54 @@ pub fn build_without<'lib>(
     options: &GraphOptions,
     disabled: &[DisabledTiming],
 ) -> Result<TimingGraph<'lib>, GraphError> {
-    Builder::new(netlist, *options, disabled).run()
+    build_with_case(netlist, options, disabled, &[])
+}
+
+/// [`build_without`], with the port bits and pins that `case` fixes to a logic
+/// value, as `set_case_analysis` does; a later entry for a terminal replaces an
+/// earlier one.
+///
+/// These values, and the constants of the netlist, which the other functions
+/// here read too, propagate forward over the nets and through the `function`
+/// of each output pin. A terminal with a value ([`Vertex::constant`]) has no
+/// edge to or from it, and no check is timed against it; the checks on it
+/// stay, though no arrival meets them. On an
+/// instance with such a pin, a delay arc or a check whose `when` condition is
+/// false is left out, as is one without a condition beside one whose condition
+/// is true; a combinational arc keeps the sense that the output's `function`
+/// still has from its related pin, and is left out where that function no
+/// longer depends on the pin or has the sense opposite to the arc's.
+///
+/// # Errors
+///
+/// Returns the errors of [`build_with`].
+pub fn build_with_case<'lib>(
+    netlist: &Netlist<'lib>,
+    options: &GraphOptions,
+    disabled: &[DisabledTiming],
+    case: &[(Terminal, bool)],
+) -> Result<TimingGraph<'lib>, GraphError> {
+    let values = case::Values::propagate(netlist, case);
+    let mut graph = Builder::new(netlist, *options, disabled, values).build()?;
+    if let Some(cycle) = graph.levelize() {
+        let cycle = cycle
+            .into_iter()
+            .map(|v| netlist.name(graph.vertices[v.0].terminal))
+            .collect();
+        return Err(GraphError::Loop { cycle });
+    }
+    Ok(graph)
+}
+
+/// Connectivity for generated-clock master discovery. A case value can block
+/// the master's insertion delay path while the clock still derives its
+/// waveform from that master.
+pub(crate) fn build_unlevelized<'lib>(
+    netlist: &Netlist<'lib>,
+    options: &GraphOptions,
+    disabled: &[DisabledTiming],
+) -> Result<TimingGraph<'lib>, GraphError> {
+    Builder::new(netlist, *options, disabled, case::Values::default()).build()
 }
 
 /// Timing that a graph leaves out, as `set_disable_timing` selects it. The
@@ -280,6 +331,13 @@ pub struct TimingGraph<'lib> {
     /// The edges that [`DisabledTiming`] left out: what tells a clock that
     /// was cut off on purpose from one that never reached a pin.
     pub(crate) removed: Vec<Edge<'lib>>,
+    /// Delay arcs as the library states them, for those between two terminals
+    /// with no value that the constants removed or narrowed. No path crosses
+    /// them, but delay calculation still merges the transition each one gives,
+    /// as in OpenSTA 3.1.0. [`Vertex::slew_arcs`] indexes them.
+    pub(crate) slew_edges: Vec<Edge<'lib>>,
+    /// The case values that differ from what the logic before them gives.
+    pub case_conflicts: Vec<CaseConflict>,
 }
 
 impl TimingGraph<'_> {
@@ -299,7 +357,10 @@ impl TimingGraph<'_> {
         // unless that would close the cycle that disabling it cut.
         if let Some(cycle) = self.order_vertices() {
             // A cycle with only timing predecessors survives every slew cut.
-            if !cycle.iter().any(|v| self.vertices[v.0].slew_from.is_some()) {
+            if !cycle.iter().any(|v| {
+                let vertex = &self.vertices[v.0];
+                vertex.slew_from.is_some() || !vertex.slew_arcs.is_empty()
+            }) {
                 return Some(cycle);
             }
             self.drop_cyclic_slews();
@@ -322,41 +383,55 @@ impl TimingGraph<'_> {
         None
     }
 
-    /// Forgets each [`Vertex::slew_from`] that would close a cycle: one whose
-    /// driver the load already leads to, along the edges other than the
-    /// data-to-output arcs of latches and the transitions kept so far. Every
-    /// other load still receives the transition of its disabled driver.
+    /// Forgets each [`Vertex::slew_from`] and each of the
+    /// [`Vertex::slew_arcs`] that would close a cycle: one whose driver the
+    /// load already leads to, along the edges other than the data-to-output
+    /// arcs of latches and the transitions kept so far. Every other load still
+    /// receives the transition.
     fn drop_cyclic_slews(&mut self) {
         let mut kept = vec![Vec::new(); self.vertices.len()];
         for v in 0..self.vertices.len() {
-            let Some(from) = self.vertices[v].slew_from else {
-                continue;
-            };
-            let mut seen = vec![false; self.vertices.len()];
-            let mut pending = vec![VertexId(v)];
-            let mut cyclic = false;
-            while let Some(at) = pending.pop() {
-                if at == from {
-                    cyclic = true;
-                    break;
+            if let Some(from) = self.vertices[v].slew_from {
+                if self.leads_to(VertexId(v), from, &kept) {
+                    self.vertices[v].slew_from = None;
+                } else {
+                    kept[from.0].push(VertexId(v));
                 }
-                if std::mem::replace(&mut seen[at.0], true) {
-                    continue;
+            }
+            let mut arcs = std::mem::take(&mut self.vertices[v].slew_arcs);
+            arcs.retain(|&arc| {
+                let from = self.slew_edges[arc].from;
+                let cyclic = self.leads_to(VertexId(v), from, &kept);
+                if !cyclic {
+                    kept[from.0].push(VertexId(v));
                 }
-                let fanout = self.vertices[at.0]
-                    .fanout
-                    .iter()
-                    .map(|&e| &self.edges[e.0])
-                    .filter(|edge| self.latch_arc(edge).is_none())
-                    .map(|edge| edge.to);
-                pending.extend(fanout.chain(kept[at.0].iter().copied()));
-            }
-            if cyclic {
-                self.vertices[v].slew_from = None;
-            } else {
-                kept[from.0].push(VertexId(v));
-            }
+                !cyclic
+            });
+            self.vertices[v].slew_arcs = arcs;
         }
+    }
+
+    /// Whether `start` leads to `goal` along the edges other than latch arcs
+    /// and along `kept`.
+    fn leads_to(&self, start: VertexId, goal: VertexId, kept: &[Vec<VertexId>]) -> bool {
+        let mut seen = vec![false; self.vertices.len()];
+        let mut pending = vec![start];
+        while let Some(at) = pending.pop() {
+            if at == goal {
+                return true;
+            }
+            if std::mem::replace(&mut seen[at.0], true) {
+                continue;
+            }
+            let fanout = self.vertices[at.0]
+                .fanout
+                .iter()
+                .map(|&e| &self.edges[e.0])
+                .filter(|edge| self.latch_arc(edge).is_none())
+                .map(|edge| edge.to);
+            pending.extend(fanout.chain(kept[at.0].iter().copied()));
+        }
+        false
     }
 
     /// Places the vertices, leaving the latch arcs out if a cycle needs it.
@@ -383,17 +458,21 @@ impl TimingGraph<'_> {
             .filter(move |edge| !(skip_latch_arcs && self.latch_arc(edge).is_some()))
             .map(|edge| edge.from)
             .chain(vertex.slew_from)
+            .chain(vertex.slew_arcs.iter().map(|&e| self.slew_edges[e].from))
     }
 
     /// Kahn's algorithm over the fan-in edges, leaving the data-to-output
     /// arcs of latches out when `skip_latch_arcs`. Returns the vertices of a
     /// cycle where any stay unplaced.
     fn place(&mut self, skip_latch_arcs: bool) -> Option<Vec<VertexId>> {
-        // The loads that wait for the transition of a disabled pin.
+        // The loads that wait for a transition that no edge carries.
         let mut waiting = vec![Vec::new(); self.vertices.len()];
         for (v, vertex) in self.vertices.iter().enumerate() {
             if let Some(from) = vertex.slew_from {
                 waiting[from.0].push(v);
+            }
+            for &arc in &vertex.slew_arcs {
+                waiting[self.slew_edges[arc].from.0].push(v);
             }
         }
         let mut unplaced_fanin: Vec<usize> = (0..self.vertices.len())
@@ -473,18 +552,23 @@ pub struct Vertex<'lib> {
     /// clock-to-output arc or of a check of its cell. The enable of a latch
     /// is one. A port is never one.
     pub clock: bool,
+    /// The logic value that case analysis or a constant of the netlist fixes
+    /// the terminal to. Such a terminal never switches.
+    pub constant: Option<bool>,
     /// The latch of the cell this pin belongs to, on its data pin and on each
     /// output the latch's data-to-output arc sits on; `None` on any other
     /// pin, and on every pin of a cell whose latch the graph does not read.
     pub latch: Option<LatchPins>,
     /// The checks on the pin, in the order the cell states them.
     pub checks: Vec<TimingCheck<'lib>>,
-    /// Whether the net edge to this pin was left out, its driver being
-    /// disabled: the pin is no root of delay calculation.
-    pub(crate) net_cut: bool,
+    /// Whether an edge to this pin was left out, its driver being disabled or
+    /// a constant removing it: the pin is no root of delay calculation.
+    pub(crate) cut: bool,
     /// The disabled output pin that drives the net of this pin. Its
     /// transition still reaches this pin, though no arrival does.
     pub(crate) slew_from: Option<VertexId>,
+    /// The arcs of [`TimingGraph::slew_edges`] that lead to this pin.
+    pub(crate) slew_arcs: Vec<usize>,
     /// 0 for a vertex that no edge leads to, else one above the highest level
     /// among its fan-in.
     pub level: usize,
@@ -514,10 +598,12 @@ impl Vertex<'_> {
             terminal,
             direction,
             clock: false,
+            constant: None,
             latch: None,
             checks: Vec::new(),
-            net_cut: false,
+            cut: false,
             slew_from: None,
+            slew_arcs: Vec::new(),
             level: 0,
             fanin: Vec::new(),
             fanout: Vec::new(),
@@ -717,6 +803,7 @@ struct Builder<'net, 'lib> {
     netlist: &'net Netlist<'lib>,
     options: GraphOptions,
     disabled: HashSet<&'net DisabledTiming>,
+    values: case::Values,
     /// The vertex of each port bit, by net bit. A net bit that is not a port
     /// holds the number of port bits before it, which nothing looks up: a
     /// terminal is a port exactly when a port declaration covers its net bit.
@@ -732,11 +819,13 @@ impl<'net, 'lib> Builder<'net, 'lib> {
         netlist: &'net Netlist<'lib>,
         options: GraphOptions,
         disabled: &'net [DisabledTiming],
+        values: case::Values,
     ) -> Self {
         Self {
             netlist,
             options,
             disabled: disabled.iter().collect(),
+            values,
             port_vertex: Vec::new(),
             first_pin: Vec::new(),
             graph: TimingGraph {
@@ -744,22 +833,18 @@ impl<'net, 'lib> Builder<'net, 'lib> {
                 edges: Vec::new(),
                 order: Vec::new(),
                 removed: Vec::new(),
+                slew_edges: Vec::new(),
+                case_conflicts: Vec::new(),
             },
         }
     }
 
-    fn run(mut self) -> Result<TimingGraph<'lib>, GraphError> {
+    fn build(mut self) -> Result<TimingGraph<'lib>, GraphError> {
         self.add_vertices();
         self.add_net_edges();
         self.add_arcs()?;
         self.add_latches();
-        if let Some(cycle) = self.graph.levelize() {
-            let cycle = cycle
-                .into_iter()
-                .map(|v| self.netlist.name(self.graph.vertices[v.0].terminal))
-                .collect();
-            return Err(GraphError::Loop { cycle });
-        }
+        self.graph.case_conflicts = self.values.conflicts;
         Ok(self.graph)
     }
 
@@ -768,22 +853,23 @@ impl<'net, 'lib> Builder<'net, 'lib> {
         for (net, bit) in self.netlist.nets.iter().enumerate() {
             self.port_vertex.push(VertexId(self.graph.vertices.len()));
             if let Some(direction) = bit.port {
-                self.graph
-                    .vertices
-                    .push(Vertex::new(Terminal::Port(NetId(net)), direction));
+                let terminal = Terminal::Port(NetId(net));
+                let mut vertex = Vertex::new(terminal, direction);
+                vertex.constant = self.values.get(terminal);
+                self.graph.vertices.push(vertex);
             }
         }
         self.first_pin.reserve(self.netlist.instances.len());
         for (index, instance) in self.netlist.instances.iter().enumerate() {
             self.first_pin.push(VertexId(self.graph.vertices.len()));
             for (pin, connection) in instance.pins.iter().enumerate() {
-                self.graph.vertices.push(Vertex::new(
-                    Terminal::Pin {
-                        instance: index,
-                        pin,
-                    },
-                    connection.pin.direction,
-                ));
+                let terminal = Terminal::Pin {
+                    instance: index,
+                    pin,
+                };
+                let mut vertex = Vertex::new(terminal, connection.pin.direction);
+                vertex.constant = self.values.get(terminal);
+                self.graph.vertices.push(vertex);
             }
         }
     }
@@ -801,6 +887,15 @@ impl<'net, 'lib> Builder<'net, 'lib> {
                 if *load == driver {
                     continue;
                 }
+                // No transition leaves or reaches a constant.
+                if self.values.get(driver).is_some() || self.values.get(*load).is_some() {
+                    self.graph.removed.push(Edge {
+                        from: self.vertex_of(driver),
+                        to: self.vertex_of(*load),
+                        kind: EdgeKind::Net(NetId(net)),
+                    });
+                    continue;
+                }
                 if disabled {
                     let to = self.vertex_of(*load);
                     // A pin passes its transition on, a port does not, as in
@@ -808,7 +903,7 @@ impl<'net, 'lib> Builder<'net, 'lib> {
                     let from = matches!(driver, Terminal::Pin { .. });
                     let from = from.then(|| self.vertex_of(driver));
                     let vertex = &mut self.graph.vertices[to.0];
-                    (vertex.net_cut, vertex.slew_from) = (true, from);
+                    (vertex.cut, vertex.slew_from) = (true, from);
                     self.graph.removed.push(Edge {
                         from: self.vertex_of(driver),
                         to,
@@ -892,6 +987,10 @@ impl<'net, 'lib> Builder<'net, 'lib> {
             else {
                 continue;
             };
+            // A latch whose enable is constant is a wire or is closed.
+            if self.graph.vertices[enable_pin.0].constant.is_some() {
+                continue;
+            }
             let pins = LatchPins {
                 data: data_pin,
                 enable: enable_pin,
@@ -909,6 +1008,49 @@ impl<'net, 'lib> Builder<'net, 'lib> {
                 }
             }
         }
+    }
+
+    /// Whether the netlist ties the pin `name` of the instance to a constant,
+    /// on its connection or by an assignment to its wire.
+    fn is_tied(&self, index: usize, name: &str) -> bool {
+        self.netlist.instances[index].pins.iter().any(|connection| {
+            connection.pin.name == name
+                && (connection.constant.is_some()
+                    || connection
+                        .net
+                        .is_some_and(|net| self.netlist.nets[net.0].constant.is_some()))
+        })
+    }
+
+    /// Whether the arc is the data-to-output arc of a latch whose enable is
+    /// constant at the level that closes it.
+    fn latch_closed(&self, index: usize, pin: &str, related: &str, role: Role) -> bool {
+        let instance = &self.netlist.instances[index];
+        let [latch] = instance.cell.latches.as_slice() else {
+            return false;
+        };
+        let Some((enable, inverted)) = latch.enable.as_ref().and_then(enable_pin) else {
+            return false;
+        };
+        let data = matches!(&latch.data_in, Some(Expr::Var(data)) if data == related);
+        let stores = instance
+            .cell
+            .pin(pin)
+            .and_then(|pin| pin.function.as_ref())
+            .is_some_and(|function| {
+                !function.all_variables(&|n| n != latch.variable1 && n != latch.variable2)
+            });
+        let level = instance
+            .pins
+            .iter()
+            .position(|connection| connection.pin.name == enable)
+            .and_then(|pin| {
+                self.values.get(Terminal::Pin {
+                    instance: index,
+                    pin,
+                })
+            });
+        role == Role::Combinational && data && stores && level == Some(inverted)
     }
 
     /// Joins the pins of the instance at `index` along `arc`, the timing group
@@ -953,7 +1095,42 @@ impl<'net, 'lib> Builder<'net, 'lib> {
         let (Some(from), Some(to)) = (from, to) else {
             return Ok(());
         };
-        if self.is_disabled(index, related, pin, from, role) {
+        let fixed = [from, to].map(|v| self.graph.vertices[v.0].constant.is_some());
+        let constant = |v: VertexId| if v == from { fixed[0] } else { fixed[1] };
+        // A constant pin keeps the checks on it, which no arrival ever meets.
+        // A clock that the logic holds constant makes none. A clock pin tied
+        // in the netlist itself keeps its checks, so that the analysis reports
+        // that no clock captures them.
+        let check = matches!(role, Role::Check(_));
+        let sense = if (constant(from) && !(check && self.is_tied(index, related)))
+            || (!check && constant(to))
+            || self.latch_closed(index, pin, related, role)
+        {
+            None
+        } else {
+            self.values.arc(index, instance, pin, arc, role)
+        };
+        // A pin whose arcs the constants remove is no root of delay
+        // calculation.
+        if sense.is_none() && !check {
+            self.graph.vertices[to.0].cut = true;
+        }
+        let disabled = self.is_disabled(index, related, pin, from, role);
+        if !check
+            && !disabled
+            && sense != Some(arc.timing_sense)
+            && !constant(from)
+            && !constant(to)
+        {
+            let id = self.graph.slew_edges.len();
+            let kind = EdgeKind::Arc {
+                sense: arc.timing_sense,
+                arc,
+            };
+            self.graph.slew_edges.push(Edge { from, to, kind });
+            self.graph.vertices[to.0].slew_arcs.push(id);
+        }
+        let Some(sense) = sense.filter(|_| !disabled) else {
             if !matches!(role, Role::Check(_)) {
                 let kind = EdgeKind::Arc {
                     sense: arc.timing_sense,
@@ -962,16 +1139,11 @@ impl<'net, 'lib> Builder<'net, 'lib> {
                 self.graph.removed.push(Edge { from, to, kind });
             }
             return Ok(());
-        }
+        };
         match role {
-            Role::Combinational | Role::ClockToOutput | Role::ClearPreset => self.add_edge(
-                from,
-                to,
-                EdgeKind::Arc {
-                    sense: arc.timing_sense,
-                    arc,
-                },
-            ),
+            Role::Combinational | Role::ClockToOutput | Role::ClearPreset => {
+                self.add_edge(from, to, EdgeKind::Arc { sense, arc })
+            }
             Role::Check(timing_type) => self.graph.vertices[to.0].checks.push(TimingCheck {
                 related: from,
                 timing_type,

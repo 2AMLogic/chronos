@@ -10,8 +10,86 @@ _None yet._
 
 ## Entries
 
+### 2026-12-29
+
+- **PR #258**: feat(sdc): read set_clock_groups and uncertainty between two clocks
+- **Issue #251** (closed): Read `set_clock_groups` and uncertainty between two clocks
+
+### 2026-12-28
+
+- **PR #254**: feat(sta): slack histograms and per-stage critical-path breakdowns in JSON
+- **PR #257**: feat(harness): compare the routed SKY130 probe block with OpenSTA using extracted wires
+- **PR #243**: feat(sdc,sta): read set_timing_derate and apply it in the analysis
+- **PR #241**: fix(sta): ideal clock transition and per-edge pin capacitance (SKY130 probe differences)
+- **PR #237**: feat(sdc): read set_disable_timing and remove the disabled arcs from the analysis
+- **PR #238**: feat(char): characterize flip-flop energy of data, clear and preset edges
+- **PR #225**: feat(sta): time paths between clocks of two periods
+- **PR #224**: feat(char): characterize the leakage and internal power of latches
+- **PR #239**: refactor(char): run every ngspice deck through one checked runner
+- **PR #236**: feat(sta): check minimum pulse width and minimum period, compared with OpenSTA
+- **PR #235**: refactor(char): share Liberty skeleton validation across planners
+- **PR #227**: feat(netlist): read constants, continuous assignments and every port bit
+- **PR #234**: Fix the live OpenSTA test of the reset macro model: link the declared parent module
+- **PR #223**: feat(sta): give the clock reconvergence pessimism back to checks between registers
+- **PR #222**: liberty: read the constructs of the SKY130 HD library
+- **PR #221**: feat(harness): time a SKY130 HD block against OpenSTA with an opt-in probe
+- **PR #212**: test(char): share the ngspice probe and stdin runner across the live targets
+- **PR #209**: feat(char): characterize registers with both a clear and a preset, and latches with either
+- **PR #210**: refactor(sta): share the latch data-arc classification between graph and STA
+- **PR #205**: feat(sta): time the wire behind the fitted driver with the ramp model
+- **PR #207**: refactor(char): share the flip-flop and latch delay-table sweep
+- **PR #201**: ci: run the ngspice comparisons against a pinned ngspice
+- **PR #206**: feat(timing_model): extract registers with a clear or preset pin
+- **PR #203**: refactor(sta): store SDF arc pin pairs together with their graph edges
+- **PR #204**: refactor(sta): fill the net-indexed parasitics while annotating SPEF
+- **PR #191**: feat(char): characterize the leakage and clock energy of flip-flops
+- **PR #190**: feat(sdc,sta): read set_clock_latency and set_clock_uncertainty and apply them
+- **PR #193**: feat(char): characterize the delay from a clear or preset pin to the outputs
+- **PR #192**: feat(sta): time paths through a transparent latch, with time borrowing
+- **PR #187**: refactor(char): share the latch and flip-flop setup and hold sweep
+- **PR #186**: refactor(harness): share the ngspice deck runner in the rc_pipeline tests
+- **Issue #250** (closed): Report slack histograms and per-stage critical-path breakdowns in JSON
+- **Issue #253** (closed): Time the SKY130 probe block with extracted wires and compare with OpenSTA
+- **Issue #214** (closed): Read set_timing_derate and apply it in the analysis
+- **Issue #220** (closed): Explain the systematic slack differences between chronos and OpenSTA on the SKY130 block
+- **Issue #232** (closed): Read set_disable_timing and remove the disabled arcs from the analysis
+- **Issue #233** (closed): Characterize flip-flop energy from data, clear and preset pin transitions
+- **Issue #215** (closed): Time paths between clocks of different periods
+- **Issue #217** (closed): Characterize the leakage and internal power of latches
+- **Issue #228** (closed): Use one checked ngspice runner for listing and measurement decks
+- **Issue #230** (closed): Check minimum pulse width and minimum period, and compare with OpenSTA
+- **Issue #226** (closed): Share Liberty skeleton validation across characterizer planners
+- **Issue #219** (closed): Read constant connections, continuous assignments and unconnected port bits in structural Verilog
+- **Issue #229** (closed): Fix the live OpenSTA test of the reset macro model: it links a module that does not exist
+- **Issue #213** (closed): Give back clock reconvergence pessimism on register-to-register checks
+- **Issue #218** (closed): Read the Liberty constructs of the SKY130 HD library
+- **Issue #216** (closed): Time a real SKY130 block and compare it with OpenSTA
+- **Issue #211** (closed): Share the ngspice probe and stdin runner in characterizer tests
+- **Issue #199** (closed): Characterize registers with both a clear and a preset, and latches with either
+- **Issue #208** (closed): Share the latch data-arc classification between graph ordering and STA
+- **Issue #197** (closed): Time the wire behind the fitted driver with the ramp-driven wire model, then weigh the default again
+- **Issue #194** (closed): Share the sequential clock and enable delay-table sweep
+- **Issue #200** (closed): Run the ngspice comparisons in CI with a pinned ngspice
+- **Issue #198** (closed): Let the block timing model include registers with a clear or preset pin
+- **Issue #189** (closed): Store SDF arc pin pairs and their graph edges together
+- **Issue #195** (closed): Remove SPEF capacitance and pi-model staging vectors
+- **Issue #182** (closed): Characterize the leakage and clock energy of flip-flops
+- **Issue #183** (closed): Read set_clock_uncertainty and set_clock_latency and apply them in the timing checks
+- **Issue #188** (closed): Characterize the delay from a flip-flop's clear or preset pin to its outputs
+- **Issue #184** (closed): Time paths through a transparent latch, with time borrowing
+- **Issue #181** (closed): Share the latch and flip-flop setup and hold table sweep
+- **Issue #185** (closed): Share the ngspice deck runner in the rc_pipeline tests
+
 ### 2026-12-27
 
+- **PR #180**: feat(sta): drive the effective capacitance with the cell's own transition
+- **PR #178**: feat(char): write leakage and internal power of combinational cells
+- **PR #179**: feat(sta): time propagation through clear and preset arcs
+- **PR #176**: feat(char): characterize latches
+- **Issue #171** (closed): Drive the effective-capacitance model with the cell's own transition, then choose the default wire model
+- **Issue #174** (closed): Characterize leakage and internal power
+- **Issue #172** (closed): Analyze propagation through clear and preset arcs
+- **Issue #173** (closed): Characterize latches
 - **PR #170**: Bump Repo Skills 0.29.29 -> 0.31.2
 - **PR #169**: refactor(spef): share one tree between Elmore delays and the pi model
 - **PR #168**: refactor(harness): check the SPEF oracle deltas through one recorded row

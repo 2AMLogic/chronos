@@ -83,6 +83,13 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    graph before it is levelized (#232), compared with OpenSTA 3.1.0 within
    1e-4 ps in
    [`chronos-harness/tests/disable_timing_sta.rs`](chronos-harness/tests/disable_timing_sta.rs).
+   A `set_case_analysis 0|1`, and the constants of the netlist, propagate
+   through the cells' `function` expressions and prune the arcs and checks
+   that can no longer switch, `when` conditions included (#255), compared with
+   OpenSTA 3.1.0 within 1e-4 ps in
+   [`chronos-harness/tests/case_analysis_sta.rs`](chronos-harness/tests/case_analysis_sta.rs).
+   The [SDC module documentation](chronos/src/sdc/mod.rs) lists the known
+   differences; `rise` and `fall` values are not read.
    The exception budget limits the bits of state along a path. Where paths
    reconverge, the states a vertex keeps double with every `-through`
    exception they branch on, so a vertex also keeps at most 8192 arrivals
@@ -343,7 +350,9 @@ black-box model (#198). The characterizer measures those arcs for flip-flops
 with one asynchronous pin (#188), flip-flops with both a clear and a preset,
 and latches with a clear, a preset, or both (#199), and writes the leakage
 and internal power of combinational cells (#174), flip-flops (#182) and
-latches (#217).
+latches (#217), with the data, clear and preset edges of flip-flops (#233)
+and latches (#256), and a latch's enable edges under a clear or preset,
+that change no output.
 
 ## Next
 
@@ -354,10 +363,11 @@ plan step 5 as the README states it. The next work is the first item of
 ## Later
 
 - **Extend the cell characterizer** (plan step 6) to the energy it leaves
-  out: the data pin of a flip-flop, and the data and asynchronous pin
-  transitions of a register or latch that change no output (combinational
-  cells, flip-flops and latches have their leakage and the energy of the
-  edges that change their outputs, #174, #182, #217)
+  out: the output edges a clear or preset causes, and the clock edges of a
+  flip-flop while one is asserted (combinational cells, flip-flops and
+  latches have their leakage and the energy of the edges that change their
+  outputs, #174, #182, #217; flip-flops and latches that of the input edges
+  that change none, #233, #256)
   ([`README.md` §Why build this](README.md#why-build-this), item 2).
 - **In-process multi-corner STA**: all PVT/RC corners over one compiled timing
   graph (README §Why build this, item 1). The plan has no step for it.

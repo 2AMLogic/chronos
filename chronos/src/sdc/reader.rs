@@ -47,6 +47,11 @@
 //! `set_disable_timing` takes one query, for cells, pins or ports, and for
 //! cells the two pins of an arc with `-from` and `-to`.
 //!
+//! `set_case_analysis` takes a value, `0`, `zero`, `1` or `one`, and then one
+//! query for pins or ports, and no flag. The values `rise`, `rising`, `fall`
+//! and `falling`, which keep one edge, are not supported: each is an error at
+//! the value.
+//!
 //! Nothing here panics on input.
 
 use crate::graph::DisabledTiming;
@@ -55,8 +60,9 @@ use crate::netlist::{NetId, Netlist, Terminal};
 
 use super::lexer::{self, Token, TokenKind};
 use super::model::{
-    self, Bound, Checks, Clock, ClockGroups, ClockLatency, Constraints, Delay, Edge, FalsePath,
-    LoadKind, MinMax, MulticyclePath, Path, PathDelayBound, PathObjects, Reference, Selector,
+    self, Bound, Checks, Clock, ClockGroups, ClockLatency, ClockRatio, Constraints, Delay, Edge,
+    FalsePath, GeneratedClock, LoadKind, MinMax, MulticyclePath, Path, PathDelayBound, PathObjects,
+    Reference, Selector,
 };
 use super::{SdcError, SdcErrorKind};
 
@@ -423,6 +429,7 @@ impl<'a, 'n> Reader<'a, 'n> {
     ) -> Result<(), SdcError> {
         match name.text {
             "create_clock" => self.create_clock(sdc, name, args, end),
+            "create_generated_clock" => self.create_generated_clock(sdc, name, args, end),
             "set_propagated_clock" => self.set_propagated_clock(sdc, name, args, end),
             "set_input_delay" | "set_output_delay" | "set_input_transition" | "set_load" => {
                 self.constrain(sdc, name, args, end)
@@ -436,8 +443,84 @@ impl<'a, 'n> Reader<'a, 'n> {
             "set_clock_groups" => self.set_clock_groups(sdc, name, args, end),
             "set_timing_derate" => self.set_timing_derate(sdc, name, args, end),
             "set_disable_timing" => self.disable_timing(sdc, name, args, end),
+            "set_case_analysis" => self.set_case_analysis(sdc, name, args, end),
             _ => Err(unknown_command(name)),
         }
+    }
+
+    /// Reads `set_case_analysis`: a logic value, then one query for pins or
+    /// ports.
+    fn set_case_analysis(
+        &self,
+        sdc: &mut Constraints<'n>,
+        command: Token<'a>,
+        args: Vec<Arg<'a>>,
+        end: Token<'a>,
+    ) -> Result<(), SdcError> {
+        const VALUE: &str = "a logic value: 0, zero, 1 or one";
+        const OBJECTS: &str = "a query for pins or ports, such as [get_ports ...]";
+        let mut args = args.into_iter();
+        let value = match args.next() {
+            Some(Arg::Literal(token)) => match token.text {
+                "0" | "zero" => false,
+                "1" | "one" => true,
+                "rise" | "rising" | "fall" | "falling" => {
+                    return Err(unexpected(
+                        format!("{VALUE}; a case that keeps one edge is not supported"),
+                        token,
+                    ))
+                }
+                _ => return Err(unexpected(VALUE, token)),
+            },
+            Some(Arg::Flag(flag)) => return Err(unknown_flag(command.text, flag)),
+            Some(Arg::Query { span, .. }) => {
+                return Err(SdcError::new(
+                    span,
+                    SdcErrorKind::Unexpected {
+                        expected: VALUE.to_owned(),
+                        found: "a query".to_owned(),
+                    },
+                ))
+            }
+            None => return Err(unexpected(VALUE, end)),
+        };
+        let terminals: Vec<Terminal> = match args.next() {
+            Some(Arg::Query { objects, span }) => match objects {
+                PathObjects::Pins(pins) => pins,
+                PathObjects::Ports(ports) => ports.into_iter().map(Terminal::Port).collect(),
+                other => {
+                    return Err(SdcError::new(
+                        span,
+                        SdcErrorKind::Unexpected {
+                            expected: OBJECTS.to_owned(),
+                            found: resolved(&other).to_owned(),
+                        },
+                    ))
+                }
+            },
+            Some(Arg::Flag(flag)) => return Err(unknown_flag(command.text, flag)),
+            Some(Arg::Literal(token)) => return Err(unexpected(OBJECTS, token)),
+            None => return Err(unexpected(OBJECTS, end)),
+        };
+        match args.next() {
+            None => {}
+            Some(Arg::Flag(flag)) => return Err(unknown_flag(command.text, flag)),
+            Some(Arg::Literal(token)) => return Err(unexpected("the end of the command", token)),
+            Some(Arg::Query { span, .. }) => {
+                return Err(SdcError::new(
+                    span,
+                    SdcErrorKind::Unexpected {
+                        expected: "the end of the command, which takes one query".to_owned(),
+                        found: "a second query".to_owned(),
+                    },
+                ))
+            }
+        }
+        for terminal in terminals {
+            sdc.set_case_analysis(terminal, value)
+                .map_err(|kind| SdcError::new(command.span, kind))?;
+        }
+        Ok(())
     }
 
     /// Reads `set_disable_timing`: one query for cells, pins or ports, and
@@ -678,6 +761,7 @@ impl<'a, 'n> Reader<'a, 'n> {
             latency: ClockLatency::default(),
             transition: Default::default(),
             uncertainty: MinMax::default(),
+            generated: None,
         };
         let span_of = |kind: &SdcErrorKind| match kind {
             SdcErrorKind::InvalidPeriod { .. } => period_token.span,
@@ -690,6 +774,134 @@ impl<'a, 'n> Reader<'a, 'n> {
         };
         sdc.create_clock(clock)
             .map_err(|kind| SdcError::new(span_of(&kind), kind))
+    }
+
+    fn create_generated_clock(
+        &self,
+        sdc: &mut Constraints<'n>,
+        command: Token<'a>,
+        args: Vec<Arg<'a>>,
+        end: Token<'a>,
+    ) -> Result<(), SdcError> {
+        let mut name: Option<Token<'a>> = None;
+        let mut master: Option<(String, Span)> = None;
+        let mut divide: Option<Token<'a>> = None;
+        let mut multiply: Option<Token<'a>> = None;
+        let mut invert: Option<Token<'a>> = None;
+        let mut source: Option<(Terminal, Span)> = None;
+        let mut target: Option<(Terminal, Span)> = None;
+        let mut at = 0;
+        while let Some(arg) = args.get(at) {
+            at += 1;
+            let flag = match arg {
+                Arg::Flag(flag) => *flag,
+                Arg::Literal(token) => {
+                    return Err(unexpected(
+                        "a flag, or a query such as [get_pins ...]",
+                        *token,
+                    ));
+                }
+                Arg::Query { objects, span } => {
+                    if target.is_some() {
+                        return Err(second_argument("the port or pin of the clock", *span));
+                    }
+                    target = Some((one_terminal(objects, *span)?, *span));
+                    continue;
+                }
+            };
+            let next = args.get(at);
+            match flag.text {
+                "-invert" => {
+                    if invert.replace(flag).is_some() {
+                        return Err(duplicate_flag(command.text, flag));
+                    }
+                    continue;
+                }
+                "-source" => {
+                    if source.is_some() {
+                        return Err(duplicate_flag(command.text, flag));
+                    }
+                    let Some(Arg::Query { objects, span }) = next else {
+                        return Err(SdcError::new(
+                            flag.span,
+                            SdcErrorKind::Unexpected {
+                                expected: "a port or pin query after -source".to_owned(),
+                                found: "no query".to_owned(),
+                            },
+                        ));
+                    };
+                    source = Some((one_terminal(objects, *span)?, *span));
+                }
+                "-master_clock" => {
+                    if master.is_some() {
+                        return Err(duplicate_flag(command.text, flag));
+                    }
+                    master = Some(match next {
+                        Some(Arg::Query {
+                            objects: PathObjects::Clocks(clocks),
+                            span,
+                        }) if clocks.len() == 1 => (clocks[0].clone(), *span),
+                        _ => {
+                            let token = self.value(flag, "a clock name", next, end)?;
+                            sdc.check_clock(Some(token.text))
+                                .map_err(|kind| SdcError::new(token.span, kind))?;
+                            (token.text.to_owned(), token.span)
+                        }
+                    });
+                }
+                "-name" | "-divide_by" | "-multiply_by" => {
+                    let (slot, what) = match flag.text {
+                        "-name" => (&mut name, "a clock name"),
+                        "-divide_by" => (&mut divide, "a factor"),
+                        _ => (&mut multiply, "a factor"),
+                    };
+                    if slot.is_some() {
+                        return Err(duplicate_flag(command.text, flag));
+                    }
+                    *slot = Some(self.value(flag, what, next, end)?);
+                }
+                _ => return Err(unknown_flag(command.text, flag)),
+            }
+            at += 1;
+        }
+        let factor = |token: Token<'a>| {
+            token
+                .text
+                .parse::<u32>()
+                .ok()
+                .filter(|&factor| factor > 0)
+                .ok_or_else(|| {
+                    SdcError::new(
+                        token.span,
+                        SdcErrorKind::InvalidFactor {
+                            text: token.text.to_owned(),
+                        },
+                    )
+                })
+        };
+        let ratio = match (divide, multiply) {
+            (Some(token), None) => ClockRatio::Divide(factor(token)?),
+            (None, Some(token)) => ClockRatio::Multiply(factor(token)?),
+            _ => return Err(unexpected("one of -divide_by and -multiply_by", end)),
+        };
+        let (source, _) = source.ok_or_else(|| unexpected("-source <port or pin>", end))?;
+        let (target, _) = target.ok_or_else(|| unexpected("the port or pin of the clock", end))?;
+        let (name, name_span) = match name {
+            Some(token) => (token.text.to_owned(), token.span),
+            None => (self.netlist.report_name(target), command.span),
+        };
+        let clock = Clock {
+            generated: Some(GeneratedClock {
+                target,
+                source,
+                master: master.map(|(name, _)| name),
+                ratio,
+                invert: invert.is_some(),
+            }),
+            ..Clock::new(name, 0.0)
+        };
+        sdc.create_clock(clock)
+            .map_err(|kind| SdcError::new(name_span, kind))
     }
 
     fn set_propagated_clock(
@@ -1734,6 +1946,38 @@ fn unterminated(what: &'static str, open: Token<'_>, end: Token<'_>) -> SdcError
     SdcError::new(
         Span::new(open.span.start, end.span.end),
         SdcErrorKind::Unterminated { what },
+    )
+}
+
+/// The one port or pin a query of `create_generated_clock` names.
+fn one_terminal(objects: &PathObjects, span: Span) -> Result<Terminal, SdcError> {
+    let found = match objects {
+        PathObjects::Ports(ports) if ports.len() == 1 => Some(Terminal::Port(ports[0])),
+        PathObjects::Pins(pins) if pins.len() == 1 => Some(pins[0]),
+        _ => None,
+    };
+    found.ok_or_else(|| {
+        SdcError::new(
+            span,
+            SdcErrorKind::Unexpected {
+                expected: "a query for one port or pin".to_owned(),
+                found: match objects {
+                    PathObjects::Ports(_) => "a query for several ports or none".to_owned(),
+                    PathObjects::Pins(_) => "a query for several pins or none".to_owned(),
+                    _ => resolved(objects).to_owned(),
+                },
+            },
+        )
+    })
+}
+
+fn second_argument(what: &str, span: Span) -> SdcError {
+    SdcError::new(
+        span,
+        SdcErrorKind::Unexpected {
+            expected: format!("{what} once"),
+            found: "a second query".to_owned(),
+        },
     )
 }
 

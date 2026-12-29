@@ -3,7 +3,7 @@
 //! computes when it is also given the extracted parasitics of a [`Spef`], and
 //! what [`analyze_with_options`] computes under any [`WireModel`] and the
 //! thresholds of any library. Each of them builds the
-//! [`TimingGraph`] it walks from the netlist and constraints with [`build_without`].
+//! [`TimingGraph`] it walks from the netlist and constraints with [`build_with_case`].
 //!
 //! # The model
 //!
@@ -12,8 +12,10 @@
 //! it reaches. Its fanout is its number of load terminals, an output port
 //! included. Net bits that continuous assignments join are one wire: each of
 //! them states the capacitance and the fanout of all of them, and the delay
-//! arcs of their driver are read at that load. Constant pin connections and
-//! net bits tied to constants contribute neither arrivals nor transitions.
+//! arcs of their driver are read at that load. Constant pin connections, net
+//! bits tied to constants and the pins that these or `set_case_analysis` fix
+//! through the logic ([`build_with_case`]) contribute neither arrivals nor
+//! transitions, and still load their nets.
 //!
 //! The capacitance of a pin is that of the edge its net switches to: the
 //! `rise_capacitance` of an input pin while the net rises and its
@@ -510,6 +512,23 @@
 //! network latency stated on a port reaches the register clock pins alone
 //! there, where it is the clock's own latency here.
 //!
+//! # Generated clocks
+//!
+//! A clock with a [`Clock::generated`] master, as SDC
+//! `create_generated_clock` defines one, starts at a port or pin inside the
+//! design. Incoming waveforms and data paths stop there. An input delay
+//! referenced to another clock can launch its own data path at a generated
+//! clock's input port. Where the master is propagated, the analysis computes
+//! the source latency along the master's path through the named `-source`
+//! terminal to the generated clock. An ideal generated clock uses its
+//! stated clock transition, zero by default. A propagated generated clock
+//! and a path that times the pin as data use the physical slew there. See
+//! [`crate::sdc`] for the waveform rules and commands.
+//!
+//! `chronos-harness/tests/generated_clocks_sta.rs` compares the slack, the
+//! arrival and the required time of every endpoint of a divided and an
+//! inverted clock with OpenSTA 3.1.0 within 1e-4 ps.
+//!
 //! # Clock reconvergence pessimism
 //!
 //! A check between two registers is made against a clock that reaches the
@@ -545,8 +564,8 @@
 //! the clock and precedes the check, and a zero credit states no term.
 //!
 //! A port delay or an ideal clock contributes no shared network latency.
-//! A branch derived through inversion still has the same source. Generated
-//! clocks are outside the analysis. As in OpenSTA 3.1.0, a shared segment
+//! A branch derived through inversion still has the same source, and a
+//! generated clock shares the source of its first master. As in OpenSTA 3.1.0, a shared segment
 //! whose late arrival precedes its early arrival also earns the magnitude
 //! of the spread.
 //!
@@ -721,7 +740,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use crate::graph::{
-    build_without, DisabledTiming, Edge, EdgeId, EdgeKind, GraphError, GraphOptions, LatchPins,
+    build_with_case, DisabledTiming, Edge, EdgeId, EdgeKind, GraphError, GraphOptions, LatchPins,
     Role, TimingCheck, TimingGraph, Vertex, VertexId,
 };
 use crate::liberty::{
@@ -737,6 +756,7 @@ mod clock_relations;
 mod edges;
 mod exceptions;
 mod from_sdc;
+mod generated;
 mod limits;
 mod parasitics;
 mod slew;
@@ -864,6 +884,7 @@ use exceptions::{Capture, Origin, Requirement, Tag};
 ///     exceptions: Vec::new(),
 ///     derate: Default::default(),
 ///     disabled: Vec::new(),
+///     case_values: Vec::new(),
 /// };
 /// let timing = analyze(&netlist, &constraints)?;
 ///
@@ -952,6 +973,7 @@ pub fn analyze(
 /// #     exceptions: Vec::new(),
 /// #     derate: Default::default(),
 /// #     disabled: Vec::new(),
+/// #     case_values: Vec::new(),
 /// #     clocks: [(
 /// #         "vclk".to_owned(),
 /// #         Clock {
@@ -1205,6 +1227,7 @@ impl Default for AnalysisOptions {
 /// #     exceptions: Vec::new(),
 /// #     derate: Default::default(),
 /// #     disabled: Vec::new(),
+/// #     case_values: Vec::new(),
 /// #     clocks: [(
 /// #         "vclk".to_owned(),
 /// #         Clock {
@@ -1305,19 +1328,20 @@ pub fn analyze_and_build_graph<'lib>(
     spef: Option<&Spef>,
     options: &AnalysisOptions,
 ) -> Result<(TimingResult, TimingGraph<'lib>), StaError> {
-    let graph = build_without(
+    let graph = build_with_case(
         netlist,
         &GraphOptions {
             clear_preset_arcs: options.clear_preset_arcs,
         },
         &constraints.disabled,
+        &constraints.case_values,
     )?;
     let result = analyze_with_graph(netlist, &graph, constraints, spef, options)?;
     Ok((result, graph))
 }
 
 /// [`analyze_with_options`] on `graph`, the timing graph
-/// [`build_without`] has already made of `netlist`, so that a caller that holds
+/// [`build_with_case`] has already made of `netlist`, so that a caller that holds
 /// the graph need not make it again. The graph is the caller's: the analysis
 /// times the arcs it holds, whatever [`AnalysisOptions::clear_preset_arcs`]
 /// of `options` says, which [`analyze_with_options`] reads when it makes
@@ -1335,7 +1359,8 @@ pub(crate) fn analyze_with_graph<'a, 'lib>(
     spef: Option<&'a Spef>,
     options: &AnalysisOptions,
 ) -> Result<TimingResult, StaError> {
-    Analyzer::new(netlist, graph, constraints, spef, options)?.run()
+    let constraints = generated::resolve(netlist, graph, constraints, spef, options)?;
+    Analyzer::new(netlist, graph, &constraints, spef, options)?.run()
 }
 
 /// Analyzes the timing of `netlist` as [`analyze_with_options`] does, and also
@@ -1429,6 +1454,7 @@ pub(crate) fn analyze_with_graph<'a, 'lib>(
 ///     exceptions: Vec::new(),
 ///     derate: Default::default(),
 ///     disabled: Vec::new(),
+///     case_values: Vec::new(),
 /// };
 /// let detail = analyze_detailed(&netlist, &constraints, None, &AnalysisOptions::default())?;
 ///
@@ -1464,14 +1490,16 @@ pub fn analyze_detailed(
     spef: Option<&Spef>,
     options: &AnalysisOptions,
 ) -> Result<TimingDetail, StaError> {
-    let graph = build_without(
+    let graph = build_with_case(
         netlist,
         &GraphOptions {
             clear_preset_arcs: options.clear_preset_arcs,
         },
         &constraints.disabled,
+        &constraints.case_values,
     )?;
-    let mut analyzer = Analyzer::new(netlist, &graph, constraints, spef, options)?;
+    let constraints = generated::resolve(netlist, &graph, constraints, spef, options)?;
+    let mut analyzer = Analyzer::new(netlist, &graph, &constraints, spef, options)?;
     let result = analyzer.run()?;
     Ok(TimingDetail {
         nets: result.loads.clone(),
@@ -1593,6 +1621,10 @@ pub struct TimingConstraints {
     /// analysis builds. A check whose clock it cuts off is not made. An
     /// entry that selects nothing in the netlist has no effect.
     pub disabled: Vec<DisabledTiming>,
+    /// The port bits and pins that `set_case_analysis` fixes to a logic value,
+    /// which [`build_with_case`] propagates; a later entry for one of them
+    /// replaces an earlier one.
+    pub case_values: Vec<(Terminal, bool)>,
 }
 
 impl TimingConstraints {
@@ -1637,6 +1669,26 @@ pub struct Clock {
     /// fills each omitted margin from [`Clock::uncertainty`] and preserves
     /// explicit zeroes. I/O references use the clock's own margins.
     pub port_uncertainty: BTreeMap<String, Uncertainty>,
+    /// For a generated clock, what derives it from its master. Its
+    /// [`Clock::period`] and [`Clock::waveform`] are the derived ones, and
+    /// its one source is the port or `instance/pin` it starts at.
+    pub generated: Option<GeneratedSource>,
+}
+
+/// The master of a generated clock, as SDC `create_generated_clock` relates
+/// them. The analysis computes the source latency of the generated clock:
+/// the delay of the master's path to its source, where the master is
+/// propagated.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeneratedSource {
+    /// The name of the master clock.
+    pub master: String,
+    /// The port or `instance/pin` named by `-source`. The master's path to
+    /// the generated clock's origin must pass through this terminal.
+    pub source: String,
+    /// The source latency `set_clock_latency -source` states on the
+    /// generated clock. Each value stated here replaces the computed one.
+    pub stated_latency: crate::sdc::Latency,
 }
 
 impl Default for Clock {
@@ -1650,18 +1702,26 @@ impl Default for Clock {
             transition: Latency::default(),
             uncertainty: Uncertainty::default(),
             port_uncertainty: BTreeMap::new(),
+            generated: None,
         }
     }
 }
 
 impl Clock {
-    /// The time in ps of the first edge of `edge` in a cycle, as the
-    /// waveform states it: `None` where the waveform states no falling edge.
+    /// The timing phase of an edge, or `None` when it is absent. A
+    /// generated clock may declare an edge in the next cycle (inversion
+    /// appends the next rise as its fall). Timing uses its equivalent
+    /// phase in cycle zero.
     fn edge(&self, edge: Transition) -> Option<f64> {
-        match edge {
+        let phase = match edge {
             Transition::Rise => self.waveform.first().copied(),
             Transition::Fall => self.waveform.get(1).copied(),
-        }
+        }?;
+        Some(if self.generated.is_some() {
+            phase.rem_euclid(self.period)
+        } else {
+            phase
+        })
     }
 
     /// The latency in ps of the edge `edge` under `analysis` where the clock
@@ -1841,9 +1901,23 @@ pub struct OutputConstraint {
     pub pin_load: f64,
 }
 
+/// A `set_case_analysis` value that differs from the one the logic before it
+/// gives the same pin, which OpenSTA 3.1.0 warns of. The stated value holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaseWarning {
+    /// The port bit or the pin, as a report names it.
+    pub pin: String,
+    /// The value the constraint states.
+    pub value: bool,
+    /// The value that the netlist and the other constraints give it.
+    pub propagated: bool,
+}
+
 /// The result of [`analyze`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimingResult {
+    /// The case values that the logic before them contradicts.
+    pub case_conflicts: Vec<CaseWarning>,
     /// The worst timed path to each endpoint that timing reaches, under each
     /// analysis: by endpoint name, the earliest paths before the latest ones.
     /// An endpoint is a pin with a check or an output with an output delay
@@ -2471,6 +2545,14 @@ const ANALYSES: [Analysis; 2] = [Analysis::Min, Analysis::Max];
 /// Why a netlist could not be analyzed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StaError {
+    /// A generated clock derives from a clock the constraints do not have.
+    UnknownMasterClock { clock: String, master: String },
+    /// A generated clock's selected master terminal is absent from the netlist.
+    UnknownGeneratedMasterSource { clock: String, pin: String },
+    /// A generated clock derives from itself, through its masters.
+    GeneratedClockLoop { clock: String },
+    /// A generated clock starts at exactly one port or pin.
+    GeneratedClockSources { clock: String },
     /// The netlist has no timing graph: [`build`](crate::graph::build)
     /// refused it.
     Graph(GraphError),
@@ -2730,6 +2812,20 @@ pub enum StaError {
 impl fmt::Display for StaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::UnknownMasterClock { clock, master } => write!(
+                f,
+                "generated clock {clock:?} derives from undefined clock {master:?}"
+            ),
+            Self::UnknownGeneratedMasterSource { clock, pin } => write!(
+                f,
+                "generated clock {clock:?} names unknown master source {pin:?}"
+            ),
+            Self::GeneratedClockLoop { clock } => {
+                write!(f, "generated clock {clock:?} is in a loop of generated clocks")
+            }
+            Self::GeneratedClockSources { clock } => {
+                write!(f, "generated clock {clock:?} needs exactly one port or pin")
+            }
             Self::Graph(error) => error.fmt(f),
             Self::NoCaptureClock { pin, clock_pin } => write!(
                 f,
@@ -3008,7 +3104,8 @@ struct Launch<'a> {
     uncertainty: Uncertainty,
 }
 
-/// What a port launches, before applying its clock reference.
+/// What a port launches, or the pin of a generated clock, before applying
+/// its clock reference.
 #[derive(Debug, Clone, Copy)]
 struct Start<'a> {
     input_delay: [f64; 2],
@@ -3346,6 +3443,8 @@ pub(crate) struct Analyzer<'a, 'lib> {
     /// Track launch events when the constraints or the swept clock network
     /// show that a propagated clock has distinct early and late arrivals.
     separate_launches: bool,
+    /// By launch, the master's path to the source of a generated clock.
+    source_paths: Vec<generated::SourcePath>,
 }
 
 impl<'a, 'lib> Analyzer<'a, 'lib> {
@@ -3404,6 +3503,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             max_latch_passes: options.max_latch_passes,
             clock_reconvergence: options.clock_reconvergence,
             separate_launches,
+            source_paths: Vec::new(),
         })
     }
 
@@ -3630,6 +3730,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         self.starts = self.find_starts()?;
         let endpoints = self.endpoints()?;
         self.propagate(&endpoints, None)?;
+        self.source_paths = self.source_paths()?;
         let mut paths = Vec::new();
         let mut seen = vec![false; self.constraints.exceptions.len()];
         let mut untimed = Vec::new();
@@ -3693,6 +3794,16 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let clock_limits = self.clock_limits();
         Ok(TimingResult {
             clock_limits,
+            case_conflicts: self
+                .graph
+                .case_conflicts
+                .iter()
+                .map(|conflict| CaseWarning {
+                    pin: self.netlist.report_name(conflict.terminal),
+                    value: conflict.value,
+                    propagated: conflict.propagated,
+                })
+                .collect(),
             paths,
             untimed,
             unmatched,
@@ -4013,7 +4124,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 .map_or_else(|| self.load(edge.to, to), |loads| loads.delay_ff);
             table.at_load(load)
         } else {
-            self.physical_timing(e, source.slew, to)?.0
+            self.physical_timing(edge, source.slew, to)?.0
         };
         let time = if ideal {
             source.time
@@ -4159,6 +4270,17 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         Ok(())
     }
 
+    /// The vertex of the port bit or the `instance/pin` called `name`.
+    fn pin_or_port(&self, name: &str) -> Option<VertexId> {
+        self.port(name).map(|(vertex, _)| vertex).or_else(|| {
+            self.graph
+                .vertices
+                .iter()
+                .position(|vertex| self.netlist.report_name(vertex.terminal) == name)
+                .map(VertexId)
+        })
+    }
+
     /// The port bit called `name`: the vertex of the port and its direction.
     fn port(&self, name: &str) -> Option<(VertexId, Direction)> {
         let (net, bit) = self
@@ -4186,21 +4308,38 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let mut sources = BTreeMap::new();
         for (name, clock) in &constraints.clocks {
             for port in &clock.sources {
-                let Some((vertex, _)) = self
-                    .port(port)
-                    .filter(|(_, direction)| *direction != Direction::Output)
-                else {
-                    return Err(StaError::UnknownClockSource {
-                        clock: name.clone(),
-                        port: port.clone(),
-                    });
+                let unknown = || StaError::UnknownClockSource {
+                    clock: name.clone(),
+                    port: port.clone(),
                 };
-                let input = constraints.inputs.get(port).ok_or_else(|| {
-                    StaError::UnconstrainedClockSource {
-                        clock: name.clone(),
-                        port: port.clone(),
-                    }
-                })?;
+                // A generated clock may start inside the design. At an
+                // input port, an input transition supplies the physical slew.
+                let (vertex, input_delay, slew) = if clock.generated.is_some() {
+                    let vertex = self.pin_or_port(port).ok_or_else(unknown)?;
+                    let slew = constraints.inputs.get(port).map_or([0.0; 2], |input| {
+                        [input.transition_rise, input.transition_fall]
+                    });
+                    (vertex, [0.0; 2], slew)
+                } else {
+                    let (vertex, _) = self
+                        .port(port)
+                        .filter(|(_, direction)| *direction != Direction::Output)
+                        .ok_or_else(unknown)?;
+                    let input = constraints.inputs.get(port).ok_or_else(|| {
+                        StaError::UnconstrainedClockSource {
+                            clock: name.clone(),
+                            port: port.clone(),
+                        }
+                    })?;
+                    // An input delay that names a clock is a data launch of
+                    // its own, and leaves the clock's waveform where it is.
+                    let input_delay = match input.reference {
+                        InputReference::Clocks { .. } => [0.0; 2],
+                        _ => [input.arrival_min, input.arrival_max],
+                    };
+                    let slew = [input.transition_rise, input.transition_fall];
+                    (vertex, input_delay, slew)
+                };
                 if let Some(other) = sources.insert(vertex, name.as_str()) {
                     return Err(StaError::SharedClockSource {
                         clock: name.clone(),
@@ -4208,15 +4347,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                         port: port.clone(),
                     });
                 }
-                // An input delay that names a clock is a data launch of its
-                // own, and leaves the clock's waveform where it is.
-                let input_delay = match input.reference {
-                    InputReference::Clocks { .. } => [0.0; 2],
-                    _ => [input.arrival_min, input.arrival_max],
-                };
                 starts[vertex.0] = Some(Start {
                     input_delay,
-                    slew: [input.transition_rise, input.transition_fall],
+                    slew,
                     source: StartSource::Clock(self.launches.len()),
                 });
                 self.launches.push(Launch {
@@ -4268,6 +4401,18 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         Ok(starts)
     }
 
+    /// The network latency of an ideal clock that starts on the clock pin
+    /// of a register, as a generated clock can: no edge enters the pin to
+    /// charge it ([`Analyzer::network_latency`]).
+    fn start_network_latency(&self, launch: usize, analysis: Analysis, edge: Transition) -> f64 {
+        let at = &self.launches[launch];
+        if at.clock.propagation == ClockPropagation::Ideal && self.graph.vertices[at.port.0].clock {
+            at.clock.latency.network.get(analysis, edge)
+        } else {
+            0.0
+        }
+    }
+
     fn start_reference(
         &self,
         start: Start<'_>,
@@ -4280,7 +4425,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 let clock = self.launches[launch].clock;
                 Some(PathReference {
                     edge: clock.edge(edge)?,
-                    latency: clock.source_latency(analysis, edge),
+                    latency: clock.source_latency(analysis, edge)
+                        + self.start_network_latency(launch, analysis, edge),
                     input_delay,
                 })
             }
@@ -4291,6 +4437,16 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 Some(PathReference::io(clock, analysis, input_delay))
             }
         }
+    }
+
+    /// The launch of a generated clock at the vertex `v`.
+    fn generated_at(&self, v: VertexId) -> Option<Start<'a>> {
+        let start = self.starts.get(v.0).copied().flatten()?;
+        let StartSource::Clock(launch) = start.source else {
+            return None;
+        };
+        self.launches[launch].clock.generated.as_ref()?;
+        Some(start)
     }
 
     /// The endpoints by name: the constrained output ports, and the pins
@@ -4362,8 +4518,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// a load whose driver is disabled has no transition of its own.
     fn delay_root(&self, vertex: &Vertex<'_>) -> bool {
         (vertex.fanin.is_empty() || (vertex.is_port() && vertex.direction != Direction::Output))
-            && !vertex.net_cut
-            && !self.tied_to_constant(vertex.terminal)
+            && !vertex.cut
+            && !self.is_constant(vertex)
+    }
+
+    /// Whether the vertex never switches: case analysis or the netlist gives it
+    /// a value, or it is tied to a constant that states none, `x` or `z`.
+    fn is_constant(&self, vertex: &Vertex<'_>) -> bool {
+        vertex.constant.is_some() || self.tied_to_constant(vertex.terminal)
     }
 
     /// The explicit capacitance of each wire, at its first bit.
@@ -4545,109 +4707,20 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             }
         }
         let bounds = self.has_delay_bounds;
-        let inputs_at_clock_ports = self.clock_port_inputs.iter().enumerate();
-        for (v, start) in self.starts.iter().enumerate().chain(inputs_at_clock_ports) {
+        let primary_starts = self
+            .starts
+            .iter()
+            .enumerate()
+            .filter(|&(v, _)| self.generated_at(VertexId(v)).is_none());
+        for (v, start) in primary_starts.chain(self.clock_port_inputs.iter().enumerate()) {
             let Some(start) = start else { continue };
-            let v = VertexId(v);
-            // A delay that counts from the clock defined on the port adds no
-            // launch to the clock's own.
-            let own_clock = self.starts[v.0].and_then(|at| match at.source {
-                StartSource::Clock(launch) => Some(self.launches[launch].name),
-                StartSource::Input(_) => None,
-            });
-            let terminal = self.graph.vertices[v.0].terminal;
-            for edge in EDGES_BY_INDEX {
-                let Some(reference) = self.start_reference(*start, analysis, edge) else {
-                    continue;
-                };
-                let time = reference.time();
-                let slew = start.slew[edge.index()];
-                // The waveform of an ideal clock does not take the
-                // transition of its port: the clock states its own.
-                let waveform_slew = match start.source {
-                    StartSource::Clock(launch)
-                        if self.launches[launch].clock.propagation == ClockPropagation::Ideal =>
-                    {
-                        self.launches[launch].clock.transition.get(analysis, edge)
-                    }
-                    _ => slew,
-                };
-                // A clock source and an input port each launch a path that
-                // starts at the port. What the clock network matched stops
-                // at a register, where the data path starts anew.
-                let mut offer = |tag, slew| {
-                    self.offer(
-                        v,
-                        &mut arrivals[v.0],
-                        analysis,
-                        edge,
-                        Arrival {
-                            tag,
-                            time,
-                            slew,
-                            via: None,
-                            network: 0.0,
-                        },
-                    )
-                };
-                match start.source {
-                    StartSource::Clock(launch) => {
-                        let network = ArrivalTag::Clock {
-                            launch,
-                            source_edge: edge,
-                        };
-                        if self.accepts(v, edge, network, false) {
-                            offer(network, waveform_slew)?;
-                        }
-                        if self.clock_uses[v.0][edge.index()].data {
-                            let waveform = self.launches[launch];
-                            let origin =
-                                Origin::register(terminal, edge, Some((waveform.name, edge)));
-                            let tag = ArrivalTag::Data {
-                                origin: DataOrigin::ClockPort,
-                                selectors: self.exceptions.at_start(self.netlist, v.0, &origin),
-                                counts_from: waveform
-                                    .clock
-                                    .edge(edge)
-                                    .map(|phase| ClockEdge::new(phase, waveform.clock.period)),
-                                selected: false,
-                                launch: self.launch_event(network, v, edge, None),
-                                relation: self.relations.class(Some(waveform.name)),
-                            };
-                            offer(tag, slew)?;
-                        }
-                    }
-                    StartSource::Input(reference) => {
-                        let clock = reference.launch_clock(analysis);
-                        if clock.is_some() && clock == own_clock {
-                            continue;
-                        }
-                        let origin = Origin::input(terminal, clock, edge);
-                        // An input delay counts from the rising edge of
-                        // its clock, wherever the waveform puts it.
-                        let counts_from = clock
-                            .and_then(|name| self.constraints.clocks.get(name))
-                            .and_then(|clock| {
-                                clock
-                                    .edge(Transition::Rise)
-                                    .map(|phase| ClockEdge::new(phase, clock.period))
-                            });
-                        let tag = ArrivalTag::Data {
-                            selectors: self.exceptions.at_start(self.netlist, v.0, &origin),
-                            counts_from,
-                            origin: if *reference == InputReference::PathDelayOnly {
-                                DataOrigin::BoundOnly
-                            } else {
-                                DataOrigin::Constrained
-                            },
-                            selected: selected_source == Some(DataSource::Input(v)),
-                            launch: None,
-                            relation: self.relations.class(clock),
-                        };
-                        offer(tag, slew)?;
-                    }
-                }
-            }
+            self.offer_start(
+                VertexId(v),
+                *start,
+                &mut arrivals[v],
+                analysis,
+                selected_source,
+            )?;
         }
         for &v in &self.graph.order {
             let mut candidates = Vec::new();
@@ -4708,9 +4781,16 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     }
                 }
             }
+            // Nothing passes the source of a generated clock: neither its
+            // master nor data. The generated clock starts here.
+            let generated = self.generated_at(v);
+            if generated.is_some() {
+                candidates.clear();
+            }
             let unclocked_pin = bounds
+                && generated.is_none()
                 && self.graph.vertices[v.0].clock
-                && !self.tied_to_constant(self.graph.vertices[v.0].terminal)
+                && !self.is_constant(&self.graph.vertices[v.0])
                 && !candidates
                     .iter()
                     .any(|(_, arrival)| arrival.tag.is_clock_network());
@@ -4748,14 +4828,138 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     physical[v.0][to.index()] = Some(slew);
                 }
             }
+            if let Some(mut start) = generated {
+                start.slew = physical[v.0].map(|slew| slew.unwrap_or(0.0));
+                self.offer_start(v, start, &mut arrivals[v.0], analysis, selected_source)?;
+            }
             for (edge, mut candidate) in candidates {
-                if !candidate.tag.is_clock_network() {
+                // A clock keeps the slew of its own branch, except at a pin
+                // where the constants cut a branch off: its transition is
+                // merged into the pin's, whichever clock it carried.
+                let merged = !self.graph.vertices[v.0].slew_arcs.is_empty()
+                    && candidate.tag.clock().is_some_and(|(launch, _)| {
+                        self.launches[launch].clock.propagation == ClockPropagation::Propagated
+                    });
+                if !candidate.tag.is_clock_network() || merged {
                     candidate.slew = physical[v.0][edge.index()].unwrap_or(candidate.slew);
                 }
                 self.offer(v, &mut arrivals[v.0], analysis, edge, candidate)?;
             }
         }
         Ok((arrivals, physical))
+    }
+
+    /// Offers to `arrivals`, those of the vertex `v`, what `start` launches
+    /// there. An ideal waveform uses the stated clock transition. A
+    /// propagated waveform and a data launch use the physical transition.
+    fn offer_start(
+        &self,
+        v: VertexId,
+        start: Start<'_>,
+        arrivals: &mut Arrivals,
+        analysis: Analysis,
+        selected_source: Option<DataSource>,
+    ) -> Result<(), StaError> {
+        // A delay that counts from the clock defined on the port adds no
+        // launch to the clock's own.
+        let own_clock = self.starts[v.0].and_then(|at| match at.source {
+            StartSource::Clock(launch) => Some(self.launches[launch].name),
+            StartSource::Input(_) => None,
+        });
+        let terminal = self.graph.vertices[v.0].terminal;
+        for edge in EDGES_BY_INDEX {
+            let Some(reference) = self.start_reference(start, analysis, edge) else {
+                continue;
+            };
+            let time = reference.time();
+            let slew = start.slew[edge.index()];
+            let network_latency = match start.source {
+                StartSource::Clock(launch) => self.start_network_latency(launch, analysis, edge),
+                StartSource::Input(_) => 0.0,
+            };
+            // A clock source and an input port each launch a path that
+            // starts at the port. What the clock network matched stops
+            // at a register, where the data path starts anew.
+            let mut offer = |tag, slew| {
+                self.offer(
+                    v,
+                    arrivals,
+                    analysis,
+                    edge,
+                    Arrival {
+                        tag,
+                        time,
+                        slew,
+                        via: None,
+                        network: network_latency,
+                    },
+                )
+            };
+            match start.source {
+                StartSource::Clock(launch) => {
+                    let waveform = self.launches[launch];
+                    let network = ArrivalTag::Clock {
+                        launch,
+                        source_edge: edge,
+                    };
+                    if self.accepts(v, edge, network, false) {
+                        let waveform_slew = match waveform.clock.propagation {
+                            ClockPropagation::Ideal => {
+                                waveform.clock.transition.get(analysis, edge)
+                            }
+                            ClockPropagation::Propagated => slew,
+                        };
+                        offer(network, waveform_slew)?;
+                    }
+                    if self.clock_uses[v.0][edge.index()].data {
+                        let origin = Origin::register(terminal, edge, Some((waveform.name, edge)));
+                        let event = self.launch_event(network, v, edge, None);
+                        let tag = ArrivalTag::Data {
+                            origin: DataOrigin::ClockPort,
+                            selectors: self.exceptions.at_start(self.netlist, v.0, &origin),
+                            counts_from: waveform
+                                .clock
+                                .edge(edge)
+                                .map(|phase| ClockEdge::new(phase, waveform.clock.period)),
+                            selected: false,
+                            launch: event,
+                            relation: self.relations.class(Some(waveform.name)),
+                        };
+                        offer(tag, slew)?;
+                    }
+                }
+                StartSource::Input(reference) => {
+                    let clock = reference.launch_clock(analysis);
+                    if clock.is_some() && clock == own_clock {
+                        continue;
+                    }
+                    let origin = Origin::input(terminal, clock, edge);
+                    // An input delay counts from the rising edge of
+                    // its clock, wherever the waveform puts it.
+                    let counts_from = clock
+                        .and_then(|name| self.constraints.clocks.get(name))
+                        .and_then(|clock| {
+                            clock
+                                .edge(Transition::Rise)
+                                .map(|phase| ClockEdge::new(phase, clock.period))
+                        });
+                    let tag = ArrivalTag::Data {
+                        selectors: self.exceptions.at_start(self.netlist, v.0, &origin),
+                        counts_from,
+                        origin: if *reference == InputReference::PathDelayOnly {
+                            DataOrigin::BoundOnly
+                        } else {
+                            DataOrigin::Constrained
+                        },
+                        selected: selected_source == Some(DataSource::Input(v)),
+                        launch: None,
+                        relation: self.relations.class(clock),
+                    };
+                    offer(tag, slew)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The transition on the edge `to` of the pin `v`, from the transitions
@@ -4773,12 +4977,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         arrivals: &[Arrivals],
         physical: &[PhysicalSlew],
     ) -> Result<Option<f64>, StaError> {
-        let fanin = self.graph.vertices[v.0].fanin.iter().flat_map(|&e| {
-            let edge = &self.graph.edges[e.0];
+        let vertex = &self.graph.vertices[v.0];
+        let carried = vertex.fanin.iter().map(|e| &self.graph.edges[e.0]);
+        let uncrossed = vertex.slew_arcs.iter().map(|&e| &self.graph.slew_edges[e]);
+        let fanin = carried.chain(uncrossed).flat_map(|edge| {
             EDGES_BY_INDEX
                 .into_iter()
                 .filter(move |&from| carries(edge, from, to))
-                .map(move |from| (e, edge, from))
+                .map(move |from| (edge, from))
         });
         let demand = self
             .clock_uses
@@ -4790,15 +4996,16 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         };
         // An arc with no table for this transition gives none; a path
         // timed through it reports the missing table.
-        let through =
-            |e, slew| allow_missing_table(self.physical_timing(e, slew, to).map(|(_, out)| out));
+        let through = |edge, slew| {
+            allow_missing_table(self.physical_timing(edge, slew, to).map(|(_, out)| out))
+        };
         // A disabled pin still hands its transition to the loads of its net.
         if let Some(from) = self.graph.vertices[v.0].slew_from {
             if let Some(slew) = physical[from.0][to.index()] {
                 keep(self.wire_timing(v, slew, to).1);
             }
         }
-        for (e, edge, from) in fanin {
+        for (edge, from) in fanin {
             // Use the clock waveform for clock-to-output arcs and branches
             // serving only the clock network.
             let mut waveform = false;
@@ -4812,7 +5019,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     let slew = if self.ideal_edge(tag, edge) {
                         Some(source.slew)
                     } else {
-                        through(e, source.slew)?
+                        through(edge, source.slew)?
                     };
                     if let Some(slew) = slew {
                         keep(slew);
@@ -4832,7 +5039,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 let Some(input) = physical[edge.from.0][from.index()] else {
                     continue;
                 };
-                if let Some(out) = through(e, input)? {
+                if let Some(out) = through(edge, input)? {
                     keep(out);
                 }
             }
@@ -5279,7 +5486,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         if self.ideal_edge(source.tag, edge) {
             return Ok((self.network_latency(e, source, analysis), source.slew));
         }
-        let (delay, slew) = self.physical_timing(e, source.slew, to)?;
+        let (delay, slew) = self.physical_timing(edge, source.slew, to)?;
         Ok((self.scaled_delay(e, source, analysis, delay)?, slew))
     }
 
@@ -5319,11 +5526,6 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         if self.ideal_edge(source.tag, edge) {
             return 1.0;
         }
-        let derate = &self.constraints.derate;
-        let paths = match analysis {
-            Analysis::Min => &derate.early,
-            Analysis::Max => &derate.late,
-        };
         let waveform = matches!(
             source.tag,
             ArrivalTag::Clock { .. }
@@ -5332,11 +5534,20 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     ..
                 }
         );
-        let paths = if waveform && !clock_to_output(edge) && self.graph.latch_arc(edge).is_none() {
-            &paths.clock
-        } else {
-            &paths.data
+        let clock = waveform && !clock_to_output(edge) && self.graph.latch_arc(edge).is_none();
+        self.path_derate(e, analysis, clock)
+    }
+
+    /// The factor on the delay of the edge `e` for a clock path, where
+    /// `clock`, and otherwise for a data path.
+    fn path_derate(&self, e: EdgeId, analysis: Analysis, clock: bool) -> f64 {
+        let edge = &self.graph.edges[e.0];
+        let derate = &self.constraints.derate;
+        let paths = match analysis {
+            Analysis::Min => &derate.early,
+            Analysis::Max => &derate.late,
         };
+        let paths = if clock { &paths.clock } else { &paths.data };
         match &edge.kind {
             EdgeKind::Net(_) => match self.wire_to.get(edge.to.0) {
                 Some(wire) if wire.iter().any(Option::is_some) => paths.net,
@@ -5374,11 +5585,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// The delay and outgoing slew of the edge `e` for the input slew `slew`.
     fn physical_timing(
         &self,
-        e: EdgeId,
+        edge: &Edge<'_>,
         slew: f64,
         to: Transition,
     ) -> Result<(f64, f64), StaError> {
-        let edge = &self.graph.edges[e.0];
         match &edge.kind {
             EdgeKind::Net(_) => Ok(self.wire_timing(edge.to, slew, to)),
             EdgeKind::Arc { arc, .. } => {
@@ -6244,10 +6454,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             return 0.0;
         };
         // Two independent sources can meet at a mux. Their upstream
-        // latencies remain independent even on its common output wire.
-        if self.launches[event.source].port != clock.port
-            || clock.clock.propagation != ClockPropagation::Propagated
-        {
+        // latencies remain independent even on its common output wire. A
+        // generated clock shares the source of its first master.
+        if clock.clock.propagation != ClockPropagation::Propagated {
             return 0.0;
         }
         // A setup check at the data pin of a latch reads the opening edge
@@ -6256,32 +6465,44 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         if event.latch_borrow.is_some() && capture.window.is_some() {
             return 0.0;
         }
+        let Some((capture_launch, _)) = at.tag.clock() else {
+            return 0.0;
+        };
+        let derived = |at: usize| self.launches[at].clock.generated.is_some();
+        if self.launches[event.source].port != clock.port
+            && !derived(event.source)
+            && !derived(capture_launch)
+        {
+            return 0.0;
+        }
         // The capture clock is read under the opposite analysis. The last
         // pin the two paths share, counting from the source port, is the
         // first on the capture path, counting back from its pin, that the
         // launch path crosses too.
-        let Some(capture_path) = self.clock_chain(
+        let Some(capture_chain) = self.clock_chain(
             analysis.opposite(),
             (capture.check.related, capture.clock_edge, at),
         ) else {
             return 0.0;
         };
-        let difference = |at: &(VertexId, Transition, Arrival)| -> Option<f64> {
-            let late = self.arrivals[Analysis::Max.index()][at.0 .0].get(at.2.tag, at.1)?;
-            let early = self.arrivals[Analysis::Min.index()][at.0 .0].get(at.2.tag, at.1)?;
-            Some((late.time - early.time).abs())
-        };
-        let Some((launch_at, capture_at)) = capture_path.iter().rev().find_map(|capture_at| {
-            launch_path
-                .iter()
-                .find(|launch_at| launch_at.0 == capture_at.0)
-                .map(|launch_at| (launch_at, capture_at))
-        }) else {
+        let launch_path = self.whole_clock_path(analysis, event.source, launch_path);
+        let capture_path =
+            self.whole_clock_path(analysis.opposite(), capture_launch, &capture_chain);
+        let root = |path: &[(VertexId, f64)]| path.first().map(|at| at.0);
+        if root(&launch_path) != root(&capture_path) {
+            return 0.0;
+        }
+        let Some((launch_spread, capture_spread)) =
+            capture_path.iter().rev().find_map(|capture_at| {
+                launch_path
+                    .iter()
+                    .find(|launch_at| launch_at.0 == capture_at.0)
+                    .map(|launch_at| (launch_at.1, capture_at.1))
+            })
+        else {
             return 0.0;
         };
-        let common = difference(launch_at)
-            .unwrap_or(0.0)
-            .min(difference(capture_at).unwrap_or(0.0));
+        let common = launch_spread.min(capture_spread);
         (common - event.latch_borrow.unwrap_or(0.0)).max(0.0)
     }
 
@@ -6977,6 +7198,7 @@ mod tests {
             exceptions: Vec::new(),
             derate: Default::default(),
             disabled: Vec::new(),
+            case_values: Vec::new(),
         }
     }
 
@@ -7247,6 +7469,7 @@ mod tests {
             exceptions: Vec::new(),
             derate: Default::default(),
             disabled: Vec::new(),
+            case_values: Vec::new(),
         }
     }
 
@@ -11988,6 +12211,7 @@ mod tests {
             exceptions: Vec::new(),
             derate: Default::default(),
             disabled: Vec::new(),
+            case_values: Vec::new(),
         }
     }
 

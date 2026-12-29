@@ -1191,13 +1191,19 @@ fn unsupported_constructs_are_refused() -> R<()> {
             found: vec!["clk".to_owned(), "clk2".to_owned()]
         })
     );
-    // A generated clock is outside the SDC reader.
-    let generated = format!("{}\ncreate_generated_clock -name gclk -source [get_ports clk] -divide_by 2 [get_ports clk]\n", read(fixtures::ALL[2].sdc())?);
+    // A generated clock is a second clock.
+    let generated = format!(
+        "{}\ncreate_generated_clock -name gclk -source [get_ports clk] -divide_by 2 [get_pins ckbuf1/Z]\n",
+        read(fixtures::ALL[2].sdc())?
+    );
     std::fs::write(&path, generated)?;
-    let verilog = read(fixtures::ALL[2].verilog())?;
-    let design = parse_verilog(&verilog)?;
-    let netlist = link(design.module("reg_to_reg").unwrap(), &library)?;
-    assert!(sdc::parse(&read(&path)?, &netlist, &library).is_err());
+    let generated = block_with(&fixtures::ALL[2], &library, &path)?;
+    assert_eq!(
+        extract_with(&generated),
+        Err(ModelError::Clocks {
+            found: vec!["clk".to_owned(), "gclk".to_owned()]
+        })
+    );
     // An arc the analysis does not read.
     let three_state = read(fixtures::cells())?.replacen(
         "timing_type : combinational;",
@@ -1273,6 +1279,7 @@ fn unsupported_constructs_are_refused() -> R<()> {
         exceptions: Vec::new(),
         derate: Default::default(),
         disabled: Vec::new(),
+        case_values: Vec::new(),
     };
     let latched_model = extract(&MacroRequest {
         netlist: &netlist,

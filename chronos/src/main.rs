@@ -1,6 +1,22 @@
-//! The command line of `chronos`: `macro-model`, which writes the black-box
-//! Liberty timing model of a block
-//! ([`chronos::timing_model`](chronos::timing_model)).
+//! The command line of `chronos`.
+//!
+//! `report`, `guidance` and `sdf` time a design and write its JSON timing
+//! report, its JSON place-and-route guidance or its SDF file:
+//!
+//! ```text
+//! chronos report --liberty cells.lib --verilog design.v --sdc design.sdc
+//!             [--spef design.spef] [--top design] [--out report.json]
+//!             [--wire-model elmore] [--no-clock-reconvergence]
+//! chronos guidance <the same files and --out>
+//! chronos sdf <the same files and --out>
+//! ```
+//!
+//! The document goes to stdout, or with `--out` to that file. The exit status
+//! is 0 when the analysis completed and the document is written, whatever the
+//! slack, and 1 otherwise, with the reason on stderr.
+//!
+//! `macro-model` writes the black-box Liberty timing model of a block
+//! ([`chronos::timing_model`]):
 //!
 //! ```text
 //! chronos macro-model --liberty cells.lib --verilog block.v --sdc block.sdc
@@ -10,20 +26,21 @@
 //! ```
 //!
 //! writes `dir/<block>_min.lib`, `dir/<block>_max.lib` and
-//! `dir/<block>_summary.json`. The exit status is 0 when the three files are
-//! written and 1 otherwise, with the reason on stderr.
+//! `dir/<block>_summary.json`, and prints their paths. The exit status is 0
+//! when the three files are written and 1 otherwise, with the reason on
+//! stderr.
+
+mod input;
+mod timing;
 
 use std::collections::BTreeMap;
-use std::error::Error;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use chronos::liberty::{parse as parse_library, Library};
-use chronos::netlist::{link, parse as parse_verilog};
-use chronos::sdc;
-use chronos::spef;
-use chronos::sta::TimingConstraints;
-use chronos::timing_model::{extract, MacroAxes, MacroRequest};
+use chronos::timing_model::{extract, MacroAxes, MacroModel, MacroRequest};
+
+use crate::input::DesignFiles;
+use crate::timing::Command;
 
 const USAGE: &str =
     "usage: chronos macro-model --liberty <leaf.lib> --verilog <block.v> --sdc <block.sdc> \
@@ -35,11 +52,14 @@ fn main() -> ExitCode {
     let run = match args.first().map(String::as_str) {
         Some("macro-model") => macro_model(&args[1..]),
         Some("--help" | "-h" | "help") => {
-            println!("{USAGE}");
+            println!("{}", usage());
             Ok(Vec::new())
         }
-        Some(other) => Err(format!("unknown command {other:?}\n{USAGE}")),
-        None => Err(format!("a command is needed\n{USAGE}")),
+        Some(other) => match Command::by_name(other) {
+            Some(command) => timing::run(command, &args[1..]).map(|()| Vec::new()),
+            None => Err(format!("unknown command {other:?}\n{}", usage())),
+        },
+        None => Err(format!("a command is needed\n{}", usage())),
     };
     match run {
         Ok(written) => {
@@ -55,16 +75,22 @@ fn main() -> ExitCode {
     }
 }
 
+/// The usage of every command.
+fn usage() -> String {
+    let mut usage = USAGE.to_owned();
+    for command in [Command::Report, Command::Guidance, Command::Sdf] {
+        usage += "\n       ";
+        usage += &command.usage();
+    }
+    usage
+}
+
 /// The files written by one run.
 type Written = Vec<PathBuf>;
 
-/// What one run reads.
+/// What one `macro-model` run reads.
 struct Inputs {
-    liberty: PathBuf,
-    verilog: PathBuf,
-    top: Option<String>,
-    sdc: PathBuf,
-    spef: Option<PathBuf>,
+    files: DesignFiles,
     slews: Vec<f64>,
     loads: Vec<f64>,
     reference_loads: BTreeMap<String, f64>,
@@ -116,16 +142,18 @@ fn macro_model(args: &[String]) -> Result<Written, String> {
         ));
     };
     let inputs = Inputs {
-        liberty,
-        verilog,
-        top,
-        sdc: sdc_path,
-        spef: spef_path,
+        files: DesignFiles {
+            liberty,
+            verilog,
+            top,
+            sdc: sdc_path,
+            spef: spef_path,
+        },
         slews: list(&slews, "slews", "ps")?,
         loads: list(&loads, "loads", "fF")?,
         reference_loads,
     };
-    let model = model(&inputs).map_err(|error| error.to_string())?;
+    let model = model(&inputs)?;
     std::fs::create_dir_all(&out).map_err(|error| format!("{}: {error}", out.display()))?;
     let mut written = Vec::new();
     for view in &model.views {
@@ -148,38 +176,19 @@ fn list(text: &str, what: &str, unit: &str) -> Result<Vec<f64>, String> {
 }
 
 /// Reads the block and models it.
-fn model(inputs: &Inputs) -> Result<chronos::timing_model::MacroModel, Box<dyn Error>> {
-    let read = |path: &Path| {
-        std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))
-    };
-    let library = Library::from_ast(&parse_library(&read(&inputs.liberty)?)?)?;
-    let verilog = read(&inputs.verilog)?;
-    let design = parse_verilog(&verilog)?;
-    let module = match &inputs.top {
-        Some(name) => design
-            .module(name)
-            .ok_or_else(|| format!("no module {name:?} in {}", inputs.verilog.display()))?,
-        None => design
-            .modules
-            .first()
-            .ok_or_else(|| format!("no module in {}", inputs.verilog.display()))?,
-    };
-    let netlist = link(module, &library)?;
-    let sdc = read(&inputs.sdc)?;
-    let constraints = TimingConstraints::try_from(&sdc::parse(&sdc, &netlist, &library)?)?;
-    let spef = match &inputs.spef {
-        Some(path) => Some(spef::parse(&read(path)?)?),
-        None => None,
-    };
-    Ok(extract(&MacroRequest {
-        netlist: &netlist,
-        library: &library,
-        constraints: &constraints,
-        spef: spef.as_ref(),
-        axes: MacroAxes {
-            slews_ps: inputs.slews.clone(),
-            loads_ff: inputs.loads.clone(),
-        },
-        reference_loads_ff: inputs.reference_loads.clone(),
-    })?)
+fn model(inputs: &Inputs) -> Result<MacroModel, String> {
+    inputs.files.with_design(|design| {
+        extract(&MacroRequest {
+            netlist: &design.netlist,
+            library: design.library,
+            constraints: &design.constraints,
+            spef: design.spef.as_ref(),
+            axes: MacroAxes {
+                slews_ps: inputs.slews.clone(),
+                loads_ff: inputs.loads.clone(),
+            },
+            reference_loads_ff: inputs.reference_loads.clone(),
+        })
+        .map_err(|error| error.to_string())
+    })
 }

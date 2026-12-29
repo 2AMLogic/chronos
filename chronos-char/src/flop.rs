@@ -1876,21 +1876,36 @@ fn power<'a>(
             fall: Some(by(&|e| e.capture[1 - rising])),
         });
     }
-    powers.extend(input_powers(job, flop, ff, &pins, &states, &amperes)?);
+    powers.extend(input_powers(
+        job,
+        flop.data,
+        &ff.variable1,
+        &flop.outputs,
+        &pins,
+        &states,
+        &amperes,
+        None,
+    )?);
     Ok((leakage, powers))
 }
 
 /// The groups of the data, clear and preset pins: the energy of each edge
 /// that holds the stored bit and every output, from the resting states in
-/// `states` with their currents in `amperes`. `pins` are the asynchronous
-/// pins in the order of [`Rest::resets`].
-fn input_powers<'a>(
+/// `states` with their currents in `amperes`. `data` is the data pin,
+/// `variable` the name of the stored bit and `pins` the asynchronous pins in
+/// the order of [`Rest::resets`]. A latch also names the edge that opens it
+/// in `opening`, and its enable pin then takes groups for the edges it makes
+/// while an asynchronous pin is asserted.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn input_powers<'a>(
     job: &Job<'_>,
-    flop: &Flop<'a>,
-    ff: &FlipFlop,
+    data: &'a str,
+    variable: &str,
+    outputs: &[Output<'a>],
     pins: &[&ResetPin<'a>],
     states: &[Rest<'a>],
     amperes: &[f64],
+    opening: Option<Transition>,
 ) -> Result<Vec<Power<'a>>, Error> {
     let cell = job.cell;
     let sweep = job.sweep;
@@ -1903,7 +1918,7 @@ fn input_powers<'a>(
                 .iter()
                 .zip(&rest.resets)
                 .all(|(pin, &(_, high))| high == pin.active_high);
-        flop.outputs
+        outputs
             .iter()
             .map(|output| match output.both_high {
                 Some(high) if both => high,
@@ -1913,24 +1928,32 @@ fn input_powers<'a>(
     };
     // Each toggle to measure: the switching pin, the state it starts from
     // and returns to, the state in between, and the direction of its first
-    // edge. The data starts at the stored bit. An asynchronous pin starts
-    // released and asserts, only where the asserted state is realizable with
-    // the same bit and outputs; its release is the edge back.
+    // edge. A case is taken only where both states are realizable with the
+    // same bit and output levels. The data starts at the stored bit; an open
+    // latch with no pin asserted has no state with the data against it. An
+    // asynchronous pin starts released and asserts; its release is the edge
+    // back. A latch's enable starts closed, with a pin asserted.
     let same = |a: &Rest<'_>, b: &Rest<'_>| {
         (a.clock_high, a.data_high, a.state_high) == (b.clock_high, b.data_high, b.state_high)
             && a.resets == b.resets
     };
     let index = |rest: &Rest<'_>| states.iter().position(|state| same(state, rest));
     let mut cases = Vec::new();
+    let mut case = |pin: &'a str, from: usize, other: Rest<'a>, first: Transition| {
+        if let Some(to) = index(&other) {
+            if levels(&states[from]) == levels(&states[to]) {
+                cases.push((pin, from, to, first));
+            }
+        }
+    };
     for (from, state) in states.iter().enumerate() {
         if state.data_high != state.state_high {
             continue;
         }
-        let mut other_data = state.clone();
-        other_data.data_high = !state.data_high;
-        let to = index(&other_data).expect("both data levels of every resting state");
+        let mut toggled = state.clone();
+        toggled.data_high = !state.data_high;
         let first = if state.data_high { Fall } else { Rise };
-        cases.push((flop.data, from, to, first));
+        case(data, from, toggled, first);
     }
     for (i, reset) in pins.iter().enumerate() {
         for (from, state) in states.iter().enumerate() {
@@ -1939,18 +1962,29 @@ fn input_powers<'a>(
             }
             let mut asserted = state.clone();
             asserted.resets[i].1 = reset.active_high;
-            if let Some(to) = index(&asserted) {
-                if levels(state) == levels(&states[to]) {
-                    cases.push((reset.pin, from, to, reset.assertion_edge()));
-                }
+            case(reset.pin, from, asserted, reset.assertion_edge());
+        }
+    }
+    if let Some(opening) = opening {
+        for (from, state) in states.iter().enumerate() {
+            let asserted = pins
+                .iter()
+                .zip(&state.resets)
+                .any(|(pin, &(_, high))| high == pin.active_high);
+            // Closed is the level the opening edge leaves.
+            if !asserted || state.clock_high == (opening == Rise) {
+                continue;
             }
+            let mut opened = state.clone();
+            opened.clock_high = !state.clock_high;
+            case(state.clock, from, opened, opening);
         }
     }
 
     let settle_ps = sweep.setup_hold.settled_ps.max(POWER_SETTLED_PS);
     let mut powers: Vec<Power<'a>> = Vec::new();
     for (pin, from, to, first) in cases {
-        let when = rest_condition(cell, &ff.variable1, &states[from], Some(pin));
+        let when = rest_condition(cell, variable, &states[from], Some(pin));
         let mut values = [Vec::new(), Vec::new()];
         for &slew in sweep.slews_ps {
             let ramps_ps = [t.ramp_ps(slew, first)?, t.ramp_ps(slew, other(first))?];

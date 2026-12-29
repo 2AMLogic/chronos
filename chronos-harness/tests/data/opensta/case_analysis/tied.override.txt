@@ -1,0 +1,244 @@
+CHRONOS_DESIGN	tied
+CHRONOS_CLOCK	clk	200.000000
+Clock                   Period          Waveform
+----------------------------------------------------
+clk                   200.0000      0.0000  100.0000
+Warning 1521: propagated logic value 0 differs from constraint value of 1 on pin g1/B.
+Startpoint: a (input port clocked by clk)
+Endpoint: w (output port clocked by clk)
+Path Group: clk
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock clk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              2.0000    2.0000 v input external delay
+     2    4.0000   10.0000    0.0000    2.0000 v a (in)
+                                                 a (net)
+                   10.0000    0.0000    2.0000 v g1/A (XOR2)
+     1    0.0000   12.9708   21.9708   23.9708 ^ g1/Z (XOR2)
+                                                 w (net)
+                   12.9708    0.0000   23.9708 ^ w (out)
+                                       23.9708   data arrival time
+
+                    0.0000    0.0000    0.0000   clock clk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              0.0000    0.0000   clock reconvergence pessimism
+                             -3.0000   -3.0000   output external delay
+                                       -3.0000   data required time
+-------------------------------------------------------------------------------------
+                                       -3.0000   data required time
+                                      -23.9708   data arrival time
+-------------------------------------------------------------------------------------
+                                       26.9708   slack (MET)
+
+
+Startpoint: a (input port clocked by clk)
+Endpoint: y (output port clocked by clk)
+Path Group: clk
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock clk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              2.0000    2.0000 ^ input external delay
+     2    4.0000   10.0000    0.0000    2.0000 ^ a (in)
+                                                 a (net)
+                   10.0000    0.0000    2.0000 ^ g3/A (MUX2)
+     1    0.0000   12.9708   23.9708   25.9708 ^ g3/Z (MUX2)
+                                                 y (net)
+                   12.9708    0.0000   25.9708 ^ y (out)
+                                       25.9708   data arrival time
+
+                    0.0000    0.0000    0.0000   clock clk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              0.0000    0.0000   clock reconvergence pessimism
+                             -3.0000   -3.0000   output external delay
+                                       -3.0000   data required time
+-------------------------------------------------------------------------------------
+                                       -3.0000   data required time
+                                      -25.9708   data arrival time
+-------------------------------------------------------------------------------------
+                                       28.9708   slack (MET)
+
+
+Startpoint: c (input port clocked by clk)
+Endpoint: z (output port clocked by clk)
+Path Group: clk
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock clk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              2.0000    2.0000 ^ input external delay
+     2    4.0000   10.0000    0.0000    2.0000 ^ c (in)
+                                                 c (net)
+                   10.0000    0.0000    2.0000 ^ g5/B (MUX2)
+     1    0.0000   12.9708   26.9708   28.9708 ^ g5/Z (MUX2)
+                                                 z (net)
+                   12.9708    0.0000   28.9708 ^ z (out)
+                                       28.9708   data arrival time
+
+                    0.0000    0.0000    0.0000   clock clk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              0.0000    0.0000   clock reconvergence pessimism
+                             -3.0000   -3.0000   output external delay
+                                       -3.0000   data required time
+-------------------------------------------------------------------------------------
+                                       -3.0000   data required time
+                                      -28.9708   data arrival time
+-------------------------------------------------------------------------------------
+                                       31.9708   slack (MET)
+
+
+Startpoint: b (input port clocked by clk)
+Endpoint: x (output port clocked by clk)
+Path Group: clk
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock clk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              2.0000    2.0000 v input external delay
+     3    6.0000   10.0000    0.0000    2.0000 v b (in)
+                                                 b (net)
+                   10.0000    0.0000    2.0000 v g2/A (XORC)
+     1    0.0000   12.9708   40.9708   42.9708 ^ g2/Z (XORC)
+                                                 x (net)
+                   12.9708    0.0000   42.9708 ^ x (out)
+                                       42.9708   data arrival time
+
+                    0.0000    0.0000    0.0000   clock clk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              0.0000    0.0000   clock reconvergence pessimism
+                             -3.0000   -3.0000   output external delay
+                                       -3.0000   data required time
+-------------------------------------------------------------------------------------
+                                       -3.0000   data required time
+                                      -42.9708   data arrival time
+-------------------------------------------------------------------------------------
+                                       45.9708   slack (MET)
+
+
+Startpoint: b (input port clocked by clk)
+Endpoint: x (output port clocked by clk)
+Path Group: clk
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock clk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              2.0000    2.0000 ^ input external delay
+     3    6.0000   10.0000    0.0000    2.0000 ^ b (in)
+                                                 b (net)
+                   10.0000    0.0000    2.0000 ^ g2/A (XORC)
+     1    0.0000   13.9708   41.9708   43.9708 v g2/Z (XORC)
+                                                 x (net)
+                   13.9708    0.0000   43.9708 v x (out)
+                                       43.9708   data arrival time
+
+                    0.0000  200.0000  200.0000   clock clk (rise edge)
+                              0.0000  200.0000   clock network delay (ideal)
+                              0.0000  200.0000   clock reconvergence pessimism
+                             -3.0000  197.0000   output external delay
+                                      197.0000   data required time
+-------------------------------------------------------------------------------------
+                                      197.0000   data required time
+                                      -43.9708   data arrival time
+-------------------------------------------------------------------------------------
+                                      153.0292   slack (MET)
+
+
+Startpoint: b (input port clocked by clk)
+Endpoint: z (output port clocked by clk)
+Path Group: clk
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock clk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              2.0000    2.0000 v input external delay
+     3    6.0000   10.0000    0.0000    2.0000 v b (in)
+                                                 b (net)
+                   10.0000    0.0000    2.0000 v g5/S (MUX2)
+     1    0.0000   13.9708   31.9708   33.9708 v g5/Z (MUX2)
+                                                 z (net)
+                   13.9708    0.0000   33.9708 v z (out)
+                                       33.9708   data arrival time
+
+                    0.0000  200.0000  200.0000   clock clk (rise edge)
+                              0.0000  200.0000   clock network delay (ideal)
+                              0.0000  200.0000   clock reconvergence pessimism
+                             -3.0000  197.0000   output external delay
+                                      197.0000   data required time
+-------------------------------------------------------------------------------------
+                                      197.0000   data required time
+                                      -33.9708   data arrival time
+-------------------------------------------------------------------------------------
+                                      163.0293   slack (MET)
+
+
+Startpoint: a (input port clocked by clk)
+Endpoint: y (output port clocked by clk)
+Path Group: clk
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock clk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              2.0000    2.0000 v input external delay
+     2    4.0000   10.0000    0.0000    2.0000 v a (in)
+                                                 a (net)
+                   10.0000    0.0000    2.0000 v g3/A (MUX2)
+     1    0.0000   13.9708   24.9708   26.9708 v g3/Z (MUX2)
+                                                 y (net)
+                   13.9708    0.0000   26.9708 v y (out)
+                                       26.9708   data arrival time
+
+                    0.0000  200.0000  200.0000   clock clk (rise edge)
+                              0.0000  200.0000   clock network delay (ideal)
+                              0.0000  200.0000   clock reconvergence pessimism
+                             -3.0000  197.0000   output external delay
+                                      197.0000   data required time
+-------------------------------------------------------------------------------------
+                                      197.0000   data required time
+                                      -26.9708   data arrival time
+-------------------------------------------------------------------------------------
+                                      170.0292   slack (MET)
+
+
+Startpoint: a (input port clocked by clk)
+Endpoint: w (output port clocked by clk)
+Path Group: clk
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock clk (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                              2.0000    2.0000 ^ input external delay
+     2    4.0000   10.0000    0.0000    2.0000 ^ a (in)
+                                                 a (net)
+                   10.0000    0.0000    2.0000 ^ g1/A (XOR2)
+     1    0.0000   13.9708   22.9708   24.9708 v g1/Z (XOR2)
+                                                 w (net)
+                   13.9708    0.0000   24.9708 v w (out)
+                                       24.9708   data arrival time
+
+                    0.0000  200.0000  200.0000   clock clk (rise edge)
+                              0.0000  200.0000   clock network delay (ideal)
+                              0.0000  200.0000   clock reconvergence pessimism
+                             -3.0000  197.0000   output external delay
+                                      197.0000   data required time
+-------------------------------------------------------------------------------------
+                                      197.0000   data required time
+                                      -24.9708   data arrival time
+-------------------------------------------------------------------------------------
+                                      172.0292   slack (MET)

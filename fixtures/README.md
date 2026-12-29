@@ -131,6 +131,13 @@ differs: OpenSTA 3.1.0 gives the difference back at a check between two
 registers as clock reconvergence pessimism, as `chronos::sta` does by
 default (`AnalysisOptions::clock_reconvergence`).
 
+## Generated clocks
+
+`create_generated_clock` is compared with OpenSTA 3.1.0 on a design kept with
+its reports under
+`chronos-harness/tests/data/opensta/generated_clocks/`, by
+`chronos-harness/tests/generated_clocks_sta.rs` within 0.0001 ps.
+
 ## Timing derates
 
 `reg_to_reg/derates/` holds the cases of `set_timing_derate`, each the
@@ -230,7 +237,7 @@ slew as the library states it, and converts between these thresholds and the
 
 ## `golden.json`
 
-One JSON timing report in the schema of `chronos-harness/src/report.rs`: the
+One JSON timing report in the schema of `chronos/src/cli/report.rs`: the
 clocks, every endpoint's worst early and late path with its pins, arrival,
 slew, arc delay and required time, and the worst and total negative slack.
 
@@ -276,7 +283,7 @@ are in
 
 The JSON timing guidance that `chronos::pnr_guidance` makes of the analysis
 of the fixture, in the schema of
-[`../chronos-harness/src/guidance.rs`](../chronos-harness/src/guidance.rs):
+[`../chronos/src/cli/guidance.rs`](../chronos/src/cli/guidance.rs):
 for every net bit its load against the drive limit of its driver, the slew
 at its loads against their limits, the least setup and hold slack over the
 timed paths through it and its criticality, and for the design the worst and

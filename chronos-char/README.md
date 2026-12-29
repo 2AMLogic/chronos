@@ -14,7 +14,8 @@ and enable-to-output delay and transition and setup and hold times against
 the closing edge of the enable, the same assertion, recovery and removal
 tables for an asynchronous clear or preset pin, the leakage of every
 resting state, the energy of both enable edges and of an opening edge that
-changes the output, and the energy of the data through the open latch.
+changes the output, the energy of the data through the open latch, and
+that of the data, clear, preset and enable edges that move no output.
 Only this crate starts the simulator. The timing engine consumes the
 result through its existing Liberty reader.
 
@@ -512,7 +513,8 @@ compares it with OpenSTA.
 The power of a latch depends on its stored bit and on whether the latch is
 open. The decks are a flip-flop's with the enable as their clock and its
 opening edge as the active one; the asynchronous pins are inactive for
-every energy.
+the hold and step decks and the data-to-output runs, and the input edges
+that move no output have decks of their own.
 
 - **Leakage.** Every realizable resting state has its own deck, as a
   flip-flop's has. With the reset pins inactive, the closed latch can
@@ -543,11 +545,12 @@ every energy.
   open latch takes from its data.
 - **The groups.** The enable pin has two `internal_power` groups, one per
   stored bit (`when : "!IQ"` and `when : "IQ"`, with the inactive
-  asynchronous levels before them when the cell has such pins), holding
+  asynchronous levels before them when the cell has such pins), besides
+  the groups of an asserted clear or preset below, holding
   the opening edge in the table of its direction and the closing edge in
   the other: `rise_power` is the opening edge of a latch that opens while
   the enable is high and the closing edge of one that opens while it is
-  low. No enable energy is stated for an asserted clear or preset. Each
+  low. Each
   output has one group related to the enable, without a `when`, with its
   equal share of the additional energy on each edge, as a flip-flop's
   outputs have. A holding cycle uses both edges of the stored bit's
@@ -566,21 +569,36 @@ every energy.
   supply energy nor the leakage taken from it holds that pin's current. A consumer that
   knows when the latch is transparent adds, per data transition while it is
   open, the table of each output's edge.
+- **Edges that move no output.** The data, clear and preset pins have
+  `internal_power` groups with the pin as its own related pin, measured as
+  a [flip-flop's](#clock-to-output-power) are: the pin leaves a resting
+  state and returns, `rise_power` and `fall_power` are its physical edges,
+  and the value is the signed supply integral less the leakage of the
+  state the edge rests in, over slew by load, with no load deducted. A
+  group exists only where the states on both sides are realizable with the
+  same bit and output levels: the data against the closed latch with either
+  bit, or against an asserted clear or preset with the enable open or
+  closed; and an asynchronous pin asserting and releasing where the bit and
+  outputs already have the state it forces, the other pin asserted
+  included. The data of an open latch with the pins inactive switches the
+  output, so it has no such group. The enable pin has such groups too for
+  its edges while a clear or preset is asserted; they name the data, so no
+  condition selects both one of these and a stored-bit group. Each `when`
+  names every other input in pin order, then the bit, e.g. `!E&IQ` on D of
+  LATH and `D&!RN&!IQ` on E of LATHR.
 - **What OpenSTA 3.1.0 counts.** With the bit unknown, `report_power`
   gives a holding cycle the mean of the two stored bits' groups. For a
   switching latch output it reads both the enable-related and the
   data-related group, in a proportion that depends on the data's activity;
   these runs do not establish the weighting rule. With `Q` at zero activity
-  the data's activity changes nothing. The record is in
+  the data's activity draws on the data pin's own groups, whose rise and
+  fall nearly cancel in these latches. The record is in
   [tests/data/opensta/latch_power.txt](tests/data/opensta/latch_power.txt).
 - **Without resting states.** A `Simulator` that does not implement
   `resting` gets a latch's timing tables with no leakage or power groups. A
   resting measurement that is implemented and fails is an error.
-- **Scope.** The data and enable energies are measured with the
-  asynchronous pins inactive. No energy is stated for the data or an
-  asynchronous pin transitioning while the output does not change, which
-  includes data toggling against a closed latch, or for an output edge
-  that clear or preset causes.
+- **Scope.** No energy is stated for an output edge that clear or preset
+  causes, or for inputs that switch together.
 
 Minimum pulse width, scan cells, the energy of a flip-flop's output
 switching by clear or preset, a latch the engine reads as transparent when
@@ -981,16 +999,34 @@ weighs more than in a flip-flop's capture. To reproduce, with ngspice on
 cargo test -p chronos-char --test latch_ngspice mos_latch_power_reads_back -- --nocapture
 ```
 
+`mos_latch_input_edges_match_hand_written_decks` compares every entry of
+the data, clear and preset groups, and of the enable's groups under an
+asserted pin, for LATH, LATL, LATHR and LATLRP with a hand-written deck of
+its own, built from the group's pin, `when` and edge, with its own
+timeline and its own rest current. The test allows 0.05 fJ; with
+ngspice-47 on the host named [below](#reproduce-the-comparisons), the
+largest difference was 0.019 fJ. The reset latches' energies include
+static current where the data drives against an asserted pin through the
+open latch, which the leakage of the rest removes.
+
+```sh
+cargo test -p chronos-char --test latch_ngspice mos_latch_input_edges -- --nocapture
+```
+
 The energies written at 8 ps and 2 fF on every output, in fJ:
 
 | Cell | Group | Rise | Fall |
 |---|---|---:|---:|
 | LATH | E, `!IQ` | 0.2482 (opening) | 14.4570 (closing) |
 | LATH | E, `IQ` | −3.5478 (opening) | 15.1231 (closing) |
+| LATH | D, `!E&!IQ` | −1.1530 | 1.1519 |
+| LATH | D, `!E&IQ` | −1.1524 | 1.1528 |
 | LATH | Q, related to E | 3.2032 | 24.4033 |
 | LATH | Q, related to D | 7.0975 | 19.4050 |
 | LATL | E, `!IQ` | −5.4696 (closing) | 20.2681 (opening) |
 | LATL | E, `IQ` | −3.1249 (closing) | 17.8242 (opening) |
+| LATL | D, `E&!IQ` | −0.4791 | 0.4781 |
+| LATL | D, `E&IQ` | −0.4786 | 0.4789 |
 | LATL | Q, related to E | 2.4908 | 11.7562 |
 | LATL | Q, related to D | 2.7809 | 14.0445 |
 | LATL | QN, related to E | 11.7562 | 2.4908 |
@@ -1005,13 +1041,18 @@ split equally between Q falling and QN rising. The independent deck gives
 naming a `sta` executable, the same test links a LATH with a 2 ns clock
 at 8 ps slew and 2 fF on Q and checks `report_power`. The
 [recorded run](tests/data/opensta/latch_power.txt), on the library the
-`characterize` example writes, reads 6.57023793e-6 W with D held and Q at
+`characterize` example writes, reads 6.57023520e-6 W with D held and Q at
 zero activity, within 0.002 % of the mean of the two holding cycles the
 test's tables give, 7.35260453e-6 and 5.78766013e-6 W; with D making one
-transition per cycle, the same. With Q making one, it reads 1.34613692e-5 W,
-within 0.1 % of the 1.34717364e-5 W that the enable-related groups alone
-give; with D making one as well, 1.33985450e-5 W; and with Q's energies
-related to D multiplied by 100 (D at no stated activity), 4.49608815e-5 W.
+transition per cycle, 6.57020928e-6 W, as a rise and a fall on D of the
+closed latch nearly return each other's energy. With the rise tables of
+the D pin's groups multiplied by 1000 that run reads -1.37414681e-4 W, so
+the groups are read. With Q making one transition per cycle, it reads
+1.34613665e-5 W, within 0.1 % of the 1.34717364e-5 W that the
+enable-related groups alone give; with D making one as well,
+1.33985159e-5 W; and with Q's energies related to D multiplied by 100 (D at
+no stated activity), 4.49608779e-5 W. The same record holds OpenSTA loading
+the two latches with a reset pin without a warning.
 
 **Latches with a reset pin.** The [latch_reset.sp](tests/data/latch_reset.sp)
 cells take the reset transistors of the reset flip-flops on their storage

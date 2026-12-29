@@ -425,3 +425,14 @@ then reports equal the golden reports within 0.001 ps, and they move by the
 the hold check on `ff2/D` states two different ends, and reading an SDF file
 the oracle takes the max end, from its own file as from ours, so the two
 reports it reads them into are compared with each other instead.
+
+`generated_clocks/` holds a design of its own, `divider.v`, with its
+constraint files and, for each `<case>.sdc`, the report `<case>.txt` of the
+`sta` executable of the `openroad/orfs` image named above:
+
+```sh
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- --raw \
+    --top divider --lib fixtures/chronos_test_stdcells.lib \
+    --verilog chronos-harness/tests/data/opensta/generated_clocks/divider.v \
+    --sdc chronos-harness/tests/data/opensta/generated_clocks/<case>.sdc
+```

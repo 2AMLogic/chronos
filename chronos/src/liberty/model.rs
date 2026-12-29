@@ -1216,6 +1216,9 @@ pub struct Pin {
     /// The `function` attribute: the value of the pin in terms of the cell's
     /// pins and the state variables of its `ff` and `latch` groups.
     pub function: Option<Expr>,
+    /// Whether the pin states a `three_state` attribute: its `function` is
+    /// then not the whole of its value.
+    pub tristate: bool,
     /// The `capacitance` attribute, in femtofarads.
     pub capacitance: Option<f64>,
     /// The `rise_capacitance` attribute, in femtofarads.
@@ -1305,6 +1308,11 @@ impl Pin {
             name,
             direction,
             function,
+            tristate: group.items.iter().any(|item| match item {
+                Item::Attr(attr) => attr.name == "three_state",
+                Item::ComplexAttr(attr) => attr.name == "three_state",
+                Item::Group(_) => false,
+            }),
             capacitance: optional(&group.items, "capacitance", units.capacitance)?,
             rise_capacitance: optional(&group.items, "rise_capacitance", units.capacitance)?,
             fall_capacitance: optional(&group.items, "fall_capacitance", units.capacitance)?,
@@ -1847,6 +1855,10 @@ pub struct TimingArc {
     pub timing_sense: Option<TimingSense>,
     /// The `timing_type` attribute.
     pub timing_type: Option<TimingType>,
+    /// The `when` attribute: the state of the cell's other pins in which the
+    /// arc applies. One that is not an expression of the `function` grammar is
+    /// read as a condition that nothing decides.
+    pub when: Option<Expr>,
     /// The `cell_rise` table.
     pub cell_rise: Option<Table>,
     /// The `cell_fall` table.
@@ -1871,6 +1883,9 @@ impl TimingArc {
             related_pin: related_pin(&group.items)?,
             timing_sense: keyword(&group.items, "timing_sense", TimingSense::from_name)?,
             timing_type: keyword(&group.items, "timing_type", TimingType::from_name)?,
+            // No pin has an empty name, so it stays unknown.
+            when: text(&group.items, "when")?
+                .map(|when| Expr::parse(&when).unwrap_or_else(|_| Expr::Var(String::new()))),
             ..Self::default()
         };
         for item in &group.items {
