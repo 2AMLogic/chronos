@@ -144,6 +144,55 @@ source or repository. `tests/opensta.rs` and `tests/spef_sta.rs` parse these
 files to check the adapter and the analysis without needing the program
 installed.
 
+## Corners
+
+`corners/async_reset.<corner>.txt` is the run of `async_reset` at each of the
+three corners of the fixture corpus
+([`fixtures/README.md` §Corners](../../../../fixtures/README.md#corners)),
+with its matching corner library, the same Verilog and SDC and the clear arc
+searched, captured with the `sta` executable of OpenSTA 3.1.0 as the OpenROAD
+build ships it (the executable the `async_reset` reports above name):
+
+```sh
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- \
+  --top async_reset --lib fixtures/chronos_test_stdcells.lib \
+  --verilog fixtures/async_reset/async_reset.v --sdc fixtures/async_reset/async_reset.sdc \
+  --preset-clear-arcs --raw
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- \
+  --top async_reset --lib fixtures/corners/chronos_test_stdcells.slow.lib \
+  --verilog fixtures/async_reset/async_reset.v --sdc fixtures/async_reset/async_reset.sdc \
+  --preset-clear-arcs --raw
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- \
+  --top async_reset --lib fixtures/corners/chronos_test_stdcells.fast.lib \
+  --verilog fixtures/async_reset/async_reset.v --sdc fixtures/async_reset/async_reset.sdc \
+  --preset-clear-arcs --raw
+```
+
+| File | Corner |
+|---|---|
+| `corners/async_reset.typical.txt` | `typical`: the shared library; byte for byte `../async_reset.txt` |
+| `corners/async_reset.slow.txt` | `slow`: delay and transition tables × 1.25, constraint tables × 1.2, pin capacitances × 1.1 |
+| `corners/async_reset.fast.txt` | `fast`: tables × 0.8, pin capacitances × 0.9 |
+
+`opensta::parse_checks` reads each capture into its checks. The endpoint of
+a check is the full pin or port that the data path ends at, not the instance
+the `Endpoint:` line names, so `ff1/D` and `ff1/RN` stay apart. The kind is
+that of the path's own term: `library setup time`, `library hold time`,
+`library recovery time`, `library removal time` or, for `output`,
+`output external delay`. Each capture gives eight checks at four endpoints:
+`dout` (output, early and late), `ff1/D` (setup and hold), `ff1/RN`
+(recovery and removal) and `ff2/D` (setup and hold).
+
+`tests/corners_sta.rs` compares the three with the merged view of
+`chronos::sta::analyze_corners` over the same three libraries within
+0.0001 ps, every corner's own check with its capture and the merged slack
+with the least of them, and checks the winner wherever the captures tell the
+corners apart, as they do for all eight rows. Setup and hold at `ff1/D` have
+different winning corners: `fast` has the least setup slack, 57.688 ps, and
+`slow` the least hold slack, 15.5125 ps. The test runs from these files and
+needs no oracle; like the other captures, they hold only `CHRONOS_*` lines
+and data the program derived from the inputs.
+
 ## Clock reconvergence pessimism
 
 `clock_tree/` is a design of the harness's own, for

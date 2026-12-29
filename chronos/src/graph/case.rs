@@ -35,6 +35,11 @@ pub(super) struct Values {
 }
 
 impl Values {
+    /// Whether no terminal has a value.
+    pub(super) fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
     pub(super) fn get(&self, terminal: Terminal) -> Option<bool> {
         self.values.get(&terminal).copied()
     }

@@ -73,3 +73,23 @@ taken off the clock edge.
 `out1` is the only endpoint, so the worst negative slack is -117.432 ps and
 the total negative slack is -117.432 ps. The path is meant to fail: the
 100 ps clock is too short for the chain.
+
+## Corners
+
+Timed at the three corners of [`../README.md`](../README.md#corners) over one
+timing graph: `typical`, this library; and `slow` and `fast`,
+`../corners/chronos_test_stdcells.slow.lib` and `.fast.lib`, the delay and
+transition tables of this library at 125 % and 80 %, its constraint tables
+at 120 % and 80 % and its pin capacitances at 110 % and 90 %. The cells, pins
+and arcs are the same, so `chronos::sta::analyze_corners` builds the graph
+once and analyzes each corner with its own tables;
+`chronos-harness/tests/corners_sta.rs` compares each corner's analysis with a
+standalone run linked to the same library, every field by its bit pattern.
+
+The pin capacitance is the one input the fixture has besides the tables: `n1`
+loads its driver with 2.0 fF of pin beside 4.0 fF of wire at `typical`, with
+2.2 fF at `slow` and 1.8 fF at `fast`, so its load is 6.2 fF and 5.8 fF
+there against 6.0 fF. The chain gets slower at `slow` and faster at `fast`:
+the late path to `out1` has its least slack at `slow`, -154.2344 ps against
+-117.432 ps, and the early path its least at `fast`, 169.5236 ps against
+196.144 ps.

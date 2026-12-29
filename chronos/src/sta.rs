@@ -740,7 +740,35 @@
 //! naming a clock, and `-from` or `-to` naming a net that is not a port
 //! return [`StaError::UnsupportedException`].
 //!
-//! Nothing here panics on input. What cannot be analyzed is a [`StaError`].
+//! # Corners
+//!
+//! [`analyze_corners`] times one module under one set of constraints at
+//! several corners, each with a Liberty library of its own and, optionally,
+//! a SPEF file and analysis options ([`Corner`]). The module is linked
+//! against each library (or an already linked netlist bound to each,
+//! [`analyze_linked_corners`]); the timing graph is built and levelized once,
+//! from the first corner. [`CornerGraph::rebind`](crate::graph::CornerGraph::rebind)
+//! updates the arc references in place for each subsequent library. A
+//! difference in pins, delay arcs, checks or `latch` groups produces a
+//! [`CornerError`] naming the corner and the cell. The
+//! tables, the capacitances and the order of declarations may differ.
+//! [`AnalysisOptions::clear_preset_arcs`] may differ between corners only
+//! where it leaves the graph as it is. The disabled arcs and case values of
+//! the constraints hold at every corner, and a library under whose cell
+//! functions or `when` conditions they leave another graph is refused.
+//!
+//! Each corner is analyzed as [`analyze_with_options`] analyzes it and its
+//! [`TimingResult`] is the same. Beside the least-slack path of an analysis,
+//! the analysis states the least slack of each kind of check
+//! ([`CheckKind`], [`CheckSlack`]): a setup and a recovery check at one pin
+//! are kept apart where one path is reported. The
+//! [merged view](MergedView) takes the least of those over the corners for
+//! every endpoint, kind of check and analysis, with the corner that gives
+//! it, and breaks exact ties by the corner's name. Parallel corners are not
+//! done.
+//!
+//! Nothing here panics on input. What cannot be analyzed is a [`StaError`],
+//! and what cannot be analyzed at its corners is a [`CornerError`].
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -759,6 +787,7 @@ use crate::spef::{combine_slews_ps, PiModel, Spef};
 mod ceff;
 mod clock_paths;
 mod clock_relations;
+mod corners;
 mod edges;
 mod exceptions;
 mod from_sdc;
@@ -766,6 +795,10 @@ mod generated;
 mod limits;
 mod parasitics;
 mod slew;
+pub use corners::{
+    analyze_corners, analyze_linked_corners, Corner, CornerError, CornerResult, MergedRow,
+    MergedView, MultiCornerResult,
+};
 pub use from_sdc::SdcConversionError;
 pub use limits::{
     ClockLimits, LimitCheck, LimitKind, LimitStatus, UncheckedLimit, UncheckedReason,
@@ -1365,8 +1398,23 @@ pub(crate) fn analyze_with_graph<'a, 'lib>(
     spef: Option<&'a Spef>,
     options: &AnalysisOptions,
 ) -> Result<TimingResult, StaError> {
+    analyze_with_checks(netlist, graph, constraints, spef, options).map(|(result, _)| result)
+}
+
+/// [`analyze_with_graph`], also stating the least slack of each kind of
+/// check at each endpoint ([`CheckSlack`]), which the result reduces to one
+/// path per endpoint and analysis.
+pub(crate) fn analyze_with_checks<'a, 'lib>(
+    netlist: &'a Netlist<'lib>,
+    graph: &'a TimingGraph<'lib>,
+    constraints: &'a TimingConstraints,
+    spef: Option<&'a Spef>,
+    options: &AnalysisOptions,
+) -> Result<(TimingResult, Vec<CheckSlack>), StaError> {
     let constraints = generated::resolve(netlist, graph, constraints, spef, options)?;
-    Analyzer::new(netlist, graph, &constraints, spef, options)?.run()
+    let mut analyzer = Analyzer::new(netlist, graph, &constraints, spef, options)?;
+    let result = analyzer.run()?;
+    Ok((result, std::mem::take(&mut analyzer.check_slacks)))
 }
 
 /// Analyzes the timing of `netlist` as [`analyze_with_options`] does, and also
@@ -2267,6 +2315,72 @@ pub struct LatchBorrow {
     /// opening edge to the closing edge, less the setup time the path reads
     /// and the setup uncertainty of the capturing clock.
     pub limit: f64,
+}
+
+/// The kind of a timing check: what a path at an endpoint is timed against.
+///
+/// The order is the one reports list the checks of an endpoint in: setup,
+/// hold, recovery, removal, then the external delay of an output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CheckKind {
+    /// A setup check, timed under [`Analysis::Max`].
+    Setup,
+    /// A hold check, timed under [`Analysis::Min`].
+    Hold,
+    /// A recovery check, timed under [`Analysis::Max`].
+    Recovery,
+    /// A removal check, timed under [`Analysis::Min`].
+    Removal,
+    /// The external delay of an output port, timed under both analyses.
+    Output,
+}
+
+impl CheckKind {
+    /// The kind of a check of `timing_type`: `None` for a `timing_type`
+    /// that is no setup, hold, recovery or removal check, which no check of
+    /// a graph is.
+    fn of(timing_type: TimingType) -> Option<Self> {
+        match timing_type {
+            TimingType::SetupRising | TimingType::SetupFalling => Some(Self::Setup),
+            TimingType::HoldRising | TimingType::HoldFalling => Some(Self::Hold),
+            TimingType::RecoveryRising | TimingType::RecoveryFalling => Some(Self::Recovery),
+            TimingType::RemovalRising | TimingType::RemovalFalling => Some(Self::Removal),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for CheckKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Setup => "setup",
+            Self::Hold => "hold",
+            Self::Recovery => "recovery",
+            Self::Removal => "removal",
+            Self::Output => "output",
+        })
+    }
+}
+
+/// The least slack at one endpoint under one kind of check and one analysis.
+///
+/// A [`Path`] is the worst path to an endpoint under an analysis, whatever
+/// its check: at a pin with a setup and a recovery check, one of the two
+/// is kept under [`Analysis::Max`]. This keeps each kind apart, so that
+/// every check an endpoint has is stated, and a corner that fails one but
+/// not the other is seen to. A path delay bound times the check of the pin
+/// it ends at under the kind of that check.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckSlack {
+    /// The port, or `instance/pin`, as a timing report writes it.
+    pub endpoint: String,
+    /// The kind of the check.
+    pub check: CheckKind,
+    /// The analysis the check is timed under.
+    pub analysis: Analysis,
+    /// The least slack in ps over the timed paths of the check; negative
+    /// when the worst of them fails.
+    pub slack: f64,
 }
 
 /// The terms before the pins of a launch or capture trace, in ps.
@@ -3443,6 +3557,9 @@ pub(crate) struct Analyzer<'a, 'lib> {
     max_arrivals_per_vertex: usize,
     /// The most sweeps over the latches of the graph under one analysis.
     max_latch_passes: usize,
+    /// The least slack at each endpoint under each kind of check and each
+    /// analysis, as [`Analyzer::run`] states it: empty until it has run.
+    check_slacks: Vec<CheckSlack>,
     /// Whether a check gives back the clock reconvergence pessimism of its
     /// clock paths ([`AnalysisOptions::clock_reconvergence`]).
     clock_reconvergence: bool,
@@ -3507,6 +3624,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             slews: SlewScale::new(&options.slew_thresholds)?,
             max_arrivals_per_vertex: options.max_arrivals_per_vertex,
             max_latch_passes: options.max_latch_passes,
+            check_slacks: Vec::new(),
             clock_reconvergence: options.clock_reconvergence,
             separate_launches,
             source_paths: Vec::new(),
@@ -3738,11 +3856,12 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         self.propagate(&endpoints, None)?;
         self.source_paths = self.source_paths()?;
         let mut paths = Vec::new();
+        let mut checks = Vec::new();
         let mut seen = vec![false; self.constraints.exceptions.len()];
         let mut untimed = Vec::new();
         for endpoint in &endpoints {
             for analysis in ANALYSES {
-                match self.path(endpoint, analysis, &mut seen)? {
+                match self.path(endpoint, analysis, &mut seen, &mut checks)? {
                     Some(path) => paths.push(path),
                     None => untimed.push(UntimedEndpoint {
                         pin: endpoint.pin.clone(),
@@ -3751,6 +3870,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 }
             }
         }
+        self.check_slacks = checks;
         // An output port without an output delay or a delay bound is not in
         // `endpoints`; it is an endpoint all the same, and nothing times it.
         for vertex in &self.graph.vertices {
@@ -5842,16 +5962,18 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     }
 
     /// The worst path to `endpoint` under `analysis`, or `None` when nothing
-    /// reaches it.
+    /// reaches it. States the least slack of each kind of check the paths
+    /// belong to in `checks`, before the worst of them is kept.
     fn path(
         &self,
         endpoint: &Endpoint<'_>,
         analysis: Analysis,
         seen: &mut [bool],
+        checks: &mut Vec<CheckSlack>,
     ) -> Result<Option<Path>, StaError> {
         match endpoint.kind {
-            End::Output(output) => self.output_path(endpoint, output, analysis, seen),
-            End::Checks => self.check_path(endpoint, analysis, seen),
+            End::Output(output) => self.output_path(endpoint, output, analysis, seen, checks),
+            End::Checks => self.check_path(endpoint, analysis, seen, checks),
         }
     }
 
@@ -5863,6 +5985,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         output: Option<(&OutputConstraint, &Clock)>,
         analysis: Analysis,
         seen: &mut [bool],
+        checks: &mut Vec<CheckSlack>,
     ) -> Result<Option<Path>, StaError> {
         let mut worst: Option<(Trace, Times)> = None;
         self.output_times(
@@ -5889,7 +6012,16 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         };
         let clock = output.map(|(constraint, _)| constraint.clock.as_str());
         let borrows = self.crossed_borrows(analysis, &data)?;
-        Ok(self.assemble(endpoint, analysis, clock, data, Vec::new(), times, borrows))
+        let path = self.assemble(endpoint, analysis, clock, data, Vec::new(), times, borrows);
+        if let Some(path) = &path {
+            checks.push(CheckSlack {
+                endpoint: path.endpoint.clone(),
+                check: CheckKind::Output,
+                analysis,
+                slack: path.slack,
+            });
+        }
+        Ok(path)
     }
 
     /// The arrival and the required time of every timed path to the output
@@ -6011,6 +6143,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// analysis, subject to any timing exceptions. A data edge that a
     /// recovery or removal check has no table for is not checked by it.
     ///
+    /// The least slack of each kind of check among these paths is stated in
+    /// `checks`, so that a setup and a recovery check at one pin, which this
+    /// keeps one path for, each keep their own.
+    ///
     /// # Errors
     ///
     /// Returns a [`StaError::NoCaptureClock`] when the clock pin of a check
@@ -6021,9 +6157,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         endpoint: &Endpoint<'_>,
         analysis: Analysis,
         seen: &mut [bool],
+        checks: &mut Vec<CheckSlack>,
     ) -> Result<Option<Path>, StaError> {
         type Kept<'a> = (Trace, Trace, Option<&'a str>, Times);
         let mut worst: Option<Kept<'_>> = None;
+        let mut by_kind: BTreeMap<CheckKind, f64> = BTreeMap::new();
         self.check_times(
             endpoint,
             analysis,
@@ -6049,6 +6187,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 let clock = capture.clock.map(|(_, launch, _)| launch.name);
                 // The last of equal slacks is kept, so a rising edge wins
                 // over a falling one.
+                let slack = times.slack;
+                let kind = CheckKind::of(capture.check.timing_type);
+                if let Some(kind) = kind {
+                    by_kind
+                        .entry(kind)
+                        .and_modify(|kept| *kept = kept.min(slack))
+                        .or_insert(slack);
+                }
                 if worst
                     .as_ref()
                     .is_none_or(|kept| kept.3.slack >= times.slack)
@@ -6060,6 +6206,12 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let Some((data, capture_points, clock, times)) = worst else {
             return Ok(None);
         };
+        checks.extend(by_kind.into_iter().map(|(check, slack)| CheckSlack {
+            endpoint: endpoint.pin.clone(),
+            check,
+            analysis,
+            slack,
+        }));
         // The latch the path ends at borrows last, after the ones it goes
         // through.
         let mut borrows = self.crossed_borrows(analysis, &data)?;
@@ -7095,9 +7247,9 @@ mod rc_pipeline_drivers;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graph::build;
+    use crate::graph::{build, TopologyError};
     use crate::liberty::{parse as parse_library, Library};
-    use crate::netlist::{link, parse};
+    use crate::netlist::{link, parse, LinkError};
     use crate::sdc;
     use crate::sdc::{Checks, Exception, MulticyclePath};
     use crate::test_ngspice::{ngspice_on_path, no_ngspice};
@@ -13486,6 +13638,449 @@ mod tests {
             // The other endpoint is not on the path.
             check(path(&timing, "f1/D", Analysis::Max), 10.0, 37.5, 27.5);
         }
+        Ok(())
+    }
+
+    /// The kinds of check and the slacks stated at `endpoint` under
+    /// `analysis` by the corner `corner`.
+    fn kinds(
+        timing: &MultiCornerResult,
+        corner: usize,
+        endpoint: &str,
+        analysis: Analysis,
+    ) -> Vec<(CheckKind, f64)> {
+        timing.corners[corner]
+            .checks
+            .iter()
+            .filter(|check| check.endpoint == endpoint && check.analysis == analysis)
+            .map(|check| (check.check, check.slack))
+            .collect()
+    }
+
+    #[test]
+    fn corners_need_at_least_one_name_and_one_name_each() -> R<()> {
+        let library = library_with(
+            CONSTRAINT_TEMPLATES,
+            &flipflop("DFF", "rising_edge", "setup_rising", "hold_rising", "c"),
+        )?;
+        let module = &parse(ONE_FLOP)?.modules[0];
+        let constraints = sequential(ClockPropagation::Ideal);
+
+        let error = analyze_corners(module, &constraints, &[]).unwrap_err();
+        assert_eq!(error, CornerError::NoCorners);
+        assert_eq!(error.to_string(), "no corner to analyze");
+
+        let error = analyze_corners(
+            module,
+            &constraints,
+            &[
+                Corner::new("typical", &library),
+                Corner::new("slow", &library),
+                Corner::new("typical", &library),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            CornerError::DuplicateCorner {
+                name: "typical".to_owned()
+            }
+        );
+        assert_eq!(error.to_string(), "two corners are named \"typical\"");
+        Ok(())
+    }
+
+    #[test]
+    fn a_corner_whose_cell_lacks_an_arc_is_named_with_the_cell() -> R<()> {
+        let flop = flipflop("DFF", "rising_edge", "setup_rising", "hold_rising", "c");
+        let typical = library_with(CONSTRAINT_TEMPLATES, &flop)?;
+        // The other library's flop states no hold check: the group at the
+        // hold check's place is one the graph does not read.
+        let other = library_with(
+            CONSTRAINT_TEMPLATES,
+            &flop.replace("hold_rising", "minimum_period"),
+        )?;
+        let module = &parse(ONE_FLOP)?.modules[0];
+        let constraints = sequential(ClockPropagation::Ideal);
+
+        let error = analyze_corners(
+            module,
+            &constraints,
+            &[
+                Corner::new("typical", &typical),
+                Corner::new("slow", &other),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            CornerError::Topology {
+                corner: "slow".to_owned(),
+                error: TopologyError::MissingArc {
+                    cell: "DFF".to_owned(),
+                    pin: "D".to_owned(),
+                    arc: 1,
+                },
+            }
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains("corner \"slow\"") && text.contains("cell \"DFF\""),
+            "{text}"
+        );
+
+        // The other way round, the corner states an arc the first lacks.
+        let error = analyze_corners(
+            module,
+            &constraints,
+            &[
+                Corner::new("slow", &other),
+                Corner::new("typical", &typical),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            CornerError::Topology {
+                corner: "typical".to_owned(),
+                error: TopologyError::ExtraArc {
+                    cell: "DFF".to_owned(),
+                    pin: "D".to_owned(),
+                    arc: 1,
+                },
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_linked_netlist_is_bound_to_each_corner_and_names_an_incompatible_cell() -> R<()> {
+        let flop = flipflop("DFF", "rising_edge", "setup_rising", "hold_rising", "c");
+        let typical = library_with(CONSTRAINT_TEMPLATES, &flop)?;
+        let module = &parse(ONE_FLOP)?.modules[0];
+        let constraints = sequential(ClockPropagation::Ideal);
+        let netlist = link(module, &typical)?;
+        let corners = [Corner::new("typical", &typical)];
+        assert_eq!(
+            analyze_linked_corners(&netlist, &constraints, &corners)?,
+            analyze_corners(module, &constraints, &corners)?
+        );
+
+        // D as an output is reported at the cell, not as a net's two drivers.
+        let other = library_with(
+            CONSTRAINT_TEMPLATES,
+            &flop.replace(
+                "pin (D) {\n      direction : input;",
+                "pin (D) {\n      direction : output;",
+            ),
+        )?;
+        let corners = [
+            Corner::new("typical", &typical),
+            Corner::new("slow", &other),
+        ];
+        let expected = CornerError::Topology {
+            corner: "slow".to_owned(),
+            error: TopologyError::Pins {
+                cell: "DFF".to_owned(),
+                pin: "D".to_owned(),
+            },
+        };
+        for error in [
+            analyze_corners(module, &constraints, &corners),
+            analyze_linked_corners(&netlist, &constraints, &corners),
+        ] {
+            assert_eq!(error.unwrap_err(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_option_that_changes_no_arc_may_differ_between_corners() -> R<()> {
+        let typical = library_with(
+            CONSTRAINT_TEMPLATES,
+            &flipflop("DFF", "rising_edge", "setup_rising", "hold_rising", "c"),
+        )?;
+        let module = &parse(ONE_FLOP)?.modules[0];
+        let constraints = sequential(ClockPropagation::Ideal);
+        let mut slow = Corner::new("slow", &typical);
+        slow.options.clear_preset_arcs = false;
+        let timing = analyze_corners(
+            module,
+            &constraints,
+            &[Corner::new("typical", &typical), slow],
+        )?;
+        assert_eq!(timing.corners[0].result, timing.corners[1].result);
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_corner_takes_the_slew_thresholds_of_its_library() -> R<()> {
+        let mut library = library(&inverter())?;
+        library.slew_thresholds.lower_rise = 20.0;
+        assert_eq!(
+            Corner::new("typical", &library).options.slew_thresholds,
+            library.slew_thresholds
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_corner_whose_library_does_not_link_is_named() -> R<()> {
+        let typical = library_with(
+            CONSTRAINT_TEMPLATES,
+            &flipflop("DFF", "rising_edge", "setup_rising", "hold_rising", "c"),
+        )?;
+        let other = library(&inverter())?;
+        let module = &parse(ONE_FLOP)?.modules[0];
+        let error = analyze_corners(
+            module,
+            &sequential(ClockPropagation::Ideal),
+            &[
+                Corner::new("typical", &typical),
+                Corner::new("slow", &other),
+            ],
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            CornerError::Link { corner, error }
+                if corner == "slow" && matches!(*error, LinkError::UnknownCell { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn the_corners_may_differ_in_tables_alone_and_the_view_ties_by_name() -> R<()> {
+        let flop = flipflop("DFF", "rising_edge", "setup_rising", "hold_rising", "c");
+        let typical = library_with(CONSTRAINT_TEMPLATES, &flop)?;
+        // The same arcs with other tables and another capacitance on D.
+        let other = library_with(
+            CONSTRAINT_TEMPLATES,
+            &flop
+                .replace("capacitance : 2.0;", "capacitance : 3.0;")
+                .replace("22.0, 40.0", "27.5, 50.0"),
+        )?;
+        let module = &parse(ONE_FLOP)?.modules[0];
+        let constraints = sequential(ClockPropagation::Ideal);
+        let view = |corners: &[Corner<'_>]| {
+            analyze_corners(module, &constraints, corners).map(|timing| timing.merged)
+        };
+
+        // Two corners of the same cells give exact ties: the name that
+        // comes first wins, whatever order the corners are given in.
+        let (first, second) = (
+            Corner::new("zeta", &typical),
+            Corner::new("alpha", &typical),
+        );
+        let tied = view(&[first.clone(), second.clone()])?;
+        assert_eq!(tied, view(&[second, first])?);
+        assert!(tied.rows.iter().all(|row| row.corner == "alpha"));
+        let alone = view(&[Corner::new("zeta", &typical)])?;
+        let rows = |view: &MergedView| {
+            view.rows
+                .iter()
+                .map(|row| (row.endpoint.clone(), row.check, row.analysis, row.slack))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&tied), rows(&alone));
+
+        // The rows are sorted by endpoint, then by check, then by analysis.
+        let timing = analyze_corners(
+            module,
+            &constraints,
+            &[
+                Corner::new("typical", &typical),
+                Corner::new("other", &other),
+            ],
+        )?;
+        let order: Vec<(&str, CheckKind, Analysis)> = timing
+            .merged
+            .rows
+            .iter()
+            .map(|row| (row.endpoint.as_str(), row.check, row.analysis))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("dout", CheckKind::Output, Analysis::Min),
+                ("dout", CheckKind::Output, Analysis::Max),
+                ("ff1/D", CheckKind::Setup, Analysis::Max),
+                ("ff1/D", CheckKind::Hold, Analysis::Min),
+            ]
+        );
+        // Each corner's analysis is the one of a standalone run.
+        for (corner, library) in [(&timing.corners[0], &typical), (&timing.corners[1], &other)] {
+            let netlist = design(ONE_FLOP, library)?;
+            assert_eq!(corner.result, analyze(&netlist, &constraints)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_check_one_corner_does_not_time_is_stated_from_the_others() -> R<()> {
+        let typical = library_with(CONSTRAINT_TEMPLATES, &reset_flipflop("rising", "c"))?;
+        // The other library's reset pin states its checks with no table, so
+        // no data edge of the reset is checked.
+        let no_tables = "    pin (RN) {\n      direction : input; capacitance : 2.0;\n      timing () {\n        related_pin : \"CK\"; timing_type : recovery_rising;\n      }\n      timing () {\n        related_pin : \"CK\"; timing_type : removal_rising;\n      }\n    }\n";
+        let other = library_with(
+            CONSTRAINT_TEMPLATES,
+            &with_reset(
+                &flipflop("DFF", "rising_edge", "setup_rising", "hold_rising", "c"),
+                no_tables,
+                "",
+            ),
+        )?;
+        let module = &parse(ONE_RESET_FLOP)?.modules[0];
+        let constraints = with_rn(sequential(ClockPropagation::Ideal), 80.0, 10.0, 50.0);
+        let timing = analyze_corners(
+            module,
+            &constraints,
+            &[
+                Corner::new("typical", &typical),
+                Corner::new("slow", &other),
+            ],
+        )?;
+
+        assert_eq!(
+            kinds(&timing, 0, "ff1/RN", Analysis::Max),
+            [(CheckKind::Recovery, 8.0)]
+        );
+        assert!(kinds(&timing, 1, "ff1/RN", Analysis::Max).is_empty());
+        let rows: Vec<(&str, CheckKind, Analysis, &str)> = timing
+            .merged
+            .rows
+            .iter()
+            .filter(|row| row.endpoint == "ff1/RN")
+            .map(|row| {
+                (
+                    row.endpoint.as_str(),
+                    row.check,
+                    row.analysis,
+                    row.corner.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("ff1/RN", CheckKind::Recovery, Analysis::Max, "typical"),
+                ("ff1/RN", CheckKind::Removal, Analysis::Min, "typical"),
+            ]
+        );
+        // The corner that checks nothing at the reset pin has no path there.
+        assert!(summary(&timing.corners[1].result)
+            .iter()
+            .all(|(endpoint, _)| *endpoint != "ff1/RN"));
+        Ok(())
+    }
+
+    #[test]
+    fn two_kinds_of_check_at_one_endpoint_under_one_analysis_are_kept_apart() -> R<()> {
+        // The data pin has a recovery check against the clock beside its
+        // setup check.
+        let cells = |recovery: f64| {
+            let groups = format!(
+            "      timing () {{\n        related_pin : \"CK\"; timing_type : recovery_rising;\n        {}\n      }}\n",
+            constraint_table("c", "rise_constraint", recovery, 0.2, 0.05)
+        );
+            with_reset(
+                &flipflop("DFF", "rising_edge", "setup_rising", "hold_rising", "c"),
+                "",
+                &groups,
+            )
+        };
+        let typical = library_with(CONSTRAINT_TEMPLATES, &cells(9.0))?;
+        // The other library recovers sooner and sets up no sooner.
+        let other = library_with(CONSTRAINT_TEMPLATES, &cells(7.0))?;
+        let module = &parse(ONE_FLOP)?.modules[0];
+        let constraints = sequential(ClockPropagation::Ideal);
+
+        let netlist = design(ONE_FLOP, &typical)?;
+        let standalone = analyze(&netlist, &constraints)?;
+        // One late path to ff1/D: the setup check, the tighter of the two.
+        check(path(&standalone, "ff1/D", Analysis::Max), 10.0, 87.5, 77.5);
+
+        let timing = analyze_corners(
+            module,
+            &constraints,
+            &[
+                Corner::new("typical", &typical),
+                Corner::new("other", &other),
+            ],
+        )?;
+        assert_eq!(timing.corners[0].result, standalone);
+        // Both kinds are stated under `Max`, each with its own slack.
+        assert_eq!(
+            kinds(&timing, 0, "ff1/D", Analysis::Max),
+            [(CheckKind::Setup, 77.5), (CheckKind::Recovery, 78.0)]
+        );
+        let rows: Vec<(CheckKind, Analysis, f64, &str)> = timing
+            .merged
+            .rows
+            .iter()
+            .filter(|row| row.endpoint == "ff1/D" && row.analysis == Analysis::Max)
+            .map(|row| (row.check, row.analysis, row.slack, row.corner.as_str()))
+            .collect();
+        // The setup check ties and goes to the name that comes first; the
+        // recovery check is the typical corner's alone.
+        assert_eq!(
+            kinds(&timing, 1, "ff1/D", Analysis::Max),
+            [(CheckKind::Setup, 77.5), (CheckKind::Recovery, 80.0)]
+        );
+        assert_eq!(
+            rows,
+            [
+                (CheckKind::Setup, Analysis::Max, 77.5, "other"),
+                (CheckKind::Recovery, Analysis::Max, 78.0, "typical"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_corners_must_agree_on_the_clear_and_preset_arcs() -> R<()> {
+        let library = library_with(
+            CONSTRAINT_TEMPLATES,
+            &clear_flop(Some("positive_unate"), &FALL_TABLES),
+        )?;
+        let module = &parse(TWO_RESET_FLOPS)?.modules[0];
+        let constraints = with_rn(sequential(ClockPropagation::Ideal), 20.0, 10.0, 10.0);
+
+        let mut slow = Corner::new("slow", &library);
+        slow.options = arcs_off();
+        let error = analyze_corners(
+            module,
+            &constraints,
+            &[Corner::new("typical", &library), slow],
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            CornerError::GraphOptions {
+                corner: "slow".to_owned()
+            }
+        );
+
+        // Agreeing to leave the arcs out, each corner times the design as
+        // its standalone analysis does.
+        let timing = analyze_corners(
+            module,
+            &constraints,
+            &[
+                Corner {
+                    options: arcs_off(),
+                    ..Corner::new("typical", &library)
+                },
+                Corner {
+                    options: arcs_off(),
+                    ..Corner::new("slow", &library)
+                },
+            ],
+        )?;
+        let netlist = design(TWO_RESET_FLOPS, &library)?;
+        let alone = analyze_with_options(&netlist, &constraints, None, &arcs_off())?;
+        assert_eq!(timing.corners[0].result, alone);
+        assert_eq!(timing.corners[1].result, alone);
         Ok(())
     }
 }

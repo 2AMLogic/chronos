@@ -7,16 +7,20 @@
 //! makes of the analysis is its own. Nothing here computes timing:
 //! [`analyze`] calls `chronos::sta`, as its callers did before, and
 //! [`guidance`] calls `chronos::pnr_guidance` on its result.
+//! [`with_corners`] loads a fixture at the three corners of
+//! [`crate::corners`] and times them together with
+//! `chronos::sta::analyze_corners`.
 
 use std::error::Error;
 use std::path::Path;
 
 use chronos::liberty::{parse as parse_library, Library};
-use chronos::netlist::{link_design, parse, Netlist};
+use chronos::netlist::{link, link_design, parse, Module, Netlist};
 use chronos::sdc;
 use chronos::spef;
-use chronos::sta::{self, AnalysisOptions, TimingConstraints, TimingResult};
+use chronos::sta::{self, AnalysisOptions, MultiCornerResult, TimingConstraints, TimingResult};
 
+use crate::corners::{self, LoadedCorner};
 use crate::fixtures::{self, Fixture};
 use crate::guidance::GuidanceReport;
 
@@ -84,4 +88,49 @@ pub fn guidance(
     let guidance =
         chronos::pnr_guidance::guidance(netlist, library, constraints, &result, guidance)?;
     Ok(GuidanceReport::from_guidance(&netlist.module, &guidance))
+}
+
+/// A fixture loaded at its three corners: the module, the constraints of
+/// its SDC file and each corner's library and parasitics, beside the
+/// multi-corner analysis [`with_corners`] made of them.
+pub struct CornerDesign<'a> {
+    /// The top-level module, linked against a corner's library by the
+    /// caller.
+    pub module: &'a Module<'a>,
+    /// The constraints of the fixture's SDC file, parsed against the
+    /// netlist linked to the `typical` corner's library. They name ports,
+    /// nets and instances, so they are the constraints of every corner.
+    pub constraints: TimingConstraints,
+    /// The corners in the order of [`corners::ALL`].
+    pub corners: Vec<LoadedCorner>,
+    /// The analysis of every corner over one timing topology, and the
+    /// merged view.
+    pub timing: MultiCornerResult,
+}
+
+/// The fixture at its three corners, as [`CornerDesign`] states them, for
+/// `with` to examine. The analysis is `chronos::sta::analyze_linked_corners` on the
+/// fixture's netlist under its constraints; nothing here computes timing.
+pub fn with_corners<T>(
+    fixture: &Fixture,
+    with: impl FnOnce(&CornerDesign<'_>) -> Result<T, Box<dyn Error>>,
+) -> Result<T, Box<dyn Error>> {
+    let source = std::fs::read_to_string(fixture.verilog())?;
+    let design = parse(&source)?;
+    let module = design
+        .module(fixture.top())
+        .ok_or("the fixture is missing its module")?;
+    let loaded = corners::load(fixture)?;
+    let typical = link(module, &loaded[0].library)?;
+    let source = std::fs::read_to_string(fixture.sdc())?;
+    let constraints =
+        TimingConstraints::try_from(&sdc::parse(&source, &typical, &loaded[0].library)?)?;
+    let corners: Vec<sta::Corner<'_>> = loaded.iter().map(LoadedCorner::corner).collect();
+    let timing = sta::analyze_linked_corners(&typical, &constraints, &corners)?;
+    with(&CornerDesign {
+        module,
+        constraints,
+        corners: loaded,
+        timing,
+    })
 }

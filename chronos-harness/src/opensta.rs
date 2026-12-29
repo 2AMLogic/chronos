@@ -19,8 +19,8 @@
 
 use crate::fixtures::{self, Fixture};
 use crate::report::{
-    Adjustment, Analysis, BorrowReport, Clock, PathPoint, PathReference, PathReport, TimingReport,
-    Transition, DEFAULT_TIME_DIGITS,
+    Adjustment, Analysis, BorrowReport, CheckKind, Clock, PathPoint, PathReference, PathReport,
+    TimingReport, Transition, DEFAULT_TIME_DIGITS,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -1096,6 +1096,23 @@ const COLUMNS: [&str; 5] = ["Fanout", "Cap", "Slew", "Delay", "Time"];
 
 /// Parses the text a run printed into a timing report.
 pub fn parse_report(text: &str) -> Result<TimingReport, ParseError> {
+    let run = read_run(text)?;
+    let mut report = TimingReport::from_paths(run.design, run.clocks, run.paths);
+    if let Some(digits) = run.time_digits {
+        report.time_digits = digits;
+    }
+    Ok(report)
+}
+
+/// What a run printed, every path complete and none reduced away.
+struct Run {
+    design: String,
+    clocks: Vec<Clock>,
+    paths: Vec<PathReport>,
+    time_digits: Option<u32>,
+}
+
+fn read_run(text: &str) -> Result<Run, ParseError> {
     let mut design = String::new();
     let mut clocks: Vec<Clock> = Vec::new();
     let mut in_clock_table = false;
@@ -1197,11 +1214,74 @@ pub fn parse_report(text: &str) -> Result<TimingReport, ParseError> {
     if !saw_path || paths.is_empty() {
         return Err(ParseError::NoPaths);
     }
-    let mut report = TimingReport::from_paths(design, clocks, paths);
-    if let Some(digits) = time_digits {
-        report.time_digits = digits;
+    Ok(Run {
+        design,
+        clocks,
+        paths,
+        time_digits,
+    })
+}
+
+/// One check as a `report_checks` text states it: the least slack of the
+/// paths to an endpoint under one kind of check and one analysis.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OracleCheck {
+    /// The port, or the `instance/pin` the path ends at.
+    pub endpoint: String,
+    /// The kind of the check, read from its term in the required time.
+    pub check: CheckKind,
+    /// The `Path Type` of the path.
+    pub analysis: Analysis,
+    /// The slack of the path in ps.
+    pub slack_ps: f64,
+}
+
+/// Parses the checks of the text of a `report_checks` run: for every path,
+/// the endpoint pin, the kind of its check and its analysis, and the least
+/// slack over the paths of each. The kind is that of the `library ... time`
+/// term of the path, or `output` for an `output external delay`. The program
+/// reports the setup and the recovery check of one pin in two path groups,
+/// where [`parse_report`] keeps the worse of the two alone; this keeps them
+/// apart. The checks come sorted by endpoint, then by check, then by
+/// analysis, as a merged report lists its rows.
+///
+/// # Errors
+///
+/// Returns the errors of [`parse_report`], an incomplete path among them,
+/// and a [`ParseError::Incomplete`] for a path with no check term.
+///
+/// A latch path whose setup term appears only in the time borrowing
+/// section has no check term in the required-time adjustments. Use
+/// [`parse_report`] to read such paths.
+pub fn parse_checks(text: &str) -> Result<Vec<OracleCheck>, ParseError> {
+    let mut checks = BTreeMap::new();
+    for path in read_run(text)?.paths {
+        let check = path
+            .adjustments
+            .iter()
+            .find_map(|adjustment| match adjustment.label.as_str() {
+                "library setup time" => Some(CheckKind::Setup),
+                "library hold time" => Some(CheckKind::Hold),
+                "library recovery time" => Some(CheckKind::Recovery),
+                "library removal time" => Some(CheckKind::Removal),
+                "output external delay" => Some(CheckKind::Output),
+                _ => None,
+            })
+            .ok_or(ParseError::Incomplete { what: "check term" })?;
+        let slack = checks
+            .entry((path.endpoint, check, path.analysis))
+            .or_insert(path.slack_ps);
+        *slack = slack.min(path.slack_ps);
     }
-    Ok(report)
+    Ok(checks
+        .into_iter()
+        .map(|((endpoint, check, analysis), slack_ps)| OracleCheck {
+            endpoint,
+            check,
+            analysis,
+            slack_ps,
+        })
+        .collect())
 }
 
 /// The `clock reconvergence pessimism` row of the capture block: what the

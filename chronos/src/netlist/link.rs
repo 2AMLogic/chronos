@@ -277,6 +277,19 @@ pub struct Netlist<'lib> {
 }
 
 impl<'lib> Netlist<'lib> {
+    /// The same nets with `instances` in place of these, which must be the
+    /// same instances and connections bound to other cells.
+    pub(crate) fn with_instances<'a>(&self, instances: Vec<CellInstance<'a>>) -> Netlist<'a> {
+        Netlist {
+            module: self.module.clone(),
+            instances,
+            nets: self.nets.clone(),
+            wires: self.wires.clone(),
+            wire_of: self.wire_of.clone(),
+            hierarchy: self.hierarchy.clone(),
+        }
+    }
+
     /// Looks up the Verilog spelling in [`BitNet::name`], including the final
     /// space for an escaped scalar identifier.
     pub fn net(&self, name: &str) -> Option<&BitNet> {

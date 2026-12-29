@@ -441,5 +441,18 @@ fn spef_names_hierarchical_nets_and_pins_under_any_divider() {
         let spef = spef::parse(&file).unwrap();
         let result = sta::analyze_with_spef(&netlist, &timing, &spef);
         assert!(result.is_ok(), "{divider}: {:?}", result.err());
+
+        // Binding the netlist to each corner's library keeps its hierarchy,
+        // so the same names resolve at every corner.
+        let corners = ["first", "second"].map(|name| {
+            let mut corner = sta::Corner::new(name, &library);
+            corner.spef = Some(&spef);
+            corner
+        });
+        let multi = sta::analyze_linked_corners(&netlist, &timing, &corners).unwrap();
+        let standalone = result.unwrap();
+        for corner in &multi.corners {
+            assert_eq!(corner.result, standalone, "{divider} {}", corner.name);
+        }
     }
 }

@@ -83,6 +83,29 @@ of 71.939 ps; only the worse of the two is reported per analysis.
 
 Every check meets, so the worst and the total negative slack are both 0 ps.
 
+## Corners
+
+Timed at the three corners of [`../README.md`](../README.md#corners) over one
+timing graph: `typical`, this library; and `slow` and `fast`,
+`../corners/chronos_test_stdcells.slow.lib` and `.fast.lib`, the delay and
+transition tables of this library at 125 % and 80 %, its constraint tables
+at 120 % and 80 % and its pin capacitances at 110 % and 90 %. The cells, pins
+and arcs are the same, so `chronos::sta::analyze_corners` builds the graph
+once and analyzes each corner with its own tables;
+`chronos-harness/tests/corners_sta.rs` compares each corner's analysis with a
+standalone run linked to the same library, every field by its bit pattern.
+
+The clock tree and the data paths scale with the delay tables and the checks
+with the constraint tables, so the corners part by check: at `ff1/D`, where
+`din` arrives at 50 ps behind a clock tree of one buffer, the `fast` corner
+has the least setup slack, 57.688 ps against 59.7 ps at `typical`, because its
+setup time shrinks more than its clock tree, and `slow` the least hold slack,
+15.5125 ps against 22.3 ps; at `ff2/D`, a register path, `slow` has the least
+setup slack, -17.9224 ps against 11.6325 ps, and `fast` the least hold slack,
+52.35 ps against 68.614 ps. `dout` has its least slack late at `slow` and
+early at `fast`. Only the `slow` corner violates: its worst and total negative
+slack are both -17.9224 ps.
+
 ## Derates
 
 The `derates/` directory states `set_timing_derate` on top of these

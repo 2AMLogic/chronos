@@ -161,6 +161,30 @@ the two flops are clocked together at 24.5 ps, `ff2/D` rises at
 slack of 3.615 ps, and `tap` rises at 24.5 + 36.025 = 60.525 ps, a slack of
 14.475 ps.
 
+## Corners
+
+Timed at the three corners of [`../README.md`](../README.md#corners) over one
+timing graph, with the parasitics of each: `typical` reads
+[rc_pipeline.spef](rc_pipeline.spef); `slow` and `fast` read
+`../corners/rc_pipeline.slow.spef` and `.fast.spef`, this file with every
+resistance at 120 % and 80 % and every capacitance at 110 % and 90 %,
+beside `../corners/chronos_test_stdcells.slow.lib` and `.fast.lib`. The
+corners differ in three inputs here: the tables, the pin capacitances and the
+RC trees.
+
+| Net | Load at `typical` (fF) | at `slow` | at `fast` |
+|---|---|---|---|
+| `ck` | 4.5 + 3.0 = 7.5 | 4.95 + 3.3 = 8.25 | 4.05 + 2.7 = 6.75 |
+
+The Elmore delays of the clock tree scale with both: the capture at `ff2/CK`
+is latest at `slow` and earliest at `fast`, so `ff2/D` has its least setup
+slack at `slow`, -37.9118 ps against -8.135 ps, and its least hold slack at
+`fast`, 51.0672 ps against 67.649 ps. The hold check at `ff1/D` fails at
+`slow` alone, by 5.4375 ps. `chronos-harness/tests/corners_sta.rs` compares
+each corner's analysis with a standalone run on the same SPEF file, every
+field by its bit pattern. The oracle is not run on the derived SPEF files:
+no delay calculator of it uses the wire model of the analysis, as below.
+
 ## What checks these numbers
 
 `chronos-harness/tests/spef_sta.rs` analyzes the fixture with
