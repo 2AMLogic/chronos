@@ -26,9 +26,13 @@ A `set_disable_timing` leaves arcs out of the timing graph, which also cuts a
 combinational loop. A `set_case_analysis` holds pins and ports constant and
 prunes the paths that can no longer switch.
 The SDC reader models clocks, clock groups, uncertainty between two clocks,
-I/O delays and timing exceptions. The SPEF reader computes Elmore delays and
-estimates delay and
-slew from two moments. STA uses the extracted net load and, by default, the
+I/O delays and timing exceptions, and `set_driving_cell`: a Liberty cell
+drives an input port, which takes the load-dependent delay and the transition
+of the cell's arc at the load of its net, as OpenSTA 3.1.0 reads it, on
+[six cases](chronos-harness/tests/data/opensta/driving_cell/README.md)
+compared with the oracle, with the ideal-clock case compared by slack.
+The SPEF reader computes Elmore delays and estimates delay and slew from
+two moments. STA uses the extracted net load and, by default, the
 Elmore wire delay, and reproduces the hand derivation of a sixth fixture
 (`rc_pipeline`). By default a slew passes through a wire unchanged; a second
 wire model propagates the two-moment delay and degrades the slew along a wire,

@@ -67,7 +67,7 @@ use super::lexer::{self, Token, TokenKind};
 use super::model::{
     self, Bound, Checks, Clock, ClockGroups, ClockLatency, ClockRatio, Constraints, Delay, Edge,
     FalsePath, GeneratedClock, Limit, LoadKind, MinMax, MulticyclePath, Path, PathDelayBound,
-    PathObjects, Reference, Selector,
+    PathObjects, Reference, RiseFall, Selector,
 };
 use super::{SdcError, SdcErrorKind};
 
@@ -312,7 +312,7 @@ impl<'a, 'n> Reader<'a, 'n> {
             "get_clocks" => PathObjects::Clocks(self.clocks(&args, close, sdc)?),
             "get_cells" => PathObjects::Cells(self.cells(&args, close)?),
             "get_pins" => PathObjects::Pins(self.pins(&args, close, pin_use)?),
-            "all_inputs" | "all_outputs" => {
+            "all_inputs" | "all_outputs" | "all_clocks" => {
                 if let Some(token) = args.first() {
                     return Err(unexpected(
                         format!(
@@ -320,6 +320,11 @@ impl<'a, 'n> Reader<'a, 'n> {
                             name.text
                         ),
                         *token,
+                    ));
+                }
+                if name.text == "all_clocks" {
+                    return Ok(PathObjects::Clocks(
+                        sdc.clocks.iter().map(|clock| clock.name.clone()).collect(),
                     ));
                 }
                 let fits = if name.text == "all_inputs" {
@@ -692,6 +697,7 @@ impl<'a, 'n> Reader<'a, 'n> {
             "set_input_delay" | "set_output_delay" | "set_input_transition" | "set_load" => {
                 self.constrain(sdc, name, args, end)
             }
+            "set_driving_cell" => self.set_driving_cell(sdc, name, args, end),
             "set_false_path" | "set_multicycle_path" | "set_max_delay" | "set_min_delay" => {
                 self.exception(sdc, name, args, end)
             }
@@ -1335,6 +1341,156 @@ impl<'a, 'n> Reader<'a, 'n> {
                     constrain_span(&kind, command, clock, number, objects_span),
                     kind,
                 )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Reads `set_driving_cell`: the cell with `-lib_cell`, its output pin
+    /// with `-pin` and its input pin with `-from_pin`, the transition at that
+    /// pin with `-input_transition_rise` and `-input_transition_fall`, the
+    /// edges with `-rise` and `-fall` and the analyses with `-min` and
+    /// `-max`, each flag at most once, and then one query for the input
+    /// ports the cell drives. Any other flag is refused at itself, as the
+    /// `-library`, `-multiply_by`, `-dont_scale` and `-no_design_rule` of the
+    /// command are.
+    fn set_driving_cell(
+        &self,
+        sdc: &mut Constraints<'n>,
+        command: Token<'a>,
+        args: Vec<Arg<'a>>,
+        end: Token<'a>,
+    ) -> Result<(), SdcError> {
+        let mut lib_cell: Option<Token<'a>> = None;
+        let mut pin: Option<Token<'a>> = None;
+        let mut from_pin: Option<Token<'a>> = None;
+        let mut input_rise: Option<Token<'a>> = None;
+        let mut input_fall: Option<Token<'a>> = None;
+        let mut bounds: Vec<Bound> = Vec::new();
+        let mut edges: Vec<Edge> = Vec::new();
+        let mut objects: Option<(&PathObjects, Span)> = None;
+        let mut at = 0;
+        while let Some(arg) = args.get(at) {
+            match arg {
+                Arg::Flag(flag) => {
+                    let (slot, what) = match flag.text {
+                        "-lib_cell" => (&mut lib_cell, "a liberty cell name"),
+                        "-pin" => (&mut pin, "an output pin of the cell"),
+                        "-from_pin" => (&mut from_pin, "an input pin of the cell"),
+                        "-input_transition_rise" => (&mut input_rise, "a transition"),
+                        "-input_transition_fall" => (&mut input_fall, "a transition"),
+                        "-min" => {
+                            once(&mut bounds, Bound::Min, command, *flag)?;
+                            at += 1;
+                            continue;
+                        }
+                        "-max" => {
+                            once(&mut bounds, Bound::Max, command, *flag)?;
+                            at += 1;
+                            continue;
+                        }
+                        "-rise" => {
+                            once(&mut edges, Edge::Rise, command, *flag)?;
+                            at += 1;
+                            continue;
+                        }
+                        "-fall" => {
+                            once(&mut edges, Edge::Fall, command, *flag)?;
+                            at += 1;
+                            continue;
+                        }
+                        _ => return Err(unknown_flag(command.text, *flag)),
+                    };
+                    if slot.is_some() {
+                        return Err(duplicate_flag(command.text, *flag));
+                    }
+                    *slot = Some(self.value(*flag, what, args.get(at + 1), end)?);
+                    at += 1;
+                }
+                Arg::Literal(token) => {
+                    return Err(unexpected(
+                        "a flag, or a port query such as [get_ports ...]",
+                        *token,
+                    ))
+                }
+                Arg::Query {
+                    objects: found,
+                    span,
+                } => {
+                    if objects.replace((found, *span)).is_some() {
+                        return Err(second_argument("the ports the cell drives", *span));
+                    }
+                }
+            }
+            at += 1;
+        }
+        let lib_cell = lib_cell.ok_or_else(|| unexpected("-lib_cell <cell>", end))?;
+        let expected = "a query for input ports, such as [get_ports ...]";
+        let (objects, objects_span) = objects.ok_or_else(|| unexpected(expected, end))?;
+        let ports = match objects {
+            PathObjects::Ports(ports) => ports,
+            // A pin inside the block is named, as an error names a port.
+            PathObjects::Pins(pins) => {
+                let name = pins
+                    .first()
+                    .map(|pin| self.netlist.report_name(*pin))
+                    .unwrap_or_default();
+                return Err(SdcError::new(objects_span, SdcErrorKind::NotAPort { name }));
+            }
+            other => {
+                return Err(SdcError::new(
+                    objects_span,
+                    SdcErrorKind::Unexpected {
+                        expected: expected.to_owned(),
+                        found: resolved(other).to_owned(),
+                    },
+                ))
+            }
+        };
+        let transition = |token: Option<Token<'a>>| -> Result<f64, SdcError> {
+            token.map_or(Ok(0.0), |token| {
+                self.number(token.text, Quantity::Time, token.span)
+            })
+        };
+        let input_transition = RiseFall {
+            rise: transition(input_rise)?,
+            fall: transition(input_fall)?,
+        };
+        let bound = match bounds.as_slice() {
+            [bound] => Some(*bound),
+            _ => None,
+        };
+        let edge = match edges.as_slice() {
+            [edge] => Some(*edge),
+            _ => None,
+        };
+        for &port in ports {
+            sdc.set_driving_cell(
+                port,
+                bound,
+                edge,
+                lib_cell.text,
+                pin.map(|token| token.text),
+                from_pin.map(|token| token.text),
+                input_transition,
+            )
+            .map_err(|kind| {
+                let span = match &kind {
+                    SdcErrorKind::UnknownLibCell { .. } => lib_cell.span,
+                    SdcErrorKind::UnknownLibPin { pin: named, .. } => match (pin, from_pin) {
+                        (Some(token), _) if token.text == *named => token.span,
+                        (_, Some(token)) => token.span,
+                        _ => command.span,
+                    },
+                    SdcErrorKind::NotANumber { text } => [input_rise, input_fall]
+                        .into_iter()
+                        .flatten()
+                        .find(|token| token.text == text.as_str())
+                        .map_or(command.span, |token| token.span),
+                    SdcErrorKind::NotAnInput { .. } | SdcErrorKind::NotAPort { .. } => objects_span,
+                    _ => command.span,
+                };
+                SdcError::new(span, kind)
             })?;
         }
         Ok(())

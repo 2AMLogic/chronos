@@ -1481,7 +1481,7 @@ pub(crate) fn relink<'lib>(
             })
         })
         .collect::<Result<Vec<_>, RelinkError>>()?;
-    Ok(netlist.with_instances(instances))
+    Ok(netlist.with_instances(instances, library))
 }
 
 /// Why [`relink`] could not bind a netlist to a library.

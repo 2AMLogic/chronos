@@ -25,7 +25,7 @@
 use std::collections::BTreeMap;
 
 use crate::graph::{DisabledTiming, Role};
-use crate::liberty::Direction;
+use crate::liberty::{Direction, Library, Pin, TimingArc};
 use crate::netlist::{NetId, Netlist, Terminal};
 
 use super::SdcErrorKind;
@@ -425,11 +425,87 @@ pub struct PortConstraints {
     /// `set_input_transition`: the transition at the port, in picoseconds,
     /// for each edge and each analysis.
     pub input_transition: RiseFall<MinMax<f64>>,
+    /// `set_driving_cell`: the cell that drives the port, for each edge and
+    /// each analysis ([`DrivingCells`]).
+    pub driving_cell: DrivingCells,
     /// `set_clock_uncertainty` on the port, which has to be the source of a
     /// clock: the setup uncertainty in `max` and the hold uncertainty in
     /// `min`. Checks captured from this port use each stated margin and
     /// inherit the other from the clock. I/O delays use the clock's margins.
     pub clock_uncertainty: MinMax<f64>,
+}
+
+/// What `set_driving_cell` states for one edge of a port under one analysis:
+/// a Liberty cell whose output drives the port in place of the design
+/// outside the block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrivingCell {
+    /// The Liberty cell, by name: `-lib_cell`.
+    pub lib_cell: String,
+    /// The output pin of the cell that drives the port, by name: `-pin`, or
+    /// the one output pin of the cell where the command names none.
+    pub pin: String,
+    /// The input pin whose arc to [`pin`](Self::pin) drives the port, by
+    /// name: `-from_pin`, or else the first input pin of the cell, in the
+    /// order the library states its pins, that has a delay arc to `pin`.
+    pub from_pin: String,
+    /// The transition at `from_pin`, in picoseconds: `-input_transition_rise`
+    /// and `-input_transition_fall`, zero where the command states neither.
+    pub input_transition: RiseFall<f64>,
+}
+
+/// The driving cells of an input port: one for each edge and each analysis,
+/// each set apart until a command names it. A command with `-rise` sets the
+/// rising edge under both analyses, one with `-min` the early analysis on
+/// both edges, and one with neither both edges under both analyses. A later
+/// command replaces what an earlier one set on the edges and analyses it
+/// names and leaves the rest. Where an edge is set under an analysis, the
+/// driving cell takes the place of `set_input_transition` there, whatever
+/// the order of the commands; where none is, the transition is
+/// `set_input_transition`'s.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DrivingCells(pub RiseFall<MinMax<DrivingCell>>);
+
+impl DrivingCells {
+    /// The driving cell of `edge` under `bound`, if the port has one there.
+    pub fn get(&self, edge: Edge, bound: Bound) -> Option<&DrivingCell> {
+        let values = match edge {
+            Edge::Rise => &self.0.rise,
+            Edge::Fall => &self.0.fall,
+        };
+        match bound {
+            Bound::Min => values.min.as_ref(),
+            Bound::Max => values.max.as_ref(),
+        }
+    }
+
+    /// Whether a command set a driving cell on any edge or analysis.
+    pub fn is_set(&self) -> bool {
+        [
+            self.0.rise.min.is_some(),
+            self.0.rise.max.is_some(),
+            self.0.fall.min.is_some(),
+            self.0.fall.max.is_some(),
+        ]
+        .into_iter()
+        .any(|set| set)
+    }
+
+    /// Sets the cell of the edges `edge` names, or both, under the analyses
+    /// `bound` names, or both, to `cell`, leaving the others as they were.
+    pub fn set(&mut self, bound: Option<Bound>, edge: Option<Edge>, cell: DrivingCell) {
+        for analysis in [Bound::Min, Bound::Max] {
+            if bound.is_some_and(|named| named != analysis) {
+                continue;
+            }
+            if edge != Some(Edge::Fall) {
+                self.0.rise.set(Some(analysis), cell.clone());
+            }
+            if edge != Some(Edge::Rise) {
+                self.0.fall.set(Some(analysis), cell.clone());
+            }
+        }
+    }
 }
 
 /// The objects a query names, resolved at once against the netlist the
@@ -1084,6 +1160,56 @@ impl<'n> Constraints<'n> {
         Ok(())
     }
 
+    /// Sets the driving cell of the port of net bit `port`: `lib_cell`, through
+    /// its output pin `pin` or, where that is `None`, the one output pin of
+    /// the cell, along the arc from its input pin `from_pin` or, where that is
+    /// `None`, the first input pin of the cell that has a delay arc to the
+    /// output pin, with `input_transition` at that pin. The cell drives the
+    /// edges `edge` names and the analyses `bound` names, or all of them
+    /// ([`DrivingCells::set`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::NotAnInput`] when `port` is not an input port
+    /// of the netlist, [`SdcErrorKind::UnknownLibCell`] when the library has
+    /// no cell of that name, [`SdcErrorKind::UnknownLibPin`] for a pin the
+    /// cell does not have, [`SdcErrorKind::DrivingPinNeeded`] where `pin` is
+    /// `None` and the cell has other than one output pin,
+    /// [`SdcErrorKind::NoDrivingArc`] when the cell has no delay arc from
+    /// `from_pin` to `pin`, or none at all where `from_pin` is `None`, and
+    /// [`SdcErrorKind::NotANumber`] for an input transition that is not
+    /// finite.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_driving_cell(
+        &mut self,
+        port: NetId,
+        bound: Option<Bound>,
+        edge: Option<Edge>,
+        lib_cell: &str,
+        pin: Option<&str>,
+        from_pin: Option<&str>,
+        input_transition: RiseFall<f64>,
+    ) -> Result<(), SdcErrorKind> {
+        let (pin, from_pin, _) = driving_arc(self.netlist.library, lib_cell, pin, from_pin)?;
+        let constraints =
+            self.port_mut(port, is_input, |port| SdcErrorKind::NotAnInput { port })?;
+        let input_transition = RiseFall {
+            rise: finite(input_transition.rise)?,
+            fall: finite(input_transition.fall)?,
+        };
+        constraints.driving_cell.set(
+            bound,
+            edge,
+            DrivingCell {
+                lib_cell: lib_cell.to_owned(),
+                pin: pin.name.clone(),
+                from_pin,
+                input_transition,
+            },
+        );
+        Ok(())
+    }
+
     /// Sets the `kind` load of net bit `net` to `cap` femtofarads, leaving a
     /// load of the other kind as it was. A wire load replaces any wire load
     /// set on the same wire, under any alias. Pin loads belong to each bit.
@@ -1354,6 +1480,88 @@ pub(crate) fn is_input(direction: Direction) -> bool {
 /// `all_outputs` and the output constraints need.
 pub(crate) fn is_output(direction: Direction) -> bool {
     matches!(direction, Direction::Output | Direction::Inout)
+}
+
+/// The arc of the driving cell `set_driving_cell` names: the output pin `pin`
+/// of the cell `lib_cell` of `library`, or the one output pin of the cell
+/// where `pin` is `None`; the input pin `from_pin`, or where it is `None` the
+/// first input pin of the cell, in the order the library states its pins,
+/// that has a delay arc to the output pin; and that arc, the first of the
+/// ones from the input pin. A delay arc is a timing group with a related pin
+/// that is no check.
+///
+/// # Errors
+///
+/// Returns [`SdcErrorKind::UnknownLibCell`] for a cell the library does not
+/// have, [`SdcErrorKind::UnknownLibPin`] for a pin the cell does not have,
+/// [`SdcErrorKind::DrivingPinNeeded`] where `pin` is `None` and the cell has
+/// other than one output pin, and [`SdcErrorKind::NoDrivingArc`] where no
+/// delay arc goes from the input pin to the output pin, or none at all where
+/// `from_pin` is `None`.
+pub(crate) fn driving_arc<'lib>(
+    library: &'lib Library,
+    lib_cell: &str,
+    pin: Option<&str>,
+    from_pin: Option<&str>,
+) -> Result<(&'lib Pin, String, &'lib TimingArc), SdcErrorKind> {
+    let cell = library
+        .cell(lib_cell)
+        .ok_or_else(|| SdcErrorKind::UnknownLibCell {
+            name: lib_cell.to_owned(),
+        })?;
+    let pin = match pin {
+        Some(name) => cell.pin(name).ok_or_else(|| SdcErrorKind::UnknownLibPin {
+            cell: lib_cell.to_owned(),
+            pin: name.to_owned(),
+        })?,
+        None => {
+            let mut outputs = cell
+                .pins
+                .iter()
+                .filter(|pin| pin.direction == Direction::Output);
+            match (outputs.next(), outputs.next()) {
+                (Some(only), None) => only,
+                _ => {
+                    return Err(SdcErrorKind::DrivingPinNeeded {
+                        cell: lib_cell.to_owned(),
+                    })
+                }
+            }
+        }
+    };
+    let delay = |arc: &&'lib TimingArc| {
+        arc.related_pin.is_some()
+            && Role::of(arc.timing_type, true).is_some_and(|role| !matches!(role, Role::Check(_)))
+    };
+    let no_arc = |from_pin: Option<&str>| SdcErrorKind::NoDrivingArc {
+        cell: lib_cell.into(),
+        pin: pin.name.as_str().into(),
+        from_pin: from_pin.map(Into::into),
+    };
+    let from = |related: &str| {
+        pin.timing
+            .iter()
+            .find(|arc| delay(arc) && arc.related_pin.as_deref() == Some(related))
+    };
+    let arc = match from_pin {
+        Some(name) => {
+            if !cell.pins.iter().any(|input| input.name == name) {
+                return Err(SdcErrorKind::UnknownLibPin {
+                    cell: lib_cell.to_owned(),
+                    pin: name.to_owned(),
+                });
+            }
+            from(name).ok_or_else(|| no_arc(Some(name)))?
+        }
+        None => cell
+            .pins
+            .iter()
+            .filter(|input| is_input(input.direction))
+            .find_map(|input| from(&input.name))
+            .ok_or_else(|| no_arc(None))?,
+    };
+    let from_pin = arc.related_pin.clone().ok_or_else(|| no_arc(None))?;
+    Ok((pin, from_pin, arc))
 }
 
 /// `value` if it is finite.

@@ -179,12 +179,52 @@
 //! response. A library whose delay thresholds are not 50 % is analyzed as if
 //! they were.
 //!
+//! # Driving cells
+//!
+//! A `set_driving_cell` on an input port states that a Liberty cell outside
+//! the block drives it ([`InputConstraint::driving_cell`]). Where the port
+//! has a driving cell for an edge under an analysis, the analysis reads the
+//! delay and the transition of the cell's arc, from the input pin its
+//! `from_pin` names to its output pin, as OpenSTA 3.1.0 does; where it has
+//! none, it reads the transition of the constraint and adds no delay. Four
+//! rules say how:
+//!
+//! * The load is that of the port's net bit: the capacitance of the pins
+//!   that load it, its wire capacitance from `set_load` and from a SPEF file,
+//!   read per edge as for any driver ([the model](self#the-model)), and
+//!   under the effective-capacitance wire models at the effective
+//!   capacitance, as for any driver.
+//! * The transition at the input pin is the one the command states for the
+//!   input edge that the sense of the arc launches the output edge with: the
+//!   same edge for a `positive_unate` arc, the other one for a
+//!   `negative_unate` or a `non_unate` arc. An arc that states no sense
+//!   takes it from the `function` of its pin where that is the related pin
+//!   alone, and turns the edge over otherwise. OpenSTA 3.1.0 reads the
+//!   function of every arc that states no sense, so the two differ on an
+//!   arc of several inputs whose function rises with its related pin.
+//! * The transition at the port is that of the arc's transition table. The
+//!   delay the arrival pays is what the load adds to the arc's delay table,
+//!   its value at the load less its value at no load, so that the intrinsic
+//!   delay of the cell stays out of the arrival.
+//! * A propagated clock pays both, as any data path does, and its network
+//!   carries them to the clock pins. An ideal clock keeps the time and the
+//!   transition of its source edge, as it keeps the transition of the
+//!   port's constraint out; a path that takes the clock as data pays the
+//!   cell.
+//!
+//! The first point of a reported path states the delay of the driving cell
+//! ([`PathPoint::delay`]). The cell may be one no instance names: it is read
+//! from the library the netlist was linked against
+//! ([`Netlist::library`](crate::netlist::Netlist::library)). A cell, a pin
+//! or an arc that library does not have is a [`StaError::DrivingCell`] in
+//! constraints built in Rust; the SDC reader refuses each at its command.
+//!
 //! Timing starts at an input port with an [`InputConstraint`] and at each
 //! clock source port, where every edge of the clock's waveform arrives: with
 //! the transition [`Clock::transition`] states for an ideal clock, zero unless
 //! `set_clock_transition` states one, and with the transition of the port's
-//! constraint for a propagated clock. A clock timed as data takes the latter
-//! either way. An input delay
+//! constraint, or of its driving cell, for a propagated clock. A clock timed
+//! as data takes the latter either way. An input delay
 //! there that names another clock also launches data from the port, counted
 //! from that clock like any input delay, and leaves the clock's waveform
 //! where it is; one that names the port's own clock launches nothing more. A delay arc reads its
@@ -778,10 +818,13 @@ use crate::graph::{
     Role, TimingCheck, TimingGraph, Vertex, VertexId,
 };
 use crate::liberty::{
-    Direction, Pin, SlewThresholds, Table, TimingArc, TimingSense, TimingType, Variable,
+    Direction, Expr, Pin, SlewThresholds, Table, TimingArc, TimingSense, TimingType, Variable,
 };
 use crate::netlist::{NetId, Netlist, Terminal};
-use crate::sdc::{ClockGroups, Exception, MinMax as SdcMinMax, RiseFall, TimingDerate};
+use crate::sdc::{
+    self, Bound as SdcBound, ClockGroups, DrivingCell, DrivingCells, Edge as SdcEdge, Exception,
+    MinMax as SdcMinMax, RiseFall, SdcErrorKind, TimingDerate,
+};
 use crate::spef::{combine_slews_ps, PiModel, Spef};
 
 mod ceff;
@@ -836,7 +879,11 @@ use exceptions::{Capture, Origin, Requirement, Tag};
 /// [`StaError::InvalidDerate`] for a timing derate that is not positive; a
 /// [`StaError::UnknownInputPort`], a
 /// [`StaError::UnknownOutputPort`], a [`StaError::UnknownNet`] or a
-/// [`StaError::UnknownClock`] when a constraint names what the design does not
+/// [`StaError::UnknownClock`] when a constraint names what the design does not,
+/// a [`StaError::DrivingCell`] when the driving cell of an input port names
+/// a cell, a pin or an arc the library does not have, and the errors of the
+/// tables of a driving cell ([`StaError::MissingTable`],
+/// [`StaError::DelayVariable`], [`StaError::InvalidTransition`])
 /// have; a [`StaError::UnknownClockSource`], a
 /// [`StaError::UnconstrainedClockSource`] or a [`StaError::SharedClockSource`]
 /// when the source port of a clock is not an input port with a constraint of
@@ -905,6 +952,7 @@ use exceptions::{Capture, Origin, Requirement, Tag};
 ///             arrival_max: 10.0,
 ///             transition_rise: 10.0,
 ///             transition_fall: 10.0,
+///             driving_cell: Default::default(),
 ///             reference: InputReference::Unclocked,
 ///         },
 ///     )].into(),
@@ -1032,6 +1080,7 @@ pub fn analyze(
 /// #             arrival_max: 10.0,
 /// #             transition_rise: 10.0,
 /// #             transition_fall: 10.0,
+/// #             driving_cell: Default::default(),
 /// #             reference: InputReference::Unclocked,
 /// #         },
 /// #     )].into(),
@@ -1287,6 +1336,7 @@ impl Default for AnalysisOptions {
 /// #             arrival_max: 10.0,
 /// #             transition_rise: 10.0,
 /// #             transition_fall: 10.0,
+/// #             driving_cell: Default::default(),
 /// #             reference: InputReference::clock("vclk"),
 /// #         },
 /// #     )].into(),
@@ -1493,6 +1543,7 @@ pub(crate) fn analyze_with_checks<'a, 'lib>(
 ///             arrival_max: 10.0,
 ///             transition_rise: 10.0,
 ///             transition_fall: 10.0,
+///             driving_cell: Default::default(),
 ///             reference: InputReference::Unclocked,
 ///         },
 ///     )].into(),
@@ -1900,10 +1951,18 @@ pub struct InputConstraint {
     /// the source port of a clock with an [`InputReference::Unclocked`]
     /// reference, the time every edge of the clock is delayed by under `Max`.
     pub arrival_max: f64,
-    /// The transition of the rising edge in ps.
+    /// The transition of the rising edge in ps, where no driving cell
+    /// drives that edge under the analysis.
     pub transition_rise: f64,
-    /// The transition of the falling edge in ps.
+    /// The transition of the falling edge in ps, where no driving cell
+    /// drives that edge under the analysis.
     pub transition_fall: f64,
+    /// What `set_driving_cell` states: the Liberty cell that drives the port,
+    /// for each edge and each analysis. Where the port has one, the analysis
+    /// reads the delay and the transition of its arc at the load of the
+    /// port's net bit in place of `transition_rise` and `transition_fall`
+    /// ([driving cells](self#driving-cells)).
+    pub driving_cell: DrivingCells,
     /// The launch reference for paths starting at this input.
     pub reference: InputReference,
 }
@@ -2497,8 +2556,9 @@ pub struct PathPoint {
     pub arrival: f64,
     /// The delay in ps of what produced the edge: of the arc of a cell, or
     /// of the wire of a net bit with extracted parasitics. Zero at the
-    /// startpoint, and at a pin that receives a net bit without parasitics
-    /// or ideal clock latency.
+    /// startpoint, unless a driving cell drives its port
+    /// ([driving cells](self#driving-cells)), and at a pin that receives a
+    /// net bit without parasitics or ideal clock latency.
     pub delay: f64,
     /// The part of `delay` in ps that no arc or wire produced: the network
     /// latency of an ideal clock ([`ClockLatency::network`]), at the pin
@@ -2775,6 +2835,15 @@ pub enum StaError {
         /// The name of the port.
         port: String,
     },
+    /// The driving cell of an input port names a cell, a pin or an arc the
+    /// library does not have. The SDC reader refuses each at its command;
+    /// this is for constraints built in Rust.
+    DrivingCell {
+        /// The name of the port.
+        port: String,
+        /// What the library lacks.
+        problem: SdcErrorKind,
+    },
     /// An output constraint names a port that is not an output port of the
     /// module.
     UnknownOutputPort {
@@ -3004,6 +3073,9 @@ impl fmt::Display for StaError {
             ),
             Self::UnknownInputPort { port } => {
                 write!(f, "no input port {port:?} for an input constraint")
+            }
+            Self::DrivingCell { port, problem } => {
+                write!(f, "the driving cell of input port {port:?}: {problem}")
             }
             Self::UnknownOutputPort { port } => {
                 write!(f, "no output port {port:?} for an output constraint")
@@ -3243,6 +3315,16 @@ struct Start<'a> {
 enum StartSource<'a> {
     Clock(usize),
     Input(&'a InputReference),
+}
+
+/// What the driving cell of an input port gives each edge under each
+/// analysis: the delay the arrival at the port pays, and the transition.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Driver {
+    /// By [`Analysis::index`] and [`Transition::index`]: the delay and the
+    /// transition in ps, or `None` where no driving cell drives that edge
+    /// under that analysis.
+    timing: [[Option<(f64, f64)>; 2]; 2],
 }
 
 /// The arrivals at one vertex under one analysis: one per edge for each state
@@ -3535,6 +3617,9 @@ pub(crate) struct Analyzer<'a, 'lib> {
     edge_caps: [Vec<f64>; 2],
     /// The load terminals of each net bit.
     fanout: Vec<u32>,
+    /// What the driving cell of each input port gives each edge under each
+    /// analysis, by vertex: `None` at a port that states none.
+    drivers: Vec<Option<Driver>>,
     /// For each analysis, the arrivals at every vertex.
     arrivals: Vec<Vec<Arrivals>>,
     /// By analysis and vertex: see [`Analyzer::physical_slew`].
@@ -3621,6 +3706,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             caps: Vec::new(),
             edge_caps: Default::default(),
             fanout: Vec::new(),
+            drivers: Vec::new(),
             arrivals: Vec::new(),
             physical_slews: Vec::new(),
             spef,
@@ -3752,6 +3838,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             self.pi = annotation.pi;
         }
         self.find_loads(&wire)?;
+        self.find_drivers()?;
         let latched = self
             .graph
             .vertices
@@ -4817,6 +4904,183 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         self.driven[v.0].map_or(0.0, |net| self.edge_caps[to.index()][net.0])
     }
 
+    /// Reads the driving cell of every input port that states one: what its
+    /// arc gives each edge under each analysis at the load of the port's net
+    /// bit ([`Analyzer::driver_timing`]). An edge under an analysis the
+    /// constraints leave without a driving cell gets none.
+    fn find_drivers(&mut self) -> Result<(), StaError> {
+        self.drivers = vec![None; self.graph.vertices.len()];
+        for (name, input) in &self.constraints.inputs {
+            if !input.driving_cell.is_set() {
+                continue;
+            }
+            let (v, _) = self
+                .port(name)
+                .ok_or_else(|| StaError::UnknownInputPort { port: name.clone() })?;
+            let mut timing = [[None; 2]; 2];
+            for analysis in ANALYSES {
+                for edge in EDGES {
+                    if let Some(cell) = input.driving_cell.get(sdc_edge(edge), sdc_bound(analysis))
+                    {
+                        timing[analysis.index()][edge.index()] =
+                            Some(self.driver_timing(v, name, cell, edge)?);
+                    }
+                }
+            }
+            self.drivers[v.0] = Some(Driver { timing });
+        }
+        Ok(())
+    }
+
+    /// The delay and the transition the driving cell `cell` of the port
+    /// `name`, at the vertex `v`, gives its edge `to`: its arc read at the
+    /// load of the port's net bit while it switches to `to` and at the
+    /// transition at the input pin of the arc, the edge there being the one
+    /// the arc's sense launches `to` with ([`inverts`]). The transition is
+    /// that of the arc's table; the delay is what the load adds to the arc's
+    /// delay table, its value at the load less its value at no load, so that
+    /// the intrinsic delay of the cell stays out of the arrival, as
+    /// OpenSTA 3.1.0 reads it. Under the effective-capacitance wire models
+    /// the tables are read as any driver's are ([`Analyzer::effective_loads`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StaError::DrivingCell`] for a cell, a pin or an arc the
+    /// library does not have, the errors of a table of an arc for one the
+    /// arc does not state or cannot read, a [`StaError::InvalidTransition`]
+    /// for a transition table that gives a negative or non-finite slew, and
+    /// a [`StaError::NonFinite`] for a delay that is not finite.
+    fn driver_timing(
+        &self,
+        v: VertexId,
+        name: &str,
+        cell: &DrivingCell,
+        to: Transition,
+    ) -> Result<(f64, f64), StaError> {
+        let problem = |problem| StaError::DrivingCell {
+            port: name.to_owned(),
+            problem,
+        };
+        let (pin, _, arc) = sdc::driving_arc(
+            self.netlist.library,
+            &cell.lib_cell,
+            Some(&cell.pin),
+            Some(&cell.from_pin),
+        )
+        .map_err(problem)?;
+        let site = (
+            cell.lib_cell.as_str(),
+            cell.pin.as_str(),
+            cell.from_pin.as_str(),
+        );
+        let input = match if inverts(arc.timing_sense, pin.function.as_ref(), &cell.from_pin) {
+            to.opposite()
+        } else {
+            to
+        } {
+            Transition::Rise => cell.input_transition.rise,
+            Transition::Fall => cell.input_transition.fall,
+        };
+        let table = self.driver_table(site, arc, to, false, input)?;
+        let transition = self.driver_table(site, arc, to, true, input)?;
+        let timing_at = |loads: ceff::Loads| {
+            let out = transition.at_load(loads.slew_ff);
+            if out.is_finite() && out >= 0.0 {
+                Ok((table.at_load(loads.delay_ff), out))
+            } else {
+                Err(out)
+            }
+        };
+        let invalid = |value| StaError::InvalidTransition {
+            cell: cell.lib_cell.clone(),
+            pin: cell.pin.clone(),
+            related_pin: cell.from_pin.clone(),
+            edge: to,
+            value,
+        };
+        let (delay, slew) = match self
+            .effective_loads(v, table, || Ok(Some(transition)), to)?
+            .and_then(|loads| timing_at(loads).ok())
+        {
+            Some(timing) => timing,
+            None => timing_at(ceff::Loads::lumped(self.load(v, to))).map_err(invalid)?,
+        };
+        let what = |quantity: String| format!("{quantity} of the driving cell of port {name:?}");
+        Ok((
+            finite(delay - table.at_load(0.0), &what(format!("{to} delay")))?,
+            finite(slew, &what(format!("{to} transition")))?,
+        ))
+    }
+
+    /// The delay table, or with `transition` the transition table, of the
+    /// arc of a driving cell for its `to` edge at the input transition
+    /// `slew`: as [`Analyzer::table`] reads one of the graph, with the errors
+    /// naming the cell, its pin and its related pin as the command did.
+    fn driver_table<'arc>(
+        &self,
+        site: (&str, &str, &str),
+        arc: &'arc TimingArc,
+        to: Transition,
+        transition: bool,
+        slew: f64,
+    ) -> Result<GateTable<'arc>, StaError> {
+        let (table, name) = match (to, transition) {
+            (Transition::Rise, false) => (&arc.cell_rise, "cell_rise"),
+            (Transition::Fall, false) => (&arc.cell_fall, "cell_fall"),
+            (Transition::Rise, true) => (&arc.rise_transition, "rise_transition"),
+            (Transition::Fall, true) => (&arc.fall_transition, "fall_transition"),
+        };
+        let (cell, pin, related_pin) = site;
+        let table = table.as_ref().ok_or_else(|| StaError::MissingTable {
+            cell: cell.to_owned(),
+            pin: pin.to_owned(),
+            related_pin: related_pin.to_owned(),
+            table: name,
+        })?;
+        let is_load = |variable, axis| {
+            delay_axis_is_load(variable).map_err(|variable| StaError::DelayVariable {
+                cell: cell.to_owned(),
+                pin: pin.to_owned(),
+                related_pin: related_pin.to_owned(),
+                table: name,
+                axis,
+                variable,
+            })
+        };
+        Ok(GateTable {
+            table,
+            slew,
+            x_is_load: is_load(table.variable_1(), "variable_1")?,
+            y_is_load: is_load(table.variable_2(), "variable_2")?,
+        })
+    }
+
+    /// The transition at the port `v` on `edge` under `analysis`: that of
+    /// its driving cell where it has one there, else that of its constraint.
+    fn start_slew(&self, v: VertexId, analysis: Analysis, edge: Transition) -> f64 {
+        self.drivers[v.0]
+            .as_ref()
+            .and_then(|driver| driver.timing[analysis.index()][edge.index()])
+            .map_or_else(
+                || {
+                    self.starts[v.0]
+                        .as_ref()
+                        .map_or(0.0, |start| start.slew[edge.index()])
+                },
+                |(_, slew)| slew,
+            )
+    }
+
+    /// The delay the driving cell of the port `v` adds on `edge` under
+    /// `analysis`: zero where it has none there, or where `v` is no port
+    /// with a driving cell.
+    fn start_delay(&self, v: VertexId, analysis: Analysis, edge: Transition) -> f64 {
+        self.drivers[v.0]
+            .as_ref()
+            .and_then(|driver| driver.timing[analysis.index()][edge.index()])
+            .map_or(0.0, |(delay, _)| delay)
+    }
+
     /// Propagates the arrivals of one analysis along the order of the graph,
     /// keeping apart the paths that have matched different sets of selectors.
     /// Where several paths reach a pin in one state, the worst of them is
@@ -4835,7 +5099,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let mut physical = vec![PhysicalSlew::default(); arrivals.len()];
         for (v, vertex) in self.graph.vertices.iter().enumerate() {
             if self.delay_root(vertex) {
-                physical[v] = self.starts[v].map_or([0.0; 2], |s| s.slew).map(Some);
+                physical[v] =
+                    EDGES_BY_INDEX.map(|edge| Some(self.start_slew(VertexId(v), analysis, edge)));
             }
         }
         let bounds = self.has_delay_bounds;
@@ -5003,8 +5268,15 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             let Some(reference) = self.start_reference(start, analysis, edge) else {
                 continue;
             };
-            let time = reference.time();
-            let slew = start.slew[edge.index()];
+            // The driving cell of the port delays the edge and gives it its
+            // transition; the clock network of an ideal clock pays neither.
+            let driven = reference.time() + self.start_delay(v, analysis, edge);
+            // A generated clock starts at a pin with the physical slew its
+            // caller states; a port with the transition of its driving cell.
+            let slew = self.drivers[v.0]
+                .as_ref()
+                .and_then(|driver| driver.timing[analysis.index()][edge.index()])
+                .map_or(start.slew[edge.index()], |(_, slew)| slew);
             let network_latency = match start.source {
                 StartSource::Clock(launch) => self.start_network_latency(launch, analysis, edge),
                 StartSource::Input(_) => 0.0,
@@ -5012,7 +5284,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             // A clock source and an input port each launch a path that
             // starts at the port. What the clock network matched stops
             // at a register, where the data path starts anew.
-            let mut offer = |tag, slew| {
+            let mut offer = |tag, slew, time| {
                 self.offer(
                     v,
                     arrivals,
@@ -5035,13 +5307,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                         source_edge: edge,
                     };
                     if self.accepts(v, edge, network, false) {
-                        let waveform_slew = match waveform.clock.propagation {
-                            ClockPropagation::Ideal => {
-                                waveform.clock.transition.get(analysis, edge)
-                            }
-                            ClockPropagation::Propagated => slew,
+                        let (time, waveform_slew) = match waveform.clock.propagation {
+                            ClockPropagation::Ideal => (
+                                reference.time(),
+                                waveform.clock.transition.get(analysis, edge),
+                            ),
+                            ClockPropagation::Propagated => (driven, slew),
                         };
-                        offer(network, waveform_slew)?;
+                        offer(network, waveform_slew, time)?;
                     }
                     if self.clock_uses[v.0][edge.index()].data {
                         let origin = Origin::register(terminal, edge, Some((waveform.name, edge)));
@@ -5057,7 +5330,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                             launch: event,
                             relation: self.relations.class(Some(waveform.name)),
                         };
-                        offer(tag, slew)?;
+                        offer(tag, slew, driven)?;
                     }
                 }
                 StartSource::Input(reference) => {
@@ -5087,7 +5360,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                         launch: None,
                         relation: self.relations.class(clock),
                     };
-                    offer(tag, slew)?;
+                    offer(tag, slew, driven)?;
                 }
             }
         }
@@ -6930,7 +7203,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             .iter()
             .rev()
             .map(|&at| {
-                let point = self.point(at, times.data_shift - later);
+                let point = self.point(at, times.data_shift - later, analysis);
                 later += at.2.via.map_or(0.0, |via| via.rebase);
                 point
             })
@@ -6978,21 +7251,39 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             points,
             capture_points: capture
                 .iter()
-                .map(|&at| self.point(at, times.capture_shift))
+                .map(|&at| self.point(at, times.capture_shift, analysis.opposite()))
                 .collect(),
             borrows,
         })
     }
 
-    /// The point of a path at `v`, which it reaches with `edge` by `arrival`,
-    /// reported `shift` ps later.
-    fn point(&self, (v, edge, arrival): (VertexId, Transition, Arrival), shift: f64) -> PathPoint {
+    /// The point of a path at `v`, which it reaches with `edge` by `arrival`
+    /// under `analysis`, reported `shift` ps later. The first point of a
+    /// path states the delay of the driving cell of its port, unless it is
+    /// the source of an ideal clock, which pays none.
+    fn point(
+        &self,
+        (v, edge, arrival): (VertexId, Transition, Arrival),
+        shift: f64,
+        analysis: Analysis,
+    ) -> PathPoint {
         let net = self.driven[v.0];
+        let ideal_clock = matches!(arrival.tag, ArrivalTag::Clock { launch, .. }
+            if self.launches[launch].clock.propagation == ClockPropagation::Ideal);
         PathPoint {
             pin: self.netlist.report_name(self.graph.vertices[v.0].terminal),
             transition: edge,
             arrival: arrival.time + shift,
-            delay: arrival.via.map_or(0.0, |via| via.delay),
+            delay: arrival.via.map_or_else(
+                || {
+                    if ideal_clock {
+                        0.0
+                    } else {
+                        self.start_delay(v, analysis, edge)
+                    }
+                },
+                |via| via.delay,
+            ),
             clock_latency: arrival.via.map_or(0.0, |via| via.latency),
             source: arrival.via.map_or(PointSource::Start, |via| {
                 let edge = &self.graph.edges[via.edge.0];
@@ -7011,6 +7302,42 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             cap: net.map(|net| self.edge_caps[edge.index()][net.0]),
             fanout: net.map(|net| self.fanout[net.0]),
         }
+    }
+}
+
+/// The edge of the SDC model that `edge` names.
+fn sdc_edge(edge: Transition) -> SdcEdge {
+    match edge {
+        Transition::Rise => SdcEdge::Rise,
+        Transition::Fall => SdcEdge::Fall,
+    }
+}
+
+/// The bound of the SDC model that `analysis` times.
+fn sdc_bound(analysis: Analysis) -> SdcBound {
+    match analysis {
+        Analysis::Min => SdcBound::Min,
+        Analysis::Max => SdcBound::Max,
+    }
+}
+
+/// Whether the arc of a driving cell turns the edge at its input pin over:
+/// a `negative_unate` arc, and a `non_unate` one, as OpenSTA 3.1.0 reads the
+/// transition at that pin for each edge of the output. An arc that states no
+/// sense takes it from the `function` of its pin where that is the related
+/// pin alone, which it does not turn over, or its complement, which it does;
+/// from any other function it is turned over.
+fn inverts(sense: Option<TimingSense>, function: Option<&Expr>, from_pin: &str) -> bool {
+    match sense {
+        Some(TimingSense::PositiveUnate) => false,
+        Some(TimingSense::NegativeUnate | TimingSense::NonUnate) => true,
+        None => match function {
+            Some(Expr::Var(name)) => name != from_pin,
+            Some(Expr::Not(inner)) => {
+                !matches!(inner.as_ref(), Expr::Var(name) if name == from_pin)
+            }
+            _ => true,
+        },
     }
 }
 
@@ -7328,6 +7655,7 @@ mod tests {
             arrival_max: 10.0,
             transition_rise: 10.0,
             transition_fall: 10.0,
+            driving_cell: Default::default(),
             reference: InputReference::clock("vclk"),
         };
         let output = OutputConstraint {
@@ -7558,6 +7886,7 @@ mod tests {
                 arrival_max: arrival,
                 transition_rise: rise,
                 transition_fall: fall,
+                driving_cell: Default::default(),
                 reference: InputReference::Unclocked,
             },
         );
@@ -7574,6 +7903,7 @@ mod tests {
             arrival_max: arrival,
             transition_rise: 20.0,
             transition_fall: 20.0,
+            driving_cell: Default::default(),
             reference: InputReference::clock("clk"),
         };
         TimingConstraints {
@@ -7613,6 +7943,7 @@ mod tests {
                     InputConstraint {
                         transition_rise: 10.0,
                         transition_fall: 10.0,
+                        driving_cell: Default::default(),
                         ..edge(10.0)
                     },
                 ),
@@ -11949,6 +12280,7 @@ mod tests {
                     arrival_max: 0.0,
                     transition_rise: 20.0,
                     transition_fall: 20.0,
+                    driving_cell: Default::default(),
                     reference: InputReference::Unclocked,
                 },
             )]
@@ -12347,6 +12679,7 @@ mod tests {
             arrival_max: arrival,
             transition_rise: 10.0,
             transition_fall: 10.0,
+            driving_cell: Default::default(),
             reference,
         };
         TimingConstraints {
@@ -13007,6 +13340,7 @@ mod tests {
             arrival_max: arrival,
             transition_rise: 20.0,
             transition_fall: 20.0,
+            driving_cell: Default::default(),
             reference,
         };
         let both_edges = RiseFall {
@@ -13043,6 +13377,7 @@ mod tests {
                     InputConstraint {
                         transition_rise: 10.0,
                         transition_fall: 10.0,
+                        driving_cell: Default::default(),
                         ..port(10.0, InputReference::clock(input))
                     },
                 )])

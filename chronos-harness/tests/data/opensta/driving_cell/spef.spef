@@ -1,0 +1,35 @@
+*SPEF "IEEE 1481-1999"
+*DESIGN "driving_cell"
+*DATE "synthetic"
+*VENDOR "chronos"
+*PROGRAM "written by hand"
+*VERSION "1"
+*DESIGN_FLOW "PIN_CAP NONE"
+*DIVIDER /
+*DELIMITER :
+*BUS_DELIMITER [ ]
+*T_UNIT 1 PS
+*C_UNIT 1 FF
+*R_UNIT 1 OHM
+*L_UNIT 1 HENRY
+
+// The parasitics of the net a, from the port to u1/A: a wire capacitance of
+// 3 fF at the pin behind a resistance of 0.01 ohm. With BUF/A's 2.0 fF of pin
+// capacitance from the library, the driving cell of a sees 5.0 fF. The
+// resistance keeps the wire's Elmore delay, 0.01 ohm * 5.0 fF = 0.00005 ps,
+// below the 1e-4 ps of the comparison: under its default delay calculator
+// OpenSTA charges that delay to the port and none to the load, where
+// chronos::sta charges it to the load.
+//
+// Written by hand for this repository; no extraction tool produced it and
+// every value is arbitrary. MIT licensed, like the rest of the repository.
+
+*D_NET a 3
+*CONN
+*P a I
+*I u1:A I
+*CAP
+1 u1:A 3
+*RES
+1 a u1:A 0.01
+*END

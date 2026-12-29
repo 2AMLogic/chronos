@@ -140,13 +140,18 @@ impl std::error::Error for SdcConversionError {}
 /// Uses the SDC reader's netlist to resolve bit names and its normalized ps
 /// and fF values directly. A clock source needs a transition for both
 /// edges and starts at zero when neither input delay is set. A data input
-/// with only transitions can start at zero for a matching path delay bound.
-/// With neither transitions nor delays, a bounded input starts with zero slew.
+/// with only transitions, or only a driving cell, can start at zero for a
+/// matching path delay bound. With neither transitions nor delays, a bounded
+/// input starts with zero slew. What `set_driving_cell` states is carried
+/// over as it is: the analysis reads the cell's tables at the load of the
+/// port's net bit, which the conversion cannot know.
 ///
 /// # Errors
 ///
 /// Returns a [`SdcConversionError`] for partial bounds, unequal min/max
-/// slew on one edge and pin loads outside a timed output. Timing exceptions
+/// slew on one edge and pin loads outside a timed output. A driving cell on
+/// one analysis alone is no error: the other analysis keeps the transition
+/// of `set_input_transition`. Timing exceptions
 /// are carried over in command order for the analysis to apply, and so is
 /// what `set_timing_derate` states, as the factors themselves.
 /// I/O delays count from the rising edge of their clock, wherever the
@@ -387,7 +392,11 @@ fn input(
 ) -> Result<Option<InputConstraint>, SdcConversionError> {
     let delays = &port.input_delay;
     let no_delay = delays.min.is_none() && delays.max.is_none();
-    if !clock_source && no_delay && port.input_transition == Default::default() {
+    if !clock_source
+        && no_delay
+        && port.input_transition == Default::default()
+        && !port.driving_cell.is_set()
+    {
         return Ok(None);
     }
     let (arrival_min, arrival_max, reference) = if no_delay && clock_source {
@@ -410,21 +419,66 @@ fn input(
             },
         )
     };
-    let slew = |values: &MinMax<f64>, quantity| {
-        let (min, max) = bounds(values, name, quantity)?;
-        if min != max {
-            return Err(SdcConversionError::DifferentTransitions {
+    // The transition of one edge for the analyses no driving cell drives.
+    // Under an analysis one drives, the analysis reads the cell's own
+    // transition, so a bound `set_input_transition` states there is not
+    // needed, and not missed; a bound it does not state there is not missed
+    // either.
+    let slew = |values: &MinMax<f64>, edge: sdc::Edge, quantity| {
+        let driven = |analysis| {
+            port.driving_cell
+                .get(
+                    edge,
+                    match analysis {
+                        Analysis::Min => sdc::Bound::Min,
+                        Analysis::Max => sdc::Bound::Max,
+                    },
+                )
+                .is_some()
+        };
+        let used = |analysis: Analysis, value: Option<f64>| match (value, driven(analysis)) {
+            (Some(value), _) => Ok(Some(value)),
+            (None, true) => Ok(None),
+            (None, false) => Err(SdcConversionError::MissingBound {
                 port: name.to_owned(),
                 quantity,
-            });
+                bound: analysis,
+            }),
+        };
+        let (min, max) = (
+            used(Analysis::Min, values.min)?,
+            used(Analysis::Max, values.max)?,
+        );
+        match (min, max) {
+            // The bounds agree, or the analysis reads one alone: the other
+            // is not read where a driving cell drives its analysis.
+            (Some(min), Some(max))
+                if min != max && !driven(Analysis::Min) && !driven(Analysis::Max) =>
+            {
+                Err(SdcConversionError::DifferentTransitions {
+                    port: name.to_owned(),
+                    quantity,
+                })
+            }
+            (Some(min), Some(max)) => Ok(if driven(Analysis::Min) { max } else { min }),
+            (Some(value), _) | (None, Some(value)) => Ok(value),
+            (None, None) => Ok(0.0),
         }
-        Ok(*min)
     };
     Ok(Some(InputConstraint {
         arrival_min,
         arrival_max,
-        transition_rise: slew(&port.input_transition.rise, "set_input_transition -rise")?,
-        transition_fall: slew(&port.input_transition.fall, "set_input_transition -fall")?,
+        transition_rise: slew(
+            &port.input_transition.rise,
+            sdc::Edge::Rise,
+            "set_input_transition -rise",
+        )?,
+        transition_fall: slew(
+            &port.input_transition.fall,
+            sdc::Edge::Fall,
+            "set_input_transition -fall",
+        )?,
+        driving_cell: port.driving_cell.clone(),
         reference,
     }))
 }

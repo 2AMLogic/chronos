@@ -1,13 +1,13 @@
 //! SDC conversion through the public reader and analysis APIs.
 
-use chronos::liberty::{parse as parse_library, Library};
+use chronos::liberty::{parse as parse_library, Library, Table};
 use chronos::netlist::{link, parse as parse_design};
 use chronos::pnr_guidance::{guidance, GuidanceOptions};
 use chronos::sdc;
 use chronos::sta::{
-    analyze, analyze_detailed, analyze_with_options, Adjustment, Analysis, AnalysisOptions,
-    ClockPropagation, InputConstraint, InputReference, SdcConversionError as Error, StaError,
-    TimingConstraints, TimingResult, Transition,
+    analyze, analyze_detailed, analyze_linked_corners, analyze_with_options, Adjustment, Analysis,
+    AnalysisOptions, ClockPropagation, Corner, InputConstraint, InputReference,
+    SdcConversionError as Error, StaError, TimingConstraints, TimingResult, Transition,
 };
 
 const DESIGN: &str = "module top(input a, input clk, output b);
@@ -45,6 +45,7 @@ fn clock_sources_start_at_zero_and_unconstrained_ports_stay_absent() {
             arrival_max: 0.0,
             transition_rise: 2.0,
             transition_fall: 3.0,
+            driving_cell: Default::default(),
             reference: InputReference::Unclocked
         }
     );
@@ -2737,4 +2738,218 @@ fn a_disabled_output_pin_still_supplies_physical_slew_beside_an_ideal_clock() {
             }
         }
     }
+}
+
+#[track_caller]
+fn near(actual: f64, expected: f64, what: &str) {
+    assert!(
+        (actual - expected).abs() < 1e-9,
+        "{what}: expected {expected}, got {actual}"
+    );
+}
+
+#[test]
+fn a_driving_cell_takes_the_place_of_the_transition_whatever_the_order() {
+    let driver = "set_driving_cell -lib_cell BUF -pin Z [get_ports a]";
+    let input = |commands: &str| convert(commands).unwrap().inputs["a"].clone();
+    let base = input(&format!(
+        "set_input_delay 0 -clock v [get_ports a]\n{driver}"
+    ));
+    assert!(base.driving_cell.is_set());
+    assert_eq!((base.transition_rise, base.transition_fall), (0.0, 0.0));
+    // The transition stated before or after is kept and not read: bounds
+    // that differ are no error where the cell drives both analyses.
+    for stated in [
+        format!("{driver}\nset_input_transition -rise -max 3 [get_ports a]"),
+        format!("set_input_transition -rise -max 3 [get_ports a]\n{driver}"),
+        format!("{driver}\nset_input_transition 7 [get_ports a]"),
+    ] {
+        let found = input(&format!(
+            "set_input_delay 0 -clock v [get_ports a]\n{stated}"
+        ));
+        assert_eq!(found.driving_cell, base.driving_cell, "{stated}");
+    }
+    assert_eq!(input(&format!("set_input_delay 0 -clock v [get_ports a]\n{driver}\nset_input_transition 7 [get_ports a]")).transition_rise, 7.0);
+    // The cell drives the early analysis alone: the late one reads the late
+    // transition, and the bounds that differ are no error.
+    let found = input(
+        "set_input_delay 0 -clock v [get_ports a]
+        set_driving_cell -lib_cell BUF -pin Z -min [get_ports a]
+        set_input_transition -rise 2 [get_ports a]
+        set_input_transition -rise -max 3 [get_ports a]
+        set_input_transition -fall 0 [get_ports a]",
+    );
+    assert_eq!(found.transition_rise, 3.0);
+    let found = input(
+        "set_input_delay 0 -clock v [get_ports a]
+        set_driving_cell -lib_cell BUF -pin Z -max [get_ports a]
+        set_input_transition -rise 2 [get_ports a]
+        set_input_transition -rise -max 3 [get_ports a]
+        set_input_transition -fall 0 [get_ports a]",
+    );
+    assert_eq!(found.transition_rise, 2.0);
+    // The early bound alone is stated where the cell drives the late one.
+    let found = input(
+        "set_input_delay 0 -clock v [get_ports a]
+        set_driving_cell -lib_cell BUF -pin Z -max [get_ports a]
+        set_input_transition -min 4 [get_ports a]",
+    );
+    assert_eq!((found.transition_rise, found.transition_fall), (4.0, 4.0));
+    // The cell drives one edge alone: the other needs its transition.
+    convert(&format!(
+        "set_input_delay 0 -clock v [get_ports a]\n{driver}\nset_driving_cell -lib_cell INV -pin ZN -rise [get_ports a]"
+    ))
+    .unwrap();
+    assert_eq!(
+        convert(
+            "set_input_delay 0 -clock v [get_ports a]\nset_driving_cell -lib_cell BUF -pin Z -rise [get_ports a]",
+        ),
+        Err(Error::MissingBound {
+            port: "a".into(),
+            quantity: "set_input_transition -fall",
+            bound: Analysis::Min,
+        })
+    );
+    // A clock source port keeps its driving cell beside its waveform.
+    let c = convert(
+        "create_clock -name real -period 100 [get_ports clk]
+        set_propagated_clock [get_clocks real]
+        set_driving_cell -lib_cell INV -pin ZN [get_ports clk]",
+    )
+    .unwrap();
+    assert!(c.inputs["clk"].driving_cell.is_set());
+    assert_eq!(c.inputs["clk"].reference, InputReference::Unclocked);
+}
+
+#[test]
+fn the_analysis_reads_the_driving_cell_at_the_load_of_the_port() {
+    let library = stdcells();
+    let design = parse_design(DESIGN).unwrap();
+    let netlist = link(&design.modules[0], &library).unwrap();
+    let source = "
+        create_clock -name vclk -period 200
+        set_input_delay 10 -clock vclk [get_ports a]
+        set_output_delay 5 -clock vclk [get_ports b]
+        set_load -pin_load 3 [get_ports b]
+        set_driving_cell -lib_cell BUF -pin Z [get_ports a]
+    ";
+    let parsed = sdc::parse(source, &netlist, &library).unwrap();
+    let constraints = TimingConstraints::try_from(&parsed).unwrap();
+    let result = analyze(&netlist, &constraints).unwrap();
+    let [min, max] = result.paths.as_slice() else {
+        panic!("the early and the late path");
+    };
+    for path in [min, max] {
+        assert_eq!(
+            path.points
+                .iter()
+                .map(|point| point.pin.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "u1/A", "u1/ZN", "u2/A", "u2/ZN", "b"]
+        );
+        // a: BUF at the 2.0 fF of INV/A gives 0.6 * 2.0 ps of delay and a
+        // transition of 10 + 0.5 * 2.0 ps, both edges.
+        let (port, first, last) = (&path.points[0], &path.points[2], &path.points[5]);
+        near(port.delay, 1.2, "the delay of the driving cell");
+        near(port.arrival, 11.2, "the arrival at a");
+        near(port.slew, 11.0, "the transition at a");
+        near(first.slew, 13.2, "the transition at u1/ZN");
+        near(
+            last.slew,
+            10.0 + 0.2 * 13.2 + 0.5 * 3.0,
+            "the transition at b",
+        );
+    }
+    // The early path takes the falling edge at a, the late one the rising
+    // edge, each the worse of the two for the output delay under its
+    // analysis: u1 rises in 20 + 0.40 * 11.0 + 0.8 * 2.0 and u2 falls in
+    // 15 + 0.30 * 13.2 + 0.6 * 3.0; u1 falls in 15 + 0.30 * 11.0 + 0.6 * 2.0
+    // and u2 rises in 20 + 0.40 * 13.2 + 0.8 * 3.0.
+    near(min.points[2].arrival, 37.2, "the early arrival at u1/ZN");
+    near(max.points[2].arrival, 30.7, "the late arrival at u1/ZN");
+    near(min.arrival, 57.96, "the early arrival at b");
+    near(max.arrival, 58.38, "the late arrival at b");
+    near(max.slack, 200.0 - 5.0 - 58.38, "the late slack at b");
+    near(min.slack, 57.96 + 5.0, "the early slack at b");
+}
+
+#[test]
+fn each_corner_uses_its_own_library_for_the_driving_cell() {
+    let typical = stdcells();
+    let mut slow = typical.clone();
+    // The design instantiates only INV. Change just the external BUF.
+    let arc = &mut slow
+        .cells
+        .iter_mut()
+        .find(|cell| cell.name == "BUF")
+        .unwrap()
+        .pins
+        .iter_mut()
+        .find(|pin| pin.name == "Z")
+        .unwrap()
+        .timing[0];
+    arc.rise_transition = Some(Table::Scalar(25.0));
+    arc.fall_transition = Some(Table::Scalar(25.0));
+
+    let design = parse_design(DESIGN).unwrap();
+    let module = &design.modules[0];
+    let netlist = link(module, &typical).unwrap();
+    let source = "
+        create_clock -name vclk -period 200
+        set_input_delay 10 -clock vclk [get_ports a]
+        set_output_delay 5 -clock vclk [get_ports b]
+        set_driving_cell -lib_cell BUF [get_ports a]
+    ";
+    let parsed = sdc::parse(source, &netlist, &typical).unwrap();
+    let constraints = TimingConstraints::try_from(&parsed).unwrap();
+    // The first corner also uses a different library from the original link.
+    let corners = [Corner::new("slow", &slow), Corner::new("typical", &typical)];
+    let result = analyze_linked_corners(&netlist, &constraints, &corners).unwrap();
+    assert_eq!(result.corners.len(), corners.len());
+    for ((timed, corner), slew) in result.corners.iter().zip(&corners).zip([25.0, 11.0]) {
+        let linked = link(module, corner.library).unwrap();
+        let standalone =
+            analyze_with_options(&linked, &constraints, corner.spef, &corner.options).unwrap();
+        assert_eq!(timed.result, standalone, "{}", corner.name);
+        assert_eq!(timed.result.paths.len(), 2);
+        for path in &timed.result.paths {
+            let start = &path.points[0];
+            assert_eq!(start.pin, "a");
+            near(start.slew, slew, &corner.name);
+        }
+    }
+}
+
+#[test]
+fn a_driving_cell_built_in_rust_is_checked_against_the_library() {
+    let library = stdcells();
+    let design = parse_design(DESIGN).unwrap();
+    let netlist = link(&design.modules[0], &library).unwrap();
+    let source = "create_clock -name vclk -period 200\nset_input_delay 10 -clock vclk [get_ports a]\nset_input_transition 0 [get_ports a]\nset_output_delay 5 -clock vclk [get_ports b]";
+    let parsed = sdc::parse(source, &netlist, &library).unwrap();
+    let mut constraints = TimingConstraints::try_from(&parsed).unwrap();
+    let port = constraints.inputs.get_mut("a").unwrap();
+    port.transition_rise = 0.0;
+    port.transition_fall = 0.0;
+    port.driving_cell = sdc::DrivingCells::default();
+    port.driving_cell.set(
+        None,
+        None,
+        sdc::DrivingCell {
+            lib_cell: "NOPE".to_owned(),
+            pin: "Z".to_owned(),
+            from_pin: "A".to_owned(),
+            input_transition: sdc::RiseFall {
+                rise: 0.0,
+                fall: 0.0,
+            },
+        },
+    );
+    assert!(matches!(
+        analyze(&netlist, &constraints),
+        Err(StaError::DrivingCell {
+            port,
+            problem: sdc::SdcErrorKind::UnknownLibCell { name },
+        }) if port == "a" && name == "NOPE"
+    ));
 }

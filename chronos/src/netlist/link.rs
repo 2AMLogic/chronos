@@ -268,6 +268,10 @@ pub struct Netlist<'lib> {
     /// declaration order, then every other bit in the order a connection or
     /// an assignment first names it.
     pub nets: Vec<BitNet>,
+    /// The library the module was linked against, which its cells come from.
+    /// A cell of it that no instance names can still matter: the driving
+    /// cell of an input port ([`chronos::sdc`](crate::sdc)).
+    pub library: &'lib Library,
     /// The wires: each the net bits the assignments join, by rising index.
     wires: Vec<Vec<NetId>>,
     /// The index in `wires` of the wire of each net bit.
@@ -277,13 +281,17 @@ pub struct Netlist<'lib> {
 }
 
 impl<'lib> Netlist<'lib> {
-    /// The same nets with `instances` in place of these, which must be the
-    /// same instances and connections bound to other cells.
-    pub(crate) fn with_instances<'a>(&self, instances: Vec<CellInstance<'a>>) -> Netlist<'a> {
+    /// The same nets with the same instances and connections bound to `library`.
+    pub(crate) fn with_instances<'a>(
+        &self,
+        instances: Vec<CellInstance<'a>>,
+        library: &'a Library,
+    ) -> Netlist<'a> {
         Netlist {
             module: self.module.clone(),
             instances,
             nets: self.nets.clone(),
+            library,
             wires: self.wires.clone(),
             wire_of: self.wire_of.clone(),
             hierarchy: self.hierarchy.clone(),
@@ -1648,6 +1656,7 @@ impl<'a, 'lib> Linker<'a, 'lib> {
             module: self.scope.module.name.to_owned(),
             instances: self.instances,
             nets: self.nets,
+            library: self.library,
             wires,
             wire_of,
             // Only a module instance has made a scope beyond the top's.

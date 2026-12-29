@@ -27,6 +27,10 @@
 //! * `set_input_delay` and `set_output_delay`, with `-min` or `-max` and with
 //!   `-clock`, and `set_input_transition`, with `-min`, `-max`, `-rise` and
 //!   `-fall`;
+//! * `set_driving_cell`, with `-lib_cell`, `-pin`, `-from_pin`,
+//!   `-input_transition_rise`, `-input_transition_fall`, `-rise`, `-fall`,
+//!   `-min` and `-max`, on input ports, as
+//!   [below](#driving-cells);
 //! * `set_max_transition`, `set_max_capacitance` and `set_max_fanout` with
 //!   a nonnegative value and a port query or `[current_design]`. Fanout on
 //!   a port requires an input. Clock-scoped and edge-specific limits are
@@ -43,9 +47,11 @@
 //!   described below.
 //!
 //! Each command takes the objects it applies to from a query in brackets:
-//! `[get_ports ...]`, `[get_nets ...]`, `[get_clocks ...]`, `[all_inputs]` or
-//! `[all_outputs]`; a path of an exception is named by `[get_cells ...]` and
-//! `[get_pins ...]` as well. Comments, words in braces or quotes, `;` and a
+//! `[get_ports ...]`, `[get_nets ...]`, `[get_clocks ...]`, `[all_inputs]`,
+//! `[all_outputs]` or `[all_clocks]`; a path of an exception is named by
+//! `[get_cells ...]` and `[get_pins ...]` as well. `[all_clocks]` names
+//! every clock defined so far, in the order of their definition, and takes
+//! no argument. Comments, words in braces or quotes, `;` and a
 //! backslash at the end of a line follow the rules of Tcl. The rest of the
 //! language — variables, nested commands, patterns, expressions — is outside
 //! this reader: where a file would need it, the file is an error, never a
@@ -156,6 +162,31 @@
 //! [module documentation of `chronos::sta`](crate::sta) says how the analysis
 //! applies the factors.
 //!
+//! # Driving cells
+//!
+//! `set_driving_cell` states that a Liberty cell outside the block drives
+//! an input port ([`DrivingCell`]): `-lib_cell` names the cell and `-pin`
+//! its output pin, which the one output pin of the cell replaces where the
+//! command names none; `-from_pin` names the input pin whose arc to the
+//! output drives the port, and where it names none the first input pin of
+//! the cell, in the order the library states its pins, that has a delay arc
+//! to the output pin; `-input_transition_rise` and `-input_transition_fall`
+//! state the transition at that input pin, zero where neither is stated.
+//! `-rise` and `-fall` choose the edge of the port and `-min` and `-max`
+//! the analysis, each flag at most once and `-rise -fall` or `-min -max`
+//! being both, as for `set_input_transition`. A command sets the driving
+//! cell of each edge and analysis it names ([`DrivingCells`]) and a later
+//! one replaces what an earlier one set there, leaving the rest. Where an
+//! edge has a driving cell under an analysis it takes the place of
+//! `set_input_transition` there, whatever the order of the commands; the
+//! analysis reads its tables, as the
+//! [module documentation of `chronos::sta`](crate::sta#driving-cells) says.
+//! The command applies to input ports: a query for anything else, an output
+//! port among them, is an error naming the object. The cell, its pins and
+//! the arc have to be in the library the netlist was linked against, which
+//! no instance has to name; `-library`, `-multiply_by`, `-dont_scale` and
+//! `-no_design_rule` are not read: each is an error at the flag.
+//!
 //! `set_disable_timing` takes one query, and its forms select:
 //!
 //! * `[get_cells u1]`: every delay arc of the instance, the clock-to-output,
@@ -226,11 +257,12 @@ use crate::netlist::Netlist;
 
 pub use crate::graph::DisabledTiming;
 pub use crate::liberty::{Pos, Span};
+pub(crate) use model::driving_arc;
 pub use model::{
     Bound, Checks, Clock, ClockGroups, ClockLatency, ClockRatio, Constraints, Delay, DelayDerate,
-    DriveLimits, Edge, Exception, FalsePath, GeneratedClock, Latency, Limit, LoadKind, Loads,
-    MinMax, MulticyclePath, Path, PathDelayBound, PathDerate, PathObjects, PortConstraints,
-    Reference, RiseFall, Selector, TimingDerate,
+    DriveLimits, DrivingCell, DrivingCells, Edge, Exception, FalsePath, GeneratedClock, Latency,
+    Limit, LoadKind, Loads, MinMax, MulticyclePath, Path, PathDelayBound, PathDerate, PathObjects,
+    PortConstraints, Reference, RiseFall, Selector, TimingDerate,
 };
 
 /// Parses an SDC file into the constraints it puts on `netlist`, with the
@@ -250,7 +282,10 @@ pub use model::{
 /// number, a port without the direction its constraint needs, a
 /// port that is not the source of a clock where `set_clock_latency` or
 /// `set_clock_uncertainty` needs one, an edge-specific uncertainty between two
-/// clocks, or a clock in two groups of one `set_clock_groups`.
+/// clocks, a clock in two groups of one `set_clock_groups`, a
+/// `set_driving_cell` that names no `-lib_cell`, a cell, a pin or an arc the
+/// library does not have, `-pin` for a cell with other than one output pin,
+/// or a `set_driving_cell` on an output port or an internal pin.
 /// The input is never panicked on.
 ///
 /// # Examples
@@ -401,6 +436,34 @@ pub enum SdcErrorKind {
         /// The name, as written.
         name: String,
     },
+    /// A `-lib_cell` that matches no cell of the library.
+    UnknownLibCell {
+        /// The name, as written.
+        name: String,
+    },
+    /// A `-pin` or `-from_pin` that matches no pin of the cell it names.
+    UnknownLibPin {
+        /// The cell, as written.
+        cell: String,
+        /// The pin, as written.
+        pin: String,
+    },
+    /// A `set_driving_cell` that names no `-pin`, on a cell that has other
+    /// than one output pin.
+    DrivingPinNeeded {
+        /// The cell, as written.
+        cell: String,
+    },
+    /// A `set_driving_cell` whose cell has no delay arc from its input pin to
+    /// its output pin; from any input pin where `-from_pin` named none.
+    NoDrivingArc {
+        /// The cell, as written.
+        cell: Box<str>,
+        /// The output pin, as written or as the cell's one output pin.
+        pin: Box<str>,
+        /// The input pin `-from_pin` named, if it named one.
+        from_pin: Option<Box<str>>,
+    },
     /// A timing exception has no start, through or end selector.
     MissingPathSelector,
     /// A `set_disable_timing` whose two pins the cell joins by no delay arc
@@ -540,6 +603,25 @@ impl fmt::Display for SdcErrorKind {
             Self::AmbiguousPin { name } => {
                 write!(f, "pin name {name:?} matches multiple connections")
             }
+            Self::UnknownLibCell { name } => write!(f, "no liberty cell {name:?} in the library"),
+            Self::UnknownLibPin { cell, pin } => {
+                write!(f, "liberty cell {cell:?} has no pin {pin:?}")
+            }
+            Self::DrivingPinNeeded { cell } => write!(
+                f,
+                "liberty cell {cell:?} has other than one output pin, so needs -pin"
+            ),
+            Self::NoDrivingArc {
+                cell,
+                pin,
+                from_pin,
+            } => match from_pin {
+                Some(from_pin) => write!(
+                    f,
+                    "liberty cell {cell:?} has no timing arc from {from_pin:?} to {pin:?}"
+                ),
+                None => write!(f, "liberty cell {cell:?} has no timing arc to pin {pin:?}"),
+            },
             Self::NoTimingArc { instance, from, to } => write!(
                 f,
                 "cell {instance:?} has no timing arc from pin {from:?} to pin {to:?}"
