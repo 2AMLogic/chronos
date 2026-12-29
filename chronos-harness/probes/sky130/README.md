@@ -72,41 +72,51 @@ with OpenSTA.
 
 ## Run time at several corners
 
-The wall time of `chronos report` at several corners (#278), measured on
-2026-12-29 with the release build (rustc 1.101.0) of the change of #278 on top
-of `f51958c`. Only the `tt_025C_1v80` library is pinned, so **that one file
-served as every corner**, with no SPEF.
+On 2026-12-29, `chronos report` at revision `ebb886c` timed the 1,102-cell
+SKY130 block with a Rust 1.101.0 release build. Every named corner used
+the same pinned `tt_025C_1v80` Liberty file, the block's SDC, and no SPEF.
+The host ran Linux 7.0.0-1021-aws on an Intel Xeon Platinum 8488C with
+16 logical CPUs available and no cgroup CPU quota (`cpu.max` was
+`max 100000`). The one-minute load average ranged from 34.0 to 34.9.
 
-Host: Linux 7.0.0-1021-aws x86_64, Intel Xeon Platinum 8488C, 16 CPUs visible,
-load average 24 to 34. The measuring process was in a cgroup limited to **one
-CPU** (`cpu.max` of `100000 100000`), so its threads could not run in parallel:
-these figures show what threads cost there and say nothing about what they gain
-where more CPUs are free.
+| Corners | `--threads` | Median wall time | Median peak RSS |
+|---|---:|---:|---:|
+| 1 | 1 | 0.244 s | 98 MiB |
+| 3 | 1 | 0.680 s | 131 MiB |
+| 3 | 3 | 0.373 s | 252 MiB |
+| 8 | 1 | 1.887 s | 190 MiB |
+| 8 | 8 | 0.808 s | 622 MiB |
 
-| Corners | `--threads` | Median wall time |
-|---|---|---|
-| 1 | 1 | 0.26 s |
-| 3 | 1 | 0.70 s |
-| 3 | 3 | 0.81 s |
-| 8 | 1 | 1.89 s |
-| 8 | 8 | 2.14 s |
+Five rounds ran the commands in table order. Wall time includes reading the
+files, linking the Verilog against each library, analyzing the corners, and
+writing the merged JSON. Peak RSS is the maximum resident set size Linux
+reported for each process through `wait4`. All runs with the same corner
+count produced byte-identical files.
 
-The one-corner row is the median of six runs, the others of three. In five
-further runs at three corners the peak resident memory was about 125 MB with
-one thread and 244 to 272 MB with three.
+To repeat the runs in Bash after `scripts/sky130-probe.sh` fetches the pinned
+library, run the following from the repository root.
 
-After a run of `scripts/sky130-probe.sh`, which fetches the library, from the
-repository root:
-
-```sh
-cargo build --release -p chronos --bin chronos
-L=target/pdk/sky130_fd_sc_hd__tt_025C_1v80.lib
-P=chronos-harness/probes/sky130
-# three corners; add or remove --corner arguments for the other rows
-/usr/bin/time -f '%es %MKB' target/release/chronos report \
-  --corner a=$L --corner b=$L --corner c=$L \
-  --verilog $P/sky130_block_netlist.v --sdc $P/sky130_block.sdc \
-  --threads 3 --out target/corners.json
+```bash
+CARGO_TARGET_DIR="$PWD/target" cargo build --release -p chronos --bin chronos
+lib=target/pdk/sky130_fd_sc_hd__tt_025C_1v80.lib
+probe=chronos-harness/probes/sky130
+TIMEFORMAT='%3R seconds'
+measure() {
+  local threads=$1 name
+  shift
+  local corners=()
+  for name in "$@"; do corners+=(--corner "$name=$lib"); done
+  time target/release/chronos report "${corners[@]}" \
+    --verilog "$probe/sky130_block_netlist.v" --sdc "$probe/sky130_block.sdc" \
+    --threads "$threads" --out target/corners.json
+}
+for round in {1..5}; do
+  measure 1 a
+  measure 1 a b c
+  measure 3 a b c
+  measure 1 a b c d e f g h
+  measure 8 a b c d e f g h
+done
 ```
 
 ## Inputs
