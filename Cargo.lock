@@ -14,10 +14,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "chronos-cli"
+version = "0.0.0"
+dependencies = [
+ "chronos",
+ "chronos-harness",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "chronos-harness"
 version = "0.0.0"
 dependencies = [
  "chronos",
+ "chronos-cli",
  "serde",
  "serde_json",
 ]

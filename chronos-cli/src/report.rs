@@ -3,7 +3,7 @@
 //! One [`TimingReport`] is what the engine emits for a design, what the
 //! golden expectation next to each fixture holds, and what the OpenSTA
 //! adapter parses out of the oracle's text report, so that any two of them
-//! can be compared with [`crate::compare`].
+//! can be compared with `chronos_harness::compare`.
 //!
 //! Field order is deterministic: every struct serializes its fields in
 //! declaration order and every list is a `Vec`, never a map, so the same
@@ -14,7 +14,9 @@ use chronos::sta;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-pub(crate) const DEFAULT_TIME_DIGITS: u32 = 4;
+/// Decimal places of the times in a report of the oracle, and of a report
+/// that does not state its own.
+pub const DEFAULT_TIME_DIGITS: u32 = 4;
 
 fn default_time_digits() -> u32 {
     DEFAULT_TIME_DIGITS
@@ -421,6 +423,48 @@ impl TimingReport {
         report
     }
 
+    /// Rounds every time and capacitance of the analysis to the four decimals
+    /// a report of the oracle carries, in place. The clock definitions are
+    /// left as the constraints state them.
+    pub fn round(&mut self) {
+        self.worst_negative_slack_ps = rounded(self.worst_negative_slack_ps);
+        self.total_negative_slack_ps = rounded(self.total_negative_slack_ps);
+        for endpoint in &mut self.endpoints {
+            endpoint.slack_ps = rounded(endpoint.slack_ps);
+            endpoint.arrival_ps = rounded(endpoint.arrival_ps);
+            endpoint.required_ps = rounded(endpoint.required_ps);
+        }
+        for path in &mut self.paths {
+            path.slack_ps = rounded(path.slack_ps);
+            path.arrival_ps = rounded(path.arrival_ps);
+            path.required_ps = rounded(path.required_ps);
+            for reference in path
+                .launch_reference
+                .iter_mut()
+                .chain(&mut path.capture_reference)
+            {
+                reference.edge_ps = rounded(reference.edge_ps);
+                reference.latency_ps = rounded(reference.latency_ps);
+                reference.input_delay_ps = rounded(reference.input_delay_ps);
+            }
+            for point in path.points.iter_mut().chain(&mut path.capture_points) {
+                point.arrival_ps = rounded(point.arrival_ps);
+                point.delay_ps = rounded(point.delay_ps);
+                point.clock_latency_ps = point.clock_latency_ps.map(rounded);
+                point.slew_ps = point.slew_ps.map(rounded);
+                point.cap_ff = point.cap_ff.map(rounded);
+            }
+            for adjustment in &mut path.adjustments {
+                adjustment.delay_ps = rounded(adjustment.delay_ps);
+            }
+        }
+        for row in self.clock_limits.iter_mut().flat_map(|l| &mut l.checks) {
+            row.required_ps = rounded(row.required_ps);
+            row.actual_ps = rounded(row.actual_ps);
+            row.slack_ps = rounded(row.slack_ps);
+        }
+    }
+
     /// Checks that the report agrees with itself: one path per endpoint, the
     /// slack totals recomputed from the endpoints, and every path slack equal
     /// to what its arrival and required times imply.
@@ -497,6 +541,11 @@ impl TimingReport {
     pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(text)
     }
+}
+
+/// `value` to the nearest 0.0001.
+fn rounded(value: f64) -> f64 {
+    (value * 1e4).round() / 1e4
 }
 
 fn close(a: f64, b: f64) -> bool {

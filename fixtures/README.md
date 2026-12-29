@@ -380,7 +380,7 @@ split factors on extracted wires or non-unit factors on a sequential block.
 
 ```sh
 cargo test -p chronos-harness --test macro_model -- --nocapture
-cargo run -q -p chronos --bin chronos -- macro-model --liberty fixtures/chronos_test_stdcells.lib \
+cargo run -q -p chronos-cli -- macro-model --liberty fixtures/chronos_test_stdcells.lib \
   --verilog fixtures/rc_pipeline/rc_pipeline.v --sdc fixtures/rc_pipeline/rc_pipeline.sdc \
   --spef fixtures/rc_pipeline/rc_pipeline.spef --slews 10,20,30,40 --loads 1,2,3,4,5,10 --out build
 ```

@@ -1,0 +1,22 @@
+[package]
+name = "chronos-cli"
+description = "The chronos command line, and the JSON timing report and timing guidance formats it writes."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[[bin]]
+name = "chronos"
+path = "src/main.rs"
+
+[dependencies]
+chronos = { path = "../chronos" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# The command-line tests run the harness examples as their reference.
+[dev-dependencies]
+chronos-harness = { path = "../chronos-harness" }
