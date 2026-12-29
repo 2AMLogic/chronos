@@ -1,13 +1,13 @@
 //! SDC conversion through the public reader and analysis APIs.
 
-use chronos::liberty::{parse as parse_library, Library};
+use chronos::liberty::{parse as parse_library, Library, Table};
 use chronos::netlist::{link, parse as parse_design};
 use chronos::pnr_guidance::{guidance, GuidanceOptions};
 use chronos::sdc;
 use chronos::sta::{
-    analyze, analyze_detailed, analyze_with_options, Adjustment, Analysis, AnalysisOptions,
-    ClockPropagation, InputConstraint, InputReference, SdcConversionError as Error, StaError,
-    TimingConstraints, TimingResult, Transition,
+    analyze, analyze_detailed, analyze_linked_corners, analyze_with_options, Adjustment, Analysis,
+    AnalysisOptions, ClockPropagation, Corner, InputConstraint, InputReference,
+    SdcConversionError as Error, StaError, TimingConstraints, TimingResult, Transition,
 };
 
 const DESIGN: &str = "module top(input a, input clk, output b);
@@ -2871,6 +2871,53 @@ fn the_analysis_reads_the_driving_cell_at_the_load_of_the_port() {
     near(max.arrival, 58.38, "the late arrival at b");
     near(max.slack, 200.0 - 5.0 - 58.38, "the late slack at b");
     near(min.slack, 57.96 + 5.0, "the early slack at b");
+}
+
+#[test]
+fn each_corner_uses_its_own_library_for_the_driving_cell() {
+    let typical = stdcells();
+    let mut slow = typical.clone();
+    // The design instantiates only INV. Change just the external BUF.
+    let arc = &mut slow
+        .cells
+        .iter_mut()
+        .find(|cell| cell.name == "BUF")
+        .unwrap()
+        .pins
+        .iter_mut()
+        .find(|pin| pin.name == "Z")
+        .unwrap()
+        .timing[0];
+    arc.rise_transition = Some(Table::Scalar(25.0));
+    arc.fall_transition = Some(Table::Scalar(25.0));
+
+    let design = parse_design(DESIGN).unwrap();
+    let module = &design.modules[0];
+    let netlist = link(module, &typical).unwrap();
+    let source = "
+        create_clock -name vclk -period 200
+        set_input_delay 10 -clock vclk [get_ports a]
+        set_output_delay 5 -clock vclk [get_ports b]
+        set_driving_cell -lib_cell BUF [get_ports a]
+    ";
+    let parsed = sdc::parse(source, &netlist, &typical).unwrap();
+    let constraints = TimingConstraints::try_from(&parsed).unwrap();
+    // The first corner also uses a different library from the original link.
+    let corners = [Corner::new("slow", &slow), Corner::new("typical", &typical)];
+    let result = analyze_linked_corners(&netlist, &constraints, &corners).unwrap();
+    assert_eq!(result.corners.len(), corners.len());
+    for ((timed, corner), slew) in result.corners.iter().zip(&corners).zip([25.0, 11.0]) {
+        let linked = link(module, corner.library).unwrap();
+        let standalone =
+            analyze_with_options(&linked, &constraints, corner.spef, &corner.options).unwrap();
+        assert_eq!(timed.result, standalone, "{}", corner.name);
+        assert_eq!(timed.result.paths.len(), 2);
+        for path in &timed.result.paths {
+            let start = &path.points[0];
+            assert_eq!(start.pin, "a");
+            near(start.slew, slew, &corner.name);
+        }
+    }
 }
 
 #[test]

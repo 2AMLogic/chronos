@@ -482,6 +482,45 @@ fn edge_energy(pin: &str, levels: &BTreeMap<&str, bool>, state: bool) -> f64 {
 
 const TOGGLE_REST_PS: f64 = 250.0;
 
+const ASSERTION_REST_PS: f64 = 750.0;
+
+/// The internal energy of an assertion that switches the outputs in the
+/// stand-in, in fJ, by its ramp and the load on each output.
+fn assertion_energy(ramp_ps: f64, load_ff: f64) -> f64 {
+    20.0 + ramp_ps / 8.0 + load_ff / 4.0
+}
+
+/// The supply charge of an energy deck, in fC: the event's own energy, the
+/// load of each output that rises and the leakage of the asserted rest.
+fn assertion_supply(flop: &Flop, cell: &Cell, a: &Assertion, volts: f64) -> f64 {
+    let pin = flop.find(a.pin);
+    let rising = cell
+        .pins
+        .iter()
+        .filter_map(|p| p.function.as_ref())
+        .filter(|f| f.eval(&|name: &str| Some((name == "IQ") == pin.state_high)))
+        .count();
+    let after = Rest {
+        clock: "CK",
+        clock_edge: a.clock_edge,
+        data: "D",
+        clock_high: !flop.rising,
+        data_high: !pin.state_high,
+        state_high: pin.state_high,
+        clock_ramp_ps: a.clock_ramp_ps,
+        data_ramp_ps: a.clock_ramp_ps,
+        resets: flop
+            .pins
+            .iter()
+            .map(|p| (p.name, p.active_high == (p.name == a.pin)))
+            .collect(),
+    };
+    (assertion_energy(a.ramp_ps, a.load_ff)
+        + rising as f64 * a.load_ff * volts * volts
+        + 1000.0 * volts * current(flop, &after) * ASSERTION_REST_PS)
+        / volts
+}
+
 impl Simulator for Fake {
     fn toggle(
         &self,
@@ -887,6 +926,17 @@ impl Simulator for Fake {
                 // and the output goes to that state, as its inversion shows
                 // it.
                 let pin = flop.find(a.pin);
+                let supply_fc = if a.load_all_outputs {
+                    // An energy deck settles for at least 2 ns after the
+                    // ramp and starts 1 ns or more after the clock.
+                    let (start, end) = endpoints(a.assert_at_ps, a.active_high, a.ramp_ps);
+                    assert!(a.horizon_ps - end >= 2000.0 - 1e-9, "{a:?}");
+                    assert!(start - returned.1 >= 1000.0 - 1e-9, "{a:?}");
+                    [0.0, assertion_supply(flop, cell, a, corner.voltage)]
+                } else {
+                    [0.0; 2]
+                };
+                let rest_ps = [0.0, ASSERTION_REST_PS];
                 assert_eq!(a.active_high, pin.active_high, "{a:?}");
                 assert_eq!(a.data_high, !pin.state_high, "{a:?}");
                 assert_eq!(a.output_edge == Rise, pin.state_high != inverting, "{a:?}");
@@ -924,8 +974,8 @@ impl Simulator for Fake {
                         clock_charge_fc: 0.0,
                         data_charge_fc: 0.0,
                         reset_charge_fc: charge_fc,
-                        supply_fc: [0.0; 2],
-                        rest_ps: [0.0; 2],
+                        supply_fc,
+                        rest_ps,
                     },
                 })
             })
@@ -1264,7 +1314,8 @@ fn reset_tables_timing_types_and_run_report() {
     // The runs reported per table point add up to the captures the stand-in
     // saw, besides the settled captures of the clock-to-output grid, the
     // assertions of the reset pin's and, per grid point, the two holds and
-    // the two toggles of each output.
+    // the two toggles of each output. Each pin also asserts once per grid
+    // point for its energy.
     let grid = SWEEP.slews_ps.len() * SWEEP.loads_ff.len();
     let settled: usize = FLOPS.iter().map(|f| f.outputs).sum::<usize>() * grid * 2;
     let asserted: usize = FLOPS
@@ -1276,7 +1327,7 @@ fn reset_tables_timing_types_and_run_report() {
         .iter()
         .map(|f| f.both.map_or(0, |_| 2 * f.outputs))
         .sum();
-    let power = FLOPS.len() * 4 * grid;
+    let power = FLOPS.len() * 4 * grid + FLOPS.iter().map(|f| f.pins.len()).sum::<usize>() * grid;
     assert_eq!(
         report.searches.iter().map(|s| s.runs).sum::<usize>() + settled + asserted + both + power,
         fake.calls.get()
@@ -1799,6 +1850,64 @@ fn clock_power_groups_are_selected_only_with_the_resets_released() {
                 let expected = usize::from(released);
                 assert_eq!(selected, expected, "{} levels={levels} IQ={iq}", flop.cell);
             }
+        }
+    }
+}
+
+/// Each output an assertion switches has one group related to the pin, with
+/// the table of its edge alone and no condition: an equal share of the
+/// event's energy, which holds the load of no output.
+#[test]
+fn assertion_power_groups_share_the_event_energy_between_the_outputs() {
+    let text = characterize(LIB, &SWEEP, &Fake::new()).unwrap();
+    let lib = Library::from_ast(&parse(&text).unwrap()).unwrap();
+    for flop in &FLOPS {
+        let cell = lib.cell(flop.cell).unwrap();
+        let outputs: Vec<_> = cell.pins.iter().filter(|p| p.function.is_some()).collect();
+        for reset in flop.pins {
+            let mut sum = 0.0;
+            for output in &outputs {
+                let groups: Vec<_> = output
+                    .internal_power
+                    .iter()
+                    .filter(|g| g.related_pin.as_deref() == Some(reset.name))
+                    .collect();
+                let [group] = groups.as_slice() else {
+                    panic!("{}/{} {}: {groups:?}", flop.cell, output.name, reset.name)
+                };
+                assert!(group.when.is_none(), "{group:?}");
+                let rises = output
+                    .function
+                    .as_ref()
+                    .unwrap()
+                    .eval(&|name: &str| Some((name == "IQ") == reset.state_high));
+                let (table, absent) = if rises {
+                    (&group.rise_power, &group.fall_power)
+                } else {
+                    (&group.fall_power, &group.rise_power)
+                };
+                assert!(absent.is_none(), "{group:?}");
+                let table = table.as_ref().unwrap();
+                for &slew in SWEEP.slews_ps {
+                    for &load in SWEEP.loads_ff {
+                        let edge = other(reset.release());
+                        let expected =
+                            assertion_energy(ramp(slew, edge), load) / outputs.len() as f64;
+                        let found = table.eval(slew, load);
+                        assert!(
+                            (found - expected).abs() < 1e-9,
+                            "{}/{} {}: {found} vs {expected} fJ",
+                            flop.cell,
+                            output.name,
+                            reset.name
+                        );
+                    }
+                }
+                sum += table.eval(SWEEP.slews_ps[0], SWEEP.loads_ff[0]);
+            }
+            let edge = other(reset.release());
+            let event = assertion_energy(ramp(SWEEP.slews_ps[0], edge), SWEEP.loads_ff[0]);
+            assert!((sum - event).abs() < 1e-9, "{}: {sum} {event}", flop.cell);
         }
     }
 }

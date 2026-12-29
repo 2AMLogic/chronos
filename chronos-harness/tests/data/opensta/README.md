@@ -144,6 +144,55 @@ source or repository. `tests/opensta.rs` and `tests/spef_sta.rs` parse these
 files to check the adapter and the analysis without needing the program
 installed.
 
+## Corners
+
+`corners/async_reset.<corner>.txt` is the run of `async_reset` at each of the
+three corners of the fixture corpus
+([`fixtures/README.md` §Corners](../../../../fixtures/README.md#corners)),
+with its matching corner library, the same Verilog and SDC and the clear arc
+searched, captured with the `sta` executable of OpenSTA 3.1.0 as the OpenROAD
+build ships it (the executable the `async_reset` reports above name):
+
+```sh
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- \
+  --top async_reset --lib fixtures/chronos_test_stdcells.lib \
+  --verilog fixtures/async_reset/async_reset.v --sdc fixtures/async_reset/async_reset.sdc \
+  --preset-clear-arcs --raw
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- \
+  --top async_reset --lib fixtures/corners/chronos_test_stdcells.slow.lib \
+  --verilog fixtures/async_reset/async_reset.v --sdc fixtures/async_reset/async_reset.sdc \
+  --preset-clear-arcs --raw
+OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- \
+  --top async_reset --lib fixtures/corners/chronos_test_stdcells.fast.lib \
+  --verilog fixtures/async_reset/async_reset.v --sdc fixtures/async_reset/async_reset.sdc \
+  --preset-clear-arcs --raw
+```
+
+| File | Corner |
+|---|---|
+| `corners/async_reset.typical.txt` | `typical`: the shared library; byte for byte `../async_reset.txt` |
+| `corners/async_reset.slow.txt` | `slow`: delay and transition tables × 1.25, constraint tables × 1.2, pin capacitances × 1.1 |
+| `corners/async_reset.fast.txt` | `fast`: tables × 0.8, pin capacitances × 0.9 |
+
+`opensta::parse_checks` reads each capture into its checks. The endpoint of
+a check is the full pin or port that the data path ends at, not the instance
+the `Endpoint:` line names, so `ff1/D` and `ff1/RN` stay apart. The kind is
+that of the path's own term: `library setup time`, `library hold time`,
+`library recovery time`, `library removal time` or, for `output`,
+`output external delay`. Each capture gives eight checks at four endpoints:
+`dout` (output, early and late), `ff1/D` (setup and hold), `ff1/RN`
+(recovery and removal) and `ff2/D` (setup and hold).
+
+`tests/corners_sta.rs` compares the three with the merged view of
+`chronos::sta::analyze_corners` over the same three libraries within
+0.0001 ps, every corner's own check with its capture and the merged slack
+with the least of them, and checks the winner wherever the captures tell the
+corners apart, as they do for all eight rows. Setup and hold at `ff1/D` have
+different winning corners: `fast` has the least setup slack, 57.688 ps, and
+`slow` the least hold slack, 15.5125 ps. The test runs from these files and
+needs no oracle; like the other captures, they hold only `CHRONOS_*` lines
+and data the program derived from the inputs.
+
 ## Clock reconvergence pessimism
 
 `clock_tree/` is a design of the harness's own, for
@@ -402,10 +451,10 @@ move them and the loads within 0.0001 fF.
 harness's own, written like the fixtures and with the same hand-linear
 tables: drive-strength variants of an inverter, a buffer and a flip-flop for
 the cell groups, and a netlist and constraints that break the drive limits.
-Only `INV1` states limits on pins (`max_transition` on `A` and
-`max_capacitance` on `ZN`). The library sets output-pin defaults of 60 ps
+Only `INV1` states limits on pins (`max_transition` on `A`,
+`max_capacitance` and `max_fanout` on `ZN`). The library sets output-pin defaults of 60 ps
 and 40 fF.
-OpenSTA 3.1.0 reports three violations, including the default transition
+OpenSTA 3.1.0 reports four violations, including the default transition
 limit on `u1/ZN`. Chronos also reports the 50 fF load on `ff1/Q`, which
 exceeds the default capacitance limit by 10 fF. The two inputs on net
 `n1` have no transition limit. A live test lowers the default transition
@@ -424,6 +473,55 @@ without parasitics and on `drive_limits`, and runs the queries again
 whenever the program is installed. Like the other captures, these files hold
 only `CHRONOS_*` lines and data the program derived from the inputs; nothing
 in them comes from the tool's source or repository.
+
+### SDC electrical limits
+
+`guidance/limits/` holds four SDC fragments for `drive_limits` and the
+electrical check tables captured for each with the OpenSTA 3.1.0 binary
+identified above. `tight` and `loose` place all three limits below and
+above the Liberty limits, respectively. `ports` checks the input driver's
+capacitance, slew and fanout and the output port's slew. `overlap` combines
+port and design rules, in both command orders. The load on `in1` is one
+pin with the library default of five fanout loads. The two loads on `n1`
+each state two loads. OpenSTA prints fanout columns at integer precision
+and can leave a violated row's slack blank. The comparison uses integer
+fanout cases and subtracts the value from the limit for a blank slack.
+
+Reproduce any table from the repository root with the existing harness:
+
+```sh
+d=chronos-harness/tests/data/opensta/guidance
+mkdir -p target
+cat "$d/drive_limits.sdc" "$d/limits/overlap.sdc" > target/limits.sdc
+OPENSTA_BIN=/path/to/sta cargo run -q -p chronos-harness --example sta_guidance -- \
+  --top drive_limits --lib "$d/drive_limits.lib" --verilog "$d/drive_limits.v" \
+  --sdc target/limits.sdc --raw | sed -n '/^CHRONOS_CHECK_TYPES$/,/^CHRONOS_PIN/{ /^CHRONOS_PIN/!p; }'
+```
+
+The comparisons use a propagated clock. Chronos checks each measured value
+against its limit, including small negative slacks and loads on ideal-clock
+ports. OpenSTA's violator listing can omit those checks. For example,
+`set_max_capacitance 1 [current_design]` on this fixture omits the
+1.5 fF load on `clk`. Removing `set_propagated_clock` from the base SDC
+also omits that port's slew and capacitance checks under `tight`. Chronos
+retains the Liberty default capacitance limit on `ff1/Q` under `loose`
+and `ports`, as it does without the SDC limits.
+
+`case.txt` is the table for `case.sdc`, which sets `in1` to a constant.
+chronos checks the capacitance and fanout of a driver whatever case
+analysis says, as it did for Liberty capacitance limits before; OpenSTA
+skips a constant driver. So chronos alone reports both at `in1`, `u1/ZN`
+and `u2/ZN`. chronos checks a transition only where it times one, so
+OpenSTA alone reports one at the constant `u1/A`.
+
+`inout.txt` is the table for the base SDC with `drive_limits.lib` edited:
+`INV1/ZN` is `inout` with no `max_fanout`, and `default_max_fanout` is 1.
+chronos applies the default fanout limit to a bidirectional driver. It
+applies the default transition limit to outputs alone, so OpenSTA alone
+reports the transition of `u1/ZN`.
+
+The `guidance` tests make both edits, and the fractional fanout ones, in
+memory, and run the oracle on the edited files whenever it is installed.
 
 ## Captured SDF files
 
@@ -459,6 +557,10 @@ then reports equal the golden reports within 0.001 ps, and they move by the
 the hold check on `ff2/D` states two different ends, and reading an SDF file
 the oracle takes the max end, from its own file as from ours, so the two
 reports it reads them into are compared with each other instead.
+
+`hierarchy.<case>.txt` is the report of a hierarchical design of
+`../hierarchy/`, taken with the same executable by the ignored test of
+`tests/hierarchy_sta.rs`, whose documentation gives the command.
 
 `generated_clocks/` holds a design of its own, `divider.v`, with its
 constraint files and, for each `<case>.sdc`, the report `<case>.txt` of the

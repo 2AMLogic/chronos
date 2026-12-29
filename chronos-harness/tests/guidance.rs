@@ -25,7 +25,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse, Netlist, Terminal};
 use chronos::pnr_guidance::{
-    cell_groups, guidance, Guidance, GuidanceError, GuidanceOptions, Limit, LimitViolation,
+    cell_groups, guidance, Guidance, GuidanceError, GuidanceOptions, Limit, LimitSource,
+    LimitViolation,
 };
 use chronos::sdc;
 use chronos::sta::{Analysis, AnalysisOptions, TimingConstraints};
@@ -209,9 +210,22 @@ fn check_clock_output(propagation_command: &str) -> R<()> {
 }
 
 /// Query the external oracle on the same netlist and SDC as the in-process test.
-fn live_clock_guidance(
+fn live_guidance(
     top: &str,
     liberty: &Path,
+    sdc: &str,
+    pins: &[&str],
+    nets: &[&str],
+) -> R<Option<OracleGuidance>> {
+    let verilog = data_dir().join(format!("{top}.v"));
+    live_guidance_on(top, liberty, &verilog, sdc, pins, nets)
+}
+
+/// [`live_guidance`] on a netlist that need not be beside the captures.
+fn live_guidance_on(
+    top: &str,
+    liberty: &Path,
+    verilog: &Path,
     sdc: &str,
     pins: &[&str],
     nets: &[&str],
@@ -232,7 +246,7 @@ fn live_clock_guidance(
     };
     let run = StaRun::new(top)
         .liberty(liberty)
-        .verilog(data_dir().join(format!("{top}.v")))
+        .verilog(verilog)
         .sdc(&path)
         .digits(6);
     let out = (|| -> R<_> {
@@ -313,7 +327,7 @@ fn a_clock_used_as_data_shares_the_slew_at_reconvergence() -> R<()> {
                 );
             }
             let pins = [start, "u/ZN", "b/A", "dout"];
-            let oracle = live_clock_guidance(top, &fixtures::cells(), &text, &pins, &[])?;
+            let oracle = live_guidance(top, &fixtures::cells(), &text, &pins, &[])?;
             if let Some(oracle) = &oracle {
                 assert!((setup.slack - oracle.pins["dout"][1].unwrap()).abs() <= TOLERANCE);
             }
@@ -388,7 +402,7 @@ fn a_buffered_clock_contributes_slew_to_a_delay_bound_data_path() -> R<()> {
             .unwrap();
         assert_eq!(clock_net.worst_setup_slack_ps, None);
         assert!((clock_net.worst_sink_slew_ps.unwrap() - 21.0).abs() <= TOLERANCE);
-        if let Some(oracle) = live_clock_guidance(top, &fixtures::cells(), &text, &pins, &nets)? {
+        if let Some(oracle) = live_guidance(top, &fixtures::cells(), &text, &pins, &nets)? {
             for pin in pins {
                 let engine = timing
                     .slacks
@@ -499,7 +513,7 @@ fn an_independent_delay_bound_preserves_electrical_guidance() -> R<()> {
             let electrical = (timing.slews, report.violations);
             assert_eq!(&electrical, baseline.get_or_insert_with(|| electrical.clone()), "{command}");
         }
-        if let Some(oracle) = live_clock_guidance(top, &liberty, &text, &["u1/ZN"], &["trunk"])? {
+        if let Some(oracle) = live_guidance(top, &liberty, &text, &["u1/ZN"], &["trunk"])? {
             assert!((oracle.nets["trunk"].total_capacitance_ff - trunk.total_load_ff).abs() <= TOLERANCE);
             let [min, max] = oracle.pins.get("u1/ZN").copied().unwrap_or_default();
             check(trunk.worst_setup_slack_ps, max);
@@ -554,7 +568,7 @@ fn a_delay_bound_keeps_the_violations_of_an_unconstrained_branch() -> R<()> {
             baseline.get_or_insert_with(|| electrical.clone()),
             "{command}"
         );
-        if let Some(oracle) = live_clock_guidance(top, &liberty, &text, &["u1/ZN"], &["trunk"])? {
+        if let Some(oracle) = live_guidance(top, &liberty, &text, &["u1/ZN"], &["trunk"])? {
             assert_eq!(oracle.violations.len(), 2, "{:?}", oracle.violations);
         }
     }
@@ -834,6 +848,252 @@ fn rc_pipeline_names_its_wire_model_and_states_its_tolerance() -> R<()> {
     Ok(())
 }
 
+#[test]
+fn sdc_drive_limits_match_the_captured_checks_and_preserve_timing() -> R<()> {
+    let dir = data_dir();
+    let lib_path = dir.join("drive_limits.lib");
+    let source = std::fs::read_to_string(&lib_path)?;
+    let library = Library::from_ast(&parse_library(&source)?)?;
+    let verilog = std::fs::read_to_string(dir.join("drive_limits.v"))?;
+    let design = parse(&verilog)?;
+    let netlist = link(&design.modules[0], &library)?;
+    let base = std::fs::read_to_string(dir.join("drive_limits.sdc"))?;
+    let parse_constraints = |text: &str| -> R<TimingConstraints> {
+        Ok(TimingConstraints::try_from(&sdc::parse(
+            text, &netlist, &library,
+        )?)?)
+    };
+    let baseline = chronos::sta::analyze(&netlist, &parse_constraints(&base)?)?;
+    for case in ["tight", "loose", "ports", "overlap"] {
+        let fragment = std::fs::read_to_string(dir.join(format!("limits/{case}.sdc")))?;
+        let text = format!("{base}\n{fragment}");
+        let constraints = parse_constraints(&text)?;
+        let timing = chronos::sta::analyze(&netlist, &constraints)?;
+        assert_eq!(timing, baseline, "{case}");
+        let engine = guidance(
+            &netlist,
+            &library,
+            &constraints,
+            &timing,
+            &GuidanceOptions::default(),
+        )?;
+        if case == "overlap" {
+            let net = |name| engine.nets.iter().find(|n| n.net_name == name).unwrap();
+            let input = net("in1");
+            assert_eq!((input.fanout_load, input.sink_count), (5.0, 1));
+            assert_eq!(
+                (input.max_fanout_limit, input.fanout_limit_source),
+                (Some(2.0), Some(LimitSource::SdcDesign))
+            );
+            assert_eq!(
+                (input.max_cap_limit_ff, input.cap_limit_source),
+                (Some(0.125), Some(LimitSource::SdcPort))
+            );
+            assert_eq!(
+                (input.driver_slew_limit_ps, input.driver_slew_limit_source),
+                (Some(11.0), Some(LimitSource::SdcPort))
+            );
+            assert_eq!(net("out1").max_slew_limit_ps, Some(25.0));
+            assert_eq!(net("out1").slew_limit_source, Some(LimitSource::SdcDesign));
+        }
+        let oracle = captured(&format!("limits/{case}"))?;
+        if let Some(live) = live_guidance(
+            "drive_limits",
+            &dir.join("drive_limits.lib"),
+            &text,
+            &[],
+            &[],
+        )? {
+            assert_eq!(live.violations.len(), oracle.violations.len(), "{case}");
+            check_violations(&engine, &live.violations);
+        }
+        let extra = check_violations(&engine, &oracle.violations);
+        if matches!(case, "loose" | "ports") {
+            assert_eq!(extra.len(), 1, "{case}: {extra:?}");
+            assert_eq!(
+                (&*extra[0].pin, extra[0].kind),
+                ("ff1/Q", Limit::MaxCapacitance)
+            );
+        } else {
+            assert!(extra.is_empty(), "{case}: {extra:?}");
+        }
+    }
+    Ok(())
+}
+
+/// The `drive_limits` sources, edited in memory, and their guidance. The live
+/// oracle reads the same edited sources.
+fn edited_drive_limits(
+    library_source: &str,
+    verilog: &str,
+    sdc: &str,
+) -> R<(Guidance, Option<Vec<Violator>>)> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let library = Library::from_ast(&parse_library(library_source)?)?;
+    let design = parse(verilog)?;
+    let netlist = link(&design.modules[0], &library)?;
+    let constraints = TimingConstraints::try_from(&sdc::parse(sdc, &netlist, &library)?)?;
+    let timing = chronos::sta::analyze(&netlist, &constraints)?;
+    let engine = guidance(
+        &netlist,
+        &library,
+        &constraints,
+        &timing,
+        &GuidanceOptions::default(),
+    )?;
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let stem = format!("chronos-edited-{}-{id}", std::process::id());
+    let lib_path = std::env::temp_dir().join(format!("{stem}.lib"));
+    let verilog_path = std::env::temp_dir().join(format!("{stem}.v"));
+    std::fs::write(&lib_path, library_source)?;
+    std::fs::write(&verilog_path, verilog)?;
+    let live = live_guidance_on("drive_limits", &lib_path, &verilog_path, sdc, &[], &[]);
+    std::fs::remove_file(lib_path)?;
+    std::fs::remove_file(verilog_path)?;
+    Ok((engine, live?.map(|oracle| oracle.violations)))
+}
+
+/// The pins that break `kind`, in the order of the violations.
+fn violating(engine: &Guidance, kind: Limit) -> Vec<&str> {
+    engine
+        .violations
+        .iter()
+        .filter(|violation| violation.kind == kind)
+        .map(|violation| violation.pin.as_str())
+        .collect()
+}
+
+#[test]
+fn a_bidirectional_driver_takes_the_default_fanout_limit() -> R<()> {
+    let dir = data_dir();
+    let source = std::fs::read_to_string(dir.join("drive_limits.lib"))?;
+    // INV1/ZN becomes bidirectional and loses its own fanout limit.
+    let (before, inv1) = source.split_once("cell ( INV1 )").ok_or("no INV1")?;
+    let inv1 = inv1
+        .replacen(
+            "pin ( ZN ) {\n      direction : \"output\";",
+            "pin ( ZN ) {\n      direction : \"inout\";",
+            1,
+        )
+        .replacen("      max_fanout : 2.0;\n", "", 1);
+    let source = format!("{before}cell ( INV1 ){inv1}")
+        .replace("default_max_fanout : 8.0", "default_max_fanout : 1.0");
+    let verilog = std::fs::read_to_string(dir.join("drive_limits.v"))?;
+    let sdc = std::fs::read_to_string(dir.join("drive_limits.sdc"))?;
+    let (engine, live) = edited_drive_limits(&source, &verilog, &sdc)?;
+    let n1 = engine.nets.iter().find(|net| net.net_name == "n1").unwrap();
+    assert_eq!(
+        (n1.max_fanout_limit, n1.fanout_limit_source, n1.fanout_slack),
+        (Some(1.0), Some(LimitSource::LibertyDefault), Some(-8.0))
+    );
+    assert_eq!(violating(&engine, Limit::MaxFanout), ["u1/ZN", "u2/ZN"]);
+    for oracle in [Some(captured("limits/inout")?.violations), live]
+        .into_iter()
+        .flatten()
+    {
+        // The library's transition default still applies to outputs alone
+        // in chronos; OpenSTA also applies it to a bidirectional driver.
+        let (inout_slew, shared): (Vec<_>, Vec<_>) = oracle
+            .into_iter()
+            .partition(|row| row.pin == "u1/ZN" && row.kind == LimitKind::MaxSlew);
+        assert_eq!(inout_slew.len(), 1);
+        check_violations(&engine, &shared);
+        assert_eq!(
+            shared
+                .iter()
+                .filter(|row| row.kind == LimitKind::MaxFanout)
+                .count(),
+            2
+        );
+    }
+    assert!(!violating(&engine, Limit::MaxTransition).contains(&"u1/ZN"));
+    Ok(())
+}
+
+#[test]
+fn fractional_fanout_at_the_limit_is_not_a_violation() -> R<()> {
+    let dir = data_dir();
+    let source = std::fs::read_to_string(dir.join("drive_limits.lib"))?
+        .replace("fanout_load : 2.0;", "fanout_load : 0.1;")
+        .replace("fanout_load : 4.0;", "fanout_load : 0.2;");
+    let verilog =
+        std::fs::read_to_string(dir.join("drive_limits.v"))?.replace("INV2 u3", "INV4 u3");
+    let base = std::fs::read_to_string(dir.join("drive_limits.sdc"))?;
+    for (limit, violated) in [(0.3, false), (0.29, true)] {
+        let sdc = format!("{base}\nset_max_fanout {limit} [current_design]\n");
+        let (engine, live) = edited_drive_limits(&source, &verilog, &sdc)?;
+        let n1 = engine.nets.iter().find(|net| net.net_name == "n1").unwrap();
+        assert_eq!(
+            violating(&engine, Limit::MaxFanout).contains(&"u1/ZN"),
+            violated,
+            "{limit}"
+        );
+        if violated {
+            assert!((n1.fanout_slack.unwrap() + 0.01).abs() <= TOLERANCE);
+        } else {
+            assert_eq!((n1.fanout_load, n1.fanout_slack), (0.3, Some(0.0)));
+        }
+        if let Some(live) = live {
+            let flagged = live
+                .iter()
+                .any(|row| row.pin == "u1/ZN" && row.kind == LimitKind::MaxFanout);
+            assert_eq!(flagged, violated, "{limit}: {live:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn signed_zero_limits_tie_on_their_source() -> R<()> {
+    let dir = data_dir();
+    let source = std::fs::read_to_string(dir.join("drive_limits.lib"))?;
+    let verilog = std::fs::read_to_string(dir.join("drive_limits.v"))?;
+    let mut sdc = std::fs::read_to_string(dir.join("drive_limits.sdc"))?;
+    sdc.push_str("\nset_max_fanout -0 [current_design]\nset_max_fanout 0 [get_ports in1]\n");
+    let (engine, _) = edited_drive_limits(&source, &verilog, &sdc)?;
+    let input = engine
+        .nets
+        .iter()
+        .find(|net| net.net_name == "in1")
+        .unwrap();
+    assert_eq!(input.fanout_limit_source, Some(LimitSource::SdcPort));
+    Ok(())
+}
+
+/// chronos checks the load and fanout of a driver whatever case analysis
+/// says, and a transition only where it times one. OpenSTA 3.1.0 skips the
+/// load and fanout of a constant driver, and reports a transition at u1/A.
+#[test]
+fn case_analysis_differs_from_the_oracle_only_at_constant_terminals() -> R<()> {
+    let dir = data_dir();
+    let source = std::fs::read_to_string(dir.join("drive_limits.lib"))?;
+    let verilog = std::fs::read_to_string(dir.join("drive_limits.v"))?;
+    let base = std::fs::read_to_string(dir.join("drive_limits.sdc"))?;
+    let fragment = std::fs::read_to_string(dir.join("limits/case.sdc"))?;
+    let (engine, live) = edited_drive_limits(&source, &verilog, &format!("{base}\n{fragment}"))?;
+    let constant = ["in1", "u1/ZN", "u2/ZN"];
+    assert_eq!(violating(&engine, Limit::MaxFanout), constant);
+    for oracle in [Some(captured("limits/case")?.violations), live]
+        .into_iter()
+        .flatten()
+    {
+        let (untimed, shared): (Vec<_>, Vec<_>) = oracle
+            .into_iter()
+            .partition(|row| row.pin == "u1/A" && row.kind == LimitKind::MaxSlew);
+        assert_eq!(untimed.len(), 1);
+        let extra: Vec<_> = check_violations(&engine, &shared)
+            .iter()
+            .map(|violation| (violation.pin.as_str(), violation.kind))
+            .collect();
+        let expected: Vec<_> = constant
+            .iter()
+            .flat_map(|&pin| [(pin, Limit::MaxCapacitance), (pin, Limit::MaxFanout)])
+            .collect();
+        assert_eq!(extra, expected);
+    }
+    Ok(())
+}
+
 /// The `drive_limits` design and its guidance under `options`.
 fn drive_limits(
     options: &GuidanceOptions,
@@ -864,8 +1124,8 @@ fn the_drive_limits_match_the_oracle_where_it_checks() -> R<()> {
 
     // The oracle reports INV1's pins: u1/A against its own transition limit,
     // u1/ZN against the library's transition default and its own capacitance
-    // limit.
-    let mut expected = vec![
+    // and fanout limits.
+    let expected = [
         Violator {
             pin: "u1/A".to_owned(),
             kind: LimitKind::MaxSlew,
@@ -882,13 +1142,19 @@ fn the_drive_limits_match_the_oracle_where_it_checks() -> R<()> {
         },
         Violator {
             pin: "u1/ZN".to_owned(),
+            kind: LimitKind::MaxFanout,
+            limit: 2.0,
+            value: 4.0,
+            slack: -2.0,
+        },
+        Violator {
+            pin: "u1/ZN".to_owned(),
             kind: LimitKind::MaxCapacitance,
             limit: 20.0,
             value: 108.0,
             slack: -88.0,
         },
     ];
-    expected.sort_by(|a, b| a.pin.cmp(&b.pin));
     assert_eq!(oracle.violations.len(), expected.len());
     for (theirs, ours) in oracle.violations.iter().zip(&expected) {
         assert_eq!((&theirs.pin, theirs.kind), (&ours.pin, ours.kind));
@@ -916,7 +1182,14 @@ fn the_drive_limits_match_the_oracle_where_it_checks() -> R<()> {
         ),
         ("ff1/Q", ViolationKind::MaxCapacitance, 40.0, 50.0, -10.0)
     );
-    assert_eq!(report.summary.electrical_violation_count, 4);
+    assert_eq!(report.summary.electrical_violation_count, 5);
+    assert_eq!(extra.source, LimitSource::LibertyDefault);
+    let fanout = report
+        .violations
+        .iter()
+        .find(|v| v.kind == ViolationKind::MaxFanout)
+        .unwrap();
+    assert_eq!(fanout.source, Some(LimitSource::LibertyPin));
 
     // The net driven through the broken limit: 108 fF against 20.
     let n1 = &report.nets.iter().find(|net| net.net_name == "n1").unwrap();
@@ -1327,7 +1600,7 @@ fn the_live_oracle_checks_the_drive_limits() -> R<()> {
     check_nets(&report, &out.guidance, &pins, TOLERANCE, &|| {
         "drive_limits".to_owned()
     });
-    assert_eq!(out.guidance.violations.len(), 3);
+    assert_eq!(out.guidance.violations.len(), 4);
     let (_, engine, _) = drive_limits(&GuidanceOptions::default())?;
     check_violations(&engine, &out.guidance.violations);
     Ok(())
@@ -1340,6 +1613,7 @@ fn check_violations<'a>(engine: &'a Guidance, oracle: &[Violator]) -> Vec<&'a Li
     for theirs in oracle {
         let at = ours.iter().position(|v| {
             let kind = match ViolationKind::from(v.kind) {
+                ViolationKind::MaxFanout => LimitKind::MaxFanout,
                 ViolationKind::MaxTransition => LimitKind::MaxSlew,
                 ViolationKind::MaxCapacitance => LimitKind::MaxCapacitance,
             };
@@ -1347,6 +1621,7 @@ fn check_violations<'a>(engine: &'a Guidance, oracle: &[Violator]) -> Vec<&'a Li
                 && kind == theirs.kind
                 && (v.limit - theirs.limit).abs() <= TOLERANCE
                 && (v.value - theirs.value).abs() <= TOLERANCE
+                && (v.slack - theirs.slack).abs() <= TOLERANCE
         });
         ours.remove(at.unwrap_or_else(|| panic!("no row for {theirs:?}: {ours:?}")));
     }
@@ -1360,7 +1635,9 @@ fn the_default_transition_limit_applies_only_to_outputs() -> R<()> {
         .lines()
         .filter(|line| {
             let line = line.trim_start();
-            !line.starts_with("max_transition :") && !line.starts_with("max_capacitance :")
+            !line.starts_with("max_transition :")
+                && !line.starts_with("max_capacitance :")
+                && !line.starts_with("max_fanout :")
         })
         .map(|line| {
             line.replace(
@@ -1428,7 +1705,7 @@ fn the_default_transition_limit_applies_only_to_outputs() -> R<()> {
 fn an_instance_name_with_the_marker_prefix_keeps_all_violations() -> R<()> {
     let text = std::fs::read_to_string(data_dir().join("drive_limits.txt"))?;
     let mut expected = parse_guidance(&text)?.violations;
-    assert_eq!(expected.len(), 3);
+    assert_eq!(expected.len(), 4);
     for row in &mut expected {
         row.pin = row.pin.replace("u1/", "CHRONOS_U1/");
     }

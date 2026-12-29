@@ -150,6 +150,27 @@ its captured report below was taken with that set. With the arcs left out on
 either side, the latest arrival at `ff2/D` is the one `ff1` launches from its
 clock, 54.975 ps, and the earliest 51.975 ps.
 
+## Corners
+
+Timed at the three corners of [`../README.md`](../README.md#corners) over one
+timing graph: `typical`, this library; and `slow` and `fast`,
+`../corners/chronos_test_stdcells.slow.lib` and `.fast.lib`, the delay and
+transition tables of this library at 125 % and 80 %, its constraint tables
+at 120 % and 80 % and its pin capacitances at 110 % and 90 %. The cells, pins
+and arcs are the same, the `clear` arc and the recovery and removal checks
+included, so `chronos::sta::analyze_corners` builds the graph once and
+analyzes each corner with its own tables. The three captures of the oracle
+below, one per corner library, agree with the merged view within 0.0001 ps.
+
+The merged view keeps the four checks apart that the oracle reports in two
+path groups: at `ff1/D` the `fast` corner has the least setup slack, 57.688
+ps against 59.7 ps at `typical`, and `slow` the least hold slack, 15.5125 ps
+against 22.3 ps; at `ff1/RN` `slow` has the least recovery slack, -6.5169 ps
+against -2.7125 ps, and the least removal slack, -3.7769 ps against -1.7125
+ps, where the `fast` corner meets both, 0.5112 ps and 0.0008 ps. `ff2/D` and
+`dout` fail latest at `slow` and earliest at `fast`. The worst negative slack
+is -21.95 ps at `typical`, -32.4137 ps at `slow` and -14.0673 ps at `fast`.
+
 ## Comparison with OpenSTA
 
 ```sh

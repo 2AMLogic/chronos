@@ -15,6 +15,12 @@
 //! is 0 when the analysis completed and the document is written, whatever the
 //! slack, and 1 otherwise, with the reason on stderr.
 //!
+//! The Verilog netlist may be hierarchical
+//! ([`chronos::netlist::link_design`]). `--top` names the module to time;
+//! without it the top is the one module that no module instantiates, and a
+//! file with several of those is an error. In a file whose modules do not
+//! instantiate one another the first is timed.
+//!
 //! `macro-model` writes the black-box Liberty timing model of a block
 //! ([`chronos::timing_model`]):
 //!

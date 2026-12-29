@@ -1,4 +1,5 @@
-//! Link step: a [`Module`] resolved against a [`Library`].
+//! Link step: a [`Module`], or a [`Design`] of several, resolved against a
+//! [`Library`].
 //!
 //! [`link`] gives every instance its library cell and every named connection
 //! its library pin, with the pin's direction. From those it finds, for every
@@ -41,19 +42,56 @@
 //! drivers joined are a [`LinkError::MultipleDrivers`]; a cycle of assignments
 //! joins bits that already are one wire and is no error.
 //!
+//! # Hierarchy
+//!
+//! [`link_design`] links a top module of a [`Design`] and every module it
+//! instantiates, depth first and in source order, into one flat [`Netlist`].
+//! An instance whose name is a cell of the library is that cell, even when
+//! the design also has a module of the name, as OpenSTA 3.1.0 has it (run as
+//! a black box, on a netlist that defines a module `INV`); only a name the
+//! library lacks is looked up among the modules.
+//!
+//! The names of what a module instance holds are its path joined by `/`:
+//! the leaf instance `u_sub/u_leaf`, the net bit `u_sub/w[3]`. In
+//! [`BitNet::name`] each part keeps its Verilog spelling, so the escaped net
+//! `\a.b ` of `u_sub` is `u_sub/\a.b `. Two names that flatten to one, as
+//! the escaped `\a/b ` next to `b` inside `a`, are a
+//! [`LinkError::NameCollision`].
+//!
+//! Each port bit of a module instance is a net bit of its own, `u_sub/a`,
+//! joined to what the instance connects to it as an assignment joins two
+//! bits, so it is listed among the [`Netlist::aliases`] of that wire. The
+//! connection may be a net, a part select, a concatenation or, on an input
+//! port, a constant; its width must be that of the port, except that a
+//! constant on its own is sized to the port. A port left open, `.P()`, or
+//! not named at all, is joined to nothing.
+//!
+//! A module that instantiates itself, directly or not, is a
+//! [`LinkError::Recursion`]. The expansion is bounded: at most 128 levels
+//! below the top and at most 2^22 declarations, instances and net bit references
+//! ([`LinkError::TooLarge`]).
+//!
 //! Nothing here panics on input. What cannot be resolved is a [`LinkError`]
 //! with the span of the name at fault.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::ops::Range as Indices;
 
-use super::{Assign, Constant, Instance, Module, NetRef, Range, Select, Value};
+use super::{Assign, Constant, Design, Instance, Module, NetRef, Port, Range, Select, Value};
 use crate::liberty::{Cell, Direction, Pin, Pos};
 use crate::liberty::{Library, Span};
 
 /// The most bits a port, or one side of an assignment, may have: each becomes
 /// a net bit.
 const MAX_BUS_BITS: u128 = 1 << 16;
+
+/// The most module instances one inside another below the top.
+const MAX_DEPTH: usize = 128;
+
+/// The most declarations, instances and net bit references that expanding a
+/// hierarchy may take in all.
+const MAX_EXPANSION: usize = 1 << 22;
 
 /// Links `module` against `library`.
 ///
@@ -99,14 +137,129 @@ const MAX_BUS_BITS: u128 = 1 << 16;
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn link<'lib>(module: &Module<'_>, library: &'lib Library) -> Result<Netlist<'lib>, LinkError> {
-    Linker::new(module, library).run()
+    Linker::new(module, library, HashMap::new()).run()
+}
+
+/// Links the module `top` of `design` against `library`, with every module it
+/// instantiates: the flat netlist of the hierarchy under it.
+///
+/// Without `top`, the top is the one module that no module instantiates; a
+/// module named like a library cell is not a candidate unless it is the only
+/// module of the design.
+///
+/// # Errors
+///
+/// Returns a [`LinkError`] for every reason [`link`] does, and when `top`
+/// names no module, when no module or more than one could be the top, when a
+/// module instance names a port its module does not have or connects it at
+/// another width, when a module instantiates itself, when two names flatten
+/// to one, or when the expansion passes its bounds.
+///
+/// # Examples
+///
+/// ```
+/// use chronos::liberty::{parse as parse_library, Library};
+/// use chronos::netlist::{link_design, parse};
+///
+/// let library_src = r#"
+///   library (demo) {
+///     time_unit : "1ps"; capacitive_load_unit (1, ff); voltage_unit : "1V";
+///     current_unit : "1mA"; pulling_resistance_unit (1, kohm); leakage_power_unit : "1nW";
+///     cell (INV) { pin (A) { direction : input; } pin (ZN) { direction : output; } }
+///   }
+/// "#;
+/// let library = Library::from_ast(&parse_library(library_src)?)?;
+/// let netlist_src = "module sub (i, o);\n  input i;\n  output o;\n  INV u (.A(i), .ZN(o));\nendmodule\nmodule top (a, b);\n  input a;\n  output b;\n  sub s (.i(a), .o(b));\nendmodule\n";
+/// let netlist = link_design(&parse(netlist_src)?, None, &library)?;
+///
+/// assert_eq!(netlist.module, "top");
+/// assert_eq!(netlist.instances[0].name, "s/u");
+/// let a = netlist.net("a").expect("the port");
+/// let names: Vec<&str> = netlist
+///     .aliases(netlist.net_id("s/i").expect("the port of s"))
+///     .iter()
+///     .map(|&net| netlist.nets[net.0].name.as_str())
+///     .collect();
+/// assert_eq!(names, ["a", "s/i"]);
+/// assert_eq!(netlist.name(a.driver.expect("a driver")), "a");
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn link_design<'lib>(
+    design: &Design<'_>,
+    top: Option<&str>,
+    library: &'lib Library,
+) -> Result<Netlist<'lib>, LinkError> {
+    let modules: HashMap<&str, &Module<'_>> = design
+        .modules
+        .iter()
+        .map(|module| (module.name, module))
+        .collect();
+    let top = match top {
+        Some(name) => *modules.get(name).ok_or_else(|| LinkError::UnknownTop {
+            name: name.to_owned(),
+            span: design.span,
+        })?,
+        None => root(design, library)?,
+    };
+    Linker::new(top, library, modules).run()
+}
+
+/// The one module of `design` that could be its top.
+fn root<'d, 'a>(design: &'d Design<'a>, library: &Library) -> Result<&'d Module<'a>, LinkError> {
+    if let [module] = design.modules.as_slice() {
+        return Ok(module);
+    }
+    let instantiated: HashSet<&str> = design
+        .modules
+        .iter()
+        .flat_map(|module| &module.instances)
+        .map(|instance| instance.cell)
+        .filter(|cell| library.cell(cell).is_none())
+        .collect();
+    let roots: Vec<&Module<'a>> = design
+        .modules
+        .iter()
+        .filter(|module| !instantiated.contains(module.name) && library.cell(module.name).is_none())
+        .collect();
+    match roots.as_slice() {
+        [module] => Ok(module),
+        [] => Err(LinkError::NoTop { span: design.span }),
+        [_, second, ..] => Err(LinkError::AmbiguousTop {
+            modules: roots.iter().map(|module| module.name.to_owned()).collect(),
+            span: second.name_span,
+        }),
+    }
+}
+
+/// What a netlist linked from several modules keeps of its hierarchy.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Hierarchy {
+    /// For each instance, where in its name the `/` between two levels are.
+    breaks: Vec<Vec<usize>>,
+    /// Each net bit by its path, its identifiers as they are and joined by
+    /// `/`, and its bit index.
+    nets: HashMap<(String, Option<i64>), NetId>,
+    /// The paths of the module instances.
+    modules: HashSet<String>,
+    /// Each port bit of a module instance, by its path as a pin, `u_sub/a` or
+    /// `u_sub/b[0]`.
+    pins: HashMap<String, HierarchicalPin>,
+}
+
+/// One port bit of a module instance.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct HierarchicalPin {
+    /// The net bit inside the module instance.
+    pub(crate) net: NetId,
+    /// The leaf instances inside the module instance.
+    pub(crate) inside: Indices<usize>,
 }
 
 /// A module linked against a library: its instances resolved to cells and its
 /// net bits with their drivers and loads.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Netlist<'lib> {
-    /// The name of the module.
+    /// The name of the module, the top one of a hierarchy.
     pub module: String,
     /// The instances of the module, in source order, each with its cell.
     pub instances: Vec<CellInstance<'lib>>,
@@ -123,13 +276,83 @@ pub struct Netlist<'lib> {
     wires: Vec<Vec<NetId>>,
     /// The index in `wires` of the wire of each net bit.
     wire_of: Vec<usize>,
+    /// What is left of the hierarchy; `None` for a netlist of one module.
+    hierarchy: Option<Box<Hierarchy>>,
 }
 
 impl<'lib> Netlist<'lib> {
+    /// The same nets with the same instances and connections bound to `library`.
+    pub(crate) fn with_instances<'a>(
+        &self,
+        instances: Vec<CellInstance<'a>>,
+        library: &'a Library,
+    ) -> Netlist<'a> {
+        Netlist {
+            module: self.module.clone(),
+            instances,
+            nets: self.nets.clone(),
+            library,
+            wires: self.wires.clone(),
+            wire_of: self.wire_of.clone(),
+            hierarchy: self.hierarchy.clone(),
+        }
+    }
+
     /// Looks up the Verilog spelling in [`BitNet::name`], including the final
     /// space for an escaped scalar identifier.
     pub fn net(&self, name: &str) -> Option<&BitNet> {
         self.nets.iter().find(|net| net.name == name)
+    }
+
+    /// The index of the net bit that [`Netlist::net`] finds.
+    pub fn net_id(&self, name: &str) -> Option<NetId> {
+        self.nets.iter().position(|net| net.name == name).map(NetId)
+    }
+
+    /// Whether the netlist was linked from more than one module.
+    pub(crate) fn is_hierarchical(&self) -> bool {
+        self.hierarchy.is_some()
+    }
+
+    /// The net bit of a hierarchical netlist whose path, identifiers as they
+    /// are and joined by `/`, and bit index these are.
+    pub(crate) fn net_by_path(&self, path: &str, index: Option<i64>) -> Option<NetId> {
+        self.hierarchy
+            .as_ref()?
+            .nets
+            .get(&(path.to_owned(), index))
+            .copied()
+    }
+
+    /// Whether `path` is that of a module instance.
+    pub(crate) fn is_module_instance(&self, path: &str) -> bool {
+        self.hierarchy
+            .as_ref()
+            .is_some_and(|hierarchy| hierarchy.modules.contains(path))
+    }
+
+    /// The port bit of a module instance that `path` names as a pin.
+    pub(crate) fn hierarchical_pin(&self, path: &str) -> Option<&HierarchicalPin> {
+        self.hierarchy.as_ref()?.pins.get(path)
+    }
+
+    /// The identifiers of the path of instance `instance`, from the top down:
+    /// its name alone, unless a module instance holds it.
+    pub(crate) fn instance_path(&self, instance: usize) -> Vec<&str> {
+        let name = self.instances[instance].name.as_str();
+        let breaks = self
+            .hierarchy
+            .as_ref()
+            .and_then(|hierarchy| hierarchy.breaks.get(instance))
+            .map_or(&[][..], Vec::as_slice);
+        let mut start = 0;
+        let mut parts = Vec::with_capacity(breaks.len() + 1);
+        for &end in breaks {
+            parts.push(&name[start..end]);
+            start = end + 1;
+        }
+        parts.push(&name[start..]);
+        parts
     }
 
     /// The instance called `name`.
@@ -388,6 +611,77 @@ pub enum LinkError {
         /// The assignment.
         span: Span,
     },
+    /// A connection of a module instance to a port its module does not
+    /// have.
+    UnknownPort {
+        /// The path of the module instance.
+        instance: String,
+        /// The module it instantiates.
+        module: String,
+        /// The port name as written.
+        port: String,
+        /// The port name.
+        span: Span,
+    },
+    /// A connection of another width than the port of the module instance.
+    PortWidthMismatch {
+        /// The path of the module instance.
+        instance: String,
+        /// The port.
+        port: String,
+        /// The bits of the port.
+        port_width: u64,
+        /// The bits connected to it.
+        width: u64,
+        /// The connection.
+        span: Span,
+    },
+    /// A module that instantiates itself, directly or not.
+    Recursion {
+        /// The module.
+        module: String,
+        /// The path of the instance that closes the cycle.
+        instance: String,
+        /// The module name of that instance.
+        span: Span,
+    },
+    /// The top named is no module of the design.
+    UnknownTop {
+        /// The name asked for.
+        name: String,
+        /// The design.
+        span: Span,
+    },
+    /// No top is named and every module is instantiated or is a library
+    /// cell's namesake.
+    NoTop {
+        /// The design.
+        span: Span,
+    },
+    /// No top is named and several modules could be it.
+    AmbiguousTop {
+        /// Those modules, in source order.
+        modules: Vec<String>,
+        /// The name of the second.
+        span: Span,
+    },
+    /// Two instances or nets of different module instances whose paths are
+    /// one string.
+    NameCollision {
+        /// The path.
+        name: String,
+        /// The second declaration or reference.
+        span: Span,
+    },
+    /// A hierarchy too deep or too large to expand.
+    TooLarge {
+        /// What passed its bound: `levels` or `objects`.
+        what: &'static str,
+        /// The bound.
+        limit: usize,
+        /// Where it was passed.
+        span: Span,
+    },
     /// A port, or one side of an assignment, with more bits than the link
     /// makes net bits of.
     TooWide {
@@ -418,7 +712,15 @@ impl LinkError {
             | Self::BitOutOfRange { span, .. }
             | Self::UndeclaredBus { span, .. }
             | Self::WidthMismatch { span, .. }
-            | Self::TooWide { span, .. } => *span,
+            | Self::TooWide { span, .. }
+            | Self::UnknownPort { span, .. }
+            | Self::PortWidthMismatch { span, .. }
+            | Self::Recursion { span, .. }
+            | Self::UnknownTop { span, .. }
+            | Self::NoTop { span }
+            | Self::AmbiguousTop { span, .. }
+            | Self::NameCollision { span, .. }
+            | Self::TooLarge { span, .. } => *span,
         }
     }
 }
@@ -499,6 +801,45 @@ impl fmt::Display for LinkError {
                 bits(*rhs_width),
                 bits(*lhs_width)
             ),
+            Self::UnknownPort {
+                instance,
+                module,
+                port,
+                ..
+            } => write!(
+                f,
+                "instance {instance:?}: module {module:?} has no port {port:?}"
+            ),
+            Self::PortWidthMismatch {
+                instance,
+                port,
+                port_width,
+                width,
+                ..
+            } => write!(
+                f,
+                "port {port:?} of instance {instance:?} is {port_width} bits wide, but {width} are connected"
+            ),
+            Self::Recursion {
+                module, instance, ..
+            } => write!(
+                f,
+                "module {module:?} instantiates itself at instance {instance:?}"
+            ),
+            Self::UnknownTop { name, .. } => write!(f, "no module {name:?} in the netlist"),
+            Self::NoTop { .. } => write!(f, "no module is a top: name one"),
+            Self::AmbiguousTop { modules, .. } => write!(
+                f,
+                "several modules could be the top, {}: name one",
+                modules.join(", ")
+            ),
+            Self::NameCollision { name, .. } => write!(
+                f,
+                "two objects of the flattened netlist are named {name:?}"
+            ),
+            Self::TooLarge { what, limit, .. } => {
+                write!(f, "the hierarchy expands to more than {limit} {what}")
+            }
             Self::TooWide { net, bits, .. } => write!(
                 f,
                 "{net:?} has {bits} bits; at most {MAX_BUS_BITS} are read"
@@ -544,21 +885,27 @@ enum Item<'a> {
     Assign(&'a Assign<'a>),
 }
 
-struct Linker<'a, 'lib> {
-    library: &'lib Library,
+/// The names of one module while it is linked: of the top, or of one module
+/// instance.
+struct Scope<'a> {
     module: &'a Module<'a>,
+    /// A number of its own, to tell one scope's names from another's.
+    id: usize,
+    /// The path of the module instance with a `/` after it, the identifiers
+    /// as they are; empty for the top.
+    path: String,
+    /// Where the `/` of `path` are.
+    breaks: Vec<usize>,
+    /// The same path with each identifier in its Verilog spelling.
+    spelled: String,
     declared: HashMap<&'a str, Declared>,
     bits: HashMap<(&'a str, Option<i64>), NetId>,
-    instances: Vec<CellInstance<'lib>>,
-    nets: Vec<BitNet>,
-    /// The bit that heads the group of each net bit among the bits the
-    /// assignments join: the bit itself until one does, then the lowest bit
-    /// of its group.
-    parent: Vec<NetId>,
 }
 
-impl<'a, 'lib> Linker<'a, 'lib> {
-    fn new(module: &'a Module<'a>, library: &'lib Library) -> Self {
+impl<'a> Scope<'a> {
+    /// The scope of `module`, whose ports are ports of the design only at
+    /// the top.
+    fn new(module: &'a Module<'a>, id: usize, top: bool) -> Self {
         let mut declared: HashMap<&'a str, Declared> =
             HashMap::with_capacity(module.ports.len() + module.nets.len());
         for net in &module.nets {
@@ -577,35 +924,157 @@ impl<'a, 'lib> Linker<'a, 'lib> {
                 port: None,
                 span: port.name_span,
             });
-            entry.port = Some(port.direction);
+            entry.port = top.then_some(port.direction);
         }
-        Linker {
-            library,
+        Scope {
             module,
+            id,
+            path: String::new(),
+            breaks: Vec::new(),
+            spelled: String::new(),
             declared,
             bits: HashMap::new(),
+        }
+    }
+}
+
+/// A module instance whose body is being linked.
+struct Opened<'a> {
+    /// The scope that holds the instance.
+    outer: Scope<'a>,
+    /// The first of its leaf instances.
+    first: usize,
+    /// What is left to link of `outer`.
+    items: std::vec::IntoIter<Item<'a>>,
+}
+
+struct Linker<'a, 'lib> {
+    library: &'lib Library,
+    /// The modules an instance may name; none when one module is linked.
+    modules: HashMap<&'a str, &'a Module<'a>>,
+    scope: Scope<'a>,
+    /// The modules of the scopes down to the current one.
+    open: Vec<&'a str>,
+    /// The ports of each module instantiated so far, by name.
+    ports: HashMap<&'a str, HashMap<&'a str, &'a Port<'a>>>,
+    /// The paths taken, each with the scope that took it.
+    taken: HashMap<String, usize>,
+    /// How many scopes there have been.
+    scopes: usize,
+    /// How much expanding has taken so far.
+    spent: usize,
+    hierarchy: Hierarchy,
+    instances: Vec<CellInstance<'lib>>,
+    nets: Vec<BitNet>,
+    /// The bit that heads the group of each net bit among the bits the
+    /// assignments join: the bit itself until one does, then the lowest bit
+    /// of its group.
+    parent: Vec<NetId>,
+}
+
+impl<'a, 'lib> Linker<'a, 'lib> {
+    fn new(
+        module: &'a Module<'a>,
+        library: &'lib Library,
+        modules: HashMap<&'a str, &'a Module<'a>>,
+    ) -> Self {
+        Linker {
+            library,
+            modules,
+            scope: Scope::new(module, 0, true),
+            open: vec![module.name],
+            ports: HashMap::new(),
+            taken: HashMap::new(),
+            scopes: 1,
+            spent: 0,
+            hierarchy: Hierarchy::default(),
             instances: Vec::with_capacity(module.instances.len()),
             nets: Vec::new(),
             parent: Vec::new(),
         }
     }
 
+    /// Counts `count` objects against the bound of an expansion, which only
+    /// a netlist that may have a hierarchy has.
+    fn spend(&mut self, count: usize, span: Span) -> Result<(), LinkError> {
+        if self.modules.is_empty() {
+            return Ok(());
+        }
+        self.spent = self.spent.saturating_add(count);
+        if self.spent > MAX_EXPANSION {
+            return Err(LinkError::TooLarge {
+                what: "objects",
+                limit: MAX_EXPANSION,
+                span,
+            });
+        }
+        Ok(())
+    }
+
+    /// Takes the path of `name` in the current scope, which no other scope
+    /// may have taken.
+    fn take(&mut self, name: &str, span: Span) -> Result<(), LinkError> {
+        if self.modules.is_empty() {
+            return Ok(());
+        }
+        let path = format!("{}{name}", self.scope.path);
+        match self.taken.get(&path) {
+            Some(&scope) if scope != self.scope.id => {
+                Err(LinkError::NameCollision { name: path, span })
+            }
+            Some(_) => Ok(()),
+            None => {
+                self.taken.insert(path, self.scope.id);
+                Ok(())
+            }
+        }
+    }
+
     fn run(mut self) -> Result<Netlist<'lib>, LinkError> {
-        for port in &self.module.ports {
+        self.declare()?;
+        self.body()?;
+        Ok(self.finish())
+    }
+
+    /// Makes the net bits of the ports and of the scalar nets of the current
+    /// scope.
+    fn declare(&mut self) -> Result<(), LinkError> {
+        let module = self.scope.module;
+        self.spend(module.ports.len() + module.nets.len(), module.name_span)?;
+        for port in &module.ports {
             self.declared_bits(port.name, port.range, port.name_span)?;
         }
-        for net in &self.module.nets {
+        for net in &module.nets {
             if net.range.is_none() {
                 self.bit(net.name, None, net.name_span)?;
             }
         }
-        for item in self.items() {
-            match item {
-                Item::Instance(instance) => self.link_instance(instance)?,
-                Item::Assign(assign) => self.link_assign(assign)?,
+        Ok(())
+    }
+
+    /// Links the instances and the assignments of the current scope, and of
+    /// every module instance below it, depth first. The open module instances
+    /// are kept on a stack of their own, so that a deep hierarchy takes no
+    /// deeper one of the thread.
+    fn body(&mut self) -> Result<(), LinkError> {
+        let mut items = self.items().into_iter();
+        let mut open: Vec<Opened<'a>> = Vec::new();
+        loop {
+            match items.next() {
+                Some(Item::Instance(instance)) => {
+                    if let Some(mut child) = self.link_instance(instance)? {
+                        let inner = self.items().into_iter();
+                        child.items = std::mem::replace(&mut items, inner);
+                        open.push(child);
+                    }
+                }
+                Some(Item::Assign(assign)) => self.link_assign(assign)?,
+                None => match open.pop() {
+                    Some(child) => items = self.close(child)?,
+                    None => return Ok(()),
+                },
             }
         }
-        Ok(self.finish())
     }
 
     /// The net bit of a scalar port, or of every bit of a bus port, in the
@@ -631,11 +1100,12 @@ impl<'a, 'lib> Linker<'a, 'lib> {
     /// is reported at the first construct at fault.
     fn items(&self) -> Vec<Item<'a>> {
         let mut items: Vec<Item<'a>> = self
+            .scope
             .module
             .instances
             .iter()
             .map(Item::Instance)
-            .chain(self.module.assigns.iter().map(Item::Assign))
+            .chain(self.scope.module.assigns.iter().map(Item::Assign))
             .collect();
         items.sort_by_key(|item| match item {
             Item::Instance(instance) => instance.span.start.offset,
@@ -644,17 +1114,28 @@ impl<'a, 'lib> Linker<'a, 'lib> {
         items
     }
 
-    fn link_instance(&mut self, instance: &Instance<'a>) -> Result<(), LinkError> {
-        let cell = self
-            .library
-            .cell(instance.cell)
-            .ok_or_else(|| LinkError::UnknownCell {
-                cell: instance.cell.to_owned(),
-                span: instance.cell_span,
-            })?;
+    fn link_instance(
+        &mut self,
+        instance: &'a Instance<'a>,
+    ) -> Result<Option<Opened<'a>>, LinkError> {
+        self.spend(1, instance.name_span)?;
+        let Some(cell) = self.library.cell(instance.cell) else {
+            let Some(&module) = self.modules.get(instance.cell) else {
+                return Err(LinkError::UnknownCell {
+                    cell: instance.cell.to_owned(),
+                    span: instance.cell_span,
+                });
+            };
+            return self.open_module(instance, module).map(Some);
+        };
+        self.take(instance.name, instance.name_span)?;
         let index = self.instances.len();
+        let name = format!("{}{}", self.scope.path, instance.name);
+        if !self.modules.is_empty() {
+            self.hierarchy.breaks.push(self.scope.breaks.clone());
+        }
         self.instances.push(CellInstance {
-            name: instance.name.to_owned(),
+            name: name.clone(),
             name_span: instance.name_span,
             cell,
             pins: Vec::with_capacity(instance.connections.len()),
@@ -664,7 +1145,7 @@ impl<'a, 'lib> Linker<'a, 'lib> {
             let pin = cell
                 .pin(connection.pin)
                 .ok_or_else(|| LinkError::UnknownPin {
-                    instance: instance.name.to_owned(),
+                    instance: name.clone(),
                     cell: cell.name.clone(),
                     pin: connection.pin.to_owned(),
                     span: connection.pin_span,
@@ -675,14 +1156,14 @@ impl<'a, 'lib> Linker<'a, 'lib> {
                 .any(|other| other.pin.name == pin.name);
             if duplicate {
                 return Err(LinkError::DuplicatePin {
-                    instance: instance.name.to_owned(),
+                    instance: name.clone(),
                     pin: connection.pin.to_owned(),
                     span: connection.pin_span,
                 });
             }
             if pin.direction == Direction::Internal {
                 return Err(LinkError::InternalPin {
-                    instance: instance.name.to_owned(),
+                    instance: name.clone(),
                     cell: cell.name.clone(),
                     pin: connection.pin.to_owned(),
                     span: connection.pin_span,
@@ -690,7 +1171,7 @@ impl<'a, 'lib> Linker<'a, 'lib> {
             }
             if drives(pin.direction) && matches!(connection.value, Some(Value::Const(_))) {
                 return Err(LinkError::ConstantOutput {
-                    instance: instance.name.to_owned(),
+                    instance: name.clone(),
                     pin: connection.pin.to_owned(),
                     span: connection.span,
                 });
@@ -717,7 +1198,158 @@ impl<'a, 'lib> Linker<'a, 'lib> {
                 self.connect(net, index, connected, pin.direction, connection.span)?;
             }
         }
-        Ok(())
+        Ok(None)
+    }
+
+    /// Makes the scope of the instance of a module the current one, with the
+    /// net bits of its ports joined to what is connected to them; its body is
+    /// still to be linked.
+    fn open_module(
+        &mut self,
+        instance: &'a Instance<'a>,
+        module: &'a Module<'a>,
+    ) -> Result<Opened<'a>, LinkError> {
+        let name = format!("{}{}", self.scope.path, instance.name);
+        if self.open.contains(&module.name) {
+            return Err(LinkError::Recursion {
+                module: module.name.to_owned(),
+                instance: name,
+                span: instance.cell_span,
+            });
+        }
+        if self.open.len() > MAX_DEPTH {
+            return Err(LinkError::TooLarge {
+                what: "levels",
+                limit: MAX_DEPTH,
+                span: instance.cell_span,
+            });
+        }
+        self.take(instance.name, instance.name_span)?;
+        self.hierarchy.modules.insert(name.clone());
+
+        // What is connected, read among the names of this scope, whose net
+        // bits are thereby made first and head their wires.
+        let ports = self
+            .ports
+            .entry(module.name)
+            .or_insert_with(|| module.ports.iter().map(|port| (port.name, port)).collect());
+        let mut named = Vec::with_capacity(instance.connections.len());
+        let mut seen = HashSet::new();
+        for connection in &instance.connections {
+            let Some(&port) = ports.get(connection.pin) else {
+                return Err(LinkError::UnknownPort {
+                    instance: name,
+                    module: module.name.to_owned(),
+                    port: connection.pin.to_owned(),
+                    span: connection.pin_span,
+                });
+            };
+            if !seen.insert(port.name) {
+                return Err(LinkError::DuplicatePin {
+                    instance: name,
+                    pin: connection.pin.to_owned(),
+                    span: connection.pin_span,
+                });
+            }
+            named.push((port, connection));
+        }
+        let mut connected = Vec::with_capacity(named.len());
+        for (port, connection) in named {
+            let Some(value) = &connection.value else {
+                continue;
+            };
+            let port_width = port.range.map_or(1, Range::width);
+            self.check_width(port.name, port_width, connection.span)?;
+            let bits: Vec<Bit> = match value {
+                // Sized to the port, from its leftmost bit to its rightmost.
+                Value::Const(constant) => (0..port_width as usize)
+                    .rev()
+                    .map(|index| Bit::Const(constant.extended_bit(index)))
+                    .collect(),
+                _ => {
+                    let width = self.value_width(value);
+                    if width != port_width {
+                        return Err(LinkError::PortWidthMismatch {
+                            instance: name,
+                            port: port.name.to_owned(),
+                            port_width: port_width as u64,
+                            width: u64::try_from(width).unwrap_or(u64::MAX),
+                            span: connection.span,
+                        });
+                    }
+                    self.expanded_value(value)?
+                }
+            };
+            self.spend(bits.len(), connection.span)?;
+            if port.direction != Direction::Input
+                && bits.iter().any(|bit| matches!(bit, Bit::Const(_)))
+            {
+                return Err(LinkError::ConstantOutput {
+                    instance: name,
+                    pin: port.name.to_owned(),
+                    span: connection.span,
+                });
+            }
+            connected.push((port, bits, connection.span));
+        }
+
+        let mut scope = Scope::new(module, self.scopes, false);
+        self.scopes += 1;
+        scope.breaks = self.scope.breaks.clone();
+        scope.breaks.push(name.len());
+        scope.spelled = format!("{}{}/", self.scope.spelled, bit_name(instance.name, None));
+        scope.path = format!("{name}/");
+        let outer = std::mem::replace(&mut self.scope, scope);
+        self.open.push(module.name);
+        let first = self.instances.len();
+        self.declare()?;
+        for (port, bits, span) in connected {
+            for (inner, outer) in self.port_bits(port)?.into_iter().zip(bits) {
+                match outer {
+                    Bit::Net(outer) => self.join(outer, inner.1, span)?,
+                    Bit::Const(constant) => self.tie(inner.1, constant, span)?,
+                }
+            }
+        }
+        Ok(Opened {
+            outer,
+            first,
+            items: Vec::new().into_iter(),
+        })
+    }
+
+    /// Leaves the current module instance once its body is linked, and gives
+    /// back what is left to link of the scope that holds it.
+    fn close(&mut self, opened: Opened<'a>) -> Result<std::vec::IntoIter<Item<'a>>, LinkError> {
+        for port in &self.scope.module.ports {
+            for (index, net) in self.port_bits(port)? {
+                let mut pin = format!("{}{}", self.scope.path, port.name);
+                if let Some(index) = index {
+                    pin.push_str(&format!("[{index}]"));
+                }
+                let inside = opened.first..self.instances.len();
+                self.hierarchy
+                    .pins
+                    .insert(pin, HierarchicalPin { net, inside });
+            }
+        }
+        self.open.pop();
+        self.scope = opened.outer;
+        Ok(opened.items)
+    }
+
+    /// The bits of a port of the current scope, from the left index of its
+    /// range to the right one.
+    fn port_bits(&mut self, port: &'a Port<'a>) -> Result<Vec<(Option<i64>, NetId)>, LinkError> {
+        match port.range {
+            None => Ok(vec![(None, self.bit(port.name, None, port.name_span)?)]),
+            Some(range) => indices(range)
+                .map(|index| {
+                    let net = self.bit(port.name, Some(index), port.name_span)?;
+                    Ok((Some(index), net))
+                })
+                .collect(),
+        }
     }
 
     /// The one net bit a connection names: the whole of a scalar, or one bit
@@ -764,7 +1396,7 @@ impl<'a, 'lib> Linker<'a, 'lib> {
 
     /// Joins the bits of an assignment one by one, or ties them to its
     /// constant.
-    fn link_assign(&mut self, assign: &Assign<'a>) -> Result<(), LinkError> {
+    fn link_assign(&mut self, assign: &'a Assign<'a>) -> Result<(), LinkError> {
         let lhs_width = self.lvalue_width(&assign.lhs);
         for reference in &assign.lhs {
             self.check_width(reference.name, self.width(reference), reference.span)?;
@@ -855,6 +1487,7 @@ impl<'a, 'lib> Linker<'a, 'lib> {
     fn width(&self, reference: &NetRef<'a>) -> u128 {
         match reference.select {
             Select::Whole => self
+                .scope
                 .declared
                 .get(reference.name)
                 .and_then(|declared| declared.range)
@@ -881,6 +1514,7 @@ impl<'a, 'lib> Linker<'a, 'lib> {
     fn expanded(&mut self, reference: &NetRef<'a>) -> Result<Vec<NetId>, LinkError> {
         let range = match reference.select {
             Select::Whole => self
+                .scope
                 .declared
                 .get(reference.name)
                 .and_then(|declared| declared.range),
@@ -893,6 +1527,7 @@ impl<'a, 'lib> Linker<'a, 'lib> {
             }
             Select::Part(range) => {
                 let declared = self
+                    .scope
                     .declared
                     .get(reference.name)
                     .and_then(|declared| declared.range);
@@ -1018,22 +1653,25 @@ impl<'a, 'lib> Linker<'a, 'lib> {
             }
         }
         Netlist {
-            module: self.module.name.to_owned(),
+            module: self.scope.module.name.to_owned(),
             instances: self.instances,
             nets: self.nets,
             library: self.library,
             wires,
             wire_of,
+            // Only a module instance has made a scope beyond the top's.
+            hierarchy: (self.scopes > 1).then(|| Box::new(self.hierarchy)),
         }
     }
 
     /// The net bit that `name`, with the optional `index` of a bit select,
     /// stands for; it is created on first use.
     fn bit(&mut self, name: &'a str, index: Option<i64>, span: Span) -> Result<NetId, LinkError> {
-        if let Some(&id) = self.bits.get(&(name, index)) {
+        self.spend(1, span)?;
+        if let Some(&id) = self.scope.bits.get(&(name, index)) {
             return Ok(id);
         }
-        let declared = self.declared.get(name).copied();
+        let declared = self.scope.declared.get(name).copied();
         if declared.is_none() && index.is_some() {
             return Err(LinkError::UndeclaredBus {
                 name: name.to_owned(),
@@ -1068,10 +1706,15 @@ impl<'a, 'lib> Linker<'a, 'lib> {
                 _ => {}
             }
         }
+        self.take(name, span)?;
         let id = NetId(self.nets.len());
+        if !self.modules.is_empty() {
+            let path = format!("{}{name}", self.scope.path);
+            self.hierarchy.nets.insert((path, index), id);
+        }
         let direction = declared.and_then(|declared| declared.port);
         let mut net = BitNet {
-            name: bit_name(name, index),
+            name: format!("{}{}", self.scope.spelled, bit_name(name, index)),
             span: declared.map_or(span, |declared| declared.span),
             implicit: declared.is_none(),
             port: direction,
@@ -1089,7 +1732,7 @@ impl<'a, 'lib> Linker<'a, 'lib> {
         }
         self.nets.push(net);
         self.parent.push(id);
-        self.bits.insert((name, index), id);
+        self.scope.bits.insert((name, index), id);
         Ok(id)
     }
 }

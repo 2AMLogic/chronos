@@ -407,8 +407,18 @@ fn the_units_of_the_library_scale_every_number_once() -> R<()> {
             2.5 / cap_factor,
             0.5 / cap_factor,
         );
+        let sdc_src = format!(
+            "{sdc_src}set_max_transition 0.5 [current_design]\n\
+             set_max_capacitance 0.125 [get_ports a]\n\
+             set_max_fanout 1 [all_inputs]\nset_max_fanout 2.5 [get_ports a]"
+        );
         written.push(sdc_src.clone());
         let sdc = parse_sdc(&sdc_src, &netlist, &library)?;
+        use chronos::sdc::Limit;
+        let limits = &sdc.drive_limits;
+        assert_eq!(limits.design[&Limit::MaxTransition], 0.5 * time_factor);
+        assert_eq!(limits.ports[&a][&Limit::MaxCapacitance], 0.125 * cap_factor);
+        assert_eq!(limits.ports[&a][&Limit::MaxFanout], 2.5);
         let clock = sdc.clock("clk").ok_or("clk")?;
         assert_eq!((clock.period, clock.waveform), (100.0, [0.0, 25.0]));
         let input = sdc.port(a).ok_or("a")?;
@@ -435,6 +445,33 @@ fn the_units_of_the_library_scale_every_number_once() -> R<()> {
         );
     }
     assert_ne!(written[0], written[1]);
+    Ok(())
+}
+
+#[test]
+fn drive_limit_errors_point_to_the_unsupported_argument() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("inv_chain", &library)?;
+    for (command, needle) in [
+        ("set_max_transition -rise 2 [all_inputs]", "-rise"),
+        (
+            "set_max_transition 2 [all_outputs] -clock_path",
+            "-clock_path",
+        ),
+        ("set_max_transition 2 [get_clocks ck]", "[get_clocks ck]"),
+        ("set_max_capacitance 2 [get_nets n1]", "[get_nets n1]"),
+        ("set_max_capacitance 2 [get_pins u1/A]", "[get_pins u1/A]"),
+        ("set_max_fanout 2 [current_design extra]", "extra"),
+        ("set_max_fanout 2 [all_outputs]", "[all_outputs]"),
+        ("set_max_fanout 2 [get_ports unknown]", "unknown"),
+        ("set_max_fanout -0.1 [current_design]", "-0.1"),
+        ("set_max_transition inf [current_design]", "inf"),
+        ("set_max_transition 2 [current_design] 3", "3"),
+    ] {
+        let src = format!("create_clock -name ck -period 100\n{command}");
+        let error = parse_sdc(&src, &netlist, &library).unwrap_err();
+        assert_eq!(error.span, span_of(&src, needle, 0)?, "{command}: {error}");
+    }
     Ok(())
 }
 

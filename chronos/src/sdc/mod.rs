@@ -31,6 +31,10 @@
 //!   `-input_transition_rise`, `-input_transition_fall`, `-rise`, `-fall`,
 //!   `-min` and `-max`, on input ports, as
 //!   [below](#driving-cells);
+//! * `set_max_transition`, `set_max_capacitance` and `set_max_fanout` with
+//!   a nonnegative value and a port query or `[current_design]`. Fanout on
+//!   a port requires an input. Clock-scoped and edge-specific limits are
+//!   unsupported. Electrical limits affect guidance only.
 //! * `set_load`, with `-pin_load` or `-wire_load`; with neither, the load is
 //!   that of the wire;
 //! * `set_false_path`, `set_multicycle_path`, `set_max_delay` and
@@ -256,9 +260,9 @@ pub use crate::liberty::{Pos, Span};
 pub(crate) use model::driving_arc;
 pub use model::{
     Bound, Checks, Clock, ClockGroups, ClockLatency, ClockRatio, Constraints, Delay, DelayDerate,
-    DrivingCell, DrivingCells, Edge, Exception, FalsePath, GeneratedClock, Latency, LoadKind,
-    Loads, MinMax, MulticyclePath, Path, PathDelayBound, PathDerate, PathObjects, PortConstraints,
-    Reference, RiseFall, Selector, TimingDerate,
+    DriveLimits, DrivingCell, DrivingCells, Edge, Exception, FalsePath, GeneratedClock, Latency,
+    Limit, LoadKind, Loads, MinMax, MulticyclePath, Path, PathDelayBound, PathDerate, PathObjects,
+    PortConstraints, Reference, RiseFall, Selector, TimingDerate,
 };
 
 /// Parses an SDC file into the constraints it puts on `netlist`, with the

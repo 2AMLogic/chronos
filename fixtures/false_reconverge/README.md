@@ -119,6 +119,20 @@ With the false path the worst and the total negative slack are both -3.02 ps,
 the register path to `out1`; without it they are -13.09 ps, the path from
 `in2`.
 
+## Corners
+
+Timed at the three corners of [`../README.md`](../README.md#corners) over one
+timing graph, under the constraints of this page with their false path: the
+`slow` and `fast` libraries scale the tables and the pin capacitances of this
+one as [`../README.md`](../README.md#corners) states. The merged view has
+eight rows, two per endpoint. At `ff1/D` the `fast` corner has the least
+setup slack, 56.896 ps, and `slow` the least hold slack, 16.525 ps; at
+`ff2/D` and at `out1`, which the register path alone reaches, `slow` has the
+least setup slack and `fast` the least hold slack. `out1` has -32.2551 ps at
+`slow` against -3.02 ps at `typical`, and the `fast` corner violates
+nothing. `chronos-harness/tests/corners_sta.rs` compares each corner with a
+standalone run under the same constraints.
+
 ## Comparison with OpenSTA
 
 The oracle times the fixture exactly as `chronos::sta` does, with the

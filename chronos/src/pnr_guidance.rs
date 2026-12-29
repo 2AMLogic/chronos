@@ -21,32 +21,23 @@
 //!   fastest one is critical at the slack its period leaves. With no clock
 //!   and no stated reference there is no `T_ref`, and `criticality` is
 //!   `None`.
-//! * **Load.** The total capacitance the driver sees
-//!   ([`TimingResult::loads`]) and the number of loads, against the
-//!   `max_capacitance` of the driver pin or, where the pin states none,
-//!   the `default_max_capacitance` of the library
-//!   ([`Library::max_capacitance`]). The slack is the limit less the load.
-//!   A driver that is a port, or whose pin and library state no limit,
-//!   states `None` for the limit and the slack.
-//! * **Slew.** The largest slew at the loads of the net
-//!   ([`TimingResult::slews`]) against the smallest `max_transition` limit
-//!   among the loads ([`Library::max_transition`]). An input pin
-//!   contributes a limit only when it states one. The slew slack
-//!   is the least over the loads of a limit less the slew at that load. A
-//!   load that is a port has no limit of its own. The limit is available
-//!   even if no transition reaches the load. Slew slack requires both a
-//!   limit and a slew at the same load. Slews come from delay calculation
-//!   over the whole design, constrained or not: an input without
-//!   `set_input_transition` has 0 ps.
+//! * **Load and fanout.** Capacitance is the total the driver sees in fF
+//!   ([`TimingResult::loads`]). Fanout sums each load pin's `fanout_load`,
+//!   falling back to `default_fanout_load` and then zero. Output ports add
+//!   zero fanout load. The separate sink count counts every load terminal.
+//! * **Slew.** The driver and each sink have their own transition limit.
+//!   The net reports the smallest sink limit, the largest sink slew
+//!   ([`TimingResult::slews`]), and the least slack computed at a sink
+//!   with both a limit and a measured slew.
 //!
-//! The summary states the worst and the total negative slack over the
-//! endpoints under each analysis, as a report of [`crate::sta`] lists
-//! them, and the violations of the two limits over every pin of an instance
-//! that has a slew or drives a net: a pin whose slew is above its
-//!   `max_transition`, or whose net loads it above its `max_capacitance`
-//!   ([`LimitViolation`]). Liberty Reference Manual R-2020.09, table 1,
-//!   assigns the library defaults to output pins. OpenSTA 3.1.0 omits the
-//!   default capacitance check.
+//! Each limit is the minimum of the applicable SDC port and design limits
+//! and the effective Liberty pin limit. Liberty Reference Manual R-2020.09,
+//! table 1, assigns the library defaults to output pins. Each effective
+//! limit carries its [source](LimitSource). Slack is limit less value.
+//! The summary counts every violated (pin or port, limit) pair and states
+//! worst and total negative endpoint slack under each timing analysis.
+//! OpenSTA 3.1.0 omits the library default capacitance check.
+//!
 //!
 //! The nets are listed by name. With [`max_nets`](GuidanceOptions::max_nets)
 //! the most critical ones come first, by criticality and then by name, and
@@ -82,6 +73,8 @@ use crate::liberty::{
     Cell, ClearPreset, Direction, Expr, Library, Pin, Table, TimingSense, TimingType, Variable,
 };
 use crate::netlist::{Netlist, Terminal};
+use crate::sdc::DriveLimits;
+pub use crate::sdc::Limit;
 use crate::sta::{supports_coordinates, Analysis, TimingConstraints, TimingResult};
 
 /// The timing guidance of a design for placement and routing.
@@ -155,6 +148,7 @@ use crate::sta::{supports_coordinates, Analysis, TimingConstraints, TimingResult
 ///     interclock_uncertainty: Default::default(),
 ///     wire_caps: Default::default(), exceptions: Vec::new(), disabled: Vec::new(),
 ///     case_values: Vec::new(),
+///     drive_limits: Default::default(),
 ///     derate: Default::default(),
 /// };
 /// let timing = analyze(&netlist, &constraints)?;
@@ -165,7 +159,7 @@ use crate::sta::{supports_coordinates, Analysis, TimingConstraints, TimingResult
 /// let b = &result.nets[1];
 /// assert_eq!((b.net_name.as_str(), b.total_load_ff), ("b", 12.0));
 /// assert_eq!((b.max_cap_limit_ff, b.cap_slack_ff), (Some(8.0), Some(-4.0)));
-/// // b is a port, which has no limit of its own: its slew is stated, and
+/// // b is a port with no SDC limit: its slew is stated, and
 /// // no limit or slew slack is.
 /// assert_eq!((b.worst_sink_slew_ps, b.max_slew_limit_ps, b.slew_slack_ps), (Some(32.0), None, None));
 /// // Required at 95 ps against an arrival at 34 ps: 61 ps of setup slack,
@@ -231,6 +225,20 @@ pub fn guidance(
         .iter()
         .map(|slew| (slew.pin.as_str(), slew.slew))
         .collect();
+    let pin_of = |terminal| match terminal {
+        Terminal::Pin { instance, pin } => Some(netlist.instances[instance].pins[pin].pin),
+        Terminal::Port(_) => None,
+    };
+    let bound = |terminal, kind| {
+        effective_limit(
+            kind,
+            terminal,
+            pin_of(terminal),
+            library,
+            &constraints.drive_limits,
+        )
+    };
+    let mut violations = Vec::new();
     let mut nets = Vec::with_capacity(netlist.nets.len());
     for aliases in netlist.wires() {
         let head = aliases[0];
@@ -246,29 +254,46 @@ pub fn guidance(
                 })
         };
         let (setup, hold) = (worst(1), worst(0));
-        let pin_of = |terminal| match terminal {
-            Terminal::Pin { instance, pin } => Some(netlist.instances[instance].pins[pin].pin),
-            Terminal::Port(_) => None,
+        let driver_limit = |kind| bit.driver.and_then(|driver| bound(driver, kind));
+        let cap = driver_limit(Limit::MaxCapacitance);
+        let fanout_limit = driver_limit(Limit::MaxFanout);
+        let driver_slew = driver_limit(Limit::MaxTransition);
+        let fanout_load = loads()
+            .filter_map(|load| {
+                let pin = pin_of(load)?;
+                pin.fanout_load.or(library.default_fanout_load)
+            })
+            .sum::<f64>();
+        // Summing fractional loads rounds: 0.1 + 0.2 is not above 0.3.
+        let fanout_load = match fanout_limit {
+            Some(limit) if at_limit(fanout_load, limit.value) => limit.value,
+            _ => fanout_load,
         };
-        let drives = bit
-            .driver
-            .and_then(pin_of)
-            .filter(|pin| matches!(pin.direction, Direction::Output | Direction::Inout));
-        let max_cap_limit_ff = drives.and_then(|pin| library.max_capacitance(pin));
-        let cap_slack_ff = max_cap_limit_ff.map(|limit| limit - load.cap_ff);
+        if let Some(driver) = bit.driver {
+            for (kind, limit, value) in [
+                (Limit::MaxCapacitance, cap, load.cap_ff),
+                (Limit::MaxFanout, fanout_limit, fanout_load),
+            ] {
+                if let Some(row) =
+                    limit.and_then(|limit| limit.violation(kind, value, || name(driver)))
+                {
+                    violations.push(row);
+                }
+            }
+        }
         let sinks = loads().map(|load| {
             (
                 slews.get(name(load).as_str()).copied(),
-                pin_of(load).and_then(|pin| library.max_transition(pin)),
+                bound(load, Limit::MaxTransition),
             )
         });
         let worst_sink_slew_ps = sinks.clone().filter_map(|(slew, _)| slew).reduce(f64::max);
-        let max_slew_limit_ps = sinks
+        let sink_limit = sinks
             .clone()
             .filter_map(|(_, limit)| limit)
-            .reduce(f64::min);
+            .min_by(Bound::compare);
         let slew_slack_ps = sinks
-            .filter_map(|(slew, limit)| Some(limit? - slew?))
+            .filter_map(|(slew, limit)| Some(limit?.value - slew?))
             .reduce(f64::min);
         let driver_pin = bit.driver.map(name);
         let criticality = setup
@@ -279,10 +304,18 @@ pub fn guidance(
             driver_pin: driver_pin.clone(),
             sink_count: load.fanout,
             total_load_ff: load.cap_ff,
-            max_cap_limit_ff,
-            cap_slack_ff,
+            max_cap_limit_ff: cap.map(|b| b.value),
+            cap_limit_source: cap.map(|b| b.source),
+            cap_slack_ff: cap.map(|b| b.value - load.cap_ff),
+            fanout_load,
+            max_fanout_limit: fanout_limit.map(|b| b.value),
+            fanout_limit_source: fanout_limit.map(|b| b.source),
+            fanout_slack: fanout_limit.map(|b| b.value - fanout_load),
+            driver_slew_limit_ps: driver_slew.map(|b| b.value),
+            driver_slew_limit_source: driver_slew.map(|b| b.source),
             worst_sink_slew_ps,
-            max_slew_limit_ps,
+            max_slew_limit_ps: sink_limit.map(|b| b.value),
+            slew_limit_source: sink_limit.map(|b| b.source),
             slew_slack_ps,
             worst_setup_slack_ps: setup,
             worst_hold_slack_ps: hold,
@@ -302,27 +335,48 @@ pub fn guidance(
     } else {
         nets.sort_by(|a, b| a.net_name.cmp(&b.net_name));
     }
-    let summary = Summary {
-        worst_setup_slack_ps: worst_slack(result, Analysis::Max),
-        total_negative_setup_slack_ps: total_negative_slack(result, Analysis::Max),
-        worst_hold_slack_ps: worst_slack(result, Analysis::Min),
-        total_negative_hold_slack_ps: total_negative_slack(result, Analysis::Min),
-        electrical_violation_count: 0,
-        net_count,
-        nets_truncated,
-        reference_slack_ps: reference,
-    };
-    let violations = limit_violations(netlist, library, result, &slews);
+    // Slew is checked on both sides of a wire, including an instance pin
+    // whose timing is known even when it has no net connection.
+    let pins = netlist
+        .instances
+        .iter()
+        .enumerate()
+        .flat_map(|(instance, cell)| {
+            (0..cell.pins.len()).map(move |pin| Terminal::Pin { instance, pin })
+        });
+    let ports = netlist
+        .nets
+        .iter()
+        .enumerate()
+        .filter(|(_, bit)| bit.port.is_some())
+        .map(|(i, _)| Terminal::Port(crate::netlist::NetId(i)));
+    for terminal in pins.chain(ports) {
+        let Some(limit) = bound(terminal, Limit::MaxTransition) else {
+            continue;
+        };
+        let name = netlist.report_name(terminal);
+        if let Some(&value) = slews.get(name.as_str()) {
+            violations.extend(limit.violation(Limit::MaxTransition, value, || name));
+        }
+    }
+    violations.sort_by(|a, b| a.pin.cmp(&b.pin).then(a.kind.cmp(&b.kind)));
     let (cell_groups, buffer_cells) = if options.cell_groups {
         (cell_groups(library), buffer_cells(library))
     } else {
         (Vec::new(), Vec::new())
     };
+    let summary = Summary {
+        worst_setup_slack_ps: worst_slack(result, Analysis::Max),
+        total_negative_setup_slack_ps: total_negative_slack(result, Analysis::Max),
+        worst_hold_slack_ps: worst_slack(result, Analysis::Min),
+        total_negative_hold_slack_ps: total_negative_slack(result, Analysis::Min),
+        electrical_violation_count: violations.len(),
+        net_count,
+        nets_truncated,
+        reference_slack_ps: reference,
+    };
     Ok(Guidance {
-        summary: Summary {
-            electrical_violation_count: violations.len(),
-            ..summary
-        },
+        summary,
         nets,
         violations,
         cell_groups,
@@ -357,57 +411,109 @@ fn total_negative_slack(result: &TimingResult, analysis: Analysis) -> Option<f64
     })
 }
 
-/// The pins of the instances whose slew is above their `max_transition`, or
-/// whose net loads them above their `max_capacitance`, by pin and limit.
-fn limit_violations(
-    netlist: &Netlist<'_>,
-    library: &Library,
-    result: &TimingResult,
-    slews: &BTreeMap<&str, f64>,
-) -> Vec<LimitViolation> {
-    let mut violations = Vec::new();
-    for (instance, cell) in netlist.instances.iter().enumerate() {
-        for (at, connection) in cell.pins.iter().enumerate() {
-            let pin = connection.pin;
-            let name = netlist.report_name(Terminal::Pin { instance, pin: at });
-            let drives = matches!(pin.direction, Direction::Output | Direction::Inout);
-            if let (Some(limit), Some(value)) = (
-                library.max_capacitance(pin).filter(|_| drives),
-                connection
-                    .net
-                    .and_then(|net| result.loads.get(net.0))
-                    .map(|load| load.cap_ff),
-            ) {
-                let slack = limit - value;
-                if slack < 0.0 {
-                    violations.push(LimitViolation {
-                        pin: name.clone(),
-                        kind: Limit::MaxCapacitance,
-                        limit,
-                        value,
-                        slack,
-                    });
-                }
-            }
-            if let (Some(limit), Some(value)) = (
-                library.max_transition(pin),
-                slews.get(name.as_str()).copied(),
-            ) {
-                let slack = limit - value;
-                if slack < 0.0 {
-                    violations.push(LimitViolation {
-                        pin: name,
-                        kind: Limit::MaxTransition,
-                        limit,
-                        value,
-                        slack,
-                    });
-                }
-            }
-        }
+/// Origin of an effective electrical limit. Order breaks ties between
+/// equal values, including equal minimum slew limits at different sinks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(
+    feature = "cli",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
+pub enum LimitSource {
+    /// An SDC command on the port.
+    SdcPort,
+    /// An SDC command on the design.
+    SdcDesign,
+    /// An explicit Liberty pin attribute.
+    LibertyPin,
+    /// A Liberty library default for an output, or for the fanout of a
+    /// bidirectional driver.
+    LibertyDefault,
+}
+
+#[derive(Clone, Copy)]
+struct Bound {
+    value: f64,
+    source: LimitSource,
+}
+
+impl Bound {
+    fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        // Adding zero turns -0 into 0, so that the two tie on their source.
+        (self.value + 0.0)
+            .total_cmp(&(other.value + 0.0))
+            .then(self.source.cmp(&other.source))
     }
-    violations.sort_by(|a, b| a.pin.cmp(&b.pin).then(a.kind.cmp(&b.kind)));
-    violations
+
+    fn violation(
+        self,
+        kind: Limit,
+        value: f64,
+        name: impl FnOnce() -> String,
+    ) -> Option<LimitViolation> {
+        (value > self.value).then(|| LimitViolation {
+            pin: name(),
+            kind,
+            limit: self.value,
+            source: self.source,
+            value,
+            slack: self.value - value,
+        })
+    }
+}
+
+/// Whether `sum` differs from `limit` by no more than summation roundoff.
+fn at_limit(sum: f64, limit: f64) -> bool {
+    (sum - limit).abs() <= 1e-9 * limit.abs().max(1.0)
+}
+
+fn effective_limit(
+    kind: Limit,
+    terminal: Terminal,
+    pin: Option<&Pin>,
+    library: &Library,
+    sdc: &DriveLimits,
+) -> Option<Bound> {
+    let liberty = pin.and_then(|pin| {
+        let (explicit, effective) = match kind {
+            Limit::MaxCapacitance => (pin.max_capacitance, library.max_capacitance(pin)),
+            Limit::MaxTransition => (pin.max_transition, library.max_transition(pin)),
+            // Only a driver is asked for this limit, so a bidirectional
+            // pin here drives its net and takes the output default.
+            Limit::MaxFanout => (
+                pin.max_fanout,
+                library.max_fanout(pin).or(library
+                    .default_max_fanout
+                    .filter(|_| pin.direction == Direction::Inout)),
+            ),
+        };
+        effective.map(|value| Bound {
+            value,
+            source: if explicit.is_some() {
+                LimitSource::LibertyPin
+            } else {
+                LimitSource::LibertyDefault
+            },
+        })
+    });
+    let port = match terminal {
+        Terminal::Port(id) => sdc.ports.get(&id).and_then(|limits| limits.get(&kind)),
+        Terminal::Pin { .. } => None,
+    };
+    [
+        port.map(|&value| Bound {
+            value,
+            source: LimitSource::SdcPort,
+        }),
+        sdc.design.get(&kind).map(|&value| Bound {
+            value,
+            source: LimitSource::SdcDesign,
+        }),
+        liberty,
+    ]
+    .into_iter()
+    .flatten()
+    .min_by(Bound::compare)
 }
 
 /// The cells of `library` that can stand in for one another, as the
@@ -841,7 +947,7 @@ pub struct Summary {
     /// The sum of the negative hold slacks over the endpoints in ps, zero
     /// where none is negative, or `None` where no endpoint has a hold path.
     pub total_negative_hold_slack_ps: Option<f64>,
-    /// How many pins break a drive limit: the length of
+    /// How many (terminal, limit) pairs violate a rule: the length of
     /// [`Guidance::violations`].
     pub electrical_violation_count: usize,
     /// How many net bits the design has, those left out of
@@ -866,11 +972,26 @@ pub struct NetGuidance {
     pub sink_count: u32,
     /// The capacitance its driver sees in fF.
     pub total_load_ff: f64,
-    /// The `max_capacitance` of its driver in fF, the pin's own or the
-    /// library's default; `None` where neither states one.
+    /// Effective capacitance limit of its driver in fF.
     pub max_cap_limit_ff: Option<f64>,
     /// The limit less the load in fF; negative when the load breaks it.
     pub cap_slack_ff: Option<f64>,
+    /// Source of the effective capacitance limit.
+    pub cap_limit_source: Option<LimitSource>,
+    /// Sum of Liberty fanout loads at the instance pins on the wire.
+    pub fanout_load: f64,
+    /// Effective driver fanout limit, in fanout loads.
+    pub max_fanout_limit: Option<f64>,
+    /// Source of the effective fanout limit.
+    pub fanout_limit_source: Option<LimitSource>,
+    /// Driver fanout limit less the sum of fanout loads.
+    pub fanout_slack: Option<f64>,
+    /// Effective transition limit on the driver in ps.
+    pub driver_slew_limit_ps: Option<f64>,
+    /// Source of the driver's transition limit.
+    pub driver_slew_limit_source: Option<LimitSource>,
+    /// Source of the smallest transition limit among sinks.
+    pub slew_limit_source: Option<LimitSource>,
     /// The largest slew at its loads in ps, over both edges and analyses;
     /// `None` where timing reaches no load.
     pub worst_sink_slew_ps: Option<f64>,
@@ -891,35 +1012,18 @@ pub struct NetGuidance {
     pub criticality: Option<f64>,
 }
 
-/// A drive limit of the Liberty format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Limit {
-    /// `max_capacitance`: the capacitance a pin may drive, in fF.
-    MaxCapacitance,
-    /// `max_transition`: the largest slew at a pin, in ps.
-    MaxTransition,
-}
-
-impl fmt::Display for Limit {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::MaxCapacitance => "max_capacitance",
-            Self::MaxTransition => "max_transition",
-        })
-    }
-}
-
 /// A pin that breaks a drive limit.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LimitViolation {
-    /// The pin, as `instance/pin`.
+    /// Port name or `instance/pin`.
     pub pin: String,
     /// The limit it breaks.
     pub kind: Limit,
-    /// The limit, in fF or in ps, the pin's own or the library's default.
+    /// Source of the effective limit.
+    pub source: LimitSource,
+    /// The limit in fF, ps or fanout loads.
     pub limit: f64,
-    /// What the pin has: the load it drives in fF, or its largest slew in
-    /// ps.
+    /// The measured value in the same units as the limit.
     pub value: f64,
     /// The limit less the value; negative.
     pub slack: f64,

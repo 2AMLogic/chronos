@@ -1,0 +1,7 @@
+set_max_transition 11 [get_ports in1]
+set_max_transition 25 [current_design]
+set_max_transition 100 [get_ports out1]
+set_max_capacitance 0.125 [get_ports in1]
+set_max_capacitance 0.25 [current_design]
+set_max_fanout 4 [get_ports in1]
+set_max_fanout 2 [current_design]

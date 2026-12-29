@@ -8,8 +8,9 @@ for flip-flops clock-to-output delay and slew, setup and hold times and,
 for a flip-flop with an asynchronous clear, a preset or both, the delay and
 transition from each pin's assertion to each output and its recovery and
 removal times, besides the leakage of every resting state of a flip-flop,
-the energy of its clock edges and that of the data, clear and preset edges
-that move no output. For a latch it measures data-to-output
+the energy of its clock edges, that of the output edges a clear or preset
+assertion causes and that of the data, clear and preset edges that move no
+output. For a latch it measures data-to-output
 and enable-to-output delay and transition and setup and hold times against
 the closing edge of the enable, the same assertion, recovery and removal
 tables for an asynchronous clear or preset pin, the leakage of every
@@ -119,8 +120,8 @@ different limits.
   them is also the cell's `cell_leakage_power`, the value a tool uses
   when no condition holds. Ngspice takes no `.meas` on an `.op`
   analysis, so the operating point is a 1 ps transient that starts there
-  and changes nothing; its average supply current equals the operating
-  point to six digits.
+  and changes nothing, at `reltol=1e-5`; at ngspice's default tolerance
+  such a transient can drift from the operating point it starts at.
 - **Internal energy.** Each arc on an output has one `internal_power`
   group over input slew and load, from the same runs as its delay: the
   supply source's current is integrated over the whole run. Per output
@@ -334,15 +335,20 @@ asynchronous pins inactive and data stable around every measured edge.
   stores the bit, the clock returns and, for a requested active clock
   level, captures the same bit again. The data then takes its requested
   level. Each ramp ends at least `settle_ps` before the next
-  starts. After `settle_ps` the cell rests for `rest_ps` (2 ns by default),
-  and supply current is averaged over the latter half. Over that same
+  starts. After `settle_ps` the cell rests for `leakage_rest_ps` (100 µs by
+  default), and supply current is averaged over the latter half; the time
+  step may grow to a thousandth of that rest. Over that same
   window, each output must stay at the rail its function predicts for
   the requested bit, within 5 % of the supply voltage. If the measurement
-  fails, ngspice retries that state once with an extra `rest_ps` of settling
-  time between ramps and before sampling. This gives a delayed internal
-  clock more time to close before D changes. A second failure stops
-  characterization. The current after an edge takes about a nanosecond
-  to settle in the MOS fixtures. A
+  fails, ngspice retries that state once with an extra `rest_ps` (2 ns by
+  default) of settling time between ramps and before sampling. This gives a
+  delayed internal clock more time to close before D changes. A second
+  failure stops characterization. The rest is long because a node left
+  between off transistors settles only as the inverse of the time since the
+  last edge: nanoseconds after it, a transistor-level flip-flop can still
+  draw hundreds of times its leakage
+  ([SKY130 probe](probes/sky130/README.md)). The toggle decks of the energy
+  tables rest for `rest_ps`. A
   `leakage_power` group per state holds that current times the supply
   under a `when` condition ANDing each input in pin order with the state
   variable or its inverse, e.g. `!CK&!D&!IQ` through `CK&D&IQ` for DFF,
@@ -376,8 +382,7 @@ asynchronous pins inactive and data stable around every measured edge.
   bit, is divided equally among the output pins. Each output has one
   group without a `when`, holding its share on the rise and on the fall:
   the edge already tells the old bit, and a condition on it made OpenSTA
-  weigh the bit twice and count half the energy of a toggling Q. No energy
-  is measured for an output edge that clear or preset causes. Summing all
+  weigh the bit twice and count half the energy of a toggling Q. Summing all
   selected output shares and the
   active clock group gives the capture energy once. A whole holding
   cycle uses both clock edges for the same state; a changing cycle uses
@@ -389,6 +394,30 @@ asynchronous pins inactive and data stable around every measured edge.
   energy allocation is calibrated with equal simultaneous loads; a
   two-dimensional Liberty table cannot describe arbitrary combinations
   of different output loads.
+- **Assertion edges.** An output that a clear or preset assertion switches
+  has one more `internal_power` group per such pin, with that pin as its
+  `related_pin` and no `when`, as the timing arc has none. It states the
+  table of the output's edge alone: `fall_power` for an output that falls,
+  such as Q on a clear, and `rise_power` for one that rises, such as QN on a
+  clear. The index columns are the slew of the asserting pin and the load.
+- **Their decks.** One deck per pin and grid point is the deck of the
+  [assertion tables](#flip-flops) with every output loaded, the
+  assertion at least 1 ns after the clock returned and at least 2 ns plus
+  `settle_ps` of rest after its ramp. The supply is integrated from the
+  start of the ramp to the end of the run. The energy is that charge times
+  the supply, less the leakage of the asserted state over the rest, less
+  C·V² for each output that rises and nothing for one that falls. It is
+  divided equally among the output pins, so the groups of one pin sum to the
+  energy of the event once. There is no hold baseline to subtract. As with
+  the capture energy, the division assumes equal loads. The tests compare
+  the sum with a hand-written deck for `DFFRN`, `DFFNP` and `DFFRP` at two
+  slews and two loads; they agree within 0.01 fJ with ngspice 47 at 1.2 V
+  and 25 °C (`cargo test -p chronos-char --test sequential_ngspice --
+  --nocapture mos_reset_flip_flops_assert mos_flip_flop_with_clear`).
+- **Consumers.** OpenSTA 3.1.0 also draws on these groups for ordinary
+  clocked switching when the reset pin has nonzero switching activity, which
+  `set_case_analysis` alone did not remove in our runs. See
+  [the recorded readings](tests/data/opensta/README.md#assertion-energy-of-a-flip-flop).
 - **Data, clear and preset edges.** An edge of one of these pins that
   leaves the stored bit and every output where they were has an
   `internal_power` group on the switching pin, with the pin as its own
@@ -414,9 +443,13 @@ asynchronous pins inactive and data stable around every measured edge.
   times the supply less the leakage of the state the edge rests in, with no
   load deducted. It is signed: a rising D with the clock low reads about
   −4.5 fJ on `DFFRN` and the fall 18.9 fJ.
-- **Scope.** The clock power groups cover the inactive-reset case. No
-  energy is stated for an asynchronous assertion that switches an output,
-  for simultaneous input transitions or for clock edges during reset.
+- **Scope.** The clock power groups cover the inactive-reset case. The
+  assertion groups are measured with the clock at its inactive level and the
+  other asynchronous pin inactive, and their lack of a `when` is no claim
+  about other states. Unmeasured are an output edge a pin causes with the
+  clock at its active level or with the other pin held, one caused by
+  releasing a pin while the other is held, simultaneous input transitions and
+  clock edges during reset. Latches have no assertion energy.
 
 ## Latches
 
@@ -607,6 +640,10 @@ combinational), conditional timing groups, current-source models and a
 capsaicin backend are outside this implementation.
 
 ## Reproduce the comparisons
+
+For a comparison with the published Liberty of three SKY130 HD cells, opt-in
+and outside CI, see [the SKY130 probe](probes/sky130/README.md). The
+comparisons below use this repository's own decks.
 
 Run the following from the workspace root.
 

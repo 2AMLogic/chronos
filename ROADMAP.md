@@ -65,6 +65,17 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    arc with the oracle under both settings of the option. An arc without the
    table of the edge it drives is a typed error once a path needs it, and a
    reset fed from the register's own output is a loop.
+   The analysis runs at several corners over one timing topology
+   (#196): `chronos::sta::analyze_corners` links the netlist against each
+   corner's library. It builds and levelizes the graph once, then rebinds
+   its arcs in place at each corner. A pin or arc mismatch identifies the
+   corner and the cell. Each corner's result is that of a standalone run, and a merged view
+   states the least slack and the winning corner per endpoint, kind of check
+   and analysis, setup, hold, recovery and removal apart. Every fixture is
+   timed at three corners, two of them derived from the shared files by
+   scaling their numbers ([`fixtures/README.md` §Corners](fixtures/README.md#corners)),
+   and the merged view of `async_reset` agrees with three OpenSTA reports
+   of its corner libraries within 0.0001 ps. Parallel corners are not done.
 4. **SDC drives fixture timing, with timing exceptions.** The fixtures use
    `TimingConstraints::try_from` to analyze the clocks, I/O delays, transitions
    and loads in their committed `.sdc` files (#39, #56, #84). A vertex keeps
@@ -370,14 +381,15 @@ plan step 5 as the README states it. The next work is the first item of
 ## Later
 
 - **Extend the cell characterizer** (plan step 6) to the energy it leaves
-  out: the output edges a clear or preset causes, and the clock edges of a
-  flip-flop while one is asserted (combinational cells, flip-flops and
+  out: the output edges a clear or preset causes on a latch, or on a flip-flop
+  with the clock at its active level, the other pin held or on the release of
+  one of two asserted pins, and the clock edges of a flip-flop while one is
+  asserted (combinational cells, flip-flops and
   latches have their leakage and the energy of the edges that change their
   outputs, #174, #182, #217; flip-flops and latches that of the input edges
-  that change none, #233, #256)
+  that change none, #233, #256; flip-flops that of the output edges of an
+  assertion with the clock at rest, #263)
   ([`README.md` §Why build this](README.md#why-build-this), item 2).
-- **In-process multi-corner STA**: all PVT/RC corners over one compiled timing
-  graph (README §Why build this, item 1). The plan has no step for it.
 - **Structured JSON timing diagnostics from the engine** (README §Why build
   this, item 3). Slack histograms and critical-path breakdowns are there
   (#250, [`docs/timing-diagnostics.md`](docs/timing-diagnostics.md)). The
@@ -395,6 +407,9 @@ plan step 5 as the README states it. The next work is the first item of
   times a 1102-cell block of the repository's own with `chronos::sta` and
   with OpenSTA 3.1.0 as separate engines
   ([`chronos-harness/probes/sky130/README.md`](chronos-harness/probes/sky130/README.md)).
+  For the characterizer, `scripts/sky130-char-probe.sh` (#252) compares
+  three transistor-level cells with the same file
+  ([`chronos-char/probes/sky130/README.md`](chronos-char/probes/sky130/README.md)).
   `chronos::sta` stops at the Liberty model, on `normalized_voltage`, four
   `timing_type` values and the scalar template the format defines (#218),
   and the Verilog reader stops on the constant pin connection and the

@@ -319,7 +319,8 @@ impl Reset<'_> {
 /// the input threshold at `assert_at_ps`, then holds the asserted level.
 /// The output settles past `horizon_ps` before its final level is read.
 /// Every asynchronous pin of the cell other than `pin` and `asserted` rests
-/// at its inactive level.
+/// at its inactive level. The same deck gives the energy of the event: the
+/// supply charge from the start of the assertion ramp to the end of the run.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Assertion<'a> {
     pub clock: &'a str,
@@ -351,6 +352,9 @@ pub struct Assertion<'a> {
     /// The full rail-to-rail duration of each clock ramp, in ps.
     pub clock_ramp_ps: f64,
     pub load_ff: f64,
+    /// Load every output equally for cell-wide energy measurements. Timing
+    /// assertions load only the observed output.
+    pub load_all_outputs: bool,
     /// The input threshold voltages of a rising and a falling crossing.
     pub rise_v: f64,
     pub fall_v: f64,
@@ -390,10 +394,13 @@ pub struct Outcome {
     /// from the start of the return ramp to the start of the next ramp of
     /// the deck, the second from the start of the measured ramp to the end
     /// of the run. Each still holds the leakage current the cell draws over
-    /// the rest that follows its ramp, of `rest_ps` picoseconds.
+    /// the rest that follows its ramp, of `rest_ps` picoseconds. An
+    /// assertion has no return window: its second window runs from the
+    /// start of the assertion ramp to the end of the run.
     pub supply_fc: [f64; 2],
     /// How long the cell rested after the return ramp, within its window,
-    /// and after the measured ramp until the end of the run, in ps.
+    /// and after the measured ramp, or the assertion ramp, until the end of
+    /// the run, in ps.
     pub rest_ps: [f64; 2],
 }
 
@@ -547,7 +554,10 @@ pub trait Simulator {
     /// transition into the reset state, searching from the start of the
     /// assertion ramp. If the output has not settled at the opposite rail
     /// at that point or the transition cannot be measured, return an
-    /// outcome without a delay.
+    /// outcome without a delay. Also return in `supply_fc[1]` the supply
+    /// charge from the start of the assertion ramp to the end of the run,
+    /// and in `rest_ps[1]` the time from the end of the ramp to the end of
+    /// the run, from which the energy of the event is read.
     fn assert(
         &self,
         _cell: &Cell,

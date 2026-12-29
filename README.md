@@ -7,7 +7,7 @@ multi-corner digital sign-off and agent-first JSON diagnostics.
 **Status.** The differential timing harness and gate-level fixtures are
 available, along with the Liberty front end — a lossless group parser and a
 typed library model with normalized units — and NLDM table interpolation.
-The structural Verilog reader links netlists against the Liberty model, and
+The structural Verilog reader links netlists, flat or hierarchical, against the Liberty model, and
 the timing graph supports topological levelization and combinational loop
 detection. STA propagates arrivals, slews and slack under constraints read
 from SDC or built in Rust, with register-to-register setup and hold checks
@@ -29,10 +29,10 @@ The SDC reader models clocks, clock groups, uncertainty between two clocks,
 I/O delays and timing exceptions, and `set_driving_cell`: a Liberty cell
 drives an input port, which takes the load-dependent delay and the transition
 of the cell's arc at the load of its net, as OpenSTA 3.1.0 reads it, on
-[seven cases](chronos-harness/tests/data/opensta/driving_cell/README.md)
-compared with the oracle. The SPEF reader computes Elmore delays and
-estimates delay and
-slew from two moments. STA uses the extracted net load and, by default, the
+[six cases](chronos-harness/tests/data/opensta/driving_cell/README.md)
+compared with the oracle, with the ideal-clock case compared by slack.
+The SPEF reader computes Elmore delays and estimates delay and slew from
+two moments. STA uses the extracted net load and, by default, the
 Elmore wire delay, and reproduces the hand derivation of a sixth fixture
 (`rc_pipeline`). By default a slew passes through a wire unchanged; a second
 wire model propagates the two-moment delay and degrades the slew along a wire,
@@ -40,7 +40,14 @@ between the thresholds of the library and those of the wire; a third meets the
 two moments with the ramp of the driver.
 The analysis returns the delay of every cell arc and wire and the value of
 every check that an arrival reaches, and `chronos::sdf` writes them as an
-SDF 3.0 file for back-annotation.
+SDF 3.0 file for back-annotation. `chronos::sta::analyze_corners` times one
+netlist at several corners, each with a library and a SPEF file of its own,
+over one timing graph built once: each corner's analysis is a standalone
+one, and a merged view gives the least slack and the winning corner at every
+endpoint for each kind of check, setup, hold, recovery and removal apart. The
+six fixtures run at three corners, two derived by scaling the shared library
+([`fixtures/README.md` §Corners](fixtures/README.md#corners)), and the
+merged view of `async_reset` agrees with OpenSTA on all three.
 The Liberty model reads the slew thresholds and the slew derate of a library,
 and its leakage and internal power data.
 
@@ -55,7 +62,8 @@ delay and finds setup and hold times by bisection, each capture judged by the
 captured level and a stated rise of the clock-to-output delay, and, for a
 flip-flop with an asynchronous clear or preset pin, recovery and removal
 times, judged by the captured level, and the leakage of every resting
-state, the energy of the clock edges of a flip-flop, and that of the data,
+state, the energy of the clock edges of a flip-flop, that of the output edges
+its clear or preset assertion causes, and that of the data,
 clear and preset edges that move no output, in power groups conditional on
 the stored bit. For a cell with a `latch` group it
 measures data-to-output and enable-to-output delay against hand-written decks
@@ -66,8 +74,9 @@ energy of the data through the open latch. The example includes an inverter,
 a NAND2, four D flip-flops, two D latches and a comparison of STA with a
 whole-chain simulation; the tests check the power tables against
 ideal-switch fixtures and read them back with OpenSTA. The power of an output
-switched by a flip-flop's clear or preset, and of a latch's data or
-asynchronous pin transitions that change no output, remain future work.
+switched by a latch's clear or preset, and by a flip-flop's in states the
+characterizer does not simulate (the clock at its active level, the other pin
+held, or the release of one of two asserted pins), remains future work.
 
 The `chronos macro-model` command writes a black-box Liberty timing model of a
 block from its linked netlist, SDC constraints and SPEF, with a JSON summary of
