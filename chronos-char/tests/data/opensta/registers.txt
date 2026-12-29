@@ -20,13 +20,13 @@ Path Type: min
    0.0000    0.0000   clock network delay (ideal)
    0.0000    0.0000   clock reconvergence pessimism
              0.0000 ^ u1/CK (DFFRP)
-   0.6458    0.6458   library removal time
-             0.6458   data required time
+  -2.2708   -2.2708   library removal time
+            -2.2708   data required time
 -------------------------------------------------------------
-             0.6458   data required time
+            -2.2708   data required time
             -0.0000   data arrival time
 -------------------------------------------------------------
-            -0.6458   slack (VIOLATED)
+             2.2708   slack (MET)
 
 
 Startpoint: d (input port clocked by clk)
@@ -47,13 +47,13 @@ Path Type: min
    0.0000    0.0000   clock network delay (ideal)
    0.0000    0.0000   clock reconvergence pessimism
              0.0000 ^ u1/CK (DFFRP)
-   8.7830    8.7830   library hold time
-             8.7830   data required time
+   5.3889    5.3889   library hold time
+             5.3889   data required time
 -------------------------------------------------------------
-             8.7830   data required time
+             5.3889   data required time
             -0.0000   data arrival time
 -------------------------------------------------------------
-            -8.7830   slack (VIOLATED)
+            -5.3889   slack (VIOLATED)
 
 
 Startpoint: rn (input port clocked by clk)
@@ -74,13 +74,13 @@ Path Type: max
    0.0000 1000.0000   clock network delay (ideal)
    0.0000 1000.0000   clock reconvergence pessimism
           1000.0000 ^ u1/CK (DFFRP)
- -45.7378  954.2621   library recovery time
-           954.2621   data required time
+ -42.7778  957.2222   library recovery time
+           957.2222   data required time
 -------------------------------------------------------------
-           954.2621   data required time
+           957.2222   data required time
             -0.0000   data arrival time
 -------------------------------------------------------------
-           954.2621   slack (MET)
+           957.2222   slack (MET)
 
 
 Startpoint: u1 (rising edge-triggered flip-flop clocked by clk)
@@ -93,9 +93,9 @@ Path Type: max
    0.0000    0.0000   clock clk (rise edge)
    0.0000    0.0000   clock network delay (ideal)
    0.0000    0.0000 ^ u1/CK (DFFRP)
- 105.6436  105.6436 ^ u1/QN (DFFRP)
-   0.0000  105.6436 ^ qn (out)
-           105.6436   data arrival time
+  96.1824   96.1824 ^ u1/QN (DFFRP)
+   0.0000   96.1824 ^ qn (out)
+            96.1824   data arrival time
 
 1000.0000 1000.0000   clock clk (rise edge)
    0.0000 1000.0000   clock network delay (ideal)
@@ -104,9 +104,9 @@ Path Type: max
           1000.0000   data required time
 -------------------------------------------------------------
           1000.0000   data required time
-          -105.6436   data arrival time
+           -96.1824   data arrival time
 -------------------------------------------------------------
-           894.3564   slack (MET)
+           903.8175   slack (MET)
 
 
 Startpoint: rn (input port clocked by clk)
@@ -127,13 +127,13 @@ Path Type: min
    0.0000    0.0000   clock network delay (ideal)
    0.0000    0.0000   clock reconvergence pessimism
              0.0000 ^ u1/CK (DFFRP)
- -45.6754  -45.6754   library removal time
-           -45.6754   data required time
+ -42.7153  -42.7153   library removal time
+           -42.7153   data required time
 -------------------------------------------------------------
-           -45.6754   data required time
+           -42.7153   data required time
             -0.0000   data arrival time
 -------------------------------------------------------------
-            45.6754   slack (MET)
+            42.7153   slack (MET)
 
 
 Startpoint: p (input port clocked by clk)
@@ -154,26 +154,26 @@ Path Type: min
    0.0000    0.0000   clock network delay (ideal)
    0.0000    0.0000   clock reconvergence pessimism
              0.0000 ^ u1/CK (DFFRP)
-   0.6458    0.6458   library removal time
-             0.6458   data required time
+  -2.2708   -2.2708   library removal time
+            -2.2708   data required time
 -------------------------------------------------------------
-             0.6458   data required time
+            -2.2708   data required time
             -0.0000   data arrival time
 -------------------------------------------------------------
-            -0.6458   slack (VIOLATED)
+             2.2708   slack (MET)
 
 
 Group                  Internal  Switching    Leakage      Total
                           Power      Power      Power      Power (Watts)
 ----------------------------------------------------------------
-Sequential             7.79e-06   0.00e+00   5.99e-04   6.07e-04 100.0%
+Sequential             8.75e-06   0.00e+00   5.99e-04   6.08e-04 100.0%
 Combinational          0.00e+00   0.00e+00   0.00e+00   0.00e+00   0.0%
 Clock                  0.00e+00   0.00e+00   0.00e+00   0.00e+00   0.0%
 Macro                  0.00e+00   0.00e+00   0.00e+00   0.00e+00   0.0%
 Pad                    0.00e+00   0.00e+00   0.00e+00   0.00e+00   0.0%
 ----------------------------------------------------------------
-Total                  7.79e-06   0.00e+00   5.99e-04   6.07e-04 100.0%
-                           1.3%       0.0%      98.7%
+Total                  8.75e-06   0.00e+00   5.99e-04   6.08e-04 100.0%
+                           1.4%       0.0%      98.6%
 
 ## latch_reset.lib: LATHR and LATLRP, the same reports
 

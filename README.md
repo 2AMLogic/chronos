@@ -51,7 +51,8 @@ delay and finds setup and hold times by bisection, each capture judged by the
 captured level and a stated rise of the clock-to-output delay, and, for a
 flip-flop with an asynchronous clear or preset pin, recovery and removal
 times, judged by the captured level, and the leakage of every resting
-state, the energy of the clock edges of a flip-flop, and that of the data,
+state, the energy of the clock edges of a flip-flop, that of the output edges
+its clear or preset assertion causes, and that of the data,
 clear and preset edges that move no output, in power groups conditional on
 the stored bit. For a cell with a `latch` group it
 measures data-to-output and enable-to-output delay against hand-written decks
@@ -62,8 +63,9 @@ energy of the data through the open latch. The example includes an inverter,
 a NAND2, four D flip-flops, two D latches and a comparison of STA with a
 whole-chain simulation; the tests check the power tables against
 ideal-switch fixtures and read them back with OpenSTA. The power of an output
-switched by a flip-flop's clear or preset, and of a latch's data or
-asynchronous pin transitions that change no output, remain future work.
+switched by a latch's clear or preset, and by a flip-flop's in states the
+characterizer does not simulate (the clock at its active level, the other pin
+held, or the release of one of two asserted pins), remains future work.
 
 The `chronos macro-model` command writes a black-box Liberty timing model of a
 block from its linked netlist, SDC constraints and SPEF, with a JSON summary of
