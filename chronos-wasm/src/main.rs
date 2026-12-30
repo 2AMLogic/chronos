@@ -14,7 +14,7 @@ use std::io::{self, Read};
 use std::process::ExitCode;
 
 use chronos::graph::{EdgeKind, TimingGraph, VertexId};
-use chronos::liberty::{parse as parse_library, Direction, Library, TimingSense};
+use chronos::liberty::{parse as parse_library, Direction, Library};
 use chronos::netlist::{link_design, parse as parse_verilog, Design, Module, Netlist, Terminal};
 use chronos::sta::{
     analyze_and_build_graph, Adjustment, Analysis, AnalysisOptions, ClockLimits, LimitKind,
@@ -182,14 +182,6 @@ fn direction_name(dir: Direction) -> &'static str {
         Direction::Output => "output",
         Direction::Inout => "inout",
         Direction::Internal => "internal",
-    }
-}
-
-fn sense_name(sense: TimingSense) -> &'static str {
-    match sense {
-        TimingSense::PositiveUnate => "positive_unate",
-        TimingSense::NegativeUnate => "negative_unate",
-        TimingSense::NonUnate => "non_unate",
     }
 }
 
@@ -509,49 +501,28 @@ fn format_response(
     // Critical path is paths[0] (overall worst slack; or worst setup path if preferred).
     let critical = paths.first();
 
-    // Annotate graph vertices and edges with worst slack, arrivals, slews, and critical flags.
+    // Annotate graph vertices with worst slack, arrivals and slews, and edges with delays.
     let v_len = graph.vertices.len();
     let e_len = graph.edges.len();
     let mut v_worst_slack: Vec<Option<f64>> = vec![None; v_len];
-    let mut v_worst_setup: Vec<Option<f64>> = vec![None; v_len];
-    let mut v_worst_hold: Vec<Option<f64>> = vec![None; v_len];
     let mut v_arrival_max: Vec<Option<f64>> = vec![None; v_len];
     let mut v_slew_max: Vec<Option<f64>> = vec![None; v_len];
-    let mut v_on_crit = vec![false; v_len];
-    let mut v_on_capt = vec![false; v_len];
 
-    let mut e_worst_slack: Vec<Option<f64>> = vec![None; e_len];
     let mut e_delay_max: Vec<Option<f64>> = vec![None; e_len];
-    let mut e_on_crit = vec![false; e_len];
-    let mut e_on_capt = vec![false; e_len];
 
-    for (p_idx, p) in paths.iter().enumerate() {
-        let is_crit = p_idx == 0;
+    for p in &paths {
         for (i, pt) in p.points.iter().enumerate() {
             if let Some(&vid) = vertex_by_pin.get(&pt.pin) {
                 min_opt(&mut v_worst_slack[vid], p.slack);
-                match p.analysis {
-                    Analysis::Max => {
-                        min_opt(&mut v_worst_setup[vid], p.slack);
-                        max_opt(&mut v_arrival_max[vid], pt.arrival);
-                        max_opt(&mut v_slew_max[vid], pt.slew);
-                    }
-                    Analysis::Min => {
-                        min_opt(&mut v_worst_hold[vid], p.slack);
-                    }
-                }
-                if is_crit {
-                    v_on_crit[vid] = true;
+                if p.analysis == Analysis::Max {
+                    max_opt(&mut v_arrival_max[vid], pt.arrival);
+                    max_opt(&mut v_slew_max[vid], pt.slew);
                 }
                 if i > 0 {
                     if let Some(&prev_vid) = vertex_by_pin.get(&p.points[i - 1].pin) {
                         if let Some(eid) = find_edge_between(graph, prev_vid, vid) {
-                            min_opt(&mut e_worst_slack[eid], p.slack);
                             if p.analysis == Analysis::Max || e_delay_max[eid].is_none() {
                                 max_opt(&mut e_delay_max[eid], pt.delay - pt.clock_latency);
-                            }
-                            if is_crit {
-                                e_on_crit[eid] = true;
                             }
                         }
                     }
@@ -560,17 +531,11 @@ fn format_response(
         }
         for (i, pt) in p.capture_points.iter().enumerate() {
             if let Some(&vid) = vertex_by_pin.get(&pt.pin) {
-                if is_crit {
-                    v_on_capt[vid] = true;
-                }
                 if i > 0 {
                     if let Some(&prev_vid) = vertex_by_pin.get(&p.capture_points[i - 1].pin) {
                         if let Some(eid) = find_edge_between(graph, prev_vid, vid) {
                             if e_delay_max[eid].is_none() {
                                 max_opt(&mut e_delay_max[eid], pt.delay - pt.clock_latency);
-                            }
-                            if is_crit {
-                                e_on_capt[eid] = true;
                             }
                         }
                     }
@@ -846,14 +811,9 @@ fn format_response(
         j.field_str("direction", direction_name(vertex.direction));
         j.field_usize("level", vertex.level);
         j.field_bool("is_clock", vertex.clock);
-        j.field_bool("is_endpoint", vertex.is_end_point());
         j.field_opt_f64("worst_slack_ps", v_worst_slack[vid]);
-        j.field_opt_f64("worst_setup_slack_ps", v_worst_setup[vid]);
-        j.field_opt_f64("worst_hold_slack_ps", v_worst_hold[vid]);
         j.field_opt_f64("arrival_max_ps", v_arrival_max[vid]);
         j.field_opt_f64("slew_max_ps", v_slew_max[vid]);
-        j.field_bool("on_critical_path", v_on_crit[vid]);
-        j.field_bool("on_capture_path", v_on_capt[vid]);
         j.end_obj();
     }
     j.end_arr();
@@ -861,14 +821,14 @@ fn format_response(
     j.key("edges");
     j.begin_arr();
     for (eid, edge) in graph.edges.iter().enumerate() {
-        let (kind, net_name, is_spef_net, sense) = match edge.kind {
+        let (kind, net_name, is_spef_net) = match edge.kind {
             EdgeKind::Net(nid) => {
                 let n = netlist.nets[nid.0].name.as_str();
                 let annotated =
                     spef_net_names.contains(n) || e_delay_max[eid].is_some_and(|d| d > 0.0);
-                ("net", Some(n), annotated, None)
+                ("net", Some(n), annotated)
             }
-            EdgeKind::Arc { sense, .. } => ("arc", None, false, sense.map(sense_name)),
+            EdgeKind::Arc { .. } => ("arc", None, false),
         };
         j.begin_obj();
         j.field_usize("id", eid);
@@ -877,38 +837,7 @@ fn format_response(
         j.field_str("kind", kind);
         j.field_opt_str("net_name", net_name);
         j.field_bool("has_spef", is_spef_net);
-        j.field_opt_str("timing_sense", sense);
-        j.field_opt_f64("delay_max_ps", e_delay_max[eid]);
-        j.field_opt_f64("worst_slack_ps", e_worst_slack[eid]);
-        j.field_bool("on_critical_path", e_on_crit[eid]);
-        j.field_bool("on_capture_path", e_on_capt[eid]);
         j.end_obj();
-    }
-    j.end_arr();
-
-    j.key("checks");
-    j.begin_arr();
-    let mut seen_check_pairs: HashSet<(usize, usize)> = HashSet::new();
-    for (vid, vertex) in graph.vertices.iter().enumerate() {
-        for chk in &vertex.checks {
-            let pair = (vid, chk.related.0);
-            if !seen_check_pairs.insert(pair) {
-                continue;
-            }
-            let pin_label = netlist.report_name(vertex.terminal);
-            let clk_label = netlist.report_name(graph.vertices[chk.related.0].terminal);
-            j.begin_obj();
-            j.field_usize("pin_vertex", vid);
-            j.field_usize("clock_vertex", chk.related.0);
-            j.field_opt_str("instance", terminal_instance_name(netlist, vertex.terminal));
-            j.field_str("cell_type", terminal_cell_type(netlist, vertex.terminal));
-            j.field_str("pin", &pin_label);
-            j.field_str("clock_pin", &clk_label);
-            j.field_opt_f64("setup_slack_ps", v_worst_setup[vid]);
-            j.field_opt_f64("hold_slack_ps", v_worst_hold[vid]);
-            j.field_bool("on_critical_path", v_on_crit[vid]);
-            j.end_obj();
-        }
     }
     j.end_arr();
 
@@ -1564,8 +1493,14 @@ mod tests {
             ),
             "{worst}"
         );
+        assert!(
+            stages
+                .windows(2)
+                .any(|w| w[0]["pin"] == "ff1/RN" && w[1]["pin"] == "ff1/Q"),
+            "{worst}"
+        );
         // The graph carries the clear arc as an edge from the reset pin to
-        // the output of ff1, with its delay and the slack of the path.
+        // the output of ff1.
         let nodes = report["graph"]["nodes"].as_array().unwrap();
         let id_of = |label: &str| {
             nodes
@@ -1583,23 +1518,7 @@ mod tests {
                     && e["to"].as_u64() == Some(id_of("ff1/Q"))
             })
             .unwrap_or_else(|| panic!("no edge from ff1/RN to ff1/Q in {report}"));
-        assert_eq!(
-            (
-                clear["kind"].as_str(),
-                clear["timing_sense"].as_str(),
-                clear["delay_max_ps"].as_f64(),
-                clear["worst_slack_ps"].as_f64(),
-                clear["on_critical_path"].as_bool(),
-            ),
-            (
-                Some("arc"),
-                Some("positive_unate"),
-                Some(23.2),
-                Some(-21.95),
-                Some(true)
-            ),
-            "{clear}"
-        );
+        assert_eq!(clear["kind"], "arc", "{clear}");
         // Each check of the reset pin is reported under its own name.
         assert!(
             json.contains("\"check_type\":\"recovery\"")
