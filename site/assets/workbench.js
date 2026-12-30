@@ -521,7 +521,6 @@ function renderPathTables(resp) {
 function renderTimingGraphSvg(resp) {
   const nodes = resp.graph.nodes;
   const edges = resp.graph.edges;
-  const checks = resp.graph.checks;
   const activePath = resp.paths[state.selectedPathIndex] || null;
 
   if (!nodes.length) {
