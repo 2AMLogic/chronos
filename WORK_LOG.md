@@ -12,6 +12,12 @@ _None yet._
 
 ### 2026-12-30
 
+- **Issue #159** (closed): Remove the detailed STA API that lost its only caller (analyze_detailed)
+- **PR #301**: Return the linked netlist and constraints from the harness fixture loader
+- **Issue #165** (closed): Return the linked netlist and constraints from the harness fixture loader
+- **PR #300**: Drop the graph fields chronos-wasm emits that the workbench never reads
+- **Issue #177** (closed): Remove the graph fields chronos-wasm emits that the workbench never reads
+- **PR #299**: docs: Guide document maintenance update
 - **PR #296**: Support edge-specific I/O delays with multiple clock references
 - **Issue #294** (closed): Support -rise, -fall, -clock_fall and -add_delay on set_input_delay and set_output_delay
 

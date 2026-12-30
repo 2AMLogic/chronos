@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-30T01:02:32Z (snapshot; compare against live labels)_
+_Generated: 2026-12-30T22:44:24Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -64,9 +64,6 @@ _None._
 
 ## Proposed (Architect / Hermit)
 
-- **#159**: Remove the detailed STA API that lost its only caller (analyze_detailed) *(hermit)* *(held)*
-- **#165**: Return the linked netlist and constraints from the harness fixture loader *(hermit)* *(held)*
-- **#177**: Remove the graph fields chronos-wasm emits that the workbench never reads *(hermit)* *(held)*
 - **#240**: Reuse STA's capture-edge and analysis rules in macro-model extraction *(hermit)*
 - **#242**: Compute per-wire routing guidance in one sink pass *(hermit)*
 - **#244**: Share the sequential characterizer’s resting-state enumeration *(hermit)*
@@ -97,6 +94,6 @@ _None._
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
 | Curated | 0 |
-| Architect / Hermit proposals | 15 |
+| Architect / Hermit proposals | 12 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
