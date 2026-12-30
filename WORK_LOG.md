@@ -10,8 +10,52 @@ _None yet._
 
 ## Entries
 
+### 2026-12-30
+
+- **PR #296**: Support edge-specific I/O delays with multiple clock references
+- **Issue #294** (closed): Support -rise, -fall, -clock_fall and -add_delay on set_input_delay and set_output_delay
+
 ### 2026-12-29
 
+- **PR #297**: Support multi-corner timing and electrical guidance in chronos guidance
+- **PR #293**: Measure clear and preset energy across sequential states
+- **PR #282**: Add request-driven multi-corner characterization to chronos-char
+- **PR #292**: Read set_timing_derate on named cells and nets, and -cell_check
+- **PR #291**: Read the SDC files that OpenSTA and OpenROAD write with write_sdc
+- **PR #280**: Time several corners from chronos report, on several threads
+- **PR #284**: Characterize tri-state buffers and inverters
+- **PR #283**: Check clock gating setup and hold, and read set_clock_gating_check
+- **PR #285**: Time three-state control arcs and non-sequential setup and hold checks
+- **PR #273**: Read set_driving_cell in SDC and compute input transitions from the driving cell
+- **PR #274**: Compare chronos-char with the published SKY130 HD Liberty
+- **PR #270**: feat: check SDC electrical limits and weighted fanout in guidance
+- **PR #202**: feat(sta): time one netlist at several corners over one timing graph
+- **PR #266**: feat(netlist): flatten hierarchical multi-module netlists with OpenSTA differential tests
+- **PR #265**: feat(char): measure flip-flop output energy of clear and preset assertions
+- **PR #259**: Read set_case_analysis in SDC and propagate constants through STA
+- **PR #262**: chronos-char: passive data, clear, preset and enable input energy on latches
+- **PR #260**: feat(cli): time a design with chronos report, guidance and sdf
+- **PR #245**: feat(sdc): read create_generated_clock and time divided clocks
+- **Issue #295** (closed): Support multi-corner timing and electrical guidance in chronos guidance (--corner, --corner-spef, --threads)
+- **Issue #289** (closed): Measure the clear and preset energy the characterizer still leaves out
+- **Issue #279** (closed): Add a chronos-char command that characterizes a set of cells from one request file
+- **Issue #288** (closed): Read set_timing_derate on named cells and nets, and -cell_check
+- **Issue #287** (closed): Read the SDC files that OpenSTA and OpenROAD write with write_sdc
+- **Issue #290** (closed): Characterize latch output-switching internal_power on asynchronous clear and preset assertions
+- **Issue #278** (closed): Run several corners from the chronos command, with one thread per corner
+- **Issue #277** (closed): Characterize tri-state buffers and inverters
+- **Issue #275** (closed): Check clock gating setup and hold, and read set_clock_gating_check
+- **Issue #276** (closed): Time three-state enable and disable arcs, and the non-sequential setup and hold checks
+- **Issue #267** (closed): Read set_driving_cell in SDC and compute input transitions from the driving cell
+- **Issue #252** (closed): Characterize a few SKY130 cells and compare them with the published Liberty
+- **Issue #268** (closed): Read set_max_transition, set_max_capacitance and set_max_fanout in SDC and check them
+- **Issue #196** (closed): Run all corners in one timing analysis over a shared graph
+- **Issue #264** (closed): Flatten hierarchical multi-module structural Verilog netlists in chronos::netlist::link with OpenSTA differential verification
+- **Issue #263** (closed): Measure output-pin switching power arcs from asynchronous reset and set assertions on flip-flops
+- **Issue #255** (closed): Read set_case_analysis in SDC and propagate constant pin/port values through STA
+- **Issue #256** (closed): Characterize passive data, clear and preset pin internal energy on latches in chronos-char
+- **Issue #249** (closed): Add a `chronos` command that times a design and prints the JSON report
+- **Issue #231** (closed): Read create_generated_clock and time paths of a divided clock
 - **PR #258**: feat(sdc): read set_clock_groups and uncertainty between two clocks
 - **Issue #251** (closed): Read `set_clock_groups` and uncertainty between two clocks
 

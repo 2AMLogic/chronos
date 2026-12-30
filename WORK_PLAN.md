@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-29T00:44:19Z (snapshot; compare against live labels)_
+_Generated: 2026-12-30T01:02:32Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -24,8 +24,7 @@ _None._
 
 `loom:important`; taken before unlabelled work.
 
-- **#231**: Read create_generated_clock and time paths of a divided clock
-- **#249**: Add a `chronos` command that times a design and prints the JSON report
+_None._
 
 ## Ready
 
@@ -43,19 +42,13 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#196**: Run all corners in one timing analysis over a shared graph
-- **#231**: Read create_generated_clock and time paths of a divided clock
-- **#249**: Add a `chronos` command that times a design and prints the JSON report
-- **#252**: Characterize a few SKY130 cells and compare them with the published Liberty
-- **#255**: Read set_case_analysis in SDC and propagate constant pin/port values through STA
-- **#256**: Characterize passive data, clear and preset pin internal energy on latches in chronos-char
+_None._
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#245**: feat(sdc): read create_generated_clock and time divided clocks
-- **#259**: Read set_case_analysis in SDC and propagate constants through STA
+_None._
 
 ## Approved (Awaiting Merge)
 
@@ -67,12 +60,7 @@ _None._
 
 Issues carrying `loom:curated`.
 
-- **#196**: Run all corners in one timing analysis over a shared graph *(curated)*
-- **#231**: Read create_generated_clock and time paths of a divided clock *(curated)*
-- **#249**: Add a `chronos` command that times a design and prints the JSON report *(curated)*
-- **#252**: Characterize a few SKY130 cells and compare them with the published Liberty *(curated)*
-- **#255**: Read set_case_analysis in SDC and propagate constant pin/port values through STA *(curated)*
-- **#256**: Characterize passive data, clear and preset pin internal energy on latches in chronos-char *(curated)*
+_None._
 
 ## Proposed (Architect / Hermit)
 
@@ -85,6 +73,12 @@ Issues carrying `loom:curated`.
 - **#246**: Declare Liberty timing_type names beside their enum variants *(hermit)*
 - **#247**: Share the Liberty table and arc readers copied across chronos-char tests *(hermit)*
 - **#248**: Share the oracle agreement assertion and live-oracle skip across chronos-harness tests *(hermit)*
+- **#269**: Remove the chronos_report and chronos_sdf examples that chronos report and chronos sdf replace *(hermit)*
+- **#271**: Declare wire model names once, beside WireModel *(hermit)*
+- **#272**: Declare timing_sense names once, beside TimingSense *(hermit)*
+- **#281**: Move each relinked netlist into the timing graph without cloning it *(hermit)*
+- **#286**: Reuse one timing-constraint copy while generated clocks settle *(hermit)*
+- **#298**: Remove Cursor::rewind_to by scanning Liberty bus ranges on a local cursor copy *(hermit)*
 
 ## Epics
 
@@ -96,13 +90,13 @@ _None._
 |------|-------|
 | Operator merge-risk holds | 0 |
 | Very important | 0 |
-| Important | 2 |
+| Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 6 |
+| In Progress (`loom:building`) | 0 |
 | Held, no other bucket | 1 |
-| PRs awaiting review | 2 |
+| PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
-| Curated | 6 |
-| Architect / Hermit proposals | 9 |
+| Curated | 0 |
+| Architect / Hermit proposals | 15 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
