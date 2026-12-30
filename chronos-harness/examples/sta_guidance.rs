@@ -105,13 +105,8 @@ fn run(mut args: impl Iterator<Item = String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let loaded = match chronos_harness::design::with_design(
-        fixture,
-        &library,
-        fixture.sdc(),
-        |netlist, _| Ok(pins_and_nets(netlist)),
-    ) {
-        Ok(loaded) => loaded,
+    let loaded = match chronos_harness::design::load(fixture, &library, fixture.sdc()) {
+        Ok((netlist, _)) => pins_and_nets(&netlist),
         Err(error) => {
             eprintln!("{error}");
             return ExitCode::FAILURE;

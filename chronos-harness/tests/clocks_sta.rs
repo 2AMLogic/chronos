@@ -68,10 +68,9 @@ fn case(fixture: &Fixture, case: &str) -> R<PathBuf> {
 /// constraints.
 fn analyze(fixture: &Fixture, sdc: &std::path::Path) -> R<(TimingConstraints, TimingResult)> {
     let library = design::library()?;
-    design::with_design(fixture, &library, sdc, |netlist, constraints| {
-        let result = sta::analyze(netlist, &constraints)?;
-        Ok((constraints, result))
-    })
+    let (netlist, constraints) = design::load(fixture, &library, sdc)?;
+    let result = sta::analyze(&netlist, &constraints)?;
+    Ok((constraints, result))
 }
 
 /// The text the oracle printed for a case, captured from a real run of it.
@@ -705,19 +704,16 @@ fn the_difference_of_an_early_and_a_late_source_latency_is_given_back() -> R<()>
     // Without the option the check pays the difference: its setup slack is
     // 4 ps worse, and the report no longer matches the oracle's.
     let library = design::library()?;
-    let (constraints, uncredited) =
-        design::with_design(fixture, &library, &sdc, |netlist, constraints| {
-            let result = sta::analyze_with_options(
-                netlist,
-                &constraints,
-                None,
-                &sta::AnalysisOptions {
-                    clock_reconvergence: false,
-                    ..sta::AnalysisOptions::default()
-                },
-            )?;
-            Ok((constraints, result))
-        })?;
+    let (netlist, constraints) = design::load(fixture, &library, &sdc)?;
+    let uncredited = sta::analyze_with_options(
+        &netlist,
+        &constraints,
+        None,
+        &sta::AnalysisOptions {
+            clock_reconvergence: false,
+            ..sta::AnalysisOptions::default()
+        },
+    )?;
     let max = path(&uncredited, "ff2/D", Analysis::Max);
     assert_eq!(
         credit_of(max),

@@ -75,10 +75,15 @@ fn fresh(fixture: &Fixture, options: &GuidanceOptions) -> R<GuidanceReport> {
         slew_thresholds: library.slew_thresholds,
         ..AnalysisOptions::default()
     };
-    let mut report =
-        design::with_design(fixture, &library, fixture.sdc(), |netlist, constraints| {
-            design::guidance(netlist, &library, fixture, &constraints, &analysis, options)
-        })?;
+    let (netlist, constraints) = design::load(fixture, &library, fixture.sdc())?;
+    let mut report = design::guidance(
+        &netlist,
+        &library,
+        fixture,
+        &constraints,
+        &analysis,
+        options,
+    )?;
     report.round();
     Ok(report)
 }
@@ -87,25 +92,24 @@ fn fresh(fixture: &Fixture, options: &GuidanceOptions) -> R<GuidanceReport> {
 fn guidance_requires_net_loads_for_the_same_bits_in_order() -> R<()> {
     let library = design::library()?;
     let fixture = fixtures::by_name("inv_chain").unwrap();
-    design::with_design(fixture, &library, fixture.sdc(), |netlist, constraints| {
-        let mut timing = chronos::sta::analyze(netlist, &constraints)?;
-        let options = GuidanceOptions::default();
-        let check = |timing: &chronos::sta::TimingResult| {
-            assert_eq!(
-                guidance(netlist, &library, &constraints, timing, &options),
-                Err(GuidanceError::NetLoadMismatch)
-            );
-        };
-        timing.loads.swap(0, 1);
-        check(&timing);
-        timing.loads.swap(0, 1);
-        let last = timing.loads.last_mut().unwrap();
-        last.name.push_str("_other");
-        check(&timing);
-        timing.loads.pop();
-        check(&timing);
-        Ok(())
-    })
+    let (netlist, constraints) = design::load(fixture, &library, fixture.sdc())?;
+    let mut timing = chronos::sta::analyze(&netlist, &constraints)?;
+    let options = GuidanceOptions::default();
+    let check = |timing: &chronos::sta::TimingResult| {
+        assert_eq!(
+            guidance(&netlist, &library, &constraints, timing, &options),
+            Err(GuidanceError::NetLoadMismatch)
+        );
+    };
+    timing.loads.swap(0, 1);
+    check(&timing);
+    timing.loads.swap(0, 1);
+    let last = timing.loads.last_mut().unwrap();
+    last.name.push_str("_other");
+    check(&timing);
+    timing.loads.pop();
+    check(&timing);
+    Ok(())
 }
 
 #[test]
@@ -113,41 +117,40 @@ fn a_clockless_register_launch_keeps_slew_without_timing_its_clock_network() -> 
     let library = design::library()?;
     let fixture = fixtures::by_name("reg_to_reg").unwrap();
     let sdc = fixture.dir().join("exceptions/delay_no_clock.sdc");
-    design::with_design(fixture, &library, sdc, |netlist, constraints| {
-        let timing = chronos::sta::analyze(netlist, &constraints)?;
-        let [path] = timing.paths.as_slice() else {
-            panic!("expected one bounded data path");
-        };
-        let launch = &path.points[0];
-        assert_eq!(launch.pin, "ff1/CK");
-        assert_eq!(path.endpoint, "ff2/D");
-        assert_eq!(launch.arrival, 0.0);
-        assert!((launch.slew - 14.75).abs() <= TOLERANCE);
-        assert!((path.slack + 25.5815).abs() <= TOLERANCE);
-        for point in &path.points {
-            let slack = timing
-                .slacks
-                .iter()
-                .find(|slack| slack.pin == point.pin && slack.analysis == path.analysis)
-                .unwrap_or_else(|| panic!("missing slack at {}", point.pin));
-            assert!((slack.slack - path.slack).abs() <= TOLERANCE, "{slack:?}");
-        }
-        for pin in ["clk", "ckbuf1/A", "ckbuf1/Z", "ckbuf2/A", "ckbuf2/Z"] {
-            assert!(timing.slacks.iter().all(|slack| slack.pin != pin), "{pin}");
-        }
-        let engine = guidance(
-            netlist,
-            &library,
-            &constraints,
-            &timing,
-            &GuidanceOptions::default(),
-        )?;
-        let report = GuidanceReport::from_guidance(fixture.top(), &engine);
-        let net = |name| report.nets.iter().find(|net| net.net_name == name).unwrap();
-        assert_eq!(net("clk").worst_setup_slack_ps, None);
-        assert!((net("clk1").worst_setup_slack_ps.unwrap() - path.slack).abs() <= TOLERANCE);
-        Ok(())
-    })
+    let (netlist, constraints) = design::load(fixture, &library, sdc)?;
+    let timing = chronos::sta::analyze(&netlist, &constraints)?;
+    let [path] = timing.paths.as_slice() else {
+        panic!("expected one bounded data path");
+    };
+    let launch = &path.points[0];
+    assert_eq!(launch.pin, "ff1/CK");
+    assert_eq!(path.endpoint, "ff2/D");
+    assert_eq!(launch.arrival, 0.0);
+    assert!((launch.slew - 14.75).abs() <= TOLERANCE);
+    assert!((path.slack + 25.5815).abs() <= TOLERANCE);
+    for point in &path.points {
+        let slack = timing
+            .slacks
+            .iter()
+            .find(|slack| slack.pin == point.pin && slack.analysis == path.analysis)
+            .unwrap_or_else(|| panic!("missing slack at {}", point.pin));
+        assert!((slack.slack - path.slack).abs() <= TOLERANCE, "{slack:?}");
+    }
+    for pin in ["clk", "ckbuf1/A", "ckbuf1/Z", "ckbuf2/A", "ckbuf2/Z"] {
+        assert!(timing.slacks.iter().all(|slack| slack.pin != pin), "{pin}");
+    }
+    let engine = guidance(
+        &netlist,
+        &library,
+        &constraints,
+        &timing,
+        &GuidanceOptions::default(),
+    )?;
+    let report = GuidanceReport::from_guidance(fixture.top(), &engine);
+    let net = |name| report.nets.iter().find(|net| net.net_name == name).unwrap();
+    assert_eq!(net("clk").worst_setup_slack_ps, None);
+    assert!((net("clk1").worst_setup_slack_ps.unwrap() - path.slack).abs() <= TOLERANCE);
+    Ok(())
 }
 
 #[test]
@@ -163,50 +166,49 @@ fn an_ideal_clock_timed_at_an_output_reports_slack_on_every_net() -> R<()> {
 fn check_clock_output(propagation_command: &str) -> R<()> {
     let library = design::library()?;
     let fixture = fixtures::by_name("inv_chain").unwrap();
-    design::with_design(fixture, &library, fixture.sdc(), |netlist, _| {
-        let sdc = format!(
-            "\
-            create_clock -name ck -period 100 [get_ports in1]\n\
-            set_input_transition 20 [get_ports in1]\n\
-            {propagation_command}\n\
-            set_output_delay 5 -clock ck [get_ports out1]\n"
+    let (netlist, _) = design::load(fixture, &library, fixture.sdc())?;
+    let sdc = format!(
+        "\
+        create_clock -name ck -period 100 [get_ports in1]\n\
+        set_input_transition 20 [get_ports in1]\n\
+        {propagation_command}\n\
+        set_output_delay 5 -clock ck [get_ports out1]\n"
+    );
+    let constraints = TimingConstraints::try_from(&sdc::parse(&sdc, &netlist, &library)?)?;
+    let timing = chronos::sta::analyze(&netlist, &constraints)?;
+    assert_eq!(timing.paths.len(), 2);
+    for path in &timing.paths {
+        assert_eq!(path.endpoint, "out1");
+        assert_eq!(path.points.len(), 10);
+        for point in &path.points {
+            let slack = timing
+                .slacks
+                .iter()
+                .find(|slack| slack.pin == point.pin && slack.analysis == path.analysis)
+                .unwrap_or_else(|| panic!("missing slack at {}", point.pin));
+            assert!((slack.slack - path.slack).abs() <= TOLERANCE, "{slack:?}");
+        }
+    }
+    let report = guidance(
+        &netlist,
+        &library,
+        &constraints,
+        &timing,
+        &GuidanceOptions::default(),
+    )?;
+    assert_eq!(report.nets.len(), 5);
+    for net in &report.nets {
+        assert!(
+            (net.worst_setup_slack_ps.unwrap() + 51.64).abs() <= TOLERANCE,
+            "{net:?}"
         );
-        let constraints = TimingConstraints::try_from(&sdc::parse(&sdc, netlist, &library)?)?;
-        let timing = chronos::sta::analyze(netlist, &constraints)?;
-        assert_eq!(timing.paths.len(), 2);
-        for path in &timing.paths {
-            assert_eq!(path.endpoint, "out1");
-            assert_eq!(path.points.len(), 10);
-            for point in &path.points {
-                let slack = timing
-                    .slacks
-                    .iter()
-                    .find(|slack| slack.pin == point.pin && slack.analysis == path.analysis)
-                    .unwrap_or_else(|| panic!("missing slack at {}", point.pin));
-                assert!((slack.slack - path.slack).abs() <= TOLERANCE, "{slack:?}");
-            }
-        }
-        let report = guidance(
-            netlist,
-            &library,
-            &constraints,
-            &timing,
-            &GuidanceOptions::default(),
-        )?;
-        assert_eq!(report.nets.len(), 5);
-        for net in &report.nets {
-            assert!(
-                (net.worst_setup_slack_ps.unwrap() + 51.64).abs() <= TOLERANCE,
-                "{net:?}"
-            );
-            assert!(
-                (net.worst_hold_slack_ps.unwrap() - 100.72).abs() <= TOLERANCE,
-                "{net:?}"
-            );
-            assert_eq!(net.criticality, Some(1.0), "{net:?}");
-        }
-        Ok(())
-    })
+        assert!(
+            (net.worst_hold_slack_ps.unwrap() - 100.72).abs() <= TOLERANCE,
+            "{net:?}"
+        );
+        assert_eq!(net.criticality, Some(1.0), "{net:?}");
+    }
+    Ok(())
 }
 
 /// Query the external oracle on the same netlist and SDC as the in-process test.
@@ -619,27 +621,26 @@ fn a_faster_virtual_clock_changes_criticality_at_fixed_slack() -> R<()> {
 fn an_untimed_sink_still_reports_its_slew_limit() -> R<()> {
     let library = design::library()?;
     let fixture = fixtures::by_name("inv_chain").unwrap();
-    design::with_design(fixture, &library, fixture.sdc(), |netlist, _| {
-        let constraints = TimingConstraints::try_from(&sdc::parse("", netlist, &library)?)?;
-        let report = design::guidance(
-            netlist,
-            &library,
-            fixture,
-            &constraints,
-            &AnalysisOptions::default(),
-            &GuidanceOptions::default(),
-        )?;
-        let input = report
-            .nets
-            .iter()
-            .find(|net| net.net_name == "in1")
-            .unwrap();
-        assert_eq!(input.max_slew_limit_ps, Some(100.0));
-        // Delay calculation reaches a port that no constraint times.
-        assert_eq!(input.worst_sink_slew_ps, Some(0.0));
-        assert_eq!(input.slew_slack_ps, Some(100.0));
-        Ok(())
-    })
+    let (netlist, _) = design::load(fixture, &library, fixture.sdc())?;
+    let constraints = TimingConstraints::try_from(&sdc::parse("", &netlist, &library)?)?;
+    let report = design::guidance(
+        &netlist,
+        &library,
+        fixture,
+        &constraints,
+        &AnalysisOptions::default(),
+        &GuidanceOptions::default(),
+    )?;
+    let input = report
+        .nets
+        .iter()
+        .find(|net| net.net_name == "in1")
+        .unwrap();
+    assert_eq!(input.max_slew_limit_ps, Some(100.0));
+    // Delay calculation reaches a port that no constraint times.
+    assert_eq!(input.worst_sink_slew_ps, Some(0.0));
+    assert_eq!(input.slew_slack_ps, Some(100.0));
+    Ok(())
 }
 
 /// For each net bit, the names of its driver and its loads, by net name.
@@ -775,12 +776,11 @@ fn every_net_matches_the_captured_oracle_guidance() -> R<()> {
         let library = design::library()?;
         let report = fresh(fixture, &GuidanceOptions::default())?;
         let oracle = captured(fixture.name)?;
-        let (stated, off) = design::with_design(fixture, &library, fixture.sdc(), |netlist, _| {
-            let stated = check_nets(&report, &oracle, &pins_of(netlist), TOLERANCE, &|| {
-                fixture.name.to_owned()
-            });
-            Ok((stated, off_the_worst_paths(fixture, netlist, &report)?))
-        })?;
+        let (netlist, _) = design::load(fixture, &library, fixture.sdc())?;
+        let stated = check_nets(&report, &oracle, &pins_of(&netlist), TOLERANCE, &|| {
+            fixture.name.to_owned()
+        });
+        let off = off_the_worst_paths(fixture, &netlist, &report)?;
         assert!(stated > 0, "{}", fixture.name);
         off_the_worst_paths_count += off;
     }
@@ -835,15 +835,14 @@ fn rc_pipeline_names_its_wire_model_and_states_its_tolerance() -> R<()> {
         )),
         "the capture names its delay calculator"
     );
-    let stated = design::with_design(fixture, &library, fixture.sdc(), |netlist, _| {
-        Ok(check_nets(
-            &report,
-            &oracle,
-            &pins_of(netlist),
-            RC_WIRE_TOLERANCE,
-            &|| "rc_pipeline".to_owned(),
-        ))
-    })?;
+    let (netlist, _) = design::load(fixture, &library, fixture.sdc())?;
+    let stated = check_nets(
+        &report,
+        &oracle,
+        &pins_of(&netlist),
+        RC_WIRE_TOLERANCE,
+        &|| "rc_pipeline".to_owned(),
+    );
     assert!(stated > 0);
     Ok(())
 }
@@ -1554,22 +1553,20 @@ fn the_live_oracle_guidance_matches() -> R<()> {
     for fixture in fixtures::lumped() {
         let library = design::library()?;
         let report = fresh(fixture, &GuidanceOptions::default())?;
-        design::with_design(fixture, &library, fixture.sdc(), |netlist, _| {
-            let (pins, nets) = oracle_objects(netlist);
-            let pins: Vec<&str> = pins.iter().map(String::as_str).collect();
-            let nets: Vec<&str> = nets.iter().map(String::as_str).collect();
-            let run = StaRun::of(fixture).digits(6);
-            let out = sta.guidance(&run, &pins, &nets)?;
-            assert!(out.errors.is_empty(), "{}: {:?}", fixture.name, out.errors);
-            check_nets(
-                &report,
-                &out.guidance,
-                &pins_of(netlist),
-                TOLERANCE,
-                &|| fixture.name.to_owned(),
-            );
-            Ok(())
-        })?;
+        let (netlist, _) = design::load(fixture, &library, fixture.sdc())?;
+        let (pins, nets) = oracle_objects(&netlist);
+        let pins: Vec<&str> = pins.iter().map(String::as_str).collect();
+        let nets: Vec<&str> = nets.iter().map(String::as_str).collect();
+        let run = StaRun::of(fixture).digits(6);
+        let out = sta.guidance(&run, &pins, &nets)?;
+        assert!(out.errors.is_empty(), "{}: {:?}", fixture.name, out.errors);
+        check_nets(
+            &report,
+            &out.guidance,
+            &pins_of(&netlist),
+            TOLERANCE,
+            &|| fixture.name.to_owned(),
+        );
     }
     Ok(())
 }
@@ -1790,57 +1787,55 @@ fn a_clock_timed_at_an_output_honors_the_timing_exceptions() -> R<()> {
     let fixture = fixtures::by_name("inv_chain").unwrap();
     let sta = OpenSta::discover()?;
     let path = std::env::temp_dir().join(format!("chronos-clock-exc-{}.sdc", std::process::id()));
-    design::with_design(fixture, &library, fixture.sdc(), |netlist, _| {
-        for (mode, (command, setup)) in ["", "set_propagated_clock [get_clocks ck]"]
-            .into_iter()
-            .flat_map(|mode| CLOCK_EXCEPTIONS.map(|case| (mode, case)))
-        {
-            let text = format!(
-                "create_clock -name ck -period 100 [get_ports in1]\n\
-                 set_input_transition 20 [get_ports in1]\n\
-                 {mode}\n\
-                 set_output_delay 5 -clock ck [get_ports out1]\n\
-                 {command}\n"
-            );
-            let constraints = TimingConstraints::try_from(&sdc::parse(&text, netlist, &library)?)?;
-            let timing = chronos::sta::analyze(netlist, &constraints)?;
-            let report = GuidanceReport::from_guidance(
-                fixture.top(),
-                &guidance(
-                    netlist,
-                    &library,
-                    &constraints,
-                    &timing,
-                    &GuidanceOptions::default(),
-                )?,
-            );
-            let net = report.nets.iter().find(|net| net.net_name == "n2").unwrap();
-            match (net.worst_setup_slack_ps, setup) {
-                (Some(ours), Some(theirs)) => {
-                    assert!((ours - theirs).abs() <= TOLERANCE, "{command}: {ours}")
-                }
-                (ours, theirs) => assert_eq!(ours, theirs, "{command}"),
+    let (netlist, _) = design::load(fixture, &library, fixture.sdc())?;
+    for (mode, (command, setup)) in ["", "set_propagated_clock [get_clocks ck]"]
+        .into_iter()
+        .flat_map(|mode| CLOCK_EXCEPTIONS.map(|case| (mode, case)))
+    {
+        let text = format!(
+            "create_clock -name ck -period 100 [get_ports in1]\n\
+             set_input_transition 20 [get_ports in1]\n\
+             {mode}\n\
+             set_output_delay 5 -clock ck [get_ports out1]\n\
+             {command}\n"
+        );
+        let constraints = TimingConstraints::try_from(&sdc::parse(&text, &netlist, &library)?)?;
+        let timing = chronos::sta::analyze(&netlist, &constraints)?;
+        let report = GuidanceReport::from_guidance(
+            fixture.top(),
+            &guidance(
+                &netlist,
+                &library,
+                &constraints,
+                &timing,
+                &GuidanceOptions::default(),
+            )?,
+        );
+        let net = report.nets.iter().find(|net| net.net_name == "n2").unwrap();
+        match (net.worst_setup_slack_ps, setup) {
+            (Some(ours), Some(theirs)) => {
+                assert!((ours - theirs).abs() <= TOLERANCE, "{command}: {ours}")
             }
-            if let Some(sta) = &sta {
-                std::fs::write(&path, &text)?;
-                let pins = pins_of(netlist);
-                let oracle_pins: Vec<&str> = pins.values().flatten().map(String::as_str).collect();
-                let oracle_pins: Vec<&str> = oracle_pins
-                    .into_iter()
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                let nets: Vec<&str> = pins.keys().map(String::as_str).collect();
-                let run = StaRun::of(fixture).sdc(&path).digits(6);
-                let out = sta.guidance(&run, &oracle_pins, &nets)?;
-                assert!(out.errors.is_empty(), "{command}: {:?}", out.errors);
-                check_nets(&report, &out.guidance, &pins, TOLERANCE, &|| {
-                    command.to_owned()
-                });
-            }
+            (ours, theirs) => assert_eq!(ours, theirs, "{command}"),
         }
-        Ok(())
-    })?;
+        if let Some(sta) = &sta {
+            std::fs::write(&path, &text)?;
+            let pins = pins_of(&netlist);
+            let oracle_pins: Vec<&str> = pins.values().flatten().map(String::as_str).collect();
+            let oracle_pins: Vec<&str> = oracle_pins
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let nets: Vec<&str> = pins.keys().map(String::as_str).collect();
+            let run = StaRun::of(fixture).sdc(&path).digits(6);
+            let out = sta.guidance(&run, &oracle_pins, &nets)?;
+            assert!(out.errors.is_empty(), "{command}: {:?}", out.errors);
+            check_nets(&report, &out.guidance, &pins, TOLERANCE, &|| {
+                command.to_owned()
+            });
+        }
+    }
     let _ = std::fs::remove_file(path);
     Ok(())
 }

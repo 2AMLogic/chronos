@@ -75,16 +75,10 @@ fn rc_pipeline_with(wire_model: sta::WireModel) -> R<(TimingResult, TimingReport
         slew_thresholds: library.slew_thresholds,
         ..sta::AnalysisOptions::default()
     };
-    design::with_design(
-        &RC_PIPELINE,
-        &library,
-        RC_PIPELINE.sdc(),
-        |netlist, constraints| {
-            let result = design::analyze(netlist, &RC_PIPELINE, &constraints, &options)?;
-            let report = TimingReport::from_sta(&netlist.module, &constraints, &result);
-            Ok((result, report))
-        },
-    )
+    let (netlist, constraints) = design::load(&RC_PIPELINE, &library, RC_PIPELINE.sdc())?;
+    let result = design::analyze(&netlist, &RC_PIPELINE, &constraints, &options)?;
+    let report = TimingReport::from_sta(&netlist.module, &constraints, &result);
+    Ok((result, report))
 }
 
 #[track_caller]
@@ -292,74 +286,72 @@ fn a_spef_of_zero_resistances_equals_the_wire_loads_of_a_lumped_fixture() -> R<(
     let mut exercised = Vec::new();
     let library = design::library()?;
     for fixture in fixtures::lumped() {
-        design::with_design(fixture, &library, fixture.sdc(), |netlist, constraints| {
-            // comb_mux_adder states pin loads alone: it has no wire to move.
-            if constraints.wire_caps.is_empty() {
-                return Ok(());
-            }
-            exercised.push(fixture.name);
-            let lumped = sta::analyze(netlist, &constraints)?;
+        let (netlist, constraints) = design::load(fixture, &library, fixture.sdc())?;
+        // comb_mux_adder states pin loads alone: it has no wire to move.
+        if constraints.wire_caps.is_empty() {
+            continue;
+        }
+        exercised.push(fixture.name);
+        let lumped = sta::analyze(&netlist, &constraints)?;
 
-            // The same wires, now as extracted parasitics and nowhere else.
-            let parasitics = spef::parse(&zero_resistance_spef(netlist, &constraints)?)?;
-            assert_eq!(parasitics.nets.len(), constraints.wire_caps.len());
-            let mut extracted = constraints.clone();
-            extracted.wire_caps.clear();
-            let wired = sta::analyze_with_spef(netlist, &extracted, &parasitics)?;
-            assert_eq!(wired.paths, lumped.paths, "{}", fixture.name);
-            assert_eq!(wired.annotations.cells, lumped.annotations.cells);
-            // The extracted wires state a delay of zero, as they delay nothing.
-            assert!(!wired.annotations.wires.is_empty());
-            let none = sta::MinMax {
-                min: Some(0.0),
-                max: Some(0.0),
+        // The same wires, now as extracted parasitics and nowhere else.
+        let parasitics = spef::parse(&zero_resistance_spef(&netlist, &constraints)?)?;
+        assert_eq!(parasitics.nets.len(), constraints.wire_caps.len());
+        let mut extracted = constraints.clone();
+        extracted.wire_caps.clear();
+        let wired = sta::analyze_with_spef(&netlist, &extracted, &parasitics)?;
+        assert_eq!(wired.paths, lumped.paths, "{}", fixture.name);
+        assert_eq!(wired.annotations.cells, lumped.annotations.cells);
+        // The extracted wires state a delay of zero, as they delay nothing.
+        assert!(!wired.annotations.wires.is_empty());
+        let none = sta::MinMax {
+            min: Some(0.0),
+            max: Some(0.0),
+        };
+        assert!(wired
+            .annotations
+            .wires
+            .iter()
+            .all(|wire| (wire.rise, wire.fall) == (none, none)));
+        assert!(lumped.annotations.wires.is_empty());
+
+        // Without either statement of its wires the fixture is another
+        // one, so the file above is what carries them.
+        let bare = sta::analyze(&netlist, &extracted)?;
+        assert_ne!(bare.paths, lumped.paths);
+        assert_ne!(bare.annotations.cells, lumped.annotations.cells);
+
+        let report = TimingReport::from_sta(&netlist.module, &extracted, &wired);
+        let differences = compare(&report, &golden(fixture)?, TOLERANCE);
+        assert!(differences.is_empty(), "{}: {differences}", fixture.name);
+
+        // The effective-capacitance models read their tables at the total
+        // capacitance of a net without resistance, so they change nothing
+        // either, the back-annotation included; the one whose wire is
+        // timed by the ramp model finds no moments in such a wire and
+        // hands the slew on unchanged, so neither does it.
+        for wire_model in [
+            sta::WireModel::EffectiveCapacitance,
+            sta::WireModel::EffectiveCapacitanceRamp,
+            sta::WireModel::EffectiveCapacitanceRampWire,
+        ] {
+            let options = sta::AnalysisOptions {
+                wire_model,
+                slew_thresholds: library.slew_thresholds,
+                ..sta::AnalysisOptions::default()
             };
-            assert!(wired
-                .annotations
-                .wires
-                .iter()
-                .all(|wire| (wire.rise, wire.fall) == (none, none)));
-            assert!(lumped.annotations.wires.is_empty());
-
-            // Without either statement of its wires the fixture is another
-            // one, so the file above is what carries them.
-            let bare = sta::analyze(netlist, &extracted)?;
-            assert_ne!(bare.paths, lumped.paths);
-            assert_ne!(bare.annotations.cells, lumped.annotations.cells);
-
-            let report = TimingReport::from_sta(&netlist.module, &extracted, &wired);
+            let shielded =
+                sta::analyze_with_options(&netlist, &extracted, Some(&parasitics), &options)?;
+            assert_eq!(shielded.paths, lumped.paths, "{}", fixture.name);
+            assert_eq!(
+                shielded.annotations.cells, lumped.annotations.cells,
+                "{}",
+                fixture.name
+            );
+            let report = TimingReport::from_sta(&netlist.module, &extracted, &shielded);
             let differences = compare(&report, &golden(fixture)?, TOLERANCE);
             assert!(differences.is_empty(), "{}: {differences}", fixture.name);
-
-            // The effective-capacitance models read their tables at the total
-            // capacitance of a net without resistance, so they change nothing
-            // either, the back-annotation included; the one whose wire is
-            // timed by the ramp model finds no moments in such a wire and
-            // hands the slew on unchanged, so neither does it.
-            for wire_model in [
-                sta::WireModel::EffectiveCapacitance,
-                sta::WireModel::EffectiveCapacitanceRamp,
-                sta::WireModel::EffectiveCapacitanceRampWire,
-            ] {
-                let options = sta::AnalysisOptions {
-                    wire_model,
-                    slew_thresholds: library.slew_thresholds,
-                    ..sta::AnalysisOptions::default()
-                };
-                let shielded =
-                    sta::analyze_with_options(netlist, &extracted, Some(&parasitics), &options)?;
-                assert_eq!(shielded.paths, lumped.paths, "{}", fixture.name);
-                assert_eq!(
-                    shielded.annotations.cells, lumped.annotations.cells,
-                    "{}",
-                    fixture.name
-                );
-                let report = TimingReport::from_sta(&netlist.module, &extracted, &shielded);
-                let differences = compare(&report, &golden(fixture)?, TOLERANCE);
-                assert!(differences.is_empty(), "{}: {differences}", fixture.name);
-            }
-            Ok(())
-        })?;
+        }
     }
     // A combinational fixture, and two with a propagated clock tree.
     assert_eq!(exercised, ["inv_chain", "reg_to_reg", "async_reset"]);
@@ -1230,56 +1222,49 @@ fn simulate(report: &TimingReport, recorded: &[Simulated; 5]) -> R<Option<Vec<Wi
     )?)?;
     let library = design::library()?;
     let mut wires = Vec::new();
-    design::with_design(
-        &RC_PIPELINE,
-        &library,
-        RC_PIPELINE.sdc(),
-        |netlist, constraints| {
-            for (index, net) in ["ck", "tap", "n1"].iter().enumerate() {
-                let block = spef
-                    .nets
-                    .iter()
-                    .find(|block| block.name == *net)
-                    .ok_or("the SPEF file has no net {net}")?;
-                let of_net = || recorded.iter().filter(|(name, _, _, _)| name == net);
-                let loads: Vec<&str> = of_net().map(|(_, load, _, _)| *load).collect();
-                let (driver_slew, _, _) = wire_of(report, loads[0]);
-                let deck = ramp_deck(block, netlist, &constraints, driver_slew, &loads);
-                let text = scratch.run(&ngspice, &format!("ramp{index}.cir"), &deck)?;
-                for &(name, load, recorded_delay, recorded_slew) in of_net() {
-                    let (driver, delay, slew) = wire_of(report, load);
-                    near(driver, driver_slew, "the slew at the driver");
-                    let simulated_delay = measurement(&text, &format!("d_{}", node(load)))?;
-                    let simulated_slew = measurement(&text, &format!("s_{}", node(load)))?;
-                    let near_recorded = |measured: f64, recorded: f64| {
-                        assert!(
-                            (measured / recorded - 1.0).abs() < 0.02,
-                            "{load}: simulated {measured}, recorded {recorded}"
-                        );
-                    };
-                    near_recorded(simulated_delay, recorded_delay);
-                    near_recorded(simulated_slew, recorded_slew);
-                    eprintln!(
-                        "{name} to {load}: driver {driver:.4} ps; delay {delay:.4} against \
-                         {simulated_delay:.4} ps ({:+.1} %); slew {slew:.4} against \
-                         {simulated_slew:.4} ps ({:+.1} %)",
-                        100.0 * (delay / simulated_delay - 1.0),
-                        100.0 * (slew / simulated_slew - 1.0)
-                    );
-                    wires.push(Wire {
-                        net: name,
-                        load,
-                        driver,
-                        delay,
-                        slew,
-                        simulated_delay,
-                        simulated_slew,
-                    });
-                }
-            }
-            Ok(())
-        },
-    )?;
+    let (netlist, constraints) = design::load(&RC_PIPELINE, &library, RC_PIPELINE.sdc())?;
+    for (index, net) in ["ck", "tap", "n1"].iter().enumerate() {
+        let block = spef
+            .nets
+            .iter()
+            .find(|block| block.name == *net)
+            .ok_or("the SPEF file has no net {net}")?;
+        let of_net = || recorded.iter().filter(|(name, _, _, _)| name == net);
+        let loads: Vec<&str> = of_net().map(|(_, load, _, _)| *load).collect();
+        let (driver_slew, _, _) = wire_of(report, loads[0]);
+        let deck = ramp_deck(block, &netlist, &constraints, driver_slew, &loads);
+        let text = scratch.run(&ngspice, &format!("ramp{index}.cir"), &deck)?;
+        for &(name, load, recorded_delay, recorded_slew) in of_net() {
+            let (driver, delay, slew) = wire_of(report, load);
+            near(driver, driver_slew, "the slew at the driver");
+            let simulated_delay = measurement(&text, &format!("d_{}", node(load)))?;
+            let simulated_slew = measurement(&text, &format!("s_{}", node(load)))?;
+            let near_recorded = |measured: f64, recorded: f64| {
+                assert!(
+                    (measured / recorded - 1.0).abs() < 0.02,
+                    "{load}: simulated {measured}, recorded {recorded}"
+                );
+            };
+            near_recorded(simulated_delay, recorded_delay);
+            near_recorded(simulated_slew, recorded_slew);
+            eprintln!(
+                "{name} to {load}: driver {driver:.4} ps; delay {delay:.4} against \
+                 {simulated_delay:.4} ps ({:+.1} %); slew {slew:.4} against \
+                 {simulated_slew:.4} ps ({:+.1} %)",
+                100.0 * (delay / simulated_delay - 1.0),
+                100.0 * (slew / simulated_slew - 1.0)
+            );
+            wires.push(Wire {
+                net: name,
+                load,
+                driver,
+                delay,
+                slew,
+                simulated_delay,
+                simulated_slew,
+            });
+        }
+    }
     let all = recorded
         .iter()
         .map(|&(net, _, _, _)| net)
@@ -1485,16 +1470,10 @@ fn rc_pipeline_netlist<T>(
         slew_thresholds: library.slew_thresholds,
         ..sta::AnalysisOptions::default()
     };
-    design::with_design(
-        &RC_PIPELINE,
-        &library,
-        RC_PIPELINE.sdc(),
-        |netlist, constraints| {
-            let result = design::analyze(netlist, &RC_PIPELINE, &constraints, &options)?;
-            let report = TimingReport::from_sta(&netlist.module, &constraints, &result);
-            Ok(with(netlist, &result, &report))
-        },
-    )
+    let (netlist, constraints) = design::load(&RC_PIPELINE, &library, RC_PIPELINE.sdc())?;
+    let result = design::analyze(&netlist, &RC_PIPELINE, &constraints, &options)?;
+    let report = TimingReport::from_sta(&netlist.module, &constraints, &result);
+    Ok(with(&netlist, &result, &report))
 }
 
 /// The delay in ps the back-annotation states for the arcs from the pin
@@ -2475,68 +2454,61 @@ fn ngspice_measures_the_fitted_sources_at_the_roots_of_their_trees() -> R<()> {
     )?)?;
     let library = design::library()?;
     let nets = [("ckbuf/Z", "ck"), ("ff1/Q", "tap"), ("u1/ZN", "n1")];
-    design::with_design(
-        &RC_PIPELINE,
-        &library,
-        RC_PIPELINE.sdc(),
-        |netlist, constraints| {
-            for (index, (pin, edge, _, _, _, _, fitted)) in FITTED.into_iter().enumerate() {
-                let net = nets
-                    .iter()
-                    .find(|&&(driver, _)| driver == pin)
-                    .ok_or_else(|| format!("no annotated net is driven by {pin}"))?
-                    .1;
-                let block = spef
-                    .nets
-                    .iter()
-                    .find(|block| block.name == net)
-                    .ok_or_else(|| format!("the SPEF file has no net {net}"))?;
-                let deck = fitted_deck(block, netlist, &constraints, fitted, &[]);
-                let text = scratch.run(&ngspice, &format!("fitted{index}.cir"), &deck)?;
-                let simulated_delay = measurement(&text, "t_root")?;
-                let simulated_slew = measurement(&text, "s_root")?;
-                let (recorded_delay, recorded_slew) = SIMULATED_ROOTS[index];
-                for (measured, recorded, what) in [
-                    (simulated_delay, recorded_delay, "the crossing"),
-                    (simulated_slew, recorded_slew, "the transition"),
-                ] {
-                    assert!(
-                        (measured / recorded - 1.0).abs() < 0.02,
-                        "{pin}: simulated {what} {measured}, recorded {recorded}"
-                    );
-                }
-                // The analysis states at the driver what the tables give at
-                // the fitted loads, and the fitted source reproduces in the
-                // real tree, within the error the pi model makes.
-                let stated = native
-                    .paths
-                    .iter()
-                    .flat_map(|path| points(path, pin))
-                    .find(|point| point.transition == edge)
-                    .ok_or_else(|| format!("no {edge} at {pin}"))?;
-                let delay = stated.delay_ps;
-                let slew = stated.slew_ps.ok_or("missing driver slew")?;
-                let delay_error = delay / simulated_delay - 1.0;
-                let slew_error = slew / simulated_slew - 1.0;
-                eprintln!(
-                    "{net} driven as {pin} {edge}: source {fitted:?}; crossing {delay:.4} against \
-                     {simulated_delay:.4} ps ({:+.2} %); transition {slew:.4} against \
-                     {simulated_slew:.4} ps ({:+.2} %)",
-                    100.0 * delay_error,
-                    100.0 * slew_error
-                );
-                assert!(
-                    delay_error.abs() <= ROOT_DELAY_ERROR,
-                    "{pin}: crossing error {delay_error:+.4}"
-                );
-                assert!(
-                    slew_error.abs() <= ROOT_SLEW_ERROR,
-                    "{pin}: transition error {slew_error:+.4}"
-                );
-            }
-            Ok(())
-        },
-    )?;
+    let (netlist, constraints) = design::load(&RC_PIPELINE, &library, RC_PIPELINE.sdc())?;
+    for (index, (pin, edge, _, _, _, _, fitted)) in FITTED.into_iter().enumerate() {
+        let net = nets
+            .iter()
+            .find(|&&(driver, _)| driver == pin)
+            .ok_or_else(|| format!("no annotated net is driven by {pin}"))?
+            .1;
+        let block = spef
+            .nets
+            .iter()
+            .find(|block| block.name == net)
+            .ok_or_else(|| format!("the SPEF file has no net {net}"))?;
+        let deck = fitted_deck(block, &netlist, &constraints, fitted, &[]);
+        let text = scratch.run(&ngspice, &format!("fitted{index}.cir"), &deck)?;
+        let simulated_delay = measurement(&text, "t_root")?;
+        let simulated_slew = measurement(&text, "s_root")?;
+        let (recorded_delay, recorded_slew) = SIMULATED_ROOTS[index];
+        for (measured, recorded, what) in [
+            (simulated_delay, recorded_delay, "the crossing"),
+            (simulated_slew, recorded_slew, "the transition"),
+        ] {
+            assert!(
+                (measured / recorded - 1.0).abs() < 0.02,
+                "{pin}: simulated {what} {measured}, recorded {recorded}"
+            );
+        }
+        // The analysis states at the driver what the tables give at
+        // the fitted loads, and the fitted source reproduces in the
+        // real tree, within the error the pi model makes.
+        let stated = native
+            .paths
+            .iter()
+            .flat_map(|path| points(path, pin))
+            .find(|point| point.transition == edge)
+            .ok_or_else(|| format!("no {edge} at {pin}"))?;
+        let delay = stated.delay_ps;
+        let slew = stated.slew_ps.ok_or("missing driver slew")?;
+        let delay_error = delay / simulated_delay - 1.0;
+        let slew_error = slew / simulated_slew - 1.0;
+        eprintln!(
+            "{net} driven as {pin} {edge}: source {fitted:?}; crossing {delay:.4} against \
+             {simulated_delay:.4} ps ({:+.2} %); transition {slew:.4} against \
+             {simulated_slew:.4} ps ({:+.2} %)",
+            100.0 * delay_error,
+            100.0 * slew_error
+        );
+        assert!(
+            delay_error.abs() <= ROOT_DELAY_ERROR,
+            "{pin}: crossing error {delay_error:+.4}"
+        );
+        assert!(
+            slew_error.abs() <= ROOT_SLEW_ERROR,
+            "{pin}: transition error {slew_error:+.4}"
+        );
+    }
     Ok(())
 }
 
@@ -2613,67 +2585,57 @@ fn ngspice_agrees_with_the_fitted_model_with_ramp_wires_on_the_wires_of_rc_pipel
             _ => vec!["ff2/D"],
         }
     };
-    design::with_design(
-        &RC_PIPELINE,
-        &library,
-        RC_PIPELINE.sdc(),
-        |netlist, constraints| {
-            for (index, (pin, edge, _, _, _, _, fitted)) in WIRED.into_iter().enumerate() {
-                let net = nets
-                    .iter()
-                    .find(|&&(driver, _)| driver == pin)
-                    .ok_or_else(|| format!("no annotated net is driven by {pin}"))?
-                    .1;
-                let block = spef
-                    .nets
-                    .iter()
-                    .find(|block| block.name == net)
-                    .ok_or_else(|| format!("the SPEF file has no net {net}"))?;
-                let loads = receivers(net);
-                let deck = fitted_deck(block, netlist, &constraints, fitted, &loads);
-                let text = scratch.run(&ngspice, &format!("wired{index}.cir"), &deck)?;
-                for load in &loads {
-                    let (driver, delay, slew) =
-                        wire_timed(&native, load, edge).ok_or("no timed wire")?;
-                    let simulated_delay = measurement(&text, &format!("d_{}", node(load)))?;
-                    let simulated_slew = measurement(&text, &format!("s_{}", node(load)))?;
-                    let (_, _, _, recorded_delay, recorded_slew) = *WIRED_SIMULATED
-                        .iter()
-                        .find(|&&(at, on, receiver, ..)| {
-                            at == pin && on == edge && receiver == *load
-                        })
-                        .ok_or("a recorded receiver")?;
-                    let delay_error = delay / simulated_delay - 1.0;
-                    let slew_error = slew / simulated_slew - 1.0;
-                    eprintln!(
-                        "{net} driven as {pin} {edge:?}: driver slew {driver:.4} ps; to {load}: \
-                         delay {delay:.4} against {simulated_delay:.4} ps ({:+.2} %); \
-                         slew {slew:.4} against {simulated_slew:.4} ps ({:+.2} %)",
-                        100.0 * delay_error,
-                        100.0 * slew_error
-                    );
-                    for (measured, recorded, what) in [
-                        (simulated_delay, recorded_delay, "the delay"),
-                        (simulated_slew, recorded_slew, "the slew"),
-                    ] {
-                        assert!(
-                            (measured / recorded - 1.0).abs() < 0.02,
-                            "{pin} {edge:?} to {load}: simulated {what} {measured}, recorded {recorded}"
-                        );
-                    }
-                    assert!(
-                        delay_error.abs() <= WIRED_DELAY_ERROR,
-                        "{pin} {edge:?} to {load}: delay error {delay_error:+.4}"
-                    );
-                    assert!(
-                        slew_error.abs() <= WIRED_SLEW_ERROR,
-                        "{pin} {edge:?} to {load}: slew error {slew_error:+.4}"
-                    );
-                }
+    let (netlist, constraints) = design::load(&RC_PIPELINE, &library, RC_PIPELINE.sdc())?;
+    for (index, (pin, edge, _, _, _, _, fitted)) in WIRED.into_iter().enumerate() {
+        let net = nets
+            .iter()
+            .find(|&&(driver, _)| driver == pin)
+            .ok_or_else(|| format!("no annotated net is driven by {pin}"))?
+            .1;
+        let block = spef
+            .nets
+            .iter()
+            .find(|block| block.name == net)
+            .ok_or_else(|| format!("the SPEF file has no net {net}"))?;
+        let loads = receivers(net);
+        let deck = fitted_deck(block, &netlist, &constraints, fitted, &loads);
+        let text = scratch.run(&ngspice, &format!("wired{index}.cir"), &deck)?;
+        for load in &loads {
+            let (driver, delay, slew) = wire_timed(&native, load, edge).ok_or("no timed wire")?;
+            let simulated_delay = measurement(&text, &format!("d_{}", node(load)))?;
+            let simulated_slew = measurement(&text, &format!("s_{}", node(load)))?;
+            let (_, _, _, recorded_delay, recorded_slew) = *WIRED_SIMULATED
+                .iter()
+                .find(|&&(at, on, receiver, ..)| at == pin && on == edge && receiver == *load)
+                .ok_or("a recorded receiver")?;
+            let delay_error = delay / simulated_delay - 1.0;
+            let slew_error = slew / simulated_slew - 1.0;
+            eprintln!(
+                "{net} driven as {pin} {edge:?}: driver slew {driver:.4} ps; to {load}: \
+                 delay {delay:.4} against {simulated_delay:.4} ps ({:+.2} %); \
+                 slew {slew:.4} against {simulated_slew:.4} ps ({:+.2} %)",
+                100.0 * delay_error,
+                100.0 * slew_error
+            );
+            for (measured, recorded, what) in [
+                (simulated_delay, recorded_delay, "the delay"),
+                (simulated_slew, recorded_slew, "the slew"),
+            ] {
+                assert!(
+                    (measured / recorded - 1.0).abs() < 0.02,
+                    "{pin} {edge:?} to {load}: simulated {what} {measured}, recorded {recorded}"
+                );
             }
-            Ok(())
-        },
-    )?;
+            assert!(
+                delay_error.abs() <= WIRED_DELAY_ERROR,
+                "{pin} {edge:?} to {load}: delay error {delay_error:+.4}"
+            );
+            assert!(
+                slew_error.abs() <= WIRED_SLEW_ERROR,
+                "{pin} {edge:?} to {load}: slew error {slew_error:+.4}"
+            );
+        }
+    }
     Ok(())
 }
 

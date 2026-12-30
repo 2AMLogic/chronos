@@ -30,25 +30,22 @@ pub fn library() -> Result<Library, Box<dyn Error>> {
     Ok(Library::from_ast(&parse_library(&source)?)?)
 }
 
-/// What `with` makes of `fixture`: its netlist linked against `library`,
-/// and the constraints of the SDC file at `sdc`. That file is the fixture's
-/// own, or one of its other constraint files for a caller that times the
-/// fixture under that one instead.
-///
-/// The netlist borrows `library` and lives for the call alone, so `with`
-/// returns what it owns of the design and never the netlist itself.
-pub fn with_design<T>(
+/// The netlist of `fixture` linked against `library`, and the constraints of
+/// the SDC file at `sdc`. That file is the fixture's own, or one of its other
+/// constraint files for a caller that times the fixture under that one
+/// instead. The file is read and parsed whether or not the caller keeps the
+/// constraints.
+pub fn load<'lib>(
     fixture: &Fixture,
-    library: &Library,
+    library: &'lib Library,
     sdc: impl AsRef<Path>,
-    with: impl FnOnce(&Netlist<'_>, TimingConstraints) -> Result<T, Box<dyn Error>>,
-) -> Result<T, Box<dyn Error>> {
+) -> Result<(Netlist<'lib>, TimingConstraints), Box<dyn Error>> {
     let source = std::fs::read_to_string(fixture.verilog())?;
     let design = parse(&source)?;
     let netlist = link_design(&design, Some(fixture.top()), library)?;
     let source = std::fs::read_to_string(sdc)?;
     let constraints = TimingConstraints::try_from(&sdc::parse(&source, &netlist, library)?)?;
-    with(&netlist, constraints)
+    Ok((netlist, constraints))
 }
 
 /// The analysis of the netlist of `fixture` under `constraints`: with the

@@ -100,11 +100,10 @@ fn report(
         slew_thresholds: library.slew_thresholds,
         ..AnalysisOptions::default()
     };
-    design::with_design(fixture, &library, fixture.sdc(), |netlist, constraints| {
-        let result = design::analyze(netlist, fixture, &constraints, &options)?;
-        let mut report = TimingReport::from_sta(&netlist.module, &constraints, &result);
-        report.round();
-        report.validate()?;
-        Ok(report)
-    })
+    let (netlist, constraints) = design::load(fixture, &library, fixture.sdc())?;
+    let result = design::analyze(&netlist, fixture, &constraints, &options)?;
+    let mut report = TimingReport::from_sta(&netlist.module, &constraints, &result);
+    report.round();
+    report.validate()?;
+    Ok(report)
 }

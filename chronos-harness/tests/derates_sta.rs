@@ -98,15 +98,14 @@ fn analyze(
         None => None,
     };
     let library = design::library()?;
-    design::with_design(fixture, &library, sdc, |netlist, constraints| {
-        let result = sta::analyze_with_options(
-            netlist,
-            &constraints,
-            parasitics.as_ref(),
-            &sta::AnalysisOptions::default(),
-        )?;
-        Ok((constraints, result))
-    })
+    let (netlist, constraints) = design::load(fixture, &library, sdc)?;
+    let result = sta::analyze_with_options(
+        &netlist,
+        &constraints,
+        parasitics.as_ref(),
+        &sta::AnalysisOptions::default(),
+    )?;
+    Ok((constraints, result))
 }
 
 /// The text the oracle printed for a case, captured from a real run of it.
@@ -935,10 +934,8 @@ fn recovery_and_removal_checks_take_the_check_factors() -> R<()> {
                 .join(format!("tests/data/opensta/async_reset.derate_{name}.txt")),
         )?;
         let library = design::library()?;
-        let (constraints, result) = design::with_design(fixture, &library, &sdc, |n, c| {
-            let result = sta::analyze(n, &c)?;
-            Ok::<_, Box<dyn Error>>((c, result))
-        })?;
+        let (netlist, constraints) = design::load(fixture, &library, &sdc)?;
+        let result = sta::analyze(&netlist, &constraints)?;
         let native = TimingReport::from_sta(fixture.top(), &constraints, &result);
         let mut oracles = vec![parse_report(&text)?];
         if let Some(sta) = OpenSta::discover()? {
