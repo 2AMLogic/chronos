@@ -261,8 +261,6 @@ fn parent_constraints(case: &Case, block: &Block<'_>, driven: &Driven) -> Timing
         constraints.inputs.insert(
             port.clone(),
             InputConstraint {
-                arrival_min: given.arrival_min,
-                arrival_max: given.arrival_max,
                 transition_rise: *slew,
                 transition_fall: *slew,
                 driving_cell: Default::default(),
@@ -275,10 +273,8 @@ fn parent_constraints(case: &Case, block: &Block<'_>, driven: &Driven) -> Timing
         constraints.outputs.insert(
             port.clone(),
             OutputConstraint {
-                clock: given.clock.clone(),
-                delay_min: given.delay_min,
-                delay_max: given.delay_max,
                 pin_load: *load,
+                ..given.clone()
             },
         );
     }
@@ -667,7 +663,7 @@ fn boundary_checks_include_pins_also_reached_by_an_internal_launch() -> R<()> {
                 let data = driven.inputs.get_mut("din").unwrap();
                 (data.transition_rise, data.transition_fall) = (data_slew, data_slew);
                 // Make the boundary path visible in the flat worst-path report.
-                (data.arrival_min, data.arrival_max) = (-1000.0, 1000.0);
+                data.reference = InputReference::clock("clk", -1000.0, 1000.0);
                 let macro_result = time(&macro_netlist, &driven, None)?;
                 driven.wire_caps.clone_from(&block.constraints.wire_caps);
                 let flat_result = time(&block.netlist, &driven, None)?;
@@ -1257,37 +1253,24 @@ fn unsupported_constructs_are_refused() -> R<()> {
             (
                 "g".to_owned(),
                 InputConstraint {
-                    arrival_min: 0.0,
-                    arrival_max: 0.0,
                     transition_rise: 20.0,
                     transition_fall: 20.0,
                     driving_cell: Default::default(),
-                    reference: InputReference::Unclocked,
+                    reference: InputReference::Unclocked { min: 0.0, max: 0.0 },
                 },
             ),
             (
                 "d".to_owned(),
                 InputConstraint {
-                    arrival_min: 0.0,
-                    arrival_max: 0.0,
                     transition_rise: 20.0,
                     transition_fall: 20.0,
                     driving_cell: Default::default(),
-                    reference: InputReference::Unclocked,
+                    reference: InputReference::Unclocked { min: 0.0, max: 0.0 },
                 },
             ),
         ]
         .into(),
-        outputs: [(
-            "q".to_owned(),
-            OutputConstraint {
-                clock: "clk".to_owned(),
-                delay_min: 1.0,
-                delay_max: 5.0,
-                pin_load: 1.0,
-            },
-        )]
-        .into(),
+        outputs: [("q".to_owned(), OutputConstraint::new("clk", 1.0, 5.0, 1.0))].into(),
         wire_caps: Default::default(),
         clock_groups: Vec::new(),
         interclock_uncertainty: Default::default(),
@@ -2339,7 +2322,12 @@ fn opensta_reads_and_times_the_model() -> R<()> {
     let sdc = dir.join("parent_comb.sdc");
     let mut text = String::from("create_clock -name vclk -period 100 -waveform {0 50}\n");
     for (port, slew) in &driven.slews {
-        text.push_str(&format!("set_input_transition {slew} [get_ports {port}]\nset_input_delay {} -clock vclk [get_ports {port}]\n", block.constraints.inputs[&block_port(case, port)].arrival_max));
+        let input = &block.constraints.inputs[&block_port(case, port)];
+        let InputReference::Clocked(delays) = &input.reference else {
+            return Err("expected a clocked input".into());
+        };
+        let arrival = delays[0].values.rise.max.unwrap();
+        text.push_str(&format!("set_input_transition {slew} [get_ports {port}]\nset_input_delay {arrival} -clock vclk [get_ports {port}]\n"));
     }
     for (port, load) in &driven.loads {
         text.push_str(&format!("set_load -pin_load {load} [get_ports {port}]\nset_output_delay 60 -clock vclk [get_ports {port}]\nset_output_delay -min 20 -clock vclk [get_ports {port}]\n"));
@@ -2403,10 +2391,12 @@ fn parent_sdc(constraints: &TimingConstraints) -> String {
             .clocks
             .values()
             .any(|clock| clock.sources.contains(port));
-        if let (InputReference::Clocks { max, min }, false) = (&input.reference, clocked) {
+        if let (InputReference::Clocked(delays), false) = (&input.reference, clocked) {
+            let delay = &delays[0];
+            let clock = &delay.clock;
             text.push_str(&format!(
-                "set_input_delay {} -clock {max} [get_ports {port}]\nset_input_delay -min {} -clock {min} [get_ports {port}]\n",
-                input.arrival_max, input.arrival_min
+                "set_input_delay {} -clock {clock} [get_ports {port}]\nset_input_delay -min {} -clock {clock} [get_ports {port}]\n",
+                delay.values.rise.max.unwrap(), delay.values.rise.min.unwrap()
             ));
         }
     }
@@ -2414,10 +2404,10 @@ fn parent_sdc(constraints: &TimingConstraints) -> String {
         text.push_str(&format!(
             "set_load -pin_load {} [get_ports {port}]\nset_output_delay {} -clock {} [get_ports {port}]\nset_output_delay -min {} -clock {} [get_ports {port}]\n",
             output.pin_load,
-            output.delay_max,
-            output.clock,
-            output.delay_min,
-            output.clock
+            output.delays[0].values.rise.max.unwrap(),
+            output.delays[0].clock,
+            output.delays[0].values.rise.min.unwrap(),
+            output.delays[0].clock
         ));
     }
     text

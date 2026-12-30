@@ -225,14 +225,14 @@
 //!     inputs: [(
 //!         "a".to_owned(),
 //!         InputConstraint {
-//!             arrival_min: 10.0, arrival_max: 10.0, transition_rise: 20.0, transition_fall: 20.0,
+//!             transition_rise: 20.0, transition_fall: 20.0,
 //!             driving_cell: Default::default(),
-//!             reference: InputReference::clock("vclk"),
+//!             reference: InputReference::clock("vclk", 10.0, 10.0),
 //!         },
 //!     )].into(),
 //!     outputs: [(
 //!         "y".to_owned(),
-//!         OutputConstraint { clock: "vclk".to_owned(), delay_min: 1.0, delay_max: 5.0, pin_load: 3.0 },
+//!         OutputConstraint::new("vclk", 1.0, 5.0, 3.0),
 //!     )].into(),
 //!     wire_caps: Default::default(),
 //!     clock_groups: Vec::new(),
@@ -1480,8 +1480,7 @@ impl<'a, 'lib> Block<'a, 'lib> {
                 .inputs
                 .get_mut(&input.name)
                 .expect("checked by new");
-            (constraint.arrival_min, constraint.arrival_max) = (0.0, 0.0);
-            constraint.reference = sta::InputReference::Unclocked;
+            constraint.reference = sta::InputReference::Unclocked { min: 0.0, max: 0.0 };
             (constraint.transition_rise, constraint.transition_fall) = (slew, slew);
             constraint.driving_cell = Default::default();
         }

@@ -382,6 +382,81 @@ pub struct Delay {
     pub clock: Option<String>,
 }
 
+/// Delays relative to one clock edge, in ps. An unset bound contributes
+/// no arrival or requirement for that data transition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IoDelay<C = String> {
+    /// The reference clock. The SDC reader permits an unnamed clock.
+    pub clock: C,
+    /// The reference edge, independent of the data transition.
+    pub clock_edge: Edge,
+    /// The stated delays for each data transition and analysis.
+    pub values: RiseFall<MinMax<f64>>,
+}
+
+impl<C> IoDelay<C> {
+    /// Constructs a rising-clock reference with the same bounds on both data edges.
+    pub fn both(clock: C, min: f64, max: f64) -> Self {
+        let bounds = MinMax {
+            min: Some(min),
+            max: Some(max),
+        };
+        Self {
+            clock,
+            clock_edge: Edge::Rise,
+            values: RiseFall {
+                rise: bounds,
+                fall: bounds,
+            },
+        }
+    }
+
+    /// The delay for a data edge and analysis.
+    pub fn value(&self, edge: Edge, bound: Bound) -> Option<f64> {
+        let values = match edge {
+            Edge::Rise => self.values.rise,
+            Edge::Fall => self.values.fall,
+        };
+        match bound {
+            Bound::Min => values.min,
+            Bound::Max => values.max,
+        }
+    }
+}
+
+/// How a port delay command selects and updates the stored delays.
+#[derive(Debug, Clone, Copy)]
+pub struct DelayOptions {
+    /// The analysis to update, or both.
+    pub bound: Option<Bound>,
+    /// The data transition to update, or both.
+    pub data_edge: Option<Edge>,
+    /// The reference edge selected by the command.
+    pub clock_edge: Edge,
+    /// Whether to retain other references and widen bounds (-add_delay).
+    pub add: bool,
+}
+
+impl Default for DelayOptions {
+    fn default() -> Self {
+        Self {
+            bound: None,
+            data_edge: None,
+            clock_edge: Edge::Rise,
+            add: false,
+        }
+    }
+}
+
+impl From<Option<Bound>> for DelayOptions {
+    fn from(bound: Option<Bound>) -> Self {
+        Self {
+            bound,
+            ..Self::default()
+        }
+    }
+}
+
 /// The early and the late bound of a constraint, as `-min` and `-max` set
 /// them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -499,7 +574,7 @@ pub enum Bound {
 }
 
 /// The edge of a signal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Edge {
     Rise,
     Fall,
@@ -560,9 +635,9 @@ pub struct Loads {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PortConstraints {
     /// `set_input_delay`: how long after the clock edge data arrives.
-    pub input_delay: MinMax<Delay>,
+    pub input_delay: Vec<IoDelay<Option<String>>>,
     /// `set_output_delay`: how long before the clock edge data has to leave.
-    pub output_delay: MinMax<Delay>,
+    pub output_delay: Vec<IoDelay<Option<String>>>,
     /// `set_input_transition`: the transition at the port, in picoseconds,
     /// for each edge and each analysis.
     pub input_transition: RiseFall<MinMax<f64>>,
@@ -908,7 +983,8 @@ pub enum Exception {
 /// sdc.set_multicycle_path(exception.clone())?;
 ///
 /// let input = sdc.port(NetId(0)).expect("a is a port");
-/// assert!(input.input_delay.max.is_some() && input.input_delay.min.is_none());
+/// assert_eq!(input.input_delay[0].values.rise.max, Some(50.0));
+/// assert_eq!(input.input_delay[0].values.rise.min, None);
 /// assert_eq!(sdc.loads(NetId(2)), Some(Loads { wire: Some(4.0), pin: None }));
 /// assert!(matches!(
 ///     &sdc.exceptions[..],
@@ -1371,8 +1447,14 @@ impl<'n> Constraints<'n> {
         Ok(())
     }
 
-    /// Sets the input delay of the port of net bit `port` to `delay`, on the
-    /// bounds that `bound` names or on both.
+    /// Applies `set_input_delay` to `port`. Pass an optional [`Bound`] for
+    /// both data edges on the rising clock edge, or [`DelayOptions`] for a
+    /// qualified command.
+    ///
+    /// A delay that names a clock defined on `port` itself, generated or not,
+    /// changes nothing when the port has a delay against another reference,
+    /// with or without `-add_delay`. On a port with no such delay it is
+    /// kept, and [`crate::sta`] launches nothing from it.
     ///
     /// # Errors
     ///
@@ -1383,19 +1465,29 @@ impl<'n> Constraints<'n> {
     pub fn set_input_delay(
         &mut self,
         port: NetId,
-        bound: Option<Bound>,
+        options: impl Into<DelayOptions>,
         delay: Delay,
     ) -> Result<(), SdcErrorKind> {
         finite(delay.value)?;
         self.check_clock(delay.clock.as_deref())?;
+        let ignored = self.port(port).is_some_and(|constraints| {
+            self.displaces_nothing(port, delay.clock.as_deref(), &constraints.input_delay)
+        });
         let constraints =
             self.port_mut(port, is_input, |port| SdcErrorKind::NotAnInput { port })?;
-        constraints.input_delay.set(bound, delay);
+        if !ignored {
+            update_delay(&mut constraints.input_delay, delay, options.into());
+        }
         Ok(())
     }
 
-    /// Sets the output delay of the port of net bit `port` to `delay`, on the
-    /// bounds that `bound` names or on both.
+    /// Applies `set_output_delay` to `port`. Pass an optional [`Bound`] for
+    /// both data edges on the rising clock edge, or [`DelayOptions`] for a
+    /// qualified command.
+    ///
+    /// As with [`Constraints::set_input_delay`], a delay that names a clock
+    /// defined on `port` itself changes nothing when the port has a delay
+    /// against another reference.
     ///
     /// # Errors
     ///
@@ -1404,14 +1496,19 @@ impl<'n> Constraints<'n> {
     pub fn set_output_delay(
         &mut self,
         port: NetId,
-        bound: Option<Bound>,
+        options: impl Into<DelayOptions>,
         delay: Delay,
     ) -> Result<(), SdcErrorKind> {
         finite(delay.value)?;
         self.check_clock(delay.clock.as_deref())?;
+        let ignored = self.port(port).is_some_and(|constraints| {
+            self.displaces_nothing(port, delay.clock.as_deref(), &constraints.output_delay)
+        });
         let constraints =
             self.port_mut(port, is_output, |port| SdcErrorKind::NotAnOutput { port })?;
-        constraints.output_delay.set(bound, delay);
+        if !ignored {
+            update_delay(&mut constraints.output_delay, delay, options.into());
+        }
         Ok(())
     }
 
@@ -1735,25 +1832,21 @@ impl<'n> Constraints<'n> {
     ///
     /// # Errors
     ///
-    /// Returns what [`Constraints::set_input_delay`] returns, and
-    /// [`SdcErrorKind::RetainedDelay`] where a bound holds a delay for
-    /// another clock, which leaves both bounds as they were.
+    /// Returns the errors of [`Self::set_input_delay`].
     pub fn add_input_delay(
         &mut self,
         port: NetId,
         bound: Option<Bound>,
         delay: Delay,
     ) -> Result<(), SdcErrorKind> {
-        finite(delay.value)?;
-        self.check_clock(delay.clock.as_deref())?;
-        let name = self.netlist.nets.get(port.0).map(|bit| bit.name.clone());
-        let constraints =
-            self.port_mut(port, is_input, |port| SdcErrorKind::NotAnInput { port })?;
-        add_delay(
-            &mut constraints.input_delay,
-            bound,
+        self.set_input_delay(
+            port,
+            DelayOptions {
+                bound,
+                add: true,
+                ..Default::default()
+            },
             delay,
-            name.unwrap_or_default(),
         )
     }
 
@@ -1761,26 +1854,43 @@ impl<'n> Constraints<'n> {
     ///
     /// # Errors
     ///
-    /// Returns what [`Constraints::set_output_delay`] returns, and
-    /// [`SdcErrorKind::RetainedDelay`] as
-    /// [`add_input_delay`](Self::add_input_delay) does.
+    /// Returns the errors of [`Self::set_output_delay`].
     pub fn add_output_delay(
         &mut self,
         port: NetId,
         bound: Option<Bound>,
         delay: Delay,
     ) -> Result<(), SdcErrorKind> {
-        finite(delay.value)?;
-        self.check_clock(delay.clock.as_deref())?;
-        let name = self.netlist.nets.get(port.0).map(|bit| bit.name.clone());
-        let constraints =
-            self.port_mut(port, is_output, |port| SdcErrorKind::NotAnOutput { port })?;
-        add_delay(
-            &mut constraints.output_delay,
-            bound,
+        self.set_output_delay(
+            port,
+            DelayOptions {
+                bound,
+                add: true,
+                ..Default::default()
+            },
             delay,
-            name.unwrap_or_default(),
         )
+    }
+
+    /// Whether a delay against `clock` has to leave `delays`, those of the
+    /// port of net bit `port`, as they are: `clock` is defined on the port
+    /// itself, and the port has a delay against another reference.
+    fn displaces_nothing(
+        &self,
+        port: NetId,
+        clock: Option<&str>,
+        delays: &[IoDelay<Option<String>>],
+    ) -> bool {
+        let own = |name: Option<&str>| {
+            name.and_then(|name| self.clock(name)).is_some_and(|clock| {
+                clock.sources.contains(&port)
+                    || clock
+                        .generated
+                        .as_ref()
+                        .is_some_and(|generated| generated.target == Terminal::Port(port))
+            })
+        };
+        own(clock) && delays.iter().any(|delay| !own(delay.clock.as_deref()))
     }
 
     pub(super) fn check_clock(&self, clock: Option<&str>) -> Result<(), SdcErrorKind> {
@@ -1815,36 +1925,48 @@ impl<'n> Constraints<'n> {
     }
 }
 
-/// Merges `delay` into the bounds of `delays` that `bound` names, or both.
-fn add_delay(
-    delays: &mut MinMax<Delay>,
-    bound: Option<Bound>,
-    delay: Delay,
-    port: String,
-) -> Result<(), SdcErrorKind> {
-    let mut merged = delays.clone();
-    for (analysis, slot) in [(Bound::Min, &mut merged.min), (Bound::Max, &mut merged.max)] {
-        if bound.is_some_and(|named| named != analysis) {
+/// Replacement keeps the other slots of the selected reference, but drops
+/// every other reference on this port in the same direction.
+fn update_delay(delays: &mut Vec<IoDelay<Option<String>>>, delay: Delay, options: DelayOptions) {
+    let key = (&delay.clock, options.clock_edge);
+    if !options.add {
+        delays.retain(|r| (&r.clock, r.clock_edge) == key);
+    }
+    // Canonical reference order also makes equal-slack choices independent
+    // of the order in which write_sdc emits additive commands.
+    let index = match delays.binary_search_by(|r| (&r.clock, r.clock_edge).cmp(&key)) {
+        Ok(index) => index,
+        Err(index) => {
+            delays.insert(
+                index,
+                IoDelay {
+                    clock: delay.clock,
+                    clock_edge: options.clock_edge,
+                    values: RiseFall::default(),
+                },
+            );
+            index
+        }
+    };
+    let reference = &mut delays[index];
+    for (edge, values) in [
+        (Edge::Rise, &mut reference.values.rise),
+        (Edge::Fall, &mut reference.values.fall),
+    ] {
+        if options.data_edge.is_some_and(|named| named != edge) {
             continue;
         }
-        match slot {
-            None => *slot = Some(delay.clone()),
-            Some(held) if held.clock == delay.clock => {
-                held.value = match analysis {
-                    Bound::Min => held.value.min(delay.value),
-                    Bound::Max => held.value.max(delay.value),
-                };
+        for (bound, slot) in [(Bound::Min, &mut values.min), (Bound::Max, &mut values.max)] {
+            if options.bound.is_some_and(|named| named != bound) {
+                continue;
             }
-            Some(held) => {
-                return Err(SdcErrorKind::RetainedDelay {
-                    port,
-                    clock: held.clock.clone(),
-                })
-            }
+            *slot = Some(match (*slot, options.add, bound) {
+                (Some(old), true, Bound::Min) => old.min(delay.value),
+                (Some(old), true, Bound::Max) => old.max(delay.value),
+                _ => delay.value,
+            });
         }
     }
-    *delays = merged;
-    Ok(())
 }
 
 /// Whether a port of `direction` takes data into the module, as `all_inputs`

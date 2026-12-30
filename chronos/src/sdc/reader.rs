@@ -32,9 +32,8 @@
 //! change nothing.
 //!
 //! `set_input_delay` and `set_output_delay` take the clock of `-clock` by
-//! name or as a query for one clock. With `-add_delay`, a delay for the clock
-//! a bound already has keeps the larger maximum and the smaller minimum; one
-//! for another clock is an error, as a bound holds one delay.
+//! name or as a query for one clock. The [I/O delay model](super#io-delays)
+//! keeps the data edge and reference clock edge independent.
 //! `set_clock_uncertainty` takes a clock name in place of its query too.
 //!
 //! The timing exceptions — `set_false_path`, `set_multicycle_path`,
@@ -1507,7 +1506,8 @@ impl<'a, 'n> Reader<'a, 'n> {
         let mut edges: Vec<Edge> = Vec::new();
         let mut load: Option<LoadKind> = None;
         let mut clock: Option<(&str, Span)> = None;
-        let mut add_delay: Option<Token<'a>> = None;
+        let mut add_delay = false;
+        let mut clock_fall = false;
         let mut number: Option<Token<'a>> = None;
         let mut objects: Option<(&PathObjects, Span)> = None;
         let mut at = 0;
@@ -1525,7 +1525,10 @@ impl<'a, 'n> Reader<'a, 'n> {
                         };
                         once(&mut bounds, bound, command, *flag)?;
                     }
-                    ("set_input_transition", "-rise" | "-fall") => {
+                    (
+                        "set_input_delay" | "set_output_delay" | "set_input_transition",
+                        "-rise" | "-fall",
+                    ) => {
                         let edge = if flag.text == "-rise" {
                             Edge::Rise
                         } else {
@@ -1557,8 +1560,13 @@ impl<'a, 'n> Reader<'a, 'n> {
                         clock = Some(self.delay_clock(*flag, args.get(at + 1), end)?);
                         at += 1;
                     }
+                    ("set_input_delay" | "set_output_delay", "-clock_fall") => {
+                        if std::mem::replace(&mut clock_fall, true) {
+                            return Err(duplicate_flag(command.text, *flag));
+                        }
+                    }
                     ("set_input_delay" | "set_output_delay", "-add_delay") => {
-                        if add_delay.replace(*flag).is_some() {
+                        if std::mem::replace(&mut add_delay, true) {
                             return Err(duplicate_flag(command.text, *flag));
                         }
                     }
@@ -1611,21 +1619,21 @@ impl<'a, 'n> Reader<'a, 'n> {
             value,
             clock: clock.map(|(name, _)| name.to_owned()),
         };
-        let add = add_delay.is_some();
+        let options = super::DelayOptions {
+            bound,
+            data_edge: edge,
+            clock_edge: if clock_fall { Edge::Fall } else { Edge::Rise },
+            add: add_delay,
+        };
         for &net in nets {
             let found = match command.text {
-                "set_input_delay" if add => sdc.add_input_delay(net, bound, delay.clone()),
-                "set_output_delay" if add => sdc.add_output_delay(net, bound, delay.clone()),
-                "set_input_delay" => sdc.set_input_delay(net, bound, delay.clone()),
-                "set_output_delay" => sdc.set_output_delay(net, bound, delay.clone()),
+                "set_input_delay" => sdc.set_input_delay(net, options, delay.clone()),
+                "set_output_delay" => sdc.set_output_delay(net, options, delay.clone()),
                 "set_input_transition" => sdc.set_input_transition(net, bound, edge, value),
                 _ => sdc.set_load(net, load.unwrap_or(LoadKind::Wire), value),
             };
             found.map_err(|kind| {
-                let span = match (&kind, add_delay) {
-                    (SdcErrorKind::RetainedDelay { .. }, Some(flag)) => flag.span,
-                    _ => constrain_span(&kind, command, clock, number, objects_span),
-                };
+                let span = constrain_span(&kind, command, clock, number, objects_span);
                 SdcError::new(span, kind)
             })?;
         }

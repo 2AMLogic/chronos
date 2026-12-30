@@ -1,0 +1,28 @@
+CHRONOS_DESIGN	io_delays
+Clock                   Period          Waveform
+----------------------------------------------------
+A                       100.00        8.00     41.00
+B                       100.00       14.00     71.00
+Startpoint: in1 (input port clocked by B)
+Endpoint: out1 (output port clocked by B)
+Path Group: B
+Path Type: max
+      Delay        Time   Description
+-----------------------------------------------------------------
+  14.000000   14.000000   clock B (rise edge)
+   7.000000   21.000000   clock network delay (ideal)
+   2.000000   23.000002 v input external delay
+   0.000000   23.000002 v in1 (in)
+  19.999998   43.000000 v u_data/Z (BUF)
+   0.000000   43.000000 v out1 (out)
+              43.000000   data arrival time
+  71.000000   71.000000   clock B (fall edge)
+  13.000000   84.000000   clock network delay (ideal)
+   0.000000   84.000000   clock reconvergence pessimism
+  -6.000000   78.000000   output external delay
+              78.000000   data required time
+-----------------------------------------------------------------
+              78.000000   data required time
+             -43.000000   data arrival time
+-----------------------------------------------------------------
+              35.000004   slack (MET)

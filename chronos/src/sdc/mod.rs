@@ -24,9 +24,9 @@
 //!   clocks: the transition of an ideal clock at the pins it reaches, zero
 //!   unless stated. `set_input_transition` on the source port of an ideal
 //!   clock does not state it;
-//! * `set_input_delay` and `set_output_delay`, with `-min` or `-max` and with
-//!   `-clock`, and `set_input_transition`, with `-min`, `-max`, `-rise` and
-//!   `-fall`;
+//! * `set_input_delay` and `set_output_delay`, with `-clock`, `-clock_fall`,
+//!   `-rise`, `-fall`, `-min`, `-max` and `-add_delay` (see [I/O delays](#io-delays));
+//! * `set_input_transition`, with `-min`, `-max`, `-rise` and `-fall`;
 //! * `set_driving_cell`, with `-lib_cell`, `-pin`, `-from_pin`,
 //!   `-input_transition_rise`, `-input_transition_fall`, `-rise`, `-fall`,
 //!   `-min` and `-max`, on input ports, as
@@ -69,6 +69,20 @@
 //! paths in that order for each check. The same
 //! constraints can be built in Rust without a file, through the methods the
 //! reader uses.
+//!
+//! # I/O delays
+//!
+//! `-clock` takes a name or a query for one clock. The default reference
+//! is its rising edge. `-clock_fall` selects its falling edge. The command
+//! applies to both data transitions and analyses unless `-rise`, `-fall`,
+//! `-min` or `-max` narrow them.
+//!
+//! A command retains the unselected values of its own reference clock edge
+//! and removes other references on the same port in the same direction.
+//! With `-add_delay`, all references survive. Repeated additive values for
+//! the same clock edge, data transition and analysis keep the smaller
+//! minimum or larger maximum. A missing value on a reference contributes
+//! no input arrival or output requirement for that transition and analysis.
 //!
 //! # Generated clocks
 //!
@@ -274,10 +288,11 @@ pub use crate::liberty::{Pos, Span};
 pub(crate) use model::driving_arc;
 pub use model::{
     ActiveLevel, Bound, Checks, Clock, ClockGating, ClockGatingScope, ClockGatingSettings,
-    ClockGroups, ClockLatency, ClockRatio, Constraints, Delay, DelayDerate, DriveLimits,
-    DrivingCell, DrivingCells, Edge, Exception, FalsePath, GeneratedClock, Latency, Limit,
-    LoadKind, Loads, LocalDerate, MinMax, MulticyclePath, ObjectDerate, Path, PathDelayBound,
-    PathDerate, PathObjects, PortConstraints, Reference, RiseFall, Selector, TimingDerate,
+    ClockGroups, ClockLatency, ClockRatio, Constraints, Delay, DelayDerate, DelayOptions,
+    DriveLimits, DrivingCell, DrivingCells, Edge, Exception, FalsePath, GeneratedClock, IoDelay,
+    Latency, Limit, LoadKind, Loads, LocalDerate, MinMax, MulticyclePath, ObjectDerate, Path,
+    PathDelayBound, PathDerate, PathObjects, PortConstraints, Reference, RiseFall, Selector,
+    TimingDerate,
 };
 
 /// Parses an SDC file into the constraints it puts on `netlist`, with the
@@ -342,14 +357,14 @@ pub use model::{
 ///
 /// let a = sdc.port(NetId(0)).expect("a is a port");
 /// // 0.05 ns is 50 ps.
-/// assert_eq!(a.input_delay.min.as_ref().map(|d| (d.value, d.clock.clone())), Some((50.0, None)));
+/// assert_eq!((a.input_delay[0].values.rise.min, &a.input_delay[0].clock), (Some(50.0), &None));
 /// // The late bound alone is set; the early one stays unset.
 /// assert_eq!((a.input_transition.rise.max, a.input_transition.rise.min), (Some(20.0), None));
 ///
 /// let b = sdc.port(NetId(1)).expect("b is a port");
-/// let early = b.output_delay.min.as_ref().expect("the early bound is set");
-/// assert_eq!((early.value, early.clock.as_deref()), (30.0, Some("clk")));
-/// assert_eq!(b.output_delay.max, None);
+/// let output = &b.output_delay[0];
+/// assert_eq!((output.values.rise.min, output.clock.as_deref()), (Some(30.0), Some("clk")));
+/// assert_eq!(output.values.rise.max, None);
 ///
 /// assert_eq!(sdc.loads(NetId(2)), Some(Loads { wire: Some(1.0), pin: None }));
 ///
@@ -497,14 +512,6 @@ pub enum SdcErrorKind {
         flag: String,
         /// The unit, as written.
         unit: String,
-    },
-    /// An `-add_delay` for a bound that holds a delay for another clock: a
-    /// bound holds one delay.
-    RetainedDelay {
-        /// The port.
-        port: String,
-        /// The clock of the delay the bound holds, if it names one.
-        clock: Option<String>,
     },
     /// A list of queries that mixes clocks with other objects, or a
     /// [`PathObjects::Any`] that holds another.
@@ -664,17 +671,6 @@ impl fmt::Display for SdcErrorKind {
                 f,
                 "set_units {flag} {unit:?} is not the unit of the liberty library"
             ),
-            Self::RetainedDelay { port, clock } => {
-                write!(f, "port {port:?} already has a delay ")?;
-                match clock {
-                    Some(clock) => write!(f, "for clock {clock:?}")?,
-                    None => write!(f, "with no clock")?,
-                }
-                write!(
-                    f,
-                    "; -add_delay cannot keep delays for two clocks on one bound"
-                )
-            }
             Self::MixedList => {
                 f.write_str("a list cannot mix clocks with other objects, or hold another list")
             }

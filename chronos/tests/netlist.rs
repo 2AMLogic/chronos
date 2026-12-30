@@ -1936,8 +1936,14 @@ fn every_port_bit_is_linked_connected_or_not() -> R<()> {
     let sdc = "create_clock -name clk -period 10\nset_input_delay 1 -clock clk [get_ports {a[1]}]\nset_input_transition 0 [get_ports {a[1]}]\nset_output_delay 2 -clock clk [all_outputs]\nset_input_delay 3 -clock clk [all_inputs]\nset_input_transition 0 [all_inputs]\n";
     let constraints = chronos::sdc::parse(sdc, &netlist, &library)?;
     let timing = chronos::sta::TimingConstraints::try_from(&constraints)?;
-    assert_eq!(timing.inputs["a[1]"].arrival_max, 3.0);
-    assert_eq!(timing.inputs["a[0]"].arrival_max, 3.0);
+    assert_eq!(
+        timing.inputs["a[1]"].reference,
+        chronos::sta::InputReference::clock("clk", 3.0, 3.0)
+    );
+    assert_eq!(
+        timing.inputs["a[0]"].reference,
+        chronos::sta::InputReference::clock("clk", 3.0, 3.0)
+    );
     assert!(timing.outputs.contains_key("y"));
     let error = chronos::sdc::parse(
         "set_input_delay 1 -clock clk [get_ports a]",

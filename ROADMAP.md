@@ -83,7 +83,14 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    ([measurements and command](chronos-harness/probes/sky130/README.md#run-time-at-several-corners)).
 4. **SDC drives fixture timing, with timing exceptions.** The fixtures use
    `TimingConstraints::try_from` to analyze the clocks, I/O delays, transitions
-   and loads in their committed `.sdc` files (#39, #56, #84). A vertex keeps
+   and loads in their committed `.sdc` files (#39, #56, #84).
+   Input and output delays select data edges (`-rise`, `-fall`) independently
+   of their reference edge (`-clock_fall`) and analysis (`-min`, `-max`).
+   A command replaces the selected values on its reference and drops other
+   references. With `-add_delay`, references coexist and repeated values
+   widen the bounds. The [OpenSTA 3.1.0 comparisons](chronos-harness/tests/data/opensta/io_delays/README.md)
+   cover sparse references, clock pairs, ideal and propagated clocks, and
+   a `write_sdc` round trip (#294). A vertex keeps
    arrivals with different selector matches apart. In `false_reconverge`
    this lets `set_false_path` remove the latest arrival at a shared pin
    while the analysis still times the path behind it. A `set_multicycle_path`

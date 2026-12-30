@@ -1,0 +1,97 @@
+CHRONOS_DESIGN	io_delays
+Clock                   Period          Waveform
+----------------------------------------------------
+A                       100.00        8.00     41.00
+B                       100.00       14.00     71.00
+Startpoint: in1 (input port clocked by A)
+Endpoint: out1 (output port clocked by A)
+Path Group: A
+Path Type: min
+      Delay        Time   Description
+-----------------------------------------------------------------
+ 108.000000  108.000000   clock A (rise edge)
+   5.000000  113.000000   clock network delay (ideal)
+  19.000000  132.000000 v input external delay
+   0.000000  132.000000 v in1 (in)
+  20.000002  152.000000 v u_data/Z (BUF)
+   0.000000  152.000000 v out1 (out)
+             152.000000   data arrival time
+  41.000004   41.000004   clock A (fall edge)
+  12.000000   53.000000   clock network delay (ideal)
+   0.000000   53.000000   clock reconvergence pessimism
+  -3.000000   50.000000   output external delay
+              50.000000   data required time
+-----------------------------------------------------------------
+              50.000000   data required time
+            -152.000000   data arrival time
+-----------------------------------------------------------------
+             102.000008   slack (MET)
+Startpoint: in1 (input port clocked by B)
+Endpoint: out1 (output port clocked by B)
+Path Group: B
+Path Type: min
+      Delay        Time   Description
+-----------------------------------------------------------------
+  71.000000   71.000000   clock B (fall edge)
+  13.000000   84.000000   clock network delay (ideal)
+ -23.000000   61.000004 ^ input external delay
+   0.000000   61.000004 ^ in1 (in)
+  20.000002   81.000008 ^ u_data/Z (BUF)
+   0.000000   81.000008 ^ out1 (out)
+              81.000008   data arrival time
+  14.000000   14.000000   clock B (rise edge)
+   7.000000   21.000000   clock network delay (ideal)
+   0.000000   21.000000   clock reconvergence pessimism
+  17.000000   38.000000   output external delay
+              38.000000   data required time
+-----------------------------------------------------------------
+              38.000000   data required time
+             -81.000008   data arrival time
+-----------------------------------------------------------------
+              43.000008   slack (MET)
+Startpoint: in1 (input port clocked by A)
+Endpoint: out1 (output port clocked by A)
+Path Group: A
+Path Type: max
+      Delay        Time   Description
+-----------------------------------------------------------------
+   8.000000    8.000000   clock A (rise edge)
+   5.000000   13.000000   clock network delay (ideal)
+   9.000000   22.000000 ^ input external delay
+   0.000000   22.000000 ^ in1 (in)
+  20.000000   42.000000 ^ u_data/Z (BUF)
+   0.000000   42.000000 ^ out1 (out)
+              42.000000   data arrival time
+  41.000000   41.000000   clock A (fall edge)
+  12.000000   53.000000   clock network delay (ideal)
+   0.000000   53.000000   clock reconvergence pessimism
+ -18.000000   35.000000   output external delay
+              35.000000   data required time
+-----------------------------------------------------------------
+              35.000000   data required time
+             -42.000000   data arrival time
+-----------------------------------------------------------------
+              -7.000001   slack (VIOLATED)
+Startpoint: in1 (input port clocked by B)
+Endpoint: out1 (output port clocked by B)
+Path Group: B
+Path Type: max
+      Delay        Time   Description
+-----------------------------------------------------------------
+  71.000000   71.000000   clock B (fall edge)
+  13.000000   84.000000   clock network delay (ideal)
+  31.000002  115.000000 v input external delay
+   0.000000  115.000000 v in1 (in)
+  19.999994  135.000000 v u_data/Z (BUF)
+   0.000000  135.000000 v out1 (out)
+             135.000000   data arrival time
+ 114.000008  114.000008   clock B (rise edge)
+   7.000000  121.000000   clock network delay (ideal)
+   0.000000  121.000000   clock reconvergence pessimism
+ -35.000000   86.000000   output external delay
+              86.000000   data required time
+-----------------------------------------------------------------
+              86.000000   data required time
+            -135.000000   data arrival time
+-----------------------------------------------------------------
+             -49.000000   slack (VIOLATED)
