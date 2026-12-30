@@ -59,10 +59,9 @@ fn cases(fixture: &Fixture) -> R<Vec<(String, PathBuf)>> {
 /// constraints.
 fn analyze(fixture: &Fixture, sdc: &Path) -> R<(TimingConstraints, TimingResult)> {
     let library = design::library()?;
-    design::with_design(fixture, &library, sdc, |netlist, constraints| {
-        let result = sta::analyze(netlist, &constraints)?;
-        Ok((constraints, result))
-    })
+    let (netlist, constraints) = design::load(fixture, &library, sdc)?;
+    let result = sta::analyze(&netlist, &constraints)?;
+    Ok((constraints, result))
 }
 
 /// The text the oracle printed for a case, captured from a real run of it.
@@ -284,29 +283,24 @@ fn the_oracle_detects_an_ignored_or_reversed_bound() -> R<()> {
     let fixture = fixtures::by_name("reg_to_reg").unwrap();
     let file = fixture.dir().join("exceptions/delay_input.sdc");
     let oracle = parse_report(&captured(fixture, "delay_input")?)?;
-    design::with_design(
-        fixture,
-        &design::library()?,
-        file,
-        |netlist, mut constraints| {
-            let Some(Exception::MaxDelay(bound)) = constraints.exceptions.pop() else {
-                panic!("expected a max delay");
-            };
-            for (exceptions, hold) in [
-                (vec![], 27.7),
-                (vec![Exception::MinDelay(bound)], 35.0 + 27.7),
-            ] {
-                constraints.exceptions = exceptions;
-                let result = sta::analyze(netlist, &constraints)?;
-                let report = TimingReport::from_sta(fixture.top(), &constraints, &result);
-                report.validate()?;
-                assert!(!compare(&report, &oracle, TOLERANCE).is_empty());
-                near(timed(&result, "ff1/D", Analysis::Max).required, 109.7);
-                near(timed(&result, "ff1/D", Analysis::Min).required, hold);
-            }
-            Ok(())
-        },
-    )
+    let library = design::library()?;
+    let (netlist, mut constraints) = design::load(fixture, &library, file)?;
+    let Some(Exception::MaxDelay(bound)) = constraints.exceptions.pop() else {
+        panic!("expected a max delay");
+    };
+    for (exceptions, hold) in [
+        (vec![], 27.7),
+        (vec![Exception::MinDelay(bound)], 35.0 + 27.7),
+    ] {
+        constraints.exceptions = exceptions;
+        let result = sta::analyze(&netlist, &constraints)?;
+        let report = TimingReport::from_sta(fixture.top(), &constraints, &result);
+        report.validate()?;
+        assert!(!compare(&report, &oracle, TOLERANCE).is_empty());
+        near(timed(&result, "ff1/D", Analysis::Max).required, 109.7);
+        near(timed(&result, "ff1/D", Analysis::Min).required, hold);
+    }
+    Ok(())
 }
 
 #[test]

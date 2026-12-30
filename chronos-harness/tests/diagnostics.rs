@@ -52,16 +52,10 @@ fn fixture(name: &str, sdc: &str) -> R<(TimingResult, Diagnostics)> {
         slew_thresholds: library.slew_thresholds,
         ..AnalysisOptions::default()
     };
-    design::with_design(
-        fixture,
-        &library,
-        fixture.dir().join(sdc),
-        |netlist, constraints| {
-            let result = design::analyze(netlist, fixture, &constraints, &options)?;
-            let diagnostics = diagnostics(netlist, &result, &all_paths())?;
-            Ok((result, diagnostics))
-        },
-    )
+    let (netlist, constraints) = design::load(fixture, &library, fixture.dir().join(sdc))?;
+    let result = design::analyze(&netlist, fixture, &constraints, &options)?;
+    let diagnostics = diagnostics(&netlist, &result, &all_paths())?;
+    Ok((result, diagnostics))
 }
 
 /// What `with` makes of a netlist, its constraints and their analysis.
@@ -242,30 +236,28 @@ fn every_derated_breakdown_adds_up_and_agrees_with_the_oracle() -> R<()> {
         let oracle = parse_report(&fs::read_to_string(harness_file(&format!(
             "reg_to_reg.{case}.txt"
         )))?)?;
-        design::with_design(fixture, &library, &sdc, |netlist, constraints| {
-            let result = sta::analyze_with_options(
-                netlist,
-                &constraints,
-                parasitics.as_ref(),
-                &AnalysisOptions::default(),
-            )?;
-            let of = diagnostics(netlist, &result, &all_paths())?;
-            check_all(&result, &of);
-            for (of, analysis) in [
-                (&of.setup, ReportAnalysis::Max),
-                (&of.hold, ReportAnalysis::Min),
-            ] {
-                for path in &of.worst_paths {
-                    let expected = oracle
-                        .paths
-                        .iter()
-                        .find(|p| p.endpoint == path.endpoint && p.analysis == analysis)
-                        .ok_or("the oracle has no such path")?;
-                    agrees_with(path, expected);
-                }
+        let (netlist, constraints) = design::load(fixture, &library, &sdc)?;
+        let result = sta::analyze_with_options(
+            &netlist,
+            &constraints,
+            parasitics.as_ref(),
+            &AnalysisOptions::default(),
+        )?;
+        let of = diagnostics(&netlist, &result, &all_paths())?;
+        check_all(&result, &of);
+        for (of, analysis) in [
+            (&of.setup, ReportAnalysis::Max),
+            (&of.hold, ReportAnalysis::Min),
+        ] {
+            for path in &of.worst_paths {
+                let expected = oracle
+                    .paths
+                    .iter()
+                    .find(|p| p.endpoint == path.endpoint && p.analysis == analysis)
+                    .ok_or("the oracle has no such path")?;
+                agrees_with(path, expected);
             }
-            Ok(())
-        })?;
+        }
         cases += 1;
     }
     assert!(cases > 0, "no derate case");

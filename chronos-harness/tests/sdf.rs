@@ -21,12 +21,10 @@ const PRINTED: f64 = 1e-4;
 /// The SDF file of the analysis of `fixture`, as `chronos_sdf` writes it.
 fn written(fixture: &Fixture) -> String {
     let library = design::library().unwrap();
-    design::with_design(fixture, &library, fixture.sdc(), |netlist, constraints| {
-        let options = AnalysisOptions::default();
-        let timing = design::analyze(netlist, fixture, &constraints, &options)?;
-        Ok(sdf::write(netlist, &timing.annotations)?)
-    })
-    .unwrap()
+    let (netlist, constraints) = design::load(fixture, &library, fixture.sdc()).unwrap();
+    let options = AnalysisOptions::default();
+    let timing = design::analyze(&netlist, fixture, &constraints, &options).unwrap();
+    sdf::write(&netlist, &timing.annotations).unwrap()
 }
 
 fn golden(fixture: &Fixture) -> TimingReport {

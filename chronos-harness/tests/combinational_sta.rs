@@ -42,11 +42,10 @@ fn analyze(fixture: &Fixture) -> R<(TimingResult, TimingReport)> {
 /// The analysis of `fixture` under the constraints of its `.sdc`, with
 /// `library` in place of the shared cell library, and the report made of it.
 fn analyze_with(fixture: &Fixture, library: &Library) -> R<(TimingResult, TimingReport)> {
-    design::with_design(fixture, library, fixture.sdc(), |netlist, constraints| {
-        let result = sta::analyze(netlist, &constraints)?;
-        let report = TimingReport::from_sta(&netlist.module, &constraints, &result);
-        Ok((result, report))
-    })
+    let (netlist, constraints) = design::load(fixture, library, fixture.sdc())?;
+    let result = sta::analyze(&netlist, &constraints)?;
+    let report = TimingReport::from_sta(&netlist.module, &constraints, &result);
+    Ok((result, report))
 }
 
 #[track_caller]

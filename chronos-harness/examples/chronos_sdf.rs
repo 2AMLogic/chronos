@@ -49,8 +49,7 @@ fn sdf(fixture: &chronos_harness::fixtures::Fixture) -> Result<String, Box<dyn E
     use chronos_harness::design;
 
     let library = design::library()?;
-    design::with_design(fixture, &library, fixture.sdc(), |netlist, constraints| {
-        let result = design::analyze(netlist, fixture, &constraints, &AnalysisOptions::default())?;
-        Ok(sdf::write(netlist, &result.annotations)?)
-    })
+    let (netlist, constraints) = design::load(fixture, &library, fixture.sdc())?;
+    let result = design::analyze(&netlist, fixture, &constraints, &AnalysisOptions::default())?;
+    Ok(sdf::write(&netlist, &result.annotations)?)
 }

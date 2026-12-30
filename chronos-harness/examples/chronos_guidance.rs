@@ -104,10 +104,15 @@ fn report(
         clock_reconvergence,
         ..AnalysisOptions::default()
     };
-    let mut report =
-        design::with_design(fixture, &library, fixture.sdc(), |netlist, constraints| {
-            design::guidance(netlist, &library, fixture, &constraints, &analysis, options)
-        })?;
+    let (netlist, constraints) = design::load(fixture, &library, fixture.sdc())?;
+    let mut report = design::guidance(
+        &netlist,
+        &library,
+        fixture,
+        &constraints,
+        &analysis,
+        options,
+    )?;
     report.round();
     Ok(report)
 }
