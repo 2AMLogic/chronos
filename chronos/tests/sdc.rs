@@ -4768,3 +4768,32 @@ fn a_list_in_a_selector_names_what_its_queries_name() -> R<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_delay_against_a_generated_clock_on_the_same_port_changes_nothing() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("inv_chain", &library)?;
+    let base = "create_clock -name m -period 50 [get_ports in1]
+        create_clock -name b -period 100
+        create_generated_clock -name g -divide_by 2 -source [get_ports in1] \
+            -master_clock m [get_ports out1]
+        set_output_delay 20 -clock b [get_ports out1]
+        set_input_delay 20 -clock b [get_ports in1]
+";
+    let before = parse_sdc(base, &netlist, &library)?;
+    for add in ["", "-add_delay"] {
+        let after = parse_sdc(
+            &format!(
+                "{base}set_output_delay 33 -clock g {add} [get_ports out1]
+                 set_input_delay 33 -clock m {add} [get_ports in1]"
+            ),
+            &netlist,
+            &library,
+        )?;
+        for port in ["in1", "out1"] {
+            let port = net_id(&netlist, port);
+            assert_eq!(after.port(port), before.port(port));
+        }
+    }
+    Ok(())
+}

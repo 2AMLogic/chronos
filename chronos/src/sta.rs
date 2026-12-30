@@ -230,7 +230,9 @@
 //! as data takes the latter either way. An input delay
 //! there that names another clock also launches data from the port, counted
 //! from that clock like any input delay, and leaves the clock's waveform
-//! where it is; one that names the port's own clock launches nothing more. A delay arc reads its
+//! where it is; one that names the port's own clock launches nothing more, and
+//! the SDC model ignores such a command on a port that has a delay against
+//! another reference, so that it replaces none. A delay arc reads its
 //! delay and its output transition from its tables, at the transition on its
 //! related pin and the capacitance of the net that the pin it sits on drives.
 //! Which input edges give which output edge follows the arc's `timing_sense`;

@@ -3016,3 +3016,25 @@ fn a_driving_cell_built_in_rust_is_checked_against_the_library() {
         }) if port == "a" && name == "NOPE"
     ));
 }
+
+#[test]
+fn an_input_delay_against_the_ports_own_clock_leaves_other_references() {
+    // OpenSTA 3.1.0 rejects each command that names A with STA-0441, so B's
+    // launch survives: 17 + 220 ps, against A's capture at 109 ps.
+    for flags in ["-min -clock_fall", "", "-add_delay"] {
+        let result = time_design(
+            "module top (input a, output y); assign y = a; endmodule",
+            &format!(
+                "create_clock -name A -period 100 -waveform {{9 60}} [get_ports a]
+                 create_clock -name B -period 100 -waveform {{17 48}}
+                 set_input_transition 10 [get_ports a]
+                 set_input_delay 220 -clock B -add_delay [get_ports a]
+                 set_input_delay 33 {flags} -clock A [get_ports a]
+                 set_output_delay 0 -clock A [get_ports y]"
+            ),
+        );
+        let path = slack(&result, "y", Analysis::Max, -128.0);
+        let launch = path.launch_reference.unwrap();
+        assert_eq!((launch.edge, launch.input_delay), (17.0, 220.0));
+    }
+}

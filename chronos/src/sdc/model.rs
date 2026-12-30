@@ -1451,6 +1451,11 @@ impl<'n> Constraints<'n> {
     /// both data edges on the rising clock edge, or [`DelayOptions`] for a
     /// qualified command.
     ///
+    /// A delay that names a clock defined on `port` itself, generated or not,
+    /// changes nothing when the port has a delay against another reference,
+    /// with or without `-add_delay`. On a port with no such delay it is
+    /// kept, and [`crate::sta`] launches nothing from it.
+    ///
     /// # Errors
     ///
     /// Returns [`SdcErrorKind::UnknownClock`] when `delay.clock` names a clock
@@ -1465,15 +1470,24 @@ impl<'n> Constraints<'n> {
     ) -> Result<(), SdcErrorKind> {
         finite(delay.value)?;
         self.check_clock(delay.clock.as_deref())?;
+        let ignored = self.port(port).is_some_and(|constraints| {
+            self.displaces_nothing(port, delay.clock.as_deref(), &constraints.input_delay)
+        });
         let constraints =
             self.port_mut(port, is_input, |port| SdcErrorKind::NotAnInput { port })?;
-        update_delay(&mut constraints.input_delay, delay, options.into());
+        if !ignored {
+            update_delay(&mut constraints.input_delay, delay, options.into());
+        }
         Ok(())
     }
 
     /// Applies `set_output_delay` to `port`. Pass an optional [`Bound`] for
     /// both data edges on the rising clock edge, or [`DelayOptions`] for a
     /// qualified command.
+    ///
+    /// As with [`Constraints::set_input_delay`], a delay that names a clock
+    /// defined on `port` itself changes nothing when the port has a delay
+    /// against another reference.
     ///
     /// # Errors
     ///
@@ -1487,9 +1501,14 @@ impl<'n> Constraints<'n> {
     ) -> Result<(), SdcErrorKind> {
         finite(delay.value)?;
         self.check_clock(delay.clock.as_deref())?;
+        let ignored = self.port(port).is_some_and(|constraints| {
+            self.displaces_nothing(port, delay.clock.as_deref(), &constraints.output_delay)
+        });
         let constraints =
             self.port_mut(port, is_output, |port| SdcErrorKind::NotAnOutput { port })?;
-        update_delay(&mut constraints.output_delay, delay, options.into());
+        if !ignored {
+            update_delay(&mut constraints.output_delay, delay, options.into());
+        }
         Ok(())
     }
 
@@ -1851,6 +1870,27 @@ impl<'n> Constraints<'n> {
             },
             delay,
         )
+    }
+
+    /// Whether a delay against `clock` has to leave `delays`, those of the
+    /// port of net bit `port`, as they are: `clock` is defined on the port
+    /// itself, and the port has a delay against another reference.
+    fn displaces_nothing(
+        &self,
+        port: NetId,
+        clock: Option<&str>,
+        delays: &[IoDelay<Option<String>>],
+    ) -> bool {
+        let own = |name: Option<&str>| {
+            name.and_then(|name| self.clock(name)).is_some_and(|clock| {
+                clock.sources.contains(&port)
+                    || clock
+                        .generated
+                        .as_ref()
+                        .is_some_and(|generated| generated.target == Terminal::Port(port))
+            })
+        };
+        own(clock) && delays.iter().any(|delay| !own(delay.clock.as_deref()))
     }
 
     pub(super) fn check_clock(&self, clock: Option<&str>) -> Result<(), SdcErrorKind> {
