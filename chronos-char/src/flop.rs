@@ -1588,6 +1588,94 @@ pub(super) fn term(pin: &str, high: bool) -> String {
     }
 }
 
+/// The resting states of a sequential cell, in the order they are measured.
+pub(super) struct Resting<'r, 'a> {
+    /// The asynchronous pins in the order the cell declares them, as the
+    /// conditions name the inputs.
+    pub pins: Vec<&'r ResetPin<'a>>,
+    /// The level of each of those pins with none asserted.
+    pub inactive: Vec<(&'a str, bool)>,
+    pub states: Vec<Rest<'a>>,
+}
+
+/// The level of each of `pins` with those named in `asserting` asserted:
+/// one pin alone, forcing its reset state, or both, forcing the state the
+/// group states.
+fn reset_levels<'a>(pins: &[&ResetPin<'a>], asserting: &[&str]) -> Vec<(&'a str, bool)> {
+    pins.iter()
+        .map(|reset| {
+            (
+                reset.pin,
+                if asserting.contains(&reset.pin) {
+                    reset.active_high
+                } else {
+                    !reset.active_high
+                },
+            )
+        })
+        .collect()
+}
+
+/// Every realizable resting state of a sequential cell, by the physical
+/// level of its clock or enable, the level of its data and its stored bit:
+/// the data and the bit are free, and each asynchronous pin asserted alone
+/// forces the bit to its reset state and both to the level the group states
+/// for the first. A `transparent` cell, a latch, is open while its clock
+/// pin rests at the level `at.clock_edge` leads to, and then its bit is the
+/// data unless an asserted pin holds it against the data.
+pub(super) fn resting_states<'r, 'a>(
+    cell: &Cell,
+    at: &Pins<'a>,
+    resets: &'r Resets<'a>,
+    (clock_ramp_ps, data_ramp_ps): (f64, f64),
+    transparent: bool,
+) -> Resting<'r, 'a> {
+    let mut pins: Vec<&ResetPin<'a>> = resets.clear.iter().chain(resets.preset.iter()).collect();
+    pins.sort_by_key(|reset| {
+        cell.pins
+            .iter()
+            .position(|pin| pin.name == reset.pin)
+            .expect("a declared pin")
+    });
+    let inactive = reset_levels(&pins, &[]);
+    let mut states = Vec::new();
+    for clock_high in [false, true] {
+        let is_open = transparent && clock_high == (at.clock_edge == Rise);
+        for data_high in [false, true] {
+            for state_high in [false, true] {
+                let mut rest = Rest {
+                    clock: at.clock,
+                    clock_edge: at.clock_edge,
+                    data: at.data,
+                    clock_high,
+                    data_high,
+                    state_high,
+                    clock_ramp_ps,
+                    data_ramp_ps,
+                    resets: inactive.clone(),
+                };
+                if !is_open || data_high == state_high {
+                    states.push(rest.clone());
+                }
+                for reset in pins.iter().filter(|reset| reset.state_high == state_high) {
+                    rest.resets = reset_levels(&pins, &[reset.pin]);
+                    states.push(rest.clone());
+                }
+                if resets.both.is_some_and(|(first, _)| first == state_high) {
+                    let names: Vec<&str> = pins.iter().map(|reset| reset.pin).collect();
+                    rest.resets = reset_levels(&pins, &names);
+                    states.push(rest);
+                }
+            }
+        }
+    }
+    Resting {
+        pins,
+        inactive,
+        states,
+    }
+}
+
 /// The condition of a resting state, in input pin order, then the stored
 /// bit. `switching` leaves one pin out, whose own edges the condition is for.
 pub(super) fn rest_condition(
@@ -1676,81 +1764,27 @@ fn power<'a>(
     let sweep = job.sweep;
     let t = job.thresholds;
     let volts = sweep.corner.voltage;
-    // The asynchronous pins in the order the cell declares them, as the
-    // conditions name the inputs.
-    let mut pins: Vec<&ResetPin<'a>> = flop
-        .resets
-        .clear
-        .iter()
-        .chain(flop.resets.preset.iter())
-        .collect();
-    pins.sort_by_key(|reset| {
-        cell.pins
-            .iter()
-            .position(|pin| pin.name == reset.pin)
-            .expect("a declared pin")
-    });
-    let inactive: Vec<(&str, bool)> = pins
-        .iter()
-        .map(|reset| (reset.pin, !reset.active_high))
-        .collect();
-    // The levels of the pins with each set of them asserted by name: one
-    // pin alone, forcing its reset state, or both, forcing the state the
-    // group states.
-    let asserted = |asserting: &[&str]| -> Vec<(&'a str, bool)> {
-        pins.iter()
-            .map(|reset| {
-                (
-                    reset.pin,
-                    if asserting.contains(&reset.pin) {
-                        reset.active_high
-                    } else {
-                        !reset.active_high
-                    },
-                )
-            })
-            .collect()
-    };
     let active_clock = usize::from(flop.edge == Rise);
     let (clock_ramp_ps, data_ramp_ps) = (
         t.ramp_ps(sweep.slews_ps[0], flop.edge)?,
         t.ramp_ps(sweep.slews_ps[0], Rise)?,
     );
 
-    let mut states = Vec::new();
-    for clock_high in [false, true] {
-        for data_high in [false, true] {
-            for state_high in [false, true] {
-                let mut rest = Rest {
-                    clock: flop.clock,
-                    clock_edge: flop.edge,
-                    data: flop.data,
-                    clock_high,
-                    data_high,
-                    state_high,
-                    clock_ramp_ps,
-                    data_ramp_ps,
-                    resets: inactive.clone(),
-                };
-                states.push(rest.clone());
-                // Each pin alone forces the bit to its reset state, and both
-                // together to the level the group states for the first one.
-                for reset in pins.iter().filter(|reset| reset.state_high == state_high) {
-                    rest.resets = asserted(&[reset.pin]);
-                    states.push(rest.clone());
-                }
-                if flop
-                    .resets
-                    .both
-                    .is_some_and(|(first, _)| first == state_high)
-                {
-                    let names: Vec<&str> = pins.iter().map(|reset| reset.pin).collect();
-                    rest.resets = asserted(&names);
-                    states.push(rest);
-                }
-            }
-        }
-    }
+    let Resting {
+        pins,
+        inactive,
+        states,
+    } = resting_states(
+        cell,
+        &Pins {
+            clock: flop.clock,
+            data: flop.data,
+            clock_edge: flop.edge,
+        },
+        &flop.resets,
+        (clock_ramp_ps, data_ramp_ps),
+        false,
+    );
     let amperes = job.resting(&states)?;
     let mut current = [[[0.0; 2]; 2]; 2];
     let mut leakage = Leakage {
@@ -1935,7 +1969,7 @@ fn power<'a>(
                 rest.clock_high == (flop.edge == Fall)
                     && rest.data_high == data_high
                     && rest.state_high == reset.state_high
-                    && rest.resets == asserted(&[reset.pin])
+                    && rest.resets == reset_levels(&pins, &[reset.pin])
             })
             .expect("the resting state of each asserted pin");
         let edges: Vec<Transition> = flop

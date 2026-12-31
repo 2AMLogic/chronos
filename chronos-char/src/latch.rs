@@ -56,13 +56,13 @@
 
 use super::flop::{
     assertion_tables, both_asserted, captured, captured_ok, delay_tables, hold_and_step, kept,
-    named_pin, pulse_powers, recovery_removal_tables, resets, rest_condition, setup_hold_tables,
-    state_outputs, term, Bench, Data, Output, Pins, ResetPin, Resets, Trial,
+    named_pin, pulse_powers, recovery_removal_tables, resets, rest_condition, resting_states,
+    setup_hold_tables, state_outputs, term, Bench, Data, Output, Pins, Resets, Resting, Trial,
 };
 use super::write;
 use super::{
     groups, internal_energy, other, partition_pins, validate_cell, Error, Job, Leakage,
-    Measurement, Power, Report, Rest, Stimulus, Timing,
+    Measurement, Power, Report, Stimulus, Timing,
 };
 use chronos::liberty::{Cell, Expr, Group, Latch as LibertyLatch, TimingSense};
 use chronos::sta::Transition::{self, Fall, Rise};
@@ -399,80 +399,26 @@ fn power<'a>(
     // that closes it.
     let open = usize::from(opening == Rise);
     let closed = 1 - open;
-    // The asynchronous pins in the order the cell declares them, as the
-    // conditions name the inputs.
-    let mut pins: Vec<&ResetPin<'a>> = latch.resets.iter().collect();
-    pins.sort_by_key(|reset| {
-        cell.pins
-            .iter()
-            .position(|pin| pin.name == reset.pin)
-            .expect("a declared pin")
-    });
-    let inactive: Vec<(&str, bool)> = pins
-        .iter()
-        .map(|reset| (reset.pin, !reset.active_high))
-        .collect();
-    // The levels of the pins with each set of them asserted by name: one
-    // pin alone, forcing its reset state, or both, forcing the state the
-    // group states.
-    let asserted = |asserting: &[&str]| -> Vec<(&'a str, bool)> {
-        pins.iter()
-            .map(|reset| {
-                (
-                    reset.pin,
-                    if asserting.contains(&reset.pin) {
-                        reset.active_high
-                    } else {
-                        !reset.active_high
-                    },
-                )
-            })
-            .collect()
-    };
     let (enable_ramp_ps, data_ramp_ps) = (
         t.ramp_ps(sweep.slews_ps[0], opening)?,
         t.ramp_ps(sweep.slews_ps[0], Rise)?,
     );
 
-    // Every realizable resting state: closed, the data and the bit are
-    // free, and each pin asserted alone forces the bit to its reset state
-    // and both to the level the group states for the first; open, the bit
-    // is the data unless an asserted pin holds it against the data.
-    let mut states = Vec::new();
-    for enable_high in [false, true] {
-        let is_open = usize::from(enable_high) == open;
-        for data_high in [false, true] {
-            for state_high in [false, true] {
-                let mut rest = Rest {
-                    clock: latch.enable,
-                    clock_edge: opening,
-                    data: latch.data,
-                    clock_high: enable_high,
-                    data_high,
-                    state_high,
-                    clock_ramp_ps: enable_ramp_ps,
-                    data_ramp_ps,
-                    resets: inactive.clone(),
-                };
-                if !is_open || data_high == state_high {
-                    states.push(rest.clone());
-                }
-                for reset in pins.iter().filter(|reset| reset.state_high == state_high) {
-                    rest.resets = asserted(&[reset.pin]);
-                    states.push(rest.clone());
-                }
-                if latch
-                    .resets
-                    .both
-                    .is_some_and(|(first, _)| first == state_high)
-                {
-                    let names: Vec<&str> = pins.iter().map(|reset| reset.pin).collect();
-                    rest.resets = asserted(&names);
-                    states.push(rest);
-                }
-            }
-        }
-    }
+    let Resting {
+        pins,
+        inactive,
+        states,
+    } = resting_states(
+        cell,
+        &Pins {
+            clock: latch.enable,
+            data: latch.data,
+            clock_edge: opening,
+        },
+        &latch.resets,
+        (enable_ramp_ps, data_ramp_ps),
+        true,
+    );
     let amperes = match job.resting(&states) {
         Ok(amperes) => amperes,
         // A simulator that measures no resting state still times the latch.
