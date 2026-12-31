@@ -1875,29 +1875,19 @@ impl<'a, 'n> Reader<'a, 'n> {
                 Arg::Flag(flag) => {
                     if uncertainty {
                         match flag.text {
-                            "-from" | "-to" => {
-                                let slot = if flag.text == "-from" {
-                                    &mut from
+                            "-from" | "-rise_from" | "-fall_from" | "-to" | "-rise_to"
+                            | "-fall_to" => {
+                                let (slot, family) = if flag.text.ends_with("from") {
+                                    (&mut from, "-from, -rise_from and -fall_from")
                                 } else {
-                                    &mut to
+                                    (&mut to, "-to, -rise_to and -fall_to")
                                 };
-                                if slot.is_some() {
-                                    return Err(duplicate_flag(command.text, *flag));
-                                }
                                 let clocks =
                                     self.clock_list(sdc, command, *flag, args.get(at), end)?;
-                                *slot = Some((*flag, clocks));
+                                let selected = (edge_of(flag.text), clocks);
+                                one_of(slot, *flag, command.text, family, selected)?;
                                 at += 1;
                                 continue;
-                            }
-                            "-rise_from" | "-fall_from" | "-rise_to" | "-fall_to" => {
-                                return Err(SdcError::new(
-                                    flag.span,
-                                    SdcErrorKind::EdgeUncertainty {
-                                        command: command.text.to_owned(),
-                                        flag: flag.text.to_owned(),
-                                    },
-                                ));
                             }
                             _ => {}
                         }
@@ -1963,9 +1953,10 @@ impl<'a, 'n> Reader<'a, 'n> {
                 [Checks::Hold] => Some(Bound::Min),
                 _ => None,
             };
+            let ((launch, from), (capture, to)) = (from, to);
             for from in &from {
                 for to in &to {
-                    sdc.set_interclock_uncertainty(from, to, bound, value)
+                    sdc.set_interclock_uncertainty((from, launch), (to, capture), bound, value)
                         .map_err(|kind| SdcError::new(number.span, kind))?;
                 }
             }
@@ -2628,15 +2619,19 @@ fn selector<'a>(
     end: Token<'a>,
 ) -> Result<Selector, SdcError> {
     let objects = objects_after(next, end)?;
-    let edge = match flag.text {
+    Ok(Selector {
+        objects: objects.clone(),
+        edge: edge_of(flag.text),
+    })
+}
+
+/// The edge a selector flag names, if it names one.
+fn edge_of(flag: &str) -> Option<Edge> {
+    match flag {
         "-rise_from" | "-rise_through" | "-rise_to" => Some(Edge::Rise),
         "-fall_from" | "-fall_through" | "-fall_to" => Some(Edge::Fall),
         _ => None,
-    };
-    Ok(Selector {
-        objects: objects.clone(),
-        edge,
-    })
+    }
 }
 
 /// The objects of the query that follows a flag which takes one.

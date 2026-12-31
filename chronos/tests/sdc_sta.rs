@@ -6,8 +6,9 @@ use chronos::pnr_guidance::{guidance, GuidanceOptions};
 use chronos::sdc;
 use chronos::sta::{
     analyze, analyze_detailed, analyze_linked_corners, analyze_with_options, Adjustment, Analysis,
-    AnalysisOptions, ClockPropagation, Corner, InputConstraint, InputReference,
-    SdcConversionError as Error, StaError, TimingConstraints, TimingResult, Transition,
+    AnalysisOptions, Clock, ClockPropagation, Corner, InputConstraint, InputReference,
+    OutputConstraint, SdcConversionError as Error, StaError, TimingConstraints, TimingResult,
+    Transition,
 };
 
 const DESIGN: &str = "module top(input a, input clk, output b);
@@ -523,6 +524,83 @@ fn opposite_clock_edges_select_the_capture_cycle_before_multicycle_shifts() {
 }
 
 const INVERTER: &str = "module top (input a, output y); INV u (.A(a), .ZN(y)); endmodule";
+
+#[test]
+fn uncertainty_on_a_cut_crossing_does_not_use_the_arrival_budget() {
+    let design = "module top (input a, output y); BUF u (.A(a), .Z(y)); endmodule";
+    let sdc = "create_clock -name A -period 100 -waveform {40 75}
+               create_clock -name B -period 100 -waveform {0 40}
+               create_clock -name C -period 100
+               set_clock_groups -asynchronous -group {A B} -group C
+               set_input_transition 10 [get_ports a]
+               set_input_delay 1 -clock A [get_ports a]
+               set_input_delay 2 -add_delay -clock B -clock_fall [get_ports a]
+               set_output_delay 0 -clock A [get_ports y]";
+    let options = AnalysisOptions {
+        max_arrivals_per_vertex: 2,
+        ..Default::default()
+    };
+    let baseline = time_design_with(design, sdc, &options);
+    slack(&baseline, "y", Analysis::Min, 18.0);
+    slack(&baseline, "y", Analysis::Max, 81.0);
+
+    // A's rise and B's fall launch at the same phase. Their only different
+    // margin is for a crossing that the clock groups cut.
+    let with_margin = time_design_with(
+        design,
+        &format!("{sdc}\nset_clock_uncertainty -rise_from {{A B}} -to C 8"),
+        &options,
+    );
+    assert_eq!(with_margin.paths, baseline.paths);
+}
+
+#[test]
+fn rust_constraints_can_set_the_margin_for_a_waveform_edge_pair() {
+    let library = stdcells();
+    let design = parse_design(INVERTER).unwrap();
+    let netlist = link(&design.modules[0], &library).unwrap();
+    let mut constraints = TimingConstraints::default();
+    constraints
+        .clocks
+        .extend(["launch", "capture"].map(|name| (name.to_owned(), Clock::default())));
+    let mut delay = sdc::IoDelay::both("launch".to_owned(), 0.0, 0.0);
+    delay.clock_edge = sdc::Edge::Fall;
+    constraints.inputs.insert(
+        "a".to_owned(),
+        InputConstraint {
+            transition_rise: 10.0,
+            transition_fall: 10.0,
+            driving_cell: Default::default(),
+            reference: InputReference::Clocked(vec![delay]),
+        },
+    );
+    constraints.outputs.insert(
+        "y".to_owned(),
+        OutputConstraint::new("capture", 0.0, 0.0, 0.0),
+    );
+    let baseline = analyze(&netlist, &constraints).unwrap();
+
+    let margin = constraints
+        .interclock_uncertainty
+        .entry(("launch".to_owned(), "capture".to_owned()))
+        .or_default();
+    margin.set(Some(sdc::Edge::Rise), None, Some(sdc::Bound::Max), 99.0);
+    margin.set(
+        Some(sdc::Edge::Fall),
+        Some(sdc::Edge::Rise),
+        Some(sdc::Bound::Max),
+        21.0,
+    );
+    let with_margin = analyze(&netlist, &constraints).unwrap();
+    assert_eq!(baseline.paths.len(), 2);
+    for path in &baseline.paths {
+        let margin = match path.analysis {
+            Analysis::Max => 21.0,
+            Analysis::Min => 0.0,
+        };
+        slack(&with_margin, "y", path.analysis, path.slack - margin);
+    }
+}
 
 #[test]
 fn input_delays_select_the_launch_clock_of_each_analysis() {

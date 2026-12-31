@@ -182,8 +182,12 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    capture clock; two- and three-clock cases agree with OpenSTA 3.1.0 within
    1e-4 ps
    ([`chronos-harness/tests/clock_groups_sta.rs`](chronos-harness/tests/clock_groups_sta.rs)).
-   Edge-specific uncertainty between clocks and derates on library cells are
-   not modeled.
+   Its `-rise_from`, `-fall_from`, `-rise_to` and `-fall_to` forms state the
+   margin for one edge of either waveform, at registers, resets, latches and
+   I/O references; twelve cases and their `write_sdc` exports agree with
+   OpenSTA 3.1.0 within 1e-4 ps
+   ([`chronos-harness/tests/edge_uncertainty_sta.rs`](chronos-harness/tests/edge_uncertainty_sta.rs)).
+   Derates on library cells are not modeled.
 5. **SPEF net load and wire delay in the analysis.** `chronos::spef`
    parses `*D_NET` blocks and computes Elmore tree delays (#41, #52).
    `chronos::sta::analyze_with_spef` matches the nets of a SPEF file to the

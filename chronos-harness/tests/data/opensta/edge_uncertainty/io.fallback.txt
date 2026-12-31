@@ -1,0 +1,71 @@
+CHRONOS_DESIGN	io_delays
+CHRONOS_CLOCK	A	100.000000
+CHRONOS_SOURCE	A	ca
+CHRONOS_CLOCK	B	100.000000
+CHRONOS_SOURCE	B	cb
+Clock                   Period          Waveform
+----------------------------------------------------
+A                     100.0000      8.0000   41.0000
+B                     100.0000     14.0000   71.0000
+Startpoint: in1 (input port clocked by A)
+Endpoint: out1 (output port clocked by B)
+Path Group: B
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000  141.0000  141.0000   clock A (fall edge)
+                              0.0000  141.0000   clock network delay (ideal)
+                             10.0000  151.0000 ^ input external delay
+     1    2.0000   20.0000    0.0000  151.0000 ^ in1 (in)
+                                                 in1 (net)
+                   20.0000    0.0000  151.0000 ^ u_data/A (BUF)
+     1    0.0000   14.0000   20.0000  171.0000 ^ u_data/Z (BUF)
+                                                 out1 (net)
+                   14.0000    0.0000  171.0000 ^ out1 (out)
+                                      171.0000   data arrival time
+
+                    0.0000   71.0000   71.0000   clock B (fall edge)
+                              0.0000   71.0000   clock network delay (ideal)
+                              2.0000   73.0000   clock uncertainty
+                              0.0000   73.0000   clock reconvergence pessimism
+                            -10.0000   63.0000   output external delay
+                                       63.0000   data required time
+-------------------------------------------------------------------------------------
+                                       63.0000   data required time
+                                     -171.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                      108.0000   slack (MET)
+
+
+Startpoint: in1 (input port clocked by A)
+Endpoint: out1 (output port clocked by B)
+Path Group: B
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000   41.0000   41.0000   clock A (fall edge)
+                              0.0000   41.0000   clock network delay (ideal)
+                             10.0000   51.0000 ^ input external delay
+     1    2.0000   20.0000    0.0000   51.0000 ^ in1 (in)
+                                                 in1 (net)
+                   20.0000    0.0000   51.0000 ^ u_data/A (BUF)
+     1    0.0000   14.0000   20.0000   71.0000 ^ u_data/Z (BUF)
+                                                 out1 (net)
+                   14.0000    0.0000   71.0000 ^ out1 (out)
+                                       71.0000   data arrival time
+
+                    0.0000   71.0000   71.0000   clock B (fall edge)
+                              0.0000   71.0000   clock network delay (ideal)
+                             -2.0000   69.0000   clock uncertainty
+                              0.0000   69.0000   clock reconvergence pessimism
+                            -10.0000   59.0000   output external delay
+                                       59.0000   data required time
+-------------------------------------------------------------------------------------
+                                       59.0000   data required time
+                                      -71.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                      -12.0000   slack (VIOLATED)
+
+

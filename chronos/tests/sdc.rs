@@ -3243,10 +3243,6 @@ fn clock_command_errors_point_at_the_token_at_fault() -> R<()> {
         command: command.to_owned(),
         flag: flag.to_owned(),
     };
-    let edge = |flag: &str| SdcErrorKind::EdgeUncertainty {
-        command: "set_clock_uncertainty".to_owned(),
-        flag: flag.to_owned(),
-    };
     let query_for = |found: &str| {
         unexpected(
             "a query for clocks or ports, such as [get_clocks ...]",
@@ -3280,7 +3276,7 @@ fn clock_command_errors_point_at_the_token_at_fault() -> R<()> {
             0,
         ),
         // A latency is not stated between two clocks, and an uncertainty
-        // between them names both and takes no edge.
+        // between them names one selector of each side.
         (
             "set_clock_latency -from clk 5",
             flag("set_clock_latency", "-from"),
@@ -3316,27 +3312,64 @@ fn clock_command_errors_point_at_the_token_at_fault() -> R<()> {
             0,
         ),
         (
-            "set_clock_uncertainty -rise_from [get_clocks clk] 5",
-            edge("-rise_from"),
+            "set_clock_uncertainty -rise_from clk 5",
+            unexpected("-to with -from", "'-rise_from'"),
             "-rise_from",
             0,
         ),
         (
-            "set_clock_uncertainty -fall_from [get_clocks clk] 5",
-            edge("-fall_from"),
+            "set_clock_uncertainty -fall_to clk 5",
+            unexpected("-from with -to", "'-fall_to'"),
+            "-fall_to",
+            0,
+        ),
+        (
+            "set_clock_uncertainty -rise_from clk -rise_from clk -to clk 5",
+            duplicate("set_clock_uncertainty", "-rise_from"),
+            "-rise_from",
+            1,
+        ),
+        (
+            "set_clock_uncertainty -from clk -to clk -to clk 5",
+            duplicate("set_clock_uncertainty", "-to"),
+            "-to",
+            1,
+        ),
+        (
+            "set_clock_uncertainty -from clk -fall_from clk -to clk 5",
+            unexpected(
+                "one of -from, -rise_from and -fall_from, not both",
+                "'-fall_from'",
+            ),
             "-fall_from",
             0,
         ),
         (
-            "set_clock_uncertainty -rise_to [get_clocks clk] 5",
-            edge("-rise_to"),
-            "-rise_to",
+            "set_clock_uncertainty -from clk -rise_to clk -fall_to clk 5",
+            unexpected("one of -to, -rise_to and -fall_to, not both", "'-fall_to'"),
+            "-fall_to",
             0,
         ),
         (
-            "set_clock_uncertainty -fall_to [get_clocks clk] 5",
-            edge("-fall_to"),
-            "-fall_to",
+            "set_clock_uncertainty -rise_from nope -to clk 5",
+            SdcErrorKind::UnknownClock {
+                name: "nope".to_owned(),
+            },
+            "nope",
+            0,
+        ),
+        (
+            "set_clock_uncertainty -from clk -fall_to [get_clocks nope] 5",
+            SdcErrorKind::UnknownClock {
+                name: "nope".to_owned(),
+            },
+            "nope",
+            0,
+        ),
+        (
+            "set_clock_latency -rise_from clk 5",
+            flag("set_clock_latency", "-rise_from"),
+            "-rise_from",
             0,
         ),
         // Two analyses of one latency conflict, and a flag twice.
@@ -4057,13 +4090,91 @@ set_clock_uncertainty -from b -to a 0
         [group(None, &[&["a"]]), group(Some("g"), &[&["b"], &["c"]])]
     );
     let margin = |from: &str, to: &str| {
-        let margin = parsed.interclock_uncertainty[&(from.to_owned(), to.to_owned())];
+        let stated = parsed.interclock_uncertainty[&(from.to_owned(), to.to_owned())];
+        // A plain selector covers both edges on its side.
+        let margin = stated.get(Edge::Rise, Edge::Rise);
+        for (launch, capture) in EDGE_PAIRS {
+            assert_eq!(stated.get(launch, capture), margin);
+        }
         (margin.max, margin.min)
     };
     assert_eq!(margin("a", "b"), (Some(5.0), Some(2.0)));
     assert_eq!(margin("a", "c"), (Some(5.0), None));
     assert_eq!(margin("b", "a"), (Some(0.0), Some(0.0)));
     assert_eq!(parsed.interclock_uncertainty.len(), 3);
+    Ok(())
+}
+
+/// The launch and capture edges of an uncertainty between two clocks.
+const EDGE_PAIRS: [(Edge, Edge); 4] = [
+    (Edge::Rise, Edge::Rise),
+    (Edge::Rise, Edge::Fall),
+    (Edge::Fall, Edge::Rise),
+    (Edge::Fall, Edge::Fall),
+];
+
+#[test]
+fn an_edge_qualified_uncertainty_replaces_only_what_it_covers() -> R<()> {
+    let library = stdcells()?;
+    let netlist = chain("reg_to_reg", &library)?;
+    let clocks = "create_clock -name a -period 100\n\
+                  create_clock -name b -period 100\n\
+                  create_clock -name c -period 100\n";
+    // The margins from `from` to `b` under `commands`, as (setup, hold) for
+    // each of `EDGE_PAIRS`.
+    let margins = |commands: &str, from: &str| -> R<[(Option<f64>, Option<f64>); 4]> {
+        let parsed = parse_sdc(&format!("{clocks}{commands}"), &netlist, &library)?;
+        let stated = parsed.interclock_uncertainty[&(from.to_owned(), "b".to_owned())];
+        Ok(EDGE_PAIRS.map(|(launch, capture)| {
+            let margin = stated.get(launch, capture);
+            (margin.max, margin.min)
+        }))
+    };
+    // Each flag covers one edge of its side, and a plain one both.
+    let n = None;
+    for (selectors, covered) in [
+        ("-rise_from a -to b", [true, true, false, false]),
+        ("-fall_from a -to b", [false, false, true, true]),
+        ("-from a -rise_to b", [true, false, true, false]),
+        ("-from a -fall_to b", [false, true, false, true]),
+        ("-rise_from a -rise_to b", [true, false, false, false]),
+        ("-rise_from a -fall_to b", [false, true, false, false]),
+        ("-fall_from a -rise_to b", [false, false, true, false]),
+        ("-fall_to b -fall_from a", [false, false, false, true]),
+    ] {
+        // Without an analysis flag both bounds are set.
+        assert_eq!(
+            margins(&format!("set_clock_uncertainty {selectors} 7\n"), "a")?,
+            covered.map(|on| if on { (Some(7.0), Some(7.0)) } else { (n, n) }),
+            "{selectors}"
+        );
+    }
+    // Lists of clocks, in queries and words, and the form `write_sdc` uses.
+    let listed = "set_clock_uncertainty -rise_from [get_clocks {a c}] \
+                  -fall_to [get_clocks {b}] -setup 3.0000\n";
+    for from in ["a", "c"] {
+        assert_eq!(
+            margins(listed, from)?,
+            [(n, n), (Some(3.0), n), (n, n), (n, n)]
+        );
+    }
+    // A later command replaces the edge pairs and analyses it covers, a broad
+    // one after a narrow one included, and an explicit zero is kept.
+    assert_eq!(
+        margins(
+            "set_clock_uncertainty -fall_from a -fall_to b 33\n\
+             set_clock_uncertainty -setup -from a -to b 11\n\
+             set_clock_uncertainty -hold -rise_from a -to b 0\n\
+             set_clock_uncertainty -setup -from a -rise_to b 21\n",
+            "a"
+        )?,
+        [
+            (Some(21.0), Some(0.0)),
+            (Some(11.0), Some(0.0)),
+            (Some(21.0), n),
+            (Some(11.0), Some(33.0)),
+        ]
+    );
     Ok(())
 }
 

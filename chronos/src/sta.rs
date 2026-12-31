@@ -559,11 +559,16 @@
 //! times a `set_max_delay` across groups at an output port, which this
 //! analysis does not.
 //!
-//! [`TimingConstraints::interclock_uncertainty`] states a margin for one
-//! launch and one capture clock. It replaces the capture clock's uncertainty,
-//! and that of its source port, under the analyses it states, including with
-//! an explicit zero. Elsewhere the ordinary margins stay. At a latch it
-//! takes the place of the ordinary setup uncertainty in the borrow limit too.
+//! [`TimingConstraints::interclock_uncertainty`] states margins for one
+//! launch and one capture clock, by the edge of each. A margin replaces the
+//! capture clock's uncertainty, and that of its source port, under the
+//! analyses it states, including with an explicit zero. Elsewhere the
+//! ordinary margins stay. The edges are those of the waveforms: an inverter
+//! on a clock network does not change which one launches or captures. An
+//! input or output delay has the edge of its reference. At a latch the setup
+//! check pays the margin to the edge that opens it, which takes the place of
+//! the ordinary setup uncertainty in the borrow limit too, and the hold check
+//! that to the closing edge.
 //!
 //! Arrivals that an endpoint would treat differently on either account are
 //! kept apart, so of two launch clocks with one waveform that reconverge the
@@ -894,7 +899,7 @@ use crate::liberty::{
 use crate::netlist::{NetId, Netlist, Terminal};
 use crate::sdc::{
     self, Bound as SdcBound, ClockGating, ClockGroups, DrivingCell, DrivingCells, Edge as SdcEdge,
-    Exception, IoDelay, LocalDerate, MinMax as SdcMinMax, ObjectDerate, RiseFall, SdcErrorKind,
+    EdgeUncertainty, Exception, IoDelay, LocalDerate, ObjectDerate, RiseFall, SdcErrorKind,
     TimingDerate,
 };
 use crate::spef::{combine_slews_ps, PiModel, Spef};
@@ -1767,10 +1772,11 @@ pub struct TimingConstraints {
     /// which paths that leaves out. A name that is no clock selects nothing.
     pub clock_groups: Vec<ClockGroups>,
     /// What `set_clock_uncertainty -from -to` states, by the launch and the
-    /// capture clock: the setup uncertainty in `max` and the hold
-    /// uncertainty in `min`. A stated one replaces the capture clock's own,
+    /// capture clock and their waveform edges: the setup uncertainty in `max`
+    /// and the hold uncertainty in `min`. A stated one replaces the capture
+    /// clock's own,
     /// or that of its source port, for that pair; `None` leaves it in place.
-    pub interclock_uncertainty: BTreeMap<(String, String), SdcMinMax<f64>>,
+    pub interclock_uncertainty: BTreeMap<(String, String), EdgeUncertainty>,
     /// The four SDC timing exceptions in command order. Unsupported
     /// selectors return [`StaError::UnsupportedException`].
     pub exceptions: Vec<Exception>,
@@ -3510,14 +3516,16 @@ fn worst_arrival(arrivals: impl Iterator<Item = Arrival>, analysis: Analysis) ->
 struct LatchWindow {
     width: f64,
     uncertainty: f64,
+    /// The edge of the enable's waveform that opens the latch.
+    opening: Transition,
 }
 
 impl LatchWindow {
     /// The window as data in the state `tag` sees it from the clock
-    /// `enable`: an uncertainty stated between the two clocks replaces the
-    /// enable's own.
+    /// `enable`: an uncertainty stated from its launch edge to the opening
+    /// edge of the enable replaces the enable's own.
     fn between(mut self, relations: &ClockRelations, tag: ArrivalTag, enable: &str) -> Self {
-        if let Some(stated) = relations.margin(tag, enable, Analysis::Max) {
+        if let Some(stated) = relations.margin(tag, (enable, self.opening), Analysis::Max) {
             self.uncertainty = stated;
         }
         self
@@ -4653,13 +4661,19 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             }
         }
         self.check_object_derates()?;
-        for ((from, to), margins) in &self.constraints.interclock_uncertainty {
-            for (value, analysis) in [(margins.max, "setup"), (margins.min, "hold")] {
-                if let Some(value) = value {
-                    finite(
-                        value,
-                        &format!("{analysis} uncertainty from clock {from:?} to clock {to:?}"),
-                    )?;
+        for ((from, to), stated) in &self.constraints.interclock_uncertainty {
+            let edges = [SdcEdge::Rise, SdcEdge::Fall];
+            for margins in edges
+                .into_iter()
+                .flat_map(|launch| edges.map(|capture| stated.get(launch, capture)))
+            {
+                for (value, analysis) in [(margins.max, "setup"), (margins.min, "hold")] {
+                    if let Some(value) = value {
+                        finite(
+                            value,
+                            &format!("{analysis} uncertainty from clock {from:?} to clock {to:?}"),
+                        )?;
+                    }
                 }
             }
         }
@@ -5517,7 +5531,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                                 .map(|phase| ClockEdge::new(phase, waveform.clock.period)),
                             selected: false,
                             launch: event,
-                            relation: self.relations.class(Some(waveform.name)),
+                            relation: self.relations.class(Some((waveform.name, edge))),
                         };
                         offer(tag, slew, driven)?;
                     }
@@ -5525,7 +5539,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 source => {
                     let (launch, counts_from) = match source {
                         StartSource::Delay(delay, clock) => (
-                            Some((delay.clock.as_str(), delay.clock_edge.into())),
+                            Some((delay.clock.as_str(), Transition::from(delay.clock_edge))),
                             Some(ClockEdge::new(reference.edge, clock.period)),
                         ),
                         _ => (None, None),
@@ -5541,7 +5555,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                         },
                         selected: selected_source == Some(DataSource::Input(v)),
                         launch: None,
-                        relation: self.relations.class(launch.map(|(name, _)| name)),
+                        relation: self.relations.class(launch),
                     };
                     offer(tag, slew, driven)?;
                 }
@@ -5754,7 +5768,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 },
                 selected: selected_source == Some(DataSource::Registers),
                 launch: self.launch_event(source_tag, edge.from, from, None),
-                relation: self.relations.class(clock.map(|(name, _)| name)),
+                relation: self.relations.class(clock),
             }
         } else {
             source_tag
@@ -5861,6 +5875,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         // The latch is a new timing start. A transparent D-to-Q setup path
         // starts at the data arrival, which has no outgoing clock path.
         let counts_from = self.launch_edge(opening.tag);
+        let departs = opening.tag.clock().map(|(_, edge)| (enable.name, edge));
         let rebase = cycles * period;
         let step = |launch, wait: f64| Step {
             tag: ArrivalTag::Data {
@@ -5875,7 +5890,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 selected,
                 counts_from,
                 launch,
-                relation: self.relations.class(Some(enable.name)),
+                relation: self.relations.class(departs),
             },
             slew,
             delay: delay + wait,
@@ -5921,6 +5936,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         Some(LatchWindow {
             width: (closing.time - opening.time).rem_euclid(clock.clock.period),
             uncertainty: clock.uncertainty.setup,
+            opening: opening.tag.clock()?.1,
         })
     }
 
@@ -6603,7 +6619,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     }
                     let uncertainty = reference.and_then(|r| {
                         self.relations
-                            .uncertainty(tag, r.name, analysis, r.clock.uncertainty)
+                            .uncertainty(tag, (r.name, r.edge), analysis, r.clock.uncertainty)
                             .adjustment(analysis)
                     });
                     // A path delay bound at a port is the requirement itself:
@@ -6943,9 +6959,12 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     // The capturing clock pays its uncertainty, or the one
                     // stated on its source port, unless one is stated between
                     // the launching clock and it.
-                    let uncertainty = capture.clock.and_then(|(_, to, _)| {
+                    // A latch's setup check pays the margin to the edge that
+                    // opens it, its hold check that to the closing edge.
+                    let uncertainty = capture.clock.and_then(|(_, to, edge)| {
+                        let edge = capture.window.map_or(edge, |window| window.opening);
                         self.relations
-                            .uncertainty(data.tag, to.name, analysis, to.uncertainty)
+                            .uncertainty(data.tag, (to.name, edge), analysis, to.uncertainty)
                             .adjustment(analysis)
                     });
                     let mut times = self.times(
