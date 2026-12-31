@@ -4880,3 +4880,15 @@ fn an_undeclared_member_displays_like_a_compiler_diagnostic() -> R<()> {
     assert!(std::error::Error::source(&error).is_none());
     Ok(())
 }
+
+#[test]
+fn each_timing_sense_is_written_and_read_by_one_name() {
+    for (sense, name) in [
+        (TimingSense::PositiveUnate, "positive_unate"),
+        (TimingSense::NegativeUnate, "negative_unate"),
+        (TimingSense::NonUnate, "non_unate"),
+    ] {
+        assert_eq!(sense.name(), name);
+        assert_eq!(TimingSense::from_name(name), Some(sense));
+    }
+}

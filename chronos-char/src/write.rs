@@ -5,7 +5,7 @@
 //! states a `when` condition when it holds for one state of the cell.
 
 use super::{groups, Constraint, Leakage, Power, Sweep, Thresholds, Timing};
-use chronos::liberty::{Cell, Direction, Group, Item, TimingSense};
+use chronos::liberty::{Cell, Direction, Group, Item};
 use chronos::sta::Transition::{Fall, Rise};
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -229,11 +229,7 @@ fn internal_power(out: &mut String, arc: &Power, columns: usize) {
 }
 
 fn timing(out: &mut String, arc: &Timing, columns: usize) {
-    let sense = match arc.sense {
-        TimingSense::PositiveUnate => "positive_unate",
-        TimingSense::NegativeUnate => "negative_unate",
-        TimingSense::NonUnate => "non_unate",
-    };
+    let sense = arc.sense.name();
     writeln!(
         out,
         r#"      timing () {{

@@ -2501,6 +2501,15 @@ impl TimingSense {
             _ => return None,
         })
     }
+
+    /// The name that a `timing_sense` attribute gives this sense.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::PositiveUnate => "positive_unate",
+            Self::NegativeUnate => "negative_unate",
+            Self::NonUnate => "non_unate",
+        }
+    }
 }
 
 /// Declares [`TimingType`] from pairs of a variant and the name Liberty

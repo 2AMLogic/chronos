@@ -1986,7 +1986,7 @@ impl<'a, 'lib> Block<'a, 'lib> {
                             "        related_pin : \"{}\";\n        timing_sense : \"{}\";\n        \
                              timing_type : \"combinational\";\n",
                             input.name,
-                            sense_name(arc.sense)
+                            arc.sense.name()
                         ),
                         four(&arc.delay),
                     ))
@@ -2027,7 +2027,7 @@ impl<'a, 'lib> Block<'a, 'lib> {
                             "        related_pin : \"{}\";\n        timing_sense : \"{}\";\n        \
                              timing_type : \"{}\";\n",
                             input.name,
-                            sense_name(arc.sense),
+                            arc.sense.name(),
                             timing_type.name()
                         ),
                         vec![(names[0], &arc.delay), (names[1], &arc.transition)],
@@ -2350,15 +2350,6 @@ fn removal_type(edge: Transition) -> TimingType {
     match edge {
         Transition::Rise => TimingType::RemovalRising,
         Transition::Fall => TimingType::RemovalFalling,
-    }
-}
-
-/// The name of a `timing_sense` as Liberty writes it.
-fn sense_name(sense: TimingSense) -> &'static str {
-    match sense {
-        TimingSense::PositiveUnate => "positive_unate",
-        TimingSense::NegativeUnate => "negative_unate",
-        TimingSense::NonUnate => "non_unate",
     }
 }
 
