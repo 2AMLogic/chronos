@@ -645,8 +645,14 @@ suite's 0.0001 ps tolerance.
 The `edges_propagated` report follows a rising-edge divider whose
 generated fall selects the master fall. `edges_late` checks absolute times
 when the first selected edge starts in the fourth master cycle.
+`edges_next_cycle` checks the hold path from a generated fall at 113 ps
+when the selected rise is at 45 ps and the generated period is 100 ps.
 `duty_cycle_inverted` checks the inverted waveform and its divided child
 when the master rises at 110 ps. These captures omit trailing blank lines.
 A separate large-index regression checks the exact 100 ps period and
 native path times. At those timestamps the oracle's printed absolute
 times exceed the suite's comparison tolerance.
+The nested large-index regression checks that a 120 ps child and its
+100 ps master time all endpoint pairs. At that offset OpenSTA 3.1.0 uses
+80 ps and 20 ps edge separations for setup and hold at `ffg1/D`. Chronos
+searches the 600 ps common period and finds 20 ps and 0 ps separations.

@@ -1892,13 +1892,23 @@ impl Default for Clock {
 
 impl Clock {
     /// The first edge used in timing. Move an edge outside the first
-    /// period one cycle toward it, retaining larger cycle offsets.
+    /// period one cycle toward it. For an explicit edge list, a fall can
+    /// extend into the next period of the cycle started by the selected rise.
     fn edge(&self, edge: Transition) -> Option<f64> {
         let phase = match edge {
             Transition::Rise => self.waveform.first().copied(),
             Transition::Fall => self.waveform.get(1).copied(),
         }?;
-        Some(if phase >= self.period {
+        let anchor = if self
+            .generated
+            .as_ref()
+            .is_some_and(|source| source.master_edges.is_some())
+        {
+            self.waveform[0]
+        } else {
+            phase
+        };
+        Some(if phase >= self.period && anchor >= self.period {
             phase - self.period
         } else if phase < 0.0 {
             phase + self.period

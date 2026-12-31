@@ -32,13 +32,14 @@ type R<T> = Result<T, Box<dyn Error>>;
 
 const TOLERANCE_PS: f64 = 1e-4;
 
-const CASES: [&str; 15] = [
+const CASES: [&str; 16] = [
     "duty_cycle",
     "duty_cycle_inverted",
     "early_late",
     "edges",
     "edges_asymmetric",
     "edges_late",
+    "edges_next_cycle",
     "edges_propagated",
     "edges_shifted",
     "ideal",
@@ -294,6 +295,40 @@ fn late_selected_edges_keep_the_exact_master_period() -> R<()> {
     assert_times(
         path(&report, "ffm2/D", Analysis::Min)?,
         [8041.9, 8003.52, 38.38],
+    );
+    Ok(())
+}
+
+#[test]
+fn a_child_of_late_edges_uses_the_masters_relative_edge_spacing() -> R<()> {
+    let verilog = fs::read_to_string(data("divider.v"))?;
+    let text = fs::read_to_string(data("edges.sdc"))?
+        .replace("{10 40}", "{90.2 110.2}")
+        .replace("{1 3 5}", "{163 164 165}");
+    let report = analyze_text(
+        &verilog,
+        &format!(
+            "{text}\ncreate_generated_clock -name kid -source [get_pins ffdiv/Q] \
+                -edges {{1 2 4}} [get_pins gbuf/Z]"
+        ),
+    )?;
+    let kid = report
+        .clocks
+        .iter()
+        .find(|clock| clock.name == "kid")
+        .unwrap();
+    assert_eq!(kid.period_ps, 120.0);
+    assert_eq!(kid.waveform_ps, [8190.2, 8210.2]);
+    assert_eq!(endpoints(&report).len(), 18);
+    // Across the 600 ps common period the tightest pair has a 20 ps
+    // setup separation and coincident hold edges, even at this offset.
+    assert_times(
+        path(&report, "ffg1/D", Analysis::Max)?,
+        [8336.4, 8298.85, -37.55],
+    );
+    assert_times(
+        path(&report, "ffg1/D", Analysis::Min)?,
+        [8233.4, 8193.54, 39.86],
     );
     Ok(())
 }
@@ -560,6 +595,24 @@ fn selected_master_transition_survives_clock_reconvergence() -> R<()> {
             .find(|term| term.label == "clock reconvergence pessimism")
             .unwrap();
         assert_eq!(reconvergence.delay_ps, credit);
+    }
+
+    let duty_adjusted = analyze_text(
+        verilog,
+        &text.replace("-edges {2 3 4}", "-multiply_by 2 -duty_cycle 20 -invert"),
+    )?;
+    // The early and late insertion paths come from opposite master
+    // transitions, so their latency spread earns no credit.
+    for (analysis, times) in [
+        (Analysis::Min, [175.985, 176.556, -0.571]),
+        (Analysis::Max, [82.985, 88.8875, 5.9025]),
+    ] {
+        let found = path(&duty_adjusted, "capture/D", analysis)?;
+        assert_times(found, times);
+        assert!(found
+            .adjustments
+            .iter()
+            .all(|term| term.label != "clock reconvergence pessimism"));
     }
     Ok(())
 }

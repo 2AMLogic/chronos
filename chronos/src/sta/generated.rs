@@ -45,11 +45,11 @@ struct Reached {
 }
 
 /// Paths reaching the same pin and pin transition can still differ in the
-/// exception stages matched and the master transition selected by `-edges`.
+/// exception stages matched and the transition at the master's source.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct State {
     tag: Tag,
-    selected_edge: Option<Transition>,
+    master_edge: Transition,
 }
 
 /// The worst arrival of each state at one pin on one edge.
@@ -200,13 +200,22 @@ impl Analyzer<'_, '_> {
         }
         let target = self.launches[launch].port;
         let mut path = SourcePath::default();
-        for analysis in ANALYSES {
-            for edge in EDGES_BY_INDEX {
-                let at = &reached[analysis.index()];
-                let selected = source.master_edges.map(|edges| edges[edge.index()]);
-                let Some(end) = worst(analysis, &at[target.0][edge.index()], selected) else {
+        for edge in EDGES_BY_INDEX {
+            let selected = source.master_edges.map(|edges| edges[edge.index()]);
+            let ends = ANALYSES.map(|analysis| {
+                worst(
+                    analysis,
+                    &reached[analysis.index()][target.0][edge.index()],
+                    selected,
+                )
+            });
+            let comparable =
+                matches!(ends, [Some(early), Some(late)] if early.waveform.1 == late.waveform.1);
+            for (analysis, end) in ANALYSES.into_iter().zip(ends) {
+                let Some(end) = end else {
                     continue;
                 };
+                let at = &reached[analysis.index()];
                 path.latency[analysis.index()][edge.index()] = Some(end.latency);
                 // Walk back to the source of the master.
                 let mut pins = Vec::new();
@@ -230,6 +239,14 @@ impl Analyzer<'_, '_> {
                             self.waveform_path(analysis, here, end.waveform, paths, &mut pins);
                             break;
                         }
+                    }
+                }
+                // A ratio-based clock can select different master transitions
+                // for the two bounds of this edge. Their upstream latencies
+                // cannot be credited as the spread of a shared transition.
+                if !comparable {
+                    for (_, spread) in &mut pins {
+                        *spread = 0.0;
                     }
                 }
                 pins.reverse();
@@ -330,7 +347,7 @@ impl Analyzer<'_, '_> {
                 if at.name == generated.master {
                     let state = State {
                         tag,
-                        selected_edge: generated.master_edges.map(|_| source_edge),
+                        master_edge: source_edge,
                     };
                     let next = Reached {
                         latency: arrival.time - start,
@@ -410,7 +427,7 @@ fn find(slot: &Slot, state: State) -> Option<Reached> {
 
 fn worst(analysis: Analysis, slot: &Slot, selected: Option<Transition>) -> Option<Reached> {
     slot.iter()
-        .filter(|(state, _)| state.selected_edge == selected)
+        .filter(|(state, _)| selected.is_none_or(|edge| state.master_edge == edge))
         .map(|(_, reached)| *reached)
         .reduce(|kept, next| {
             if analysis.is_worse(kept.latency, next.latency) {

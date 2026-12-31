@@ -98,6 +98,9 @@ pub(super) fn convert(
         let master = master(&graph, &starts, source, &clock.name, derived)?;
         pending.push((clock, derived, master));
     }
+    // Keep the relative spacing while deriving the chain. Subtracting
+    // the reported timestamps of late edges can round away that spacing.
+    let mut fall_offsets = BTreeMap::new();
     // A clock can be derived once its master is.
     while !pending.is_empty() {
         let before = pending.len();
@@ -108,12 +111,20 @@ pub(super) fn convert(
                 at += 1;
                 continue;
             };
-            let converted = derive(clock, derived, master, from, netlist)?;
+            let (converted, fall_offset) = derive(
+                clock,
+                derived,
+                master,
+                from,
+                fall_offsets.get(master.as_str()).copied(),
+                netlist,
+            )?;
             if clocks.insert(clock.name.clone(), converted).is_some() {
                 return Err(SdcConversionError::DuplicateClock {
                     clock: clock.name.clone(),
                 });
             }
+            fall_offsets.insert(clock.name.as_str(), fall_offset);
             pending.remove(at);
         }
         if pending.len() == before {
@@ -203,17 +214,19 @@ fn master(
     }
 }
 
-/// The clock `derived` makes of the clock `from`, called `master`.
+/// The clock `derived` makes of `from` and its fall offset from the rise.
 fn derive(
     clock: &sdc::Clock,
     derived: &GeneratedClock,
     master: &str,
     from: &Clock,
+    fall_offset: Option<f64>,
     netlist: &Netlist<'_>,
-) -> Result<Clock, SdcConversionError> {
+) -> Result<(Clock, f64), SdcConversionError> {
     let period = from.period;
     let rise = from.waveform.first().copied().unwrap_or_default();
     let fall = from.waveform.get(1).copied().unwrap_or(rise + period / 2.0);
+    let fall_offset = fall_offset.unwrap_or(fall - rise);
     let invalid = |reason| SdcConversionError::InvalidGeneratedWaveform {
         clock: clock.name.clone(),
         reason,
@@ -222,23 +235,30 @@ fn derive(
         let factor = f64::from(factor);
         let rise = rise / factor;
         let period = period / factor;
-        let fall = if percent == 0.0 {
-            fall / factor
+        let (fall, fall_offset) = if percent == 0.0 {
+            (fall / factor, fall_offset / factor)
         } else {
-            rise + period * (percent / 100.0)
+            let fall_offset = period * (percent / 100.0);
+            (rise + fall_offset, fall_offset)
         };
-        (rise, fall, period)
+        (rise, fall, period, fall_offset)
     };
     let mut selected = None;
-    let (rise, fall, period) = match derived.ratio {
+    let (rise, fall, period, fall_offset) = match derived.ratio {
         ClockRatio::Divide(n) => {
             let factor = f64::from(n);
             // A power of two counts edges of the master; any other factor
             // scales its waveform. OpenSTA 3.1.0 does both.
             if n > 1 && n.is_power_of_two() {
-                (rise, rise + factor / 2.0 * period, factor * period)
+                let fall_offset = factor / 2.0 * period;
+                (rise, rise + fall_offset, factor * period, fall_offset)
             } else {
-                (factor * rise, factor * fall, factor * period)
+                (
+                    factor * rise,
+                    factor * fall,
+                    factor * period,
+                    factor * fall_offset,
+                )
             }
         }
         ClockRatio::Multiply(n) => multiply(n, 0.0),
@@ -269,12 +289,21 @@ fn derive(
                 Transition::Fall => fall,
             };
             let at = |edge, shift| phase(edge) + f64::from(edge / 2) * period + shift;
-            // Compute the interval before rounding the absolute timestamps.
-            let interval = f64::from(last / 2 - first / 2) * period
-                + (phase(last) - phase(first))
-                + (shifts[2] - shifts[0]);
+            let interval = |edge, shift| {
+                let phase_delta = match (transition(first), transition(edge)) {
+                    (Transition::Rise, Transition::Fall) => fall_offset,
+                    (Transition::Fall, Transition::Rise) => -fall_offset,
+                    _ => 0.0,
+                };
+                f64::from(edge / 2 - first / 2) * period + phase_delta + (shift - shifts[0])
+            };
             selected = Some(([transition(first), transition(middle)], at(last, shifts[2])));
-            (at(first, shifts[0]), at(middle, shifts[1]), interval)
+            (
+                at(first, shifts[0]),
+                at(middle, shifts[1]),
+                interval(last, shifts[2]),
+                interval(middle, shifts[1]),
+            )
         }
     };
     let waveform = if derived.invert && rise >= period {
@@ -294,7 +323,12 @@ fn derive(
     {
         return Err(invalid("the derived edge times must be finite"));
     }
-    Ok(Clock {
+    let fall_offset = if derived.invert {
+        period - fall_offset
+    } else {
+        fall_offset
+    };
+    let converted = Clock {
         period,
         waveform,
         propagation: if clock.propagated {
@@ -316,5 +350,6 @@ fn derive(
             stated_latency: clock.latency.source,
             master_edges: selected.map(|(edges, _)| edges),
         }),
-    })
+    };
+    Ok((converted, fall_offset))
 }
