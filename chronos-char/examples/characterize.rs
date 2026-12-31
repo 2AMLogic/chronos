@@ -1,5 +1,5 @@
-//! Write a one-corner library on stdout and the runs behind every setup,
-//! hold, recovery and removal table point on stderr. The SPICE files are
+//! Write a one-corner library on stdout and the runs behind its constraint
+//! table points on stderr. The SPICE files are
 //! trusted inputs.
 
 use chronos_char::{characterize_with_report, Corner, Ngspice, SetupHold, Sweep};
@@ -43,6 +43,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!(
             "{}/{}/{} {}: {:.4} ps in {} runs",
             search.cell, search.pin, search.check, search.edge, search.margin_ps, search.runs
+        );
+    }
+    for pulse in &report.pulse_widths {
+        eprintln!(
+            "{}/{} {} pulse at {} ps slew: {:.4} ps in {} runs",
+            pulse.cell, pulse.pin, pulse.edge, pulse.clock_slew_ps, pulse.width_ps, pulse.runs
         );
     }
     Ok(())

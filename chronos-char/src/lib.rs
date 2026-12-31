@@ -40,8 +40,10 @@
 //! a share of an opening edge that changes the output on each output; and
 //! the energy of the data through the open latch, from the runs of the
 //! data-to-output tables, on each output related to the data. Both cell
-//! types also measure isolated clear and preset edges, allocating their
-//! output energy among the pins that switch, and clock/enable edges during reset.
+//! types measure both minimum pulse widths on their clock or enable pin,
+//! by bisection over the clock slew grid. They also measure isolated
+//! clear and preset edges, allocating their output energy among the pins
+//! that switch, and clock/enable edges during reset.
 //!
 //! A combinational cell with one output may give it a `three_state`
 //! condition. Its data arcs are measured with the output enabled, and each
@@ -61,12 +63,14 @@ mod batch;
 mod flop;
 mod latch;
 mod ngspice;
+mod pulse;
 pub mod search;
 mod tristate;
 mod write;
 
 pub use batch::{CellReport, CellStatus, Skeleton};
 pub use ngspice::Ngspice;
+pub use pulse::{PulseProbe, PulseTrial, PulseWidthReport};
 pub use search::Limits;
 
 use std::collections::BTreeMap;
@@ -100,7 +104,8 @@ pub struct Sweep<'a> {
     /// External capacitive loads in fF.
     pub loads_ff: &'a [f64],
     /// How the setup, hold, recovery and removal margins of a flip-flop are
-    /// searched, and those of the setup and hold of a latch.
+    /// searched, and those of a latch. Pulse widths use the same settled
+    /// time for the widest pulse and the same search resolution.
     pub setup_hold: SetupHold,
 }
 
@@ -623,6 +628,15 @@ pub trait Simulator {
         ))
     }
 
+    /// Drive the clock and data waveforms of a pulse-width trial with all
+    /// asynchronous pins inactive. Return the voltage requested by its
+    /// [`PulseProbe`] and the settled voltage after the horizon, in that order.
+    fn pulse(&self, _cell: &Cell, _corner: Corner, _trial: &PulseTrial) -> Result<[f64; 2], Error> {
+        Err(Error::Simulation(
+            "sequential cells need clock pulse measurements".into(),
+        ))
+    }
+
     /// Simulate assertions of the asynchronous clear or preset pin of a
     /// sequential cell. Return one outcome per assertion, in request order,
     /// each delay measured from the crossing of the assertion to that of
@@ -678,6 +692,18 @@ pub enum Error {
         data_slew_ps: f64,
         /// The verdict no margin had.
         missing: search::Missing,
+        limit_ps: f64,
+    },
+    /// A pulse has no failing width at the waveform floor or no passing
+    /// width at the upper limit.
+    NoPulseBracket {
+        cell: String,
+        pin: String,
+        /// The edge that begins the pulse (rise for high, fall for low).
+        edge: Transition,
+        clock_slew_ps: f64,
+        missing: search::Missing,
+        floor_ps: f64,
         limit_ps: f64,
     },
     /// The settled reference of a latch's setup or hold search ended at the
@@ -752,6 +778,20 @@ impl fmt::Display for Error {
                  {clock_slew_ps} ps and {} slew {data_slew_ps} ps within {limit_ps} ps",
                 constraint_name(*edge),
                 check.slew()
+            ),
+            Self::NoPulseBracket {
+                cell,
+                pin,
+                edge,
+                clock_slew_ps,
+                missing,
+                floor_ps,
+                limit_ps,
+            } => write!(
+                f,
+                "{cell}/{pin}: no {missing} {} pulse width at clock slew {clock_slew_ps} ps \
+                 (waveform floor {floor_ps} ps, search limit {limit_ps} ps)",
+                if *edge == Rise { "high" } else { "low" }
             ),
             Self::Transparent { cell, pin } => write!(
                 f,
@@ -873,6 +913,8 @@ pub struct Report {
     /// One entry per setup, hold, recovery and removal table point, in the
     /// order the file writes them.
     pub searches: Vec<SearchReport>,
+    /// One entry per high or low pulse width and clock slew.
+    pub pulse_widths: Vec<PulseWidthReport>,
 }
 
 // Liberty Reference Manual R-2020.09, ch. 2, library group. The engine
@@ -1001,7 +1043,8 @@ struct Leakage {
 /// One `timing` group of a constraint: a setup or hold check with a table
 /// per data edge, or a recovery or removal check with the table of the one
 /// edge that releases its pin; row-major over the clock slews then the
-/// constrained pin's slews.
+/// constrained pin's slews. A minimum pulse width is one row indexed by
+/// clock slew, the high pulse in `rise` and the low in `fall`.
 struct Constraint<'a> {
     /// The constrained pin the group sits on and the clock it relates to.
     pin: &'a str,
@@ -1153,8 +1196,8 @@ pub fn characterize(
     characterize_with_report(skeleton, sweep, simulator).map(|(text, _)| text)
 }
 
-/// [`characterize`], with the number of simulator runs behind every setup and
-/// hold table point.
+/// [`characterize`], with the number of simulator runs behind each constraint
+/// table point, including minimum pulse widths.
 pub fn characterize_with_report(
     skeleton: &str,
     sweep: &Sweep,

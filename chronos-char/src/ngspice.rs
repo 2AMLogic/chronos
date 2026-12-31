@@ -6,7 +6,7 @@
 use super::flop::{at_rail, control_pins, named_pin, resets, state_outputs, ResetPin};
 use super::{
     flop, identifier, other, ramp_lead, Assertion, Capture, Corner, Error, Held, Measurement,
-    Outcome, Reset, Rest, Simulator, Stimulus, Toggle, Toggled,
+    Outcome, PulseProbe, PulseTrial, Reset, Rest, Simulator, Stimulus, Toggle, Toggled,
 };
 use chronos::liberty::{Cell, Direction};
 use chronos::sta::Transition::{self, Fall, Rise};
@@ -1361,6 +1361,96 @@ impl Simulator for Ngspice<'_> {
                 })
             })
             .collect()
+    }
+
+    fn pulse(&self, cell: &Cell, corner: Corner, p: &PulseTrial) -> Result<[f64; 2], Error> {
+        identifier(&cell.name)?;
+        self.check()?;
+        let controls = Controls::new(cell)?;
+        controls.check_terminals(p.clock, p.data, Some(p.output))?;
+        for (pin, wave) in [
+            (p.clock, p.clock_pwl.as_slice()),
+            (p.data, p.data_pwl.as_slice()),
+        ] {
+            if wave.first().is_none_or(|v| v.0 != 0.0)
+                || wave.last().is_none_or(|v| v.0 > p.horizon_ps)
+                || wave.iter().any(|v| !v.1.is_finite())
+            {
+                return Err(Error::Invalid(format!("pulse waveform for {pin}")));
+            }
+        }
+        let clock = pwl(p.clock, &p.clock_pwl)?;
+        let data = pwl(p.data, &p.data_pwl)?;
+        let step = self.step_ps.min(p.max_step_ps);
+        let end = p.horizon_ps + self.settle_ps;
+        let probe_end = p.probe.end();
+        if let PulseProbe::Hold { from_ps, .. } = p.probe {
+            if !(0.0 <= from_ps && from_ps < probe_end) {
+                return Err(Error::Invalid("pulse isolation window".into()));
+            }
+        }
+        if !(p.max_step_ps.is_finite()
+            && step > 0.0
+            && probe_end > 0.0
+            && probe_end < end - step
+            && end.is_finite())
+        {
+            return Err(Error::Invalid("pulse measurement times".into()));
+        }
+        let body = |prefix: &str| {
+            let supply = format!("{prefix}supply");
+            let mut deck = format!(
+                "chronos pulse width\n{}\n.temp {}\n.options reltol=1e-5\nV{prefix}dd {supply} 0 {}\nV{prefix}ck {prefix}ck 0 PWL({clock})\nV{prefix}d {prefix}d 0 PWL({data})\n",
+                self.source, corner.temperature, corner.voltage
+            );
+            if p.load_ff > 0.0 {
+                writeln!(deck, "C{prefix}load {prefix}q 0 {}f", p.load_ff).unwrap();
+            }
+            let inactive: Vec<_> = controls
+                .pins
+                .iter()
+                .map(|&(pin, active_high)| (pin, if active_high { "0" } else { supply.as_str() }))
+                .collect();
+            instance(
+                &mut deck, cell, prefix, p.clock, p.data, p.output, &inactive,
+            );
+            match p.probe {
+                PulseProbe::Initial(at) => {
+                    writeln!(deck, ".meas tran probe FIND v({prefix}q) AT={at}p")
+                }
+                PulseProbe::Hold {
+                    high,
+                    from_ps,
+                    until_ps,
+                } => {
+                    let extremum = if high { "MIN" } else { "MAX" };
+                    writeln!(
+                        deck,
+                        ".meas tran probe {extremum} v({prefix}q) FROM={from_ps}p TO={until_ps}p"
+                    )
+                }
+            }
+            .unwrap();
+            writeln!(
+                deck,
+                ".meas tran final FIND v({prefix}q) AT={}p",
+                end - step
+            )
+            .unwrap();
+            writeln!(deck, ".tran {step}p {end}p 0 {step}p").unwrap();
+            deck
+        };
+        let prefix = self.testbench_prefix(body("probe_"))?;
+        let log = execute(body(&prefix))?;
+        let read = |name| {
+            measurement(&log, name).ok_or_else(|| {
+                Error::Measurement(format!(
+                    "{}/{}: missing or invalid pulse {name}",
+                    cell.name, p.clock
+                ))
+            })
+        };
+        Ok([read("probe")?, read("final")?])
     }
 
     fn assert(

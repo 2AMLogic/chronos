@@ -773,6 +773,15 @@ fn opens_high(cell: &Cell) -> bool {
 }
 
 impl Simulator for Fake {
+    fn pulse(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        p: &chronos_char::PulseTrial,
+    ) -> Result<[f64; 2], Error> {
+        Ok(common::pulse::model(cell, corner.voltage, p, (0.9, 0.6)))
+    }
+
     fn simulate(
         &self,
         cell: &Cell,
@@ -2212,6 +2221,15 @@ fn power_without_a_resting_leakage_or_with_broken_readings_is_an_error() {
     // stand-in's and its power decks read plainly.
     struct Broken(u8);
     impl Simulator for Broken {
+        fn pulse(
+            &self,
+            cell: &Cell,
+            corner: Corner,
+            p: &chronos_char::PulseTrial,
+        ) -> Result<[f64; 2], Error> {
+            Ok(common::pulse::model(cell, corner.voltage, p, (0.9, 0.6)))
+        }
+
         fn simulate(
             &self,
             cell: &Cell,
@@ -2336,6 +2354,15 @@ fn power_without_a_resting_leakage_or_with_broken_readings_is_an_error() {
 fn a_simulator_without_resting_states_still_times_a_latch() {
     struct Without;
     impl Simulator for Without {
+        fn pulse(
+            &self,
+            cell: &Cell,
+            corner: Corner,
+            p: &chronos_char::PulseTrial,
+        ) -> Result<[f64; 2], Error> {
+            Ok(common::pulse::model(cell, corner.voltage, p, (0.9, 0.6)))
+        }
+
         fn simulate(
             &self,
             cell: &Cell,

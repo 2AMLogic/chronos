@@ -8,6 +8,8 @@
 
 pub mod ngspice;
 pub mod power_deck;
+#[allow(dead_code)]
+pub mod pulse;
 
 use chronos::liberty::{Expr, Library, Table, TimingType};
 use chronos::sta::{self, Adjustment, Analysis, Transition};
@@ -18,6 +20,34 @@ pub fn constraint(table: &Option<Table>, clock_slew: f64, data_slew: f64) -> f64
     match table {
         Some(Table::Two { table, .. }) => table.eval(clock_slew, data_slew),
         _ => panic!("missing 2D constraint table"),
+    }
+}
+
+/// The ideal 1 ns, 50% duty clock in both test designs has a 20 ps slew.
+fn pulse_limits(limits: &sta::ClockLimits, pin: &chronos::liberty::Pin, instances: &[&str]) {
+    let pulse = pin
+        .timing
+        .iter()
+        .find(|a| a.timing_type == Some(TimingType::MinPulseWidth))
+        .unwrap();
+    assert!(limits.unchecked.is_empty());
+    assert_eq!(limits.checks.len(), instances.len() * 2);
+    for instance in instances {
+        let name = format!("{instance}/{}", pin.name);
+        for (kind, table) in [
+            (sta::LimitKind::HighPulse, &pulse.rise_constraint),
+            (sta::LimitKind::LowPulse, &pulse.fall_constraint),
+        ] {
+            let check = limits
+                .checks
+                .iter()
+                .find(|c| c.pin == name && c.kind == kind)
+                .unwrap();
+            let expected = table.as_ref().unwrap().eval(20.0, 0.0);
+            assert_eq!(check.actual, 500.0);
+            assert_eq!(check.required, expected);
+            assert_eq!(check.slack, 500.0 - expected);
+        }
     }
 }
 
@@ -52,6 +82,11 @@ pub fn pipeline(lib: &Library, cell: &str, rising: bool) {
     let timing = sta::TimingConstraints::try_from(&constraints).unwrap();
     let result = sta::analyze(&netlist, &timing).unwrap();
     let pins = lib.cell(cell).expect("the cell");
+    pulse_limits(
+        &result.clock_limits,
+        pins.pin("CK").unwrap(),
+        &["ff1", "ff2"],
+    );
     let data = pins.pin("D").expect("the data pin");
     let (setup, hold) = if rising {
         (TimingType::SetupRising, TimingType::HoldRising)
@@ -481,6 +516,7 @@ pub fn latch_stages(lib: &Library, cell: &str, enable: &str, data: &str, outputs
     let timing = sta::TimingConstraints::try_from(&constraints).unwrap();
     let result = sta::analyze(&netlist, &timing).unwrap();
     let pins = lib.cell(cell).expect("the cell");
+    pulse_limits(&result.clock_limits, pins.pin(enable).unwrap(), &["lat"]);
     let (data_slew, enable_slew, load) = (10.0, 20.0, 4.0);
     let annotated = result
         .annotations

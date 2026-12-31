@@ -234,7 +234,20 @@ pub fn find<E>(
             failing = probe;
         }
     }
-    while passing - failing > limits.resolution_ps {
+    let mut found = bisect(failing, passing, limits.resolution_ps, trial)?;
+    found.trials += trials;
+    Ok(found)
+}
+
+/// Narrow a measured fail/pass pair. The count excludes its two endpoints.
+pub(super) fn bisect<E>(
+    mut failing: f64,
+    mut passing: f64,
+    resolution_ps: f64,
+    mut trial: impl FnMut(f64) -> Result<bool, E>,
+) -> Result<Found, SearchError<E>> {
+    let mut trials = 0;
+    while passing - failing > resolution_ps {
         // Halve before adding so that large margins cannot overflow.
         let mid = passing / 2.0 + failing / 2.0;
         // Adjacent floating-point margins cannot be split further.
@@ -244,7 +257,8 @@ pub fn find<E>(
                 failing_ps: failing,
             });
         }
-        if run(mid)? {
+        trials += 1;
+        if trial(mid)? {
             passing = mid;
         } else {
             failing = mid;

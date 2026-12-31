@@ -17,7 +17,8 @@ tables for an asynchronous clear or preset pin, the leakage of every
 resting state, the energy of both enable edges and of an opening edge that
 changes the output, the energy of the data through the open latch,
 the output energy of clear and preset edges, and the energy of input edges
-that move no output.
+that move no output. The clock or enable pin also gets high and low pulse
+width tables.
 For a tri-state buffer or inverter it also measures enable and disable
 delay and the capacitance of the released output (see [Three-state
 cells](#three-state-cells)).
@@ -44,8 +45,8 @@ instructions.
 | `skeleton` | Liberty file containing the cells to characterize, one `cell` per SPICE subcircuit. |
 | `spice_files` | Nonempty list of shared SPICE files in inclusion order. |
 | `slews_ps`, `loads_ff` | Input transitions in ps and external loads in fF. Each axis has at least two strictly increasing values. Slews are positive and loads are nonnegative. |
-| `setup_hold.limits` | `bracket_ps` gives the lower and upper starting margins in ps, both within ±`limit_ps`. The search widens up to that limit and bisects to `resolution_ps`. Both the limit and the resolution must be positive. |
-| `setup_hold.settled_ps`, `setup_hold.degradation` | Settled margin in ps, greater than the search limit, and maximum clock-to-output delay increase as a fraction of the absolute settled delay (e.g. 0.05 for 5%). |
+| `setup_hold.limits` | `bracket_ps` gives the lower and upper starting margins in ps, both within ±`limit_ps`. The search widens up to that limit and bisects to `resolution_ps`. Pulse widths use the same resolution. The limit and resolution must be positive. |
+| `setup_hold.settled_ps`, `setup_hold.degradation` | Settled margin in ps, greater than the search limit, and maximum clock-to-output delay increase as a fraction of the absolute settled delay (e.g. 0.05 for 5%). The widest reference pulse holds its rail for `settled_ps`. |
 | `corners` | Nonempty list with a unique `name`, positive `voltage` in V and `temperature` in °C for each corner. Optional `model_files` are included in order before the shared files. Names allow ASCII letters, digits, underscores, hyphens and non-leading dots. Corner names must be distinct ignoring case. |
 
 The command visits corners in request order. `--jobs N` lets up to N cells
@@ -87,10 +88,9 @@ the release slews of the recovery and removal tables and the assertion
 slews of the tables from its clear or preset pins; for a latch, the enable
 slews of every table, the data slews of its setup and hold tables and the
 release and assertion slews of its clear or preset pins.
-The library goes to stdout and, for every setup, hold, recovery and removal
-table point, the
-margin found and the number of simulator runs behind it go to stderr, so
-two runs write the same bytes to stdout.
+The example sends the measured margin or pulse width and the simulator run
+count for each constraint point to stderr. Repeated runs write the same
+library bytes to stdout.
 
 - Start with [demo.lib](tests/data/demo.lib). Supply the six unit
   declarations required by `Library::from_ast`, a `cell` per subcircuit,
@@ -310,8 +310,8 @@ For example, with `L`, `L` the outputs `IQ` and `IQN` must both end low.
 A disagreement raises `Error::ResetLevels` with the cell, both pins, the
 output and its expected level.
 
-Every capture deck gives the clock an initializing edge, a return to its
-inactive level, and a measured edge. The data holds one level until the
+The setup, hold and clock-to-output decks give the clock an initializing
+edge, a return to its inactive level, and a measured edge. The data holds one level until the
 clock has returned, then makes two transitions. Every crossing sits at
 the library's input threshold. At each table point the settled margin is
 at least `settled_ps`. The deck allows room for two full ramps beyond the
@@ -343,7 +343,37 @@ which carries the smallest load of the sweep. The clock and data
 capacitances are the largest charges through their sources around the
 measured edge and the first data transition over the clock-to-output grid.
 
-**The criterion.** A capture passes when the output ends within 5 % of the
+**Minimum clock pulse width.** The clock pin carries a self-related
+`min_pulse_width` timing group. Its `rise_constraint` bounds the time high
+and its `fall_constraint` bounds the time low, each indexed by the slew of
+the edge that starts the pulse. Both ramps use that slew in their own edge
+convention. Each trial observes the first output at the smallest load, uses
+the fastest data slew in the sweep, and holds all asynchronous pins inactive.
+
+The initializing clock edge captures the old bit. For an active-level pulse,
+the clock returns to idle before D changes. The trial pulse must capture the
+new bit and retain it after the return. For an inactive-level pulse, the
+clock stays active while D changes. The pulse must rearm the flop so its
+trailing active edge captures the new bit. In both cases D settles at least
+`settled_ps` before the pulse begins and stays there. Q must show the old
+bit before the pulse and the new bit after settling, each within 5% of VDD.
+For each data polarity every width uses the same final observation time.
+A width must pass with both data polarities. A falling-edge flop therefore
+uses the low table for its active pulse.
+
+Widths are measured between the library's rising and falling input
+thresholds. Where full-swing ramps would overlap, the two linear slopes
+meet at a triangular peak or trough. The index describes the nominal slope
+even when the pulse turns before traversing the whole slew window. At equal
+input thresholds the smallest trial just touches the threshold at zero
+width. With unequal thresholds the floor is the travel time between the two
+levels on the ramp that must traverse both. The upper bound is a full-swing
+pulse that stays at its rail for `settled_ps` between ramps. Bisection
+locates the passing width to `resolution_ps`. If both bounds pass or both
+fail, `Error::NoPulseBracket` names the cell, pin, pulse level, slew and
+bounds. A table entry requires a measured fail/pass pair.
+
+**Setup and hold criterion.** A capture passes when the output ends within 5 % of the
 supply at the rail opposite to its start. For a settled clock-to-output
 delay `d`, the largest passing delay is `d + degradation × abs(d)`. This
 also covers a negative delay when the output crosses its threshold before
@@ -428,6 +458,8 @@ and a settled time of 500 ps.
 `Report` with one entry per setup, hold, recovery and removal table point,
 a latch's included: the margin written and the number of simulator runs
 behind it, the settled reference plus the trials of the search.
+`Report::pulse_widths` records each pulse table point and its number of
+simulated transients across both data polarities.
 
 ### Power of a flip-flop
 
@@ -623,7 +655,28 @@ inputs and timing groups in the skeleton are refused.
   the enable closes the latch on a rising edge, `setup_falling` and
   `hold_falling` when it closes it on a falling one.
 
-**The criterion.** A latch trial passes when the output ends within 5 % of
+**Minimum enable pulse width.** An open pulse starts with the latch
+closed and new D already settled. Q must start at the old rail and retain
+the new bit after the pulse closes the latch. A closed pulse tests
+isolation. The latch starts open with Q at the old bit. The leading edge
+closes it and D changes once. D starts moving after the end of a full
+closing ramp and its threshold crossing is at least the measured hold time
+plus one resolution past the closing crossing. The trial uses the earliest
+data crossing satisfying both conditions and keeps it fixed as the
+reopening edge moves.
+
+The isolation window starts with the data ramp. It ends at the later of
+the end of that ramp and one open-latch delay plus one measured output
+transition after the data crossing. Those readings come from the open
+D-to-Q table at the same data edge, slew and load. Throughout the window
+Q must stay below 5% of VDD when holding low or above 95% when holding high
+(inclusive). Capacitive feedthrough beyond the old rail still holds the bit.
+After reopening Q must settle within 5% of the new rail. This defines the closed
+width for a specified data disturbance and observation time. Both starting
+bits must pass the 5% rail test. The grid, waveform floor, bisection and
+physical high/low table mapping are the same as for the flop clock.
+
+**Setup and hold criterion.** A latch trial passes when the output ends within 5 % of
 the supply at the rail of the level the data holds at the closing edge.
 It is judged by the level alone, as a recovery or removal trial is: the
 output follows the data while the latch is open, so a delay measured from
@@ -762,7 +815,7 @@ that move no output have decks of their own.
   assertion and release. The `mos_latches_with_reset_pins` test compares
   the tables for `LATHR` and `LATLRP` with hand-written decks.
 
-Simultaneous input energy, minimum pulse width, scan cells,
+Simultaneous input energy, direct minimum-period characterization, scan cells,
 a latch the engine reads as transparent when
 it has a `clear` or `preset` (its data-to-output arc is timed as
 combinational), conditional timing groups, current-source models and a
@@ -827,6 +880,27 @@ cells to 0.5 ps, and the buffer's released capacitance and one disabled
 leakage state to 2 %. The test ([tristate.rs](tests/tristate.rs)) reads
 the library back with `chronos::liberty`; with an OpenSTA executable it
 also requires OpenSTA to read it without a warning or error.
+
+**Clock and enable pulses.** On the level-1 MOS DFF, DFFN, LATH and LATL
+fixtures at 1.2 V and 25 °C, the clock-slew grid is 8 and 32 ps, the D
+slew is 8 ps and Q carries 2 fF. The input thresholds are 50%, the slew
+window is 10–90%, and the search resolution is 1 ps. The independent
+ngspice-47 decks check both data directions one resolution either side of
+each of the 16 widths. The narrower pulse fails in at least one direction
+and the wider passes in both. The table gives widths in ps, rounded to two decimals, from
+an x86-64 run on an Intel Xeon Platinum 8488C.
+
+| Cell | High, 8 ps slew | Low, 8 ps slew | High, 32 ps slew | Low, 32 ps slew |
+| --- | ---: | ---: | ---: | ---: |
+| DFF | 44.69 | 40.12 | 49.84 | 49.28 |
+| DFFN | 31.48 | 49.77 | 42.48 | 60.04 |
+| LATH | 24.88 | 31.99 | 34.55 | 39.65 |
+| LATL | 46.72 | 31.48 | 52.68 | 44.75 |
+
+```sh
+CHRONOS_REQUIRE_NGSPICE=1 cargo test -p chronos-char --test sequential_ngspice mos_flip_flops_capture_at_the_reported_margins -- --nocapture
+CHRONOS_REQUIRE_NGSPICE=1 cargo test -p chronos-char --test latch_ngspice mos_latches_time_as_characterized -- --nocapture
+```
 
 **Flip-flops.** [Original level-1 parameters](tests/data/models.sp) and
 the [flip-flops](tests/data/flops.sp), transmission-gate master-slave D

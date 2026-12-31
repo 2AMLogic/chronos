@@ -152,6 +152,8 @@ enum Deck {
 struct Fake {
     /// Overrides every threshold when set.
     threshold: Option<f64>,
+    pulse_verdict: Option<bool>,
+    pulse_runs: Count<usize>,
     calls: Count<usize>,
     /// The time from the measured edge to the horizon, by table point.
     horizons: RefCell<BTreeMap<String, f64>>,
@@ -161,6 +163,8 @@ impl Fake {
     fn new() -> Self {
         Self {
             threshold: None,
+            pulse_verdict: None,
+            pulse_runs: Count::new(0),
             calls: Count::new(0),
             horizons: RefCell::default(),
         }
@@ -258,6 +262,21 @@ impl Fake {
 }
 
 impl Simulator for Fake {
+    fn pulse(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        p: &chronos_char::PulseTrial,
+    ) -> Result<[f64; 2], Error> {
+        self.pulse_runs.set(self.pulse_runs.get() + 1);
+        if let Some(passes) = self.pulse_verdict {
+            // DFF/Q is the first observed output.
+            let old = p.data_pwl[0].1;
+            return Ok([old, if passes { corner.voltage - old } else { old }]);
+        }
+        Ok(common::pulse::model(cell, corner.voltage, p, (0.9, 0.6)))
+    }
+
     fn simulate(&self, _: &Cell, _: Corner, _: &[Stimulus]) -> Result<Vec<Measurement>, Error> {
         panic!("a flip-flop has no combinational stimuli")
     }
@@ -644,8 +663,66 @@ fn tables_timing_types_and_run_report() {
         assert_eq!(s.margin_ps, value(table, s.clock_slew_ps, s.data_slew_ps));
         assert!(s.runs >= 3);
     }
+    assert_eq!(report.pulse_widths.len(), 2 * 2 * SWEEP.slews_ps.len());
+    assert_eq!(
+        report.pulse_widths.iter().map(|p| p.runs).sum::<usize>(),
+        fake.pulse_runs.get()
+    );
+    for point in report.pulse_widths {
+        let active = (point.edge == Rise) == (point.cell == "DFF");
+        // Rising CK crosses at 90%, falling at 60%. At the stricter of
+        // the two thresholds the dwell is the reported width minus the
+        // travel time between thresholds on the returning ramp.
+        let floor = 0.3
+            * ramp(
+                point.clock_slew_ps,
+                if point.edge == Rise { Fall } else { Rise },
+            );
+        let expected = floor + if active { 8.0 } else { 4.0 };
+        assert!(
+            (point.width_ps - expected).abs() <= SETTINGS.limits.resolution_ps,
+            "{point:?} {expected}"
+        );
+        assert!(point.width_ps + 1e-10 >= expected);
+        let group = &lib.cell(&point.cell).unwrap().pin("CK").unwrap().timing[0];
+        let table = if point.edge == Rise {
+            &group.rise_constraint
+        } else {
+            &group.fall_constraint
+        };
+        let Some(Table::One {
+            table,
+            variable_1: Variable::RelatedPinTransition,
+        }) = table
+        else {
+            panic!("expected a single clock-slew axis")
+        };
+        assert_eq!(table.axis(), SWEEP.slews_ps);
+        assert_eq!(table.eval(point.clock_slew_ps), point.width_ps);
+    }
     common::pipeline(&lib, "DFF", true);
     common::pipeline(&lib, "DFFN", false);
+}
+
+#[test]
+fn a_pulse_that_passes_at_the_floor_or_fails_at_the_limit_has_no_width() {
+    for (pass, missing) in [
+        (true, search::Missing::Fail),
+        (false, search::Missing::Pass),
+    ] {
+        let fake = Fake {
+            pulse_verdict: Some(pass),
+            ..Fake::new()
+        };
+        let err = characterize(LIB, &SWEEP, &fake).unwrap_err();
+        assert!(
+            matches!(&err, Error::NoPulseBracket { cell, pin, edge: Rise, clock_slew_ps, missing: m, floor_ps, limit_ps }
+            if cell == "DFF" && pin == "CK" && *clock_slew_ps == SWEEP.slews_ps[0]
+                && *m == missing && *floor_ps > 0.0 && *limit_ps > *floor_ps),
+            "{err}"
+        );
+        assert!(err.to_string().contains("high pulse width"));
+    }
 }
 
 #[test]

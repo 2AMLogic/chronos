@@ -522,6 +522,20 @@ fn assertion_supply(flop: &Flop, cell: &Cell, a: &Assertion, volts: f64) -> f64 
 }
 
 impl Simulator for Fake {
+    fn pulse(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        p: &chronos_char::PulseTrial,
+    ) -> Result<[f64; 2], Error> {
+        Ok(common::pulse::model(
+            cell,
+            corner.voltage,
+            p,
+            self.input_thresholds_v,
+        ))
+    }
+
     fn toggle(
         &self,
         cell: &Cell,
