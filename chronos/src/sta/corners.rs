@@ -355,26 +355,24 @@ fn analyze_corner<'lib>(
     // A new graph is already that of the first corner.
     if index > 0 {
         let options = graph_options(corner);
-        let netlist = bind(bound.netlist(), corner)?;
-        if let Err(error) = bound.rebind_with(netlist.clone(), options) {
+        let mut netlist = bind(bound.netlist(), corner)?;
+        if let Err(error) = bound.swap_netlist(&mut netlist, options) {
             // The graph holds whichever corner this thread took last, and the
             // diagnostic must not depend on that: it is stated against the
             // first corner, on a graph of its own.
-            let mut reference = first_graph()?;
+            let reference = first_graph()?;
             let error = reference
-                .rebind_with(netlist.clone(), options)
+                .check_rebind(&netlist, options)
                 .err()
                 .unwrap_or(error);
             // The option is at fault where the cells agree without the change
             // to it.
             let corner = corner.name.clone();
-            return Err(
-                if options != reference.options() && reference.rebind(netlist).is_ok() {
-                    CornerError::GraphOptions { corner }
-                } else {
-                    CornerError::Topology { corner, error }
-                },
-            );
+            let first_options = reference.options();
+            if options != first_options && reference.check_rebind(&netlist, first_options).is_ok() {
+                return Err(CornerError::GraphOptions { corner });
+            }
+            return Err(CornerError::Topology { corner, error });
         }
     }
     let (result, checks) = analyze_with_checks(
@@ -566,5 +564,70 @@ impl std::error::Error for CornerError {}
 impl From<GraphError> for CornerError {
     fn from(error: GraphError) -> Self {
         Self::Graph(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{liberty, netlist};
+
+    #[test]
+    fn option_retry_after_a_successful_reference_check() -> Result<(), Box<dyn std::error::Error>> {
+        let cells = include_str!("../../../fixtures/chronos_test_stdcells.lib");
+        let library = |src: &str| Library::from_ast(&liberty::parse(src)?);
+        let with_clear = library(cells)?;
+        let without_clear = cells.replace("timing_type : clear;", "timing_type : minimum_period;");
+        let first = library(&without_clear)?;
+        let without_hold = library(&without_clear.replace(
+            "timing_type : hold_rising;",
+            "timing_type : minimum_period;",
+        ))?;
+        let design = netlist::parse(include_str!("../../../fixtures/async_reset/async_reset.v"))?;
+        let module = &design.modules[0];
+        let baseline = link(module, &first)?;
+
+        // Seed the worker without a hold check. Both incoming corners restore
+        // it and match the first graph when their clear arcs are disabled.
+        let mut worker = Some(CornerGraph::build(
+            link(module, &without_hold)?,
+            GraphOptions::default(),
+        )?);
+        for (incoming, expected) in [
+            (
+                &first,
+                CornerError::GraphOptions {
+                    corner: "incoming".into(),
+                },
+            ),
+            (
+                &with_clear,
+                CornerError::Topology {
+                    corner: "incoming".into(),
+                    error: TopologyError::ExtraArc {
+                        cell: "DFFRN".to_owned(),
+                        pin: "D".to_owned(),
+                        arc: 1,
+                    },
+                },
+            ),
+        ] {
+            let mut corners = [
+                Corner::new("first", &first),
+                Corner::new("incoming", incoming),
+            ];
+            corners[1].options.clear_preset_arcs = false;
+            // Under the first options, an incoming clear arc prevents a
+            // match, so the original worker error (the hold check) wins.
+            let result = analyze_corner(
+                &mut worker,
+                &baseline,
+                &TimingConstraints::default(),
+                &corners,
+                1,
+            );
+            assert_eq!(result.unwrap_err(), expected);
+        }
+        Ok(())
     }
 }
