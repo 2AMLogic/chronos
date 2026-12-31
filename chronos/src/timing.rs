@@ -248,6 +248,7 @@ impl<'a> Fault<'a> {
             StaError::NoEdges { .. }
             | StaError::NonPositivePeriod { .. }
             | StaError::InvalidDerate { .. }
+            | StaError::NegativePulseWidth { .. }
             | StaError::ConflictingWireLoads { .. }
             | StaError::UnknownInputPort { .. }
             | StaError::UnknownOutputPort { .. }

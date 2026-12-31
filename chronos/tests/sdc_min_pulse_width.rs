@@ -5,8 +5,8 @@ use std::error::Error;
 
 use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse};
-use chronos::sdc::{self, PulseScope, PulseWidths};
-use chronos::sta::{self, LimitKind, TimingConstraints, UncheckedReason};
+use chronos::sdc::{self, ActiveLevel, PulseScope, PulseWidths};
+use chronos::sta::{self, LimitKind, StaError, TimingConstraints, UncheckedReason};
 
 const LIBRARY: &str = r#"
 library (demo) {
@@ -130,5 +130,168 @@ fn a_width_no_clock_reaches_is_listed_as_unchecked() -> Result<(), Box<dyn Error
     let limits = analyze("set_min_pulse_width 1 [get_clocks clk]")?;
     assert_eq!(limits.checks.len(), 2);
     assert!(limits.unchecked.is_empty());
+    Ok(())
+}
+
+/// Cells with no library pulse width: which of their pins take an SDC width.
+const CELLS: &str = r#"
+library (demo) {
+  time_unit : "1ns"; capacitive_load_unit (1, pf); voltage_unit : "1V";
+  current_unit : "1mA"; pulling_resistance_unit (1, kohm); leakage_power_unit : "1nW";
+  cell (FF) {
+    ff (IQ, IQN) { clocked_on : "CK"; next_state : "D"; }
+    pin (CK) { direction : input; capacitance : 0.001; }
+    pin (D) { direction : input; capacitance : 0.001; }
+  }
+  cell (LAT) {
+    latch (IQ, IQN) { enable : "!G"; data_in : "D"; }
+    pin (G) { direction : input; capacitance : 0.001; }
+    pin (D) { direction : input; capacitance : 0.001; }
+  }
+  cell (MACRO) {
+    pin (CK) { direction : input; capacitance : 0.001; }
+    pin (D) {
+      direction : input; capacitance : 0.001;
+      timing () {
+        related_pin : "CK"; timing_type : setup_rising;
+        rise_constraint (scalar) { values ("0.005"); }
+        fall_constraint (scalar) { values ("0.005"); }
+      }
+    }
+  }
+  cell (ICG) {
+    clock_gating_integrated_cell : "latch_posedge";
+    pin (CK) { direction : input; clock : true; capacitance : 0.001; }
+    pin (EN) {
+      direction : input; capacitance : 0.001;
+      timing () {
+        related_pin : "CK"; timing_type : setup_rising;
+        rise_constraint (scalar) { values ("0.005"); }
+        fall_constraint (scalar) { values ("0.005"); }
+      }
+    }
+    pin (GCLK) {
+      direction : output;
+      timing () {
+        related_pin : "CK"; timing_type : combinational; timing_sense : positive_unate;
+        cell_rise (scalar) { values ("0.002"); }
+        cell_fall (scalar) { values ("0.002"); }
+        rise_transition (scalar) { values ("0.001"); }
+        fall_transition (scalar) { values ("0.001"); }
+      }
+    }
+  }
+}
+"#;
+
+/// The pins checked and the limits left unchecked, each pin once per kind.
+type Listed = (
+    Vec<(String, LimitKind)>,
+    Vec<(String, LimitKind, UncheckedReason)>,
+);
+
+fn listed(netlist: &str, command: &str) -> Result<Listed, Box<dyn Error>> {
+    let library = Library::from_ast(&parse_library(CELLS)?)?;
+    let parsed = parse(netlist)?;
+    let netlist = link(&parsed.modules[0], &library)?;
+    let text = format!(
+        "{CLOCK}set_propagated_clock [get_clocks clk]
+         set_input_transition 0 [get_ports clk]\n{command}"
+    );
+    let constraints = TimingConstraints::try_from(&sdc::parse(&text, &netlist, &library)?)?;
+    let limits = sta::analyze(&netlist, &constraints)?.clock_limits;
+    Ok((
+        limits
+            .checks
+            .into_iter()
+            .map(|check| (check.pin, check.kind))
+            .collect(),
+        limits
+            .unchecked
+            .into_iter()
+            .map(|limit| (limit.pin, limit.kind, limit.reason))
+            .collect(),
+    ))
+}
+
+fn both(pin: &str) -> [(String, LimitKind); 2] {
+    [LimitKind::HighPulse, LimitKind::LowPulse].map(|kind| (pin.to_owned(), kind))
+}
+
+#[test]
+fn the_cell_says_which_pins_are_clock_pins() -> Result<(), Box<dyn Error>> {
+    // No flip-flop or latch here has a timing group.
+    let netlist = "module top (clk, d);
+      input clk, d;
+      FF f (.CK(clk), .D(d));
+      LAT l (.G(clk), .D(d));
+      MACRO m (.CK(clk), .D(d));
+    endmodule";
+    let (checks, unchecked) = listed(netlist, "set_min_pulse_width 1")?;
+    assert_eq!(checks, [both("f/CK"), both("l/G"), both("m/CK")].concat());
+    assert!(unchecked.is_empty(), "{unchecked:?}");
+    Ok(())
+}
+
+#[test]
+fn an_integrated_clock_gate_has_no_clock_pin() -> Result<(), Box<dyn Error>> {
+    let netlist = "module top (clk, en, d);
+      input clk, en, d;
+      wire gclk;
+      ICG g (.CK(clk), .EN(en), .GCLK(gclk));
+      FF f (.CK(gclk), .D(d));
+    endmodule";
+    let (checks, unchecked) = listed(netlist, "set_min_pulse_width 1 [get_pins {g/CK f/CK}]")?;
+    assert_eq!(checks, both("f/CK"));
+    assert!(unchecked.is_empty(), "{unchecked:?}");
+    Ok(())
+}
+
+#[test]
+fn a_width_of_an_unconnected_clock_pin_is_unchecked() -> Result<(), Box<dyn Error>> {
+    let netlist = "module top (clk, d);
+      input clk, d;
+      FF f (.D(d));
+    endmodule";
+    for command in [
+        "set_min_pulse_width 1",
+        "set_min_pulse_width 1 [get_cells f]",
+    ] {
+        let (checks, unchecked) = listed(netlist, command)?;
+        assert!(checks.is_empty(), "{command}");
+        assert_eq!(
+            unchecked,
+            both("f/CK").map(|(pin, kind)| (pin, kind, UncheckedReason::Unconnected)),
+            "{command}"
+        );
+    }
+    // A clock's width is no limit of a pin no clock reaches.
+    let (checks, unchecked) = listed(netlist, "set_min_pulse_width 1 [get_clocks clk]")?;
+    assert!(checks.is_empty() && unchecked.is_empty());
+    Ok(())
+}
+
+#[test]
+fn the_analysis_refuses_a_width_that_is_not_a_width() -> Result<(), Box<dyn Error>> {
+    let library = Library::from_ast(&parse_library(LIBRARY)?)?;
+    let parsed = parse(NETLIST)?;
+    let netlist = link(&parsed.modules[0], &library)?;
+    let text = format!("{CLOCK}set_input_transition 0 [get_ports clk]");
+    let constraints = TimingConstraints::try_from(&sdc::parse(&text, &netlist, &library)?)?;
+    for level in [ActiveLevel::High, ActiveLevel::Low] {
+        for width in [f64::NAN, f64::INFINITY, -1.0] {
+            let mut constraints = constraints.clone();
+            constraints
+                .min_pulse_widths
+                .set(PulseScope::Global, Some(level), width);
+            let error = sta::analyze(&netlist, &constraints).err();
+            let refused = match error {
+                Some(StaError::NonFinite { .. }) => !width.is_finite(),
+                Some(StaError::NegativePulseWidth { value, .. }) => value == width,
+                _ => false,
+            };
+            assert!(refused, "{level:?} {width}: {error:?}");
+        }
+    }
     Ok(())
 }

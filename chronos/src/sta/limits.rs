@@ -3,7 +3,8 @@
 //! forms read and the method.
 
 use super::{Analysis, Analyzer, Arrival, ArrivalTag, ClockPropagation, Transition, VertexId};
-use crate::liberty::{Pin, Table, TimingType, Variable};
+use crate::graph::Role;
+use crate::liberty::{Cell, Expr, Pin, Table, TimingType, Variable};
 use crate::netlist::Terminal;
 use crate::sdc::PulseScope;
 
@@ -153,6 +154,48 @@ fn has_limits(pin: &Pin) -> bool {
         })
 }
 
+/// Whether the pin of `cell` named `name` is a sequential clock pin or a latch
+/// enable: where the widths of `set_min_pulse_width` apply.
+///
+/// The `ff` and `latch` groups of the cell say which pins those are, with or
+/// without timing groups. A cell with neither, such as a macro, says it with
+/// the clock edges its timing groups count from. An integrated clock gate has
+/// none: its clock passes through it to the pins it clocks.
+fn is_clock_pin(cell: &Cell, name: &str) -> bool {
+    if cell.clock_gating_integrated_cell.is_some() {
+        return false;
+    }
+    if cell.ff.is_some() || !cell.latches.is_empty() {
+        let flip_flop = cell
+            .ff
+            .iter()
+            .flat_map(|ff| [Some(&ff.clocked_on), ff.clocked_on_also.as_ref()]);
+        let latches = cell
+            .latches
+            .iter()
+            .flat_map(|latch| [latch.enable.as_ref(), latch.enable_also.as_ref()]);
+        return flip_flop
+            .chain(latches)
+            .flatten()
+            .any(|expr| names_pin(expr, name));
+    }
+    cell.pins.iter().flat_map(|pin| &pin.timing).any(|arc| {
+        arc.related_pin.as_deref() == Some(name)
+            && Role::of(arc.timing_type, false).is_some_and(Role::is_clocked)
+    })
+}
+
+fn names_pin(expr: &Expr, name: &str) -> bool {
+    match expr {
+        Expr::Const(_) => false,
+        Expr::Var(var) => var == name,
+        Expr::Not(inner) => names_pin(inner, name),
+        Expr::And(all) | Expr::Or(all) | Expr::Xor(all) => {
+            all.iter().any(|expr| names_pin(expr, name))
+        }
+    }
+}
+
 /// The limit of one kind a pin states.
 #[derive(Default)]
 struct Stated<'a> {
@@ -271,15 +314,19 @@ impl SdcWidths {
 }
 
 impl Analyzer<'_, '_> {
-    /// Which vertices are pins with a limit.
+    /// Which vertices are pins with a limit, stated by the library or by
+    /// `set_min_pulse_width`.
     pub(super) fn limited_vertices(&self) -> Vec<bool> {
+        let sdc = !self.constraints.min_pulse_widths.scopes.is_empty();
         self.graph
             .vertices
             .iter()
             .map(|vertex| match vertex.terminal {
                 Terminal::Port(_) => false,
                 Terminal::Pin { instance, pin } => {
-                    has_limits(self.netlist.instances[instance].pins[pin].pin)
+                    let instance = &self.netlist.instances[instance];
+                    let pin = instance.pins[pin].pin;
+                    has_limits(pin) || (sdc && is_clock_pin(instance.cell, &pin.name))
                 }
             })
             .collect()
@@ -302,18 +349,25 @@ impl Analyzer<'_, '_> {
                 let v = vertex_of.get(&(index, pin.name.as_str())).copied();
                 // SDC widths are checked at sequential clock pins and latch
                 // enables alone.
-                let sdc =
-                    !widths.scopes.is_empty() && v.is_some_and(|v| self.graph.vertices[v.0].clock);
+                let sdc = !widths.scopes.is_empty() && is_clock_pin(instance.cell, &pin.name);
                 if !sdc && !has_limits(pin) {
                     continue;
                 }
                 let name = format!("{}/{}", instance.name, pin.name);
                 for kind in KINDS {
                     let stated = Stated::of(pin, kind);
-                    let required = v
-                        .filter(|_| sdc)
-                        .map(|v| self.sdc_widths(v, kind))
-                        .unwrap_or_default();
+                    let required = match v {
+                        _ if !sdc => SdcWidths::default(),
+                        Some(v) => self.sdc_widths(v, kind),
+                        // Nothing connects the pin to a clock, and a pin
+                        // that is not connected is named by no query.
+                        None => SdcWidths {
+                            any_clock: self
+                                .width_of(&PulseScope::Instance(index), kind)
+                                .or_else(|| self.width_of(&PulseScope::Global, kind)),
+                            clocks: Vec::new(),
+                        },
+                    };
                     if stated.is_stated() || required.is_stated() {
                         self.check_limit(&name, v, kind, &stated, &required, &mut limits);
                     }
@@ -343,14 +397,7 @@ impl Analyzer<'_, '_> {
         let Terminal::Pin { instance, .. } = self.graph.vertices[v.0].terminal else {
             return SdcWidths::default();
         };
-        let widths = &self.constraints.min_pulse_widths;
-        let of = |scope: &PulseScope| {
-            widths.get(scope).and_then(|at| match kind {
-                LimitKind::HighPulse => at.high,
-                LimitKind::LowPulse => at.low,
-                LimitKind::Period => None,
-            })
-        };
+        let of = |scope: &PulseScope| self.width_of(scope, kind);
         let own = of(&PulseScope::Pin(self.graph.vertices[v.0].terminal))
             .or_else(|| of(&PulseScope::Instance(instance)));
         let design = of(&PulseScope::Global);
@@ -364,6 +411,16 @@ impl Analyzer<'_, '_> {
                         .or(design)
                 })
                 .collect(),
+        }
+    }
+
+    /// The width `scope` states for the pulses of `kind`.
+    fn width_of(&self, scope: &PulseScope, kind: LimitKind) -> Option<f64> {
+        let widths = self.constraints.min_pulse_widths.get(scope)?;
+        match kind {
+            LimitKind::HighPulse => widths.high,
+            LimitKind::LowPulse => widths.low,
+            LimitKind::Period => None,
         }
     }
 
@@ -389,7 +446,7 @@ impl Analyzer<'_, '_> {
             if let Some(reason) = stated.unreadable {
                 unchecked(None, reason);
             }
-            if library {
+            if library || sdc.any_clock.is_some() {
                 unchecked(None, UncheckedReason::Unconnected);
             }
             return;

@@ -405,7 +405,11 @@
 //!
 //! [`TimingConstraints::min_pulse_widths`], what SDC `set_min_pulse_width`
 //! states, applies at the clock pins of sequential cells and the enables of
-//! latches alone, whether or not the library states a limit there. For each
+//! latches alone, whether or not the library states a limit there. Those are
+//! the pins the `clocked_on` of an `ff` group or the `enable` of a `latch`
+//! group names, with or without timing groups; in a cell with neither group,
+//! the pins its clocked timing groups count from; and no pin of an integrated
+//! clock gate. For each
 //! clock that reaches such a pin, and for the high and the low pulse
 //! separately, the width is the first that is stated of: the pin's, its
 //! instance's, the clock's, the design's and the library's. It replaces the
@@ -972,7 +976,8 @@ use exceptions::{Capture, Origin, Requirement, Tag};
 /// capture clock nor a delay bound, a
 /// [`StaError::NoEdges`], a [`StaError::NonPositivePeriod`] or a
 /// [`StaError::NonFinite`] when a constraint or a computed time is nonfinite, and a
-/// [`StaError::InvalidDerate`] for a timing derate that is not positive; a
+/// [`StaError::InvalidDerate`] for a timing derate that is not positive, a
+/// [`StaError::NegativePulseWidth`] for a minimum pulse width below zero; a
 /// [`StaError::UnknownInputPort`], a
 /// [`StaError::UnknownOutputPort`], a [`StaError::UnknownNet`] or a
 /// [`StaError::UnknownClock`] when a constraint names what the design does not,
@@ -2963,6 +2968,13 @@ pub enum StaError {
         /// What the number is, for example `period of clock "vclk"`.
         what: String,
     },
+    /// A width of [`TimingConstraints::min_pulse_widths`] is negative.
+    NegativePulseWidth {
+        /// What states the width.
+        scope: crate::sdc::PulseScope,
+        /// The width in ps.
+        value: f64,
+    },
     /// A factor of [`TimingConstraints::derate`] is not a positive number.
     InvalidDerate {
         /// What the factor is, for example `late clock cell delay derate`.
@@ -3216,6 +3228,9 @@ impl fmt::Display for StaError {
                 "the path to {pin:?} counts from a clock of period {launch_period} ps and crosses a latch enabled by clock {enable:?} of period {enable_period} ps: a latch is timed within one period"
             ),
             Self::NonFinite { what } => write!(f, "{what} is not a finite number"),
+            Self::NegativePulseWidth { scope, value } => {
+                write!(f, "the minimum pulse width {value} of {scope:?} is negative")
+            }
             Self::InvalidDerate { what, value } => {
                 write!(f, "{what} is {value}, not a positive number")
             }
@@ -4655,6 +4670,20 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// Checks that every clock has a positive period and an edge and that
     /// every number of the constraints is finite.
     fn check_numbers(&self) -> Result<(), StaError> {
+        for (scope, widths) in &self.constraints.min_pulse_widths.scopes {
+            for (level, width) in [("high", widths.high), ("low", widths.low)] {
+                let Some(width) = width else {
+                    continue;
+                };
+                let what = format!("minimum {level} pulse width of {scope:?}");
+                if finite(width, &what)? < 0.0 {
+                    return Err(StaError::NegativePulseWidth {
+                        scope: scope.clone(),
+                        value: width,
+                    });
+                }
+            }
+        }
         for (name, clock) in &self.constraints.clocks {
             if finite(clock.period, &format!("period of clock {name:?}"))? <= 0.0 {
                 return Err(StaError::NonPositivePeriod {
