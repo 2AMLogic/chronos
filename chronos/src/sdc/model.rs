@@ -598,9 +598,10 @@ impl EdgeUncertainty {
         self.margins[launch as usize][capture as usize]
     }
 
-    /// Sets the margin of the checks `bound` names, or of both, on the edges
-    /// named: `None` is both edges of that clock.
-    fn set(
+    /// Replaces the margin in picoseconds for the given launch and capture
+    /// waveform edges and analysis bound. Each `None` selects both values
+    /// on that axis, and other margins keep their values.
+    pub fn set(
         &mut self,
         launch: Option<Edge>,
         capture: Option<Edge>,

@@ -16,12 +16,12 @@ use crate::sdc::MinMax;
 use super::{sdc_edge, Analysis, ArrivalTag, TimingConstraints, Transition, Uncertainty};
 
 /// What holds between a launch clock edge and one capture clock.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct Relation {
+#[derive(Debug, PartialEq)]
+enum Relation {
     /// The two are in different groups: no check is made.
-    suppressed: bool,
+    Suppressed,
     /// The uncertainty stated between the two, by the capture edge.
-    margins: [MinMax<f64>; 2],
+    Margins([MinMax<f64>; 2]),
 }
 
 /// The relations of the constraints.
@@ -64,21 +64,20 @@ impl ClockRelations {
             .clocks
             .keys()
             .filter_map(|capture| {
+                if constraints
+                    .clock_groups
+                    .iter()
+                    .any(|groups| groups.separates(launch, capture))
+                {
+                    return Some((capture.clone(), Relation::Suppressed));
+                }
                 let stated = constraints
                     .interclock_uncertainty
-                    .get(&(launch.to_owned(), capture.clone()));
-                let relation = Relation {
-                    suppressed: constraints
-                        .clock_groups
-                        .iter()
-                        .any(|groups| groups.separates(launch, capture)),
-                    margins: [Transition::Rise, Transition::Fall].map(|to| {
-                        stated.map_or_else(MinMax::default, |stated| {
-                            stated.get(sdc_edge(edge), sdc_edge(to))
-                        })
-                    }),
-                };
-                (relation != Relation::default()).then(|| (capture.clone(), relation))
+                    .get(&(launch.to_owned(), capture.clone()))?;
+                let margins = [Transition::Rise, Transition::Fall]
+                    .map(|to| stated.get(sdc_edge(edge), sdc_edge(to)));
+                (margins != [MinMax::default(); 2])
+                    .then(|| (capture.clone(), Relation::Margins(margins)))
             })
             .collect();
         self.classes
@@ -100,16 +99,9 @@ impl ClockRelations {
         })
     }
 
-    fn get(&self, class: usize, capture: &str) -> Relation {
-        self.classes[class]
-            .get(capture)
-            .copied()
-            .unwrap_or_default()
-    }
-
     /// Whether data of the class `class` is not checked against `capture`.
     pub(super) fn suppressed(&self, class: usize, capture: &str) -> bool {
-        self.get(class, capture).suppressed
+        self.classes[class].get(capture) == Some(&Relation::Suppressed)
     }
 
     /// Whether the data arrival `tag` is not checked against `capture`.
@@ -128,7 +120,10 @@ impl ClockRelations {
         let ArrivalTag::Data { relation, .. } = tag else {
             return None;
         };
-        let margin = self.get(relation, capture).margins[edge.index()];
+        let Relation::Margins(margins) = self.classes[relation].get(capture)? else {
+            return None;
+        };
+        let margin = margins[edge.index()];
         match analysis {
             Analysis::Max => margin.max,
             Analysis::Min => margin.min,

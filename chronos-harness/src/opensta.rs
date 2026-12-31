@@ -1165,7 +1165,7 @@ fn read_run(text: &str) -> Result<Run, ParseError> {
             }
         } else if let Some(name) = line.strip_prefix("Startpoint:") {
             if let Some(done) = current.take() {
-                paths.push(done.build()?);
+                paths.push(done.build(&clocks, time_digits.unwrap_or(DEFAULT_TIME_DIGITS))?);
             }
             current = Some(PathBuilder::new(before_parenthesis(name)));
             saw_path = true;
@@ -1179,6 +1179,10 @@ fn read_run(text: &str) -> Result<Run, ParseError> {
                     .and_then(|text| text.split_once(" clocked by "))
                     .map_or("", |(_, clock)| clock)
                     .to_owned();
+            }
+        } else if let Some(group) = line.strip_prefix("Path Group:") {
+            if let Some(builder) = current.as_mut() {
+                builder.group = group.trim().to_owned();
             }
         } else if let Some(kind) = line.strip_prefix("Path Type:") {
             if let Some(builder) = current.as_mut() {
@@ -1213,20 +1217,10 @@ fn read_run(text: &str) -> Result<Run, ParseError> {
         }
     }
     if let Some(done) = current.take() {
-        paths.push(done.build()?);
+        paths.push(done.build(&clocks, time_digits.unwrap_or(DEFAULT_TIME_DIGITS))?);
     }
     if !saw_path || paths.is_empty() {
         return Err(ParseError::NoPaths);
-    }
-    // The program primes the name of a clock that reaches the capture pin
-    // inverted, and names the edge as the pin sees it. A chronos report
-    // names the clock, and both state the time of the waveform's edge.
-    for path in &mut paths {
-        if !clocks.iter().any(|clock| clock.name == path.clock) {
-            if let Some(name) = path.clock.strip_suffix('\'') {
-                path.clock = name.to_owned();
-            }
-        }
     }
     Ok(Run {
         design,
@@ -1402,6 +1396,25 @@ fn parse_clock_row(line: &str, clocks: &mut Vec<Clock>) -> Result<bool, ()> {
         }),
     }
     Ok(true)
+}
+
+/// Whether a printed path reference lies on one of the waveform's edges of
+/// the given polarity. The reference, period and phase are all rounded in
+/// the report, and the period's rounding can accumulate across cycles.
+fn on_waveform_edge(clock: &Clock, time: f64, edge: Transition, digits: u32) -> bool {
+    let first = usize::from(edge == Transition::Fall);
+    let rounding = 0.5 * 10.0_f64.powf(-f64::from(digits));
+    clock.period_ps > 0.0
+        && clock
+            .waveform_ps
+            .iter()
+            .skip(first)
+            .step_by(2)
+            .any(|phase| {
+                let elapsed = time - phase;
+                let cycles = (elapsed / clock.period_ps).round();
+                (-cycles).mul_add(clock.period_ps, elapsed).abs() <= (cycles.abs() + 2.0) * rounding
+            })
 }
 
 /// The numbers in one whitespace-delimited word of the clock table. Its
@@ -1642,6 +1655,8 @@ struct PathBuilder {
     startpoint: String,
     endpoint: String,
     clock: String,
+    group: String,
+    capture_edge: Option<Transition>,
     analysis: Option<Analysis>,
     block: Block,
     layout: Layout,
@@ -1664,6 +1679,8 @@ impl PathBuilder {
             startpoint,
             endpoint: String::new(),
             clock: String::new(),
+            group: String::new(),
+            capture_edge: None,
             analysis: None,
             block: Block::Launch,
             layout: Layout {
@@ -1733,12 +1750,20 @@ impl PathBuilder {
             Block::Capture => Some(&mut self.capture_reference),
             Block::Summary => None,
         };
-        if let Some(clock) = description.strip_prefix("clock ").and_then(|edge| {
-            edge.strip_suffix(" (rise edge)")
-                .or_else(|| edge.strip_suffix(" (fall edge)"))
-        }) {
-            if self.block == Block::Capture && self.clock.is_empty() {
-                self.clock = clock.to_owned();
+        let clock_edge = description
+            .strip_prefix("clock ")
+            .and_then(|text| text.rsplit_once(" ("))
+            .and_then(|(clock, edge)| match edge {
+                "rise edge)" => Some((clock, Transition::Rise)),
+                "fall edge)" => Some((clock, Transition::Fall)),
+                _ => None,
+            });
+        if let Some((clock, edge)) = clock_edge {
+            if self.block == Block::Capture {
+                if self.clock.is_empty() {
+                    self.clock = clock.to_owned();
+                }
+                self.capture_edge = (self.clock == clock).then_some(edge);
             }
             if let Some(reference) = reference {
                 *reference = time.map(|edge_ps| PathReference {
@@ -1810,7 +1835,73 @@ impl PathBuilder {
         Ok(())
     }
 
-    fn build(self) -> Result<PathReport, ParseError> {
+    /// OpenSTA appends an apostrophe to an inverted clock and labels the
+    /// reference row with the edge at the capture pin. Recover the clock name
+    /// when the capture path shows that edge came from the opposite source edge.
+    fn capture_clock(&self, clocks: &[Clock], digits: u32) -> &str {
+        let (Some(base), Some(edge), Some(pin)) = (
+            self.clock
+                .strip_suffix('\'')
+                .filter(|name| !name.is_empty()),
+            self.capture_edge,
+            self.capture_points.last(),
+        ) else {
+            return &self.clock;
+        };
+        if pin.transition != edge {
+            return &self.clock;
+        }
+
+        // An expanded generated clock path can include its master's pins.
+        // Look up each candidate's own source when the report declares it.
+        let source_edge = |clock: &Clock| {
+            self.capture_points
+                .iter()
+                .rev()
+                .find(|point| clock.sources.contains(&point.pin))
+                .map(|point| point.transition)
+        };
+        let base_clock = clocks.iter().find(|clock| clock.name == base);
+        let literal = clocks.iter().find(|clock| clock.name == self.clock);
+        if literal.and_then(source_edge) == Some(edge) {
+            return &self.clock;
+        }
+        let at_reference = |clock: &Clock, polarity| {
+            self.capture_reference.is_some_and(|reference| {
+                on_waveform_edge(clock, reference.edge_ps, polarity, digits)
+            })
+        };
+        let inverted = if let Some(origin) = base_clock.and_then(source_edge) {
+            origin != edge
+        } else if self.group != base
+            || literal
+                .is_some_and(|clock| clock.waveform_ps.is_empty() || at_reference(clock, edge))
+        {
+            false
+        } else if self.capture_points.len() > 1
+            && base_clock.is_none_or(|clock| clock.sources.is_empty())
+        {
+            // A standalone report can identify the source clock by its group.
+            self.capture_points[0].transition != edge
+        } else {
+            // Ideal paths can omit the source pin. The reference time in
+            // the base clock's group can still identify its opposite edge.
+            let opposite = match edge {
+                Transition::Rise => Transition::Fall,
+                Transition::Fall => Transition::Rise,
+            };
+            base_clock
+                .is_some_and(|clock| at_reference(clock, opposite) && !at_reference(clock, edge))
+        };
+        if inverted {
+            base
+        } else {
+            &self.clock
+        }
+    }
+
+    fn build(self, clocks: &[Clock], digits: u32) -> Result<PathReport, ParseError> {
+        let clock = self.capture_clock(clocks, digits).to_owned();
         let analysis = self
             .analysis
             .ok_or(ParseError::Incomplete { what: "path type" })?;
@@ -1863,7 +1954,7 @@ impl PathBuilder {
             analysis,
             startpoint: self.startpoint,
             endpoint,
-            clock: self.clock,
+            clock,
             slack_ps,
             arrival_ps,
             required_ps,

@@ -667,6 +667,84 @@ fn changing_only_the_capture_clock_in_a_custom_group_changes_the_grade() {
 }
 
 #[test]
+fn a_literal_apostrophe_in_the_capture_clock_changes_the_grade() {
+    let original = parse_report(SIMPLE_PATHS).unwrap();
+    let primed = parse_report(&SIMPLE_PATHS.replace("capture_clk", "capture_clk'")).unwrap();
+    assert!(primed.clocks.is_empty());
+    for analysis in [Analysis::Min, Analysis::Max] {
+        assert_eq!(path(&primed, "out1", analysis).clock, "capture_clk'");
+    }
+    let differences = compare(
+        &original,
+        &primed,
+        Tolerance {
+            ps: 0.001,
+            ff: 0.001,
+        },
+    );
+    assert_eq!(differences.iter().count(), 2);
+}
+
+#[test]
+fn a_capture_path_through_an_inverter_identifies_the_clock_despite_a_name_collision() {
+    let raw = captured("edge_uncertainty/reg.base").replacen(
+        "Clock                   Period",
+        "CHRONOS_CLOCK\tA'\t100.000000\nClock                   Period",
+        1,
+    );
+    let regrouped = raw.replace("Path Group: A\n", "Path Group: custom\n");
+    for text in [&raw, &regrouped] {
+        let report = parse_report(text).unwrap();
+        assert!(report.clocks.iter().any(|clock| clock.name == "A'"));
+        for analysis in [Analysis::Min, Analysis::Max] {
+            assert_eq!(path(&report, "ra/D", analysis).clock, "A");
+        }
+    }
+}
+
+#[test]
+fn an_ideal_capture_uses_the_waveform_when_the_source_pin_is_missing() {
+    let ideal_path = "\
+Startpoint: d (input port clocked by A)
+Endpoint: ra (rising edge-triggered flip-flop clocked by A')
+Path Group: A
+Path Type: max
+
+    Delay      Time   Description
+-------------------------------------------------------------
+ 108.0000  108.0000   clock A (rise edge)
+  10.0000  118.0000 ^ input external delay
+   0.0000  118.0000 ^ d (in)
+   0.0000  118.0000 ^ ra/D (DFF)
+           118.0000   data arrival time
+
+ 141.0000  141.0000   clock A' (rise edge)
+   0.0000  141.0000   clock network delay (ideal)
+           141.0000 ^ ra/CK (DFF)
+ -13.0000  128.0000   library setup time
+           128.0000   data required time
+-------------------------------------------------------------
+           128.0000   data required time
+          -118.0000   data arrival time
+-------------------------------------------------------------
+            10.0000   slack (MET)
+";
+    for (literal_rise, name) in [(Some(20.0), "A"), (Some(41.0), "A'"), (None, "A'")] {
+        let literal_row = literal_rise.map_or_else(String::new, |rise| {
+            format!("{}\n", clock_row("A'", 100.0, &[rise, 70.0], 4))
+        });
+        let raw = format!(
+            "CHRONOS_CLOCK\tA'\t100.000000\nClock                   Period          Waveform\n{}\n{literal_row}{ideal_path}",
+            clock_row("A", 100.0, &[8.0, 41.0], 4),
+        );
+        let report = parse_report(&raw).unwrap();
+        let capture = path(&report, "ra/D", Analysis::Max);
+        assert_eq!(capture.clock, name);
+        assert_eq!(capture.capture_reference.unwrap().edge_ps, 141.0);
+    }
+}
+
+#[test]
 fn validates_a_signed_arc_delay_that_decreases_arrival() {
     let report = parse_report(SIMPLE_PATHS).unwrap();
     let p = path(&report, "out1", Analysis::Max);
