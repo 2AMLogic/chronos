@@ -1,0 +1,23 @@
+CHRONOS_DESIGN	clock_limits
+                                      Required    Actual
+Pin                                      Width     Width     Slack
+------------------------------------------------------------------
+ft_b/CK (high)                        120.0000   28.0000  -92.0000 (VIOLATED)
+la_b/G (high)                         120.0000   28.0000  -92.0000 (VIOLATED)
+fa_n/CK (low)                         120.0000   31.0000  -89.0000 (VIOLATED)
+ft_n/CK (low)                         120.0000   31.0000  -89.0000 (VIOLATED)
+la_n/G (low)                          120.0000   31.0000  -89.0000 (VIOLATED)
+fa_b/CK (high)                        112.0000   28.0000  -84.0000 (VIOLATED)
+ft_p/CK (high)                        120.0000   40.0000  -80.0000 (VIOLATED)
+la_p/G (low)                          140.0000   60.0000  -80.0000 (VIOLATED)
+la_p/G (high)                         105.0000   40.0000  -65.0000 (VIOLATED)
+fa_p/CK (high)                        100.0000   40.0000  -60.0000 (VIOLATED)
+ft_p/CK (low)                         120.0000   60.0000  -60.0000 (VIOLATED)
+fa_n/CK (high)                        120.0000   69.0000  -51.0000 (VIOLATED)
+ft_n/CK (high)                        120.0000   69.0000  -51.0000 (VIOLATED)
+la_n/G (high)                         120.0000   69.0000  -51.0000 (VIOLATED)
+ft_b/CK (low)                         120.0000   72.0000  -48.0000 (VIOLATED)
+la_b/G (low)                          120.0000   72.0000  -48.0000 (VIOLATED)
+fa_b/CK (low)                         115.0000   72.0000  -43.0000 (VIOLATED)
+fa_p/CK (low)                         100.0000   60.0000  -40.0000 (VIOLATED)
+

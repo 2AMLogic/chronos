@@ -105,6 +105,10 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    widen the bounds. The [OpenSTA 3.1.0 comparisons](chronos-harness/tests/data/opensta/io_delays/README.md)
    cover sparse references, clock pairs, ideal and propagated clocks, and
    a `write_sdc` round trip ([PR #296](https://github.com/2AMLogic/chronos/pull/296)).
+   `set_min_pulse_width` states pulse widths for leaf pins, leaf instances,
+   clocks and the design, checked at flip-flop clocks and latch enables and
+   [compared with OpenSTA 3.1.0](chronos-harness/tests/data/opensta/clock_limits/README.md)
+   within 1e-4 ps (#331).
    A vertex keeps arrivals with different selector matches apart. In `false_reconverge`
    this lets `set_false_path` remove the latest arrival at a shared pin
    while the analysis still times the path behind it. A `set_multicycle_path`

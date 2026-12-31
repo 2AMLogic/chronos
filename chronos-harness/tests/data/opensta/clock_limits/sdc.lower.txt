@@ -1,0 +1,17 @@
+CHRONOS_DESIGN	clock_limits
+                                      Required    Actual
+Pin                                      Width     Width     Slack
+------------------------------------------------------------------
+fa_b/CK (high)                         30.0000   28.0000   -2.0000 (VIOLATED)
+ft_b/CK (high)                         30.0000   28.0000   -2.0000 (VIOLATED)
+
+                                                     Min          
+Pin                                     Period    Period     Slack
+------------------------------------------------------------------
+ft_b/CK                               100.0000  120.0000  -20.0000 (VIOLATED)
+ft_n/CK                               100.0000  120.0000  -20.0000 (VIOLATED)
+ft_p/CK                               100.0000  120.0000  -20.0000 (VIOLATED)
+la_b/G                                100.0000  110.0000  -10.0000 (VIOLATED)
+la_n/G                                100.0000  110.0000  -10.0000 (VIOLATED)
+la_p/G                                100.0000  110.0000  -10.0000 (VIOLATED)
+

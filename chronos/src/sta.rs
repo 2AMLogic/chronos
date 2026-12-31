@@ -403,6 +403,16 @@
 //! another pin; the `k_factor` scaling of the limits; and library-wide or
 //! `operating_conditions` scaling of them.
 //!
+//! [`TimingConstraints::min_pulse_widths`], what SDC `set_min_pulse_width`
+//! states, applies at the clock pins of sequential cells and the enables of
+//! latches alone, whether or not the library states a limit there. For each
+//! clock that reaches such a pin, and for the high and the low pulse
+//! separately, the width is the first that is stated of: the pin's, its
+//! instance's, the clock's, the design's and the library's. It replaces the
+//! library's even where it is smaller. OpenSTA 3.1.0 differs where the most
+//! specific scope states one level only: it takes the library's limit for the
+//! other level, without looking at the scopes below.
+//!
 //! The width of a high pulse runs from the latest rising edge at the pin to
 //! the earliest falling edge that the next edge of the clock's source gives,
 //! a low pulse the other way round, from the arrivals of the clock at the
@@ -1053,6 +1063,7 @@ use exceptions::{Capture, Origin, Requirement, Tag};
 ///     case_values: Vec::new(),
 ///     clock_gating: Default::default(),
 ///     drive_limits: Default::default(),
+///     min_pulse_widths: Default::default(),
 /// };
 /// let timing = analyze(&netlist, &constraints)?;
 ///
@@ -1144,6 +1155,7 @@ pub fn analyze(
 /// #     case_values: Vec::new(),
 /// #     clock_gating: Default::default(),
 /// #     drive_limits: Default::default(),
+/// #     min_pulse_widths: Default::default(),
 /// #     clocks: [(
 /// #         "vclk".to_owned(),
 /// #         Clock {
@@ -1394,6 +1406,7 @@ impl Default for AnalysisOptions {
 /// #     case_values: Vec::new(),
 /// #     clock_gating: Default::default(),
 /// #     drive_limits: Default::default(),
+/// #     min_pulse_widths: Default::default(),
 /// #     clocks: [(
 /// #         "vclk".to_owned(),
 /// #         Clock {
@@ -1616,6 +1629,7 @@ pub(crate) fn analyze_with_graph<'a, 'lib>(
 ///     case_values: Vec::new(),
 ///     clock_gating: Default::default(),
 ///     drive_limits: Default::default(),
+///     min_pulse_widths: Default::default(),
 /// };
 /// let detail = analyze_detailed(&netlist, &constraints, None, &AnalysisOptions::default())?;
 ///
@@ -1792,6 +1806,10 @@ pub struct TimingConstraints {
     /// What `set_clock_gating_check` states for the checks inferred at the
     /// enables of clock gates; [`ClockGating::default`] states nothing.
     pub clock_gating: ClockGating,
+    /// What `set_min_pulse_width` states, which the [pulse width
+    /// checks](self#minimum-pulse-width-and-minimum-period) apply in place
+    /// of the library's limits.
+    pub min_pulse_widths: crate::sdc::MinPulseWidths,
 }
 
 impl TimingConstraints {
@@ -8141,6 +8159,7 @@ mod tests {
             case_values: Vec::new(),
             clock_gating: Default::default(),
             drive_limits: Default::default(),
+            min_pulse_widths: Default::default(),
         }
     }
 
@@ -8411,6 +8430,7 @@ mod tests {
             case_values: Vec::new(),
             clock_gating: Default::default(),
             drive_limits: Default::default(),
+            min_pulse_widths: Default::default(),
         }
     }
 
@@ -13156,6 +13176,7 @@ mod tests {
             case_values: Vec::new(),
             clock_gating: Default::default(),
             drive_limits: Default::default(),
+            min_pulse_widths: Default::default(),
         }
     }
 

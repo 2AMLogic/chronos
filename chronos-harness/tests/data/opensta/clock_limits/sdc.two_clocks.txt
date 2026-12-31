@@ -1,0 +1,13 @@
+CHRONOS_DESIGN	two_clocks
+                                      Required    Actual
+Pin                                      Width     Width     Slack
+------------------------------------------------------------------
+ff_a/CK (high)                        200.0000   40.0000 -160.0000 (VIOLATED)
+ff_or/CK (high)                       200.0000   41.0000 -159.0000 (VIOLATED)
+ff_or/CK (low)                        200.0000   59.0000 -141.0000 (VIOLATED)
+ff_a/CK (low)                         200.0000   60.0000 -140.0000 (VIOLATED)
+ff_or/CK (low)                        100.0000   49.0000  -51.0000 (VIOLATED)
+ff_b/CK (high)                        100.0000   50.0000  -50.0000 (VIOLATED)
+ff_b/CK (low)                         100.0000   50.0000  -50.0000 (VIOLATED)
+ff_or/CK (high)                       100.0000   51.0000  -49.0000 (VIOLATED)
+

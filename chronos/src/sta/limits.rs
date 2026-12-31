@@ -5,6 +5,7 @@
 use super::{Analysis, Analyzer, Arrival, ArrivalTag, ClockPropagation, Transition, VertexId};
 use crate::liberty::{Pin, Table, TimingType, Variable};
 use crate::netlist::Terminal;
+use crate::sdc::PulseScope;
 
 /// What a limit bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -254,6 +255,21 @@ impl<'a> Stated<'a> {
     }
 }
 
+/// The widths `set_min_pulse_width` states for one kind of limit at one pin.
+#[derive(Default)]
+struct SdcWidths {
+    /// The width that holds whatever clock reaches the pin.
+    any_clock: Option<f64>,
+    /// The width against the clock of each launch.
+    clocks: Vec<Option<f64>>,
+}
+
+impl SdcWidths {
+    fn is_stated(&self) -> bool {
+        self.any_clock.is_some() || self.clocks.iter().any(Option::is_some)
+    }
+}
+
 impl Analyzer<'_, '_> {
     /// Which vertices are pins with a limit.
     pub(super) fn limited_vertices(&self) -> Vec<bool> {
@@ -280,14 +296,26 @@ impl Analyzer<'_, '_> {
                 vertex_of.insert((instance, name.as_str()), VertexId(v));
             }
         }
+        let widths = &self.constraints.min_pulse_widths;
         for (index, instance) in self.netlist.instances.iter().enumerate() {
-            for pin in instance.cell.pins.iter().filter(|pin| has_limits(pin)) {
-                let name = format!("{}/{}", instance.name, pin.name);
+            for pin in &instance.cell.pins {
                 let v = vertex_of.get(&(index, pin.name.as_str())).copied();
+                // SDC widths are checked at sequential clock pins and latch
+                // enables alone.
+                let sdc =
+                    !widths.scopes.is_empty() && v.is_some_and(|v| self.graph.vertices[v.0].clock);
+                if !sdc && !has_limits(pin) {
+                    continue;
+                }
+                let name = format!("{}/{}", instance.name, pin.name);
                 for kind in KINDS {
                     let stated = Stated::of(pin, kind);
-                    if stated.is_stated() {
-                        self.check_limit(&name, v, kind, &stated, &mut limits);
+                    let required = v
+                        .filter(|_| sdc)
+                        .map(|v| self.sdc_widths(v, kind))
+                        .unwrap_or_default();
+                    if stated.is_stated() || required.is_stated() {
+                        self.check_limit(&name, v, kind, &stated, &required, &mut limits);
                     }
                 }
             }
@@ -308,12 +336,44 @@ impl Analyzer<'_, '_> {
         limits
     }
 
+    /// What `set_min_pulse_width` requires of the pulses of `kind` at the
+    /// clock pin `v`: the pin's own width, else its instance's, else that of
+    /// the clock that brings the pulse, else the design's.
+    fn sdc_widths(&self, v: VertexId, kind: LimitKind) -> SdcWidths {
+        let Terminal::Pin { instance, .. } = self.graph.vertices[v.0].terminal else {
+            return SdcWidths::default();
+        };
+        let widths = &self.constraints.min_pulse_widths;
+        let of = |scope: &PulseScope| {
+            widths.get(scope).and_then(|at| match kind {
+                LimitKind::HighPulse => at.high,
+                LimitKind::LowPulse => at.low,
+                LimitKind::Period => None,
+            })
+        };
+        let own = of(&PulseScope::Pin(self.graph.vertices[v.0].terminal))
+            .or_else(|| of(&PulseScope::Instance(instance)));
+        let design = of(&PulseScope::Global);
+        SdcWidths {
+            any_clock: own.or(design),
+            clocks: self
+                .launches
+                .iter()
+                .map(|launch| {
+                    own.or_else(|| of(&PulseScope::Clock(launch.name.to_owned())))
+                        .or(design)
+                })
+                .collect(),
+        }
+    }
+
     fn check_limit(
         &self,
         pin: &str,
         v: Option<VertexId>,
         kind: LimitKind,
         stated: &Stated<'_>,
+        sdc: &SdcWidths,
         limits: &mut ClockLimits,
     ) {
         let mut unchecked = |clock: Option<&str>, reason| {
@@ -324,17 +384,19 @@ impl Analyzer<'_, '_> {
                 reason,
             });
         };
-        if let Some(reason) = stated.unreadable {
-            unchecked(None, reason);
-        }
-        if stated.constant.is_none() && stated.tables.is_empty() {
-            return;
-        }
+        let library = stated.constant.is_some() || !stated.tables.is_empty();
         let Some(v) = v else {
-            unchecked(None, UncheckedReason::Unconnected);
+            if let Some(reason) = stated.unreadable {
+                unchecked(None, reason);
+            }
+            if library {
+                unchecked(None, UncheckedReason::Unconnected);
+            }
             return;
         };
         let mut reached = false;
+        // Whether a clock is left to the library's limit.
+        let mut uses_library = false;
         for (launch, waveform) in self.launches.iter().enumerate() {
             let at = |analysis: Analysis, edge: Transition, source_edge: Transition| {
                 let tag = ArrivalTag::Clock {
@@ -363,6 +425,14 @@ impl Analyzer<'_, '_> {
                 continue;
             }
             reached = true;
+            let stated_by_sdc = sdc.clocks.get(launch).copied().flatten();
+            if stated_by_sdc.is_none() {
+                uses_library = true;
+                // Nothing states a limit against this clock.
+                if !library {
+                    continue;
+                }
+            }
             let period = waveform.clock.period;
             let mut add = |required: f64, actual: f64| {
                 limits.checks.push(LimitCheck {
@@ -430,7 +500,9 @@ impl Analyzer<'_, '_> {
                     continue;
                 };
                 paired = true;
-                let Some(required) = stated.required(&[(opens, open.slew)]) else {
+                let Some(required) =
+                    stated_by_sdc.or_else(|| stated.required(&[(opens, open.slew)]))
+                else {
                     continue;
                 };
                 // The pin is the last one the two edges' paths share. As at
@@ -465,7 +537,14 @@ impl Analyzer<'_, '_> {
                 unchecked(Some(waveform.name), UncheckedReason::MissingEdge);
             }
         }
-        if !reached {
+        // What cannot be read of the library's limit matters unless SDC
+        // replaces it for every clock.
+        if let Some(reason) = stated.unreadable {
+            if uses_library || (!reached && sdc.any_clock.is_none()) {
+                unchecked(None, reason);
+            }
+        }
+        if !reached && (library || sdc.any_clock.is_some()) {
             unchecked(None, UncheckedReason::NoClock);
         }
     }

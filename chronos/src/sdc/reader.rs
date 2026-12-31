@@ -86,7 +86,7 @@ use super::lexer::{self, Token, TokenKind};
 use super::model::{
     self, ActiveLevel, Bound, Checks, Clock, ClockGatingScope, ClockGroups, ClockLatency,
     ClockRatio, Constraints, Delay, Edge, FalsePath, GeneratedClock, Limit, LoadKind, MinMax,
-    MulticyclePath, Path, PathDelayBound, PathObjects, Reference, RiseFall, Selector,
+    MulticyclePath, Path, PathDelayBound, PathObjects, PulseScope, Reference, RiseFall, Selector,
 };
 use super::{SdcError, SdcErrorKind};
 
@@ -791,6 +791,7 @@ impl<'a, 'n> Reader<'a, 'n> {
             "set_disable_timing" => self.disable_timing(sdc, name, args, end),
             "set_case_analysis" => self.set_case_analysis(sdc, name, args, end),
             "set_clock_gating_check" => self.set_clock_gating_check(sdc, name, args, end),
+            "set_min_pulse_width" => self.set_min_pulse_width(sdc, name, args, end),
             _ => Err(unknown_command(name)),
         }
     }
@@ -994,6 +995,77 @@ impl<'a, 'n> Reader<'a, 'n> {
             if let Some((_, level)) = level {
                 settings.active = Some(level);
             }
+        }
+        Ok(())
+    }
+
+    /// Reads `set_min_pulse_width [-high | -low] value [objects]`, where the
+    /// objects are leaf pins, leaf instances or clocks, and none is the
+    /// design.
+    fn set_min_pulse_width(
+        &self,
+        sdc: &mut Constraints<'n>,
+        command: Token<'a>,
+        args: Vec<Arg<'a>>,
+        end: Token<'a>,
+    ) -> Result<(), SdcError> {
+        const OBJECTS: &str = "a query for pins, cells or clocks, such as [get_pins ...]";
+        let mut level = None;
+        let mut number: Option<Token<'a>> = None;
+        let mut objects: Option<(&PathObjects, Span)> = None;
+        for arg in &args {
+            match arg {
+                Arg::Flag(flag) => {
+                    let value = match flag.text {
+                        "-high" => ActiveLevel::High,
+                        "-low" => ActiveLevel::Low,
+                        _ => return Err(unknown_flag(command.text, *flag)),
+                    };
+                    one_of(&mut level, *flag, command.text, "-high and -low", value)?;
+                }
+                arg => number_or_query(arg, &mut number, &mut objects)?,
+            }
+        }
+        let number = number.ok_or_else(|| unexpected("a number", end))?;
+        let value = self.number(number.text, Quantity::Time, number.span)?;
+        let level = level.map(|(_, level)| level);
+        let (scopes, span) = match objects {
+            None => (vec![PulseScope::Global], number.span),
+            Some((objects, span)) => {
+                let scopes: Vec<PulseScope> = match objects {
+                    PathObjects::Pins(pins) => pins.iter().copied().map(PulseScope::Pin).collect(),
+                    PathObjects::Cells(cells) => {
+                        cells.iter().copied().map(PulseScope::Instance).collect()
+                    }
+                    PathObjects::Clocks(clocks) => {
+                        clocks.iter().cloned().map(PulseScope::Clock).collect()
+                    }
+                    other => {
+                        return Err(SdcError::new(
+                            span,
+                            SdcErrorKind::Unexpected {
+                                expected: OBJECTS.to_owned(),
+                                found: resolved(other).to_owned(),
+                            },
+                        ))
+                    }
+                };
+                (scopes, span)
+            }
+        };
+        // Checked here so that a command naming no object, as `[all_clocks]`
+        // does before any clock, still states a valid width.
+        if value < 0.0 {
+            return Err(SdcError::new(
+                number.span,
+                SdcErrorKind::InvalidPulseWidth {
+                    text: number.text.to_owned(),
+                },
+            ));
+        }
+        for scope in scopes {
+            sdc.set_min_pulse_width(scope, level, value)
+                .map_err(|kind| SdcError::new(span, kind))?;
         }
         Ok(())
     }

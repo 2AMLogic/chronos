@@ -1,0 +1,16 @@
+create_clock -name clk -period 100 -waveform {0 40} [get_ports clk]
+set_propagated_clock [get_clocks clk]
+set_input_transition 25 [get_ports clk]
+set_input_transition 5 [get_ports d]
+set_input_delay -clock clk 1 [get_ports d]
+set_output_delay -clock clk 1 [get_ports q]
+set_min_pulse_width 150
+set_min_pulse_width 130
+set_min_pulse_width 120 [get_clocks clk]
+set_min_pulse_width 110 [get_cells fa_p]
+set_min_pulse_width 100 [get_pins fa_p/CK]
+set_min_pulse_width -low 115 [get_cells fa_b]
+set_min_pulse_width -high 112 [get_cells fa_b]
+set_min_pulse_width 140 [get_pins la_p/G]
+set_min_pulse_width -high 105 [get_pins la_p/G]
+set_min_pulse_width 500 [get_pins buf0/A]
