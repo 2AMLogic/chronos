@@ -11,11 +11,10 @@ ngspice, run as external black-box programs, with none of their code in this
 repository ([`README.md` §Correctness](README.md#correctness),
 [`CONTRIBUTING.md`](CONTRIBUTING.md)).
 
-Initial status as of 2026-12-21, `main` @ `b807561`, with SDC progress
-updated for #84, #102 and #112, SPEF progress for #90, #91 and #103, and SDF
-emission for #104. This file orders the work.
-The evidence is in the code and tests under [`chronos/`](chronos/) and
-[`chronos-harness/`](chronos-harness/), the fixtures under
+Status checked on 2026-12-31 UTC against `origin/main` at
+[`8e74c3c`](https://github.com/2AMLogic/chronos/commit/8e74c3cfd541bf4d74322ec838cbb535ceaeced5).
+The evidence is in the code and tests under [`chronos/`](chronos/),
+[`chronos-char/`](chronos-char/) and [`chronos-harness/`](chronos-harness/), the fixtures under
 [`fixtures/`](fixtures/README.md), and the merged pull requests cited below.
 [`WORK_PLAN.md`](WORK_PLAN.md) is a generated snapshot of the tracker.
 
@@ -23,9 +22,9 @@ The evidence is in the code and tests under [`chronos/`](chronos/) and
 
 Against the six steps of [`README.md` §The plan](README.md#the-plan):
 
-1. **Differential harness and fixtures: done.** `chronos-harness` holds the
-   JSON report schema, a tolerance comparator and a black-box OpenSTA adapter
-   (#2, #16). Four hand-derived fixtures (`inv_chain`, `comb_mux_adder`,
+1. **Differential harness and fixtures: done.** `chronos-harness` compares
+   timing reports within a tolerance and runs OpenSTA as a black-box oracle
+   (#2, #16). Five hand-derived fixtures (`inv_chain`, `comb_mux_adder`,
    `reg_to_reg`, `async_reset`, `false_reconverge`) carry golden reports
    produced with OpenSTA 3.1.0
    ([`fixtures/README.md`](fixtures/README.md)). A sixth, `rc_pipeline`,
@@ -38,6 +37,10 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    #4, #5, #6); structural Verilog reader and Liberty link (#24). The model
    also reads pin functions, `ff`/`latch` groups, bus and bundle members
    (#59, #66), and leakage and internal power groups (#60).
+   The Verilog linker flattens nested modules and preserves hierarchical
+   pin and net names for SDC and SPEF.
+   [PR #266](https://github.com/2AMLogic/chronos/pull/266) and
+   [hierarchical designs compared with OpenSTA](chronos-harness/tests/hierarchy_sta.rs).
 3. **Timing graph and static propagation: done for the fixtures without
    parasitics.** Graph
    construction, levelization and loop detection (#25); arrival, slew and
@@ -78,20 +81,31 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    of its corner libraries within 0.0001 ps.
    `chronos report` takes named corners, and `--threads` analyzes them at the
    same time on one graph per thread, with the same output at any thread
-   count (#278). On the SKY130 block with the pinned TT library at all eight
-   corners, median wall time was 1.887 s with one thread and 0.808 s with eight
+   count ([PR #280](https://github.com/2AMLogic/chronos/pull/280)). On the
+   SKY130 block with the pinned TT library at all eight corners, median wall
+   time was 1.887 s with one thread and 0.808 s with eight
    ([measurements and command](chronos-harness/probes/sky130/README.md#run-time-at-several-corners)).
 4. **SDC drives fixture timing, with timing exceptions.** The fixtures use
    `TimingConstraints::try_from` to analyze the clocks, I/O delays, transitions
    and loads in their committed `.sdc` files (#39, #56, #84).
+   The reader accepts the forms OpenSTA's `write_sdc` emits for supported
+   constraints. For all six fixtures and the SKY130 block, the exported
+   and original SDC give byte-identical `chronos report` output.
+   [PR #291](https://github.com/2AMLogic/chronos/pull/291)
+   and [seven captured SDC files](fixtures/write_sdc/README.md).
+   STA checks setup and hold at clock-gate enables. Discrete gates take
+   margins from `set_clock_gating_check`, and integrated gates with Liberty
+   checks use their constraint tables.
+   [PR #283](https://github.com/2AMLogic/chronos/pull/283) and
+   [OpenSTA clock-gating comparisons](chronos-harness/tests/data/opensta/clock_gating/README.md).
    Input and output delays select data edges (`-rise`, `-fall`) independently
    of their reference edge (`-clock_fall`) and analysis (`-min`, `-max`).
    A command replaces the selected values on its reference and drops other
    references. With `-add_delay`, references coexist and repeated values
    widen the bounds. The [OpenSTA 3.1.0 comparisons](chronos-harness/tests/data/opensta/io_delays/README.md)
    cover sparse references, clock pairs, ideal and propagated clocks, and
-   a `write_sdc` round trip (#294). A vertex keeps
-   arrivals with different selector matches apart. In `false_reconverge`
+   a `write_sdc` round trip ([PR #296](https://github.com/2AMLogic/chronos/pull/296)).
+   A vertex keeps arrivals with different selector matches apart. In `false_reconverge`
    this lets `set_false_path` remove the latest arrival at a shared pin
    while the analysis still times the path behind it. A `set_multicycle_path`
    moves the capture edge (#102). A `set_max_delay` or `set_min_delay` sets
@@ -108,13 +122,15 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    [`chronos-harness/tests/disable_timing_sta.rs`](chronos-harness/tests/disable_timing_sta.rs).
    A `set_case_analysis 0|1`, and the constants of the netlist, propagate
    through the cells' `function` expressions and prune the arcs and checks
-   that can no longer switch, `when` conditions included (#255), compared with
-   OpenSTA 3.1.0 within 1e-4 ps in
+   that can no longer switch, `when` conditions included
+   ([PR #259](https://github.com/2AMLogic/chronos/pull/259)), compared
+   with OpenSTA 3.1.0 within 1e-4 ps in
    [`chronos-harness/tests/case_analysis_sta.rs`](chronos-harness/tests/case_analysis_sta.rs).
    The [SDC module documentation](chronos/src/sdc/mod.rs) lists the known
    differences; `rise` and `fall` values are not read.
-   `chronos::sdc` reads `set_driving_cell` and `[all_clocks]` (#267): a
-   Liberty cell drives an input port, which pays the load-dependent delay of
+   `chronos::sdc` reads `set_driving_cell` and `[all_clocks]`
+   ([PR #273](https://github.com/2AMLogic/chronos/pull/273)). A Liberty
+   cell drives an input port, which pays the load-dependent delay of
    the cell's arc and takes its transition at the load of its net, its edges
    and analyses set apart by `-rise`, `-fall`, `-min` and `-max`, and a
    propagated clock pays the cell where an ideal one does not, compared with
@@ -302,10 +318,11 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    fixture has a `golden.sdf` that equals the analysis byte for byte, and whose
    arc delays and checks equal its hand-derived report
    ([`chronos-harness/tests/sdf.rs`](chronos-harness/tests/sdf.rs)). On the
-   four fixtures without parasitics, every `IOPATH`, `SETUP`, `HOLD`,
+   five fixtures without parasitics, every `IOPATH`, `SETUP`, `HOLD`,
    `RECOVERY` and `REMOVAL` value agrees with what OpenSTA 3.1.0 writes with
-   `write_sdf` within 0.0001 ps, and OpenSTA reads the files back with
-   `read_sdf` and reports the golden slacks within 0.001 ps
+   `write_sdf` within 0.0001 ps. The `read_sdf` comparison checks slacks
+   within 0.001 ps, using OpenSTA's own SDF as the reference for the two
+   fixtures with unequal min and max hold values
    ([`chronos-harness/tests/data/opensta/`](chronos-harness/tests/data/opensta/README.md)).
 6. **Batched `.lib` cell characterizer across named corners.** The
    [characterization command](chronos-char/README.md#characterize-named-corners)
@@ -331,6 +348,16 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    checked against a hand-written deck of its own, and the library times a
    path from the pin through each arc. The crate README records the grid,
    measurements and reproducing command.
+   For three-state buffers and inverters the characterizer measures driven
+   data arcs as well as enable and disable arcs.
+   [PR #284](https://github.com/2AMLogic/chronos/pull/284) and
+   [three-state measurements](chronos-char/README.md#three-state-cells).
+   It also measures the minimum high and low pulse widths of flip-flop clocks
+   and latch enables and writes a Liberty `min_pulse_width` timing group on
+   each characterized clock or enable pin.
+   [PR #306](https://github.com/2AMLogic/chronos/pull/306),
+   [flip-flop clock trials](chronos-char/README.md#flip-flops) and
+   [latch enable trials](chronos-char/README.md#latches).
 
 Also true on `main`:
 
@@ -351,7 +378,13 @@ Also true on `main`:
   designs of the harness's own whose reset reaches an output through the
   arc; the bounds off the grid and under unequal slews are in
   [`fixtures/README.md`](fixtures/README.md#black-box-models).
-  The binary and the JSON are narrow to this feature: open question 3 stands.
+- The same binary times a user-supplied design. `chronos report` writes
+  timing JSON, `chronos guidance` writes place-and-route guidance JSON, and
+  `chronos sdf` emits SDF 3.0. The engine crate defines the report and
+  guidance JSON types in [`chronos/src/cli/`](chronos/src/cli/), and
+  [the harness re-exports them](chronos-harness/src/lib.rs).
+  [PR #260](https://github.com/2AMLogic/chronos/pull/260) and
+  [CLI usage](README.md#time-a-design).
 - The licence gate (cargo-deny, copyleft-notice scan, spec-route path check)
   runs in CI (#1, #11). No specification has been written under the spec
   route: [`docs/specs/`](docs/specs/README.md) holds only its README.
@@ -380,6 +413,28 @@ Also true on `main`:
 
 ## Now
 
+The two opt-in SKY130 HD probes time the same block at `tt_025C_1v80`
+against OpenSTA 3.1.0.
+
+- **Pre-layout, without SPEF.** The Liberty and Verilog readers accept the
+  pinned library and the 1,102-cell netlist. With ideal clock transitions
+  and edge-specific pin loads accounted for, the engines matched 888/888
+  endpoint-analysis pairs (444 min and 444 max).
+  Every absolute slack difference was within 0.01 ps, with a maximum of
+  0.007579 ps. [Liberty support (#222)](https://github.com/2AMLogic/chronos/pull/222),
+  [Verilog support (#227)](https://github.com/2AMLogic/chronos/pull/227),
+  [timing fixes (#241)](https://github.com/2AMLogic/chronos/pull/241) and
+  [pre-layout results and reproduction command](chronos-harness/probes/sky130/README.md#result).
+- **Routed, with extracted SPEF.** Each of the six wire models matched
+  201 setup and 201 hold endpoints. Recovery, removal and output checks
+  also matched by endpoint. With default Elmore, the maximum absolute slack
+  differences were 83.4372 ps for setup and 9.4307 ps for hold. The largest
+  setup differences follow reset paths. The cell arc driving the unbuffered
+  reset net accounts for 79.4 ps of arrival difference under Elmore. This
+  single-corner comparison reports differences without an agreement threshold.
+  [PR #257](https://github.com/2AMLogic/chronos/pull/257) and
+  [routed results and path traces](chronos-harness/probes/sky130/ROUTED.md#result).
+
 The four timing exceptions of plan step 4 are implemented, and so is the
 effective capacitance of plan step 5 (#161), with the cell's own transition
 in its driver (#171) and the ramp-driven wire behind it (#197). The default
@@ -401,44 +456,38 @@ switching simultaneously remains outside the single-input model.
 
 ## Next
 
-With the wire behind the fitted driver timed (#197), nothing remains of
-plan step 5 as the README states it. The next work is the first item of
-[Later](#later), each with a differential comparison:
+No approved implementation item is ready at this refresh.
+[Open issues labeled `loom:issue`](https://github.com/2AMLogic/chronos/issues?q=is%3Aissue%20is%3Aopen%20label%3Aloom%3Aissue).
 
 ## Later
 
-- **Structured JSON timing diagnostics from the engine** (README §Why build
-  this, item 3). Slack histograms and critical-path breakdowns are there
-  (#250, [`docs/timing-diagnostics.md`](docs/timing-diagnostics.md)). The
-  per-net guidance a timing-driven flow needs is there (#148):
-  `chronos::pnr_guidance` states the least slack over the paths through
-  every pin, the load and slew headroom of every net, the pins that break a
-  drive limit and the cells that can stand in for one another, with its
-  JSON schema in `chronos-harness` and every net compared with the oracle.
-  Today these JSON schemas live in the harness crate.
-- **Open-PDK regression libraries** fetched by pinned reference, which
-  [`CONTRIBUTING.md`](CONTRIBUTING.md) permits; today the tree holds one
-  one-cell IHP sg13g2 excerpt. The first step is taken as an opt-in probe
-  outside CI (#216): `scripts/sky130-probe.sh` fetches the full
-  `sky130_fd_sc_hd__tt_025C_1v80.lib` by pinned reference and SHA-256, and
-  times a 1102-cell block of the repository's own with `chronos::sta` and
-  with OpenSTA 3.1.0 as separate engines
-  ([`chronos-harness/probes/sky130/README.md`](chronos-harness/probes/sky130/README.md)).
-  For the characterizer, `scripts/sky130-char-probe.sh` (#252) compares
-  three transistor-level cells with the same file
-  ([`chronos-char/probes/sky130/README.md`](chronos-char/probes/sky130/README.md)).
-  `chronos::sta` stops at the Liberty model, on `normalized_voltage`, four
-  `timing_type` values and the scalar template the format defines (#218),
-  and the Verilog reader stops on the constant pin connection and the
-  `assign` statements of the netlist (#219);
-  OpenSTA times the 888 endpoints. Comparing the two engines' slacks waits
-  on those; #220 takes the differences.
+- **Structured timing diagnostics.** The guidance report gives per-net
+  timing and electrical margins, drive-limit violations and optional cell
+  sizing groups (#148, [fixture comparisons](fixtures/README.md#goldenguidancejson)).
+  `chronos guidance` takes the same named corners and `--threads` option
+  as `report`. For each net it identifies
+  the limiting corner independently for setup slack, hold slack and each
+  electrical margin (capacitance, slew and fanout).
+  [PR #297](https://github.com/2AMLogic/chronos/pull/297) and
+  [multi-corner guidance](README.md#guidance-over-several-corners).
+  For a single corner the engine also computes slack histograms and
+  per-stage breakdowns of the worst paths. Their JSON type,
+  `DiagnosticsReport`, lives in the harness and is available through its
+  Rust API. Whether to expose it through the CLI remains open.
+  [Issue #250](https://github.com/2AMLogic/chronos/issues/250),
+  [harness JSON definition](chronos-harness/src/diagnostics.rs) and
+  [timing diagnostics](docs/timing-diagnostics.md).
+- **Open-PDK regression coverage.** The tree includes a one-cell IHP sg13g2
+  Liberty excerpt. The [SKY130 timing probes](#now) run outside CI. The
+  pre-layout probe fetches the full library by pinned revision and checks
+  its SHA-256 (#216). The characterization probe (#252) compares an
+  inverter, NAND2 and flip-flop with the same published library. Adding an
+  open-PDK design to the regular fixture corpus is an open direction question.
+  [SKY130 characterization probe](chronos-char/probes/sky130/README.md).
 
 ## Blocked and waiting
 
 - No direction item is blocked on a recorded issue or decision.
-- #74 (a tooling version bump, not direction) is approved and held for an
-  operator merge decision.
 
 ## Not planned
 
@@ -460,6 +509,6 @@ Only what the repository already rules out
 ## Open direction questions
 
 1. The cell characterizer has started in parallel with steps 4 and 5. Is there an agreed interface to capsaicin for batched SPICE runs that this repository should link to?
-2. In-process multi-corner STA is the first reason the README gives for building chronos, but the plan has no step for it. Where does it sit in the order, and what is its acceptance test?
-3. Should the engine crate own the JSON report schema and a command-line binary (the crate is categorised `command-line-utilities` but has no binary), or does the schema stay in `chronos-harness`?
+2. In-process multi-corner STA is available in the engine and CLI. Where should it sit in the plan, and what should its acceptance test be?
+3. The engine crate ships the CLI and the report and guidance JSON types. The harness defines the histogram and worst-path breakdown JSON. Which formats and commands should the engine own long term?
 4. Should CI install OpenSTA so the live-oracle comparison runs on every pull request, and should the fixture corpus grow to a design built on an open-PDK library, and if so which PDK?
