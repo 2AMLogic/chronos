@@ -24,6 +24,9 @@
 //! block under the lower name without an error and leaves the wire without
 //! it; `chronos::sta` takes either name.
 
+mod common;
+
+use common::{live_oracle, TOLERANCE};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
@@ -41,9 +44,6 @@ type R<T> = Result<T, Box<dyn Error>>;
 
 /// The generated clock of the sequential cases.
 const GENERATED: &str = "gclk";
-
-/// The last of the four decimals the oracle prints, in ps and in fF.
-const TOLERANCE: Tolerance = Tolerance { ps: 1e-4, ff: 1e-4 };
 
 /// A case: its name, its netlist, its constraints and its parasitics.
 type Case = (
@@ -210,8 +210,7 @@ fn the_cases_time_what_they_claim_to() -> R<()> {
 
 #[test]
 fn the_live_oracle_agrees_on_hierarchical_designs() -> R<()> {
-    let Some(sta) = OpenSta::discover()? else {
-        eprintln!("skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH to run the oracle");
+    let Some(sta) = live_oracle()? else {
         return Ok(());
     };
     for case in CASES {
@@ -237,8 +236,7 @@ fn the_sdf_names_hierarchical_instances_without_escaping_the_divider() -> R<()> 
 
 #[test]
 fn the_oracle_reads_back_hierarchical_sdf() -> R<()> {
-    let Some(sta) = OpenSta::discover()? else {
-        eprintln!("skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH to run the oracle");
+    let Some(sta) = live_oracle()? else {
         return Ok(());
     };
     let tolerance = Tolerance {

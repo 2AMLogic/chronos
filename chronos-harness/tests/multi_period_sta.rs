@@ -8,6 +8,9 @@
 //! by hand in the `README.md` next to the design. The live test skips when
 //! `sta` is absent.
 
+mod common;
+
+use common::{assert_agrees, live_oracle};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
@@ -15,14 +18,10 @@ use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse};
 use chronos::sdc;
 use chronos::sta::{self, Analysis, Path as StaPath, TimingConstraints, TimingResult};
-use chronos_harness::compare::{compare, Tolerance};
-use chronos_harness::opensta::{parse_report, OpenSta, StaRun};
+use chronos_harness::opensta::{parse_report, StaRun};
 use chronos_harness::report::TimingReport;
 
 type R<T> = Result<T, Box<dyn Error>>;
-
-/// The last of the four decimals the oracle prints, in ps and in fF.
-const TOLERANCE: Tolerance = Tolerance { ps: 1e-4, ff: 1e-4 };
 
 /// The cases the oracle was captured for: the design's own constraints, and
 /// a multicycle path from `f2` to `s2`, between the 50 ps and the 100 ps
@@ -80,17 +79,7 @@ fn oracle_run(case: &str) -> StaRun {
 /// compared within [`TOLERANCE`].
 fn differential(case: &str, oracle: &TimingReport) -> R<()> {
     let (_, _, native) = analyze(case)?;
-    native
-        .validate()
-        .unwrap_or_else(|e| panic!("chronos::sta under {case}: {e}"));
-    oracle
-        .validate()
-        .unwrap_or_else(|e| panic!("the oracle under {case}: {e}"));
-    let differences = compare(&native, oracle, TOLERANCE);
-    assert!(
-        differences.is_empty(),
-        "chronos::sta against the oracle under {case}, in that order: {differences}"
-    );
+    assert_agrees(&native, oracle, case);
     Ok(())
 }
 
@@ -137,13 +126,9 @@ fn the_multicycle_cases_match_the_captured_oracle_reports() -> R<()> {
 
 #[test]
 fn the_live_oracle_agrees_on_every_case() -> R<()> {
-    let Some(sta) = OpenSta::discover()? else {
-        eprintln!(
-            "skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH to run the oracle"
-        );
+    let Some(sta) = live_oracle()? else {
         return Ok(());
     };
-    eprintln!("running oracle {}", sta.path().display());
     for case in CASES {
         let out = sta
             .report(&oracle_run(case))

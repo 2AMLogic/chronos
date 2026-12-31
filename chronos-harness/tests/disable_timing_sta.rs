@@ -5,6 +5,9 @@
 //! tool keeps and the other drops fails the test. The live test skips when
 //! `sta` is absent.
 
+mod common;
+
+use common::{assert_agrees, live_oracle};
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs;
@@ -14,15 +17,11 @@ use chronos::graph::GraphError;
 use chronos::netlist::{link, parse};
 use chronos::sdc;
 use chronos::sta::{self, StaError, TimingConstraints};
-use chronos_harness::compare::{compare, Tolerance};
-use chronos_harness::opensta::{parse_report, OpenSta, StaRun};
+use chronos_harness::opensta::{parse_report, StaRun};
 use chronos_harness::report::{Analysis, TimingReport};
 use chronos_harness::{design, fixtures};
 
 type R<T> = Result<T, Box<dyn Error>>;
-
-/// The last of the four decimals the oracle prints, in ps and in fF.
-const TOLERANCE: Tolerance = Tolerance { ps: 1e-4, ff: 1e-4 };
 
 /// Each case: the design, the case, and the startpoint and endpoint pairs
 /// that the two analyses report a path for.
@@ -148,17 +147,7 @@ fn analyze(top: &str, sdc: &str) -> R<TimingReport> {
 
 #[track_caller]
 fn differential(name: &str, native: &TimingReport, oracle: &TimingReport) {
-    native
-        .validate()
-        .unwrap_or_else(|e| panic!("{name}: chronos::sta: {e}"));
-    oracle
-        .validate()
-        .unwrap_or_else(|e| panic!("{name}: the oracle: {e}"));
-    let differences = compare(native, oracle, TOLERANCE);
-    assert!(
-        differences.is_empty(),
-        "{name}: chronos::sta against the oracle, in that order: {differences}"
-    );
+    assert_agrees(native, oracle, name);
 }
 
 fn paths(report: &TimingReport) -> BTreeSet<String> {
@@ -235,13 +224,9 @@ fn a_cut_at_the_other_arc_times_the_path_from_the_first_input() -> R<()> {
 
 #[test]
 fn the_cases_match_the_live_oracle() -> R<()> {
-    let Some(sta) = OpenSta::discover()? else {
-        eprintln!(
-            "skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH to run the oracle"
-        );
+    let Some(sta) = live_oracle()? else {
         return Ok(());
     };
-    eprintln!("running oracle {}", sta.path().display());
     for &(top, case, _) in CASES {
         let name = format!("{top}.{case}");
         let run = StaRun::new(top)

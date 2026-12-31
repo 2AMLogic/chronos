@@ -7,6 +7,9 @@
 //! between the two rather than equality, as the `README.md` sets out. The
 //! live test skips when `sta` is absent.
 
+mod common;
+
+use common::live_oracle;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
@@ -14,7 +17,7 @@ use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse};
 use chronos::sdc;
 use chronos::sta::{self, Analysis, Path as StaPath, TimingConstraints, TimingResult};
-use chronos_harness::opensta::{parse_report, OpenSta, StaRun};
+use chronos_harness::opensta::{parse_report, StaRun};
 use chronos_harness::report::{Analysis as ReportAnalysis, PathReport, TimingReport};
 
 type R<T> = Result<T, Box<dyn Error>>;
@@ -226,7 +229,7 @@ fn the_agrees_with_the_captured_oracle_report() -> R<()> {
 
 #[test]
 fn the_agrees_with_the_oracle_when_it_is_installed() -> R<()> {
-    let Some(oracle) = OpenSta::discover()? else {
+    let Some(oracle) = live_oracle()? else {
         return Ok(());
     };
     let (_, _, native) = analyze()?;

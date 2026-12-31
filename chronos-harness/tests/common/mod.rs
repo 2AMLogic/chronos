@@ -1,9 +1,46 @@
-//! Shared sample reports for the integration tests.
+//! Shared sample reports and oracle scaffolding for the integration tests.
 
 // Each test binary compiles this module on its own and uses part of it.
 #![allow(dead_code)]
 
+use chronos_harness::compare::{compare, Tolerance};
+use chronos_harness::opensta::{OpenSta, OracleError};
 use chronos_harness::report::*;
+
+/// How far a number may be from the oracle's and still agree with it: the
+/// last of the four decimals the oracle prints, in ps and in fF.
+pub const TOLERANCE: Tolerance = Tolerance { ps: 1e-4, ff: 1e-4 };
+
+/// Checks a report of `chronos::sta` against a report of the oracle: both
+/// reports validated, then every clock, endpoint and path compared within
+/// [`TOLERANCE`].
+#[track_caller]
+pub fn assert_agrees(native: &TimingReport, oracle: &TimingReport, context: &str) {
+    native
+        .validate()
+        .unwrap_or_else(|e| panic!("{context}: chronos::sta: {e}"));
+    oracle
+        .validate()
+        .unwrap_or_else(|e| panic!("{context}: the oracle: {e}"));
+    let differences = compare(native, oracle, TOLERANCE);
+    assert!(
+        differences.is_empty(),
+        "{context}: chronos::sta against the oracle, in that order: {differences}"
+    );
+}
+
+/// The installed OpenSTA, or `None` when there is none, saying on stderr
+/// which of the two it is.
+pub fn live_oracle() -> Result<Option<OpenSta>, OracleError> {
+    let sta = OpenSta::discover()?;
+    match &sta {
+        Some(sta) => eprintln!("running oracle {}", sta.path().display()),
+        None => eprintln!(
+            "skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH to run the oracle"
+        ),
+    }
+    Ok(sta)
+}
 
 pub fn clock(name: &str, period_ps: f64, waveform_ps: &[f64]) -> Clock {
     Clock {

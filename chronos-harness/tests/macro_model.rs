@@ -11,6 +11,9 @@
 //! The fixture-specific comparisons and their bounds are documented in
 //! `fixtures/README.md` under "Black-box models".
 
+mod common;
+
+use common::live_oracle;
 use std::collections::BTreeMap;
 use std::error::Error;
 
@@ -2311,8 +2314,7 @@ fn repeated_runs_are_byte_identical() -> R<()> {
 
 #[test]
 fn opensta_reads_and_times_the_model() -> R<()> {
-    let Some(sta) = chronos_harness::opensta::OpenSta::discover()? else {
-        eprintln!("skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH to time the model with the oracle");
+    let Some(sta) = live_oracle()? else {
         return Ok(());
     };
     let library = library()?;
@@ -2467,8 +2469,7 @@ fn opensta_times_the_reset_views(
 
 #[test]
 fn opensta_reads_the_views_of_a_block_with_a_reset() -> R<()> {
-    let Some(sta) = chronos_harness::opensta::OpenSta::discover()? else {
-        eprintln!("skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH to time the model with the oracle");
+    let Some(sta) = live_oracle()? else {
         return Ok(());
     };
     let grid = axes(&SEQ_SLEWS, &REG_LOADS);

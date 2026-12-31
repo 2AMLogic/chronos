@@ -27,6 +27,9 @@
 //! driving cell of its port and a propagated one pays it; and the
 //! capacitance of a SPEF file loads the driving cell.
 
+mod common;
+
+use common::{assert_agrees, live_oracle, TOLERANCE};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
@@ -38,14 +41,11 @@ use chronos::sta::{
     self, Analysis, AnalysisOptions, EdgeArrival, TimingConstraints, TimingDetail, TimingResult,
     Transition,
 };
-use chronos_harness::compare::{compare, slack_statistics, Tolerance};
-use chronos_harness::opensta::{parse_report, OpenSta, StaRun};
+use chronos_harness::compare::slack_statistics;
+use chronos_harness::opensta::{parse_report, StaRun};
 use chronos_harness::report::TimingReport;
 
 type R<T> = Result<T, Box<dyn Error>>;
-
-/// The last of the four decimals the oracle prints, in ps and in fF.
-const TOLERANCE: Tolerance = Tolerance { ps: 1e-4, ff: 1e-4 };
 
 /// Each case: its constraint file, by name without the extension, and the
 /// parasitics it reads, if any.
@@ -138,17 +138,7 @@ fn oracle_run(case: &str) -> StaRun {
 /// [`TOLERANCE`].
 fn differential(case: &str, result: &TimingResult, oracle: &TimingReport) -> R<()> {
     let native = report_of(case, result)?;
-    native
-        .validate()
-        .unwrap_or_else(|e| panic!("{case}: chronos::sta: {e}"));
-    oracle
-        .validate()
-        .unwrap_or_else(|e| panic!("{case}: the oracle: {e}"));
-    let differences = compare(&native, oracle, TOLERANCE);
-    assert!(
-        differences.is_empty(),
-        "{case}: chronos::sta against the oracle, in that order: {differences}"
-    );
+    assert_agrees(&native, oracle, case);
     Ok(())
 }
 
@@ -331,10 +321,7 @@ fn the_analysis_matches_the_captured_oracle_reports() -> R<()> {
 
 #[test]
 fn the_live_oracle_agrees() -> R<()> {
-    let Some(sta) = OpenSta::discover()? else {
-        eprintln!(
-            "skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH to run the oracle"
-        );
+    let Some(sta) = live_oracle()? else {
         return Ok(());
     };
     for (case, _) in CASES.iter().filter(|(case, _)| *case != "clock_ideal") {
