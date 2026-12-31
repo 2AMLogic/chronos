@@ -10,6 +10,43 @@ _None yet._
 
 ## Entries
 
+### 2026-12-31
+
+- **Issue #309** (closed): Read -edges, -edge_shift and -duty_cycle on create_generated_clock
+- **PR #312**: Support edge lists, edge shifts and duty cycles on generated clocks
+- **Issue #272** (closed): Declare timing_sense names once, beside TimingSense
+- **PR #325**: Declare Liberty timing_sense names once, beside TimingSense
+- **Issue #244** (closed): Share the sequential characterizer’s resting-state enumeration
+- **PR #324**: Share the sequential characterizer's resting-state enumeration
+- **Issue #271** (closed): Declare wire model names once, beside WireModel
+- **PR #323**: Declare wire model names beside their variants
+- **Issue #247** (closed): Share the Liberty table and arc readers copied across chronos-char tests
+- **PR #322**: Share Liberty table and arc readers across chronos-char tests
+- **Issue #281** (closed): Move each relinked netlist into the timing graph without cloning it
+- **PR #321**: Move relinked netlists into the corner graph
+- **Issue #242** (closed): Compute per-wire routing guidance in one sink pass
+- **PR #320**: Compute routing guidance in one pass over each wire’s sinks
+- **Issue #240** (closed): Reuse STA's capture-edge and analysis rules in macro-model extraction
+- **PR #318**: Reuse STA's capture-edge and analysis rules in macro-model extraction
+- **Issue #313** (closed): Collect per-check slack rows only for corner analysis
+- **PR #317**: Collect per-check slack rows only for corner analysis
+- **Issue #298** (closed): Remove Cursor::rewind_to by scanning Liberty bus ranges on a local cursor copy
+- **PR #319**: Scan Liberty bus ranges on a cloned cursor
+- **Issue #286** (closed): Reuse one timing-constraint copy while generated clocks settle
+- **PR #316**: Reuse one timing-constraint copy while generated clocks settle
+- **Issue #246** (closed): Declare Liberty timing_type names beside their enum variants
+- **PR #314**: Declare Liberty timing_type names beside their enum variants
+- **Issue #248** (closed): Share the oracle agreement assertion and live-oracle skip across chronos-harness tests
+- **PR #315**: Share the oracle agreement assertion and live-oracle skip in chronos-harness tests
+- **Issue #310** (closed): Apply set_timing_derate to library cells named with get_lib_cells
+- **PR #311**: Apply timing derates to qualified Liberty cells
+- **Issue #307** (closed): Bring ROADMAP.md up to date with the SKY130 probe results, the routed probe and the work merged since 2026-12-21
+- **PR #308**: docs: refresh roadmap with SKY130 results and timing capabilities
+- **Issue #304** (closed): Read the edge-specific forms of set_clock_uncertainty (-rise_from/-fall_from/-rise_to/-fall_to)
+- **PR #305**: Read the edge-qualified forms of set_clock_uncertainty
+- **Issue #303** (closed): Characterize min_pulse_width for flip-flop clocks and latch enables in chronos-char
+- **PR #306**: Characterize minimum pulse widths for flip-flop clocks and latch enables
+
 ### 2026-12-30
 
 - **Issue #159** (closed): Remove the detailed STA API that lost its only caller (analyze_detailed)

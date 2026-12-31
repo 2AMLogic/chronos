@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-30T22:44:24Z (snapshot; compare against live labels)_
+_Generated: 2026-12-31T12:48:00Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -64,18 +64,10 @@ _None._
 
 ## Proposed (Architect / Hermit)
 
-- **#240**: Reuse STA's capture-edge and analysis rules in macro-model extraction *(hermit)*
-- **#242**: Compute per-wire routing guidance in one sink pass *(hermit)*
-- **#244**: Share the sequential characterizer’s resting-state enumeration *(hermit)*
-- **#246**: Declare Liberty timing_type names beside their enum variants *(hermit)*
-- **#247**: Share the Liberty table and arc readers copied across chronos-char tests *(hermit)*
-- **#248**: Share the oracle agreement assertion and live-oracle skip across chronos-harness tests *(hermit)*
-- **#269**: Remove the chronos_report and chronos_sdf examples that chronos report and chronos sdf replace *(hermit)*
-- **#271**: Declare wire model names once, beside WireModel *(hermit)*
-- **#272**: Declare timing_sense names once, beside TimingSense *(hermit)*
-- **#281**: Move each relinked netlist into the timing graph without cloning it *(hermit)*
-- **#286**: Reuse one timing-constraint copy while generated clocks settle *(hermit)*
-- **#298**: Remove Cursor::rewind_to by scanning Liberty bus ranges on a local cursor copy *(hermit)*
+- **#269**: Remove the chronos_report and chronos_sdf examples that chronos report and chronos sdf replace *(hermit)* *(held)*
+- **#326**: Share the power-table energy reader across three chronos-char ngspice tests *(hermit)*
+- **#327**: Consolidate duplicate Liberty fixture loading in chronos parser and model suites *(hermit)*
+- **#328**: Share the 1e-9 near assertions across eight chronos-harness STA tests *(hermit)*
 
 ## Epics
 
@@ -94,6 +86,6 @@ _None._
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
 | Curated | 0 |
-| Architect / Hermit proposals | 12 |
+| Architect / Hermit proposals | 4 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
