@@ -150,8 +150,8 @@
 //! * a timing exception (`set_false_path`, `set_multicycle_path`,
 //!   `set_max_delay`, `set_min_delay`), clock groups or an uncertainty between
 //!   two clocks in the constraints;
-//! * a design-wide timing derate that cannot be applied to a macro arc
-//!   as a single factor ([`ModelError::TimingDerate`]);
+//! * a derate on an instance, library cell or net, or a design-wide derate
+//!   that cannot be applied to a macro arc as a single factor ([`ModelError::TimingDerate`]);
 //! * no clock, or more than one; a generated clock is outside the SDC reader,
 //!   which refuses the file;
 //! * a latch;
@@ -639,8 +639,8 @@ pub enum ModelError {
         /// `set_disable_timing`.
         command: &'static str,
     },
-    /// Non-unit timing derates on a sequential block, or distinct cell and
-    /// net factors on a block with extracted wires.
+    /// An object-specific derate, non-unit derates on a sequential block,
+    /// or distinct cell and net factors on a block with extracted wires.
     TimingDerate,
     /// The block has no clock, or more than one.
     Clocks {
@@ -760,7 +760,7 @@ impl fmt::Display for ModelError {
                 write!(f, "the constraints state a timing exception, {command}")
             }
             Self::TimingDerate => f.write_str(
-                "non-unit timing derates require a combinational block with a common cell and net factor wherever the block has extracted wires",
+                "macro models require design-wide timing derates. Non-unit factors require a combinational block with a common cell and net factor wherever the block has extracted wires",
             ),
             Self::Clocks { found } => write!(
                 f,
@@ -1150,7 +1150,8 @@ impl<'a, 'lib> Block<'a, 'lib> {
             .iter()
             .any(|paths| paths.clock.cell != paths.clock.net || paths.data.cell != paths.data.net);
         // A block's model cannot keep a factor stated on one of its objects.
-        let local = !derate.instances.is_empty() || !derate.nets.is_empty();
+        let local =
+            !derate.instances.is_empty() || !derate.lib_cells.is_empty() || !derate.nets.is_empty();
         if local
             || (!registers.is_empty() && *derate != Default::default())
             || (has_wires && split_factors)

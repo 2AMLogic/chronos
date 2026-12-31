@@ -42,8 +42,8 @@
 //!   to with `-from`, `-through` and `-to`;
 //! * `set_timing_derate`, with `-early` or `-late`, with `-clock` or
 //!   `-data`, with `-cell_delay`, `-net_delay` or `-cell_check`, one number
-//!   (the factor) and, for some objects alone, `[get_cells ...]` or
-//!   `[get_nets ...]`;
+//!   (the factor) and an optional `[get_cells ...]`, `[get_lib_cells ...]`
+//!   or `[get_nets ...]` object list;
 //! * `set_disable_timing`, which leaves timing out of the analysis, as
 //!   described below.
 //!
@@ -182,17 +182,19 @@
 //! data paths, so `-clock` with `-cell_check` and no delay, which would set
 //! nothing, is an error.
 //!
-//! An object list limits the command to what it names. `[get_cells ...]`
-//! takes `-cell_delay`, which it also means when no kind is named, and
-//! `-cell_check`; `[get_nets ...]` takes `-net_delay`, which it also means.
-//! A factor on an object overrides the design-wide one of the same analysis,
-//! path and kind, whichever command came first, and the last factor on one
-//! object wins, as in OpenSTA 3.1.0. A kind an object cannot have
-//! (`-net_delay` on cells, `-cell_delay` or `-cell_check` on nets), another
-//! query, such as `get_ports` or `get_lib_cells`, a second object list or a
-//! name that matches nothing is an error, and sets nothing. The
-//! [module documentation of `chronos::sta`](crate::sta) says how the analysis
-//! applies the factors.
+//! `[get_lib_cells chronos_test_stdcells/BUF]` selects every instance of
+//! `BUF` from that library. Each name in the query must exactly match a
+//! `library/cell` in the linked library. Both library cells and instances
+//! (`get_cells`) accept `-cell_delay` (the default) and `-cell_check`.
+//! Nets (`get_nets`) accept `-net_delay` (the default).
+//!
+//! For each analysis, path and kind, the instance factor takes precedence
+//! over the library-cell factor, followed by the design-wide factor. A net
+//! factor overrides the design-wide wire factor. At the same scope the last
+//! setting for that factor wins. OpenSTA 3.1.0 gives this precedence in both
+//! command orders. An incompatible kind, an unsupported query, a second
+//! object list or an unresolved name is an error at the offending argument.
+//! See [timing derates](crate::sta#timing-derates) for the scaled quantities.
 //!
 //! # Driving cells
 //!
@@ -469,7 +471,7 @@ pub enum SdcErrorKind {
         /// The name, as written.
         name: String,
     },
-    /// A `-lib_cell` that matches no cell of the library.
+    /// A `-lib_cell` or `get_lib_cells` name that matches no cell of the linked library.
     UnknownLibCell {
         /// The name, as written.
         name: String,

@@ -188,8 +188,10 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    check and early on its capture side, the other way round for a hold
    check, before the worst path is chosen, and states the factor at each
    stage of the report. `-cell_check` scales the library checks, and a
-   `get_cells` or `get_nets` list limits a factor to what it names. Thirteen
-   cases under `reg_to_reg/derates/`, four of them with a companion SPEF
+   `get_cells`, `get_lib_cells` or `get_nets` list limits a factor to the named
+   instances, Liberty cells or nets. For each cell arc or check, an instance
+   setting overrides its library-cell setting, which overrides the design
+   setting. Seventeen cases under `reg_to_reg/derates/`, four with a companion SPEF
    wire, and two under `async_reset/derates/` agree with OpenSTA 3.1.0 within
    1e-4 ps
    ([`chronos-harness/tests/derates_sta.rs`](chronos-harness/tests/derates_sta.rs)).
@@ -203,7 +205,6 @@ Against the six steps of [`README.md` §The plan](README.md#the-plan):
    I/O references; twelve cases and their `write_sdc` exports agree with
    OpenSTA 3.1.0 within 1e-4 ps
    ([`chronos-harness/tests/edge_uncertainty_sta.rs`](chronos-harness/tests/edge_uncertainty_sta.rs)).
-   Derates on library cells are not modeled.
 5. **SPEF net load and wire delay in the analysis.** `chronos::spef`
    parses `*D_NET` blocks and computes Elmore tree delays (#41, #52).
    `chronos::sta::analyze_with_spef` matches the nets of a SPEF file to the

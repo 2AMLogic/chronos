@@ -276,6 +276,9 @@ an error here and not there.
 | `reg_to_reg.instance_omitted.txt` | commands on named cells without `-cell_delay`, or without `-clock` and `-data` |
 | `reg_to_reg.wire_local.txt` | a factor on the net `n1` over a design-wide net factor, with `wire.spef` |
 | `reg_to_reg.check_global.txt`, `reg_to_reg.check_instance.txt` | `-cell_check`, design-wide and on `ff2` |
+| `reg_to_reg.lib_data.txt`, `reg_to_reg.lib_clock.txt` | library-cell delays on data and propagated clock arcs |
+| `reg_to_reg.lib_check.txt` | setup and hold on both DFF instances |
+| `reg_to_reg.lib_overlap.txt` | instance, library-cell and design settings on the same path |
 | `async_reset.derate_check_global.txt`, `async_reset.derate_check_instance.txt` | the same on recovery and removal checks, from `fixtures/async_reset/derates/` |
 | `clock_tree/clock_tree.instance_derated.txt` | factors on the shared buffer `ckroot` and on the checks, with a nonzero credit |
 | `latches/latches_setup.txt` | a late check factor on the setup time of a borrow limit |
@@ -289,6 +292,15 @@ OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- --
 D=chronos-harness/tests/data/opensta/latches
 OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- --top latches --lib $D/latches_setup.lib --verilog $D/latches.v --sdc $D/latches_setup.sdc --raw
 ```
+
+The four `lib_*` reports use the same OpenSTA 3.1.0 executable and
+`sta_report --raw` command, with trailing blank lines omitted. In
+`lib_overlap`, the setup path to `ff2/D` has increments of 29.5100 ps at
+`ckbuf1/Z` (22.7 × 1.3, instance), 25.8180 ps at `ubuf/Z` (21.515 × 1.2,
+library cell) and 32.2300 ps at `u1/ZN` (29.3 × 1.1, design). The hold
+path uses 0.7, 0.8 and 0.9 at the same pins with the commands in the reverse
+order. For setup checks, `ff1/D` takes its instance factor of 1.6 and
+`ff2/D` the DFF factor of 1.5, despite the later design-wide factor of 1.4.
 
 What the program does with selectors, as these runs and probes of the same
 executable show: a factor on an object overrides the design-wide one in
