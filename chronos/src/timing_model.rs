@@ -471,7 +471,7 @@ impl ModelSummary {
                     .with("clock", Json::from(input.clock))
                     .with(
                         "checks",
-                        Json::strings(input.checks.iter().map(|check| timing_name(*check))),
+                        Json::strings(input.checks.iter().map(|check| check.name())),
                     )
                     .with(
                         "combinational_outputs",
@@ -497,7 +497,7 @@ impl ModelSummary {
             Json::array(self.hidden_checks.iter().map(|check| {
                 Json::object()
                     .with("endpoint", Json::from(check.endpoint.clone()))
-                    .with("check", Json::from(timing_name(check.check)))
+                    .with("check", Json::from(check.check.name()))
                     .with("analysis", Json::from(check.analysis.to_string()))
                     .with("startpoint", Json::from(check.startpoint.clone()))
                     .with("data_edge", edge(check.data_edge))
@@ -519,7 +519,7 @@ impl ModelSummary {
             Json::array(self.violations().map(|check| {
                 Json::object()
                     .with("endpoint", Json::from(check.endpoint.clone()))
-                    .with("check", Json::from(timing_name(check.check)))
+                    .with("check", Json::from(check.check.name()))
                     .with("analysis", Json::from(check.analysis.to_string()))
                     .with("slack_ps", Json::from(check.slack_ps))
             })),
@@ -1944,7 +1944,7 @@ impl<'a, 'lib> Block<'a, 'lib> {
                     out.push_str(&format!(
                         "      timing () {{\n        related_pin : \"{clock_pin}\";\n        \
                          timing_type : \"{}\";\n",
-                        timing_name(family.timing_type(self.capture))
+                        family.timing_type(self.capture).name()
                     ));
                     for (name, table) in [
                         ("rise_constraint", &entries[0]),
@@ -1992,7 +1992,7 @@ impl<'a, 'lib> Block<'a, 'lib> {
                     format!(
                         "        related_pin : \"{clock_pin}\";\n        timing_sense : \
                          \"non_unate\";\n        timing_type : \"{}\";\n",
-                        timing_name(launch_type(self.launch))
+                        launch_type(self.launch).name()
                     ),
                     four(arc),
                 ));
@@ -2023,7 +2023,7 @@ impl<'a, 'lib> Block<'a, 'lib> {
                              timing_type : \"{}\";\n",
                             input.name,
                             sense_name(arc.sense),
-                            timing_name(timing_type)
+                            timing_type.name()
                         ),
                         vec![(names[0], &arc.delay), (names[1], &arc.transition)],
                     ));
@@ -2364,45 +2364,6 @@ fn removal_type(edge: Transition) -> TimingType {
     match edge {
         Transition::Rise => TimingType::RemovalRising,
         Transition::Fall => TimingType::RemovalFalling,
-    }
-}
-
-/// The name of a `timing_type` as Liberty writes it.
-fn timing_name(timing_type: TimingType) -> &'static str {
-    match timing_type {
-        TimingType::Combinational => "combinational",
-        TimingType::CombinationalRise => "combinational_rise",
-        TimingType::CombinationalFall => "combinational_fall",
-        TimingType::ThreeStateStable => "three_state_stable",
-        TimingType::ThreeStateRise => "three_state_rise",
-        TimingType::ThreeStateFall => "three_state_fall",
-        TimingType::ThreeStateDisable => "three_state_disable",
-        TimingType::ThreeStateDisableRise => "three_state_disable_rise",
-        TimingType::ThreeStateDisableFall => "three_state_disable_fall",
-        TimingType::ThreeStateEnable => "three_state_enable",
-        TimingType::RisingEdge => "rising_edge",
-        TimingType::FallingEdge => "falling_edge",
-        TimingType::SetupRising => "setup_rising",
-        TimingType::SetupFalling => "setup_falling",
-        TimingType::HoldRising => "hold_rising",
-        TimingType::HoldFalling => "hold_falling",
-        TimingType::RecoveryRising => "recovery_rising",
-        TimingType::RecoveryFalling => "recovery_falling",
-        TimingType::RemovalRising => "removal_rising",
-        TimingType::RemovalFalling => "removal_falling",
-        TimingType::NonUnate => "non_unate",
-        TimingType::NonSeqSetupRising => "non_seq_setup_rising",
-        TimingType::NonSeqHoldRising => "non_seq_hold_rising",
-        TimingType::Clear => "clear",
-        TimingType::Preset => "preset",
-        TimingType::MinimumPeriod => "minimum_period",
-        TimingType::MinPulseWidth => "min_pulse_width",
-        TimingType::MaxClockTreePath => "max_clock_tree_path",
-        TimingType::MinClockTreePath => "min_clock_tree_path",
-        TimingType::NochangeHighHigh => "nochange_high_high",
-        TimingType::NochangeHighLow => "nochange_high_low",
-        TimingType::NochangeLowHigh => "nochange_low_high",
-        TimingType::NochangeLowLow => "nochange_low_low",
     }
 }
 

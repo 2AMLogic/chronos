@@ -2503,77 +2503,104 @@ impl TimingSense {
     }
 }
 
-/// What an arc is: the `timing_type` attribute.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TimingType {
+/// Declares [`TimingType`] from pairs of a variant and the name Liberty
+/// writes for it, so that reading and writing cannot disagree.
+macro_rules! timing_types {
+    ($($(#[$doc:meta])* $variant:ident => $name:literal,)*) => {
+        /// What an arc is: the `timing_type` attribute.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum TimingType {
+            $($(#[$doc])* $variant,)*
+        }
+
+        impl TimingType {
+            /// The type that a `timing_type` attribute names.
+            pub fn from_name(name: &str) -> Option<Self> {
+                Some(match name {
+                    $($name => Self::$variant,)*
+                    _ => return None,
+                })
+            }
+
+            /// The name of the type as Liberty writes it.
+            pub(crate) fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)*
+                }
+            }
+        }
+    };
+}
+
+timing_types! {
     /// `combinational`.
-    Combinational,
+    Combinational => "combinational",
     /// `combinational_rise`.
-    CombinationalRise,
+    CombinationalRise => "combinational_rise",
     /// `combinational_fall`.
-    CombinationalFall,
+    CombinationalFall => "combinational_fall",
     /// `three_state_stable`.
-    ThreeStateStable,
+    ThreeStateStable => "three_state_stable",
     /// `three_state_rise`.
-    ThreeStateRise,
+    ThreeStateRise => "three_state_rise",
     /// `three_state_fall`.
-    ThreeStateFall,
+    ThreeStateFall => "three_state_fall",
     /// `three_state_disable`.
-    ThreeStateDisable,
+    ThreeStateDisable => "three_state_disable",
     /// `three_state_disable_rise`.
-    ThreeStateDisableRise,
+    ThreeStateDisableRise => "three_state_disable_rise",
     /// `three_state_disable_fall`.
-    ThreeStateDisableFall,
+    ThreeStateDisableFall => "three_state_disable_fall",
     /// `three_state_enable`.
-    ThreeStateEnable,
+    ThreeStateEnable => "three_state_enable",
     /// `rising_edge`.
-    RisingEdge,
+    RisingEdge => "rising_edge",
     /// `falling_edge`.
-    FallingEdge,
+    FallingEdge => "falling_edge",
     /// `setup_rising`.
-    SetupRising,
+    SetupRising => "setup_rising",
     /// `setup_falling`.
-    SetupFalling,
+    SetupFalling => "setup_falling",
     /// `hold_rising`.
-    HoldRising,
+    HoldRising => "hold_rising",
     /// `hold_falling`.
-    HoldFalling,
+    HoldFalling => "hold_falling",
     /// `recovery_rising`.
-    RecoveryRising,
+    RecoveryRising => "recovery_rising",
     /// `recovery_falling`.
-    RecoveryFalling,
+    RecoveryFalling => "recovery_falling",
     /// `removal_rising`.
-    RemovalRising,
+    RemovalRising => "removal_rising",
     /// `removal_falling`.
-    RemovalFalling,
+    RemovalFalling => "removal_falling",
     /// `non_unate`.
-    NonUnate,
+    NonUnate => "non_unate",
     /// `non_seq_setup_rising`: a non-sequential setup check between two
     /// pins of one cell, such as the set and reset of a flip-flop.
-    NonSeqSetupRising,
+    NonSeqSetupRising => "non_seq_setup_rising",
     /// `non_seq_hold_rising`: a non-sequential hold check between two pins
     /// of one cell.
-    NonSeqHoldRising,
+    NonSeqHoldRising => "non_seq_hold_rising",
     /// `clear`.
-    Clear,
+    Clear => "clear",
     /// `preset`.
-    Preset,
+    Preset => "preset",
     /// `minimum_period`.
-    MinimumPeriod,
+    MinimumPeriod => "minimum_period",
     /// `min_pulse_width`.
-    MinPulseWidth,
+    MinPulseWidth => "min_pulse_width",
     /// `max_clock_tree_path`.
-    MaxClockTreePath,
+    MaxClockTreePath => "max_clock_tree_path",
     /// `min_clock_tree_path`.
-    MinClockTreePath,
+    MinClockTreePath => "min_clock_tree_path",
     /// `nochange_high_high`.
-    NochangeHighHigh,
+    NochangeHighHigh => "nochange_high_high",
     /// `nochange_high_low`.
-    NochangeHighLow,
+    NochangeHighLow => "nochange_high_low",
     /// `nochange_low_high`.
-    NochangeLowHigh,
+    NochangeLowHigh => "nochange_low_high",
     /// `nochange_low_low`.
-    NochangeLowLow,
+    NochangeLowLow => "nochange_low_low",
 }
 
 impl TimingType {
@@ -2583,46 +2610,6 @@ impl TimingType {
 
     pub(crate) fn is_three_state_control(self) -> bool {
         matches!(self, Self::ThreeStateEnable | Self::ThreeStateDisable)
-    }
-
-    /// The type that a `timing_type` attribute names.
-    pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "combinational" => Self::Combinational,
-            "combinational_rise" => Self::CombinationalRise,
-            "combinational_fall" => Self::CombinationalFall,
-            "three_state_stable" => Self::ThreeStateStable,
-            "three_state_rise" => Self::ThreeStateRise,
-            "three_state_fall" => Self::ThreeStateFall,
-            "three_state_disable" => Self::ThreeStateDisable,
-            "three_state_disable_rise" => Self::ThreeStateDisableRise,
-            "three_state_disable_fall" => Self::ThreeStateDisableFall,
-            "three_state_enable" => Self::ThreeStateEnable,
-            "rising_edge" => Self::RisingEdge,
-            "falling_edge" => Self::FallingEdge,
-            "setup_rising" => Self::SetupRising,
-            "setup_falling" => Self::SetupFalling,
-            "hold_rising" => Self::HoldRising,
-            "hold_falling" => Self::HoldFalling,
-            "recovery_rising" => Self::RecoveryRising,
-            "recovery_falling" => Self::RecoveryFalling,
-            "removal_rising" => Self::RemovalRising,
-            "removal_falling" => Self::RemovalFalling,
-            "non_unate" => Self::NonUnate,
-            "non_seq_setup_rising" => Self::NonSeqSetupRising,
-            "non_seq_hold_rising" => Self::NonSeqHoldRising,
-            "clear" => Self::Clear,
-            "preset" => Self::Preset,
-            "minimum_period" => Self::MinimumPeriod,
-            "min_pulse_width" => Self::MinPulseWidth,
-            "max_clock_tree_path" => Self::MaxClockTreePath,
-            "min_clock_tree_path" => Self::MinClockTreePath,
-            "nochange_high_high" => Self::NochangeHighHigh,
-            "nochange_high_low" => Self::NochangeHighLow,
-            "nochange_low_high" => Self::NochangeLowHigh,
-            "nochange_low_low" => Self::NochangeLowLow,
-            _ => return None,
-        })
     }
 }
 
