@@ -67,7 +67,9 @@ pub(super) fn resolve<'c>(
     let mut resolved = Cow::Borrowed(constraints);
     // One run settles each clock of a chain in turn.
     for _ in 0..generated {
-        let latencies = {
+        // The source latency of each generated clock, as it is and as the
+        // paths of this run make it.
+        let updates = {
             let mut analyzer = Analyzer::new(netlist, graph, &resolved, spef, options)?;
             analyzer.check_numbers()?;
             analyzer.starts = analyzer.find_starts()?;
@@ -78,33 +80,38 @@ pub(super) fn resolve<'c>(
                 .launches
                 .iter()
                 .zip(paths)
-                .filter(|(launch, _)| launch.clock.generated.is_some())
-                .map(|(launch, path)| (launch.name.to_owned(), path.latency))
+                .filter_map(|(launch, path)| {
+                    let stated = launch.clock.generated.as_ref()?.stated_latency.0;
+                    let current = launch.clock.latency.source;
+                    let mut next = current;
+                    for (analysis, stated, values) in [
+                        (Analysis::Min, stated.min, &mut next.min),
+                        (Analysis::Max, stated.max, &mut next.max),
+                    ] {
+                        let [rise, fall] = path.latency[analysis.index()];
+                        let stated = stated.unwrap_or_default();
+                        values.rise = stated.rise.or(rise).unwrap_or_default();
+                        values.fall = stated.fall.or(fall).unwrap_or_default();
+                    }
+                    Some((launch.name.to_owned(), current, next))
+                })
                 .collect::<Vec<_>>()
         };
-        let mut next = resolved.as_ref().clone();
-        for (name, found) in latencies {
-            let Some(clock) = next.clocks.get_mut(&name) else {
-                continue;
-            };
-            let Some(source) = &clock.generated else {
-                continue;
-            };
-            let stated = source.stated_latency.0;
-            for (analysis, stated, values) in [
-                (Analysis::Min, stated.min, &mut clock.latency.source.min),
-                (Analysis::Max, stated.max, &mut clock.latency.source.max),
-            ] {
-                let [rise, fall] = found[analysis.index()];
-                let stated = stated.unwrap_or_default();
-                values.rise = stated.rise.or(rise).unwrap_or_default();
-                values.fall = stated.fall.or(fall).unwrap_or_default();
-            }
-        }
-        if next == *resolved {
+        // Constraints holding a NaN do not equal themselves, and then never
+        // count as settled.
+        #[allow(clippy::eq_op)]
+        let settled =
+            updates.iter().all(|(_, current, next)| current == next) && *resolved == *resolved;
+        if settled {
             break;
         }
-        resolved = Cow::Owned(next);
+        // Copies the caller's constraints on the first update only.
+        let constraints = resolved.to_mut();
+        for (name, _, next) in updates {
+            if let Some(clock) = constraints.clocks.get_mut(&name) {
+                clock.latency.source = next;
+            }
+        }
     }
     Ok(resolved)
 }
