@@ -1869,6 +1869,9 @@ pub struct GeneratedSource {
     /// The source latency `set_clock_latency -source` states on the
     /// generated clock. Each value stated here replaces the computed one.
     pub stated_latency: crate::sdc::Latency,
+    /// The selected master transitions for the generated rise and fall.
+    /// Ratio-based clocks can use any master edge that reaches the target.
+    pub master_edges: Option<[Transition; 2]>,
 }
 
 impl Default for Clock {
@@ -1888,17 +1891,17 @@ impl Default for Clock {
 }
 
 impl Clock {
-    /// The timing phase of an edge, or `None` when it is absent. A
-    /// generated clock may declare an edge in the next cycle (inversion
-    /// appends the next rise as its fall). Timing uses its equivalent
-    /// phase in cycle zero.
+    /// The first edge used in timing. Move an edge outside the first
+    /// period one cycle toward it, retaining larger cycle offsets.
     fn edge(&self, edge: Transition) -> Option<f64> {
         let phase = match edge {
             Transition::Rise => self.waveform.first().copied(),
             Transition::Fall => self.waveform.get(1).copied(),
         }?;
-        Some(if self.generated.is_some() {
-            phase.rem_euclid(self.period)
+        Some(if phase >= self.period {
+            phase - self.period
+        } else if phase < 0.0 {
+            phase + self.period
         } else {
             phase
         })

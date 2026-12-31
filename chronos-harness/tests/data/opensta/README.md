@@ -641,3 +641,12 @@ between domains with a short common period. Pairing the 100 ps and 206 ps
 domains directly places checks several thousand ps from the first rise,
 where the oracle's single-precision times can round by more than the
 suite's 0.0001 ps tolerance.
+
+The `edges_propagated` report follows a rising-edge divider whose
+generated fall selects the master fall. `edges_late` checks absolute times
+when the first selected edge starts in the fourth master cycle.
+`duty_cycle_inverted` checks the inverted waveform and its divided child
+when the master rises at 110 ps. These captures omit trailing blank lines.
+A separate large-index regression checks the exact 100 ps period and
+native path times. At those timestamps the oracle's printed absolute
+times exceed the suite's comparison tolerance.

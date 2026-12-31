@@ -110,7 +110,7 @@
 //!   rise plus that fraction of the generated period. Zero keeps the
 //!   ordinary multiplied waveform.
 //! * `-invert` on a divided or multiplied clock takes the resulting edges
-//!   `{a b}` of period `P` to `{b a+P}`.
+//!   `{a b}` of period `P` to `{b a+P}` if `a < P`, or `{b-P a}` otherwise.
 //! * `-edges {i j k}` requires three strictly increasing positive integer
 //!   indices into the repeating master waveform `r, f, r+T, f+T, ...`,
 //!   numbered from 1. They select rise, fall and next rise. With this form,
@@ -125,7 +125,9 @@
 //! propagated, the source latency of the generated clock is the master's
 //! source latency plus the delay of the path through the named `-source`
 //! terminal to the generated clock's port or pin, taken early and late for
-//! each edge. Both ideal and propagated generated clocks pay it. As in
+//! each edge. With `-edges`, that path starts at the selected master
+//! transition even when both master transitions reach the target.
+//! Both ideal and propagated generated clocks pay the latency. As in
 //! OpenSTA 3.1.0, an ideal master gives none, not even its own source
 //! latency. `set_clock_latency -source` on the generated clock replaces it.
 //! The default transition of an ideal generated clock is zero, which

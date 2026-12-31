@@ -32,11 +32,14 @@ type R<T> = Result<T, Box<dyn Error>>;
 
 const TOLERANCE_PS: f64 = 1e-4;
 
-const CASES: [&str; 12] = [
+const CASES: [&str; 15] = [
     "duty_cycle",
+    "duty_cycle_inverted",
     "early_late",
     "edges",
     "edges_asymmetric",
+    "edges_late",
+    "edges_propagated",
     "edges_shifted",
     "ideal",
     "ideal_generated",
@@ -272,6 +275,30 @@ fn what_is_not_read_of_a_generated_clock_is_a_diagnostic() -> R<()> {
 }
 
 #[test]
+fn late_selected_edges_keep_the_exact_master_period() -> R<()> {
+    let verilog = fs::read_to_string(data("divider.v"))?;
+    let text = fs::read_to_string(data("edges.sdc"))?
+        .replace("{10 40}", "{0.2 50}")
+        .replace("{1 3 5}", "{163 164 165}");
+    let report = analyze_text(&verilog, &text)?;
+    let clock = report
+        .clocks
+        .iter()
+        .find(|clock| clock.name == "gen")
+        .unwrap();
+    // The selected rises are one cycle apart even though the rounded
+    // absolute timestamps differ by 100.00000000000091 ps.
+    assert_eq!(clock.period_ps, 100.0);
+    assert_eq!(clock.waveform_ps, [8100.2, 8150.0]);
+    assert_eq!(endpoints(&report).len(), 18);
+    assert_times(
+        path(&report, "ffm2/D", Analysis::Min)?,
+        [8041.9, 8003.52, 38.38],
+    );
+    Ok(())
+}
+
+#[test]
 fn generated_waveform_errors_are_reported_after_resolving_the_master() -> R<()> {
     let library = design::library()?;
     let verilog = fs::read_to_string(data("divider.v"))?;
@@ -286,6 +313,12 @@ fn generated_waveform_errors_are_reported_after_resolving_the_master() -> R<()> 
             "1e308",
             "1 2 3",
             "0 1.7e308 0",
+            "the derived edge times must be finite",
+        ),
+        (
+            "1e308",
+            "1 2 3",
+            "1e308 0 1e308",
             "the derived edge times must be finite",
         ),
     ] {
@@ -481,6 +514,52 @@ fn clock_reconvergence_uses_the_path_through_the_selected_master_terminal() -> R
                 "{pin} {analysis}"
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn selected_master_transition_survives_clock_reconvergence() -> R<()> {
+    let verilog = r"
+        module top (clk, d, s, q);
+          input clk, d, s;
+          output q;
+          wire c, a, b, m, g, data;
+          BUF common (.A(clk), .Z(c));
+          BUF direct (.A(c), .Z(a));
+          INV inverted (.A(c), .ZN(b));
+          MUX2 mux (.A(a), .B(b), .S(s), .Z(m));
+          BUF branch (.A(m), .Z(g));
+          DFF launch (.CK(a), .D(d), .Q(data));
+          DFF capture (.CK(g), .D(data), .Q(q));
+        endmodule
+    ";
+    let text = "create_clock -name clk -period 100 [get_ports clk]\n\
+                set_input_transition 20 [get_ports {clk d}]\n\
+                set_input_delay 20 -clock clk [get_ports d]\n\
+                create_generated_clock -name g -source [get_pins common/Z] \
+                    -edges {2 3 4} [get_pins branch/Z]\n\
+                set_propagated_clock [get_clocks {clk g}]\n\
+                set_clock_latency -source -early -rise 5 [get_clocks clk]\n\
+                set_clock_latency -source -late -rise 9 [get_clocks clk]\n\
+                set_clock_latency -source -early -fall 8 [get_clocks clk]\n\
+                set_clock_latency -source -late -fall 20 [get_clocks clk]\n\
+                set_output_delay 12 -clock clk [get_ports q]";
+    let report = analyze_text(verilog, text)?;
+    // OpenSTA 3.1.0 traces the generated rise back through the inverted
+    // branch to the master fall. Both paths share only the common prefix.
+    for (analysis, times, credit) in [
+        (Analysis::Min, [175.985, 162.556, 13.429], -4.0),
+        (Analysis::Max, [82.985, 142.7625, 59.7775], 4.0),
+    ] {
+        let found = path(&report, "capture/D", analysis)?;
+        assert_times(found, times);
+        let reconvergence = found
+            .adjustments
+            .iter()
+            .find(|term| term.label == "clock reconvergence pessimism")
+            .unwrap();
+        assert_eq!(reconvergence.delay_ps, credit);
     }
     Ok(())
 }

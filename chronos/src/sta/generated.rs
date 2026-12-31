@@ -16,8 +16,8 @@ use std::collections::BTreeSet;
 use super::exceptions::Tag;
 use super::{
     allow_missing_table, carries, clock_to_output, Analysis, AnalysisOptions, Analyzer, Arrival,
-    ArrivalTag, ClockPropagation, StaError, TimingConstraints, Trace, Transition, VertexId,
-    ANALYSES, EDGES_BY_INDEX,
+    ArrivalTag, ClockPropagation, GeneratedSource, StaError, TimingConstraints, Trace, Transition,
+    VertexId, ANALYSES, EDGES_BY_INDEX,
 };
 use crate::graph::TimingGraph;
 use crate::netlist::Netlist;
@@ -44,15 +44,22 @@ struct Reached {
     from: From,
 }
 
-/// The arrivals of the walk at one pin on one edge, the worst of each set of
-/// `-through` stages matched on the way.
-type Slot = Vec<(Tag, Reached)>;
+/// Paths reaching the same pin and pin transition can still differ in the
+/// exception stages matched and the master transition selected by `-edges`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct State {
+    tag: Tag,
+    selected_edge: Option<Transition>,
+}
+
+/// The worst arrival of each state at one pin on one edge.
+type Slot = Vec<(State, Reached)>;
 
 #[derive(Clone, Copy)]
 enum From {
     /// The master's waveform is here.
     Waveform,
-    Pin(VertexId, Transition, Tag),
+    Pin(VertexId, Transition, State),
 }
 
 /// `constraints` with the source latency of every generated clock filled in.
@@ -189,40 +196,38 @@ impl Analyzer<'_, '_> {
         }
         let mut reached = Vec::new();
         for analysis in ANALYSES {
-            reached.push(self.reach(launch, &source.master, through, analysis)?);
+            reached.push(self.reach(launch, source, through, analysis)?);
         }
         let target = self.launches[launch].port;
         let mut path = SourcePath::default();
         for analysis in ANALYSES {
             for edge in EDGES_BY_INDEX {
                 let at = &reached[analysis.index()];
-                let Some((tag, end)) = worst(analysis, &at[target.0][edge.index()]) else {
+                let selected = source.master_edges.map(|edges| edges[edge.index()]);
+                let Some(end) = worst(analysis, &at[target.0][edge.index()], selected) else {
                     continue;
                 };
                 path.latency[analysis.index()][edge.index()] = Some(end.latency);
                 // Walk back to the source of the master.
                 let mut pins = Vec::new();
                 let mut from = end.from;
-                // The pin, the edge and the state the walk back is at.
-                let mut here = (target, edge, tag);
+                let mut here = (target, edge);
                 loop {
                     match from {
-                        From::Pin(v, edge, tag) => {
+                        From::Pin(v, edge, state) => {
                             let [early, late] = ANALYSES.map(|analysis| {
-                                find(&reached[analysis.index()][v.0][edge.index()], tag)
+                                find(&reached[analysis.index()][v.0][edge.index()], state)
                                     .map(|at| (analysis, at.latency))
                             });
                             pins.push((v, spread(early, late)));
-                            here = (v, edge, tag);
-                            match find(&at[v.0][edge.index()], tag) {
+                            here = (v, edge);
+                            match find(&at[v.0][edge.index()], state) {
                                 Some(previous) => from = previous.from,
                                 None => break,
                             }
                         }
                         From::Waveform => {
-                            let waveform = end.waveform;
-                            let here = (here.0, here.1);
-                            self.waveform_path(analysis, here, waveform, paths, &mut pins);
+                            self.waveform_path(analysis, here, end.waveform, paths, &mut pins);
                             break;
                         }
                     }
@@ -302,7 +307,7 @@ impl Analyzer<'_, '_> {
     fn reach(
         &self,
         launch: usize,
-        master: &str,
+        generated: &GeneratedSource,
         through: VertexId,
         analysis: Analysis,
     ) -> Result<Vec<[Slot; 2]>, StaError> {
@@ -322,13 +327,17 @@ impl Analyzer<'_, '_> {
                 let Some(start) = at.clock.edge(source_edge) else {
                     continue;
                 };
-                if at.name == master {
+                if at.name == generated.master {
+                    let state = State {
+                        tag,
+                        selected_edge: generated.master_edges.map(|_| source_edge),
+                    };
                     let next = Reached {
                         latency: arrival.time - start,
                         waveform: (clock, source_edge),
                         from: From::Waveform,
                     };
-                    keep(analysis, &mut reached[through.0][edge.index()], tag, next);
+                    keep(analysis, &mut reached[through.0][edge.index()], state, next);
                 }
             }
         }
@@ -352,8 +361,8 @@ impl Analyzer<'_, '_> {
                         let Some(slew) = physical[edge.from.0][from.index()] else {
                             continue;
                         };
-                        for &(tag, source) in &reached[edge.from.0][from.index()] {
-                            let next_tag = self.exceptions.advance(tag, v.0, to);
+                        for &(state, source) in &reached[edge.from.0][from.index()] {
+                            let next_tag = self.exceptions.advance(state.tag, v.0, to);
                             if self.exceptions.cuts_clock(next_tag) {
                                 continue;
                             }
@@ -371,9 +380,17 @@ impl Analyzer<'_, '_> {
                             let next = Reached {
                                 latency: source.latency + delay,
                                 waveform: source.waveform,
-                                from: From::Pin(edge.from, from, tag),
+                                from: From::Pin(edge.from, from, state),
                             };
-                            keep(analysis, &mut slot, next_tag, next);
+                            keep(
+                                analysis,
+                                &mut slot,
+                                State {
+                                    tag: next_tag,
+                                    ..state
+                                },
+                                next,
+                            );
                         }
                     }
                 }
@@ -387,29 +404,32 @@ impl Analyzer<'_, '_> {
     }
 }
 
-fn find(slot: &[(Tag, Reached)], tag: Tag) -> Option<Reached> {
-    slot.iter().find(|at| at.0 == tag).map(|at| at.1)
+fn find(slot: &Slot, state: State) -> Option<Reached> {
+    slot.iter().find(|at| at.0 == state).map(|at| at.1)
 }
 
-fn worst(analysis: Analysis, slot: &[(Tag, Reached)]) -> Option<(Tag, Reached)> {
-    slot.iter().copied().reduce(|kept, next| {
-        if analysis.is_worse(kept.1.latency, next.1.latency) {
-            kept
-        } else {
-            next
-        }
-    })
+fn worst(analysis: Analysis, slot: &Slot, selected: Option<Transition>) -> Option<Reached> {
+    slot.iter()
+        .filter(|(state, _)| state.selected_edge == selected)
+        .map(|(_, reached)| *reached)
+        .reduce(|kept, next| {
+            if analysis.is_worse(kept.latency, next.latency) {
+                kept
+            } else {
+                next
+            }
+        })
 }
 
 /// Merges `next` into the arrival of its state in `slot`.
-fn keep(analysis: Analysis, slot: &mut Slot, tag: Tag, next: Reached) {
-    match slot.iter_mut().find(|at| at.0 == tag) {
+fn keep(analysis: Analysis, slot: &mut Slot, state: State, next: Reached) {
+    match slot.iter_mut().find(|at| at.0 == state) {
         Some(at) => {
             if !analysis.is_worse(at.1.latency, next.latency) {
                 at.1 = next;
             }
         }
-        None => slot.push((tag, next)),
+        None => slot.push((state, next)),
     }
 }
 

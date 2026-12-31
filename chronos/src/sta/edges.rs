@@ -143,10 +143,8 @@ pub(super) fn common_period(launch: f64, capture: f64) -> Option<CommonPeriod> {
 }
 
 /// The edges a check under `analysis` pairs, in cycles of their clocks
-/// counted from the first period of each waveform: the launch edge a data
-/// path counts from and the capture edge it is timed against. The numbers
-/// are whole; where a waveform starts before zero they may be negative, as
-/// the edge that far before the first one.
+/// counted from the first timed edge of each waveform: the launch edge a
+/// data path counts from and the capture edge it is timed against.
 ///
 /// # Errors
 ///
@@ -190,8 +188,19 @@ pub(super) fn paired_edges(
             }
         }
     }
-    best.map(|(_, i, j)| (i, j))
-        .ok_or(PairError::NoCommonPeriod)
+    let (_, i, j) = best.ok_or(PairError::NoCommonPeriod)?;
+    // Translate the pair by whole common periods if it reaches back
+    // before the start of a late waveform.
+    let (n, m) = (common.launch as f64, common.capture as f64);
+    let delay = |edge: ClockEdge, cycle: f64, span: f64| {
+        if edge.phase >= edge.period {
+            (-cycle / span).ceil().max(0.0)
+        } else {
+            0.0
+        }
+    };
+    let cycles = delay(launch, i, n).max(delay(capture, j, m));
+    Ok((i + cycles * n, j + cycles * m))
 }
 
 #[cfg(test)]

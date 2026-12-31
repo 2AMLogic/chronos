@@ -7,7 +7,7 @@ use crate::graph::{build_unlevelized, EdgeKind, GraphOptions, Role, TimingGraph,
 use crate::netlist::{Netlist, Terminal};
 use crate::sdc::{self, ClockRatio, Constraints, GeneratedClock};
 
-use super::super::{Clock, ClockLatency, ClockPropagation, GeneratedSource};
+use super::super::{Clock, ClockLatency, ClockPropagation, GeneratedSource, Transition};
 use super::{latency, uncertainty, SdcConversionError};
 
 /// Adds to `clocks`, which holds the clocks of `create_clock`, the
@@ -229,6 +229,7 @@ fn derive(
         };
         (rise, fall, period)
     };
+    let mut selected = None;
     let (rise, fall, period) = match derived.ratio {
         ClockRatio::Divide(n) => {
             let factor = f64::from(n);
@@ -255,19 +256,32 @@ fn derive(
             if !(0 < a && a < b && b < c) {
                 return Err(invalid("-edges must be positive and strictly increasing"));
             }
-            let edge_time = |index: u32, shift: f64| {
-                let first = if index % 2 == 1 { rise } else { fall };
-                first + f64::from((index - 1) / 2) * period + shift
+            let [first, middle, last] = indices.map(|index| index - 1);
+            let transition = |edge| {
+                if edge % 2 == 0 {
+                    Transition::Rise
+                } else {
+                    Transition::Fall
+                }
             };
-            let start = edge_time(a, shifts[0]);
-            (
-                start,
-                edge_time(b, shifts[1]),
-                edge_time(c, shifts[2]) - start,
-            )
+            let phase = |edge| match transition(edge) {
+                Transition::Rise => rise,
+                Transition::Fall => fall,
+            };
+            let at = |edge, shift| phase(edge) + f64::from(edge / 2) * period + shift;
+            // Compute the interval before rounding the absolute timestamps.
+            let interval = f64::from(last / 2 - first / 2) * period
+                + (phase(last) - phase(first))
+                + (shifts[2] - shifts[0]);
+            selected = Some(([transition(first), transition(middle)], at(last, shifts[2])));
+            (at(first, shifts[0]), at(middle, shifts[1]), interval)
         }
     };
-    let waveform = if derived.invert {
+    let waveform = if derived.invert && rise >= period {
+        // Inversion takes the preceding fall when the original rise
+        // starts in a later period.
+        vec![fall - period, rise]
+    } else if derived.invert {
         vec![fall, rise + period]
     } else {
         vec![rise, fall]
@@ -275,7 +289,9 @@ fn derive(
     if !period.is_finite() || period <= 0.0 {
         return Err(invalid("the derived period must be finite and positive"));
     }
-    if waveform.iter().any(|edge| !edge.is_finite()) {
+    if waveform.iter().any(|edge| !edge.is_finite())
+        || selected.is_some_and(|(_, next)| !next.is_finite())
+    {
         return Err(invalid("the derived edge times must be finite"));
     }
     Ok(Clock {
@@ -298,6 +314,7 @@ fn derive(
             master: master.to_owned(),
             source: netlist.report_name(derived.source),
             stated_latency: clock.latency.source,
+            master_edges: selected.map(|(edges, _)| edges),
         }),
     })
 }
