@@ -69,11 +69,17 @@ pub(super) struct ClockEdge {
     pub(super) phase: f64,
     /// The period of the clock in ps.
     pub(super) period: f64,
+    /// Earliest time in a late explicit waveform's hold reporting window.
+    pub(super) hold_start: Option<f64>,
 }
 
 impl ClockEdge {
     pub(super) fn new(phase: f64, period: f64) -> Self {
-        Self { phase, period }
+        Self {
+            phase,
+            period,
+            hold_start: None,
+        }
     }
 
     /// The time in ps of the edge `cycles` periods after the first one.
@@ -157,7 +163,13 @@ pub(super) fn paired_edges(
     analysis: Analysis,
 ) -> Result<(f64, f64), PairError> {
     let common = common_period(launch.period, capture.period).ok_or(PairError::NoCommonPeriod)?;
-    let scale = launch.phase.abs() + capture.phase.abs() + common.launch as f64 * launch.period;
+    let hold_start = match analysis {
+        Analysis::Min => launch.hold_start,
+        Analysis::Max => None,
+    };
+    let scale = launch.phase.abs().max(hold_start.unwrap_or_default())
+        + capture.phase.abs()
+        + common.launch as f64 * launch.period;
     let close = ROUNDING * scale;
     if !close.is_finite() || close >= RESOLUTION * launch.period.min(capture.period) {
         return Err(PairError::Unresolved);
@@ -199,7 +211,13 @@ pub(super) fn paired_edges(
             0.0
         }
     };
-    let cycles = delay(launch, i, n).max(delay(capture, j, m));
+    let mut cycles = delay(launch, i, n).max(delay(capture, j, m));
+    // A hold pair reports the capture and the launch that can disturb it.
+    // Keep both in the reporting window of a late selected waveform.
+    // Shifting by a whole common period preserves their separation.
+    if let Some(start) = hold_start {
+        cycles = cycles.max(((start - capture.at(j) - close) / (m * capture.period)).ceil());
+    }
     Ok((i + cycles * n, j + cycles * m))
 }
 

@@ -645,6 +645,11 @@ suite's 0.0001 ps tolerance.
 The `edges_propagated` report follows a rising-edge divider whose
 generated fall selects the master fall. `edges_late` checks absolute times
 when the first selected edge starts in the fourth master cycle.
+In `edges_late_shifted`, the 215 ps generated rise holds against the
+210 ps master rise at `ffm2/D`. The equivalent selection `-edges {1 2 3}
+-edge_shift {205 205 205}` produces the same waveform and slack. OpenSTA
+3.1.0 prints that hold pair one period earlier for the equivalent input.
+Chronos reports the same pair for both spellings.
 `edges_next_cycle` checks the hold path from a generated fall at 113 ps
 when the selected rise is at 45 ps and the generated period is 100 ps.
 `duty_cycle_inverted` checks the inverted waveform and its divided child

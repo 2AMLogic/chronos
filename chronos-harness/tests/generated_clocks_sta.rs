@@ -32,13 +32,14 @@ type R<T> = Result<T, Box<dyn Error>>;
 
 const TOLERANCE_PS: f64 = 1e-4;
 
-const CASES: [&str; 16] = [
+const CASES: [&str; 17] = [
     "duty_cycle",
     "duty_cycle_inverted",
     "early_late",
     "edges",
     "edges_asymmetric",
     "edges_late",
+    "edges_late_shifted",
     "edges_next_cycle",
     "edges_propagated",
     "edges_shifted",
@@ -276,6 +277,22 @@ fn what_is_not_read_of_a_generated_clock_is_a_diagnostic() -> R<()> {
 }
 
 #[test]
+fn equivalent_shifted_edges_report_the_same_hold_cycle() -> R<()> {
+    let text = fs::read_to_string(data("edges_late_shifted.sdc"))?;
+    let equivalent = text.replace(
+        "-edges {5 6 7} -edge_shift {5 5 5}",
+        "-edges {1 2 3} -edge_shift {205 205 205}",
+    );
+    let report = analyze_text(&fs::read_to_string(data("divider.v"))?, &equivalent)?;
+    assert_times(
+        path(&report, "ffm2/D", Analysis::Min)?,
+        [256.70, 213.32, 43.38],
+    );
+    assert_eq!(report.paths, analyze("edges_late_shifted")?.paths);
+    Ok(())
+}
+
+#[test]
 fn late_selected_edges_keep_the_exact_master_period() -> R<()> {
     let verilog = fs::read_to_string(data("divider.v"))?;
     let text = fs::read_to_string(data("edges.sdc"))?
@@ -296,6 +313,30 @@ fn late_selected_edges_keep_the_exact_master_period() -> R<()> {
         path(&report, "ffm2/D", Analysis::Min)?,
         [8041.9, 8003.52, 38.38],
     );
+    Ok(())
+}
+
+#[test]
+fn decimal_shifts_can_cancel_a_cycle_or_leave_a_short_period() -> R<()> {
+    let verilog = fs::read_to_string(data("divider.v"))?;
+    let text = fs::read_to_string(data("edges.sdc"))?.replace(
+        "-edges {1 3 5}",
+        "-edges {1 2 3} -edge_shift {128.2 98.7 29.2}",
+    );
+    let report = analyze_text(&verilog, &text)?;
+    let clock = report
+        .clocks
+        .iter()
+        .find(|clock| clock.name == "gen")
+        .unwrap();
+    assert_eq!(clock.period_ps, 1.0);
+    assert_eq!(clock.waveform_ps, [138.2, 138.7]);
+    assert_eq!(endpoints(&report).len(), 18);
+
+    let zero = text.replace("128.2 98.7 29.2", "128.2 98.2 28.2");
+    let error = analyze_text(&verilog, &zero).unwrap_err();
+    assert!(matches!(error.downcast_ref::<SdcConversionError>(),
+        Some(SdcConversionError::InvalidGeneratedWaveform { clock, .. }) if clock == "gen"));
     Ok(())
 }
 
@@ -597,22 +638,43 @@ fn selected_master_transition_survives_clock_reconvergence() -> R<()> {
         assert_eq!(reconvergence.delay_ps, credit);
     }
 
-    let duty_adjusted = analyze_text(
-        verilog,
-        &text.replace("-edges {2 3 4}", "-multiply_by 2 -duty_cycle 20 -invert"),
-    )?;
-    // The early and late insertion paths come from opposite master
-    // transitions, so their latency spread earns no credit.
-    for (analysis, times) in [
-        (Analysis::Min, [175.985, 176.556, -0.571]),
-        (Analysis::Max, [82.985, 88.8875, 5.9025]),
+    let duty_sdc = text.replace("-edges {2 3 4}", "-multiply_by 2 -duty_cycle 20 -invert");
+    let generated_launch = "\ncreate_generated_clock -name k -source [get_ports clk] \
+                               -edges {1 2 3} [get_pins launch/CK]\n\
+                             set_propagated_clock [get_clocks k]";
+    // Against the primary launch clock the capture's two insertion bounds
+    // select different master transitions. With a generated launch clock
+    // both insertion paths reach a common pin with at least 4 ps of spread.
+    for (extra, hold, setup, credit) in [
+        (
+            "",
+            [175.985, 176.556, -0.571],
+            [82.985, 88.8875, 5.9025],
+            0.0,
+        ),
+        (
+            generated_launch,
+            [175.985, 172.556, 3.429],
+            [82.985, 92.8875, 9.9025],
+            4.0,
+        ),
     ] {
-        let found = path(&duty_adjusted, "capture/D", analysis)?;
-        assert_times(found, times);
-        assert!(found
-            .adjustments
-            .iter()
-            .all(|term| term.label != "clock reconvergence pessimism"));
+        let report = analyze_text(verilog, &format!("{duty_sdc}{extra}"))?;
+        for (analysis, times, signed) in [
+            (Analysis::Min, hold, -credit),
+            (Analysis::Max, setup, credit),
+        ] {
+            let found = path(&report, "capture/D", analysis)?;
+            assert_times(found, times);
+            let term = found
+                .adjustments
+                .iter()
+                .find(|term| term.label == "clock reconvergence pessimism");
+            assert_eq!(
+                term.map(|term| term.delay_ps),
+                (credit > 0.0).then_some(signed)
+            );
+        }
     }
     Ok(())
 }

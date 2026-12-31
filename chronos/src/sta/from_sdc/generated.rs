@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::graph::{build_unlevelized, EdgeKind, GraphOptions, Role, TimingGraph, VertexId};
+use crate::liberty::units::decimal_time_sum;
 use crate::netlist::{Netlist, Terminal};
 use crate::sdc::{self, ClockRatio, Constraints, GeneratedClock};
 
@@ -226,7 +227,7 @@ fn derive(
     let period = from.period;
     let rise = from.waveform.first().copied().unwrap_or_default();
     let fall = from.waveform.get(1).copied().unwrap_or(rise + period / 2.0);
-    let fall_offset = fall_offset.unwrap_or(fall - rise);
+    let fall_offset = fall_offset.unwrap_or_else(|| decimal_time_sum(&[(fall, 1), (-rise, 1)]));
     let invalid = |reason| SdcConversionError::InvalidGeneratedWaveform {
         clock: clock.name.clone(),
         reason,
@@ -288,14 +289,20 @@ fn derive(
                 Transition::Rise => rise,
                 Transition::Fall => fall,
             };
-            let at = |edge, shift| phase(edge) + f64::from(edge / 2) * period + shift;
+            let at =
+                |edge, shift| decimal_time_sum(&[(phase(edge), 1), (period, edge / 2), (shift, 1)]);
             let interval = |edge, shift| {
                 let phase_delta = match (transition(first), transition(edge)) {
                     (Transition::Rise, Transition::Fall) => fall_offset,
                     (Transition::Fall, Transition::Rise) => -fall_offset,
                     _ => 0.0,
                 };
-                f64::from(edge / 2 - first / 2) * period + phase_delta + (shift - shifts[0])
+                decimal_time_sum(&[
+                    (period, edge / 2 - first / 2),
+                    (phase_delta, 1),
+                    (shift, 1),
+                    (-shifts[0], 1),
+                ])
             };
             selected = Some(([transition(first), transition(middle)], at(last, shifts[2])));
             (
