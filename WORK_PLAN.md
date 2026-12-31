@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-31T12:16:52Z (snapshot; compare against live labels)_
+_Generated: 2026-12-31T12:48:00Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -64,6 +64,7 @@ _None._
 
 ## Proposed (Architect / Hermit)
 
+- **#269**: Remove the chronos_report and chronos_sdf examples that chronos report and chronos sdf replace *(hermit)* *(held)*
 - **#326**: Share the power-table energy reader across three chronos-char ngspice tests *(hermit)*
 - **#327**: Consolidate duplicate Liberty fixture loading in chronos parser and model suites *(hermit)*
 - **#328**: Share the 1e-9 near assertions across eight chronos-harness STA tests *(hermit)*
@@ -85,6 +86,6 @@ _None._
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
 | Curated | 0 |
-| Architect / Hermit proposals | 3 |
+| Architect / Hermit proposals | 4 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
