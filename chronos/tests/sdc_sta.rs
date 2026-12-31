@@ -3168,3 +3168,38 @@ fn an_input_delay_against_the_ports_own_clock_leaves_other_references() {
         assert_eq!((launch.edge, launch.input_delay), (17.0, 220.0));
     }
 }
+
+#[test]
+fn a_primary_clock_waveform_outside_the_first_period_keeps_its_phase() {
+    let verilog = include_str!("../../fixtures/reg_to_reg/reg_to_reg.v");
+    let sdc = include_str!("../../fixtures/reg_to_reg/reg_to_reg.sdc");
+    // (setup arrival, setup required, hold arrival, hold required) at ff2/D.
+    for (waveform, expected) in [
+        ("{-10 40}", [92.790, 104.422, 88.465, 19.851]),
+        ("{110 140}", [212.790, 224.423, 208.465, 139.851]),
+    ] {
+        assert!(sdc.contains("{0 50}"));
+        let result = time_design(verilog, &sdc.replace("{0 50}", waveform));
+        let setup = path_to(&result, "ff2/D", Analysis::Max);
+        let hold = path_to(&result, "ff2/D", Analysis::Min);
+        let got = [setup.arrival, setup.required, hold.arrival, hold.required];
+        for (got, expected) in got.into_iter().zip(expected) {
+            assert!(
+                (got - expected).abs() < 0.001,
+                "{waveform}: expected {expected}, got {got}"
+            );
+        }
+    }
+}
+
+fn path_to<'a>(
+    result: &'a TimingResult,
+    endpoint: &str,
+    analysis: Analysis,
+) -> &'a chronos::sta::Path {
+    result
+        .paths
+        .iter()
+        .find(|path| path.endpoint == endpoint && path.analysis == analysis)
+        .unwrap_or_else(|| panic!("missing {analysis} path to {endpoint}"))
+}

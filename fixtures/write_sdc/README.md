@@ -23,3 +23,17 @@ with the cell and pin names of the synthetic library. No SPEF is read for the
 export; `rc_pipeline` is timed with its SPEF file on both sides of the
 comparison. The SKY130 comparison needs the fetched Liberty file and is
 skipped without it.
+
+`divider_edges_shifted.sdc` was exported by the standalone OpenSTA 3.1.0
+executable used for the [generated-clock reports](../../chronos-harness/tests/data/opensta/README.md).
+To reproduce it, run the following Tcl from the repository root with that
+executable.
+
+```tcl
+read_liberty fixtures/chronos_test_stdcells.lib
+set d chronos-harness/tests/data/opensta/generated_clocks
+read_verilog $d/divider.v
+link_design divider
+read_sdc $d/edges_shifted.sdc
+write_sdc -no_timestamp -digits 10 fixtures/write_sdc/divider_edges_shifted.sdc
+```

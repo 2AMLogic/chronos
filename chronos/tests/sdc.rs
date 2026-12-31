@@ -1158,6 +1158,117 @@ fn invalid_waveform(text: &str) -> SdcErrorKind {
     }
 }
 
+#[test]
+fn generated_clock_option_errors_identify_the_flag_and_span() -> R<()> {
+    let library = stdcells()?;
+    let netlist = linked(CHAIN, &library)?;
+    for (options, flag, offending, occurrence) in [
+        (
+            "-divide_by 2 -multiply_by 3",
+            "-divide_by",
+            "-multiply_by",
+            0,
+        ),
+        ("-multiply_by 2 -edges {1 2 5}", "-multiply_by", "-edges", 0),
+        ("-edges {1 2 5} -divide_by 2", "-edges", "-divide_by", 0),
+        ("-invert -edges {1 2 5}", "-edges", "-invert", 0),
+        (
+            "-divide_by 2 -edge_shift {0 0 0}",
+            "-edges",
+            "-edge_shift",
+            0,
+        ),
+        (
+            "-edge_shift {0 0 0} -multiply_by 2",
+            "-edges",
+            "-edge_shift",
+            0,
+        ),
+        ("-edge_shift {0 0 0}", "-edges", "-edge_shift", 0),
+        (
+            "-divide_by 2 -duty_cycle 25",
+            "-multiply_by",
+            "-duty_cycle",
+            0,
+        ),
+        (
+            "-duty_cycle 25 -edges {1 2 5}",
+            "-multiply_by",
+            "-duty_cycle",
+            0,
+        ),
+        ("-duty_cycle 25", "-multiply_by", "-duty_cycle", 0),
+        ("-edges {1 2}", "-edges", "{1 2}", 0),
+        ("-edges {1 2 3 4}", "-edges", "{1 2 3 4}", 0),
+        ("-edges {0 2 5}", "-edges", "0", 0),
+        ("-edges {-1 2 5}", "-edges", "-1", 0),
+        ("-edges {1 2.5 5}", "-edges", "2.5", 0),
+        ("-edges {1 5 3}", "-edges", "3", 0),
+        ("-edges {1 3 3}", "-edges", "3", 1),
+        ("-edges {1 2 5} -edge_shift {}", "-edge_shift", "{}", 0),
+        (
+            "-edges {1 2 5} -edge_shift {1 2 3 4}",
+            "-edge_shift",
+            "{1 2 3 4}",
+            0,
+        ),
+        (
+            "-edges {1 2 5} -edge_shift {0 bad 4}",
+            "-edge_shift",
+            "bad",
+            0,
+        ),
+        (
+            "-edges {1 2 5} -edge_shift {0 1k 4}",
+            "-edge_shift",
+            "1k",
+            0,
+        ),
+        (
+            "-edges {1 2 5} -edge_shift {0 0 1e999}",
+            "-edge_shift",
+            "1e999",
+            0,
+        ),
+        ("-multiply_by 2 -duty_cycle x", "-duty_cycle", "x", 0),
+        ("-multiply_by 2 -duty_cycle NaN", "-duty_cycle", "NaN", 0),
+        ("-multiply_by 2 -duty_cycle -1", "-duty_cycle", "-1", 0),
+        (
+            "-multiply_by 2 -duty_cycle 100.01",
+            "-duty_cycle",
+            "100.01",
+            0,
+        ),
+    ] {
+        let src = format!("create_generated_clock -source [get_ports a] {options} [get_ports b]");
+        let error = refused(&src, &netlist, &library)?;
+        assert!(
+            matches!(error.kind, SdcErrorKind::Unexpected { .. }),
+            "{src}: {error}"
+        );
+        assert!(error.to_string().contains(flag), "{src}: {error}");
+        assert_eq!(error.span, span_of(&src, offending, occurrence)?, "{src}");
+    }
+    Ok(())
+}
+
+#[test]
+fn shifted_edges_are_resolved_in_the_liberty_time_unit() -> R<()> {
+    let lib = include_str!("../../fixtures/chronos_test_stdcells.lib").replace("1ps", "1ns");
+    let library = library(&lib)?;
+    assert_eq!(library.units.time.factor(), 1000.0);
+    let netlist = linked(CHAIN, &library)?;
+    let src = "create_clock -name clk -period 0.1 -waveform {0.01 0.04} [get_ports a]\n\
+               set_input_transition 0 [get_ports a]\n\
+               create_generated_clock -name g -source [get_ports a] -edge_shift {-0.002 0.005 0.004} \
+                   -edges {1 2 5} [get_ports b]";
+    let sdc = parse_sdc(src, &netlist, &library)?;
+    let timing = chronos::sta::TimingConstraints::try_from(&sdc)?;
+    assert_eq!(timing.clocks["g"].period, 206.0);
+    assert_eq!(timing.clocks["g"].waveform, [8.0, 45.0]);
+    Ok(())
+}
+
 fn not_a_number(text: &str) -> SdcErrorKind {
     SdcErrorKind::NotANumber {
         text: text.to_owned(),

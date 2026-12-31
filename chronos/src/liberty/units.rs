@@ -296,6 +296,54 @@ fn decimal(text: &str) -> Option<Decimal> {
         .map(|(number, _)| number)
 }
 
+/// Sum decimal times multiplied by integer cycle counts, rounding to ps
+/// once at the end. Reuse each finite input's shortest round-trip digits:
+/// decimal shifts that cancel a period must still cancel after conversion
+/// to the public `f64` clock model. A common exponent also lets a large
+/// cycle count cancel without losing the low digits of a smaller term.
+pub(crate) fn decimal_time_sum(terms: &[(f64, u32)]) -> f64 {
+    use std::collections::BTreeMap;
+
+    let mut columns = BTreeMap::<i32, i128>::new();
+    for &(value, cycles) in terms {
+        if cycles == 0 || value == 0.0 {
+            continue;
+        }
+        let Some(number) = decimal(&format!("{value:e}")) else {
+            return f64::NAN;
+        };
+        let term = i128::from(number.significand) * i128::from(cycles);
+        *columns.entry(number.exponent).or_default() += if number.negative { -term } else { term };
+    }
+    let Some((&low, _)) = columns.first_key_value() else {
+        return 0.0;
+    };
+    let high = *columns.last_key_value().unwrap().0;
+    // Carry from the least significant decimal place. A negative final
+    // carry means the whole sum is negative: write its magnitude instead.
+    let mut digits = Vec::new();
+    let mut magnitude = |sign: i128| {
+        digits.clear();
+        let mut carry: i128 = 0;
+        for place in low..=high {
+            carry += sign * columns.get(&place).copied().unwrap_or_default();
+            digits.push(char::from(b'0' + carry.rem_euclid(10) as u8));
+            carry = carry.div_euclid(10);
+        }
+        carry
+    };
+    let carry = magnitude(1);
+    let (sign, leading) = if carry < 0 {
+        ("-", magnitude(-1))
+    } else {
+        ("", carry)
+    };
+    let tail: String = digits.into_iter().rev().collect();
+    format!("{sign}{leading}{tail}e{low}")
+        .parse()
+        .expect("decimal time")
+}
+
 /// The [`Decimal`] that starts `text`, and how many bytes it takes. `None`
 /// when the text does not start with a number, or when the number has more
 /// than 19 digits or an exponent that does not fit an `i32`.
@@ -647,6 +695,21 @@ mod tests {
         ] {
             assert_eq!(pf.apply(text), Some(value), "{text:?}");
         }
+    }
+
+    #[test]
+    fn decimal_time_intervals_round_only_after_cancellation() {
+        assert_eq!(decimal_time_sum(&[(100.0, 1), (28.2, 1), (-128.2, 1)]), 0.0);
+        assert_eq!(
+            decimal_time_sum(&[(100.0, 1), (28.19, 1), (-128.2, 1)]),
+            -0.01
+        );
+        // A large cycle count and shift can cancel even when their product
+        // overflows a double. The remaining offset can be arbitrarily small.
+        assert_eq!(
+            decimal_time_sum(&[(1e300, 1_000_000_000), (-1e308, 10), (1e-300, 1)]),
+            1e-300
+        );
     }
 
     #[test]

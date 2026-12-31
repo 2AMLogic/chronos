@@ -7,8 +7,8 @@
 //!
 //! * `create_clock -name <name> -period <value> [-waveform {<rise> <fall>}]`,
 //!   on ports or on no port for a virtual clock, and `set_propagated_clock`;
-//! * `create_generated_clock -source <port or pin>` with `-divide_by` or
-//!   `-multiply_by`, and optionally `-name`, `-master_clock` and `-invert`,
+//! * `create_generated_clock -source <port or pin>` with exactly one of
+//!   `-divide_by`, `-multiply_by` and `-edges`, and optionally `-name` and `-master_clock`,
 //!   on one port or pin (see [Generated clocks](#generated-clocks));
 //! * `set_clock_latency`, with `-min` or `-max`, `-rise` or `-fall`,
 //!   and optionally `-source` with `-early` or `-late`, and
@@ -93,9 +93,8 @@
 //! clock still takes its period and waveform from that master.
 //! No master, several without `-master_clock`, and generated clocks that are
 //! each other's master are errors of the conversion to
-//! [`chronos::sta`](crate::sta), which finds the master in the netlist. The
-//! other options of the command (`-edges`, `-edge_shift`, `-duty_cycle`,
-//! `-add` and `-combinational`) are not read: each is an unknown flag.
+//! [`chronos::sta`](crate::sta), which finds the master in the netlist.
+//! The reader reports `-add` and `-combinational` as unknown flags.
 //! Other commands name a generated clock with `[get_clocks ...]`; its port
 //! does not stand for it as a port of `create_clock` does.
 //!
@@ -106,8 +105,19 @@
 //!   `r + N T / 2`, period `N T`;
 //! * `-divide_by N`, any other `N`: rise `N r`, fall `N f`, period `N T`;
 //! * `-multiply_by N`: rise `r / N`, fall `f / N`, period `T / N`;
-//! * `-invert`: the waveform above, `{a b}` of period `P`, becomes
-//!   `{b a+P}`.
+//! * With `-multiply_by`, `-duty_cycle` takes a finite percentage from 0
+//!   to 100 inclusive. A positive percentage sets the fall to the generated
+//!   rise plus that fraction of the generated period. Zero keeps the
+//!   ordinary multiplied waveform.
+//! * `-invert` on a divided or multiplied clock takes the resulting edges
+//!   `{a b}` of period `P` to `{b a+P}` if `a < P`, or `{b-P a}` otherwise.
+//! * `-edges {i j k}` requires three strictly increasing positive integer
+//!   indices into the repeating master waveform `r, f, r+T, f+T, ...`,
+//!   numbered from 1. They select rise, fall and next rise. With this form,
+//!   `-edge_shift {s1 s2 s3}` adds a finite signed time in the Liberty time
+//!   unit to each selected edge. The period is the shifted next rise minus
+//!   the shifted first rise. Conversion requires finite edges and a finite
+//!   positive period. The reader rejects `-invert` with `-edges`.
 //!
 //! The generated clock starts at its port or pin, where incoming waveforms
 //! and data paths stop. An input delay relative to another clock can still
@@ -115,7 +125,9 @@
 //! propagated, the source latency of the generated clock is the master's
 //! source latency plus the delay of the path through the named `-source`
 //! terminal to the generated clock's port or pin, taken early and late for
-//! each edge. Both ideal and propagated generated clocks pay it. As in
+//! each edge. With `-edges`, that path starts at the selected master
+//! transition even when both master transitions reach the target.
+//! Both ideal and propagated generated clocks pay the latency. As in
 //! OpenSTA 3.1.0, an ideal master gives none, not even its own source
 //! latency. `set_clock_latency -source` on the generated clock replaces it.
 //! The default transition of an ideal generated clock is zero, which

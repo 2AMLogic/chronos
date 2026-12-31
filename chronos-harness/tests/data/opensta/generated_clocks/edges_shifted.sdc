@@ -1,0 +1,15 @@
+# The shifted clock drives the divider and its I/O references.
+
+create_clock -name clk -period 100 -waveform {10 40} [get_ports clk]
+create_generated_clock -name gen -source [get_ports clk] -edges {1 2 5} -edge_shift {-2 5 4} [get_pins ckbuf/Z]
+create_generated_clock -name div2 -source [get_pins ffdiv/CK] -divide_by 2 [get_pins ffdiv/Q]
+create_generated_clock -name nclk -source [get_pins ckbuf/Z] -divide_by 1 -invert [get_pins ckinv/ZN]
+set_input_transition 0 [get_ports clk]
+set_input_transition 20 [get_ports din]
+set_input_delay 50 -clock gen [get_ports din]
+set_load 3 [get_nets clk1]
+set_load 4 [get_nets div]
+set_load 9 [get_nets gclk]
+set_load 2 [get_nets nclk]
+set_output_delay 10 -clock gen [get_ports dout]
+set_output_delay 10 -clock gen [get_ports iout]

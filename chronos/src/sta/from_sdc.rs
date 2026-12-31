@@ -52,6 +52,8 @@ pub enum SdcConversionError {
     AmbiguousMaster { clock: String, masters: Vec<String> },
     /// Generated clocks that derive from each other.
     GeneratedClockLoop { clocks: Vec<String> },
+    /// The generated waveform could not be derived from the resolved master.
+    InvalidGeneratedWaveform { clock: String, reason: &'static str },
     /// The port or pin of a generated clock sources another clock already.
     SharedGeneratedSource { clock: String, pin: String },
     /// A generated clock names a terminal absent from the linked netlist.
@@ -107,6 +109,9 @@ impl fmt::Display for SdcConversionError {
             ),
             Self::GeneratedClockLoop { clocks } => {
                 write!(f, "generated clocks {clocks:?} form a loop")
+            }
+            Self::InvalidGeneratedWaveform { clock, reason } => {
+                write!(f, "generated clock {clock:?}: {reason}")
             }
             Self::SharedGeneratedSource { clock, pin } => write!(
                 f,

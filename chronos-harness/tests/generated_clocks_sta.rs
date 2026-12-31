@@ -35,8 +35,17 @@ type R<T> = Result<T, Box<dyn Error>>;
 
 const TOLERANCE_PS: f64 = 1e-4;
 
-const CASES: [&str; 8] = [
+const CASES: [&str; 17] = [
+    "duty_cycle",
+    "duty_cycle_inverted",
     "early_late",
+    "edges",
+    "edges_asymmetric",
+    "edges_late",
+    "edges_late_shifted",
+    "edges_next_cycle",
+    "edges_propagated",
+    "edges_shifted",
     "ideal",
     "ideal_generated",
     "ideal_master",
@@ -96,11 +105,13 @@ fn differences(case: &str, oracle: &TimingReport) -> R<Vec<String>> {
             .map(|c| (c.name.clone(), (c.period_ps, c.waveform_ps.clone())))
             .collect()
     };
-    // The oracle prints periods to two decimals.
+    // The raw reports print periods and waveforms to four decimal places.
     let (ours, theirs) = (clocks(&native), clocks(oracle));
     if ours.keys().ne(theirs.keys())
         || ours.iter().zip(&theirs).any(|((_, a), (_, b))| {
-            (a.0 - b.0).abs() > 0.005 || a.1.iter().zip(&b.1).any(|(a, b)| (a - b).abs() > 0.005)
+            (a.0 - b.0).abs() > 0.00005
+                || a.1.len() != b.1.len()
+                || a.1.iter().zip(&b.1).any(|(a, b)| (a - b).abs() > 0.00005)
         })
     {
         found.push(format!("clocks: {ours:?} against {theirs:?}"));
@@ -198,6 +209,10 @@ fn a_generated_clock_takes_its_period_and_edges_from_the_master() -> R<()> {
         ("-divide_by 8", 800.0, [60.0, 460.0]),
         ("-multiply_by 3", 100.0 / 3.0, [20.0, 30.0]),
         ("-multiply_by 4 -invert", 25.0, [22.5, 40.0]),
+        ("-multiply_by 2 -duty_cycle 0", 50.0, [30.0, 45.0]),
+        ("-duty_cycle 100 -multiply_by 2", 50.0, [30.0, 80.0]),
+        ("-multiply_by 2 -invert -duty_cycle 25", 50.0, [42.5, 80.0]),
+        ("-edges {2 4 7}", 270.0, [90.0, 190.0]),
         ("-divide_by 1 -invert", 100.0, [90.0, 160.0]),
     ] {
         let found = divider(&format!(
@@ -230,24 +245,14 @@ fn a_generated_clock_takes_its_period_and_edges_from_the_master() -> R<()> {
 fn what_is_not_read_of_a_generated_clock_is_a_diagnostic() -> R<()> {
     let source = "-source [get_ports clk]";
     for (command, expected) in [
-        (format!("{source} -edges {{1 3 5}}"), "unknown flag -edges"),
-        (
-            format!("{source} -duty_cycle 50"),
-            "unknown flag -duty_cycle",
-        ),
-        (
-            format!("{source} -edge_shift {{0 0 0}}"),
-            "unknown flag -edge_shift",
-        ),
         (format!("{source} -add"), "unknown flag -add"),
         (
             format!("{source} -combinational"),
             "unknown flag -combinational",
         ),
-        (source.to_owned(), "one of -divide_by and -multiply_by"),
         (
-            format!("{source} -divide_by 2 -multiply_by 2"),
-            "one of -divide_by and -multiply_by",
+            source.to_owned(),
+            "exactly one of -divide_by, -multiply_by and -edges",
         ),
         (format!("{source} -divide_by 0"), "positive integer"),
         (format!("{source} -multiply_by 1.5"), "positive integer"),
@@ -267,6 +272,147 @@ fn what_is_not_read_of_a_generated_clock_is_a_diagnostic() -> R<()> {
         ))?
         .expect_err(&command);
         assert!(error.contains(expected), "{command}: {error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn equivalent_shifted_edges_report_the_same_hold_cycle() -> R<()> {
+    let text = fs::read_to_string(data("edges_late_shifted.sdc"))?;
+    let equivalent = text.replace(
+        "-edges {5 6 7} -edge_shift {5 5 5}",
+        "-edges {1 2 3} -edge_shift {205 205 205}",
+    );
+    let report = analyze_text(&fs::read_to_string(data("divider.v"))?, &equivalent)?;
+    assert_times(
+        path(&report, "ffm2/D", Analysis::Min)?,
+        [256.70, 213.32, 43.38],
+    );
+    assert_eq!(report.paths, analyze("edges_late_shifted")?.paths);
+    Ok(())
+}
+
+#[test]
+fn late_selected_edges_keep_the_exact_master_period() -> R<()> {
+    let verilog = fs::read_to_string(data("divider.v"))?;
+    let text = fs::read_to_string(data("edges.sdc"))?
+        .replace("{10 40}", "{0.2 50}")
+        .replace("{1 3 5}", "{163 164 165}");
+    let report = analyze_text(&verilog, &text)?;
+    let clock = report
+        .clocks
+        .iter()
+        .find(|clock| clock.name == "gen")
+        .unwrap();
+    // The selected rises are one cycle apart even though the rounded
+    // absolute timestamps differ by 100.00000000000091 ps.
+    assert_eq!(clock.period_ps, 100.0);
+    assert_eq!(clock.waveform_ps, [8100.2, 8150.0]);
+    assert_eq!(endpoints(&report).len(), 18);
+    assert_times(
+        path(&report, "ffm2/D", Analysis::Min)?,
+        [8041.9, 8003.52, 38.38],
+    );
+    Ok(())
+}
+
+#[test]
+fn decimal_shifts_can_cancel_a_cycle_or_leave_a_short_period() -> R<()> {
+    let verilog = fs::read_to_string(data("divider.v"))?;
+    let text = fs::read_to_string(data("edges.sdc"))?.replace(
+        "-edges {1 3 5}",
+        "-edges {1 2 3} -edge_shift {128.2 98.7 29.2}",
+    );
+    let report = analyze_text(&verilog, &text)?;
+    let clock = report
+        .clocks
+        .iter()
+        .find(|clock| clock.name == "gen")
+        .unwrap();
+    assert_eq!(clock.period_ps, 1.0);
+    assert_eq!(clock.waveform_ps, [138.2, 138.7]);
+    assert_eq!(endpoints(&report).len(), 18);
+
+    let zero = text.replace("128.2 98.7 29.2", "128.2 98.2 28.2");
+    let error = analyze_text(&verilog, &zero).unwrap_err();
+    assert!(matches!(error.downcast_ref::<SdcConversionError>(),
+        Some(SdcConversionError::InvalidGeneratedWaveform { clock, .. }) if clock == "gen"));
+    Ok(())
+}
+
+#[test]
+fn a_child_of_late_edges_uses_the_masters_relative_edge_spacing() -> R<()> {
+    let verilog = fs::read_to_string(data("divider.v"))?;
+    let text = fs::read_to_string(data("edges.sdc"))?
+        .replace("{10 40}", "{90.2 110.2}")
+        .replace("{1 3 5}", "{163 164 165}");
+    let report = analyze_text(
+        &verilog,
+        &format!(
+            "{text}\ncreate_generated_clock -name kid -source [get_pins ffdiv/Q] \
+                -edges {{1 2 4}} [get_pins gbuf/Z]"
+        ),
+    )?;
+    let kid = report
+        .clocks
+        .iter()
+        .find(|clock| clock.name == "kid")
+        .unwrap();
+    assert_eq!(kid.period_ps, 120.0);
+    assert_eq!(kid.waveform_ps, [8190.2, 8210.2]);
+    assert_eq!(endpoints(&report).len(), 18);
+    // Across the 600 ps common period the tightest pair has a 20 ps
+    // setup separation and coincident hold edges, even at this offset.
+    assert_times(
+        path(&report, "ffg1/D", Analysis::Max)?,
+        [8336.4, 8298.85, -37.55],
+    );
+    assert_times(
+        path(&report, "ffg1/D", Analysis::Min)?,
+        [8233.4, 8193.54, 39.86],
+    );
+    Ok(())
+}
+
+#[test]
+fn generated_waveform_errors_are_reported_after_resolving_the_master() -> R<()> {
+    let library = design::library()?;
+    let verilog = fs::read_to_string(data("divider.v"))?;
+    let parsed = parse(&verilog)?;
+    let netlist = link(&parsed.modules[0], &library)?;
+    let bad_period = "the derived period must be finite and positive";
+    for (period, edges, shifts, reason) in [
+        ("100", "1 2 5", "0 0 -200", bad_period),
+        ("100", "1 2 5", "0 0 -201", bad_period),
+        ("1e308", "1 2 5", "0 0 0", bad_period),
+        (
+            "1e308",
+            "1 2 3",
+            "0 1.7e308 0",
+            "the derived edge times must be finite",
+        ),
+        (
+            "1e308",
+            "1 2 3",
+            "1e308 0 1e308",
+            "the derived edge times must be finite",
+        ),
+    ] {
+        let src = format!(
+            "create_clock -period {period} [get_ports clk]\n\
+             set_input_transition 0 [get_ports clk]\n\
+             create_generated_clock -name g -source [get_ports clk] -edges {{{edges}}} \
+                 -edge_shift {{{shifts}}} [get_pins ffdiv/Q]"
+        );
+        let sdc = sdc::parse(&src, &netlist, &library)?;
+        assert_eq!(
+            TimingConstraints::try_from(&sdc).unwrap_err(),
+            SdcConversionError::InvalidGeneratedWaveform {
+                clock: "g".into(),
+                reason
+            },
+            "{src}"
+        );
     }
     Ok(())
 }
@@ -442,6 +588,91 @@ fn clock_reconvergence_uses_the_path_through_the_selected_master_terminal() -> R
                 found.map_or(0.0, |a| a.delay_ps.abs()),
                 credit,
                 "{pin} {analysis}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn selected_master_transition_survives_clock_reconvergence() -> R<()> {
+    let verilog = r"
+        module top (clk, d, s, q);
+          input clk, d, s;
+          output q;
+          wire c, a, b, m, g, data;
+          BUF common (.A(clk), .Z(c));
+          BUF direct (.A(c), .Z(a));
+          INV inverted (.A(c), .ZN(b));
+          MUX2 mux (.A(a), .B(b), .S(s), .Z(m));
+          BUF branch (.A(m), .Z(g));
+          DFF launch (.CK(a), .D(d), .Q(data));
+          DFF capture (.CK(g), .D(data), .Q(q));
+        endmodule
+    ";
+    let text = "create_clock -name clk -period 100 [get_ports clk]\n\
+                set_input_transition 20 [get_ports {clk d}]\n\
+                set_input_delay 20 -clock clk [get_ports d]\n\
+                create_generated_clock -name g -source [get_pins common/Z] \
+                    -edges {2 3 4} [get_pins branch/Z]\n\
+                set_propagated_clock [get_clocks {clk g}]\n\
+                set_clock_latency -source -early -rise 5 [get_clocks clk]\n\
+                set_clock_latency -source -late -rise 9 [get_clocks clk]\n\
+                set_clock_latency -source -early -fall 8 [get_clocks clk]\n\
+                set_clock_latency -source -late -fall 20 [get_clocks clk]\n\
+                set_output_delay 12 -clock clk [get_ports q]";
+    let report = analyze_text(verilog, text)?;
+    // OpenSTA 3.1.0 traces the generated rise back through the inverted
+    // branch to the master fall. Both paths share only the common prefix.
+    for (analysis, times, credit) in [
+        (Analysis::Min, [175.985, 162.556, 13.429], -4.0),
+        (Analysis::Max, [82.985, 142.7625, 59.7775], 4.0),
+    ] {
+        let found = path(&report, "capture/D", analysis)?;
+        assert_times(found, times);
+        let reconvergence = found
+            .adjustments
+            .iter()
+            .find(|term| term.label == "clock reconvergence pessimism")
+            .unwrap();
+        assert_eq!(reconvergence.delay_ps, credit);
+    }
+
+    let duty_sdc = text.replace("-edges {2 3 4}", "-multiply_by 2 -duty_cycle 20 -invert");
+    let generated_launch = "\ncreate_generated_clock -name k -source [get_ports clk] \
+                               -edges {1 2 3} [get_pins launch/CK]\n\
+                             set_propagated_clock [get_clocks k]";
+    // Against the primary launch clock the capture's two insertion bounds
+    // select different master transitions. With a generated launch clock
+    // both insertion paths reach a common pin with at least 4 ps of spread.
+    for (extra, hold, setup, credit) in [
+        (
+            "",
+            [175.985, 176.556, -0.571],
+            [82.985, 88.8875, 5.9025],
+            0.0,
+        ),
+        (
+            generated_launch,
+            [175.985, 172.556, 3.429],
+            [82.985, 92.8875, 9.9025],
+            4.0,
+        ),
+    ] {
+        let report = analyze_text(verilog, &format!("{duty_sdc}{extra}"))?;
+        for (analysis, times, signed) in [
+            (Analysis::Min, hold, -credit),
+            (Analysis::Max, setup, credit),
+        ] {
+            let found = path(&report, "capture/D", analysis)?;
+            assert_times(found, times);
+            let term = found
+                .adjustments
+                .iter()
+                .find(|term| term.label == "clock reconvergence pessimism");
+            assert_eq!(
+                term.map(|term| term.delay_ps),
+                (credit > 0.0).then_some(signed)
             );
         }
     }
@@ -852,5 +1083,31 @@ fn a_clock_derate_scales_the_whole_insertion_delay() -> R<()> {
     // latency of `div2` takes the factor of a clock path.
     let found = path(&report, "ffdiv/D", Analysis::Max)?;
     assert_times(found, [212.612, 227.275, 14.663]);
+    Ok(())
+}
+
+#[test]
+fn a_child_of_a_duty_adjusted_clock_keeps_the_exact_edge_spacing() -> R<()> {
+    let verilog = fs::read_to_string(data("divider.v"))?;
+    let parent = fs::read_to_string(data("duty_cycle.sdc"))?
+        .replace("-period 100", "-period 200")
+        .replace("-duty_cycle 25", "-duty_cycle 55");
+    let child = |shifts: &str| {
+        format!(
+            "{parent}create_generated_clock -name kid -source [get_pins ffdiv/Q] \
+             -edges {{1 2 4}} -edge_shift {{{shifts}}} [get_pins gbuf/Z]\n"
+        )
+    };
+    // The parent's edges are at 5, 60 and 160 ps: a 1 ps child.
+    let report = analyze_text(&verilog, &child("0 -54.5 -154"))?;
+    assert_eq!(report.paths.len(), 18);
+    let error = analyze_text(&verilog, &child("0 -55 -155")).unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<SdcConversionError>(),
+            Some(SdcConversionError::InvalidGeneratedWaveform { .. })
+        ),
+        "{error}"
+    );
     Ok(())
 }

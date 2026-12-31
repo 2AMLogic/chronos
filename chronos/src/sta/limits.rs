@@ -397,8 +397,10 @@ impl Analyzer<'_, '_> {
                 continue;
             }
             if let (Some(rise), Some(fall)) = (
-                waveform.clock.edge(Transition::Rise),
-                waveform.clock.edge(Transition::Fall),
+                self.constraints
+                    .clock_edge(waveform.clock, Transition::Rise),
+                self.constraints
+                    .clock_edge(waveform.clock, Transition::Fall),
             ) {
                 // Rounding of the times keeps coincident edges this close.
                 let phase = (fall - rise).rem_euclid(period);
@@ -421,9 +423,10 @@ impl Analyzer<'_, '_> {
                 ) else {
                     continue;
                 };
-                let (Some(from), Some(to)) =
-                    (waveform.clock.edge(source_edge), waveform.clock.edge(next))
-                else {
+                let (Some(from), Some(to)) = (
+                    self.constraints.clock_edge(waveform.clock, source_edge),
+                    self.constraints.clock_edge(waveform.clock, next),
+                ) else {
                     continue;
                 };
                 paired = true;

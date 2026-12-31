@@ -59,6 +59,24 @@ fn exported_fixture_constraints_give_the_same_report() {
     }
 }
 
+#[test]
+fn exported_shifted_clock_gives_the_same_report() {
+    let design = repository().join("chronos-harness/tests/data/opensta/generated_clocks");
+    let run = |sdc: &Path| {
+        report(
+            &fixtures::cells(),
+            &design.join("divider.v"),
+            "divider",
+            sdc,
+            None,
+        )
+    };
+    assert_eq!(
+        run(&exported("divider_edges_shifted")),
+        run(&design.join("edges_shifted.sdc"))
+    );
+}
+
 /// The SKY130 Liberty file is outside git, so this runs only where
 /// `scripts/sky130-probe.sh` has fetched it.
 #[test]

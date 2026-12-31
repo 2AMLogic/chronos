@@ -1865,6 +1865,71 @@ pub struct GeneratedSource {
     /// The source latency `set_clock_latency -source` states on the
     /// generated clock. Each value stated here replaces the computed one.
     pub stated_latency: crate::sdc::Latency,
+    /// The selected master transitions for the generated rise and fall.
+    /// Ratio-based clocks can use any master edge that reaches the target.
+    pub master_edges: Option<[Transition; 2]>,
+}
+
+impl TimingConstraints {
+    /// An edge of `clock`, one of these constraints' clocks: the phase it
+    /// is paired and reported on, and the phase its arrivals are propagated
+    /// from.
+    ///
+    /// A primary clock that masters no generated clock keeps the phase its
+    /// waveform states. A generated clock and its primary master are timed
+    /// together, so their edges are brought toward the first period. A
+    /// primary master still propagates from its stated phase, so declaring
+    /// a generated clock leaves what is measured in that frame alone, such
+    /// as a non-sequential check: [`ClockEdge::translation`] moves a paired
+    /// path onto the reported cycle. A generated clock propagates from the
+    /// phase it is reported on. For explicit edges the selected rise anchors the whole waveform,
+    /// including a fall that extends into the following period.
+    fn timing_edge(&self, clock: &Clock, edge: Transition) -> Option<ClockEdge> {
+        let stated = *clock.waveform.get(edge.index())?;
+        let masters_one = || {
+            self.clocks
+                .values()
+                .filter_map(|other| other.generated.as_ref())
+                .any(|source| {
+                    self.clocks
+                        .get(&source.master)
+                        .is_some_and(|master| std::ptr::eq(master, clock))
+                })
+        };
+        if clock.generated.is_none() && !masters_one() {
+            return Some(ClockEdge::new(stated, clock.period));
+        }
+        let selected_rise = clock
+            .generated
+            .as_ref()
+            .and_then(|source| source.master_edges)
+            .map(|_| clock.waveform[0]);
+        let phase = if stated >= clock.period && selected_rise.unwrap_or(stated) >= clock.period {
+            stated - clock.period
+        } else if stated < 0.0 {
+            stated + clock.period
+        } else {
+            stated
+        };
+        Some(ClockEdge {
+            phase,
+            propagated: if clock.generated.is_some() {
+                phase
+            } else {
+                stated
+            },
+            period: clock.period,
+            late: phase >= clock.period,
+            hold_start: selected_rise
+                .filter(|rise| *rise >= clock.period)
+                .map(|rise| rise - clock.period),
+        })
+    }
+
+    /// The phase the arrivals of an edge are propagated from.
+    fn clock_edge(&self, clock: &Clock, edge: Transition) -> Option<f64> {
+        self.timing_edge(clock, edge).map(|edge| edge.propagated)
+    }
 }
 
 impl Default for Clock {
@@ -1884,22 +1949,6 @@ impl Default for Clock {
 }
 
 impl Clock {
-    /// The timing phase of an edge, or `None` when it is absent. A
-    /// generated clock may declare an edge in the next cycle (inversion
-    /// appends the next rise as its fall). Timing uses its equivalent
-    /// phase in cycle zero.
-    fn edge(&self, edge: Transition) -> Option<f64> {
-        let phase = match edge {
-            Transition::Rise => self.waveform.first().copied(),
-            Transition::Fall => self.waveform.get(1).copied(),
-        }?;
-        Some(if self.generated.is_some() {
-            phase.rem_euclid(self.period)
-        } else {
-            phase
-        })
-    }
-
     /// The latency in ps of the edge `edge` under `analysis` where the clock
     /// is defined: the source latency.
     fn source_latency(&self, analysis: Analysis, edge: Transition) -> f64 {
@@ -2540,9 +2589,15 @@ pub struct PathReference {
 }
 
 impl PathReference {
-    fn io(clock: &Clock, edge: Transition, analysis: Analysis, input_delay: f64) -> Option<Self> {
+    fn io(
+        constraints: &TimingConstraints,
+        clock: &Clock,
+        edge: Transition,
+        analysis: Analysis,
+        input_delay: f64,
+    ) -> Option<Self> {
         Some(Self {
-            edge: clock.edge(edge)?,
+            edge: constraints.clock_edge(clock, edge)?,
             latency: clock.reference_latency(analysis, edge),
             input_delay,
         })
@@ -3642,11 +3697,10 @@ struct CaptureClock<'a> {
 
 impl CaptureClock<'_> {
     /// The edge of the waveform, as a [`ClockEdge`] with its period.
-    fn waveform(&self) -> ClockEdge {
-        ClockEdge::new(
-            self.clock.edge(self.edge).unwrap_or_default(),
-            self.clock.period,
-        )
+    fn waveform(&self, constraints: &TimingConstraints) -> ClockEdge {
+        constraints
+            .timing_edge(self.clock, self.edge)
+            .unwrap_or_else(|| ClockEdge::new(0.0, self.clock.period))
     }
 }
 
@@ -3689,6 +3743,9 @@ struct Times {
     capture: f64,
     /// How much later in ps the pins of the data path are reported.
     data_shift: f64,
+    /// What of [`Times::data_shift`] puts the data on the cycle of the edge
+    /// pair; none of it removes a waveform phase.
+    pair_shift: f64,
     /// How much later in ps the pins of the capture clock network are
     /// reported.
     capture_shift: f64,
@@ -4838,7 +4895,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             StartSource::Clock(launch, delays) => {
                 let clock = self.launches[launch].clock;
                 Some(PathReference {
-                    edge: clock.edge(edge)?,
+                    edge: self.constraints.clock_edge(clock, edge)?,
                     latency: clock.source_latency(analysis, edge)
                         + self.start_network_latency(launch, analysis, edge),
                     input_delay: delays[analysis.index()],
@@ -4846,7 +4903,13 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             }
             StartSource::Delay(delay, clock) => {
                 let value = delay.value(sdc_edge(edge), sdc_bound(analysis))?;
-                PathReference::io(clock, delay.clock_edge.into(), analysis, value)
+                PathReference::io(
+                    self.constraints,
+                    clock,
+                    delay.clock_edge.into(),
+                    analysis,
+                    value,
+                )
             }
             StartSource::Unclocked(delays) => Some(PathReference {
                 input_delay: delays[analysis.index()],
@@ -5522,10 +5585,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                         let tag = ArrivalTag::Data {
                             origin: DataOrigin::ClockPort,
                             selectors: self.exceptions.at_start(self.netlist, v.0, &origin),
-                            counts_from: waveform
-                                .clock
-                                .edge(edge)
-                                .map(|phase| ClockEdge::new(phase, waveform.clock.period)),
+                            counts_from: self.constraints.timing_edge(waveform.clock, edge),
                             selected: false,
                             launch: event,
                             relation: self.relations.class(Some((waveform.name, edge))),
@@ -5537,7 +5597,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     let (launch, counts_from) = match source {
                         StartSource::Delay(delay, clock) => (
                             Some((delay.clock.as_str(), Transition::from(delay.clock_edge))),
-                            Some(ClockEdge::new(reference.edge, clock.period)),
+                            self.constraints
+                                .timing_edge(clock, Transition::from(delay.clock_edge)),
                         ),
                         _ => (None, None),
                     };
@@ -5863,17 +5924,21 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             });
         }
         let width = (closing.time - opening.time).rem_euclid(period);
+        // The data and the enable may be propagated a cycle apart from the
+        // one they are paired on: bring the opening into the data's frame.
+        let translation = |tag| self.launch_edge(tag).map_or(0.0, |edge| edge.translation());
+        let frame = translation(opening.tag) - translation(source.tag);
         // The opening edge whose open time holds the arrival, or the next
         // one where the latch is shut: the first whose closing edge, an open
         // time after it, is after the data.
-        let cycles = ((source.time - opening.time - width) / period).ceil();
-        let opens_at = opening.time + cycles * period;
+        let cycles = ((source.time - opening.time - frame - width) / period).ceil();
+        let opens_at = opening.time + frame + cycles * period;
         let (delay, slew) = self.edge_timing(e, &source, to, analysis)?;
         // The latch is a new timing start. A transparent D-to-Q setup path
         // starts at the data arrival, which has no outgoing clock path.
         let counts_from = self.launch_edge(opening.tag);
         let departs = opening.tag.clock().map(|(_, edge)| (enable.name, edge));
-        let rebase = cycles * period;
+        let rebase = frame + cycles * period;
         let step = |launch, wait: f64| Step {
             tag: ArrivalTag::Data {
                 // The latch launches a new data path even if its D pin
@@ -5958,14 +6023,13 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             return Ok(closing.time);
         };
         let enable = &self.launches[enable];
-        let closing_edge = ClockEdge::new(
-            self.phase(closing.tag).unwrap_or_default(),
-            enable.clock.period,
-        );
-        let capture_cycles = match launch {
+        let closing_edge = self
+            .launch_edge(closing.tag)
+            .unwrap_or_else(|| ClockEdge::new(0.0, enable.clock.period));
+        let (launch_shift, capture_cycles) = match launch {
             Some(launch) => {
-                paired_edges(launch, closing_edge, Analysis::Max)
-                    .map_err(|error| {
+                let (i, j) =
+                    paired_edges(launch, closing_edge, Analysis::Max).map_err(|error| {
                         pair_error(
                             error,
                             self.netlist
@@ -5974,12 +6038,16 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                             enable.name,
                             closing_edge,
                         )
-                    })?
-                    .1
+                    })?;
+                (i * launch.period + launch.translation(), j)
             }
-            None => unclocked_edges(Analysis::Max).1,
+            None => (0.0, unclocked_edges(Analysis::Max).1),
         };
-        Ok(closing.time + capture_cycles * enable.clock.period)
+        // In the frame of the data, which is not yet on its launch cycle.
+        Ok(
+            closing.time + capture_cycles * enable.clock.period + closing_edge.translation()
+                - launch_shift,
+        )
     }
 
     /// What the path `data` borrows from each latch it goes through, in the
@@ -6362,19 +6430,17 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             ArrivalTag::Clock {
                 launch,
                 source_edge,
-            } => {
-                let clock = self.launches[launch].clock;
-                clock
-                    .edge(source_edge)
-                    .map(|phase| ClockEdge::new(phase, clock.period))
-            }
+            } => self
+                .constraints
+                .timing_edge(self.launches[launch].clock, source_edge),
             ArrivalTag::Data { counts_from, .. } => counts_from,
         }
     }
 
-    /// Time of the launch edge in the waveform, if the path has one.
+    /// The time the arrivals of a path are propagated from, if it counts
+    /// from a clock edge.
     fn phase(&self, tag: ArrivalTag) -> Option<f64> {
-        self.launch_edge(tag).map(|edge| edge.phase)
+        self.launch_edge(tag).map(|edge| edge.propagated)
     }
 
     /// The delay table, or with `transition` the transition table, of `arc`
@@ -6599,7 +6665,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             let reference = if let Some(delay) = delay {
                 let clock = self.constraints.delay_clock(&endpoint.pin, &delay.clock)?;
                 let edge = Transition::from(delay.clock_edge);
-                let Some(at) = PathReference::io(clock, edge, analysis.opposite(), 0.0) else {
+                let Some(at) =
+                    PathReference::io(self.constraints, clock, edge, analysis.opposite(), 0.0)
+                else {
                     continue;
                 };
                 Some(CaptureClock {
@@ -6639,7 +6707,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     // no latency of the output's reference moves it.
                     let capture = match requirement {
                         Requirement::Delay(_) => reference.map(|mut capture| {
-                            capture.time = capture.waveform().phase;
+                            capture.time = capture.waveform(self.constraints).propagated;
                             capture
                         }),
                         Requirement::CycleOffset(_) => reference,
@@ -7000,7 +7068,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                         .zip(capture.clock)
                         .map(|(window, (_, to, _))| {
                             window.between(&self.relations, data.tag, to.name).borrow(
-                                data.time,
+                                data.time + times.pair_shift,
                                 times.capture,
                                 value,
                             )
@@ -7038,12 +7106,20 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         }: Terms,
     ) -> Result<Times, StaError> {
         let launch = self.launch_edge(data.tag);
-        let (clock_time, capture_phase, period) = capture
-            .map(|capture| (capture.time, capture.waveform().phase, capture.clock.period))
+        let (clock_time, capture_phase, capture_translation, period) = capture
+            .map(|capture| {
+                let edge = capture.waveform(self.constraints);
+                (
+                    capture.time,
+                    edge.propagated,
+                    edge.translation(),
+                    capture.clock.period,
+                )
+            })
             .unwrap_or_default();
         let launch_period = launch.map_or(period, |launch| launch.period);
         let mut adjustments = Vec::new();
-        let (data_shift, capture, capture_shift) = match requirement {
+        let (data_shift, pair_shift, capture, capture_shift) = match requirement {
             Requirement::CycleOffset(offset) => {
                 // The edges module pairs the launch edge with the closest
                 // capture edge after it for setup, and the capture edge with
@@ -7057,18 +7133,21 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                         (0.0, -capture_phase)
                     }
                     (_, Some(capture), Some(launch)) => {
-                        let (i, j) = paired_edges(launch, capture.waveform(), analysis).map_err(
-                            |error| {
-                                pair_error(
-                                    error,
-                                    pin.to_owned(),
-                                    launch,
-                                    capture.name,
-                                    capture.waveform(),
-                                )
-                            },
-                        )?;
-                        (i * launch_period, j * period)
+                        let (i, j) =
+                            paired_edges(launch, capture.waveform(self.constraints), analysis)
+                                .map_err(|error| {
+                                    pair_error(
+                                        error,
+                                        pin.to_owned(),
+                                        launch,
+                                        capture.name,
+                                        capture.waveform(self.constraints),
+                                    )
+                                })?;
+                        (
+                            i * launch_period + launch.translation(),
+                            j * period + capture_translation,
+                        )
                     }
                     // An explicit arrival that names no clock.
                     _ => (0.0, unclocked_edges(analysis).1 * period),
@@ -7095,7 +7174,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     }
                 };
                 let shift = capture_shift + multicycle;
-                (data_shift, clock_time + shift, shift)
+                (data_shift, data_shift, clock_time + shift, shift)
             }
             Requirement::Delay(bound) => {
                 // Remove waveform phase on both sides, keeping latency.
@@ -7105,7 +7184,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     Analysis::Min => Adjustment::MinDelay(bound),
                 });
                 (
-                    -launch.map_or(0.0, |launch| launch.phase),
+                    -launch.map_or(0.0, |launch| launch.propagated),
+                    0.0,
                     clock_time - capture_phase,
                     bound - capture_phase,
                 )
@@ -7138,6 +7218,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             slack,
             capture,
             data_shift,
+            pair_shift,
             capture_shift,
             adjustments,
             borrow: None,
@@ -7252,9 +7333,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         ) else {
             return 0.0;
         };
-        let launch_path = self.whole_clock_path(analysis, event.source, launch_path);
-        let capture_path =
-            self.whole_clock_path(analysis.opposite(), capture_launch, &capture_chain);
+        let launch_path =
+            self.whole_clock_path(analysis, event.source, capture_launch, launch_path);
+        let capture_path = self.whole_clock_path(
+            analysis.opposite(),
+            capture_launch,
+            event.source,
+            &capture_chain,
+        );
         let root = |path: &[(VertexId, f64)]| path.first().map(|at| at.0);
         if root(&launch_path) != root(&capture_path) {
             return 0.0;
@@ -7551,6 +7637,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             Some(root) => at_port(root, analysis.opposite(), times.capture_shift),
             None => clock.and_then(|(name, edge)| {
                 let mut reference = PathReference::io(
+                    self.constraints,
                     self.constraints.clocks.get(name)?,
                     edge,
                     analysis.opposite(),

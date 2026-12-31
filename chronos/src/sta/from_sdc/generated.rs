@@ -4,10 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::graph::{build_unlevelized, EdgeKind, GraphOptions, Role, TimingGraph, VertexId};
+use crate::liberty::units::decimal_time_sum;
 use crate::netlist::{Netlist, Terminal};
 use crate::sdc::{self, ClockRatio, Constraints, GeneratedClock};
 
-use super::super::{Clock, ClockLatency, ClockPropagation, GeneratedSource};
+use super::super::{Clock, ClockLatency, ClockPropagation, GeneratedSource, Transition};
 use super::{latency, uncertainty, SdcConversionError};
 
 /// Adds to `clocks`, which holds the clocks of `create_clock`, the
@@ -98,6 +99,9 @@ pub(super) fn convert(
         let master = master(&graph, &starts, source, &clock.name, derived)?;
         pending.push((clock, derived, master));
     }
+    // Keep the relative spacing while deriving the chain. Subtracting
+    // the reported timestamps of late edges can round away that spacing.
+    let mut fall_offsets = BTreeMap::new();
     // A clock can be derived once its master is.
     while !pending.is_empty() {
         let before = pending.len();
@@ -108,12 +112,20 @@ pub(super) fn convert(
                 at += 1;
                 continue;
             };
-            let converted = derive(clock, derived, master, from, netlist);
+            let (converted, fall_offset) = derive(
+                clock,
+                derived,
+                master,
+                from,
+                fall_offsets.get(master.as_str()).copied(),
+                netlist,
+            )?;
             if clocks.insert(clock.name.clone(), converted).is_some() {
                 return Err(SdcConversionError::DuplicateClock {
                     clock: clock.name.clone(),
                 });
             }
+            fall_offsets.insert(clock.name.as_str(), fall_offset);
             pending.remove(at);
         }
         if pending.len() == before {
@@ -203,39 +215,132 @@ fn master(
     }
 }
 
-/// The clock `derived` makes of the clock `from`, called `master`.
+/// The clock `derived` makes of `from` and its fall offset from the rise.
 fn derive(
     clock: &sdc::Clock,
     derived: &GeneratedClock,
     master: &str,
     from: &Clock,
+    fall_offset: Option<f64>,
     netlist: &Netlist<'_>,
-) -> Clock {
+) -> Result<(Clock, f64), SdcConversionError> {
     let period = from.period;
     let rise = from.waveform.first().copied().unwrap_or_default();
     let fall = from.waveform.get(1).copied().unwrap_or(rise + period / 2.0);
-    let (rise, fall, period) = match derived.ratio {
+    let fall_offset = fall_offset.unwrap_or_else(|| decimal_time_sum(&[(fall, 1), (-rise, 1)]));
+    let invalid = |reason| SdcConversionError::InvalidGeneratedWaveform {
+        clock: clock.name.clone(),
+        reason,
+    };
+    let multiply = |factor: u32, percent: f64| {
+        let factor = f64::from(factor);
+        let rise = rise / factor;
+        let period = period / factor;
+        let (fall, fall_offset) = if percent == 0.0 {
+            (fall / factor, fall_offset / factor)
+        } else {
+            // Divide last, so that 55% of 100 ps is 55 ps: a child clock
+            // may take the small difference of this and its edge shifts.
+            let fall_offset = period * percent / 100.0;
+            (
+                decimal_time_sum(&[(rise, 1), (fall_offset, 1)]),
+                fall_offset,
+            )
+        };
+        (rise, fall, period, fall_offset)
+    };
+    let mut selected = None;
+    let (rise, fall, period, fall_offset) = match derived.ratio {
         ClockRatio::Divide(n) => {
             let factor = f64::from(n);
             // A power of two counts edges of the master; any other factor
             // scales its waveform. OpenSTA 3.1.0 does both.
             if n > 1 && n.is_power_of_two() {
-                (rise, rise + factor / 2.0 * period, factor * period)
+                let fall_offset = factor / 2.0 * period;
+                (rise, rise + fall_offset, factor * period, fall_offset)
             } else {
-                (factor * rise, factor * fall, factor * period)
+                (
+                    factor * rise,
+                    factor * fall,
+                    factor * period,
+                    factor * fall_offset,
+                )
             }
         }
-        ClockRatio::Multiply(n) => {
-            let factor = f64::from(n);
-            (rise / factor, fall / factor, period / factor)
+        ClockRatio::Multiply(n) => multiply(n, 0.0),
+        ClockRatio::MultiplyWithDutyCycle { factor, percent } => {
+            if !(0.0..=100.0).contains(&percent) {
+                return Err(invalid("-duty_cycle must be a percentage from 0 to 100"));
+            }
+            multiply(factor, percent)
+        }
+        ClockRatio::Edges { indices, shifts } => {
+            let [a, b, c] = indices;
+            if derived.invert {
+                return Err(invalid("-invert is incompatible with -edges"));
+            }
+            if !(0 < a && a < b && b < c) {
+                return Err(invalid("-edges must be positive and strictly increasing"));
+            }
+            let [first, middle, last] = indices.map(|index| index - 1);
+            let transition = |edge| {
+                if edge % 2 == 0 {
+                    Transition::Rise
+                } else {
+                    Transition::Fall
+                }
+            };
+            let phase = |edge| match transition(edge) {
+                Transition::Rise => rise,
+                Transition::Fall => fall,
+            };
+            let at =
+                |edge, shift| decimal_time_sum(&[(phase(edge), 1), (period, edge / 2), (shift, 1)]);
+            let interval = |edge, shift| {
+                let phase_delta = match (transition(first), transition(edge)) {
+                    (Transition::Rise, Transition::Fall) => fall_offset,
+                    (Transition::Fall, Transition::Rise) => -fall_offset,
+                    _ => 0.0,
+                };
+                decimal_time_sum(&[
+                    (period, edge / 2 - first / 2),
+                    (phase_delta, 1),
+                    (shift, 1),
+                    (-shifts[0], 1),
+                ])
+            };
+            selected = Some(([transition(first), transition(middle)], at(last, shifts[2])));
+            (
+                at(first, shifts[0]),
+                at(middle, shifts[1]),
+                interval(last, shifts[2]),
+                interval(middle, shifts[1]),
+            )
         }
     };
-    let waveform = if derived.invert {
+    let waveform = if derived.invert && rise >= period {
+        // Inversion takes the preceding fall when the original rise
+        // starts in a later period.
+        vec![fall - period, rise]
+    } else if derived.invert {
         vec![fall, rise + period]
     } else {
         vec![rise, fall]
     };
-    Clock {
+    if !period.is_finite() || period <= 0.0 {
+        return Err(invalid("the derived period must be finite and positive"));
+    }
+    if waveform.iter().any(|edge| !edge.is_finite())
+        || selected.is_some_and(|(_, next)| !next.is_finite())
+    {
+        return Err(invalid("the derived edge times must be finite"));
+    }
+    let fall_offset = if derived.invert {
+        decimal_time_sum(&[(period, 1), (-fall_offset, 1)])
+    } else {
+        fall_offset
+    };
+    let converted = Clock {
         period,
         waveform,
         propagation: if clock.propagated {
@@ -255,6 +360,8 @@ fn derive(
             master: master.to_owned(),
             source: netlist.report_name(derived.source),
             stated_latency: clock.latency.source,
+            master_edges: selected.map(|(edges, _)| edges),
         }),
-    }
+    };
+    Ok((converted, fall_offset))
 }

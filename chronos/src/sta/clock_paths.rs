@@ -60,7 +60,7 @@ impl Analyzer<'_, '_> {
             .flat_map(|launch| {
                 EDGES_BY_INDEX
                     .into_iter()
-                    .filter(|&edge| launch.clock.edge(edge).is_some())
+                    .filter(|&edge| launch.clock.waveform.get(edge.index()).is_some())
                     .map(|edge| (launch.port, edge))
             })
             .collect();
@@ -126,7 +126,11 @@ impl Analyzer<'_, '_> {
                 for start in starts {
                     match start.source {
                         StartSource::Clock(launch, _) => {
-                            at.waveform = self.launches[launch].clock.edge(to).is_some();
+                            at.waveform = self.launches[launch]
+                                .clock
+                                .waveform
+                                .get(to.index())
+                                .is_some();
                             at.clock_data = at.waveform;
                         }
                         StartSource::Delay(delay, _) => {
@@ -271,7 +275,7 @@ impl Analyzer<'_, '_> {
         for launch in &self.launches {
             let port = self.terminal(launch.port.0);
             for edge in EDGES_BY_INDEX {
-                if launch.clock.edge(edge).is_some()
+                if launch.clock.waveform.get(edge.index()).is_some()
                     && path.from.as_ref().is_none_or(|from| {
                         exceptions::matches_endpoint(
                             self.netlist,

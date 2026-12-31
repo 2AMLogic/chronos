@@ -67,13 +67,34 @@ pub(super) fn unclocked_edges(analysis: Analysis) -> (f64, f64) {
 pub(super) struct ClockEdge {
     /// The time of the edge in ps in the first period of the waveform.
     pub(super) phase: f64,
+    /// The time of the edge the arrivals of its clock are propagated from.
+    /// It differs from [`ClockEdge::phase`] by whole periods, and only for
+    /// a primary clock paired a cycle away from the one its waveform states.
+    pub(super) propagated: f64,
     /// The period of the clock in ps.
     pub(super) period: f64,
+    /// Whether a generated waveform keeps this edge past its first period,
+    /// so that no pair may report an earlier cycle of it.
+    pub(super) late: bool,
+    /// Earliest time in a late explicit waveform's hold reporting window.
+    pub(super) hold_start: Option<f64>,
 }
 
 impl ClockEdge {
     pub(super) fn new(phase: f64, period: f64) -> Self {
-        Self { phase, period }
+        Self {
+            phase,
+            propagated: phase,
+            period,
+            late: false,
+            hold_start: None,
+        }
+    }
+
+    /// What puts a time propagated on this clock on the cycle of
+    /// [`ClockEdge::phase`].
+    pub(super) fn translation(self) -> f64 {
+        self.phase - self.propagated
     }
 
     /// The time in ps of the edge `cycles` periods after the first one.
@@ -143,10 +164,10 @@ pub(super) fn common_period(launch: f64, capture: f64) -> Option<CommonPeriod> {
 }
 
 /// The edges a check under `analysis` pairs, in cycles of their clocks
-/// counted from the first period of each waveform: the launch edge a data
-/// path counts from and the capture edge it is timed against. The numbers
-/// are whole; where a waveform starts before zero they may be negative, as
-/// the edge that far before the first one.
+/// counted from the first timed edge of each waveform: the launch edge a
+/// data path counts from and the capture edge it is timed against. The
+/// numbers are whole; where a waveform starts before zero they may be
+/// negative, as the edge that far before the first one.
 ///
 /// # Errors
 ///
@@ -159,7 +180,13 @@ pub(super) fn paired_edges(
     analysis: Analysis,
 ) -> Result<(f64, f64), PairError> {
     let common = common_period(launch.period, capture.period).ok_or(PairError::NoCommonPeriod)?;
-    let scale = launch.phase.abs() + capture.phase.abs() + common.launch as f64 * launch.period;
+    let hold_start = match analysis {
+        Analysis::Min => launch.hold_start,
+        Analysis::Max => None,
+    };
+    let scale = launch.phase.abs().max(hold_start.unwrap_or_default())
+        + capture.phase.abs()
+        + common.launch as f64 * launch.period;
     let close = ROUNDING * scale;
     if !close.is_finite() || close >= RESOLUTION * launch.period.min(capture.period) {
         return Err(PairError::Unresolved);
@@ -190,8 +217,25 @@ pub(super) fn paired_edges(
             }
         }
     }
-    best.map(|(_, i, j)| (i, j))
-        .ok_or(PairError::NoCommonPeriod)
+    let (_, i, j) = best.ok_or(PairError::NoCommonPeriod)?;
+    // Translate the pair by whole common periods if it reaches back
+    // before the start of a late waveform.
+    let (n, m) = (common.launch as f64, common.capture as f64);
+    let delay = |edge: ClockEdge, cycle: f64, span: f64| {
+        if edge.late {
+            (-cycle / span).ceil().max(0.0)
+        } else {
+            0.0
+        }
+    };
+    let mut cycles = delay(launch, i, n).max(delay(capture, j, m));
+    // A hold pair reports the capture and the launch that can disturb it.
+    // Keep both in the reporting window of a late selected waveform.
+    // Shifting by a whole common period preserves their separation.
+    if let Some(start) = hold_start {
+        cycles = cycles.max(((start - capture.at(j) - close) / (m * capture.period)).ceil());
+    }
+    Ok((i + cycles * n, j + cycles * m))
 }
 
 #[cfg(test)]

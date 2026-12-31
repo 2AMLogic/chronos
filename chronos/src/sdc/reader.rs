@@ -1333,10 +1333,12 @@ impl<'a, 'n> Reader<'a, 'n> {
         args: Vec<Arg<'a>>,
         end: Token<'a>,
     ) -> Result<(), SdcError> {
+        const METHOD: &str = "exactly one of -divide_by, -multiply_by and -edges";
         let mut name: Option<Token<'a>> = None;
         let mut master: Option<(String, Span)> = None;
-        let mut divide: Option<Token<'a>> = None;
-        let mut multiply: Option<Token<'a>> = None;
+        let mut method: Option<(&str, ClockRatio)> = None;
+        let mut shift = None;
+        let mut duty = None;
         let mut invert: Option<Token<'a>> = None;
         let mut source: Option<(Terminal, Span)> = None;
         let mut target: Option<(Terminal, Span)> = None;
@@ -1399,41 +1401,64 @@ impl<'a, 'n> Reader<'a, 'n> {
                         }
                     });
                 }
-                "-name" | "-divide_by" | "-multiply_by" => {
-                    let (slot, what) = match flag.text {
-                        "-name" => (&mut name, "a clock name"),
-                        "-divide_by" => (&mut divide, "a factor"),
-                        _ => (&mut multiply, "a factor"),
+                "-name" => {
+                    if name.is_some() {
+                        return Err(duplicate_flag(command.text, flag));
+                    }
+                    name = Some(self.value(flag, "a clock name", next, end)?);
+                }
+                "-divide_by" | "-multiply_by" | "-edges" => {
+                    if let Some((previous, _)) = method {
+                        if previous == flag.text {
+                            return Err(duplicate_flag(command.text, flag));
+                        }
+                        return Err(unexpected(METHOD, flag));
+                    }
+                    let value =
+                        self.value(flag, &format!("an argument to {}", flag.text), next, end)?;
+                    method = Some((flag.text, self.clock_ratio(flag.text, value)?));
+                }
+                "-edge_shift" | "-duty_cycle" => {
+                    let slot = if flag.text == "-edge_shift" {
+                        &mut shift
+                    } else {
+                        &mut duty
                     };
                     if slot.is_some() {
                         return Err(duplicate_flag(command.text, flag));
                     }
-                    *slot = Some(self.value(flag, what, next, end)?);
+                    let value =
+                        self.value(flag, &format!("an argument to {}", flag.text), next, end)?;
+                    *slot = Some((flag, value));
                 }
                 _ => return Err(unknown_flag(command.text, flag)),
             }
             at += 1;
         }
-        let factor = |token: Token<'a>| {
-            token
-                .text
-                .parse::<u32>()
+        let mut ratio = method.map(|(_, ratio)| ratio);
+        if let Some((flag, token)) = shift {
+            let Some(ClockRatio::Edges { shifts, .. }) = &mut ratio else {
+                return Err(unexpected("-edges with -edge_shift", flag));
+            };
+            *shifts =
+                self.clock_triplet(token, "three finite time offsets for -edge_shift", |word| {
+                    self.number(word, Quantity::Time, token.span).ok()
+                })?;
+        }
+        if let Some((flag, token)) = duty {
+            let Some(ClockRatio::Multiply(n)) = ratio else {
+                return Err(unexpected("-multiply_by with -duty_cycle", flag));
+            };
+            let percent = factor(token.text, token.span)
                 .ok()
-                .filter(|&factor| factor > 0)
-                .ok_or_else(|| {
-                    SdcError::new(
-                        token.span,
-                        SdcErrorKind::InvalidFactor {
-                            text: token.text.to_owned(),
-                        },
-                    )
-                })
-        };
-        let ratio = match (divide, multiply) {
-            (Some(token), None) => ClockRatio::Divide(factor(token)?),
-            (None, Some(token)) => ClockRatio::Multiply(factor(token)?),
-            _ => return Err(unexpected("one of -divide_by and -multiply_by", end)),
-        };
+                .filter(|p| (0.0..=100.0).contains(p))
+                .ok_or_else(|| unexpected("a percentage from 0 to 100 for -duty_cycle", token))?;
+            ratio = Some(ClockRatio::MultiplyWithDutyCycle { factor: n, percent });
+        }
+        let ratio = ratio.ok_or_else(|| unexpected(METHOD, end))?;
+        if let (Some(flag), ClockRatio::Edges { .. }) = (invert, ratio) {
+            return Err(unexpected("-edges without -invert", flag));
+        }
         let (source, _) = source.ok_or_else(|| unexpected("-source <port or pin>", end))?;
         let (target, _) = target.ok_or_else(|| unexpected("the port or pin of the clock", end))?;
         let (name, name_span) = match name {
@@ -1452,6 +1477,72 @@ impl<'a, 'n> Reader<'a, 'n> {
         };
         sdc.create_clock(clock)
             .map_err(|kind| SdcError::new(name_span, kind))
+    }
+
+    /// The primary waveform selection, before applying its optional modifiers.
+    fn clock_ratio(&self, flag: &str, value: Token<'a>) -> Result<ClockRatio, SdcError> {
+        if flag == "-edges" {
+            let mut previous = 0;
+            let indices = self.clock_triplet(
+                value,
+                "three strictly increasing positive integers for -edges",
+                |word| {
+                    let index: u32 = word.parse().ok()?;
+                    if index <= previous {
+                        return None;
+                    }
+                    previous = index;
+                    Some(index)
+                },
+            )?;
+            return Ok(ClockRatio::Edges {
+                indices,
+                shifts: [0.0; 3],
+            });
+        }
+        let n = value
+            .text
+            .parse::<u32>()
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| {
+                SdcError::new(
+                    value.span,
+                    SdcErrorKind::InvalidFactor {
+                        text: value.text.to_owned(),
+                    },
+                )
+            })?;
+        Ok(if flag == "-divide_by" {
+            ClockRatio::Divide(n)
+        } else {
+            ClockRatio::Multiply(n)
+        })
+    }
+
+    /// Three values in one Tcl word. Report a bad member at its own span.
+    fn clock_triplet<T>(
+        &self,
+        token: Token<'a>,
+        expected: &str,
+        mut parse: impl FnMut(&str) -> Option<T>,
+    ) -> Result<[T; 3], SdcError> {
+        let mut words = token.text.split_whitespace();
+        let [Some(a), Some(b), Some(c), None] = std::array::from_fn(|_| words.next()) else {
+            return Err(unexpected(expected, token));
+        };
+        let mut member = |word: &str| {
+            parse(word).ok_or_else(|| {
+                SdcError::new(
+                    within(self.src, token, word),
+                    SdcErrorKind::Unexpected {
+                        expected: expected.to_owned(),
+                        found: word.to_owned(),
+                    },
+                )
+            })
+        };
+        Ok([member(a)?, member(b)?, member(c)?])
     }
 
     fn set_propagated_clock(
