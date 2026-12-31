@@ -210,21 +210,21 @@ fn scan_word(cursor: &mut Cursor<'_>) {
 /// After `[`, consume `index:index]` if present. Otherwise leave the
 /// cursor after the opening bracket so ordinary word delimiters apply.
 fn scan_bus_range_tail(cursor: &mut Cursor<'_>) {
-    let start = cursor.pos();
+    let mut tail = cursor.clone();
     for &delimiter in b":]" {
-        if matches!(cursor.peek(), Some(b'+' | b'-')) {
-            cursor.bump();
+        if matches!(tail.peek(), Some(b'+' | b'-')) {
+            tail.bump();
         }
-        let digits_start = cursor.pos().offset;
-        while cursor.peek().is_some_and(|byte| byte.is_ascii_digit()) {
-            cursor.bump();
+        let digits_start = tail.pos().offset;
+        while tail.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+            tail.bump();
         }
-        if cursor.pos().offset == digits_start || cursor.peek() != Some(delimiter) {
-            cursor.rewind_to(start);
+        if tail.pos().offset == digits_start || tail.peek() != Some(delimiter) {
             return;
         }
-        cursor.bump();
+        tail.bump();
     }
+    *cursor = tail;
 }
 
 /// Whether the byte at the cursor belongs to the word being read.

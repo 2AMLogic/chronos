@@ -9,6 +9,7 @@
 use crate::liberty::{ParseError, Pos, Span};
 
 /// A cursor over the source: the byte to read next, with its position.
+#[derive(Clone)]
 pub(crate) struct Cursor<'a> {
     bytes: &'a [u8],
     pos: Pos,
@@ -55,11 +56,6 @@ impl<'a> Cursor<'a> {
                 self.pos.col += 1;
             }
         }
-    }
-
-    /// Moves the cursor back to `pos`, an earlier position it has read through.
-    pub(crate) fn rewind_to(&mut self, pos: Pos) {
-        self.pos = pos;
     }
 
     pub(crate) fn error(&self, start: Pos, message: impl Into<String>) -> ParseError {
