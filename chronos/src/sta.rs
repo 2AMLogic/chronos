@@ -1496,7 +1496,7 @@ pub fn analyze_and_build_graph<'lib>(
         &constraints.disabled,
         &constraints.case_values,
     )?;
-    let result = analyze_with_graph(netlist, &graph, constraints, spef, options)?;
+    let result = analyze_with_graph(netlist, &graph, constraints, spef, options, None)?;
     Ok((result, graph))
 }
 
@@ -1506,6 +1506,10 @@ pub fn analyze_and_build_graph<'lib>(
 /// times the arcs it holds, whatever [`AnalysisOptions::clear_preset_arcs`]
 /// of `options` says, which [`analyze_with_options`] reads when it makes
 /// the graph itself.
+///
+/// A `checks` collector receives the least slack of each kind of check at each
+/// endpoint ([`CheckSlack`]), which the result reduces to one path per endpoint
+/// and analysis. Without one no rows are collected.
 ///
 /// # Errors
 ///
@@ -1518,24 +1522,10 @@ pub(crate) fn analyze_with_graph<'a, 'lib>(
     constraints: &'a TimingConstraints,
     spef: Option<&'a Spef>,
     options: &AnalysisOptions,
+    checks: Option<&mut Vec<CheckSlack>>,
 ) -> Result<TimingResult, StaError> {
-    analyze_with_checks(netlist, graph, constraints, spef, options).map(|(result, _)| result)
-}
-
-/// [`analyze_with_graph`], also stating the least slack of each kind of
-/// check at each endpoint ([`CheckSlack`]), which the result reduces to one
-/// path per endpoint and analysis.
-pub(crate) fn analyze_with_checks<'a, 'lib>(
-    netlist: &'a Netlist<'lib>,
-    graph: &'a TimingGraph<'lib>,
-    constraints: &'a TimingConstraints,
-    spef: Option<&'a Spef>,
-    options: &AnalysisOptions,
-) -> Result<(TimingResult, Vec<CheckSlack>), StaError> {
     let constraints = generated::resolve(netlist, graph, constraints, spef, options)?;
-    let mut analyzer = Analyzer::new(netlist, graph, &constraints, spef, options)?;
-    let result = analyzer.run()?;
-    Ok((result, std::mem::take(&mut analyzer.check_slacks)))
+    Analyzer::new(netlist, graph, &constraints, spef, options)?.run(checks)
 }
 
 /// Analyzes the timing of `netlist` as [`analyze_with_options`] does, and also
@@ -1671,7 +1661,7 @@ pub fn analyze_detailed(
     )?;
     let constraints = generated::resolve(netlist, &graph, constraints, spef, options)?;
     let mut analyzer = Analyzer::new(netlist, &graph, &constraints, spef, options)?;
-    let result = analyzer.run()?;
+    let result = analyzer.run(None)?;
     Ok(TimingDetail {
         nets: result.loads.clone(),
         result,
@@ -3804,9 +3794,6 @@ pub(crate) struct Analyzer<'a, 'lib> {
     max_arrivals_per_vertex: usize,
     /// The most sweeps over the latches of the graph under one analysis.
     max_latch_passes: usize,
-    /// The least slack at each endpoint under each kind of check and each
-    /// analysis, as [`Analyzer::run`] states it: empty until it has run.
-    check_slacks: Vec<CheckSlack>,
     /// The inferred clock gating checks of each enable pin, once the clock
     /// network has been swept.
     gating: BTreeMap<VertexId, GatingCheck>,
@@ -3874,7 +3861,6 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             slews: SlewScale::new(&options.slew_thresholds)?,
             max_arrivals_per_vertex: options.max_arrivals_per_vertex,
             max_latch_passes: options.max_latch_passes,
-            check_slacks: Vec::new(),
             gating: BTreeMap::new(),
             clock_reconvergence: options.clock_reconvergence,
             separate_launches,
@@ -4101,7 +4087,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         })
     }
 
-    fn run(&mut self) -> Result<TimingResult, StaError> {
+    /// Times every endpoint. A `checks` collector receives the least slack at
+    /// each endpoint under each kind of check and each analysis.
+    fn run(&mut self, mut checks: Option<&mut Vec<CheckSlack>>) -> Result<TimingResult, StaError> {
         self.check_numbers()?;
         self.starts = self.find_starts()?;
         let mut endpoints = self.endpoints()?;
@@ -4110,12 +4098,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let unchecked_gates = self.infer_gating(&mut endpoints);
         self.source_paths = self.source_paths()?;
         let mut paths = Vec::new();
-        let mut checks = Vec::new();
         let mut seen = vec![false; self.constraints.exceptions.len()];
         let mut untimed = Vec::new();
         for endpoint in &endpoints {
             for analysis in ANALYSES {
-                match self.path(endpoint, analysis, &mut seen, &mut checks)? {
+                match self.path(endpoint, analysis, &mut seen, checks.as_deref_mut())? {
                     Some(path) => paths.push(path),
                     None => untimed.push(UntimedEndpoint {
                         pin: endpoint.pin.clone(),
@@ -4124,7 +4111,6 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 }
             }
         }
-        self.check_slacks = checks;
         // An output port without an output delay or a delay bound is not in
         // `endpoints`; it is an endpoint all the same, and nothing times it.
         for vertex in &self.graph.vertices {
@@ -6517,14 +6503,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     }
 
     /// The worst path to `endpoint` under `analysis`, or `None` when nothing
-    /// reaches it. States the least slack of each kind of check the paths
-    /// belong to in `checks`, before the worst of them is kept.
+    /// reaches it. A `checks` collector receives the least slack of each kind
+    /// of check the paths belong to, before the worst of them is kept.
     fn path(
         &self,
         endpoint: &Endpoint<'_>,
         analysis: Analysis,
         seen: &mut [bool],
-        checks: &mut Vec<CheckSlack>,
+        checks: Option<&mut Vec<CheckSlack>>,
     ) -> Result<Option<Path>, StaError> {
         match endpoint.kind {
             End::Output(output) => self.output_path(endpoint, output, analysis, seen, checks),
@@ -6540,7 +6526,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         output: &'a [IoDelay],
         analysis: Analysis,
         seen: &mut [bool],
-        checks: &mut Vec<CheckSlack>,
+        checks: Option<&mut Vec<CheckSlack>>,
     ) -> Result<Option<Path>, StaError> {
         let mut worst: Option<(Trace, Times, Option<CaptureClock<'_>>)> = None;
         self.output_times(
@@ -6577,7 +6563,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             times,
             borrows,
         );
-        if let Some(path) = &path {
+        if let (Some(checks), Some(path)) = (checks, &path) {
             checks.push(CheckSlack {
                 endpoint: path.endpoint.clone(),
                 check: CheckKind::Output,
@@ -6716,9 +6702,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// analysis, subject to any timing exceptions. Recovery, removal and
     /// non-sequential checks cover the data edges with constraint tables.
     ///
-    /// The least slack of each kind of check among these paths is stated in
-    /// `checks`, so that a setup and a recovery check at one pin, which this
-    /// keeps one path for, each keep their own.
+    /// A `checks` collector receives the least slack of each kind of check
+    /// among these paths, so that a setup and a recovery check at one pin,
+    /// which this keeps one path for, each keep their own.
     ///
     /// # Errors
     ///
@@ -6729,7 +6715,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         endpoint: &Endpoint<'_>,
         analysis: Analysis,
         seen: &mut [bool],
-        checks: &mut Vec<CheckSlack>,
+        checks: Option<&mut Vec<CheckSlack>>,
     ) -> Result<Option<Path>, StaError> {
         type Kept<'a> = (
             Trace,
@@ -6740,6 +6726,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         );
         let mut worst: Option<Kept<'_>> = None;
         let mut by_kind: BTreeMap<CheckKind, f64> = BTreeMap::new();
+        let collect = checks.is_some();
         self.check_times(
             endpoint,
             analysis,
@@ -6767,7 +6754,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 // over a falling one.
                 let slack = times.slack;
                 let kind = capture.check.kind();
-                if let Some(kind) = kind {
+                if let Some(kind) = kind.filter(|_| collect) {
                     by_kind
                         .entry(kind)
                         .and_modify(|kept| *kept = kept.min(slack))
@@ -6784,12 +6771,14 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let Some((data, capture_points, clock, times, kind)) = worst else {
             return Ok(None);
         };
-        checks.extend(by_kind.into_iter().map(|(check, slack)| CheckSlack {
-            endpoint: endpoint.pin.clone(),
-            check,
-            analysis,
-            slack,
-        }));
+        if let Some(checks) = checks {
+            checks.extend(by_kind.into_iter().map(|(check, slack)| CheckSlack {
+                endpoint: endpoint.pin.clone(),
+                check,
+                analysis,
+                slack,
+            }));
+        }
         // The latch the path ends at borrows last, after the ones it goes
         // through.
         let mut borrows = self.crossed_borrows(analysis, &data)?;
@@ -11987,7 +11976,7 @@ mod tests {
         };
         let graph = build(&netlist)?;
         let mut analyzer = Analyzer::new(&netlist, &graph, &constraints, Some(&spef), &options)?;
-        let timing = analyzer.run()?;
+        let timing = analyzer.run(None)?;
 
         for (pin, to, _, _, delay_ff, slew_ff, stimulus) in rc_pipeline_drivers::FITTED {
             let input = timing
@@ -12071,7 +12060,7 @@ mod tests {
         };
         let graph = build(&netlist)?;
         let mut analyzer = Analyzer::new(&netlist, &graph, &constraints, Some(&spef), &options)?;
-        let timing = analyzer.run()?;
+        let timing = analyzer.run(None)?;
         with(&analyzer, &netlist, &graph, &timing)
     }
 
@@ -12447,7 +12436,7 @@ mod tests {
             Some(&wire),
             &options(WireModel::EffectiveCapacitanceRampWire),
         )?;
-        analyzer.run()?;
+        analyzer.run(None)?;
         let (fit, _, driver_slew, wires) =
             fit_and_wires(&analyzer, &netlist, &graph, "ckbuf/ZN", Transition::Rise)?;
         assert_eq!(fit.source.ramp_ps, 0.0);
@@ -12732,7 +12721,7 @@ mod tests {
             let graph = build(&netlist)?;
             let mut analyzer =
                 Analyzer::new(&netlist, &graph, &constraints, Some(&spef), &options)?;
-            analyzer.run()?;
+            analyzer.run(None)?;
             let (fit, driver_delay, driver_slew, wires) =
                 fit_and_wires(&analyzer, &netlist, &graph, "ckbuf/ZN", Transition::Rise)?;
             let (lower, upper) = analyzer.slews.levels(Transition::Rise);

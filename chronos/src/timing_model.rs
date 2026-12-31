@@ -1420,8 +1420,15 @@ impl<'a, 'lib> Block<'a, 'lib> {
             slew_thresholds: self.library.slew_thresholds,
             ..AnalysisOptions::default()
         };
-        sta::analyze_with_graph(self.netlist, &self.graph, constraints, self.spef, &options)
-            .map_err(ModelError::Analysis)
+        sta::analyze_with_graph(
+            self.netlist,
+            &self.graph,
+            constraints,
+            self.spef,
+            &options,
+            None,
+        )
+        .map_err(ModelError::Analysis)
     }
 
     fn pin_name(&self, v: VertexId) -> String {

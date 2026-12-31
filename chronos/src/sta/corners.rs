@@ -45,7 +45,7 @@ use crate::netlist::{link, LinkError, Module, Netlist};
 use crate::spef::Spef;
 
 use super::{
-    analyze_with_checks, Analysis, AnalysisOptions, CheckKind, CheckSlack, StaError,
+    analyze_with_graph, Analysis, AnalysisOptions, CheckKind, CheckSlack, StaError,
     TimingConstraints, TimingResult,
 };
 
@@ -377,12 +377,14 @@ fn analyze_corner<'lib>(
             );
         }
     }
-    let (result, checks) = analyze_with_checks(
+    let mut checks = Vec::new();
+    let result = analyze_with_graph(
         bound.netlist(),
         bound.graph(),
         constraints,
         corner.spef,
         &corner.options,
+        Some(&mut checks),
     )
     .map_err(|error| CornerError::Analysis {
         corner: corner.name.clone(),
