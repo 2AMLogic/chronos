@@ -87,6 +87,10 @@ pub(super) fn header(name: &str, sweep: &Sweep, t: &Thresholds) -> String {
     index_1 ("{slews}");
     index_2 ("{}");
   }}
+  lu_table_template (pulse_width) {{
+    variable_1 : related_pin_transition;
+    index_1 ("{slews}");
+  }}
   lu_table_template (constraint) {{
     variable_1 : related_pin_transition;
     variable_2 : constrained_pin_transition;
@@ -279,6 +283,11 @@ fn constraint(out: &mut String, check: &Constraint, columns: usize) {
         check.related, check.timing_type
     )
     .unwrap();
+    let template = if check.timing_type == "min_pulse_width" {
+        "pulse_width"
+    } else {
+        "constraint"
+    };
     for (name, values) in [
         ("rise_constraint", &check.rise),
         ("fall_constraint", &check.fall),
@@ -287,7 +296,7 @@ fn constraint(out: &mut String, check: &Constraint, columns: usize) {
         if let Some(values) = values {
             writeln!(
                 out,
-                "        {name} (constraint) {{\n          values ({});\n        }}",
+                "        {name} ({template}) {{\n          values ({});\n        }}",
                 rows(values, columns)
             )
             .unwrap();

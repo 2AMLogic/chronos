@@ -86,7 +86,7 @@ use std::collections::BTreeMap;
 
 /// The output of a capture must end within this fraction of the supply of
 /// the rail it should hold.
-const CAPTURE_TOLERANCE: f64 = 0.05;
+pub(super) const CAPTURE_TOLERANCE: f64 = 0.05;
 
 /// Power windows need to include the charge that returns to the supply
 /// after the output has already reached its rail. Allow at least 2 ns for
@@ -1543,6 +1543,17 @@ pub(crate) fn characterize(
     report.searches[first_search..].sort_by_key(|s| cell.pins.iter().position(|p| p.name == s.pin));
 
     let (leakage, powers) = power(job, &flop, ff)?;
+    constraints.push(super::pulse::table(
+        job,
+        Pins {
+            clock: flop.clock,
+            data: flop.data,
+            clock_edge: flop.edge,
+        },
+        observed,
+        None,
+        &mut report.pulse_widths,
+    )?);
     write::cell(
         text,
         cell,

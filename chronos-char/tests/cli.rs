@@ -318,7 +318,13 @@ fn two_corners_match_direct_characterization_and_time_a_design() {
         assert_eq!(c["cells"][0]["status"], "completed");
         assert_eq!(c["cells"][1]["status"], "completed");
         assert_eq!(searches.searches.len(), 16);
-        let trials: usize = searches.searches.iter().map(|s| s.runs).sum();
+        assert_eq!(searches.pulse_widths.len(), 4);
+        let trials: usize = searches
+            .searches
+            .iter()
+            .map(|s| s.runs)
+            .chain(searches.pulse_widths.iter().map(|p| p.runs))
+            .sum();
         assert!(c["cells"][1]["simulator_invocations"].as_u64().unwrap() > trials as u64);
         let lib = out.join(format!("{name}.lib"));
         assert_eq!(fs::read_to_string(&lib).unwrap(), expected, "{name}");
@@ -349,7 +355,7 @@ fn two_corners_match_direct_characterization_and_time_a_design() {
         let timing: Value = serde_json::from_slice(&timed.stdout).unwrap();
         let endpoints = timing["endpoints"].as_array().unwrap();
         eprintln!("{name} ({voltage} V, {temperature} °C): {} processes, {} constraint points match the direct run, {} timed endpoints",
-            c["simulator_invocations"], searches.searches.len(), endpoints.len());
+            c["simulator_invocations"], searches.searches.len() + searches.pulse_widths.len(), endpoints.len());
         for pin in ["cap/D", "q"] {
             for analysis in ["min", "max"] {
                 assert!(

@@ -564,6 +564,7 @@ fn mos_latches_time_as_characterized() {
             s.cell, s.pin, s.check, s.edge, s.margin_ps, s.runs
         );
     }
+    common::pulse::compare(&lib, &report, &SWEEP);
     // The engine reads the library and times a design with each latch.
     common::latch_stages(&lib, "LATH", "E", "D", &["Q"]);
     common::latch_stages(&lib, "LATL", "E", "D", &["Q", "QN"]);
@@ -1311,6 +1312,15 @@ struct PowerRecorded<'a> {
 }
 
 impl Simulator for PowerRecorded<'_> {
+    fn pulse(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        p: &chronos_char::PulseTrial,
+    ) -> Result<[f64; 2], Error> {
+        self.backend.pulse(cell, corner, p)
+    }
+
     fn validate_cells(&self, cells: &[Cell]) -> Result<(), Error> {
         self.backend.validate_cells(cells)
     }

@@ -1060,6 +1060,7 @@ fn mos_flip_flops_capture_at_the_reported_margins() {
             s.cell, s.pin, s.check, s.edge, s.margin_ps, s.runs
         );
     }
+    common::pulse::compare(&lib, &report, &SWEEP);
     // The engine reads the library and checks a two-flop pipeline with it.
     common::pipeline(&lib, "DFF", true);
     common::pipeline(&lib, "DFFN", false);
@@ -1260,6 +1261,20 @@ fn loaded_output_hold_does_not_depend_on_the_margin() {
     // The DFF cell of the skeleton alone.
     let skeleton = format!("{}}}", SKELETON.split("  cell (DFFN)").next().unwrap());
     let (_, report) = characterize_with_report(&skeleton, &sweep, &simulator).unwrap();
+    // On this load 100 ps is ample for the data margins, but too short
+    // for the clock's high pulse to retain either new bit.
+    let high_widths: Vec<_> = report
+        .pulse_widths
+        .iter()
+        .filter(|p| p.edge == Rise)
+        .collect();
+    assert_eq!(high_widths.len(), sweep.slews_ps.len());
+    for point in high_widths {
+        assert!(
+            point.width_ps > SETTINGS.limits.limit_ps && point.width_ps <= 150.0,
+            "{point:?}"
+        );
+    }
     eprintln!(
         "{:?}",
         report
@@ -1948,6 +1963,15 @@ struct PowerRecorded<'a> {
 }
 
 impl Simulator for PowerRecorded<'_> {
+    fn pulse(
+        &self,
+        cell: &Cell,
+        corner: Corner,
+        p: &chronos_char::PulseTrial,
+    ) -> Result<[f64; 2], Error> {
+        self.backend.pulse(cell, corner, p)
+    }
+
     fn validate_cells(&self, cells: &[Cell]) -> Result<(), Error> {
         self.backend.validate_cells(cells)
     }

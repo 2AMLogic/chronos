@@ -325,6 +325,20 @@ pub(crate) fn characterize(
 
     let through = through.expect("a latch has an output");
     let (leakage, powers) = power(job, &latch, model, &through)?;
+    constraints.push(super::pulse::table(
+        job,
+        Pins {
+            clock: latch.enable,
+            data: latch.data,
+            clock_edge: latch.opening,
+        },
+        observed,
+        Some(super::pulse::Isolation {
+            hold: &constraints[1],
+            through: &through.values,
+        }),
+        &mut report.pulse_widths,
+    )?);
     write::cell(
         text,
         cell,
