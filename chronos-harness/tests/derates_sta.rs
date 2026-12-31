@@ -2,7 +2,7 @@
 //!
 //! Every `.sdc` file under `fixtures/reg_to_reg/derates/` states one or more
 //! `set_timing_derate` commands on top of the fixture's own constraints, on
-//! the whole design or on named cells and nets, on delays or on checks.
+//! the whole design or on named instances, library cells and nets, on delays or on checks.
 //! The cases named `wire*` read the parasitics of `wire.spef` beside them,
 //! which extracts the net `n1`, so that a `-net_delay` factor has a wire to
 //! scale. Each case is analyzed and compared with the report OpenSTA 3.1.0
@@ -742,7 +742,7 @@ fn the_derate_cases_match_the_captured_oracle_reports() -> R<()> {
         differential(fixture, &name, &sdc, spef.as_deref(), parse_report(&text))?;
         count += 1;
     }
-    assert_eq!(count, 13, "one captured report per case");
+    assert_eq!(count, 17, "one captured report per case");
     Ok(())
 }
 
@@ -837,6 +837,80 @@ fn a_factor_on_a_cell_overrides_the_design_wide_one_on_that_cell_alone() -> R<()
     Ok(())
 }
 
+#[test]
+fn library_cell_delays_select_the_data_or_propagated_clock_arcs() -> R<()> {
+    let (_, result, _) = compared("lib_data")?;
+    let max = path(&result, "ff2/D", Analysis::Max);
+    stage(max, false, "ckbuf1/Z", LAUNCH, None);
+    stage(max, false, "u1/ZN", SETUP_DATA[1], None);
+    stage(max, false, "ubuf/Z", SETUP_DATA[2] * 1.1, Some(1.1));
+    let min = path(&result, "ff2/D", Analysis::Min);
+    stage(min, true, "ckbuf2/Z", CAPTURE, None);
+    stage(min, false, "u1/ZN", HOLD_DATA[1] * 0.9, Some(0.9));
+    stage(min, false, "ubuf/Z", HOLD_DATA[2] * 0.9, Some(0.9));
+
+    let (_, result, _) = compared("lib_clock")?;
+    let max = path(&result, "ff2/D", Analysis::Max);
+    stage(max, false, "ckbuf1/Z", LAUNCH * 1.2, Some(1.2));
+    stage(max, true, "ckbuf2/Z", CAPTURE, None);
+    data_stages(max, &nominal(&SETUP_DATA));
+    let min = path(&result, "ff2/D", Analysis::Min);
+    stage(min, false, "ckbuf1/Z", LAUNCH, None);
+    stage(min, true, "ckbuf2/Z", CAPTURE * 1.2, Some(1.2));
+    data_stages(min, &nominal(&HOLD_DATA));
+    Ok(())
+}
+
+#[test]
+fn a_qualified_factor_follows_its_library_when_corners_are_relinked() -> R<()> {
+    let fixture = fixture()?;
+    let library = design::library()?;
+    let mut other = library.clone();
+    other.name = "other".into();
+    let (netlist, constraints) = design::load(fixture, &library, case("lib_data")?)?;
+    let corners = [
+        sta::Corner::new("selected", &library),
+        sta::Corner::new("other", &other),
+    ];
+    let result = sta::analyze_linked_corners(&netlist, &constraints, &corners)?;
+    let selected = path(&result.corners[0].result, "ff2/D", Analysis::Max);
+    let other = path(&result.corners[1].result, "ff2/D", Analysis::Max);
+    stage(selected, false, "ubuf/Z", SETUP_DATA[2] * 1.1, Some(1.1));
+    stage(other, false, "ubuf/Z", SETUP_DATA[2], None);
+    Ok(())
+}
+
+#[test]
+fn each_factor_uses_the_most_specific_setting_in_either_command_order() -> R<()> {
+    let (_, result, _) = compared("lib_overlap")?;
+    for (analysis, data, instance, buf, design) in [
+        (Analysis::Max, SETUP_DATA, 1.3, 1.2, 1.1),
+        (Analysis::Min, HOLD_DATA, 0.7, 0.8, 0.9),
+    ] {
+        let path = path(&result, "ff2/D", analysis);
+        stage(path, false, "ckbuf1/Z", LAUNCH * instance, Some(instance));
+        stage(path, false, "ubuf/Z", data[2] * buf, Some(buf));
+        stage(path, false, "u1/ZN", data[1] * design, Some(design));
+        stage(path, false, "ff1/Q", data[0] * design, Some(design));
+    }
+    checked(
+        path(&result, "ff1/D", Analysis::Max),
+        Adjustment::Setup(13.0),
+        1.6,
+    );
+    checked(
+        path(&result, "ff2/D", Analysis::Max),
+        Adjustment::Setup(SETUP),
+        1.5,
+    );
+    checked(
+        path(&result, "ff2/D", Analysis::Min),
+        Adjustment::Hold(HOLD),
+        0.65,
+    );
+    Ok(())
+}
+
 /// A net named by itself takes its own factor on its extracted wire, in place
 /// of the design-wide one; the cells keep theirs.
 #[test]
@@ -875,7 +949,11 @@ fn checked(path: &Path, check: Adjustment, factor: f64) {
 fn a_check_factor_scales_the_library_check_alone() -> R<()> {
     let fixture = fixture()?;
     let (_, baseline) = analyze(fixture, &fixture.sdc(), None)?;
-    for (name, ff2_setup, ff2_hold) in [("check_global", 1.3, 0.8), ("check_instance", 1.6, 0.5)] {
+    for (name, ff1_setup, ff1_hold, ff2_setup, ff2_hold) in [
+        ("check_global", 1.3, 0.8, 1.3, 0.8),
+        ("check_instance", 1.3, 0.8, 1.6, 0.5),
+        ("lib_check", 1.4, 0.7, 1.4, 0.7),
+    ] {
         let (_, result, native) = compared(name)?;
         for found in &result.paths {
             let nominal = path(&baseline, &found.endpoint, found.analysis);
@@ -887,11 +965,10 @@ fn a_check_factor_scales_the_library_check_alone() -> R<()> {
         checked(max, Adjustment::Setup(SETUP), ff2_setup);
         let min = path(&result, "ff2/D", Analysis::Min);
         checked(min, Adjustment::Hold(HOLD), ff2_hold);
-        // ff1, which no command names, keeps the design-wide factors.
         let max = path(&result, "ff1/D", Analysis::Max);
-        checked(max, Adjustment::Setup(13.0), 1.3);
+        checked(max, Adjustment::Setup(13.0), ff1_setup);
         let min = path(&result, "ff1/D", Analysis::Min);
-        checked(min, Adjustment::Hold(5.0), 0.8);
+        checked(min, Adjustment::Hold(5.0), ff1_hold);
         assert_eq!(path(&result, "dout", Analysis::Max).check_derate, None);
 
         // The report states the factor beside the scaled term alone.

@@ -161,12 +161,15 @@ pub struct TimingDerate {
     /// What the commands naming cells state, by the index of the instance in
     /// [`Netlist::instances`]: its cell delay arcs and its library checks.
     pub instances: BTreeMap<usize, ObjectDerate>,
+    /// Factors for every instance of a Liberty cell, keyed by library name
+    /// and then cell name so a different corner library can have its own factors.
+    pub lib_cells: BTreeMap<String, BTreeMap<String, ObjectDerate>>,
     /// What the commands naming nets state: the delay of each net's
     /// extracted wire.
     pub nets: BTreeMap<NetId, ObjectDerate>,
 }
 
-/// The factors stated on one cell instance or one net, for each analysis.
+/// The factors stated on one cell instance, Liberty cell or net, for each analysis.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ObjectDerate {
     /// What `-early` states.
@@ -176,9 +179,8 @@ pub struct ObjectDerate {
 }
 
 /// The factors of one analysis on one object. Each is `None` until a command
-/// naming the object sets it, and the design-wide factor applies until then.
-/// A factor set here overrides the design-wide one, whichever command came
-/// first.
+/// naming the object sets it. Each unset factor falls back to the next
+/// enclosing scope: the Liberty cell for an instance, then the design.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct LocalDerate {
     /// The delay on a clock path: the cell delay of an instance, or the wire
@@ -197,6 +199,7 @@ impl Default for TimingDerate {
             early: PathDerate::default(),
             late: PathDerate::default(),
             instances: BTreeMap::new(),
+            lib_cells: BTreeMap::new(),
             nets: BTreeMap::new(),
         }
     }
@@ -263,7 +266,7 @@ impl TimingDerate {
 impl ObjectDerate {
     /// Sets on the analyses `bound` names, or on both, the factor of the
     /// delays on the paths `clock` and `data` name (both where neither is
-    /// named) if `delay`, and of the checks if `check`.
+    /// named) if `delay`, and of the data-path checks if `check`.
     fn set(
         &mut self,
         bound: Option<Bound>,
@@ -283,7 +286,7 @@ impl ObjectDerate {
             if delay && (data || !clock) {
                 local.data = Some(factor);
             }
-            if check {
+            if check && (data || !clock) {
                 local.check = Some(factor);
             }
         }
@@ -1453,11 +1456,49 @@ impl<'n> Constraints<'n> {
     ) -> Result<(), SdcErrorKind> {
         derate_factor(factor)?;
         self.check_objects(&PathObjects::Cells(cells.to_vec()))?;
-        let check = check && (data || !clock);
         for &cell in cells {
             let object = self.derate.instances.entry(cell).or_default();
             object.set(bound, clock, data, delay, check, factor);
         }
+        Ok(())
+    }
+
+    /// Sets a delay or check factor on every instance of `qualified` in the
+    /// linked library. Path and analysis selection follow [`Self::set_cell_derate`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::InvalidDerate`] for a nonpositive or nonfinite
+    /// factor and [`SdcErrorKind::UnknownLibCell`] for an unresolved `library/cell`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_lib_cell_derate(
+        &mut self,
+        qualified: &str,
+        bound: Option<Bound>,
+        clock: bool,
+        data: bool,
+        delay: bool,
+        check: bool,
+        factor: f64,
+    ) -> Result<(), SdcErrorKind> {
+        derate_factor(factor)?;
+        let library = self.netlist.library;
+        let cell = qualified
+            .strip_prefix(library.name.as_str())
+            .and_then(|suffix| suffix.strip_prefix('/'))
+            .and_then(|name| library.cell(name))
+            .ok_or_else(|| SdcErrorKind::UnknownLibCell {
+                name: qualified.to_owned(),
+            })?;
+        let cells = self
+            .derate
+            .lib_cells
+            .entry(library.name.clone())
+            .or_default();
+        cells
+            .entry(cell.name.clone())
+            .or_default()
+            .set(bound, clock, data, delay, check, factor);
         Ok(())
     }
 

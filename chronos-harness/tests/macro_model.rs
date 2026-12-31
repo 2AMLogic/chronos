@@ -1125,6 +1125,13 @@ fn a_parent_derates_a_nominal_macro_arc_once() -> R<()> {
         let mut named = constraints.clone();
         named.derate.instances.insert(0, Default::default());
         assert_eq!(model(&named), Err(ModelError::TimingDerate));
+        named.derate = sdc::parse(
+            "set_timing_derate -late 1.2 [get_lib_cells chronos_test_stdcells/BUF]",
+            &flat,
+            &library,
+        )?
+        .derate;
+        assert_eq!(model(&named), Err(ModelError::TimingDerate));
         let model = model(&constraints)?;
         let flat_timing = time(&flat, &constraints, spef)?;
         for (analysis, factor) in [(Analysis::Min, 0.9), (Analysis::Max, 1.1)] {

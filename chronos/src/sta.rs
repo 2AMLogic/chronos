@@ -739,11 +739,17 @@
 //! recovery check by the late factor, a hold or a removal check by the early
 //! one, and the setup time a latch holds back from what it can lend by the
 //! late one. The margins of `set_clock_gating_check` are not library values
-//! and are not scaled. A factor stated on a cell instance or a net
-//! ([`TimingDerate::instances`](crate::sdc::TimingDerate::instances),
-//! [`TimingDerate::nets`](crate::sdc::TimingDerate::nets)) takes the place of
-//! the design-wide one for the arcs and checks of that instance, or the wire
-//! of that net.
+//! and are not scaled.
+//!
+//! Each cell arc or check takes the most specific factor set for its
+//! analysis, path and kind. The sweep looks up the instance first, then
+//! its qualified Liberty cell, then the design. Each extracted wire takes
+//! its net factor if set and the design-wide wire factor otherwise.
+//! In the `reg_to_reg/derates/lib_overlap.sdc` setup path, OpenSTA 3.1.0
+//! scales the launch buffer `ckbuf1/Z` by its instance factor of 1.3
+//! (29.5100 ps), the data buffer `ubuf/Z` by the BUF factor of 1.2
+//! (25.8180 ps), and the inverter `u1/ZN` by the design factor of 1.1
+//! (32.2300 ps). The early commands exercise the opposite scope order.
 //!
 //! A reported path states at each pin the factor that scaled its stage
 //! ([`PathPoint::derate`]) beside the scaled increment
@@ -4558,7 +4564,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         Ok(values)
     }
 
-    /// Checks the factors stated on single cells and nets.
+    /// Checks the factors stated on instances, library cells and nets.
     fn check_object_derates(&self) -> Result<(), StaError> {
         let derate = &self.constraints.derate;
         let cells = derate
@@ -4569,7 +4575,12 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             .nets
             .iter()
             .map(|(net, object)| (format!("net bit #{}", net.0), object));
-        for (name, object) in cells.chain(nets) {
+        let lib_cells = derate.lib_cells.iter().flat_map(|(library, cells)| {
+            cells
+                .iter()
+                .map(move |(cell, object)| (format!("library cell {library}/{cell}"), object))
+        });
+        for (name, object) in cells.chain(lib_cells).chain(nets) {
             for analysis in ANALYSES {
                 let local = object_analysis(object, analysis);
                 for factor in [local.clock, local.data, local.check].into_iter().flatten() {
@@ -6161,9 +6172,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             Analysis::Max => &derate.late,
         };
         let paths = if clock { &paths.clock } else { &paths.data };
-        // A factor stated on the net or on the cell overrides the design's.
-        let local = |object: Option<&ObjectDerate>| {
-            let local = object_analysis(object?, analysis);
+        let path_factor = |local: &LocalDerate| {
             if clock {
                 local.clock
             } else {
@@ -6172,19 +6181,43 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         };
         match &edge.kind {
             EdgeKind::Net(net) => match self.wire_to.get(edge.to.0) {
-                Some(wire) if wire.iter().any(Option::is_some) => {
-                    local(derate.nets.get(net)).unwrap_or(paths.net)
-                }
+                Some(wire) if wire.iter().any(Option::is_some) => derate
+                    .nets
+                    .get(net)
+                    .and_then(|object| path_factor(object_analysis(object, analysis)))
+                    .unwrap_or(paths.net),
                 _ => 1.0,
             },
-            EdgeKind::Arc { .. } => {
-                let instance = match self.terminal(edge.to.0) {
-                    Terminal::Pin { instance, .. } => derate.instances.get(&instance),
-                    Terminal::Port(_) => None,
-                };
-                local(instance).unwrap_or(paths.cell)
-            }
+            EdgeKind::Arc { .. } => self
+                .cell_derate(edge.to, analysis, path_factor)
+                .unwrap_or(paths.cell),
         }
+    }
+
+    /// Looks up one factor at a time so an instance can override its library
+    /// cell on one path or check and inherit the other settings.
+    fn cell_derate(
+        &self,
+        pin: VertexId,
+        analysis: Analysis,
+        select: impl Fn(&LocalDerate) -> Option<f64>,
+    ) -> Option<f64> {
+        let Terminal::Pin { instance, .. } = self.terminal(pin.0) else {
+            return None;
+        };
+        let derate = &self.constraints.derate;
+        let factor = |object: &ObjectDerate| select(object_analysis(object, analysis));
+        derate
+            .instances
+            .get(&instance)
+            .and_then(factor)
+            .or_else(|| {
+                derate
+                    .lib_cells
+                    .get(&self.netlist.library.name)?
+                    .get(&self.netlist.instances[instance].cell.name)
+                    .and_then(factor)
+            })
     }
 
     /// The factor on the library check values of the pin `v` under
@@ -6192,17 +6225,11 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// or a removal check the early one.
     fn check_derate(&self, v: VertexId, analysis: Analysis) -> f64 {
         let derate = &self.constraints.derate;
-        let local = match self.terminal(v.0) {
-            Terminal::Pin { instance, .. } => derate
-                .instances
-                .get(&instance)
-                .and_then(|object| object_analysis(object, analysis).check),
-            Terminal::Port(_) => None,
-        };
-        local.unwrap_or(match analysis {
-            Analysis::Min => derate.early.check,
-            Analysis::Max => derate.late.check,
-        })
+        self.cell_derate(v, analysis, |local| local.check)
+            .unwrap_or(match analysis {
+                Analysis::Min => derate.early.check,
+                Analysis::Max => derate.late.check,
+            })
     }
 
     /// The ideal network latency the waveform `source` pays on the edge `e`:

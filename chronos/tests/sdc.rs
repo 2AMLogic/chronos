@@ -3766,13 +3766,17 @@ fn a_timing_derate_on_objects_or_checks_sets_them_alone() -> R<()> {
     ] {
         assert!(parse_sdc(command, &netlist, &library).is_err(), "{command}");
     }
-    let error = parse_sdc(
-        "set_timing_derate -late 1.1 [get_lib_cells BUF]",
+    // A query can name a library cell with no instance in this netlist.
+    let sdc = parse_sdc(
+        "set_timing_derate -late 1.2 [get_lib_cells chronos_test_stdcells/BUF chronos_test_stdcells/NAND2]",
         &netlist,
         &library,
-    )
-    .expect_err("get_lib_cells is not read");
-    assert!(error.to_string().contains("get_lib_cells"), "{error}");
+    )?;
+    let cells = &sdc.derate.lib_cells[&library.name];
+    assert_eq!(cells.len(), 2);
+    assert_eq!(cells["BUF"], late(both(1.2)));
+    assert_eq!(cells["NAND2"], late(both(1.2)));
+    assert!(sdc.derate.instances.is_empty());
     Ok(())
 }
 
@@ -3811,6 +3815,12 @@ fn a_timing_derate_refuses_what_it_does_not_read_at_the_argument() -> R<()> {
         // What an object list cannot be, and what its kind of object has not.
         (
             "set_timing_derate -late -net_delay 1.1 [get_cells u1]",
+            unsupported("-net_delay on cells"),
+            "-net_delay",
+            0,
+        ),
+        (
+            "set_timing_derate -late -net_delay 1.1 [get_lib_cells chronos_test_stdcells/BUF]",
             unsupported("-net_delay on cells"),
             "-net_delay",
             0,
@@ -3859,7 +3869,7 @@ fn a_timing_derate_refuses_what_it_does_not_read_at_the_argument() -> R<()> {
         ),
         (
             "set_timing_derate -late -cell_delay 1.1 1.2",
-            unsupported("an object named outside get_cells or get_nets"),
+            unsupported("an object named outside a derate query"),
             "1.2",
             0,
         ),
@@ -3904,6 +3914,14 @@ fn a_timing_derate_refuses_what_it_does_not_read_at_the_argument() -> R<()> {
             0,
         ),
         (
+            "set_timing_derate -late 0 [get_lib_cells chronos_test_stdcells/BUF]",
+            SdcErrorKind::InvalidDerate {
+                text: "0".to_owned(),
+            },
+            "0",
+            0,
+        ),
+        (
             "set_timing_derate -early 0",
             SdcErrorKind::InvalidDerate {
                 text: "0".to_owned(),
@@ -3931,6 +3949,20 @@ fn a_timing_derate_refuses_what_it_does_not_read_at_the_argument() -> R<()> {
             error.to_string(),
             format!("{}: {}", error.span.start, error.kind)
         );
+    }
+
+    for invalid in ["BUF", "chronos_test_stdcells/UNKNOWN", "other/BUF"] {
+        let command = format!(
+            "set_timing_derate -late 1.1 [get_lib_cells {{chronos_test_stdcells/INV {invalid}}}]"
+        );
+        let error = refused(&command, &netlist, &library)?;
+        assert_eq!(
+            error.kind,
+            SdcErrorKind::UnknownLibCell {
+                name: invalid.to_owned()
+            }
+        );
+        assert_eq!(text_at(&command, error.span)?, invalid);
     }
 
     // Neither -early nor -late is refused at the end of the command, and a

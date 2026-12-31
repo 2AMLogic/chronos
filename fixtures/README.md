@@ -209,6 +209,10 @@ fixture's own constraints and the derate commands, compared with OpenSTA
 | `wire_local.sdc` | a factor on the wire of `n1` by name, over a design-wide net factor |
 | `check_global.sdc` | `-cell_check` alone, design-wide: setup takes the late factor, hold the early one |
 | `check_instance.sdc` | `-cell_check` factors on `ff2` beside design-wide ones |
+| `lib_data.sdc` | late data delay on BUF, early data delay on both BUF and INV |
+| `lib_clock.sdc` | late clock delay on BUF, covering both propagated clock branches |
+| `lib_check.sdc` | late setup and early hold factors on both instances of DFF |
+| `lib_overlap.sdc` | distinct instance, library-cell and design factors on the same path, in opposite command orders for late and early delay |
 
 `async_reset/derates/` holds `check_global.sdc` and `check_instance.sdc`, the
 same for recovery and removal checks.
