@@ -32,22 +32,6 @@ pub const ANALYSIS_OPTIONS: &str = "[--wire-model <model>] [--no-clock-reconverg
 pub const CORNER_OPTIONS: &str = "--corner <name>=<liberty>... [--corner-spef <name>=<spef>]... \
      [--corner-reports] [--threads <n>]";
 
-/// The names `--wire-model` takes.
-const WIRE_MODELS: [(&str, WireModel); 6] = [
-    ("elmore", WireModel::Elmore),
-    ("two-moment", WireModel::TwoMoment),
-    ("two-moment-ramp", WireModel::TwoMomentRamp),
-    ("effective-capacitance", WireModel::EffectiveCapacitance),
-    (
-        "effective-capacitance-ramp",
-        WireModel::EffectiveCapacitanceRamp,
-    ),
-    (
-        "effective-capacitance-ramp-wire",
-        WireModel::EffectiveCapacitanceRampWire,
-    ),
-];
-
 /// The document a command writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
@@ -114,12 +98,11 @@ pub fn run(command: Command, args: &[String]) -> Result<(), String> {
             "--out" => out = Some(value("a file")?.into()),
             "--wire-model" if timed => {
                 let name = value("a wire model")?;
-                wire_model = WIRE_MODELS
-                    .iter()
-                    .find(|(known, _)| known == name)
-                    .map(|&(_, model)| model)
+                wire_model = WireModel::ALL
+                    .into_iter()
+                    .find(|model| model.name() == name)
                     .ok_or_else(|| {
-                        let known: Vec<&str> = WIRE_MODELS.iter().map(|&(name, _)| name).collect();
+                        let known = WireModel::ALL.map(WireModel::name);
                         format!("unknown wire model {name:?}: {}", known.join(", "))
                     })?;
             }

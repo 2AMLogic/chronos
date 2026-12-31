@@ -18,15 +18,35 @@ use crate::spef::{
 
 use super::{Transition, EDGES_BY_INDEX};
 
-/// How the wire of a net bit with extracted parasitics acts on an edge that
-/// crosses it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum WireModel {
+macro_rules! wire_models {
+    ($($(#[$attr:meta])* $variant:ident => $name:literal,)+) => {
+        /// How the wire of a net bit with extracted parasitics acts on an edge that
+        /// crosses it.
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum WireModel {
+            $($(#[$attr])* $variant,)+
+        }
+
+        impl WireModel {
+            /// All wire models in declaration order, starting with the default.
+            pub const ALL: [Self; [$($name),+].len()] = [$(Self::$variant),+];
+
+            /// The spelling accepted by `--wire-model`.
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)+
+                }
+            }
+        }
+    };
+}
+
+wire_models! {
     /// The wire delays the edge by the Elmore delay of the load and leaves
     /// its slew as it is. The default, and the model of
     /// [`analyze_with_spef`](super::analyze_with_spef).
     #[default]
-    Elmore,
+    Elmore => "elmore",
     /// The wire delays the edge by the two-moment estimate of the 50 % delay
     /// of its step response, and slows the edge down: the 10–90 % transition
     /// of that response adds to the slew at the driver in quadrature
@@ -40,14 +60,14 @@ pub enum WireModel {
     /// beside a much heavier one
     /// ([`Net::two_moment_delays_ps`](crate::spef::Net::two_moment_delays_ps),
     /// "Where the estimates are poor").
-    TwoMoment,
+    TwoMoment => "two-moment",
     /// The two-moment model behind a ramp: the slew at the driver, between the
     /// thresholds of the library, is taken as that of a linear edge of the
     /// full swing, and the wire gives the 50 % delay and the transition
     /// between the same thresholds of the response to that edge
     /// ([`TreeDelay::ramp_response`](crate::spef::TreeDelay::ramp_response)).
     /// The delay therefore differs between edges and between analyses.
-    TwoMomentRamp,
+    TwoMomentRamp => "two-moment-ramp",
     /// The wire delays the edge and leaves its slew as [`WireModel::Elmore`]
     /// does, and the resistance of the wire shields part of the net from its
     /// driver: the delay and transition tables of the driver are read at an
@@ -56,7 +76,7 @@ pub enum WireModel {
     /// capacitance of the net. The `ceff` module of the analysis states the
     /// model, the iteration and the failure policy. The reported load of the
     /// net is still its total capacitance. Not the default.
-    EffectiveCapacitance,
+    EffectiveCapacitance => "effective-capacitance",
     /// As [`WireModel::EffectiveCapacitance`], and the source behind the
     /// driver resistance is a ramp whose start and duration are fitted to
     /// the delay and the transition tables of the arc at the effective loads,
@@ -65,7 +85,7 @@ pub enum WireModel {
     /// ramp, or the arc no transition table, the source is a step. The
     /// `ceff` module of the analysis states the fit, the iteration and the
     /// failure policy. Not the default.
-    EffectiveCapacitanceRamp,
+    EffectiveCapacitanceRamp => "effective-capacitance-ramp",
     /// As [`WireModel::EffectiveCapacitanceRamp`], and the wire from the
     /// driver to each load is timed as under [`WireModel::TwoMomentRamp`]:
     /// driven by the slew the fitted model states at the driver, the
@@ -77,7 +97,7 @@ pub enum WireModel {
     /// [`WireModel::TwoMomentRamp`]; where the fit gives no ramp the wire is
     /// driven by the slew the transition table states at the loads of the
     /// step. A net without resistance is a lump, exactly. Not the default.
-    EffectiveCapacitanceRampWire,
+    EffectiveCapacitanceRampWire => "effective-capacitance-ramp-wire",
 }
 
 /// What the wire of an annotated net bit does to an edge along one net edge
