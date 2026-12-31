@@ -1085,3 +1085,29 @@ fn a_clock_derate_scales_the_whole_insertion_delay() -> R<()> {
     assert_times(found, [212.612, 227.275, 14.663]);
     Ok(())
 }
+
+#[test]
+fn a_child_of_a_duty_adjusted_clock_keeps_the_exact_edge_spacing() -> R<()> {
+    let verilog = fs::read_to_string(data("divider.v"))?;
+    let parent = fs::read_to_string(data("duty_cycle.sdc"))?
+        .replace("-period 100", "-period 200")
+        .replace("-duty_cycle 25", "-duty_cycle 55");
+    let child = |shifts: &str| {
+        format!(
+            "{parent}create_generated_clock -name kid -source [get_pins ffdiv/Q] \
+             -edges {{1 2 4}} -edge_shift {{{shifts}}} [get_pins gbuf/Z]\n"
+        )
+    };
+    // The parent's edges are at 5, 60 and 160 ps: a 1 ps child.
+    let report = analyze_text(&verilog, &child("0 -54.5 -154"))?;
+    assert_eq!(report.paths.len(), 18);
+    let error = analyze_text(&verilog, &child("0 -55 -155")).unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<SdcConversionError>(),
+            Some(SdcConversionError::InvalidGeneratedWaveform { .. })
+        ),
+        "{error}"
+    );
+    Ok(())
+}

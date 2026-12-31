@@ -166,3 +166,34 @@ fn two_tri_state_drivers_are_refused_at_link_with_the_bus_bit() -> R<()> {
     );
     Ok(())
 }
+
+/// The path to `ff/SN` does not use the generated clock, so declaring one
+/// leaves the non-sequential check as OpenSTA 3.1.0 times it, with a primary
+/// waveform that starts past its first period.
+#[test]
+fn a_generated_clock_leaves_a_late_primary_non_sequential_check_alone() -> R<()> {
+    let library = library()?;
+    let verilog = fs::read_to_string(file("set_reset.v"))?;
+    let design = netlist::parse(&verilog)?;
+    let netlist = netlist::link(design.module("set_reset").ok_or("missing top")?, &library)?;
+    let late = fs::read_to_string(file("ideal.sdc"))?.replace("{4 44}", "{84 124}");
+    assert!(late.contains("{84 124}"));
+    let generated = format!(
+        "{late}create_generated_clock -name g -source [get_ports ck] -divide_by 2 \
+         [get_pins ff/Q]\n"
+    );
+    let checks = |text: &str| -> R<Vec<(f64, f64, f64)>> {
+        let constraints = TimingConstraints::try_from(&sdc::parse(text, &netlist, &library)?)?;
+        let timing = sta::analyze(&netlist, &constraints)?;
+        Ok(timing
+            .paths
+            .iter()
+            .filter(|path| path.endpoint == "ff/SN")
+            .map(|path| (path.arrival, path.required, path.slack))
+            .collect())
+    };
+    let alone = checks(&late)?;
+    assert!(alone.contains(&(72.0, -4.0, -76.0)), "{alone:?}");
+    assert_eq!(checks(&generated)?, alone);
+    Ok(())
+}

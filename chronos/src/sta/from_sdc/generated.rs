@@ -239,8 +239,13 @@ fn derive(
         let (fall, fall_offset) = if percent == 0.0 {
             (fall / factor, fall_offset / factor)
         } else {
-            let fall_offset = period * (percent / 100.0);
-            (rise + fall_offset, fall_offset)
+            // Divide last, so that 55% of 100 ps is 55 ps: a child clock
+            // may take the small difference of this and its edge shifts.
+            let fall_offset = period * percent / 100.0;
+            (
+                decimal_time_sum(&[(rise, 1), (fall_offset, 1)]),
+                fall_offset,
+            )
         };
         (rise, fall, period, fall_offset)
     };
@@ -331,7 +336,7 @@ fn derive(
         return Err(invalid("the derived edge times must be finite"));
     }
     let fall_offset = if derived.invert {
-        period - fall_offset
+        decimal_time_sum(&[(period, 1), (-fall_offset, 1)])
     } else {
         fall_offset
     };

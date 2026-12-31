@@ -287,3 +287,34 @@ fn a_check_factor_scales_the_borrow_limit() -> R<()> {
     near(through.borrows.last().ok_or("no borrow")?.limit_ps, 30.0);
     Ok(())
 }
+
+/// A generated enable whose selected edges are late pairs the data a cycle
+/// on: the borrow is measured on that cycle too, as OpenSTA 3.1.0 does, at
+/// the latch and on the path through it.
+#[test]
+fn a_late_generated_enable_keeps_the_time_borrowed() -> R<()> {
+    let library = Library::from_ast(&parse_library(&read("latches.lib")?)?)?;
+    let verilog = read("latches.v")?;
+    let design = parse(&verilog)?;
+    let netlist = link(
+        design.module("latches").ok_or("no module latches")?,
+        &library,
+    )?;
+    let text = format!(
+        "{}create_generated_clock -name late -source [get_ports ck2] -edges {{5 6 7}} \
+         [get_pins l2/E]\n",
+        read("latches.sdc")?
+    );
+    let constraints = TimingConstraints::try_from(&sdc::parse(&text, &netlist, &library)?)?;
+    let result = sta::analyze(&netlist, &constraints)?;
+    for endpoint in ["l2/D", "z"] {
+        let through = path(&result, endpoint, Analysis::Max);
+        let borrow = through
+            .borrows
+            .iter()
+            .find(|borrow| borrow.pin == "l2/D")
+            .ok_or("nothing borrowed at l2/D")?;
+        near(borrow.borrowed, 12.0);
+    }
+    Ok(())
+}

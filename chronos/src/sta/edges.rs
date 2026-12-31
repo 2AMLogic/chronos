@@ -67,6 +67,10 @@ pub(super) fn unclocked_edges(analysis: Analysis) -> (f64, f64) {
 pub(super) struct ClockEdge {
     /// The time of the edge in ps in the first period of the waveform.
     pub(super) phase: f64,
+    /// The time of the edge the arrivals of its clock are propagated from.
+    /// It differs from [`ClockEdge::phase`] by whole periods, and only for
+    /// a primary clock paired a cycle away from the one its waveform states.
+    pub(super) propagated: f64,
     /// The period of the clock in ps.
     pub(super) period: f64,
     /// Whether a generated waveform keeps this edge past its first period,
@@ -80,10 +84,17 @@ impl ClockEdge {
     pub(super) fn new(phase: f64, period: f64) -> Self {
         Self {
             phase,
+            propagated: phase,
             period,
             late: false,
             hold_start: None,
         }
+    }
+
+    /// What puts a time propagated on this clock on the cycle of
+    /// [`ClockEdge::phase`].
+    pub(super) fn translation(self) -> f64 {
+        self.phase - self.propagated
     }
 
     /// The time in ps of the edge `cycles` periods after the first one.
