@@ -2195,6 +2195,49 @@ fn reset_topologies_the_model_cannot_state_are_refused() -> R<()> {
 }
 
 #[test]
+fn a_non_sequential_check_declared_first_is_refused() -> R<()> {
+    let cells = read(fixtures::cells())?;
+    for (conventional, non_sequential, timing_type) in [
+        (
+            "setup_rising",
+            "non_seq_setup_rising",
+            TimingType::NonSeqSetupRising,
+        ),
+        (
+            "hold_rising",
+            "non_seq_hold_rising",
+            TimingType::NonSeqHoldRising,
+        ),
+    ] {
+        // Copy the first such group, that of `DFF/D`, ahead of itself.
+        let stated = format!("timing_type : {conventional};");
+        let at = cells.find(&stated).ok_or("no check to copy")?;
+        let start = cells[..at].rfind("timing () {").ok_or("no group")?;
+        let end = start + cells[start..].find("\n      }\n").ok_or("no end")? + 9;
+        let copy = cells[start..end].replace(&stated, &format!("timing_type : {non_sequential};"));
+        let mixed = format!("{}{copy}      {}", &cells[..start], &cells[start..]);
+        let library = Library::from_ast(&parse_library(&mixed)?)?;
+        let block = block(&fixtures::ALL[2], &library)?;
+        let result = extract(&MacroRequest {
+            netlist: &block.netlist,
+            library: block.library,
+            constraints: &block.constraints,
+            spef: block.spef.as_ref(),
+            axes: axes(&SEQ_SLEWS, &REG_LOADS),
+            reference_loads_ff: Default::default(),
+        });
+        assert_eq!(
+            result,
+            Err(ModelError::UnhandledArc {
+                pin: "ff1/D".to_owned(),
+                timing_type: Some(timing_type)
+            })
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn external_clock_latency_is_excluded_from_liberty_and_retained_in_hidden_checks() -> R<()> {
     let library = library()?;
     let grid = axes(&[10.0, 20.0], &[2.0, 4.0]);

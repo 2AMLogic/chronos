@@ -7760,7 +7760,7 @@ fn clock_to_output(edge: &Edge<'_>) -> bool {
 
 /// Whether a check of this type is timed under `analysis`: a setup or a
 /// recovery check under `Max`, a hold or a removal check under `Min`.
-fn timed_under(timing_type: TimingType, analysis: Analysis) -> bool {
+pub(crate) fn timed_under(timing_type: TimingType, analysis: Analysis) -> bool {
     matches!(
         (CheckKind::of(timing_type), analysis),
         (Some(CheckKind::Setup | CheckKind::Recovery), Analysis::Max)
@@ -7781,7 +7781,7 @@ fn is_recovery_or_removal(timing_type: TimingType) -> bool {
 
 /// The clock edge a check of this type captures on: the one its name ends
 /// with, the falling edge for a `_falling` type and the rising one otherwise.
-fn clock_edge_of(timing_type: TimingType) -> Transition {
+pub(crate) fn clock_edge_of(timing_type: TimingType) -> Transition {
     match timing_type {
         TimingType::SetupFalling
         | TimingType::HoldFalling

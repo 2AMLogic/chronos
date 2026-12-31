@@ -291,8 +291,8 @@ use crate::liberty::{self, Direction, Library, Table, TimingArc, TimingSense, Ti
 use crate::netlist::{NetId, Netlist, Terminal};
 use crate::spef::Spef;
 use crate::sta::{
-    self, Analysis, AnalysisOptions, Analyzer, ClockPropagation, DataSource, EdgeArrival, StaError,
-    TimingConstraints, TimingResult, Transition,
+    self, clock_edge_of, timed_under, Analysis, AnalysisOptions, Analyzer, ClockPropagation,
+    DataSource, EdgeArrival, StaError, TimingConstraints, TimingResult, Transition,
 };
 
 /// The axes of the tables of a model: the input slews and the output loads
@@ -1560,11 +1560,9 @@ impl<'a, 'lib> Block<'a, 'lib> {
             .flat_map(|register| register.data_pins.iter().copied())
             .find(|&pin| self.pin_name(pin) == endpoint)
             .and_then(|pin| {
-                let timing_type = self.graph.vertices[pin.0]
-                    .checks
-                    .iter()
-                    .map(|check| check.timing_type)
-                    .find(|timing_type| timed_under(*timing_type, analysis))?;
+                let checks = &self.graph.vertices[pin.0].checks;
+                let timing_type =
+                    hidden_check_type(checks.iter().map(|check| check.timing_type), analysis)?;
                 Some((pin, timing_type))
             })
     }
@@ -2143,37 +2141,16 @@ impl<'a, 'lib> Block<'a, 'lib> {
         }
     }
 }
-/// Whether a check of this type is timed under `analysis`: a setup or a
-/// recovery check under `Max`, a hold or a removal check under `Min`.
-fn timed_under(timing_type: TimingType, analysis: Analysis) -> bool {
-    matches!(
-        (timing_type, analysis),
-        (
-            TimingType::SetupRising
-                | TimingType::SetupFalling
-                | TimingType::RecoveryRising
-                | TimingType::RecoveryFalling,
-            Analysis::Max
-        ) | (
-            TimingType::HoldRising
-                | TimingType::HoldFalling
-                | TimingType::RemovalRising
-                | TimingType::RemovalFalling,
-            Analysis::Min
-        )
-    )
-}
-
-/// The clock edge a check of this type captures on: the one its name ends
-/// with.
-fn clock_edge_of(timing_type: TimingType) -> Transition {
-    match timing_type {
-        TimingType::SetupFalling
-        | TimingType::HoldFalling
-        | TimingType::RecoveryFalling
-        | TimingType::RemovalFalling => Transition::Fall,
-        _ => Transition::Rise,
-    }
+/// The first of `checks`, the types of a pin's checks in graph order, that a
+/// view states and [`sta`](crate::sta) times under `analysis`. STA also times
+/// the non-sequential setup and hold checks, which no [`Family`] covers.
+fn hidden_check_type(
+    checks: impl IntoIterator<Item = TimingType>,
+    analysis: Analysis,
+) -> Option<TimingType> {
+    checks.into_iter().find(|&timing_type| {
+        Family::of(timing_type).is_some() && timed_under(timing_type, analysis)
+    })
 }
 
 /// Whether a check of this type is a setup or a hold check.
@@ -2253,11 +2230,13 @@ impl Family {
         })
     }
 
-    /// The analysis the family is timed under.
+    /// The analysis the family is timed under: the one
+    /// [`sta`](crate::sta) times its checks under.
     fn analysis(self) -> Analysis {
-        match self {
-            Self::Setup | Self::Recovery => Analysis::Max,
-            Self::Hold | Self::Removal => Analysis::Min,
+        if timed_under(self.timing_type(Transition::Rise), Analysis::Max) {
+            Analysis::Max
+        } else {
+            Analysis::Min
         }
     }
 
@@ -2851,5 +2830,32 @@ impl From<String> for Json {
 impl<'s> From<&'s str> for Json {
     fn from(value: &'s str) -> Self {
         Self::String(value.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hidden_check_is_the_first_a_view_states() {
+        use TimingType::{
+            HoldFalling, HoldRising, NonSeqHoldRising, NonSeqSetupRising, RecoveryRising,
+            SetupRising,
+        };
+        let checks = [
+            NonSeqSetupRising,
+            NonSeqHoldRising,
+            SetupRising,
+            HoldFalling,
+            RecoveryRising,
+            HoldRising,
+        ];
+        assert_eq!(hidden_check_type(checks, Analysis::Max), Some(SetupRising));
+        assert_eq!(hidden_check_type(checks, Analysis::Min), Some(HoldFalling));
+        assert_eq!(
+            hidden_check_type([NonSeqSetupRising, NonSeqHoldRising], Analysis::Max),
+            None
+        );
     }
 }
