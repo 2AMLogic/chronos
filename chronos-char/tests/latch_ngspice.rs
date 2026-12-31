@@ -15,14 +15,14 @@
 mod common;
 
 use chronos::liberty::{
-    parse, Cell, Expr, InternalPower, Library, PowerTable, Table, TimingArc, TimingSense,
-    TimingType,
+    parse, Cell, Expr, InternalPower, Library, PowerTable, TimingArc, TimingSense, TimingType,
 };
 use chronos::sta::Transition::{self, Fall, Rise};
 use chronos_char::{
     characterize_with_report, Assertion, Capture, Check, Corner, Error, Limits, Measurement,
     Ngspice, Outcome, Rest, SetupHold, Simulator, Stimulus, Sweep, Toggle, Toggled,
 };
+use common::{check_on, value};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -99,22 +99,8 @@ fn ramp(slew: f64) -> f64 {
     slew / 0.8
 }
 
-fn value(table: &Option<Table>, x: f64, y: f64) -> f64 {
-    let Some(Table::Two { table, .. }) = table else {
-        panic!("missing 2D table")
-    };
-    table.eval(x, y)
-}
-
 fn check<'a>(lib: &'a Library, cell: &str, kind: TimingType) -> &'a TimingArc {
-    lib.cell(cell)
-        .unwrap()
-        .pin("D")
-        .unwrap()
-        .timing
-        .iter()
-        .find(|arc| arc.timing_type == Some(kind))
-        .unwrap()
+    check_on(lib, cell, "D", kind)
 }
 
 fn other(edge: Transition) -> Transition {
@@ -797,17 +783,6 @@ fn latch_asserted(
         (found[3] - found[2]).abs() * 1e12,
         found[4],
     )
-}
-
-fn check_on<'a>(lib: &'a Library, cell: &str, pin: &str, kind: TimingType) -> &'a TimingArc {
-    lib.cell(cell)
-        .unwrap()
-        .pin(pin)
-        .unwrap()
-        .timing
-        .iter()
-        .find(|arc| arc.timing_type == Some(kind))
-        .unwrap()
 }
 
 // Latches with an asynchronous clear, or a clear and a preset. Each pin's

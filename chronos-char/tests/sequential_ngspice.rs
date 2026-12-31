@@ -8,8 +8,7 @@
 mod common;
 
 use chronos::liberty::{
-    parse, Cell, Expr, InternalPower, Library, PowerTable, Table, TimingArc, TimingSense,
-    TimingType,
+    parse, Cell, Expr, InternalPower, Library, PowerTable, TimingSense, TimingType,
 };
 use chronos::sta::Transition::{self, Fall, Rise};
 use chronos_char::{
@@ -17,6 +16,7 @@ use chronos_char::{
     Measurement, Ngspice, Outcome, Reset, Rest, SetupHold, Simulator, Stimulus, Sweep, Toggle,
     Toggled,
 };
+use common::{check_on, value};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::process::Command;
@@ -208,24 +208,6 @@ fn simulator() -> Ngspice<'static> {
 // is the transition divided by 0.8.
 fn ramp(slew: f64) -> f64 {
     slew / 0.8
-}
-
-fn value(table: &Option<Table>, x: f64, y: f64) -> f64 {
-    let Some(Table::Two { table, .. }) = table else {
-        panic!("missing 2D table")
-    };
-    table.eval(x, y)
-}
-
-fn check<'a>(lib: &'a Library, cell: &str, pin: &str, kind: TimingType) -> &'a TimingArc {
-    lib.cell(cell)
-        .unwrap()
-        .pin(pin)
-        .unwrap()
-        .timing
-        .iter()
-        .find(|arc| arc.timing_type == Some(kind))
-        .unwrap()
 }
 
 #[derive(Debug)]
@@ -987,7 +969,7 @@ fn mos_flip_flops_capture_at_the_reported_margins() {
         let d = lib.cell(cell).unwrap().pin("D").unwrap();
         assert!(d.capacitance.is_some_and(|c| c > 0.0));
         for (kind, is_setup) in [(setup, true), (hold, false)] {
-            let group = check(&lib, cell, "D", kind);
+            let group = check_on(&lib, cell, "D", kind);
             for (table, data_rises) in [
                 (&group.rise_constraint, true),
                 (&group.fall_constraint, false),
@@ -1047,7 +1029,7 @@ fn mos_flip_flops_capture_at_the_reported_margins() {
             (Check::Hold, false) => TimingType::HoldFalling,
             (Check::Recovery | Check::Removal, _) => panic!("no reset pin to check"),
         };
-        let group = check(&lib, &s.cell, "D", kind);
+        let group = check_on(&lib, &s.cell, "D", kind);
         let table = if s.edge == Rise {
             &group.rise_constraint
         } else {
@@ -1102,7 +1084,7 @@ fn mos_flip_flops_recover_and_remove_at_the_reported_margins() {
             false => [TimingType::SetupFalling, TimingType::HoldFalling],
         };
         for kind in data_checks {
-            let group = check(&lib, flop.cell, "D", kind);
+            let group = check_on(&lib, flop.cell, "D", kind);
             assert_eq!(group.related_pin.as_deref(), Some("CK"));
             for table in [&group.rise_constraint, &group.fall_constraint] {
                 for &clock_slew in SWEEP.slews_ps {
@@ -1119,7 +1101,7 @@ fn mos_flip_flops_recover_and_remove_at_the_reported_margins() {
             false => [TimingType::RecoveryFalling, TimingType::RemovalFalling],
         };
         for (kind, recovery) in [(reset_checks[0], true), (reset_checks[1], false)] {
-            let group = check(&lib, flop.cell, flop.pin, kind);
+            let group = check_on(&lib, flop.cell, flop.pin, kind);
             assert_eq!(group.related_pin.as_deref(), Some("CK"));
             assert_eq!(
                 (
@@ -1226,7 +1208,7 @@ fn mos_flip_flops_recover_and_remove_at_the_reported_margins() {
             }
             Check::Setup | Check::Hold => assert_eq!(s.pin, "D"),
         }
-        let group = check(&lib, &s.cell, &s.pin, kind);
+        let group = check_on(&lib, &s.cell, &s.pin, kind);
         let table = if s.edge == Rise {
             &group.rise_constraint
         } else {
@@ -1532,7 +1514,7 @@ fn mos_flip_flop_with_clear_and_preset() {
         check_assertion_energy(&lib, flop);
         let kinds = [TimingType::RecoveryRising, TimingType::RemovalRising];
         for (kind, recovery) in [(kinds[0], true), (kinds[1], false)] {
-            let group = check(&lib, flop.cell, flop.pin, kind);
+            let group = check_on(&lib, flop.cell, flop.pin, kind);
             assert_eq!(group.related_pin.as_deref(), Some("CK"));
             assert_eq!(
                 (
@@ -1678,7 +1660,7 @@ fn mos_flip_flop_with_clear_and_preset() {
             }
             Check::Setup | Check::Hold => assert!(pin.is_none() && s.pin == "D", "{s:?}"),
         }
-        let group = check(&lib, &s.cell, &s.pin, kind);
+        let group = check_on(&lib, &s.cell, &s.pin, kind);
         let table = if s.edge == Rise {
             &group.rise_constraint
         } else {

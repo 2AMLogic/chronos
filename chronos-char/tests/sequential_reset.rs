@@ -15,7 +15,7 @@
 mod common;
 
 use chronos::liberty::{
-    parse, Cell, ClearPreset, Expr, Library, Table, TimingArc, TimingSense, TimingType, Variable,
+    parse, Cell, ClearPreset, Expr, Library, TimingSense, TimingType, Variable,
 };
 use chronos::sta::Transition::{self, Fall, Rise};
 use chronos_char::search;
@@ -23,6 +23,7 @@ use chronos_char::{
     characterize, characterize_with_report, Assertion, Capture, Check, Corner, Error, Limits,
     Measurement, Outcome, Rest, SetupHold, Simulator, Stimulus, Sweep, Toggle, Toggled,
 };
+use common::{axes, check_on, value, variables};
 use std::cell::{Cell as Count, RefCell};
 use std::collections::BTreeMap;
 
@@ -1005,43 +1006,6 @@ impl Simulator for Fake {
     }
 }
 
-fn axes(table: &Option<Table>) -> (Vec<f64>, Vec<f64>) {
-    let Some(Table::Two { table, .. }) = table else {
-        panic!("missing 2D table")
-    };
-    (table.axis1().to_vec(), table.axis2().to_vec())
-}
-
-fn variables(table: &Option<Table>) -> (Variable, Variable) {
-    let Some(Table::Two {
-        variable_1,
-        variable_2,
-        ..
-    }) = table
-    else {
-        panic!("missing 2D table")
-    };
-    (*variable_1, *variable_2)
-}
-
-fn value(table: &Option<Table>, x: f64, y: f64) -> f64 {
-    let Some(Table::Two { table, .. }) = table else {
-        panic!("missing 2D table")
-    };
-    table.eval(x, y)
-}
-
-fn check<'a>(lib: &'a Library, cell: &str, pin: &str, kind: TimingType) -> &'a TimingArc {
-    lib.cell(cell)
-        .unwrap()
-        .pin(pin)
-        .unwrap()
-        .timing
-        .iter()
-        .find(|arc| arc.timing_type == Some(kind))
-        .unwrap()
-}
-
 /// Whether a written reset value is the stand-in's threshold found by the
 /// search: the value passes, lies within the resolution above the
 /// threshold, and one resolution below it fails.
@@ -1090,7 +1054,7 @@ fn reset_tables_timing_types_and_run_report() {
                 (reset_kinds(flop).0, Check::Recovery),
                 (reset_kinds(flop).1, Check::Removal),
             ] {
-                let group = check(&lib, flop.cell, pin.name, kind);
+                let group = check_on(&lib, flop.cell, pin.name, kind);
                 assert_eq!(group.related_pin.as_deref(), Some("CK"));
                 let table = if release == Rise {
                     assert!(group.fall_constraint.is_none(), "{kind:?}");
@@ -1139,7 +1103,7 @@ fn reset_tables_timing_types_and_run_report() {
             (TimingType::SetupFalling, TimingType::HoldFalling)
         };
         for (kind, check_kind) in [(setup, Check::Setup), (hold, Check::Hold)] {
-            let group = check(&lib, flop.cell, "D", kind);
+            let group = check_on(&lib, flop.cell, "D", kind);
             assert_eq!(group.related_pin.as_deref(), Some("CK"));
             for (table, data_edge) in [
                 (&group.rise_constraint, Rise),
@@ -1436,7 +1400,7 @@ fn reset_tables_timing_types_and_run_report() {
                 assert!(reset.is_none(), "{s:?}");
             }
         }
-        let group = check(&lib, &s.cell, &s.pin, kind);
+        let group = check_on(&lib, &s.cell, &s.pin, kind);
         let table = if s.edge == Rise {
             &group.rise_constraint
         } else {

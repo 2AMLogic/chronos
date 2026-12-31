@@ -11,7 +11,7 @@ pub mod power_deck;
 #[allow(dead_code)]
 pub mod pulse;
 
-use chronos::liberty::{Expr, Library, Table, TimingType};
+use chronos::liberty::{Expr, Library, Table, TimingArc, TimingType, Variable};
 use chronos::sta::{self, Adjustment, Analysis, Transition};
 use chronos::{netlist, sdc};
 
@@ -21,6 +21,51 @@ pub fn constraint(table: &Option<Table>, clock_slew: f64, data_slew: f64) -> f64
         Some(Table::Two { table, .. }) => table.eval(clock_slew, data_slew),
         _ => panic!("missing 2D constraint table"),
     }
+}
+
+/// The two index vectors of a 2D table.
+#[allow(dead_code)]
+pub fn axes(table: &Option<Table>) -> (Vec<f64>, Vec<f64>) {
+    let Some(Table::Two { table, .. }) = table else {
+        panic!("missing 2D table")
+    };
+    (table.axis1().to_vec(), table.axis2().to_vec())
+}
+
+/// The variables that index a 2D table's two axes.
+#[allow(dead_code)]
+pub fn variables(table: &Option<Table>) -> (Variable, Variable) {
+    let Some(Table::Two {
+        variable_1,
+        variable_2,
+        ..
+    }) = table
+    else {
+        panic!("missing 2D table")
+    };
+    (*variable_1, *variable_2)
+}
+
+/// The value of a 2D table at a point on its two axes.
+#[allow(dead_code)]
+pub fn value(table: &Option<Table>, x: f64, y: f64) -> f64 {
+    let Some(Table::Two { table, .. }) = table else {
+        panic!("missing 2D table")
+    };
+    table.eval(x, y)
+}
+
+/// The timing arc of the given type on a cell's pin.
+#[allow(dead_code)]
+pub fn check_on<'a>(lib: &'a Library, cell: &str, pin: &str, kind: TimingType) -> &'a TimingArc {
+    lib.cell(cell)
+        .unwrap()
+        .pin(pin)
+        .unwrap()
+        .timing
+        .iter()
+        .find(|arc| arc.timing_type == Some(kind))
+        .unwrap()
 }
 
 /// The ideal 1 ns, 50% duty clock in both test designs has a 20 ps slew.

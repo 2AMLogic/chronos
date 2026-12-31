@@ -5,6 +5,7 @@ use chronos::sta::Transition;
 use chronos_char::{
     characterize, Corner, Error, Measurement, Ngspice, Rest, SetupHold, Simulator, Stimulus, Sweep,
 };
+use common::value;
 use std::cell::RefCell;
 use std::process::Command;
 
@@ -67,13 +68,6 @@ fn crossing(ramp: f64, tau: f64, fraction: f64) -> f64 {
         }
     }
     hi
-}
-
-fn value(table: &Option<Table>, slew: f64, load: f64) -> f64 {
-    let Some(Table::Two { table, .. }) = table else {
-        panic!("missing 2D table")
-    };
-    table.eval(slew, load)
 }
 
 fn energy(table: &Option<PowerTable>, slew: f64, load: f64) -> f64 {
