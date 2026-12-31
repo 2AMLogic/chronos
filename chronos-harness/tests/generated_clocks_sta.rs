@@ -32,8 +32,12 @@ type R<T> = Result<T, Box<dyn Error>>;
 
 const TOLERANCE_PS: f64 = 1e-4;
 
-const CASES: [&str; 8] = [
+const CASES: [&str; 12] = [
+    "duty_cycle",
     "early_late",
+    "edges",
+    "edges_asymmetric",
+    "edges_shifted",
     "ideal",
     "ideal_generated",
     "ideal_master",
@@ -93,11 +97,13 @@ fn differences(case: &str, oracle: &TimingReport) -> R<Vec<String>> {
             .map(|c| (c.name.clone(), (c.period_ps, c.waveform_ps.clone())))
             .collect()
     };
-    // The oracle prints periods to two decimals.
+    // The raw reports print periods and waveforms to four decimal places.
     let (ours, theirs) = (clocks(&native), clocks(oracle));
     if ours.keys().ne(theirs.keys())
         || ours.iter().zip(&theirs).any(|((_, a), (_, b))| {
-            (a.0 - b.0).abs() > 0.005 || a.1.iter().zip(&b.1).any(|(a, b)| (a - b).abs() > 0.005)
+            (a.0 - b.0).abs() > 0.00005
+                || a.1.len() != b.1.len()
+                || a.1.iter().zip(&b.1).any(|(a, b)| (a - b).abs() > 0.00005)
         })
     {
         found.push(format!("clocks: {ours:?} against {theirs:?}"));
@@ -198,6 +204,10 @@ fn a_generated_clock_takes_its_period_and_edges_from_the_master() -> R<()> {
         ("-divide_by 8", 800.0, [60.0, 460.0]),
         ("-multiply_by 3", 100.0 / 3.0, [20.0, 30.0]),
         ("-multiply_by 4 -invert", 25.0, [22.5, 40.0]),
+        ("-multiply_by 2 -duty_cycle 0", 50.0, [30.0, 45.0]),
+        ("-duty_cycle 100 -multiply_by 2", 50.0, [30.0, 80.0]),
+        ("-multiply_by 2 -invert -duty_cycle 25", 50.0, [42.5, 80.0]),
+        ("-edges {2 4 7}", 270.0, [90.0, 190.0]),
         ("-divide_by 1 -invert", 100.0, [90.0, 160.0]),
     ] {
         let found = divider(&format!(
@@ -230,24 +240,14 @@ fn a_generated_clock_takes_its_period_and_edges_from_the_master() -> R<()> {
 fn what_is_not_read_of_a_generated_clock_is_a_diagnostic() -> R<()> {
     let source = "-source [get_ports clk]";
     for (command, expected) in [
-        (format!("{source} -edges {{1 3 5}}"), "unknown flag -edges"),
-        (
-            format!("{source} -duty_cycle 50"),
-            "unknown flag -duty_cycle",
-        ),
-        (
-            format!("{source} -edge_shift {{0 0 0}}"),
-            "unknown flag -edge_shift",
-        ),
         (format!("{source} -add"), "unknown flag -add"),
         (
             format!("{source} -combinational"),
             "unknown flag -combinational",
         ),
-        (source.to_owned(), "one of -divide_by and -multiply_by"),
         (
-            format!("{source} -divide_by 2 -multiply_by 2"),
-            "one of -divide_by and -multiply_by",
+            source.to_owned(),
+            "exactly one of -divide_by, -multiply_by and -edges",
         ),
         (format!("{source} -divide_by 0"), "positive integer"),
         (format!("{source} -multiply_by 1.5"), "positive integer"),
@@ -267,6 +267,43 @@ fn what_is_not_read_of_a_generated_clock_is_a_diagnostic() -> R<()> {
         ))?
         .expect_err(&command);
         assert!(error.contains(expected), "{command}: {error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn generated_waveform_errors_are_reported_after_resolving_the_master() -> R<()> {
+    let library = design::library()?;
+    let verilog = fs::read_to_string(data("divider.v"))?;
+    let parsed = parse(&verilog)?;
+    let netlist = link(&parsed.modules[0], &library)?;
+    let bad_period = "the derived period must be finite and positive";
+    for (period, edges, shifts, reason) in [
+        ("100", "1 2 5", "0 0 -200", bad_period),
+        ("100", "1 2 5", "0 0 -201", bad_period),
+        ("1e308", "1 2 5", "0 0 0", bad_period),
+        (
+            "1e308",
+            "1 2 3",
+            "0 1.7e308 0",
+            "the derived edge times must be finite",
+        ),
+    ] {
+        let src = format!(
+            "create_clock -period {period} [get_ports clk]\n\
+             set_input_transition 0 [get_ports clk]\n\
+             create_generated_clock -name g -source [get_ports clk] -edges {{{edges}}} \
+                 -edge_shift {{{shifts}}} [get_pins ffdiv/Q]"
+        );
+        let sdc = sdc::parse(&src, &netlist, &library)?;
+        assert_eq!(
+            TimingConstraints::try_from(&sdc).unwrap_err(),
+            SdcConversionError::InvalidGeneratedWaveform {
+                clock: "g".into(),
+                reason
+            },
+            "{src}"
+        );
     }
     Ok(())
 }

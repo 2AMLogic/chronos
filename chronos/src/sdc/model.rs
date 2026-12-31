@@ -67,7 +67,7 @@ pub struct Clock {
 }
 
 /// What `create_generated_clock` states of a clock.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GeneratedClock {
     /// The port or pin the clock is defined on.
     pub target: Terminal,
@@ -75,19 +75,23 @@ pub struct GeneratedClock {
     pub source: Terminal,
     /// `-master_clock`: which clock at `-source` is the master.
     pub master: Option<String>,
-    /// `-divide_by` or `-multiply_by`.
+    /// The ratio or selected master edges that define the generated waveform.
     pub ratio: ClockRatio,
     /// `-invert`.
     pub invert: bool,
 }
 
-/// How the frequency of a generated clock relates to that of its master.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How a generated clock takes its period and waveform from its master.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ClockRatio {
     /// `-divide_by`.
     Divide(u32),
     /// `-multiply_by`.
     Multiply(u32),
+    /// `-multiply_by` with an explicit duty cycle in percent.
+    MultiplyWithDutyCycle { factor: u32, percent: f64 },
+    /// One-based master edges for rise, fall and next rise, with shifts in ps.
+    Edges { indices: [u32; 3], shifts: [f64; 3] },
 }
 
 impl Clock {

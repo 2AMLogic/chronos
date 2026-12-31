@@ -632,3 +632,12 @@ OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- --
     --verilog chronos-harness/tests/data/opensta/generated_clocks/divider.v \
     --sdc chronos-harness/tests/data/opensta/generated_clocks/<case>.sdc
 ```
+
+The `edges`, `edges_asymmetric`, `edges_shifted` and `duty_cycle` cases
+start with a 100 ps master rising at 10 ps and falling at 40 ps. In
+`edges_shifted`, the resulting 206 ps clock drives the divider and
+references the I/O. Its divided and inverted children exercise timing
+between domains with a short common period. Pairing the 100 ps and 206 ps
+domains directly places checks several thousand ps from the first rise,
+where the oracle's single-precision times can round by more than the
+suite's 0.0001 ps tolerance.

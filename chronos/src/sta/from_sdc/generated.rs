@@ -108,7 +108,7 @@ pub(super) fn convert(
                 at += 1;
                 continue;
             };
-            let converted = derive(clock, derived, master, from, netlist);
+            let converted = derive(clock, derived, master, from, netlist)?;
             if clocks.insert(clock.name.clone(), converted).is_some() {
                 return Err(SdcConversionError::DuplicateClock {
                     clock: clock.name.clone(),
@@ -210,10 +210,25 @@ fn derive(
     master: &str,
     from: &Clock,
     netlist: &Netlist<'_>,
-) -> Clock {
+) -> Result<Clock, SdcConversionError> {
     let period = from.period;
     let rise = from.waveform.first().copied().unwrap_or_default();
     let fall = from.waveform.get(1).copied().unwrap_or(rise + period / 2.0);
+    let invalid = |reason| SdcConversionError::InvalidGeneratedWaveform {
+        clock: clock.name.clone(),
+        reason,
+    };
+    let multiply = |factor: u32, percent: f64| {
+        let factor = f64::from(factor);
+        let rise = rise / factor;
+        let period = period / factor;
+        let fall = if percent == 0.0 {
+            fall / factor
+        } else {
+            rise + period * (percent / 100.0)
+        };
+        (rise, fall, period)
+    };
     let (rise, fall, period) = match derived.ratio {
         ClockRatio::Divide(n) => {
             let factor = f64::from(n);
@@ -225,9 +240,31 @@ fn derive(
                 (factor * rise, factor * fall, factor * period)
             }
         }
-        ClockRatio::Multiply(n) => {
-            let factor = f64::from(n);
-            (rise / factor, fall / factor, period / factor)
+        ClockRatio::Multiply(n) => multiply(n, 0.0),
+        ClockRatio::MultiplyWithDutyCycle { factor, percent } => {
+            if !(0.0..=100.0).contains(&percent) {
+                return Err(invalid("-duty_cycle must be a percentage from 0 to 100"));
+            }
+            multiply(factor, percent)
+        }
+        ClockRatio::Edges { indices, shifts } => {
+            let [a, b, c] = indices;
+            if derived.invert {
+                return Err(invalid("-invert is incompatible with -edges"));
+            }
+            if !(0 < a && a < b && b < c) {
+                return Err(invalid("-edges must be positive and strictly increasing"));
+            }
+            let edge_time = |index: u32, shift: f64| {
+                let first = if index % 2 == 1 { rise } else { fall };
+                first + f64::from((index - 1) / 2) * period + shift
+            };
+            let start = edge_time(a, shifts[0]);
+            (
+                start,
+                edge_time(b, shifts[1]),
+                edge_time(c, shifts[2]) - start,
+            )
         }
     };
     let waveform = if derived.invert {
@@ -235,7 +272,13 @@ fn derive(
     } else {
         vec![rise, fall]
     };
-    Clock {
+    if !period.is_finite() || period <= 0.0 {
+        return Err(invalid("the derived period must be finite and positive"));
+    }
+    if waveform.iter().any(|edge| !edge.is_finite()) {
+        return Err(invalid("the derived edge times must be finite"));
+    }
+    Ok(Clock {
         period,
         waveform,
         propagation: if clock.propagated {
@@ -256,5 +299,5 @@ fn derive(
             source: netlist.report_name(derived.source),
             stated_latency: clock.latency.source,
         }),
-    }
+    })
 }
