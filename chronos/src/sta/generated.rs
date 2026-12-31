@@ -331,7 +331,7 @@ impl Analyzer<'_, '_> {
                     continue;
                 };
                 let at = &self.launches[clock];
-                let Some(start) = at.clock.edge(source_edge) else {
+                let Some(start) = self.constraints.clock_edge(at.clock, source_edge) else {
                     continue;
                 };
                 if at.name == generated.master {

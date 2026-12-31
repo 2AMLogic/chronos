@@ -69,6 +69,9 @@ pub(super) struct ClockEdge {
     pub(super) phase: f64,
     /// The period of the clock in ps.
     pub(super) period: f64,
+    /// Whether a generated waveform keeps this edge past its first period,
+    /// so that no pair may report an earlier cycle of it.
+    pub(super) late: bool,
     /// Earliest time in a late explicit waveform's hold reporting window.
     pub(super) hold_start: Option<f64>,
 }
@@ -78,6 +81,7 @@ impl ClockEdge {
         Self {
             phase,
             period,
+            late: false,
             hold_start: None,
         }
     }
@@ -150,7 +154,9 @@ pub(super) fn common_period(launch: f64, capture: f64) -> Option<CommonPeriod> {
 
 /// The edges a check under `analysis` pairs, in cycles of their clocks
 /// counted from the first timed edge of each waveform: the launch edge a
-/// data path counts from and the capture edge it is timed against.
+/// data path counts from and the capture edge it is timed against. The
+/// numbers are whole; where a waveform starts before zero they may be
+/// negative, as the edge that far before the first one.
 ///
 /// # Errors
 ///
@@ -205,7 +211,7 @@ pub(super) fn paired_edges(
     // before the start of a late waveform.
     let (n, m) = (common.launch as f64, common.capture as f64);
     let delay = |edge: ClockEdge, cycle: f64, span: f64| {
-        if edge.phase >= edge.period {
+        if edge.late {
             (-cycle / span).ceil().max(0.0)
         } else {
             0.0
