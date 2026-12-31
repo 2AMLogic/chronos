@@ -27,6 +27,9 @@
 //! when ngspice is not installed, unless `CHRONOS_REQUIRE_NGSPICE` is set,
 //! as in CI, when that is a failure instead.
 
+mod common;
+
+use common::{live_oracle, TOLERANCE};
 use std::error::Error;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -36,10 +39,10 @@ use chronos::liberty::Direction;
 use chronos::netlist::{Netlist, Terminal};
 use chronos::spef;
 use chronos::sta::{self, TimingConstraints, TimingResult};
-use chronos_harness::compare::{compare, Tolerance};
+use chronos_harness::compare::compare;
 use chronos_harness::design;
 use chronos_harness::fixtures::{self, Fixture};
-use chronos_harness::opensta::{parse_report, OpenSta, StaRun, DELAY_CALCULATOR_LINE};
+use chronos_harness::opensta::{parse_report, StaRun, DELAY_CALCULATOR_LINE};
 use chronos_harness::report::{Analysis, PathPoint, PathReport, TimingReport, Transition};
 
 #[path = "../../chronos/tests/common/rc_pipeline_drivers.rs"]
@@ -47,9 +50,6 @@ mod rc_pipeline_drivers;
 use rc_pipeline_drivers::{Fitted, FITTED, WIRED, WIRED_WIRES};
 
 type R<T> = Result<T, Box<dyn Error>>;
-
-/// The last of the four decimals the oracle prints, in ps and in fF.
-const TOLERANCE: Tolerance = Tolerance { ps: 1e-4, ff: 1e-4 };
 
 const RC_PIPELINE: Fixture = fixtures::RC_PIPELINE;
 
@@ -588,13 +588,9 @@ fn the_oracle_with_its_default_calculator_differs_by_the_recorded_amounts() -> R
 
 #[test]
 fn the_live_oracle_reproduces_the_captured_reports_of_rc_pipeline() -> R<()> {
-    let Some(sta) = OpenSta::discover()? else {
-        eprintln!(
-            "skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH to run the oracle"
-        );
+    let Some(sta) = live_oracle()? else {
         return Ok(());
     };
-    eprintln!("running oracle {}", sta.path().display());
     let run = StaRun::of(&RC_PIPELINE);
     for calculator in ["lumped_cap", "dmp_ceff_elmore"] {
         let live = sta

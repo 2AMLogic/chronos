@@ -4,6 +4,9 @@
 //! below are derived by hand in the `README.md` next to the designs. The
 //! live test skips when `sta` is absent.
 
+mod common;
+
+use common::live_oracle;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
@@ -11,7 +14,7 @@ use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse};
 use chronos::sdc;
 use chronos::sta;
-use chronos_harness::opensta::{parse_report, OpenSta, StaRun};
+use chronos_harness::opensta::{parse_report, StaRun};
 use chronos_harness::report::{Analysis, CheckKind, PathReport, TimingReport, Transition};
 
 type R<T> = Result<T, Box<dyn Error>>;
@@ -322,8 +325,7 @@ fn the_report_names_the_gating_checks() -> R<()> {
 
 #[test]
 fn the_oracle_still_prints_what_was_captured() -> R<()> {
-    let Some(oracle) = OpenSta::discover()? else {
-        eprintln!("skipping: OpenSTA is not installed");
+    let Some(oracle) = live_oracle()? else {
         return Ok(());
     };
     for (design, enables) in DESIGNS {

@@ -6,6 +6,9 @@
 //! (`tests/data/opensta/`, written by the `sta_report` example with `--raw`)
 //! and against a live run, which is skipped when `sta` is absent.
 
+mod common;
+
+use common::live_oracle;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
@@ -14,7 +17,7 @@ use chronos::netlist::{link, parse};
 use chronos::sdc;
 use chronos::sta::{self, TimingConstraints};
 use chronos_harness::compare::slack_statistics;
-use chronos_harness::opensta::{parse_report, OpenSta, StaRun};
+use chronos_harness::opensta::{parse_report, StaRun};
 use chronos_harness::report::TimingReport;
 
 type R<T> = Result<T, Box<dyn Error>>;
@@ -91,10 +94,7 @@ fn the_analysis_matches_the_captured_oracle_reports() -> R<()> {
 
 #[test]
 fn the_live_oracle_agrees() -> R<()> {
-    let Some(sta) = OpenSta::discover()? else {
-        eprintln!(
-            "skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH to run the oracle"
-        );
+    let Some(sta) = live_oracle()? else {
         return Ok(());
     };
     for (top, commands, _) in CASES {

@@ -5,6 +5,9 @@
 //! within 1e-4 ps, so a path that one tool keeps and the other drops fails the
 //! test. The live test skips when `sta` is absent.
 
+mod common;
+
+use common::{assert_agrees, live_oracle};
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,13 +16,10 @@ use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse};
 use chronos::sdc;
 use chronos::sta::{self, TimingConstraints, TimingResult};
-use chronos_harness::compare::{compare, Tolerance};
-use chronos_harness::opensta::{parse_report, OpenSta, StaRun};
+use chronos_harness::opensta::{parse_report, StaRun};
 use chronos_harness::report::{Analysis, TimingReport};
 
 type R<T> = Result<T, Box<dyn Error>>;
-
-const TOLERANCE: Tolerance = Tolerance { ps: 1e-4, ff: 1e-4 };
 
 /// Each design and its cases.
 const CASES: &[(&str, &[&str])] = &[
@@ -92,17 +92,7 @@ fn analyze(top: &str, case: &str) -> R<(TimingReport, TimingResult)> {
 
 #[track_caller]
 fn differential(name: &str, native: &TimingReport, oracle: &TimingReport) {
-    native
-        .validate()
-        .unwrap_or_else(|e| panic!("{name}: chronos::sta: {e}"));
-    oracle
-        .validate()
-        .unwrap_or_else(|e| panic!("{name}: the oracle: {e}"));
-    let differences = compare(native, oracle, TOLERANCE);
-    assert!(
-        differences.is_empty(),
-        "{name}: chronos::sta against the oracle, in that order: {differences}"
-    );
+    assert_agrees(native, oracle, name);
 }
 
 #[test]
@@ -165,13 +155,9 @@ fn a_case_value_against_the_logic_is_reported() -> R<()> {
 
 #[test]
 fn the_cases_match_the_live_oracle() -> R<()> {
-    let Some(sta) = OpenSta::discover()? else {
-        eprintln!(
-            "skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH to run the oracle"
-        );
+    let Some(sta) = live_oracle()? else {
         return Ok(());
     };
-    eprintln!("running oracle {}", sta.path().display());
     for &(top, cases) in CASES {
         for case in cases {
             let name = format!("{top}.{case}");

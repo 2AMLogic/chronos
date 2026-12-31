@@ -8,20 +8,20 @@
 //! the golden report in between: with the text the oracle printed for each
 //! fixture, and with a live run of it when the `sta` executable is installed.
 
+mod common;
+
+use common::{assert_agrees, live_oracle, TOLERANCE};
 use std::error::Error;
 
 use chronos::liberty::{parse as parse_library, Library};
 use chronos::sta::{self, Adjustment, Analysis, Path, TimingResult, Transition};
-use chronos_harness::compare::{compare, Difference, Differences, Tolerance};
+use chronos_harness::compare::{compare, Difference, Differences};
 use chronos_harness::design;
 use chronos_harness::fixtures::{self, Fixture};
-use chronos_harness::opensta::{parse_report, OpenSta, StaRun};
+use chronos_harness::opensta::{parse_report, StaRun};
 use chronos_harness::report::{self, TimingReport};
 
 type R<T> = Result<T, Box<dyn Error>>;
-
-/// The last of the four decimals the oracle prints, in ps and in fF.
-const TOLERANCE: Tolerance = Tolerance { ps: 1e-4, ff: 1e-4 };
 
 fn library(source: &str) -> R<Library> {
     Ok(Library::from_ast(&parse_library(source)?)?)
@@ -504,18 +504,7 @@ fn captured(fixture: &Fixture) -> R<String> {
 /// [`TOLERANCE`].
 fn differential(fixture: &Fixture, oracle: &TimingReport) -> R<()> {
     let (_, native) = analyze(fixture)?;
-    native
-        .validate()
-        .unwrap_or_else(|e| panic!("{}: chronos::sta: {e}", fixture.name));
-    oracle
-        .validate()
-        .unwrap_or_else(|e| panic!("{}: the oracle: {e}", fixture.name));
-    let differences = compare(&native, oracle, TOLERANCE);
-    assert!(
-        differences.is_empty(),
-        "{}: chronos::sta against the oracle, in that order: {differences}",
-        fixture.name
-    );
+    assert_agrees(&native, oracle, fixture.name);
     Ok(())
 }
 
@@ -615,13 +604,9 @@ fn swapping_the_recovery_and_removal_tables_fails_the_captured_report() -> R<()>
 
 #[test]
 fn the_fixtures_match_the_live_oracle_report() -> R<()> {
-    let Some(sta) = OpenSta::discover()? else {
-        eprintln!(
-            "skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH to run the oracle"
-        );
+    let Some(sta) = live_oracle()? else {
         return Ok(());
     };
-    eprintln!("running oracle {}", sta.path().display());
     for fixture in fixtures::lumped() {
         let run = StaRun::of(fixture);
         let oracle = sta

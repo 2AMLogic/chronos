@@ -1,12 +1,15 @@
 //! The OpenSTA adapter: the parser over captured and hand-written report text,
 //! the Tcl command file, and the live run (skipped when `sta` is absent).
 
+mod common;
+
 use chronos_harness::compare::{compare, Tolerance};
 use chronos_harness::fixtures;
 use chronos_harness::opensta::{parse_report, OpenSta, OracleError, ParseError, StaRun};
 use chronos_harness::report::{
     Adjustment, Analysis, PathPoint, PathReport, TimingReport, Transition,
 };
+use common::live_oracle;
 use std::path::{Path, PathBuf};
 
 fn captured(name: &str) -> String {
@@ -1660,13 +1663,9 @@ fn a_raw_capture_fails_with_the_program_and_still_removes_its_command_file() {
 
 #[test]
 fn the_live_oracle_report_matches_the_golden_reports() {
-    let Some(sta) = OpenSta::discover().unwrap() else {
-        eprintln!(
-            "skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH to run the oracle"
-        );
+    let Some(sta) = live_oracle().unwrap() else {
         return;
     };
-    eprintln!("running oracle {}", sta.path().display());
     for fixture in fixtures::lumped() {
         let run = StaRun::of(fixture);
         let out = sta
@@ -1713,13 +1712,9 @@ impl Drop for Scratch {
 
 #[test]
 fn the_live_oracle_reads_generated_wide_and_error_named_clocks() {
-    let Some(sta) = OpenSta::discover().unwrap() else {
-        eprintln!(
-            "skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH to run the oracle"
-        );
+    let Some(sta) = live_oracle().unwrap() else {
         return;
     };
-    eprintln!("running oracle {}", sta.path().display());
 
     // Seven decimals fill every field of a path row, so neighbours touch.
     for case in fixtures::lumped() {

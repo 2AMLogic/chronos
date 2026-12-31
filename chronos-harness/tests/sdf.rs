@@ -3,6 +3,9 @@
 //! without parasitics, and the round trip through the oracle's reader (the
 //! live tests skip when `sta` is absent).
 
+mod common;
+
+use common::live_oracle;
 use std::path::{Path, PathBuf};
 
 use chronos::sdf;
@@ -10,7 +13,7 @@ use chronos::sta::AnalysisOptions;
 use chronos_harness::compare::{compare, Tolerance};
 use chronos_harness::design;
 use chronos_harness::fixtures::{self, Fixture};
-use chronos_harness::opensta::{OpenSta, StaRun};
+use chronos_harness::opensta::StaRun;
 use chronos_harness::report::{Analysis, PathPoint, TimingReport, Transition};
 
 /// The largest accepted difference between two delays of the oracle's SDF
@@ -328,11 +331,9 @@ fn the_command_file_reads_and_writes_sdf() {
 
 #[test]
 fn the_live_oracle_writes_the_captured_sdf() {
-    let Some(sta) = OpenSta::discover().unwrap() else {
-        eprintln!("skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH to run the oracle");
+    let Some(sta) = live_oracle().unwrap() else {
         return;
     };
-    eprintln!("running oracle {}", sta.path().display());
     let scratch = Scratch::new("capture");
     for fixture in fixtures::lumped() {
         let path = scratch.file(&format!("{}.sdf", fixture.name));
@@ -353,11 +354,9 @@ fn the_live_oracle_writes_the_captured_sdf() {
 
 #[test]
 fn the_oracle_reading_our_sdf_reports_the_golden_slacks() {
-    let Some(sta) = OpenSta::discover().unwrap() else {
-        eprintln!("skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH to run the oracle");
+    let Some(sta) = live_oracle().unwrap() else {
         return;
     };
-    eprintln!("running oracle {}", sta.path().display());
     let scratch = Scratch::new("round-trip");
     let tolerance = Tolerance {
         ps: 0.001,

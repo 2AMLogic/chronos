@@ -3,6 +3,9 @@
 //! `tests/data/opensta/clock_limits/`, whose `README.md` derives the numbers
 //! and states where the two differ.
 
+mod common;
+
+use common::live_oracle;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
@@ -11,7 +14,7 @@ use chronos::netlist::{link, parse};
 use chronos::sdc;
 use chronos::sta::{self, AnalysisOptions, ClockLimits, LimitStatus, TimingConstraints};
 use chronos_harness::compare::{compare, Tolerance};
-use chronos_harness::opensta::{parse_clock_limits, OpenSta, OracleLimit, StaRun, CRPR_LINE};
+use chronos_harness::opensta::{parse_clock_limits, OracleLimit, StaRun, CRPR_LINE};
 use chronos_harness::report::{LimitReport, TimingReport};
 
 type R<T> = Result<T, Box<dyn Error>>;
@@ -237,8 +240,7 @@ fn an_ideal_clock_keeps_the_phases_of_its_waveform() -> R<()> {
 
 #[test]
 fn the_captures_are_what_the_oracle_prints() -> R<()> {
-    let Some(oracle) = OpenSta::discover()? else {
-        eprintln!("skipping: OpenSTA is not installed");
+    let Some(oracle) = live_oracle()? else {
         return Ok(());
     };
     let ideal = [

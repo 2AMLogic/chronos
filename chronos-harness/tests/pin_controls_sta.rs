@@ -1,5 +1,8 @@
 //! Control-pin paths and checks against captured and live OpenSTA 3.1.0 reports.
 
+mod common;
+
+use common::live_oracle;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,7 +13,7 @@ use chronos::netlist::{self, LinkError};
 use chronos::sta::{self, TimingConstraints};
 use chronos::{sdc, sdf};
 use chronos_harness::compare::{compare, Tolerance};
-use chronos_harness::opensta::{parse_report, OpenSta, StaRun};
+use chronos_harness::opensta::{parse_report, StaRun};
 use chronos_harness::report::TimingReport;
 
 type R<T> = Result<T, Box<dyn Error>>;
@@ -95,8 +98,7 @@ fn control_pin_timing_matches_the_captured_reports() -> R<()> {
 
 #[test]
 fn control_pin_timing_matches_the_live_oracle() -> R<()> {
-    let Some(sta) = OpenSta::discover()? else {
-        eprintln!("skipping live control-pin comparisons: set OPENSTA_BIN or put sta on PATH");
+    let Some(sta) = live_oracle()? else {
         return Ok(());
     };
     for (top, case) in CASES {

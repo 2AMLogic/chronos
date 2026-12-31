@@ -14,6 +14,9 @@
 //!     --top divider --lib fixtures/chronos_test_stdcells.lib --verilog <divider.v> --sdc <case.sdc>
 //! ```
 
+mod common;
+
+use common::live_oracle;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
@@ -25,7 +28,7 @@ use chronos::sdc;
 use chronos::sta::{self, AnalysisOptions, SdcConversionError, TimingConstraints};
 use chronos_harness::design;
 use chronos_harness::fixtures;
-use chronos_harness::opensta::{parse_report, OpenSta, StaRun};
+use chronos_harness::opensta::{parse_report, StaRun};
 use chronos_harness::report::{Analysis, PathReport, TimingReport};
 
 type R<T> = Result<T, Box<dyn Error>>;
@@ -133,10 +136,7 @@ fn generated_clocks_match_the_captured_oracle_reports() -> R<()> {
 
 #[test]
 fn generated_clocks_match_the_live_oracle() -> R<()> {
-    let Some(sta) = OpenSta::discover()? else {
-        eprintln!(
-            "skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH to run the oracle"
-        );
+    let Some(sta) = live_oracle()? else {
         return Ok(());
     };
     for case in CASES {

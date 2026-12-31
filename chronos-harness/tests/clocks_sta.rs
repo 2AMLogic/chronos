@@ -21,21 +21,21 @@
 //! required time of the checks that pay it and of no other, and the path
 //! breakdown states both as terms of their own.
 
+mod common;
+
+use common::{assert_agrees, live_oracle, TOLERANCE};
 use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
 
 use chronos::sta::{self, Adjustment, Analysis, Path, TimingConstraints, TimingResult};
-use chronos_harness::compare::{compare, Tolerance};
+use chronos_harness::compare::compare;
 use chronos_harness::design;
 use chronos_harness::fixtures::{self, Fixture};
-use chronos_harness::opensta::{parse_report, OpenSta, ParseError, StaRun};
+use chronos_harness::opensta::{parse_report, ParseError, StaRun};
 use chronos_harness::report::{Analysis as ReportAnalysis, TimingReport};
 
 type R<T> = Result<T, Box<dyn Error>>;
-
-/// The last of the four decimals the oracle prints, in ps and in fF.
-const TOLERANCE: Tolerance = Tolerance { ps: 1e-4, ff: 1e-4 };
 
 /// The clock constraint cases of `fixture`: each `.sdc` file under its
 /// `clocks/` directory, by file name without the extension.
@@ -95,17 +95,7 @@ fn differential(
     let native = TimingReport::from_sta(fixture.top(), &constraints, &result);
     let name = format!("{}.{}", fixture.name, case);
     let oracle = oracle.unwrap_or_else(|error| panic!("{name}: {error}"));
-    native
-        .validate()
-        .unwrap_or_else(|e| panic!("{name}: chronos::sta: {e}"));
-    oracle
-        .validate()
-        .unwrap_or_else(|e| panic!("{name}: the oracle: {e}"));
-    let differences = compare(&native, &oracle, TOLERANCE);
-    assert!(
-        differences.is_empty(),
-        "{name}: chronos::sta against the oracle, in that order: {differences}"
-    );
+    assert_agrees(&native, &oracle, &name);
     Ok((result, native))
 }
 
@@ -834,13 +824,9 @@ fn the_clock_cases_match_the_captured_oracle_reports() -> R<()> {
 
 #[test]
 fn the_clock_cases_match_the_live_oracle() -> R<()> {
-    let Some(sta) = OpenSta::discover()? else {
-        eprintln!(
-            "skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH to run the oracle"
-        );
+    let Some(sta) = live_oracle()? else {
         return Ok(());
     };
-    eprintln!("running oracle {}", sta.path().display());
     for fixture in fixtures::lumped() {
         for (case, sdc) in cases(fixture)? {
             let run = StaRun::of(fixture).sdc(&sdc);

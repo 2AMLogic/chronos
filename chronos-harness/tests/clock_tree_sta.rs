@@ -10,6 +10,9 @@
 //! `clk` and names `clk`: the oracle's reports are read with `clk'` as `clk`
 //! before they are compared, the one stated difference between the two.
 
+mod common;
+
+use common::{assert_agrees, live_oracle};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
@@ -19,16 +22,12 @@ use chronos::sdc;
 use chronos::sta::{
     self, Adjustment, Analysis, AnalysisOptions, Path as StaPath, TimingConstraints, TimingResult,
 };
-use chronos_harness::compare::{compare, Tolerance};
 use chronos_harness::design;
 use chronos_harness::fixtures;
 use chronos_harness::opensta::{parse_report, OpenSta, StaRun};
 use chronos_harness::report::{Analysis as ReportAnalysis, PathReport, TimingReport};
 
 type R<T> = Result<T, Box<dyn Error>>;
-
-/// The last of the four decimals the oracle prints, in ps and in fF.
-const TOLERANCE: Tolerance = Tolerance { ps: 1e-4, ff: 1e-4 };
 
 /// The cases of the design: the suffix of the constraint file of each
 /// variant of its `README.md` after `clock_tree`, empty for the design's
@@ -89,17 +88,7 @@ fn oracle_run(sdc: &Path) -> StaRun {
 /// both validated, then every clock, endpoint and path within
 /// [`TOLERANCE`].
 fn differential(native: &TimingReport, oracle: &TimingReport, name: &str) {
-    native
-        .validate()
-        .unwrap_or_else(|e| panic!("{name}: chronos::sta: {e}"));
-    oracle
-        .validate()
-        .unwrap_or_else(|e| panic!("{name}: the oracle: {e}"));
-    let differences = compare(native, oracle, TOLERANCE);
-    assert!(
-        differences.is_empty(),
-        "{name}: chronos::sta against the oracle, in that order: {differences}"
-    );
+    assert_agrees(native, oracle, name);
 }
 
 #[track_caller]
@@ -429,13 +418,9 @@ fn the_credit_is_a_term_of_the_path_and_reaches_the_pin_slacks() -> R<()> {
 
 #[test]
 fn the_cases_match_the_live_oracle() -> R<()> {
-    let Some(sta) = OpenSta::discover()? else {
-        eprintln!(
-            "skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH to run the oracle"
-        );
+    let Some(sta) = live_oracle()? else {
         return Ok(());
     };
-    eprintln!("running oracle {}", sta.path().display());
     let library = design::library()?;
     for (case, _, _) in CASES {
         let (sdc, _) = inputs(case)?;

@@ -4,6 +4,9 @@
 //! the oracle's `write_sdc` exports them, unedited. Both texts are timed and
 //! compared with the one report. The live test skips when `sta` is absent.
 
+mod common;
+
+use common::{live_oracle, TOLERANCE};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
@@ -11,14 +14,11 @@ use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse};
 use chronos::sdc;
 use chronos::sta::{self, TimingConstraints};
-use chronos_harness::compare::{compare, Tolerance};
-use chronos_harness::opensta::{parse_report, OpenSta, StaRun};
+use chronos_harness::compare::compare;
+use chronos_harness::opensta::{parse_report, StaRun};
 use chronos_harness::report::{Analysis, PathReport, TimingReport};
 
 type R<T> = Result<T, Box<dyn Error>>;
-
-/// The last of the four decimals the oracle prints, in ps and in fF.
-const TOLERANCE: Tolerance = Tolerance { ps: 1e-4, ff: 1e-4 };
 
 const CASES: [&str; 12] = [
     "reg.base",
@@ -260,8 +260,7 @@ fn a_latch_pays_the_opening_margin_for_setup_and_the_closing_one_for_hold() -> R
 
 #[test]
 fn the_live_oracle_agrees_on_every_case() -> R<()> {
-    let Some(sta) = OpenSta::discover()? else {
-        eprintln!("skipped: no sta executable");
+    let Some(sta) = live_oracle()? else {
         return Ok(());
     };
     for case in CASES {

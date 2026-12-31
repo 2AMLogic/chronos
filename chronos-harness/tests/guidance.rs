@@ -16,6 +16,9 @@
 //! the paths the analysis times; where the oracle has no path through a
 //! net, the guidance states no slack for it.
 
+mod common;
+
+use common::live_oracle;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::io::Write;
@@ -1546,8 +1549,7 @@ fn max_nets_keeps_the_most_critical_nets() -> R<()> {
 
 #[test]
 fn the_live_oracle_guidance_matches() -> R<()> {
-    let Some(sta) = OpenSta::discover()? else {
-        eprintln!("skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH");
+    let Some(sta) = live_oracle()? else {
         return Ok(());
     };
     for fixture in fixtures::lumped() {
@@ -1573,8 +1575,7 @@ fn the_live_oracle_guidance_matches() -> R<()> {
 
 #[test]
 fn the_live_oracle_checks_the_drive_limits() -> R<()> {
-    let Some(sta) = OpenSta::discover()? else {
-        eprintln!("skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH");
+    let Some(sta) = live_oracle()? else {
         return Ok(());
     };
     let (report, _, pins) = drive_limits(&GuidanceOptions::default())?;

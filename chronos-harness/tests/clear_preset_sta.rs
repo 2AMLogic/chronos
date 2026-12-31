@@ -8,6 +8,9 @@
 //! The numbers asserted below are derived by hand in the `README.md` next to
 //! the design. The live tests skip when `sta` is absent.
 
+mod common;
+
+use common::{assert_agrees, live_oracle};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
@@ -17,14 +20,10 @@ use chronos::sdc;
 use chronos::sta::{
     self, Analysis, AnalysisOptions, Path as StaPath, TimingConstraints, TimingResult,
 };
-use chronos_harness::compare::{compare, Tolerance};
-use chronos_harness::opensta::{parse_report, OpenSta, StaRun};
+use chronos_harness::opensta::{parse_report, StaRun};
 use chronos_harness::report::{self, TimingReport};
 
 type R<T> = Result<T, Box<dyn Error>>;
-
-/// The last of the four decimals the oracle prints, in ps and in fF.
-const TOLERANCE: Tolerance = Tolerance { ps: 1e-4, ff: 1e-4 };
 
 fn data_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/opensta/clear_preset")
@@ -72,17 +71,7 @@ fn oracle_run(search: bool) -> StaRun {
 /// [`TOLERANCE`].
 fn differential(search: bool, oracle: &TimingReport) -> R<()> {
     let (_, _, native) = analyze(search)?;
-    native
-        .validate()
-        .unwrap_or_else(|e| panic!("chronos::sta: {e}"));
-    oracle
-        .validate()
-        .unwrap_or_else(|e| panic!("the oracle: {e}"));
-    let differences = compare(&native, oracle, TOLERANCE);
-    assert!(
-        differences.is_empty(),
-        "chronos::sta against the oracle, in that order: {differences}"
-    );
+    assert_agrees(&native, oracle, "clear_preset");
     Ok(())
 }
 
@@ -191,13 +180,9 @@ fn the_captured_runs_record_the_setting_they_were_produced_with() -> R<()> {
 
 #[test]
 fn the_live_oracle_agrees_under_both_settings() -> R<()> {
-    let Some(sta) = OpenSta::discover()? else {
-        eprintln!(
-            "skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH to run the oracle"
-        );
+    let Some(sta) = live_oracle()? else {
         return Ok(());
     };
-    eprintln!("running oracle {}", sta.path().display());
     for search in [true, false] {
         let out = sta
             .report(&oracle_run(search))

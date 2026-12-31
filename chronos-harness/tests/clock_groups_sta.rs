@@ -6,6 +6,9 @@
 //! makes and the other does not is a difference. The live test skips when
 //! `sta` is absent.
 
+mod common;
+
+use common::{live_oracle, TOLERANCE};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
@@ -14,14 +17,11 @@ use chronos::netlist::{link, parse};
 use chronos::sdc;
 use chronos::sta::{self, Analysis, Path as StaPath, TimingConstraints, TimingResult};
 use chronos::timing_model::{extract, MacroAxes, MacroRequest, ModelError};
-use chronos_harness::compare::{compare, Tolerance};
-use chronos_harness::opensta::{parse_report, OpenSta, StaRun};
+use chronos_harness::compare::compare;
+use chronos_harness::opensta::{parse_report, StaRun};
 use chronos_harness::report::TimingReport;
 
 type R<T> = Result<T, Box<dyn Error>>;
-
-/// The last of the four decimals the oracle prints, in ps and in fF.
-const TOLERANCE: Tolerance = Tolerance { ps: 1e-4, ff: 1e-4 };
 
 const CASES: [&str; 11] = [
     "two",
@@ -317,8 +317,7 @@ fn a_macro_model_refuses_what_it_cannot_carry() -> R<()> {
 
 #[test]
 fn the_live_oracle_agrees_on_every_case() -> R<()> {
-    let Some(sta) = OpenSta::discover()? else {
-        eprintln!("skipped: no sta executable");
+    let Some(sta) = live_oracle()? else {
         return Ok(());
     };
     for case in CASES {

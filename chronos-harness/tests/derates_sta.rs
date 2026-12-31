@@ -24,22 +24,22 @@
 //! the cells alone, repeated settings coexist, and every stage states the
 //! factor that scaled it.
 
+mod common;
+
+use common::{assert_agrees, live_oracle, TOLERANCE};
 use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
 
 use chronos::spef;
 use chronos::sta::{self, Adjustment, Analysis, Path, TimingConstraints, TimingResult};
-use chronos_harness::compare::{compare, Tolerance};
+use chronos_harness::compare::compare;
 use chronos_harness::design;
 use chronos_harness::fixtures::{self, Fixture};
 use chronos_harness::opensta::{parse_report, OpenSta, ParseError, StaRun};
 use chronos_harness::report::TimingReport;
 
 type R<T> = Result<T, Box<dyn Error>>;
-
-/// The last of the four decimals the oracle prints, in ps and in fF.
-const TOLERANCE: Tolerance = Tolerance { ps: 1e-4, ff: 1e-4 };
 
 /// The fixture of the derate cases: a propagated clock with two buffers of
 /// different delays, so that the launch and the capture clock of a check
@@ -141,17 +141,7 @@ fn differential(
     let native = TimingReport::from_sta(fixture.top(), &constraints, &result);
     let name = format!("reg_to_reg.{case}");
     let oracle = oracle.unwrap_or_else(|error| panic!("{name}: {error}"));
-    native
-        .validate()
-        .unwrap_or_else(|e| panic!("{name}: chronos::sta: {e}"));
-    oracle
-        .validate()
-        .unwrap_or_else(|e| panic!("{name}: the oracle: {e}"));
-    let differences = compare(&native, &oracle, TOLERANCE);
-    assert!(
-        differences.is_empty(),
-        "{name}: chronos::sta against the oracle, in that order: {differences}"
-    );
+    assert_agrees(&native, &oracle, &name);
     Ok((constraints, result, native))
 }
 
@@ -767,13 +757,9 @@ fn no_clock_reconvergence_credit(text: &str, case: &str) -> R<()> {
 
 #[test]
 fn the_derate_cases_match_the_live_oracle() -> R<()> {
-    let Some(sta) = OpenSta::discover()? else {
-        eprintln!(
-            "skipping: OpenSTA is not installed; set OPENSTA_BIN or put `sta` on PATH to run the oracle"
-        );
+    let Some(sta) = live_oracle()? else {
         return Ok(());
     };
-    eprintln!("running oracle {}", sta.path().display());
     let fixture = fixture()?;
     for (name, sdc) in cases()? {
         let spef = spef_of(&name);
