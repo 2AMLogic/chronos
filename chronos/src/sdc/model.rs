@@ -580,6 +580,43 @@ pub enum Edge {
     Fall,
 }
 
+/// What `set_clock_uncertainty` states between one launch and one capture
+/// clock, for each edge of either waveform: the setup uncertainty in `max`
+/// and the hold uncertainty in `min`, each `None` where no command stated it.
+/// The edges are those of the waveforms, whatever an inverter on a clock
+/// network makes of them at a pin.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct EdgeUncertainty {
+    /// By the launch edge, then the capture edge: rise before fall.
+    margins: [[MinMax<f64>; 2]; 2],
+}
+
+impl EdgeUncertainty {
+    /// The margins from the launch edge `launch` to the capture edge
+    /// `capture`.
+    pub fn get(&self, launch: Edge, capture: Edge) -> MinMax<f64> {
+        self.margins[launch as usize][capture as usize]
+    }
+
+    /// Sets the margin of the checks `bound` names, or of both, on the edges
+    /// named: `None` is both edges of that clock.
+    fn set(
+        &mut self,
+        launch: Option<Edge>,
+        capture: Option<Edge>,
+        bound: Option<Bound>,
+        value: f64,
+    ) {
+        for (from, row) in [Edge::Rise, Edge::Fall].into_iter().zip(&mut self.margins) {
+            for (to, margins) in [Edge::Rise, Edge::Fall].into_iter().zip(row) {
+                if launch.is_none_or(|edge| edge == from) && capture.is_none_or(|edge| edge == to) {
+                    margins.set(bound, value);
+                }
+            }
+        }
+    }
+}
+
 /// An electrical design rule checked by placement and routing guidance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Limit {
@@ -1016,10 +1053,9 @@ pub struct Constraints<'n> {
     /// What `set_clock_groups` states, one entry per command still in force,
     /// in the order the commands were read.
     pub clock_groups: Vec<ClockGroups>,
-    /// What `set_clock_uncertainty -from -to` states, by the launch and the
-    /// capture clock: the setup uncertainty in `max` and the hold
-    /// uncertainty in `min`, each `None` where no command stated it.
-    pub interclock_uncertainty: BTreeMap<(String, String), MinMax<f64>>,
+    /// What `set_clock_uncertainty -from -to` and its edge-qualified forms
+    /// state, by the launch and the capture clock.
+    pub interclock_uncertainty: BTreeMap<(String, String), EdgeUncertainty>,
     /// The timing exceptions, in the order their commands were read. Which
     /// of them applies where they overlap is not decided here.
     pub exceptions: Vec<Exception>,
@@ -1255,7 +1291,9 @@ impl<'n> Constraints<'n> {
     /// Sets the uncertainty of the paths the clock `from` launches and the
     /// clock `to` captures, on the checks `bound` names, or on both, as
     /// [`set_clock_uncertainty`](Self::set_clock_uncertainty) does for one
-    /// clock. A later command replaces what an earlier one set there.
+    /// clock. Each of `from` and `to` is a clock and one edge of its
+    /// waveform, or `None` for both. A later command replaces what an
+    /// earlier one set on the same edge pairs and checks.
     ///
     /// # Errors
     ///
@@ -1264,8 +1302,8 @@ impl<'n> Constraints<'n> {
     /// finite.
     pub fn set_interclock_uncertainty(
         &mut self,
-        from: &str,
-        to: &str,
+        (from, launch): (&str, Option<Edge>),
+        (to, capture): (&str, Option<Edge>),
         bound: Option<Bound>,
         value: f64,
     ) -> Result<(), SdcErrorKind> {
@@ -1276,7 +1314,7 @@ impl<'n> Constraints<'n> {
         self.interclock_uncertainty
             .entry((from.to_owned(), to.to_owned()))
             .or_default()
-            .set(bound, value);
+            .set(launch, capture, bound, value);
         Ok(())
     }
 

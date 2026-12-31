@@ -151,8 +151,12 @@
 //! kept apart from the clock's own ([`Constraints::interclock_uncertainty`]):
 //! the margin it states replaces the capture clock's, and that of its source
 //! port, for checks of data the `-from` clock launches. Each names one clock
-//! or several. Its `-rise_from`, `-fall_from`, `-rise_to` and `-fall_to`
-//! forms are not read.
+//! or several. `-rise_from` and `-fall_from` take the place of `-from` to
+//! state a margin for one edge of the launch waveform, and `-rise_to` and
+//! `-fall_to` that of `-to` for one edge of the capture waveform; `-from`
+//! and `-to` cover both edges. A command takes one launch and one capture
+//! selector, and one margin is kept for each pair of edges and each check
+//! ([`EdgeUncertainty`]): a later command replaces only those it covers.
 //!
 //! `set_clock_groups` states clocks that have no timing relation
 //! ([`ClockGroups`]). The three relations time alike. A command needs exactly
@@ -289,10 +293,10 @@ pub(crate) use model::driving_arc;
 pub use model::{
     ActiveLevel, Bound, Checks, Clock, ClockGating, ClockGatingScope, ClockGatingSettings,
     ClockGroups, ClockLatency, ClockRatio, Constraints, Delay, DelayDerate, DelayOptions,
-    DriveLimits, DrivingCell, DrivingCells, Edge, Exception, FalsePath, GeneratedClock, IoDelay,
-    Latency, Limit, LoadKind, Loads, LocalDerate, MinMax, MulticyclePath, ObjectDerate, Path,
-    PathDelayBound, PathDerate, PathObjects, PortConstraints, Reference, RiseFall, Selector,
-    TimingDerate,
+    DriveLimits, DrivingCell, DrivingCells, Edge, EdgeUncertainty, Exception, FalsePath,
+    GeneratedClock, IoDelay, Latency, Limit, LoadKind, Loads, LocalDerate, MinMax, MulticyclePath,
+    ObjectDerate, Path, PathDelayBound, PathDerate, PathObjects, PortConstraints, Reference,
+    RiseFall, Selector, TimingDerate,
 };
 
 /// Parses an SDC file into the constraints it puts on `netlist`, with the
@@ -311,8 +315,7 @@ pub use model::{
 /// with an object list or a selector it cannot take, or whose factor is not a
 /// positive number, a port without the direction its constraint needs, a
 /// port that is not the source of a clock where `set_clock_latency` or
-/// `set_clock_uncertainty` needs one, an edge-specific uncertainty between two
-/// clocks, a clock in two groups of one `set_clock_groups`, a
+/// `set_clock_uncertainty` needs one, a clock in two groups of one `set_clock_groups`, a
 /// `set_driving_cell` that names no `-lib_cell`, a cell, a pin or an arc the
 /// library does not have, `-pin` for a cell with other than one output pin,
 /// or a `set_driving_cell` on an output port or an internal pin.
@@ -536,14 +539,6 @@ pub enum SdcErrorKind {
         /// The port.
         port: String,
     },
-    /// An uncertainty between two clocks on one edge of either, which the
-    /// reader does not take.
-    EdgeUncertainty {
-        /// The command, as written.
-        command: String,
-        /// The option, as written.
-        flag: String,
-    },
     /// `set_clock_groups` names a clock in two of its groups.
     ClockInTwoGroups {
         /// The name of the clock.
@@ -680,11 +675,6 @@ impl fmt::Display for SdcErrorKind {
             Self::NotAClockSource { port } => {
                 write!(f, "port {port:?} is not the source of a clock")
             }
-            Self::EdgeUncertainty { command, flag } => write!(
-                f,
-                "{command} {flag} is not supported; name the clocks with -from and -to, \
-                 which apply to both edges"
-            ),
             Self::ClockInTwoGroups { name } => {
                 write!(f, "clock {name:?} is in two groups of one command")
             }

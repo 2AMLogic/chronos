@@ -1218,6 +1218,16 @@ fn read_run(text: &str) -> Result<Run, ParseError> {
     if !saw_path || paths.is_empty() {
         return Err(ParseError::NoPaths);
     }
+    // The program primes the name of a clock that reaches the capture pin
+    // inverted, and names the edge as the pin sees it. A chronos report
+    // names the clock, and both state the time of the waveform's edge.
+    for path in &mut paths {
+        if !clocks.iter().any(|clock| clock.name == path.clock) {
+            if let Some(name) = path.clock.strip_suffix('\'') {
+                path.clock = name.to_owned();
+            }
+        }
+    }
     Ok(Run {
         design,
         clocks,
