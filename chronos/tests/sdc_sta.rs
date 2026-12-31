@@ -2541,6 +2541,58 @@ fn guidance_reports_the_physical_sinks_of_every_alias() {
 }
 
 #[test]
+fn aliased_sinks_contribute_slew_and_limit_independently() {
+    let library = stdcells();
+    let design = parse_design(
+        "module top(input a, output unlimited, output unmeasured, output paired);
+         assign unlimited = a;
+         assign unmeasured = a;
+         assign paired = a;
+         endmodule",
+    )
+    .unwrap();
+    let netlist = link(&design.modules[0], &library).unwrap();
+    let sdc = sdc::parse(
+        "set_max_transition 10 [get_ports unmeasured]
+         set_max_transition 60 [get_ports paired]
+         set_max_delay 25 -to [get_ports paired]
+         set_min_delay 5 -to [get_ports unlimited]",
+        &netlist,
+        &library,
+    )
+    .unwrap();
+    let constraints = TimingConstraints::try_from(&sdc).unwrap();
+    let mut timing = analyze(&netlist, &constraints).unwrap();
+    // Supply sparse readings so each extremum has a different contributor.
+    timing.slews = [("unlimited", 80.0), ("paired", 20.0)]
+        .map(|(name, slew)| chronos::sta::PinSlew {
+            pin: name.into(),
+            slew,
+        })
+        .into();
+    timing.slacks.retain(|s| match s.analysis {
+        Analysis::Max => s.pin == "a",
+        Analysis::Min => s.pin == "unlimited",
+    });
+    let report = guidance(
+        &netlist,
+        &library,
+        &constraints,
+        &timing,
+        &GuidanceOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(report.nets.len(), 4);
+    for net in report.nets {
+        assert_eq!(net.worst_sink_slew_ps, Some(80.0));
+        assert_eq!(net.max_slew_limit_ps, Some(10.0));
+        assert_eq!(net.slew_slack_ps, Some(40.0));
+        assert_eq!(net.worst_setup_slack_ps, Some(25.0));
+        assert_eq!(net.worst_hold_slack_ps, Some(-5.0));
+    }
+}
+
+#[test]
 fn an_undriven_alias_and_a_tied_net_start_no_arrival() {
     // A net an assignment ties to a constant, and its aliases, are reached
     // by nothing: the inverter behind them has no path, and the output it

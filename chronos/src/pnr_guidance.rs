@@ -242,59 +242,55 @@ pub fn guidance(
     for aliases in netlist.wires() {
         let head = aliases[0];
         let (bit, load) = (&netlist.nets[head.0], &result.loads[head.0]);
-        let name = |terminal| netlist.report_name(terminal);
-        let loads = || netlist.wire_loads(head).map(|(_, terminal)| terminal);
-        let pins = || bit.driver.into_iter().chain(loads()).map(name);
-        let worst = |analysis: usize| {
-            pins()
-                .filter_map(|pin| slacks.get(pin.as_str()).and_then(|at| at[analysis]))
-                .fold(None, |worst: Option<f64>, slack| {
-                    Some(worst.map_or(slack, |kept| kept.min(slack)))
-                })
-        };
-        let (setup, hold) = (worst(1), worst(0));
+        let driver_pin = bit.driver.map(|driver| netlist.report_name(driver));
+        let [mut hold, mut setup] = driver_pin
+            .as_deref()
+            .and_then(|name| slacks.get(name))
+            .copied()
+            .unwrap_or_default();
         let driver_limit = |kind| bit.driver.and_then(|driver| bound(driver, kind));
         let cap = driver_limit(Limit::MaxCapacitance);
         let fanout_limit = driver_limit(Limit::MaxFanout);
         let driver_slew = driver_limit(Limit::MaxTransition);
-        let fanout_load = loads()
-            .filter_map(|load| {
-                let pin = pin_of(load)?;
-                pin.fanout_load.or(library.default_fanout_load)
-            })
-            .sum::<f64>();
+        let mut fanout_load = -0.0; // The empty f64 sum.
+        let mut worst_sink_slew_ps = None;
+        let mut sink_limit = None;
+        let mut slew_slack_ps = None;
+        for (_, sink) in netlist.wire_loads(head) {
+            let name = netlist.report_name(sink);
+            if let Some(&[sink_hold, sink_setup]) = slacks.get(name.as_str()) {
+                hold = min_slack(hold, sink_hold);
+                setup = min_slack(setup, sink_setup);
+            }
+            let slew = slews.get(name.as_str()).copied();
+            let limit = bound(sink, Limit::MaxTransition);
+            worst_sink_slew_ps = worst_sink_slew_ps.into_iter().chain(slew).reduce(f64::max);
+            sink_limit = sink_limit.into_iter().chain(limit).min_by(Bound::compare);
+            let margin = limit.zip(slew).map(|(limit, slew)| limit.value - slew);
+            slew_slack_ps = min_slack(slew_slack_ps, margin);
+            if let Some(weight) =
+                pin_of(sink).and_then(|pin| pin.fanout_load.or(library.default_fanout_load))
+            {
+                fanout_load += weight;
+            }
+        }
         // Summing fractional loads rounds: 0.1 + 0.2 is not above 0.3.
         let fanout_load = match fanout_limit {
             Some(limit) if at_limit(fanout_load, limit.value) => limit.value,
             _ => fanout_load,
         };
-        if let Some(driver) = bit.driver {
+        if let Some(driver) = &driver_pin {
             for (kind, limit, value) in [
                 (Limit::MaxCapacitance, cap, load.cap_ff),
                 (Limit::MaxFanout, fanout_limit, fanout_load),
             ] {
                 if let Some(row) =
-                    limit.and_then(|limit| limit.violation(kind, value, || name(driver)))
+                    limit.and_then(|limit| limit.violation(kind, value, || driver.clone()))
                 {
                     violations.push(row);
                 }
             }
         }
-        let sinks = loads().map(|load| {
-            (
-                slews.get(name(load).as_str()).copied(),
-                bound(load, Limit::MaxTransition),
-            )
-        });
-        let worst_sink_slew_ps = sinks.clone().filter_map(|(slew, _)| slew).reduce(f64::max);
-        let sink_limit = sinks
-            .clone()
-            .filter_map(|(_, limit)| limit)
-            .min_by(Bound::compare);
-        let slew_slack_ps = sinks
-            .filter_map(|(slew, limit)| Some(limit?.value - slew?))
-            .reduce(f64::min);
-        let driver_pin = bit.driver.map(name);
         let criticality = setup
             .zip(reference)
             .map(|(slack, reference)| criticality(slack, reference, options.criticality_exponent));
@@ -381,6 +377,10 @@ pub fn guidance(
         cell_groups,
         buffer_cells,
     })
+}
+
+fn min_slack(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    a.into_iter().chain(b).reduce(f64::min)
 }
 
 /// The criticality of a slack `slack_ps` against the reference
