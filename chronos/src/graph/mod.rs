@@ -1357,17 +1357,46 @@ impl<'lib> CornerGraph<'lib> {
     /// Returns the errors of [`rebind`](Self::rebind).
     pub fn rebind_with(
         &mut self,
-        netlist: Netlist<'lib>,
+        mut netlist: Netlist<'lib>,
         options: GraphOptions,
     ) -> Result<(), TopologyError> {
-        let bindings = arc_bindings(&self.netlist, &netlist, &self.options, &options)?;
-        let conflicts = check_constants(&self.netlist, &netlist, &self.case, &bindings)?;
+        self.swap_netlist(&mut netlist, options)
+    }
+
+    /// Swaps in the new corner on success. On failure the caller retains
+    /// the incoming netlist for diagnostics and the graph keeps its corner.
+    pub(crate) fn swap_netlist(
+        &mut self,
+        netlist: &mut Netlist<'lib>,
+        options: GraphOptions,
+    ) -> Result<(), TopologyError> {
+        let (bindings, conflicts) = self.bindings_for(netlist, options)?;
         // Every graph arc came from a timing group matched above.
         self.graph.rebind_arcs(&bindings);
         self.graph.case_conflicts = conflicts;
-        self.netlist = netlist;
+        std::mem::swap(&mut self.netlist, netlist);
         self.options = options;
         Ok(())
+    }
+
+    /// Checks whether a rebind would succeed, keeping this corner as the
+    /// reference for a second check with different options.
+    pub(crate) fn check_rebind(
+        &self,
+        netlist: &Netlist<'lib>,
+        options: GraphOptions,
+    ) -> Result<(), TopologyError> {
+        self.bindings_for(netlist, options).map(|_| ())
+    }
+
+    fn bindings_for(
+        &self,
+        netlist: &Netlist<'lib>,
+        options: GraphOptions,
+    ) -> Result<(ArcBindings<'lib>, Vec<CaseConflict>), TopologyError> {
+        let bindings = arc_bindings(&self.netlist, netlist, &self.options, &options)?;
+        let conflicts = check_constants(&self.netlist, netlist, &self.case, &bindings)?;
+        Ok((bindings, conflicts))
     }
 
     /// The options the arcs of the current corner were read after.
