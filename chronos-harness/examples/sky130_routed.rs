@@ -42,22 +42,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 
-/// The models, with the names `chronos_report --wire-model` takes.
-const MODELS: [(&str, WireModel); 6] = [
-    ("elmore", WireModel::Elmore),
-    ("two-moment", WireModel::TwoMoment),
-    ("two-moment-ramp", WireModel::TwoMomentRamp),
-    ("effective-capacitance", WireModel::EffectiveCapacitance),
-    (
-        "effective-capacitance-ramp",
-        WireModel::EffectiveCapacitanceRamp,
-    ),
-    (
-        "effective-capacitance-ramp-wire",
-        WireModel::EffectiveCapacitanceRampWire,
-    ),
-];
-
 /// The delay calculator the oracle is told to use unless `--delay-calculator`
 /// names another.
 const CALCULATOR: &str = "dmp_ceff_elmore";
@@ -408,7 +392,8 @@ fn compare(args: &Args) -> Result<String, String> {
 
     let mut runs = Vec::new();
     let mut failures = Vec::new();
-    for (name, wire_model) in MODELS {
+    for wire_model in WireModel::ALL {
+        let name = wire_model.name();
         let options = AnalysisOptions {
             slew_thresholds: library.slew_thresholds,
             wire_model,

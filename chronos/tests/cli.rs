@@ -13,6 +13,14 @@ use chronos_harness::report::{Analysis, TimingReport};
 use serde_json::Value;
 
 const COMMANDS: [&str; 3] = ["report", "guidance", "sdf"];
+const WIRE_MODEL_NAMES: [&str; 6] = [
+    "elmore",
+    "two-moment",
+    "two-moment-ramp",
+    "effective-capacitance",
+    "effective-capacitance-ramp",
+    "effective-capacitance-ramp-wire",
+];
 
 fn chronos(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_chronos"))
@@ -258,14 +266,7 @@ fn macro_model_runs_from_the_chronos_package() {
 fn wire_models_match_the_harness_example() {
     let files = Files::of(fixture("rc_pipeline"));
     let elmore = json(&stdout_of(files.run("report", &[])));
-    for model in [
-        "elmore",
-        "two-moment",
-        "two-moment-ramp",
-        "effective-capacitance",
-        "effective-capacitance-ramp",
-        "effective-capacitance-ramp-wire",
-    ] {
+    for model in WIRE_MODEL_NAMES {
         let ours = json(&stdout_of(files.run("report", &["--wire-model", model])));
         let theirs = example("chronos_report", &["rc_pipeline", "--wire-model", model]);
         assert_eq!(ours, json(&theirs), "{model}");
@@ -480,14 +481,16 @@ fn bad_options_and_a_failed_write_are_errors() {
         let out = scratch("write").join("absent/out");
         fails(files.run(command, &["--out", text(&out)]), &[text(&out)]);
     }
-    fails(
-        files.run("report", &["--wire-model", "spice"]),
-        &["unknown wire model \"spice\""],
+    let unknown_model = format!(
+        "unknown wire model \"spice\": {}\n",
+        WIRE_MODEL_NAMES.join(", ")
     );
-    fails(
-        files.run("guidance", &["--wire-model", "spice"]),
-        &["unknown wire model \"spice\""],
-    );
+    for command in ["report", "guidance"] {
+        fails(
+            files.run(command, &["--wire-model", "spice"]),
+            &[&unknown_model],
+        );
+    }
     for extra in [
         &["--no-clock-reconvergence"][..],
         &["--wire-model", "elmore"],

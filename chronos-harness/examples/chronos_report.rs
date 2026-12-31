@@ -44,23 +44,18 @@ fn main() -> ExitCode {
         match arg.as_str() {
             "--no-clock-reconvergence" => clock_reconvergence = false,
             "--wire-model" => {
-                let Some(model) = args.next() else {
+                let Some(name) = args.next() else {
                     return usage();
                 };
-                wire_model = match model.as_str() {
-                    "elmore" => WireModel::Elmore,
-                    "two-moment" => WireModel::TwoMoment,
-                    "two-moment-ramp" => WireModel::TwoMomentRamp,
-                    "effective-capacitance" => WireModel::EffectiveCapacitance,
-                    "effective-capacitance-ramp" => WireModel::EffectiveCapacitanceRamp,
-                    "effective-capacitance-ramp-wire" => WireModel::EffectiveCapacitanceRampWire,
-                    _ => {
-                        eprintln!(
-                            "unknown wire model {model:?}: elmore, two-moment, two-moment-ramp, effective-capacitance, effective-capacitance-ramp or effective-capacitance-ramp-wire"
-                        );
-                        return ExitCode::from(2);
-                    }
+                let Some(model) = WireModel::ALL
+                    .into_iter()
+                    .find(|model| model.name() == name)
+                else {
+                    let [rest @ .., last] = WireModel::ALL.map(WireModel::name);
+                    eprintln!("unknown wire model {name:?}: {} or {last}", rest.join(", "));
+                    return ExitCode::from(2);
                 };
+                wire_model = model;
             }
             _ => names.push(arg),
         }
