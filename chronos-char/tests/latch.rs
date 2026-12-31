@@ -18,6 +18,7 @@ use chronos_char::{
     characterize, characterize_with_report, Assertion, Capture, Check, Corner, Error, Limits,
     Measurement, Outcome, Rest, SetupHold, Simulator, Stimulus, Sweep, Toggle, Toggled,
 };
+use common::{axes, check_on, value, variables};
 use std::cell::{Cell as Count, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1142,32 +1143,6 @@ impl Simulator for Fake {
     }
 }
 
-fn axes(table: &Option<Table>) -> (Vec<f64>, Vec<f64>) {
-    let Some(Table::Two { table, .. }) = table else {
-        panic!("missing 2D table")
-    };
-    (table.axis1().to_vec(), table.axis2().to_vec())
-}
-
-fn variables(table: &Option<Table>) -> (Variable, Variable) {
-    let Some(Table::Two {
-        variable_1,
-        variable_2,
-        ..
-    }) = table
-    else {
-        panic!("missing 2D table")
-    };
-    (*variable_1, *variable_2)
-}
-
-fn value(table: &Option<Table>, x: f64, y: f64) -> f64 {
-    let Some(Table::Two { table, .. }) = table else {
-        panic!("missing 2D table")
-    };
-    table.eval(x, y)
-}
-
 fn arc<'a>(lib: &'a Library, cell: &str, pin: &str, related: &str) -> &'a TimingArc {
     lib.cell(cell)
         .unwrap()
@@ -1181,17 +1156,6 @@ fn arc<'a>(lib: &'a Library, cell: &str, pin: &str, related: &str) -> &'a Timing
 
 fn check<'a>(lib: &'a Library, cell: &str, kind: TimingType) -> &'a TimingArc {
     check_on(lib, cell, "D", kind)
-}
-
-fn check_on<'a>(lib: &'a Library, cell: &str, pin: &str, kind: TimingType) -> &'a TimingArc {
-    lib.cell(cell)
-        .unwrap()
-        .pin(pin)
-        .unwrap()
-        .timing
-        .iter()
-        .find(|arc| arc.timing_type == Some(kind))
-        .unwrap()
 }
 
 /// The recovery and removal types of a latch's reset pin, against the edge

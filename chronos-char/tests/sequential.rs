@@ -14,6 +14,7 @@ use chronos_char::{
     characterize, characterize_with_report, Capture, Check, Corner, Error, Limits, Measurement,
     Outcome, Rest, SetupHold, Simulator, Stimulus, Sweep, Toggle, Toggled,
 };
+use common::{axes, check_on, value, variables};
 use std::cell::{Cell as Count, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -472,41 +473,8 @@ impl Simulator for Fake {
     }
 }
 
-fn axes(table: &Option<Table>) -> (Vec<f64>, Vec<f64>) {
-    let Some(Table::Two { table, .. }) = table else {
-        panic!("missing 2D table")
-    };
-    (table.axis1().to_vec(), table.axis2().to_vec())
-}
-
-fn variables(table: &Option<Table>) -> (Variable, Variable) {
-    let Some(Table::Two {
-        variable_1,
-        variable_2,
-        ..
-    }) = table
-    else {
-        panic!("missing 2D table")
-    };
-    (*variable_1, *variable_2)
-}
-
-fn value(table: &Option<Table>, x: f64, y: f64) -> f64 {
-    let Some(Table::Two { table, .. }) = table else {
-        panic!("missing 2D table")
-    };
-    table.eval(x, y)
-}
-
 fn check<'a>(lib: &'a Library, cell: &str, kind: TimingType) -> &'a TimingArc {
-    lib.cell(cell)
-        .unwrap()
-        .pin("D")
-        .unwrap()
-        .timing
-        .iter()
-        .find(|arc| arc.timing_type == Some(kind))
-        .unwrap()
+    check_on(lib, cell, "D", kind)
 }
 
 fn arc<'a>(lib: &'a Library, cell: &str, pin: &str) -> &'a TimingArc {
