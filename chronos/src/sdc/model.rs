@@ -23,6 +23,7 @@
 //! Nothing here panics on input.
 
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use crate::graph::{DisabledTiming, Role};
 use crate::liberty::{Direction, Library, Pin, TimingArc, TimingType};
@@ -571,6 +572,70 @@ impl ClockGating {
     }
 }
 
+/// What `set_min_pulse_width` states its requirement on.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum PulseScope {
+    /// No object: the whole design.
+    Global,
+    /// A clock, by name: the pulses it brings to a pin.
+    Clock(String),
+    /// A leaf instance, by its index in [`Netlist::instances`].
+    Instance(usize),
+    /// A leaf instance pin.
+    Pin(Terminal),
+}
+
+/// The least high and low pulse widths one scope states, in ps, each `None`
+/// where no command stated it.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PulseWidths {
+    pub high: Option<f64>,
+    pub low: Option<f64>,
+}
+
+/// What `set_min_pulse_width` states, one entry per scope.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MinPulseWidths {
+    /// Each scope once, in the order it was first named.
+    scopes: Vec<(PulseScope, PulseWidths)>,
+    /// Where each scope is in `scopes`: a constraints file may name one for
+    /// every register.
+    index: HashMap<PulseScope, usize>,
+}
+
+impl MinPulseWidths {
+    /// What `scope` states, where a command named it.
+    pub fn get(&self, scope: &PulseScope) -> Option<&PulseWidths> {
+        self.index.get(scope).map(|&at| &self.scopes[at].1)
+    }
+
+    /// Each scope once with what it states, in the order first named.
+    pub fn iter(&self) -> impl Iterator<Item = (&PulseScope, &PulseWidths)> {
+        self.scopes.iter().map(|(scope, widths)| (scope, widths))
+    }
+
+    /// Whether no command stated a width.
+    pub fn is_empty(&self) -> bool {
+        self.scopes.is_empty()
+    }
+
+    /// States `value` for the pulses of `level`, or for both levels where it
+    /// is `None`, replacing what `scope` stated for them.
+    pub fn set(&mut self, scope: PulseScope, level: Option<ActiveLevel>, value: f64) {
+        let index = *self.index.entry(scope).or_insert_with_key(|scope| {
+            self.scopes.push((scope.clone(), PulseWidths::default()));
+            self.scopes.len() - 1
+        });
+        let widths = &mut self.scopes[index].1;
+        if level != Some(ActiveLevel::Low) {
+            widths.high = Some(value);
+        }
+        if level != Some(ActiveLevel::High) {
+            widths.low = Some(value);
+        }
+    }
+}
+
 /// The analysis a command applies to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bound {
@@ -1079,6 +1144,9 @@ pub struct Constraints<'n> {
     /// What `set_clock_gating_check` states, each field of a scope with the
     /// value of the last command that sets it.
     pub clock_gating: ClockGating,
+    /// What `set_min_pulse_width` states, each level of a scope with the
+    /// value of the last command that sets it.
+    pub min_pulse_widths: MinPulseWidths,
 }
 
 /// A derate factor scales a delay or a margin, which must keep its sign.
@@ -1113,6 +1181,7 @@ impl<'n> Constraints<'n> {
             disabled: Vec::new(),
             case_values: Vec::new(),
             clock_gating: ClockGating::default(),
+            min_pulse_widths: MinPulseWidths::default(),
         }
     }
 
@@ -1734,6 +1803,43 @@ impl<'n> Constraints<'n> {
             Some(entry) => entry.1 = value,
             None => self.case_values.push((terminal, value)),
         }
+        Ok(())
+    }
+
+    /// States the least width of the pulses of `level`, or of both levels,
+    /// in ps, on `scope`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdcErrorKind::InvalidPulseWidth`] unless `value` is finite
+    /// and not negative, [`SdcErrorKind::UnknownClock`],
+    /// [`SdcErrorKind::UnknownCell`] or [`SdcErrorKind::UnknownPin`] for an
+    /// object that does not exist.
+    pub fn set_min_pulse_width(
+        &mut self,
+        scope: PulseScope,
+        level: Option<ActiveLevel>,
+        value: f64,
+    ) -> Result<(), SdcErrorKind> {
+        if !value.is_finite() || value < 0.0 {
+            return Err(SdcErrorKind::InvalidPulseWidth {
+                text: value.to_string(),
+            });
+        }
+        match &scope {
+            PulseScope::Global => {}
+            PulseScope::Clock(name) => self.check_clock(Some(name))?,
+            PulseScope::Instance(instance) => {
+                self.check_objects(&PathObjects::Cells(vec![*instance]))?
+            }
+            PulseScope::Pin(Terminal::Port(net)) => {
+                return Err(SdcErrorKind::UnknownPin {
+                    name: format!("net bit #{}", net.0),
+                })
+            }
+            PulseScope::Pin(pin) => self.check_objects(&PathObjects::Pins(vec![*pin]))?,
+        }
+        self.min_pulse_widths.set(scope, level, value);
         Ok(())
     }
 

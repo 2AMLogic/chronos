@@ -1,0 +1,34 @@
+CHRONOS_DESIGN	clock_limits
+CHRONOS_CRPR	0
+                                      Required    Actual
+Pin                                      Width     Width     Slack
+------------------------------------------------------------------
+fa_n/CK (low)                         125.0000   33.0000  -92.0000 (VIOLATED)
+fa_b/CK (high)                        120.0000   30.0000  -90.0000 (VIOLATED)
+ft_b/CK (high)                        120.0000   30.0000  -90.0000 (VIOLATED)
+la_b/G (high)                         120.0000   30.0000  -90.0000 (VIOLATED)
+ft_n/CK (low)                         120.0000   33.0000  -87.0000 (VIOLATED)
+la_n/G (low)                          120.0000   33.0000  -87.0000 (VIOLATED)
+fa_p/CK (high)                        120.0000   42.0000  -78.0000 (VIOLATED)
+ft_p/CK (high)                        120.0000   42.0000  -78.0000 (VIOLATED)
+la_p/G (high)                         120.0000   42.0000  -78.0000 (VIOLATED)
+fa_n/CK (high)                        130.0000   55.0000  -75.0000 (VIOLATED)
+fa_p/CK (low)                         120.0000   46.0000  -74.0000 (VIOLATED)
+ft_p/CK (low)                         120.0000   46.0000  -74.0000 (VIOLATED)
+la_p/G (low)                          120.0000   46.0000  -74.0000 (VIOLATED)
+ft_n/CK (high)                        120.0000   55.0000  -65.0000 (VIOLATED)
+la_n/G (high)                         120.0000   55.0000  -65.0000 (VIOLATED)
+fa_b/CK (low)                         120.0000   58.0000  -62.0000 (VIOLATED)
+ft_b/CK (low)                         120.0000   58.0000  -62.0000 (VIOLATED)
+la_b/G (low)                          120.0000   58.0000  -62.0000 (VIOLATED)
+
+                                                     Min          
+Pin                                     Period    Period     Slack
+------------------------------------------------------------------
+ft_b/CK                               100.0000  120.0000  -20.0000 (VIOLATED)
+ft_n/CK                               100.0000  120.0000  -20.0000 (VIOLATED)
+ft_p/CK                               100.0000  120.0000  -20.0000 (VIOLATED)
+la_b/G                                100.0000  110.0000  -10.0000 (VIOLATED)
+la_n/G                                100.0000  110.0000  -10.0000 (VIOLATED)
+la_p/G                                100.0000  110.0000  -10.0000 (VIOLATED)
+

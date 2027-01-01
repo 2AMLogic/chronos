@@ -870,7 +870,7 @@ impl Role {
 
     /// Whether the related pin of such an arc is the clock of a sequential
     /// cell.
-    fn is_clocked(self) -> bool {
+    pub(crate) fn is_clocked(self) -> bool {
         matches!(self, Self::ClockToOutput)
             || matches!(self, Self::Check(t) if !t.is_non_sequential())
     }

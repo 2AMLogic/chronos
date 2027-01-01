@@ -403,6 +403,22 @@
 //! another pin; the `k_factor` scaling of the limits; and library-wide or
 //! `operating_conditions` scaling of them.
 //!
+//! [`TimingConstraints::min_pulse_widths`], what SDC `set_min_pulse_width`
+//! states, applies at the clock pins of sequential cells and the enables of
+//! latches alone, whether or not the library states a limit there. Those are
+//! the input pins that clocked timing groups count from, that the
+//! `clocked_on` of an `ff` group or the `enable` of a `latch` group names,
+//! directly or through the `function`s of internal pins, or that are declared
+//! `clock : true` and have no enabled combinational arc counting from them (as
+//! the input of a clock buffer has; `set_disable_timing` of the arc, by its
+//! pins or with its instance, leaves the pin declared); and no pin of an integrated clock gate. For each
+//! clock that reaches such a pin, and for the high and the low pulse
+//! separately, the width is the first that is stated of: the pin's, its
+//! instance's, the clock's, the design's and the library's. It replaces the
+//! library's even where it is smaller. OpenSTA 3.1.0 differs where the most
+//! specific scope states one level only: it takes the library's limit for the
+//! other level, without looking at the scopes below.
+//!
 //! The width of a high pulse runs from the latest rising edge at the pin to
 //! the earliest falling edge that the next edge of the clock's source gives,
 //! a low pulse the other way round, from the arrivals of the clock at the
@@ -962,7 +978,8 @@ use exceptions::{Capture, Origin, Requirement, Tag};
 /// capture clock nor a delay bound, a
 /// [`StaError::NoEdges`], a [`StaError::NonPositivePeriod`] or a
 /// [`StaError::NonFinite`] when a constraint or a computed time is nonfinite, and a
-/// [`StaError::InvalidDerate`] for a timing derate that is not positive; a
+/// [`StaError::InvalidDerate`] for a timing derate that is not positive, a
+/// [`StaError::NegativePulseWidth`] for a minimum pulse width below zero; a
 /// [`StaError::UnknownInputPort`], a
 /// [`StaError::UnknownOutputPort`], a [`StaError::UnknownNet`] or a
 /// [`StaError::UnknownClock`] when a constraint names what the design does not,
@@ -1053,6 +1070,7 @@ use exceptions::{Capture, Origin, Requirement, Tag};
 ///     case_values: Vec::new(),
 ///     clock_gating: Default::default(),
 ///     drive_limits: Default::default(),
+///     min_pulse_widths: Default::default(),
 /// };
 /// let timing = analyze(&netlist, &constraints)?;
 ///
@@ -1144,6 +1162,7 @@ pub fn analyze(
 /// #     case_values: Vec::new(),
 /// #     clock_gating: Default::default(),
 /// #     drive_limits: Default::default(),
+/// #     min_pulse_widths: Default::default(),
 /// #     clocks: [(
 /// #         "vclk".to_owned(),
 /// #         Clock {
@@ -1394,6 +1413,7 @@ impl Default for AnalysisOptions {
 /// #     case_values: Vec::new(),
 /// #     clock_gating: Default::default(),
 /// #     drive_limits: Default::default(),
+/// #     min_pulse_widths: Default::default(),
 /// #     clocks: [(
 /// #         "vclk".to_owned(),
 /// #         Clock {
@@ -1616,6 +1636,7 @@ pub(crate) fn analyze_with_graph<'a, 'lib>(
 ///     case_values: Vec::new(),
 ///     clock_gating: Default::default(),
 ///     drive_limits: Default::default(),
+///     min_pulse_widths: Default::default(),
 /// };
 /// let detail = analyze_detailed(&netlist, &constraints, None, &AnalysisOptions::default())?;
 ///
@@ -1792,6 +1813,10 @@ pub struct TimingConstraints {
     /// What `set_clock_gating_check` states for the checks inferred at the
     /// enables of clock gates; [`ClockGating::default`] states nothing.
     pub clock_gating: ClockGating,
+    /// What `set_min_pulse_width` states, which the [pulse width
+    /// checks](self#minimum-pulse-width-and-minimum-period) apply in place
+    /// of the library's limits.
+    pub min_pulse_widths: crate::sdc::MinPulseWidths,
 }
 
 impl TimingConstraints {
@@ -2945,6 +2970,20 @@ pub enum StaError {
         /// What the number is, for example `period of clock "vclk"`.
         what: String,
     },
+    /// A scope of [`TimingConstraints::min_pulse_widths`] names a clock the
+    /// constraints do not have, or an instance or leaf pin the netlist does
+    /// not have.
+    UnknownPulseScope {
+        /// The scope that selects nothing.
+        scope: crate::sdc::PulseScope,
+    },
+    /// A width of [`TimingConstraints::min_pulse_widths`] is negative.
+    NegativePulseWidth {
+        /// What states the width.
+        scope: crate::sdc::PulseScope,
+        /// The width in ps.
+        value: f64,
+    },
     /// A factor of [`TimingConstraints::derate`] is not a positive number.
     InvalidDerate {
         /// What the factor is, for example `late clock cell delay derate`.
@@ -3198,6 +3237,12 @@ impl fmt::Display for StaError {
                 "the path to {pin:?} counts from a clock of period {launch_period} ps and crosses a latch enabled by clock {enable:?} of period {enable_period} ps: a latch is timed within one period"
             ),
             Self::NonFinite { what } => write!(f, "{what} is not a finite number"),
+            Self::UnknownPulseScope { scope } => {
+                write!(f, "a minimum pulse width names {scope:?}, which does not exist")
+            }
+            Self::NegativePulseWidth { scope, value } => {
+                write!(f, "the minimum pulse width {value} of {scope:?} is negative")
+            }
             Self::InvalidDerate { what, value } => {
                 write!(f, "{what} is {value}, not a positive number")
             }
@@ -4634,9 +4679,44 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         Ok(())
     }
 
+    /// Whether the design has what `scope` names.
+    fn has_pulse_scope(&self, scope: &crate::sdc::PulseScope) -> bool {
+        use crate::sdc::PulseScope;
+        match scope {
+            PulseScope::Global => true,
+            PulseScope::Clock(name) => self.constraints.clocks.contains_key(name),
+            PulseScope::Instance(instance) => *instance < self.netlist.instances.len(),
+            PulseScope::Pin(Terminal::Port(_)) => false,
+            PulseScope::Pin(Terminal::Pin { instance, pin }) => self
+                .netlist
+                .instances
+                .get(*instance)
+                .is_some_and(|instance| *pin < instance.pins.len()),
+        }
+    }
+
     /// Checks that every clock has a positive period and an edge and that
     /// every number of the constraints is finite.
     fn check_numbers(&self) -> Result<(), StaError> {
+        for (scope, widths) in self.constraints.min_pulse_widths.iter() {
+            if !self.has_pulse_scope(scope) {
+                return Err(StaError::UnknownPulseScope {
+                    scope: scope.clone(),
+                });
+            }
+            for (level, width) in [("high", widths.high), ("low", widths.low)] {
+                let Some(width) = width else {
+                    continue;
+                };
+                let what = format!("minimum {level} pulse width of {scope:?}");
+                if finite(width, &what)? < 0.0 {
+                    return Err(StaError::NegativePulseWidth {
+                        scope: scope.clone(),
+                        value: width,
+                    });
+                }
+            }
+        }
         for (name, clock) in &self.constraints.clocks {
             if finite(clock.period, &format!("period of clock {name:?}"))? <= 0.0 {
                 return Err(StaError::NonPositivePeriod {
@@ -8141,6 +8221,7 @@ mod tests {
             case_values: Vec::new(),
             clock_gating: Default::default(),
             drive_limits: Default::default(),
+            min_pulse_widths: Default::default(),
         }
     }
 
@@ -8411,6 +8492,7 @@ mod tests {
             case_values: Vec::new(),
             clock_gating: Default::default(),
             drive_limits: Default::default(),
+            min_pulse_widths: Default::default(),
         }
     }
 
@@ -13156,6 +13238,7 @@ mod tests {
             case_values: Vec::new(),
             clock_gating: Default::default(),
             drive_limits: Default::default(),
+            min_pulse_widths: Default::default(),
         }
     }
 

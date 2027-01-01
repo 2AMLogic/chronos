@@ -70,6 +70,43 @@ were taken with the oracle's removal off and are compared with
 The last three were observed with OpenSTA 3.1.0 on libraries written for the
 purpose and are not captured here.
 
+## `set_min_pulse_width`
+
+The `sdc.*.txt` files are what OpenSTA 3.1.0 printed under the widths of the
+constraint file each is named after. `no_limits.lib` is `clock_limits.lib`
+without a limit, so every width row from it is one SDC states.
+`two_clocks.v` puts a flip-flop on each of two clocks and one behind the OR
+of both, with limits of 100 ps (`two_clocks.lib`).
+
+| Capture | Library | Design | Constraints |
+|---|---|---|---|
+| `sdc.overlap.txt`, `sdc.overlap_reversed.txt` | `clock_limits` | `clock_limits` | `overlap`, `overlap_reversed` |
+| `sdc.pins_only.txt` | `no_limits` | `clock_limits` | `overlap` |
+| `sdc.lower.txt`, `sdc.named.txt`, `sdc.partial.txt` | `clock_limits` | `clock_limits` | `lower`, `named`, `partial` |
+| `sdc.latency.txt`, `sdc.latency.no_crpr.txt` | `clock_limits` | `clock_limits` | `latency_widths` |
+| `sdc.reconverge.txt`, `sdc.reconverge.no_crpr.txt` | `reconverge` | `reconverge` | `reconverge_widths` |
+| `sdc.two_clocks.txt` | `two_clocks` | `two_clocks` | `two_clocks` |
+
+The comparison is within 1e-4 ps. One difference is left, in
+`sdc.partial.txt`: a clock states 120 ps for both levels and the instance
+`fa_b` 115 ps for the low one. For the high pulse of `fa_b/CK` the oracle
+takes the library's 40 ps, not looking past the instance, and
+`chronos::sta` takes the clock's 120 ps. The other captures state both levels
+wherever a less specific scope would show.
+
+`named.exported.sdc` is what the oracle wrote for `named.sdc`:
+
+```tcl
+read_liberty clock_limits.lib
+read_verilog clock_limits.v
+link_design clock_limits
+read_sdc named.sdc
+write_sdc -no_timestamp -digits 10 named.exported.sdc
+```
+
+It drops a width stated without objects, so that scope is tested on the input
+file alone.
+
 ## Reproducing
 
 From `chronos-harness/`, for a library `<lib>` (`clock_limits` or
@@ -83,7 +120,9 @@ OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- \
   --sdc $D/<sdc>.sdc --clock-limits
 ```
 
-`--no-crpr` gives the `.no_crpr.txt` files.
+`--no-crpr` gives the `.no_crpr.txt` files. For the `sdc.*.txt` captures,
+take the library, design and constraints of the table above, with the design
+as `--top`.
 The `propagated` captures have no pessimism to remove. The `reconverge` captures use
 `--top reconverge`, `reconverge.lib`, `reconverge.v` and `clock_limits.sdc`.
 The executable is the `sta` of the `openroad/orfs` image named in

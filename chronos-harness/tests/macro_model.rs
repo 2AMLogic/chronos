@@ -1290,6 +1290,7 @@ fn unsupported_constructs_are_refused() -> R<()> {
         case_values: Vec::new(),
         clock_gating: Default::default(),
         drive_limits: Default::default(),
+        min_pulse_widths: Default::default(),
     };
     let latched_model = extract(&MacroRequest {
         netlist: &netlist,

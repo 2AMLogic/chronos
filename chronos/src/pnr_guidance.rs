@@ -148,6 +148,7 @@ use crate::sta::{supports_coordinates, Analysis, TimingConstraints, TimingResult
 ///     case_values: Vec::new(),
 ///     clock_gating: Default::default(),
 ///     drive_limits: Default::default(),
+///     min_pulse_widths: Default::default(),
 ///     derate: Default::default(),
 /// };
 /// let timing = analyze(&netlist, &constraints)?;

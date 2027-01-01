@@ -170,6 +170,7 @@ impl TryFrom<&Constraints<'_>> for TimingConstraints {
             case_values: sdc.case_values.clone(),
             clock_gating: sdc.clock_gating.clone(),
             drive_limits: sdc.drive_limits.clone(),
+            min_pulse_widths: sdc.min_pulse_widths.clone(),
             ..Self::default()
         };
 

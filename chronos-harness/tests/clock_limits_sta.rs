@@ -22,6 +22,65 @@ type R<T> = Result<T, Box<dyn Error>>;
 /// The oracle computes in single precision.
 const TOLERANCE: f64 = 2e-4;
 
+/// The tolerance of the captures with `set_min_pulse_width`.
+const SDC_TOLERANCE: f64 = 1e-4;
+
+/// The captures with `set_min_pulse_width`, as [`COMPARED`].
+const SDC_COMPARED: [Capture; 11] = [
+    case("sdc.overlap.txt", "clock_limits", "overlap", false),
+    case(
+        "sdc.overlap_reversed.txt",
+        "clock_limits",
+        "overlap_reversed",
+        false,
+    ),
+    case("sdc.pins_only.txt", "no_limits", "overlap", false),
+    case("sdc.lower.txt", "clock_limits", "lower", false),
+    case("sdc.named.txt", "clock_limits", "named", false),
+    case("sdc.latency.txt", "clock_limits", "latency_widths", false),
+    case(
+        "sdc.latency.no_crpr.txt",
+        "clock_limits",
+        "latency_widths",
+        true,
+    ),
+    (
+        "sdc.reconverge.txt",
+        "reconverge",
+        "reconverge",
+        "reconverge_widths",
+        false,
+    ),
+    (
+        "sdc.reconverge.no_crpr.txt",
+        "reconverge",
+        "reconverge",
+        "reconverge_widths",
+        true,
+    ),
+    (
+        "sdc.two_clocks.txt",
+        "two_clocks",
+        "two_clocks",
+        "two_clocks",
+        false,
+    ),
+    // Differs from the analysis: see `a_scope_that_states_one_level`.
+    case("sdc.partial.txt", "clock_limits", "partial", false),
+];
+
+type Capture = (&'static str, &'static str, &'static str, &'static str, bool);
+
+/// A capture of the `clock_limits` design.
+const fn case(
+    file: &'static str,
+    library: &'static str,
+    constraints: &'static str,
+    no_crpr: bool,
+) -> Capture {
+    (file, library, "clock_limits", constraints, no_crpr)
+}
+
 /// Each capture: its file, then the library, the design and the constraints
 /// it was taken on, and whether the oracle removed no pessimism.
 const COMPARED: [(&str, &str, &str, &str, bool); 8] = [
@@ -136,12 +195,22 @@ fn violations(limits: &ClockLimits) -> Vec<OracleLimit> {
 }
 
 fn sorted(mut rows: Vec<OracleLimit>) -> Vec<OracleLimit> {
-    rows.sort_by(|a, b| (&a.pin, a.kind).cmp(&(&b.pin, b.kind)));
+    rows.sort_by(|a, b| {
+        (&a.pin, a.kind)
+            .cmp(&(&b.pin, b.kind))
+            .then(a.required_ps.total_cmp(&b.required_ps))
+            .then(a.actual_ps.total_cmp(&b.actual_ps))
+    });
     rows
 }
 
 #[track_caller]
 fn agree(native: Vec<OracleLimit>, oracle: Vec<OracleLimit>, what: &str) {
+    agree_within(native, oracle, TOLERANCE, what);
+}
+
+#[track_caller]
+fn agree_within(native: Vec<OracleLimit>, oracle: Vec<OracleLimit>, tolerance: f64, what: &str) {
     let (native, oracle) = (sorted(native), sorted(oracle));
     let names = |rows: &[OracleLimit]| -> Vec<(String, &str)> {
         rows.iter().map(|r| (r.pin.clone(), r.kind)).collect()
@@ -153,7 +222,7 @@ fn agree(native: Vec<OracleLimit>, oracle: Vec<OracleLimit>, what: &str) {
             (a.actual_ps, b.actual_ps),
             (a.slack_ps, b.slack_ps),
         ] {
-            assert!((x - y).abs() < TOLERANCE, "{what}: {a:?} against {b:?}");
+            assert!((x - y).abs() < tolerance, "{what}: {a:?} against {b:?}");
         }
     }
 }
@@ -259,7 +328,8 @@ fn the_captures_are_what_the_oracle_prints() -> R<()> {
             false,
         ),
     ];
-    for (file, library, design, constraints, no_crpr) in COMPARED.into_iter().chain(ideal) {
+    let captures = COMPARED.into_iter().chain(SDC_COMPARED).chain(ideal);
+    for (file, library, design, constraints, no_crpr) in captures {
         let mut run = StaRun::new(design)
             .liberty(data(&format!("{library}.lib")))
             .verilog(data(&format!("{design}.v")))
@@ -302,5 +372,104 @@ fn the_comparator_sees_a_clock_limit_that_differs() -> R<()> {
     // A report that states no limits, as an older one, is not held to them.
     right.clock_limits = None;
     assert!(compare(&left, &right, tolerance).is_empty());
+    Ok(())
+}
+
+#[test]
+fn the_failing_checks_under_sdc_widths_are_the_oracles() -> R<()> {
+    for (file, library, design, constraints, no_crpr) in SDC_COMPARED {
+        if constraints == "partial" {
+            continue;
+        }
+        let oracle = parse_clock_limits(&read(file)?);
+        assert!(!oracle.is_empty(), "{file}");
+        let limits = analyze(library, design, constraints, no_crpr)?;
+        assert!(
+            limits.unchecked.is_empty(),
+            "{file}: {:?}",
+            limits.unchecked
+        );
+        agree_within(violations(&limits), oracle, SDC_TOLERANCE, file);
+    }
+    Ok(())
+}
+
+fn required(limits: &ClockLimits, pin: &str, kind: sta::LimitKind) -> Vec<(String, f64)> {
+    limits
+        .checks
+        .iter()
+        .filter(|check| check.pin == pin && check.kind == kind)
+        .map(|check| (check.clock.clone(), check.required))
+        .collect()
+}
+
+#[test]
+fn each_level_takes_the_most_specific_width_that_states_it() -> R<()> {
+    use sta::LimitKind::{HighPulse, LowPulse};
+    let clk = |width| vec![("clk".to_owned(), width)];
+    for constraints in ["overlap", "overlap_reversed"] {
+        let limits = analyze("no_limits", "clock_limits", constraints, false)?;
+        for (pin, high, low) in [
+            ("fa_p/CK", 100.0, 100.0),
+            ("ft_p/CK", 120.0, 120.0),
+            ("la_p/G", 105.0, 140.0),
+            ("fa_b/CK", 112.0, 115.0),
+        ] {
+            assert_eq!(required(&limits, pin, HighPulse), clk(high), "{pin}");
+            assert_eq!(required(&limits, pin, LowPulse), clk(low), "{pin}");
+        }
+        // The nine clock pins and enables, and neither the buffer's input,
+        // which the constraints name, nor the inverter's.
+        assert_eq!(limits.checks.len(), 18);
+        assert!(limits.checks.iter().all(|c| !c.pin.contains("0/")));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_clock_width_leaves_another_clock_alone() -> R<()> {
+    let limits = analyze("two_clocks", "two_clocks", "two_clocks", false)?;
+    for kind in [sta::LimitKind::HighPulse, sta::LimitKind::LowPulse] {
+        let row = |clock: &str, width| (clock.to_owned(), width);
+        assert_eq!(required(&limits, "ff_a/CK", kind), [row("clk", 200.0)]);
+        assert_eq!(required(&limits, "ff_b/CK", kind), [row("clk2", 100.0)]);
+        assert_eq!(
+            required(&limits, "ff_or/CK", kind),
+            [row("clk", 200.0), row("clk2", 100.0)]
+        );
+    }
+    Ok(())
+}
+
+/// The oracle takes the most specific scope that states either level, and the
+/// library's limit for a level that scope leaves out. The analysis looks for
+/// each level on its own, so the clock's width still holds here.
+#[test]
+fn a_scope_that_states_one_level() -> R<()> {
+    let limits = analyze("clock_limits", "clock_limits", "partial", false)?;
+    let oracle = parse_clock_limits(&read("sdc.partial.txt")?);
+    let split = |rows: Vec<OracleLimit>| -> (Vec<OracleLimit>, Vec<OracleLimit>) {
+        rows.into_iter()
+            .partition(|row| row.pin == "fa_b/CK" && row.kind == "high_pulse")
+    };
+    let (native_other, native) = split(violations(&limits));
+    let (oracle_other, oracle) = split(oracle);
+    agree_within(native, oracle, SDC_TOLERANCE, "partial");
+    assert_eq!(native_other.len(), 1);
+    assert_eq!(oracle_other.len(), 1);
+    assert_eq!(native_other[0].required_ps, 120.0);
+    assert_eq!(oracle_other[0].required_ps, 40.0);
+    Ok(())
+}
+
+/// What `write_sdc` wrote for constraints on named objects states the same
+/// widths.
+#[test]
+fn exported_widths_give_the_same_checks() -> R<()> {
+    for library in ["clock_limits", "no_limits"] {
+        let original = analyze(library, "clock_limits", "named", false)?;
+        let exported = analyze(library, "clock_limits", "named.exported", false)?;
+        assert_eq!(original, exported);
+    }
     Ok(())
 }

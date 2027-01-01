@@ -20,6 +20,13 @@
 //!   `[get_clocks ...]`;
 //! * `set_clock_groups`, with `-asynchronous`, `-physically_exclusive` or
 //!   `-logically_exclusive`, an optional `-name` and one or more `-group`;
+//! * `set_min_pulse_width [-high | -low] value [objects]`: the least width of
+//!   the clock pulses, in the Liberty time unit, not negative. The objects
+//!   are leaf pins (`[get_pins ...]`), leaf instances (`[get_cells ...]`) or
+//!   clocks (`[get_clocks ...]`, `[all_clocks]`), and without them it applies
+//!   to the design. Without a flag it sets both levels; giving a flag twice,
+//!   or both, is an error. See [the
+//!   checks](crate::sta#minimum-pulse-width-and-minimum-period);
 //! * `set_clock_transition`, with `-min`, `-max`, `-rise` and `-fall`, on
 //!   clocks: the transition of an ideal clock at the pins it reaches, zero
 //!   unless stated. `set_input_transition` on the source port of an ideal
@@ -308,9 +315,9 @@ pub use model::{
     ActiveLevel, Bound, Checks, Clock, ClockGating, ClockGatingScope, ClockGatingSettings,
     ClockGroups, ClockLatency, ClockRatio, Constraints, Delay, DelayDerate, DelayOptions,
     DriveLimits, DrivingCell, DrivingCells, Edge, EdgeUncertainty, Exception, FalsePath,
-    GeneratedClock, IoDelay, Latency, Limit, LoadKind, Loads, LocalDerate, MinMax, MulticyclePath,
-    ObjectDerate, Path, PathDelayBound, PathDerate, PathObjects, PortConstraints, Reference,
-    RiseFall, Selector, TimingDerate,
+    GeneratedClock, IoDelay, Latency, Limit, LoadKind, Loads, LocalDerate, MinMax, MinPulseWidths,
+    MulticyclePath, ObjectDerate, Path, PathDelayBound, PathDerate, PathObjects, PortConstraints,
+    PulseScope, PulseWidths, Reference, RiseFall, Selector, TimingDerate,
 };
 
 /// Parses an SDC file into the constraints it puts on `netlist`, with the
@@ -593,6 +600,11 @@ pub enum SdcErrorKind {
         /// The factor, as written.
         text: String,
     },
+    /// A `set_min_pulse_width` value that is negative or not finite.
+    InvalidPulseWidth {
+        /// The value, as written.
+        text: String,
+    },
     /// A path multiplier that is not a positive integer.
     InvalidMultiplier {
         /// The multiplier, as written.
@@ -707,6 +719,9 @@ impl fmt::Display for SdcErrorKind {
             }
             Self::InvalidFactor { text } => {
                 write!(f, "a clock ratio is a positive integer, not {text:?}")
+            }
+            Self::InvalidPulseWidth { text } => {
+                write!(f, "a pulse width is finite and not negative, not {text}")
             }
             Self::InvalidMultiplier { text } => {
                 write!(f, "a path multiplier is a positive integer, not {text:?}")

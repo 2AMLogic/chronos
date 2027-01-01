@@ -1216,6 +1216,8 @@ pub struct Pin {
     pub name: String,
     /// The `direction` attribute.
     pub direction: Direction,
+    /// Whether the `clock` attribute is true: the pin is declared a clock.
+    pub clock: bool,
     /// The `function` attribute: the value of the pin in terms of the cell's
     /// pins and the state variables of its `ff` and `latch` groups.
     pub function: Option<Expr>,
@@ -1346,6 +1348,7 @@ impl Pin {
         Ok(Self {
             name,
             direction,
+            clock: keyword(&group.items, "clock", |value| value.parse().ok())?.unwrap_or(false),
             function,
             clock_gate_enable: ["clock_gate_enable_pin", "clock_gate_test_pin"]
                 .into_iter()

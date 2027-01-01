@@ -105,6 +105,7 @@
 //!     case_values: Vec::new(),
 //!     clock_gating: Default::default(),
 //!     drive_limits: Default::default(),
+//!     min_pulse_widths: Default::default(),
 //!     clocks: [(
 //!         "vclk".to_owned(),
 //!         Clock {
