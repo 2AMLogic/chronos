@@ -23,6 +23,7 @@
 //! Nothing here panics on input.
 
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use crate::graph::{DisabledTiming, Role};
 use crate::liberty::{Direction, Library, Pin, TimingArc, TimingType};
@@ -572,7 +573,7 @@ impl ClockGating {
 }
 
 /// What `set_min_pulse_width` states its requirement on.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PulseScope {
     /// No object: the whole design.
     Global,
@@ -596,28 +597,35 @@ pub struct PulseWidths {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MinPulseWidths {
     /// Each scope once, in the order it was first named.
-    pub scopes: Vec<(PulseScope, PulseWidths)>,
+    scopes: Vec<(PulseScope, PulseWidths)>,
+    /// Where each scope is in `scopes`: a constraints file may name one for
+    /// every register.
+    index: HashMap<PulseScope, usize>,
 }
 
 impl MinPulseWidths {
     /// What `scope` states, where a command named it.
     pub fn get(&self, scope: &PulseScope) -> Option<&PulseWidths> {
-        self.scopes
-            .iter()
-            .find(|(at, _)| at == scope)
-            .map(|(_, widths)| widths)
+        self.index.get(scope).map(|&at| &self.scopes[at].1)
+    }
+
+    /// Each scope once with what it states, in the order first named.
+    pub fn iter(&self) -> impl Iterator<Item = (&PulseScope, &PulseWidths)> {
+        self.scopes.iter().map(|(scope, widths)| (scope, widths))
+    }
+
+    /// Whether no command stated a width.
+    pub fn is_empty(&self) -> bool {
+        self.scopes.is_empty()
     }
 
     /// States `value` for the pulses of `level`, or for both levels where it
     /// is `None`, replacing what `scope` stated for them.
     pub fn set(&mut self, scope: PulseScope, level: Option<ActiveLevel>, value: f64) {
-        let index = match self.scopes.iter().position(|(at, _)| *at == scope) {
-            Some(index) => index,
-            None => {
-                self.scopes.push((scope, PulseWidths::default()));
-                self.scopes.len() - 1
-            }
-        };
+        let index = *self.index.entry(scope).or_insert_with_key(|scope| {
+            self.scopes.push((scope.clone(), PulseWidths::default()));
+            self.scopes.len() - 1
+        });
         let widths = &mut self.scopes[index].1;
         if level != Some(ActiveLevel::Low) {
             widths.high = Some(value);

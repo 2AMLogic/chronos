@@ -4,7 +4,7 @@
 
 use super::{Analysis, Analyzer, Arrival, ArrivalTag, ClockPropagation, Transition, VertexId};
 use crate::graph::Role;
-use crate::liberty::{Cell, Expr, Pin, Table, TimingType, Variable};
+use crate::liberty::{Cell, Direction, Expr, Pin, Table, TimingType, Variable};
 use crate::netlist::Terminal;
 use crate::sdc::PulseScope;
 
@@ -154,18 +154,28 @@ fn has_limits(pin: &Pin) -> bool {
         })
 }
 
-/// Whether the pin of `cell` named `name` is a sequential clock pin or a latch
-/// enable: where the widths of `set_min_pulse_width` apply.
+/// Whether `pin` of `cell` is a sequential clock pin or a latch enable: where
+/// the widths of `set_min_pulse_width` apply.
 ///
-/// The `ff` and `latch` groups of the cell say which pins those are, with or
-/// without timing groups. A cell with neither, such as a macro, says it with
-/// the clock edges its timing groups count from. An integrated clock gate has
-/// none: its clock passes through it to the pins it clocks.
-fn is_clock_pin(cell: &Cell, name: &str) -> bool {
-    if cell.clock_gating_integrated_cell.is_some() {
+/// Any of these says so of an input pin: its `clock` attribute; a clocked
+/// timing group that counts from it; the `ff` or `latch` groups of the cell,
+/// which may name it directly or through the `function` of an internal pin.
+/// An integrated clock gate has none: its clock passes through it to the pins
+/// it clocks.
+fn is_clock_pin(cell: &Cell, pin: &Pin) -> bool {
+    if cell.clock_gating_integrated_cell.is_some()
+        || !matches!(pin.direction, Direction::Input | Direction::Inout)
+    {
         return false;
     }
-    if cell.ff.is_some() || !cell.latches.is_empty() {
+    let name = pin.name.as_str();
+    let timed = || {
+        cell.pins.iter().flat_map(|pin| &pin.timing).any(|arc| {
+            arc.related_pin.as_deref() == Some(name)
+                && Role::of(arc.timing_type, false).is_some_and(Role::is_clocked)
+        })
+    };
+    let modeled = || {
         let flip_flop = cell
             .ff
             .iter()
@@ -174,15 +184,19 @@ fn is_clock_pin(cell: &Cell, name: &str) -> bool {
             .latches
             .iter()
             .flat_map(|latch| [latch.enable.as_ref(), latch.enable_also.as_ref()]);
-        return flip_flop
-            .chain(latches)
-            .flatten()
-            .any(|expr| names_pin(expr, name));
-    }
-    cell.pins.iter().flat_map(|pin| &pin.timing).any(|arc| {
-        arc.related_pin.as_deref() == Some(name)
-            && Role::of(arc.timing_type, false).is_some_and(Role::is_clocked)
-    })
+        flip_flop.chain(latches).flatten().any(|expr| {
+            names_pin(expr, name)
+                || cell.pins.iter().any(|internal| {
+                    internal.direction == Direction::Internal
+                        && names_pin(expr, &internal.name)
+                        && internal
+                            .function
+                            .as_ref()
+                            .is_some_and(|function| names_pin(function, name))
+                })
+        })
+    };
+    pin.clock || timed() || modeled()
 }
 
 fn names_pin(expr: &Expr, name: &str) -> bool {
@@ -317,7 +331,7 @@ impl Analyzer<'_, '_> {
     /// Which vertices are pins with a limit, stated by the library or by
     /// `set_min_pulse_width`.
     pub(super) fn limited_vertices(&self) -> Vec<bool> {
-        let sdc = !self.constraints.min_pulse_widths.scopes.is_empty();
+        let sdc = !self.constraints.min_pulse_widths.is_empty();
         self.graph
             .vertices
             .iter()
@@ -326,7 +340,7 @@ impl Analyzer<'_, '_> {
                 Terminal::Pin { instance, pin } => {
                     let instance = &self.netlist.instances[instance];
                     let pin = instance.pins[pin].pin;
-                    has_limits(pin) || (sdc && is_clock_pin(instance.cell, &pin.name))
+                    has_limits(pin) || (sdc && is_clock_pin(instance.cell, pin))
                 }
             })
             .collect()
@@ -346,24 +360,41 @@ impl Analyzer<'_, '_> {
         let widths = &self.constraints.min_pulse_widths;
         for (index, instance) in self.netlist.instances.iter().enumerate() {
             for pin in &instance.cell.pins {
-                let v = vertex_of.get(&(index, pin.name.as_str())).copied();
                 // SDC widths are checked at sequential clock pins and latch
                 // enables alone.
-                let sdc = !widths.scopes.is_empty() && is_clock_pin(instance.cell, &pin.name);
+                let sdc = !widths.is_empty() && is_clock_pin(instance.cell, pin);
                 if !sdc && !has_limits(pin) {
                     continue;
                 }
+                let connection = instance.pins.iter().position(|at| at.pin.name == pin.name);
+                // A connection left open, as `.CK()`, is no connection, the
+                // same as one that is not written.
+                let connected = connection.is_some_and(|at| {
+                    instance.pins[at].net.is_some() || instance.pins[at].constant.is_some()
+                });
+                let v = vertex_of
+                    .get(&(index, pin.name.as_str()))
+                    .copied()
+                    .filter(|_| connected);
                 let name = format!("{}/{}", instance.name, pin.name);
                 for kind in KINDS {
                     let stated = Stated::of(pin, kind);
+                    // SDC states no minimum period.
                     let required = match v {
-                        _ if !sdc => SdcWidths::default(),
+                        _ if !sdc || kind == LimitKind::Period => SdcWidths::default(),
                         Some(v) => self.sdc_widths(v, kind),
-                        // Nothing connects the pin to a clock, and a pin
-                        // that is not connected is named by no query.
+                        // Nothing connects the pin to a clock, so no clock's
+                        // width is one of it.
                         None => SdcWidths {
-                            any_clock: self
-                                .width_of(&PulseScope::Instance(index), kind)
+                            any_clock: connection
+                                .and_then(|pin| {
+                                    let terminal = Terminal::Pin {
+                                        instance: index,
+                                        pin,
+                                    };
+                                    self.width_of(&PulseScope::Pin(terminal), kind)
+                                })
+                                .or_else(|| self.width_of(&PulseScope::Instance(index), kind))
                                 .or_else(|| self.width_of(&PulseScope::Global, kind)),
                             clocks: Vec::new(),
                         },

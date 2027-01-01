@@ -159,6 +159,15 @@ library (demo) {
       }
     }
   }
+  cell (DIVIDED) {
+    ff (IQ, IQN) { clocked_on : "inck"; next_state : "D"; }
+    pin (CK) { direction : input; capacitance : 0.001; }
+    pin (inck) { direction : internal; function : "CK"; }
+    pin (D) { direction : input; capacitance : 0.001; }
+  }
+  cell (DECLARED) {
+    pin (CK) { direction : input; clock : true; capacitance : 0.001; }
+  }
   cell (ICG) {
     clock_gating_integrated_cell : "latch_posedge";
     pin (CK) { direction : input; clock : true; capacitance : 0.001; }
@@ -226,9 +235,12 @@ fn the_cell_says_which_pins_are_clock_pins() -> Result<(), Box<dyn Error>> {
       FF f (.CK(clk), .D(d));
       LAT l (.G(clk), .D(d));
       MACRO m (.CK(clk), .D(d));
+      DIVIDED v (.CK(clk), .D(d));
+      DECLARED c (.CK(clk));
     endmodule";
     let (checks, unchecked) = listed(netlist, "set_min_pulse_width 1")?;
-    assert_eq!(checks, [both("f/CK"), both("l/G"), both("m/CK")].concat());
+    let pins = ["c/CK", "f/CK", "l/G", "m/CK", "v/CK"];
+    assert_eq!(checks, pins.map(both).concat());
     assert!(unchecked.is_empty(), "{unchecked:?}");
     Ok(())
 }
@@ -249,25 +261,34 @@ fn an_integrated_clock_gate_has_no_clock_pin() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn a_width_of_an_unconnected_clock_pin_is_unchecked() -> Result<(), Box<dyn Error>> {
-    let netlist = "module top (clk, d);
+    let omitted = "module top (clk, d);
       input clk, d;
       FF f (.D(d));
     endmodule";
-    for command in [
-        "set_min_pulse_width 1",
-        "set_min_pulse_width 1 [get_cells f]",
+    let open = "module top (clk, d);
+      input clk, d;
+      FF f (.CK(), .D(d));
+    endmodule";
+    for (netlist, command) in [
+        (omitted, "set_min_pulse_width 1"),
+        (omitted, "set_min_pulse_width 1 [get_cells f]"),
+        (open, "set_min_pulse_width 1"),
+        (open, "set_min_pulse_width 1 [get_cells f]"),
+        (open, "set_min_pulse_width 1 [get_pins f/CK]"),
     ] {
         let (checks, unchecked) = listed(netlist, command)?;
         assert!(checks.is_empty(), "{command}");
         assert_eq!(
             unchecked,
             both("f/CK").map(|(pin, kind)| (pin, kind, UncheckedReason::Unconnected)),
-            "{command}"
+            "{command}: {netlist}"
         );
     }
     // A clock's width is no limit of a pin no clock reaches.
-    let (checks, unchecked) = listed(netlist, "set_min_pulse_width 1 [get_clocks clk]")?;
-    assert!(checks.is_empty() && unchecked.is_empty());
+    for netlist in [omitted, open] {
+        let (checks, unchecked) = listed(netlist, "set_min_pulse_width 1 [get_clocks clk]")?;
+        assert!(checks.is_empty() && unchecked.is_empty());
+    }
     Ok(())
 }
 

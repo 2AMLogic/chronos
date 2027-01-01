@@ -406,10 +406,10 @@
 //! [`TimingConstraints::min_pulse_widths`], what SDC `set_min_pulse_width`
 //! states, applies at the clock pins of sequential cells and the enables of
 //! latches alone, whether or not the library states a limit there. Those are
-//! the pins the `clocked_on` of an `ff` group or the `enable` of a `latch`
-//! group names, with or without timing groups; in a cell with neither group,
-//! the pins its clocked timing groups count from; and no pin of an integrated
-//! clock gate. For each
+//! the input pins that are declared `clock : true`, that clocked timing groups
+//! count from, or that the `clocked_on` of an `ff` group or the `enable` of a
+//! `latch` group names, directly or through the `function` of an internal pin;
+//! and no pin of an integrated clock gate. For each
 //! clock that reaches such a pin, and for the high and the low pulse
 //! separately, the width is the first that is stated of: the pin's, its
 //! instance's, the clock's, the design's and the library's. It replaces the
@@ -4670,7 +4670,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// Checks that every clock has a positive period and an edge and that
     /// every number of the constraints is finite.
     fn check_numbers(&self) -> Result<(), StaError> {
-        for (scope, widths) in &self.constraints.min_pulse_widths.scopes {
+        for (scope, widths) in self.constraints.min_pulse_widths.iter() {
             for (level, width) in [("high", widths.high), ("low", widths.low)] {
                 let Some(width) = width else {
                     continue;
