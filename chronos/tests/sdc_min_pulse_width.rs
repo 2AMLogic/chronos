@@ -165,8 +165,35 @@ library (demo) {
     pin (inck) { direction : internal; function : "CK"; }
     pin (D) { direction : input; capacitance : 0.001; }
   }
+  cell (ALIASED) {
+    ff (IQ, IQN) { clocked_on : "int2"; next_state : "D"; }
+    pin (CK) { direction : input; capacitance : 0.001; }
+    pin (int2) { direction : internal; function : "int1"; }
+    pin (int1) { direction : internal; function : "CK"; }
+    pin (D) { direction : input; capacitance : 0.001; }
+  }
+  cell (LOOPED) {
+    ff (IQ, IQN) { clocked_on : "int1"; next_state : "D"; }
+    pin (CK) { direction : input; capacitance : 0.001; }
+    pin (int1) { direction : internal; function : "int2"; }
+    pin (int2) { direction : internal; function : "int1"; }
+    pin (D) { direction : input; capacitance : 0.001; }
+  }
   cell (DECLARED) {
     pin (CK) { direction : input; clock : true; capacitance : 0.001; }
+  }
+  cell (BUF) {
+    pin (A) { direction : input; clock : true; capacitance : 0.001; }
+    pin (Z) {
+      direction : output; function : "A";
+      timing () {
+        related_pin : "A"; timing_sense : positive_unate;
+        cell_rise (scalar) { values ("0.002"); }
+        cell_fall (scalar) { values ("0.002"); }
+        rise_transition (scalar) { values ("0.001"); }
+        fall_transition (scalar) { values ("0.001"); }
+      }
+    }
   }
   cell (ICG) {
     clock_gating_integrated_cell : "latch_posedge";
@@ -237,9 +264,11 @@ fn the_cell_says_which_pins_are_clock_pins() -> Result<(), Box<dyn Error>> {
       MACRO m (.CK(clk), .D(d));
       DIVIDED v (.CK(clk), .D(d));
       DECLARED c (.CK(clk));
+      ALIASED a (.CK(clk), .D(d));
+      LOOPED o (.CK(clk), .D(d));
     endmodule";
     let (checks, unchecked) = listed(netlist, "set_min_pulse_width 1")?;
-    let pins = ["c/CK", "f/CK", "l/G", "m/CK", "v/CK"];
+    let pins = ["a/CK", "c/CK", "f/CK", "l/G", "m/CK", "v/CK"];
     assert_eq!(checks, pins.map(both).concat());
     assert!(unchecked.is_empty(), "{unchecked:?}");
     Ok(())
@@ -256,6 +285,56 @@ fn an_integrated_clock_gate_has_no_clock_pin() -> Result<(), Box<dyn Error>> {
     let (checks, unchecked) = listed(netlist, "set_min_pulse_width 1 [get_pins {g/CK f/CK}]")?;
     assert_eq!(checks, both("f/CK"));
     assert!(unchecked.is_empty(), "{unchecked:?}");
+    Ok(())
+}
+
+#[test]
+fn a_clock_buffer_input_is_no_clock_pin() -> Result<(), Box<dyn Error>> {
+    let netlist = "module top (clk, d);
+      input clk, d;
+      wire buffered;
+      BUF b (.A(clk), .Z(buffered));
+      FF f (.CK(buffered), .D(d));
+    endmodule";
+    let (checks, unchecked) = listed(netlist, "set_min_pulse_width 1 [get_pins {b/A f/CK}]")?;
+    assert_eq!(checks, both("f/CK"));
+    assert!(unchecked.is_empty(), "{unchecked:?}");
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_limit_sdc_replaces_is_not_reported_at_an_open_pin() -> Result<(), Box<dyn Error>> {
+    let library = LIBRARY.replace(
+        "clock : true; capacitance : 0.001; }",
+        r#"clock : true; capacitance : 0.001;
+      timing () {
+        related_pin : "D"; timing_type : min_pulse_width;
+        rise_constraint (scalar) { values ("0.005"); }
+      }
+    }"#,
+    );
+    let library = Library::from_ast(&parse_library(&library)?)?;
+    let parsed = parse("module top (clk); input clk; FF f (.CK()); endmodule")?;
+    let netlist = link(&parsed.modules[0], &library)?;
+    let reasons = |command: &str| -> Result<Vec<_>, Box<dyn Error>> {
+        let text = format!("{CLOCK}set_input_transition 0 [get_ports clk]\n{command}");
+        let constraints = TimingConstraints::try_from(&sdc::parse(&text, &netlist, &library)?)?;
+        let limits = sta::analyze(&netlist, &constraints)?.clock_limits;
+        Ok(limits
+            .unchecked
+            .into_iter()
+            .map(|limit| (limit.kind, limit.reason))
+            .collect())
+    };
+    // Without SDC the library's limit stands, and what cannot be read of it.
+    assert_eq!(
+        reasons("")?,
+        [(LimitKind::HighPulse, UncheckedReason::OtherRelatedPin)]
+    );
+    assert_eq!(
+        reasons("set_min_pulse_width -high 1 [get_cells f]")?,
+        [(LimitKind::HighPulse, UncheckedReason::Unconnected)]
+    );
     Ok(())
 }
 

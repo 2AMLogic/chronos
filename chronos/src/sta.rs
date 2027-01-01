@@ -406,10 +406,11 @@
 //! [`TimingConstraints::min_pulse_widths`], what SDC `set_min_pulse_width`
 //! states, applies at the clock pins of sequential cells and the enables of
 //! latches alone, whether or not the library states a limit there. Those are
-//! the input pins that are declared `clock : true`, that clocked timing groups
-//! count from, or that the `clocked_on` of an `ff` group or the `enable` of a
-//! `latch` group names, directly or through the `function` of an internal pin;
-//! and no pin of an integrated clock gate. For each
+//! the input pins that clocked timing groups count from, that the
+//! `clocked_on` of an `ff` group or the `enable` of a `latch` group names,
+//! directly or through the `function`s of internal pins, or that are declared
+//! `clock : true` and have no combinational arc counting from them (as the
+//! input of a clock buffer has); and no pin of an integrated clock gate. For each
 //! clock that reaches such a pin, and for the high and the low pulse
 //! separately, the width is the first that is stated of: the pin's, its
 //! instance's, the clock's, the design's and the library's. It replaces the

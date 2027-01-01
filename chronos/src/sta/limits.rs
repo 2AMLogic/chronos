@@ -7,6 +7,7 @@ use crate::graph::Role;
 use crate::liberty::{Cell, Direction, Expr, Pin, Table, TimingType, Variable};
 use crate::netlist::Terminal;
 use crate::sdc::PulseScope;
+use std::collections::HashSet;
 
 /// What a limit bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -157,9 +158,10 @@ fn has_limits(pin: &Pin) -> bool {
 /// Whether `pin` of `cell` is a sequential clock pin or a latch enable: where
 /// the widths of `set_min_pulse_width` apply.
 ///
-/// Any of these says so of an input pin: its `clock` attribute; a clocked
-/// timing group that counts from it; the `ff` or `latch` groups of the cell,
-/// which may name it directly or through the `function` of an internal pin.
+/// Any of these says so of an input pin: a clocked timing group that counts
+/// from it; the `ff` or `latch` groups of the cell, which may name it directly
+/// or through the `function`s of internal pins; its `clock` attribute, unless
+/// a combinational arc counts from it, as from the input of a clock buffer.
 /// An integrated clock gate has none: its clock passes through it to the pins
 /// it clocks.
 fn is_clock_pin(cell: &Cell, pin: &Pin) -> bool {
@@ -169,10 +171,10 @@ fn is_clock_pin(cell: &Cell, pin: &Pin) -> bool {
         return false;
     }
     let name = pin.name.as_str();
-    let timed = || {
+    let arc_from = |wanted: fn(Role) -> bool| {
         cell.pins.iter().flat_map(|pin| &pin.timing).any(|arc| {
             arc.related_pin.as_deref() == Some(name)
-                && Role::of(arc.timing_type, false).is_some_and(Role::is_clocked)
+                && Role::of(arc.timing_type, false).is_some_and(wanted)
         })
     };
     let modeled = || {
@@ -184,28 +186,36 @@ fn is_clock_pin(cell: &Cell, pin: &Pin) -> bool {
             .latches
             .iter()
             .flat_map(|latch| [latch.enable.as_ref(), latch.enable_also.as_ref()]);
-        flip_flop.chain(latches).flatten().any(|expr| {
-            names_pin(expr, name)
+        flip_flop
+            .chain(latches)
+            .flatten()
+            .any(|expr| names_pin(cell, expr, name, &mut HashSet::new()))
+    };
+    let declared = || pin.clock && !arc_from(|role| role == Role::Combinational);
+    arc_from(Role::is_clocked) || modeled() || declared()
+}
+
+/// Whether `expr` names the pin `name` of `cell`, following the `function`s of
+/// the internal pins it names. `seen` holds the internal pins already
+/// followed, which ends a cycle of them.
+fn names_pin<'a>(cell: &'a Cell, expr: &'a Expr, name: &str, seen: &mut HashSet<&'a str>) -> bool {
+    match expr {
+        Expr::Const(_) => false,
+        Expr::Var(var) => {
+            var == name
                 || cell.pins.iter().any(|internal| {
                     internal.direction == Direction::Internal
-                        && names_pin(expr, &internal.name)
+                        && internal.name == *var
+                        && seen.insert(&internal.name)
                         && internal
                             .function
                             .as_ref()
-                            .is_some_and(|function| names_pin(function, name))
+                            .is_some_and(|function| names_pin(cell, function, name, seen))
                 })
-        })
-    };
-    pin.clock || timed() || modeled()
-}
-
-fn names_pin(expr: &Expr, name: &str) -> bool {
-    match expr {
-        Expr::Const(_) => false,
-        Expr::Var(var) => var == name,
-        Expr::Not(inner) => names_pin(inner, name),
+        }
+        Expr::Not(inner) => names_pin(cell, inner, name, seen),
         Expr::And(all) | Expr::Or(all) | Expr::Xor(all) => {
-            all.iter().any(|expr| names_pin(expr, name))
+            all.iter().any(|expr| names_pin(cell, expr, name, seen))
         }
     }
 }
@@ -474,7 +484,8 @@ impl Analyzer<'_, '_> {
         };
         let library = stated.constant.is_some() || !stated.tables.is_empty();
         let Some(v) = v else {
-            if let Some(reason) = stated.unreadable {
+            // What cannot be read of a limit SDC replaces says nothing.
+            if let Some(reason) = stated.unreadable.filter(|_| sdc.any_clock.is_none()) {
                 unchecked(None, reason);
             }
             if library || sdc.any_clock.is_some() {
