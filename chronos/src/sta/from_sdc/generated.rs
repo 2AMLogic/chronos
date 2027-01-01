@@ -344,6 +344,19 @@ fn derive(
     } else {
         fall_offset
     };
+    // An undivided combinational clock follows the master's polarity.
+    // At a mux the two input paths can drive the same target transition
+    // from opposite master edges. OpenSTA 3.1.0 selects one for this form,
+    // keeps both for multiplication and honors explicit -edges.
+    let master_edges = if derived.combinational && derived.ratio == ClockRatio::Divide(1) {
+        Some(if derived.invert {
+            [Transition::Fall, Transition::Rise]
+        } else {
+            [Transition::Rise, Transition::Fall]
+        })
+    } else {
+        selected.map(|(edges, _)| edges)
+    };
     let converted = Clock {
         period,
         waveform,
@@ -364,7 +377,8 @@ fn derive(
             master: master.to_owned(),
             source: netlist.report_name(derived.source),
             stated_latency: clock.latency.source,
-            master_edges: selected.map(|(edges, _)| edges),
+            master_edges,
+            explicit_edges: selected.is_some(),
             combinational: derived.combinational,
         }),
     };

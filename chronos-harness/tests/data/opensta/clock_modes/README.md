@@ -37,39 +37,63 @@ OPENSTA_BIN=/path/to/sta cargo run -q -p chronos-harness --example sta_report --
     --sdc chronos-harness/tests/data/opensta/clock_modes/<case>.sdc [--clock-limits]
 ```
 
-The test runs the program again on every case whenever it is installed.
+The test repeats both timing runs and the pulse-width check whenever
+OpenSTA is installed.
 
 ## What is compared
 
-The clocks, and the slack, arrival and required time of the endpoints that
-one clock captures, within 0.0001 ps: `ffd/D` and `gout`, which `gd` alone
-captures. Both clocks reach every other register and output, and there the
-two programs differ in which mode's path is the worst one, so the test
-compares those endpoints by their clocks alone:
+The harness compares the clock names, periods and waveforms and checks
+the full set of 11 endpoints under both min and max analysis, with and
+without the exclusive groups. At nine endpoints, arrival, required time
+and slack agree within 0.0001 ps. At the two remaining outputs, arrival
+agrees and the test checks the known difference in required time and slack.
 
-- At `ffq/D`, both programs time `ffp -> ffq` under each mode with the same
-  arrival and required time, 52.65 and 27.65 ps under `mode_a` and 66.65 and
-  41.65 ps under `mode_b`, and both hold slacks are 25 ps. The oracle
-  reports the `mode_a` path; `chronos::sta` the `mode_b` one.
-- At `bout` and `cout`, captured by `ga` with 6 ps of output delay and by
-  `gb` with 9 ps, the oracle's worst early path under `ga` arrives 8.15 ps
-  later than the one of `chronos::sta`: it gives back the 8.15 ps by which
-  the late and early clock paths of `ga` differ at `ffb/CK` as clock
-  reconvergence pessimism with the sign that makes the requirement earlier,
-  which `chronos::sta` does not.
+OpenSTA reports the worst path in each clock group. Chronos keeps one
+worst path per endpoint and analysis. For hold at `ffb/D` and `ffc/D`,
+`ga` and `gb` tie at 25.652 ps. At `ffq/D`, both primary modes give 25 ps
+of hold slack. The test accepts either tied clock and compares the times
+of that clock's path. For example, at `ffq/D` the arrival and required time
+are 52.65 and 27.65 ps under `mode_a`, and 66.65 and 41.65 ps under `mode_b`.
 
-The tests state both so that a change in either program is seen. What the
-design shows beyond that is checked against the analysis alone: the two
-modes are told apart by the period of each clock and the group of each path,
-the groups cut the paths that cross them and keep those within, and a pulse
-width stated for one clock is checked against that clock's pulses at a pin
-both reach.
+### Output reconvergence at `bout` and `cout`
+
+The generated clock reaches the mux output at 71.2 ps early and 79.35 ps
+late under `ga`. OpenSTA credits the 8.15 ps spread where the launch and
+output reference share that insertion path. The credit moves the hold
+requirement earlier and the setup requirement later. Chronos gives no
+reconvergence credit to output checks, so both slacks are 8.15 ps lower.
+For example, the hold path to `bout` arrives at 118.924 ps in both tools.
+OpenSTA requires 65.2 ps and Chronos requires 73.35 ps.
+
+This difference also occurs on main at `293a765` with a single mode. The
+[reproduction in #337](https://github.com/2AMLogic/chronos/issues/337)
+uses one primary clock on `clk` and one generated clock on `ckmux/Z`.
 
 ## The same pin as source and target
 
-`-add` on a pin has the generated clock name its own pin as `-source`, as
-`ga` and `gb` do. The sweep stops the master at that pin, so the insertion
-path of such a clock is taken from the master's port to the pin through the
-netlist, as the oracle does: the capture path of `ffa` under `ga` runs
-through `invb` and `ckmux/B`, the later of the two branches under the early
-analysis.
+Both `ga` and `gb` name `ckmux/Z` as their `-source` and target. The sweep
+stops the master at that pin, so the insertion analysis starts at every
+source port of the selected master. The earlier path passes through
+`bufa` and `ckmux/A`, the later through `invb` and `ckmux/B`. The test
+adds `din` as a second master port in both orders. Only `clk` leads to the
+mux, so the early and late latencies stay the same.
+
+### Combinational insertion at the mux
+
+To reproduce the edge checks, replace `-divide_by 1` on `ga` in
+`clock_modes.groups.sdc` with each option below and run the capture command
+with and without `--no-crpr`. The table gives the setup path to `ffb/D` in
+ps. The required time includes the credit.
+
+| Options | Arrival | Required | Slack | Slack without credit |
+|---|---:|---:|---:|---:|
+| `-combinational` with or without `-divide_by 1` | 103.7 | 159.35 | 55.65 | 55.65 |
+| `-combinational -invert` | 161.85 | 217.5 | 55.65 | 55.65 |
+| `-combinational -edges {2 3 4}` | 161.85 | 217.5 | 55.65 | 55.65 |
+| `-combinational -multiply_by 2` | 111.85 | 117.5 | 5.65 | −2.5 |
+
+With `-combinational` alone, the rise of `ga` comes from a rise of the
+master through `bufa`. Inversion or selecting edge 2 takes the master
+fall through `invb`. In each case the same branch supplies both bounds.
+Multiplication allows both branches, giving 8.15 ps of reconvergence
+credit on the shared path.

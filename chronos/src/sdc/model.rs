@@ -1366,21 +1366,19 @@ impl<'n> Constraints<'n> {
                 Exception::MulticyclePath(at) => &mut at.path,
                 Exception::MaxDelay(at) | Exception::MinDelay(at) => &mut at.path,
             };
-            // A selector naming the clock alone selects nothing any more.
-            let forget = |selector: &mut Option<Selector>| {
-                *selector = selector.take().and_then(|mut selector| {
+            // An absent selector is unrestricted. If a selector loses its
+            // last clock, the entire exception ceases to match.
+            path.from
+                .iter_mut()
+                .chain(&mut path.through)
+                .chain(&mut path.to)
+                .all(|selector| {
                     if let PathObjects::Clocks(clocks) = &mut selector.objects {
                         clocks.retain(|clock| clock != name);
-                        if clocks.is_empty() {
-                            return None;
-                        }
+                        return !clocks.is_empty();
                     }
-                    Some(selector)
-                });
-            };
-            forget(&mut path.from);
-            forget(&mut path.to);
-            path.has_selector()
+                    true
+                })
         });
         self.min_pulse_widths.forget_clock(name);
     }

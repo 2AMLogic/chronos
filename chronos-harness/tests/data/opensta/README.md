@@ -666,18 +666,6 @@ Chronos reports the same pair for both spellings.
 when the selected rise is at 45 ps and the generated period is 100 ps.
 `duty_cycle_inverted` checks the inverted waveform and its divided child
 when the master rises at 110 ps. These captures omit trailing blank lines.
-`combinational` and `combinational_ideal` are `propagated` and `ideal` with
-both generated clocks under `-combinational`: the divider is left out of
-`div2`'s latency, whose hold check at `ffg1/D` goes from −15.418 ps to
-53.832 ps, while `nclk`, whose insertion is combinational already, keeps
-its shared path and its credit.
-
-`clock_modes/` is a design of the harness's own for `tests/clock_modes_sta.rs`:
-two clocks on one input and two generated clocks with `-add` on the output of
-a mux, a half of one of them downstream, with their exclusive groups, I/O
-delays and pulse widths. Its [`README.md`](clock_modes/README.md) derives the
-numbers, states where the oracle and `chronos::sta` differ and gives the
-commands.
 A separate large-index regression checks the exact 100 ps period and
 native path times. At those timestamps the oracle's printed absolute
 times exceed the suite's comparison tolerance.
@@ -685,3 +673,15 @@ The nested large-index regression checks that a 120 ps child and its
 100 ps master time all endpoint pairs. At that offset OpenSTA 3.1.0 uses
 80 ps and 20 ps edge separations for setup and hold at `ffg1/D`. Chronos
 searches the 600 ps common period and finds 20 ps and 0 ps separations.
+
+`combinational` and `combinational_ideal` use `-combinational` on both
+generated clocks of `propagated` and `ideal`. Excluding the divider from
+the insertion delay of `div2` changes the propagated hold slack at
+`ffg1/D` from −15.418 ps to 53.832 ps. The insertion path of `nclk` is
+already combinational and stays the same.
+
+The [clock modes design](clock_modes/README.md) has two clocks on one
+input, two generated clocks on one mux output and a divider downstream.
+`tests/clock_modes_sta.rs` checks the clocks, exclusive groups, I/O delays
+and pulse widths. The design notes give the capture commands and explain
+the 8.15 ps difference in output reconvergence credit.

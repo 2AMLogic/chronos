@@ -1524,13 +1524,6 @@ impl<'a, 'n> Reader<'a, 'n> {
                     let value =
                         self.value(flag, &format!("an argument to {}", flag.text), next, end)?;
                     method = Some((flag.text, self.clock_ratio(flag.text, value)?));
-                    // `-combinational` keeps the master's waveform, as a
-                    // division by one does; any other ratio is refused.
-                    if let Some(at) = combinational {
-                        if method.is_some_and(|(_, ratio)| ratio != ClockRatio::Divide(1)) {
-                            return Err(unexpected("-divide_by 1 with -combinational", at));
-                        }
-                    }
                 }
                 "-edge_shift" | "-duty_cycle" => {
                     let slot = if flag.text == "-edge_shift" {
@@ -1558,8 +1551,14 @@ impl<'a, 'n> Reader<'a, 'n> {
             }
         }
         let mut ratio = method.map(|(_, ratio)| ratio);
-        if combinational.is_some() && ratio.is_none() {
-            ratio = Some(ClockRatio::Divide(1));
+        if let Some(flag) = combinational {
+            match ratio {
+                None => ratio = Some(ClockRatio::Divide(1)),
+                Some(ClockRatio::Divide(n)) if n != 1 => {
+                    return Err(unexpected("-divide_by 1 with -combinational", flag));
+                }
+                _ => {}
+            }
         }
         if let Some((flag, token)) = shift {
             let Some(ClockRatio::Edges { shifts, .. }) = &mut ratio else {

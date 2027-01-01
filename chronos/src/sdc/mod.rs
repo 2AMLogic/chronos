@@ -9,13 +9,13 @@
 //!   on ports or on no port for a virtual clock, and `set_propagated_clock`.
 //!   A later clock of the same name redefines the earlier one where it is,
 //!   keeping what other commands stated on it. Without `-add`, the ports of a
-//!   clock leave every other clock, and a clock left with no port is removed
-//!   with the I/O delays, groups, exceptions and pulse widths naming it, as
-//!   OpenSTA 3.1.0 does. With `-add`, which needs `-name`, the clocks of one
-//!   port coexist;
-//! * `create_generated_clock -source <port or pin>` with exactly one of
-//!   `-divide_by`, `-multiply_by` and `-edges`, or with `-combinational`,
-//!   and optionally `-name`, `-master_clock` and `-add`, on one port or pin
+//!   clock leave every other clock. A clock left with no port loses its I/O
+//!   delays and pulse widths and leaves all clock groups and exception
+//!   selectors. An exception is removed if any selector becomes empty.
+//!   With `-add`, which needs `-name`, the clocks of one port coexist.
+//! * `create_generated_clock -source <port or pin>` with a waveform selected
+//!   by `-divide_by`, `-multiply_by` or `-edges`, optional `-combinational`
+//!   and optional `-name`, `-master_clock` and `-add`, on one port or pin
 //!   (see [Generated clocks](#generated-clocks)). The same rules of `-add`
 //!   apply as for `create_clock`, and `-add` needs `-name` and `-master_clock`;
 //! * `set_clock_latency`, with `-min` or `-max`, `-rise` or `-fall`,
@@ -112,16 +112,16 @@
 //! Other commands name a generated clock with `[get_clocks ...]`; its port
 //! does not stand for it as a port of `create_clock` does.
 //!
-//! `-combinational` states that the path from `-source` to the target passes
-//! through combinational logic alone: the clock's waveform is the master's,
-//! as with `-divide_by 1`, and the clock-to-output arc of a register between
-//! the two is left out of the clock's latency. `-combinational` with
-//! `-divide_by`, `-multiply_by` or `-edges` is an error unless the division
-//! is by one; `-invert`, `-multiply_by`, `-edges` with `-edge_shift` and
-//! `-duty_cycle` keep their meanings. Two clocks on one port or pin, of
-//! either command, are a mode selection: without `-add` the later one
-//! replaces the earlier there, and the earlier is removed with all that
-//! names it when that was its last target.
+//! `-combinational` restricts the insertion path from `-source` to the target
+//! to combinational logic. It excludes register clock-to-output arcs from
+//! the latency. With no waveform selection it implies `-divide_by 1`.
+//! An explicit `-divide_by` must be one. For this implicit or explicit
+//! division by one, each generated edge follows the corresponding master
+//! edge, or the opposite edge with `-invert`. With `-multiply_by` either
+//! master edge can contribute. With `-edges` the specified edges apply.
+//!
+//! Without `-add`, a later clock replaces every earlier clock on the shared
+//! port or pin. A clock that loses its last target is removed.
 //!
 //! The waveform follows OpenSTA 3.1.0. With a master rising at `r`, falling
 //! at `f`, of period `T`:
@@ -150,7 +150,9 @@
 //! propagated, the source latency of the generated clock is the master's
 //! source latency plus the delay of the path through the named `-source`
 //! terminal to the generated clock's port or pin, taken early and late for
-//! each edge. With `-edges`, that path starts at the selected master
+//! each edge. When the target is itself the `-source`, the analysis
+//! considers paths from every source of the master to that target.
+//! With `-edges`, that path starts at the selected master
 //! transition even when both master transitions reach the target.
 //! Both ideal and propagated generated clocks pay the latency. As in
 //! OpenSTA 3.1.0, an ideal master gives none, not even its own source
@@ -349,7 +351,7 @@ pub use model::{
 /// the subset, an argument missing or out of place, a number that is not a
 /// finite decimal, a name that matches no port, net bit, clock, cell or pin,
 /// a clock without a positive period, `-add` without what it needs,
-/// `-combinational` with a ratio other than a division by one, a waveform
+/// `-combinational` with `-divide_by` other than one, a waveform
 /// that is not a pair, an exception that names no path or whose multiplier is not a
 /// positive integer, a derate without exactly one of `-early` and `-late`,
 /// with an object list or a selector it cannot take, or whose factor is not a

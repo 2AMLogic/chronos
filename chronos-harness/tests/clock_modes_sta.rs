@@ -4,9 +4,9 @@
 //! The design is `tests/data/opensta/clock_modes/clock_modes.v`: one input
 //! carries `mode_a` and `mode_b`, the output of a mux on its network carries
 //! `ga` and `gb`, and a divider halves `ga` into `gd`. Each `.sdc` file beside
-//! it is analyzed, and the clocks and the slack, arrival and required time of
-//! every endpoint under each analysis are compared within 1e-4 ps with what
-//! OpenSTA 3.1.0 printed for it, captured next to the file with
+//! it is analyzed. The tests check both analyses of every endpoint within
+//! 1e-4 ps, accounting for a known output reconvergence difference at bout
+//! and cout. The OpenSTA 3.1.0 captures were made with
 //!
 //! ```text
 //! OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- --raw \
@@ -27,8 +27,8 @@ use chronos::sdc;
 use chronos::sta::{self, AnalysisOptions, SdcConversionError, TimingConstraints, TimingResult};
 use chronos_harness::design;
 use chronos_harness::fixtures;
-use chronos_harness::opensta::{parse_clock_limits, parse_report, StaRun};
-use chronos_harness::report::{Analysis, TimingReport};
+use chronos_harness::opensta::{diagnostic_records, parse_clock_limits, parse_path_groups, StaRun};
+use chronos_harness::report::{Analysis, Clock, PathReport, TimingReport};
 
 type R<T> = Result<T, Box<dyn Error>>;
 
@@ -82,27 +82,42 @@ fn paths(report: &TimingReport) -> BTreeMap<String, [f64; 3]> {
         .collect()
 }
 
-/// The endpoints two clocks capture, where the worst path over the modes
-/// is not yet the oracle's: it picks another mode's path, or credits the
-/// reconvergence of the two differently. See the `README.md` of the design.
-const TWO_CLOCKS: [&str; 8] = [
-    "bout", "cout", "pout", "ffa/D", "ffb/D", "ffc/D", "ffdiv/D", "ffq/D",
-];
+/// Compare with a whole path of the winning clock, including both times
+/// even when another clock has the same slack.
+fn matches_path(ours: &PathReport, oracle: &PathReport) -> bool {
+    // Chronos omits the output check's reconvergence adjustment (#337).
+    // Check the signed credit as well as the difference it explains.
+    let credit = match (ours.endpoint.as_str(), ours.analysis) {
+        ("bout" | "cout", Analysis::Min) => -8.15,
+        ("bout" | "cout", Analysis::Max) => 8.15,
+        _ => 0.0,
+    };
+    if credit != 0.0
+        && !oracle.adjustments.iter().any(|term| {
+            term.label == "clock reconvergence pessimism"
+                && (term.delay_ps - credit).abs() <= TOLERANCE_PS
+        })
+    {
+        return false;
+    }
+    ours.clock == oracle.clock
+        && (ours.arrival_ps - oracle.arrival_ps).abs() <= TOLERANCE_PS
+        && (ours.required_ps + credit - oracle.required_ps).abs() <= TOLERANCE_PS
+        && (ours.slack_ps + credit.abs() - oracle.slack_ps).abs() <= TOLERANCE_PS
+}
 
-/// What differs between the analysis of `case` and the oracle's report,
-/// at the clocks and at the endpoints one clock captures.
-fn differences(case: &str, oracle: &TimingReport) -> R<Vec<String>> {
+fn differences(case: &str, text: &str) -> R<Vec<String>> {
+    let (oracle_clocks, oracle_paths) = parse_path_groups(text)?;
     let native = analyze(case)?;
     let mut found = Vec::new();
-    let clocks = |report: &TimingReport| -> BTreeMap<String, (f64, Vec<f64>)> {
-        report
-            .clocks
+    let clocks = |clocks: &[Clock]| -> BTreeMap<String, (f64, Vec<f64>)> {
+        clocks
             .iter()
             .map(|c| (c.name.clone(), (c.period_ps, c.waveform_ps.clone())))
             .collect()
     };
     // The raw reports print periods and waveforms to four decimal places.
-    let (ours, theirs) = (clocks(&native), clocks(oracle));
+    let (ours, theirs) = (clocks(&native.clocks), clocks(&oracle_clocks));
     if ours.keys().ne(theirs.keys())
         || ours.iter().zip(&theirs).any(|((_, a), (_, b))| {
             (a.0 - b.0).abs() > 0.00005
@@ -112,18 +127,31 @@ fn differences(case: &str, oracle: &TimingReport) -> R<Vec<String>> {
     {
         found.push(format!("clocks: {ours:?} against {theirs:?}"));
     }
-    let (ours, theirs) = (paths(&native), paths(oracle));
-    let one_clock = |key: &String| !TWO_CLOCKS.iter().any(|pin| key.starts_with(pin));
-    for key in ours
-        .keys()
-        .chain(theirs.keys().filter(|k| !ours.contains_key(*k)))
-        .filter(|key| one_clock(key))
-    {
-        match (ours.get(key), theirs.get(key)) {
-            (Some(a), Some(b)) if a.iter().zip(b).all(|(a, b)| (a - b).abs() <= TOLERANCE_PS) => {}
-            (a, b) => found.push(format!("{key}: {a:?} against {b:?}")),
+    let mut groups = BTreeMap::new();
+    for path in &oracle_paths {
+        groups
+            .entry((path.endpoint.as_str(), path.analysis))
+            .or_insert_with(Vec::new)
+            .push(path);
+    }
+    let times = |p: &PathReport| (p.clock.clone(), p.arrival_ps, p.required_ps, p.slack_ps);
+    for path in &native.paths {
+        let key = (path.endpoint.as_str(), path.analysis);
+        let Some(mut candidates) = groups.remove(&key) else {
+            found.push(format!("unexpected {key:?}"));
+            continue;
+        };
+        let worst = candidates
+            .iter()
+            .map(|p| p.slack_ps)
+            .fold(f64::INFINITY, f64::min);
+        candidates.retain(|p| p.slack_ps == worst);
+        if !candidates.iter().any(|p| matches_path(path, p)) {
+            let expected: Vec<_> = candidates.into_iter().map(times).collect();
+            found.push(format!("{key:?}: {:?} against {expected:?}", times(path)));
         }
     }
+    found.extend(groups.keys().map(|key| format!("missing {key:?}")));
     Ok(found)
 }
 
@@ -131,8 +159,7 @@ fn differences(case: &str, oracle: &TimingReport) -> R<Vec<String>> {
 fn clock_modes_match_the_captured_oracle_reports() -> R<()> {
     let mut all = Vec::new();
     for case in CASES {
-        let oracle = parse_report(&fs::read_to_string(data(&format!("{case}.txt")))?)?;
-        assert!(!oracle.paths.is_empty(), "{case}");
+        let oracle = fs::read_to_string(data(&format!("{case}.txt")))?;
         all.extend(
             differences(case, &oracle)?
                 .into_iter()
@@ -148,16 +175,25 @@ fn clock_modes_match_the_live_oracle() -> R<()> {
     let Some(sta) = live_oracle()? else {
         return Ok(());
     };
-    for case in CASES {
-        let run = StaRun::new("clock_modes")
+    let run = |case: &str| {
+        StaRun::new("clock_modes")
             .liberty(fixtures::cells())
             .verilog(data("clock_modes.v"))
-            .sdc(data(&format!("{case}.sdc")));
-        let out = sta.report(&run)?;
-        assert!(out.errors.is_empty(), "{case}: {:?}", out.errors);
-        let found = differences(case, &out.report)?;
+            .sdc(data(&format!("{case}.sdc")))
+    };
+    for case in CASES {
+        let text = sta.report_raw(&run(case))?;
+        for (kind, _, line) in diagnostic_records(&text) {
+            assert_ne!(kind, "error", "{case}: {line}");
+        }
+        let found = differences(case, &text)?;
         assert!(found.is_empty(), "{case}: {found:#?}");
     }
+    let widths = sta.clock_limits_raw(&run("clock_modes.widths").clock_limits())?;
+    assert_eq!(
+        parse_clock_limits(&widths),
+        parse_clock_limits(&fs::read_to_string(data("clock_modes.widths.txt"))?)
+    );
     Ok(())
 }
 
@@ -166,16 +202,18 @@ fn clock_modes_match_the_live_oracle() -> R<()> {
 #[test]
 fn each_mode_times_its_own_paths() -> R<()> {
     let report = analyze("clock_modes")?;
-    let grouped = |clock: &str| {
-        report
-            .paths
-            .iter()
-            .filter(|path| path.clock == clock)
-            .map(|path| path.endpoint.clone())
-            .collect::<Vec<_>>()
-    };
+    let cut = analyze("clock_modes.groups")?;
+    // mode_b wins setup at pout only with the groups. Its hold tie at
+    // ffq/D in the open design can go to either primary clock.
     for clock in ["mode_a", "mode_b", "ga", "gb", "gd"] {
-        assert!(!grouped(clock).is_empty(), "{clock}");
+        assert!(
+            report
+                .paths
+                .iter()
+                .chain(&cut.paths)
+                .any(|p| p.clock == clock),
+            "{clock}"
+        );
     }
     // The register on the divider is clocked by gd alone, and the output
     // it drives is checked against gd: the half of ga, 200 ps.
@@ -195,48 +233,164 @@ fn each_mode_times_its_own_paths() -> R<()> {
     Ok(())
 }
 
-/// With the groups, the paths within a group are still timed and those
-/// across are cut: the worst path at an endpoint is then one of its own mode.
+fn path<'a>(report: &'a TimingReport, endpoint: &str, analysis: Analysis) -> R<&'a PathReport> {
+    report
+        .paths
+        .iter()
+        .find(|p| p.endpoint == endpoint && p.analysis == analysis)
+        .ok_or_else(|| format!("missing {analysis} path to {endpoint}").into())
+}
+
+/// The launch edge distinguishes modes even when both paths start on the
+/// same register. The setup paths below change when the groups cut crossings.
 #[test]
 fn exclusive_groups_cut_what_crosses_them_and_keep_the_rest() -> R<()> {
     let open = analyze("clock_modes")?;
     let cut = analyze("clock_modes.groups")?;
-    let at = |report: &TimingReport, endpoint: &str| {
-        report
-            .paths
-            .iter()
-            .filter(|path| path.endpoint == endpoint && path.analysis == Analysis::Min)
-            .map(|path| (path.clock.clone(), path.slack_ps))
-            .collect::<Vec<_>>()
-    };
-    // ffc is clocked by both ga and gb; ffb before it is too. Within ga the
-    // hold path stays, and so does the one within gb.
-    assert_eq!(at(&cut, "ffc/D").len(), 1);
-    assert_eq!(at(&cut, "ffc/D"), at(&open, "ffc/D"));
-    // The hold path from the half of ga back into gb is cut; the one within
-    // gd, from ffa through the divider's output register, is kept.
-    let kept = cut
-        .paths
-        .iter()
-        .filter(|path| path.endpoint == "ffd/D")
-        .map(|path| (path.clock.clone(), path.analysis, path.slack_ps))
-        .collect::<Vec<_>>();
-    assert!(kept.iter().all(|(clock, _, _)| clock == "gd"), "{kept:?}");
-    assert_eq!(kept.len(), 2);
-    // The registers on the input are clocked by both modes. The worst
-    // path at ffq is the same with and without the groups, since within
-    // each mode it is timed.
-    assert_eq!(at(&cut, "ffq/D"), at(&open, "ffq/D"));
-    // The cross-group path from mode_b into mode_a at the output pout is
-    // cut: the output is captured by each mode on its own.
-    for analysis in [Analysis::Min, Analysis::Max] {
-        let clocks = cut
-            .paths
-            .iter()
-            .filter(|path| path.endpoint == "pout" && path.analysis == analysis)
-            .map(|path| path.clock.as_str())
-            .collect::<Vec<_>>();
-        assert!(clocks.iter().all(|clock| *clock != "ga"), "{clocks:?}");
+    for (report, endpoint, launch_edge, capture, slack) in [
+        // Physical exclusion cuts mode_b -> mode_a, keeping mode_b -> mode_b.
+        (&open, "pout", 190.0, "mode_a", -73.0),
+        (&cut, "pout", 10.0, "mode_b", -22.0),
+        // Logical exclusion cuts gb -> ga and gb -> gd. Both ga -> ga
+        // and ga -> gd remain timed.
+        (&open, "ffb/D", 490.0, "ga", -38.35),
+        (&cut, "ffb/D", 0.0, "ga", 55.65),
+        (&open, "ffd/D", 370.0, "gd", -97.7),
+        (&cut, "ffd/D", 100.0, "gd", -23.7),
+    ] {
+        let setup = path(report, endpoint, Analysis::Max)?;
+        let launch = setup.launch_reference.as_ref().ok_or("missing launch")?;
+        assert_eq!(launch.edge_ps, launch_edge, "{endpoint}");
+        assert_eq!(setup.clock, capture, "{endpoint}");
+        assert!(
+            (setup.slack_ps - slack).abs() <= TOLERANCE_PS,
+            "{endpoint}: {}",
+            setup.slack_ps
+        );
+    }
+    for endpoint in ["ffq/D", "ffc/D"] {
+        let before = path(&open, endpoint, Analysis::Min)?;
+        let after = path(&cut, endpoint, Analysis::Min)?;
+        assert_eq!(before.slack_ps, after.slack_ps, "{endpoint}");
+    }
+    Ok(())
+}
+
+/// OpenSTA 3.1.0 on clock_modes.groups.sdc, varying only ga's options.
+/// A rise through the buffer and a fall through the inverter can both
+/// drive the mux output high. Slack alone can hide the branch selected.
+#[test]
+fn combinational_insertion_selects_master_edges_before_reconvergence() -> R<()> {
+    let text = fs::read_to_string(data("clock_modes.groups.sdc"))?;
+    for (flags, arrival, required, slack, credit) in [
+        ("-combinational", 103.7, 159.35, 55.65, 0.0),
+        ("-combinational -divide_by 1", 103.7, 159.35, 55.65, 0.0),
+        ("-combinational -invert", 161.85, 217.5, 55.65, 0.0),
+        ("-combinational -edges {2 3 4}", 161.85, 217.5, 55.65, 0.0),
+        ("-combinational -multiply_by 2", 111.85, 117.5, 5.65, 8.15),
+    ] {
+        let sdc = text.replace("-divide_by 1", flags);
+        for clock_reconvergence in [true, false] {
+            let report = analyze_text(
+                &sdc,
+                &AnalysisOptions {
+                    clock_reconvergence,
+                    ..AnalysisOptions::default()
+                },
+            )?;
+            let setup = path(&report, "ffb/D", Analysis::Max)?;
+            let removed = if clock_reconvergence { 0.0 } else { credit };
+            assert_eq!(setup.clock, "ga", "{flags}");
+            for (found, expected) in [
+                (setup.arrival_ps, arrival),
+                (setup.required_ps, required - removed),
+                (setup.slack_ps, slack - removed),
+            ] {
+                assert!(
+                    (found - expected).abs() <= TOLERANCE_PS,
+                    "{flags}, clock_reconvergence={clock_reconvergence}: {found} vs {expected}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// OpenSTA 3.1.0 uses the fall at 0 ps for I/O delays even though ga's
+/// reported waveform is {50 100}. Shifting both times leaves slack unchanged.
+#[test]
+fn falling_io_references_use_the_wrapped_generated_edge() -> R<()> {
+    let text = fs::read_to_string(data("clock_modes.groups.sdc"))?;
+    for flags in ["-combinational -invert", "-combinational -edges {2 3 4}"] {
+        let sdc = format!(
+            "{}\nset_input_delay 10 -clock ga -clock_fall [get_ports din]\n\
+             set_output_delay 6 -clock ga -clock_fall [get_ports bout]",
+            text.replace("-divide_by 1", flags)
+        );
+        let report = analyze_text(
+            &sdc,
+            &AnalysisOptions {
+                clock_reconvergence: false,
+                ..AnalysisOptions::default()
+            },
+        )?;
+        for (endpoint, analysis, arrival, required) in [
+            ("ffa/D", Analysis::Max, 78.875, 116.35),
+            ("bout", Analysis::Min, 177.074, 62.875),
+        ] {
+            let check = path(&report, endpoint, analysis)?;
+            assert_eq!(check.clock, "ga");
+            assert!(
+                (check.arrival_ps - arrival).abs() <= TOLERANCE_PS,
+                "{flags} {endpoint}"
+            );
+            assert!(
+                (check.required_ps - required).abs() <= TOLERANCE_PS,
+                "{flags} {endpoint}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Only clk leads to the mux. A generated clock starting at its own
+/// -source must see both branches of clk even when din is listed first.
+#[test]
+fn insertion_at_the_source_pin_is_independent_of_master_port_order() -> R<()> {
+    for ports in ["clk din", "din clk"] {
+        let text = format!(
+            "create_clock -name m -period 100 [get_ports {{{ports}}}]\n\
+             set_input_transition 20 [get_ports {{clk din sel}}]\n\
+             set_input_delay 0 -clock m [get_ports sel]\n\
+             create_generated_clock -name ga -source [get_pins ckmux/Z] -master_clock m \
+                 -divide_by 1 [get_pins ckmux/Z]\n\
+             create_generated_clock -name gd -source [get_pins ffa/CK] -master_clock ga \
+                 -divide_by 2 [get_pins ffdiv/Q]\n\
+             set_propagated_clock [all_clocks]\n\
+             set_output_delay 6 -clock m [get_ports bout]"
+        );
+        let report = analyze_text(&text, &AnalysisOptions::default())?;
+        for (analysis, latency, arrival, slack) in [
+            (Analysis::Min, 71.2, 118.924, 124.924),
+            (Analysis::Max, 79.35, 130.47, -36.47),
+        ] {
+            let path = path(&report, "bout", analysis)?;
+            let launch = path.launch_reference.as_ref().ok_or("missing launch")?;
+            assert!(
+                (launch.latency_ps - latency).abs() <= TOLERANCE_PS,
+                "{ports} {analysis}: {launch:?}"
+            );
+            assert!(
+                (path.arrival_ps - arrival).abs() <= TOLERANCE_PS,
+                "{ports} {analysis}: {}",
+                path.arrival_ps
+            );
+            assert!(
+                (path.slack_ps - slack).abs() <= TOLERANCE_PS,
+                "{ports} {analysis}: {}",
+                path.slack_ps
+            );
+        }
     }
     Ok(())
 }
@@ -246,6 +400,7 @@ fn exclusive_groups_cut_what_crosses_them_and_keep_the_rest() -> R<()> {
 #[test]
 fn a_pulse_width_of_one_clock_applies_to_its_pulses_at_a_common_pin() -> R<()> {
     let oracle = parse_clock_limits(&fs::read_to_string(data("clock_modes.widths.txt"))?);
+    assert_eq!(oracle.len(), 4);
     let (_, result) = analyze_sources(
         &fs::read_to_string(data("clock_modes.v"))?,
         &fs::read_to_string(data("clock_modes.widths.sdc"))?,
@@ -294,6 +449,7 @@ fn the_written_sdc_of_the_oracle_reads_back_the_same() -> R<()> {
     let written = fs::read_to_string(data("clock_modes.exported.sdc"))?;
     let original = analyze("clock_modes")?;
     let again = analyze_text(&written, &AnalysisOptions::default())?;
+    assert_eq!(again.clocks, original.clocks);
     assert_eq!(paths(&again), paths(&original));
     let cut = analyze("clock_modes.groups")?;
     let cut_again = analyze_text(

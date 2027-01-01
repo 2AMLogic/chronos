@@ -186,28 +186,25 @@ impl Analyzer<'_, '_> {
                 pin: source.source.clone(),
             }
         })?;
-        // An ideal master reaches every pin at its edge.
-        if !self.launches.iter().any(|at| {
-            at.name == source.master && at.clock.propagation == ClockPropagation::Propagated
-        }) {
+        // The sweep stops the master at the generated clock's target. If
+        // that pin is also -source, start at every port of the master.
+        // Otherwise all its launches must pass the one selected terminal.
+        let seeds: BTreeSet<_> = self
+            .launches
+            .iter()
+            .filter(|at| {
+                at.name == source.master && at.clock.propagation == ClockPropagation::Propagated
+            })
+            .map(|at| if through == target { at.port } else { through })
+            .collect();
+        if seeds.is_empty() {
+            // An ideal master reaches every pin at its edge.
             return Ok(path);
         }
-        // A clock whose pin is its own `-source`, as `-add` on a pin has it,
-        // takes the master's path from the master's port to the pin: the
-        // sweep stops the master at the pin, so nothing seeds there.
-        let through = if through == target {
-            self.launches
-                .iter()
-                .find(|at| at.name == source.master)
-                .map_or(through, |master| master.port)
-        } else {
-            through
-        };
         let mut reached = Vec::new();
         for analysis in ANALYSES {
-            reached.push(self.reach(launch, source, through, analysis)?);
+            reached.push(self.reach(launch, source, &seeds, analysis)?);
         }
-        let target = self.launches[launch].port;
         for edge in EDGES_BY_INDEX {
             let selected = source.master_edges.map(|edges| edges[edge.index()]);
             for analysis in ANALYSES {
@@ -324,22 +321,14 @@ impl Analyzer<'_, '_> {
         pins
     }
 
-    /// Where the master reaches each pin between its selected terminal
-    /// `through` and the point where the generated clock starts. The clock
-    /// waveforms already timed at `through` are the only seeds. A path that
-    /// a false path naming only `-through` pins cuts is not followed. The
-    /// slew at a pin is the one the sweep found there, the worst of every
-    /// branch, whichever branch gives the latency.
-    fn reach(
+    /// The master waveforms already timed at one starting terminal.
+    fn seed_master(
         &self,
-        launch: usize,
-        generated: &GeneratedSource,
+        master: &str,
         through: VertexId,
         analysis: Analysis,
-    ) -> Result<Vec<[Slot; 2]>, StaError> {
-        let target = self.launches[launch].port;
-        let physical = &self.physical_slews[analysis.index()];
-        let mut reached: Vec<[Slot; 2]> = vec![Default::default(); self.graph.vertices.len()];
+        slots: &mut [Slot; 2],
+    ) {
         for edge in EDGES_BY_INDEX {
             let tag = self.exceptions.advance(0, through.0, edge);
             if self.exceptions.cuts_clock(tag) {
@@ -353,7 +342,7 @@ impl Analyzer<'_, '_> {
                 let Some(start) = self.constraints.clock_edge(at.clock, source_edge) else {
                     continue;
                 };
-                if at.name == generated.master {
+                if at.name == master {
                     let state = State {
                         tag,
                         waveform: (clock, source_edge),
@@ -362,12 +351,29 @@ impl Analyzer<'_, '_> {
                         latency: arrival.time - start,
                         from: From::Waveform,
                     };
-                    keep(analysis, &mut reached[through.0][edge.index()], state, next);
+                    keep(analysis, &mut slots[edge.index()], state, next);
                 }
             }
         }
+    }
+
+    /// Where the master reaches each pin between the seeds and the point
+    /// where the generated clock starts. A false path naming only `-through`
+    /// pins cuts the insertion path. The slew at a pin is the worst the
+    /// sweep found there, whichever branch gives the latency.
+    fn reach(
+        &self,
+        launch: usize,
+        generated: &GeneratedSource,
+        seeds: &BTreeSet<VertexId>,
+        analysis: Analysis,
+    ) -> Result<Vec<[Slot; 2]>, StaError> {
+        let target = self.launches[launch].port;
+        let physical = &self.physical_slews[analysis.index()];
+        let mut reached: Vec<[Slot; 2]> = vec![Default::default(); self.graph.vertices.len()];
         for &v in &self.graph.order {
-            if v == through {
+            if seeds.contains(&v) {
+                self.seed_master(&generated.master, v, analysis, &mut reached[v.0]);
                 continue;
             }
             for to in EDGES_BY_INDEX {

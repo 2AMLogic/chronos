@@ -369,6 +369,54 @@ fn clocks_share_a_port_only_with_add() {
 }
 
 #[test]
+fn replacing_a_clock_never_widens_an_exception() {
+    let time = |exception: &str| {
+        time_design(
+            DESIGN,
+            &format!(
+                "create_clock -name a -period 100 [get_ports clk]\n\
+                 create_clock -name v -period 100\n\
+                 create_clock -name c -period 100\n\
+                 {exception}\n\
+                 create_clock -name b -period 100 [get_ports clk]\n\
+                 set_input_transition 1 [get_ports {{a clk}}]\n\
+                 set_input_delay 0 -clock v [get_ports a]\n\
+                 set_output_delay 5 -clock v [get_ports b]"
+            ),
+        )
+    };
+    let baseline = time("");
+    assert_eq!(baseline.paths.len(), 2);
+    for exception in [
+        "set_false_path -from [get_clocks a] -to [get_clocks v]",
+        "set_false_path -from [get_clocks v] -to [get_clocks a]",
+        "set_multicycle_path 3 -setup -from [get_clocks a] -to [get_clocks v]",
+        "set_max_delay 10 -from [get_clocks a] -through [get_nets n]",
+        "set_min_delay 10 -through [get_nets n] -to [get_clocks a]",
+    ] {
+        let timed = time(exception);
+        assert_eq!(timed.paths, baseline.paths, "{exception}");
+        assert!(timed.unmatched.is_empty(), "{exception}");
+    }
+    // A selector with a surviving clock must still restrict the exception.
+    for (original, remaining) in [
+        (
+            "-from [get_clocks {a c}] -to [get_clocks v]",
+            "-from [get_clocks c] -to [get_clocks v]",
+        ),
+        (
+            "-from [get_clocks v] -to [get_clocks {a v}]",
+            "-from [get_clocks v] -to [get_clocks v]",
+        ),
+    ] {
+        let timed = time(&format!("set_false_path {original}"));
+        let expected = time(&format!("set_false_path {remaining}"));
+        assert_eq!(timed.paths, expected.paths, "{original}");
+        assert_eq!(timed.unmatched, expected.unmatched, "{original}");
+    }
+}
+
+#[test]
 fn conversion_checks_clock_references_after_edits_to_the_model() {
     let library = stdcells();
     let design = parse_design(DESIGN).unwrap();
