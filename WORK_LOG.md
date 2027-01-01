@@ -10,6 +10,11 @@ _None yet._
 
 ## Entries
 
+### 2027-01-01
+
+- **PR #332**: Read set_min_pulse_width in SDC and check SDC pulse-width limits in STA
+- **Issue #331** (closed): Read set_min_pulse_width in SDC and check SDC pulse-width limits in STA
+
 ### 2026-12-31
 
 - **Issue #309** (closed): Read -edges, -edge_shift and -duty_cycle on create_generated_clock
