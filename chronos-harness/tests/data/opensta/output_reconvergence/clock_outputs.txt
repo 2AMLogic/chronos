@@ -1,0 +1,640 @@
+CHRONOS_DESIGN	clock_outputs
+CHRONOS_CLOCK	m	100.000000
+CHRONOS_SOURCE	m	clk
+CHRONOS_CLOCK	ga	0.000000
+CHRONOS_SOURCE	ga	b0/Z
+CHRONOS_CLOCK	gd	0.000000
+CHRONOS_SOURCE	gd	fdiv/Q
+Clock                   Period          Waveform
+----------------------------------------------------
+m                     100.0000      0.0000   50.0000
+ga                    100.0000      0.0000   50.0000 (generated)
+gd                    200.0000      0.0000  100.0000 (generated)
+Startpoint: din (input port clocked by m)
+Endpoint: ff (rising edge-triggered flip-flop clocked by ga)
+Path Group: ga
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock m (rise edge)
+                              1.0000    1.0000   clock network delay (propagated)
+                              0.0000    1.0000 ^ input external delay
+     1    2.0000   20.0000    0.0000    1.0000 ^ din (in)
+                                                 din (net)
+                   20.0000    0.0000    1.0000 ^ ff/D (DFF)
+                                        1.0000   data arrival time
+
+                              0.0000    0.0000   clock ga (rise edge)
+                              5.0000    5.0000   clock source latency
+     2    4.0000   20.0000    0.0000    5.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000    5.0000 ^ b0/A (BUF)
+     4    8.0000   18.0000   24.8000   29.8000 ^ b0/Z (BUF)
+                                                 g (net)
+                   18.0000    0.0000   29.8000 ^ b1/A (BUF)
+     3    4.5000   15.8500   22.1000   51.9000 ^ b1/Z (BUF)
+                                                 c (net)
+                   15.8500    0.0000   51.9000 ^ ff/CK (DFF)
+                              0.0000   51.9000   clock reconvergence pessimism
+                              5.0000   56.9000   library hold time
+                                       56.9000   data required time
+-------------------------------------------------------------------------------------
+                                       56.9000   data required time
+                                       -1.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                      -55.9000   slack (VIOLATED)
+
+
+Startpoint: b0/Z (clock source 'ga')
+Endpoint: fk (rising edge-triggered flip-flop clocked by ga)
+Path Group: ga
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock ga (rise edge)
+                              1.0000    1.0000   clock source latency
+     2    4.0000   20.0000    0.0000    1.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000    1.0000 ^ b0/A (BUF)
+     4    8.0000   18.0000   24.8000   25.8000 ^ b0/Z (BUF)
+                                                 g (net)
+                   18.0000    0.0000   25.8000 ^ fk/D (DFF)
+                                       25.8000   data arrival time
+
+                              0.0000    0.0000   clock ga (rise edge)
+                              5.0000    5.0000   clock source latency
+     2    4.0000   20.0000    0.0000    5.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000    5.0000 ^ b0/A (BUF)
+     4    8.0000   18.0000   24.8000   29.8000 ^ b0/Z (BUF)
+                                                 g (net)
+                   18.0000    0.0000   29.8000 ^ b1/A (BUF)
+     3    4.5000   15.8500   22.1000   51.9000 ^ b1/Z (BUF)
+                                                 c (net)
+                   15.8500    0.0000   51.9000 ^ fk/CK (DFF)
+                             -4.0000   47.9000   clock reconvergence pessimism
+                              4.8000   52.7000   library hold time
+                                       52.7000   data required time
+-------------------------------------------------------------------------------------
+                                       52.7000   data required time
+                                      -25.8000   data arrival time
+-------------------------------------------------------------------------------------
+                                      -26.9000   slack (VIOLATED)
+
+
+Startpoint: clk (clock source 'm')
+Endpoint: mout (output port clocked by ga)
+Path Group: ga
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock m (rise edge)
+                              1.0000    1.0000   clock source latency
+     2    4.0000   20.0000    0.0000    1.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000    1.0000 ^ bm/A (BUF)
+     1    0.0000   14.0000   20.0000   21.0000 ^ bm/Z (BUF)
+                                                 mout (net)
+                   14.0000    0.0000   21.0000 ^ mout (out)
+                                       21.0000   data arrival time
+
+                              0.0000    0.0000   clock ga (rise edge)
+                              5.0000    5.0000   clock source latency
+     2    4.0000   20.0000    0.0000    5.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000    5.0000 ^ b0/A (BUF)
+     4    8.0000   18.0000   24.8000   29.8000 ^ b0/Z (BUF)
+                                                 g (net)
+                              0.0000   29.8000   clock reconvergence pessimism
+                             -6.0000   23.8000   output external delay
+                                       23.8000   data required time
+-------------------------------------------------------------------------------------
+                                       23.8000   data required time
+                                      -21.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       -2.8000   slack (VIOLATED)
+
+
+Startpoint: b0/Z (clock source 'ga')
+Endpoint: gateout (output port clocked by ga)
+Path Group: ga
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock ga (rise edge)
+                              1.0000    1.0000   clock source latency
+     2    4.0000   20.0000    0.0000    1.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000    1.0000 ^ b0/A (BUF)
+     4    8.0000   18.0000   24.8000   25.8000 ^ b0/Z (BUF)
+                                                 g (net)
+                   18.0000    0.0000   25.8000 ^ ugate/A (NAND2)
+     1    0.0000   13.0340   13.5000   39.3000 v ugate/ZN (NAND2)
+                                                 gateout (net)
+                   13.0340    0.0000   39.3000 v gateout (out)
+                                       39.3000   data arrival time
+
+                              0.0000    0.0000   clock ga (rise edge)
+                              5.0000    5.0000   clock source latency
+     2    4.0000   20.0000    0.0000    5.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000    5.0000 ^ b0/A (BUF)
+     4    8.0000   18.0000   24.8000   29.8000 ^ b0/Z (BUF)
+                                                 g (net)
+                              0.0000   29.8000   clock reconvergence pessimism
+                             -6.0000   23.8000   output external delay
+                                       23.8000   data required time
+-------------------------------------------------------------------------------------
+                                       23.8000   data required time
+                                      -39.3000   data arrival time
+-------------------------------------------------------------------------------------
+                                       15.5000   slack (MET)
+
+
+Startpoint: b0/Z (clock source 'ga')
+Endpoint: ckout (output port clocked by ga)
+Path Group: ga
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock ga (rise edge)
+                              1.0000    1.0000   clock source latency
+     2    4.0000   20.0000    0.0000    1.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000    1.0000 ^ b0/A (BUF)
+     4    8.0000   18.0000   24.8000   25.8000 ^ b0/Z (BUF)
+                                                 g (net)
+                   18.0000    0.0000   25.8000 ^ b2/A (BUF)
+     1    0.0000   13.6000   19.4000   45.2000 ^ b2/Z (BUF)
+                                                 ckout (net)
+                   13.6000    0.0000   45.2000 ^ ckout (out)
+                                       45.2000   data arrival time
+
+                              0.0000    0.0000   clock ga (rise edge)
+                              5.0000    5.0000   clock source latency
+     2    4.0000   20.0000    0.0000    5.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000    5.0000 ^ b0/A (BUF)
+     4    8.0000   18.0000   24.8000   29.8000 ^ b0/Z (BUF)
+                                                 g (net)
+                              0.0000   29.8000   clock reconvergence pessimism
+                             -6.0000   23.8000   output external delay
+                                       23.8000   data required time
+-------------------------------------------------------------------------------------
+                                       23.8000   data required time
+                                      -45.2000   data arrival time
+-------------------------------------------------------------------------------------
+                                       21.4000   slack (MET)
+
+
+Startpoint: fdiv/Q (clock source 'gd')
+Endpoint: fdiv (rising edge-triggered flip-flop clocked by ga)
+Path Group: ga
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock gd (rise edge)
+                              1.0000    1.0000   clock source latency
+     2    4.0000   20.0000    0.0000    1.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000    1.0000 ^ b0/A (BUF)
+     4    8.0000   18.0000   24.8000   25.8000 ^ b0/Z (BUF)
+                                                 g (net)
+                   18.0000    0.0000   25.8000 ^ b1/A (BUF)
+     3    4.5000   15.8500   22.1000   47.9000 ^ b1/Z (BUF)
+                                                 c (net)
+                   15.8500    0.0000   47.9000 ^ fdiv/CK (DFF)
+     2    4.0000   15.1700   32.1550   80.0550 ^ fdiv/Q (DFF)
+                                                 d (net)
+                   15.1700    0.0000   80.0550 ^ udiv/A (INV)
+     1    2.0000   14.0340   20.7510  100.8060 v udiv/ZN (INV)
+                                                 nd (net)
+                   14.0340    0.0000  100.8060 v fdiv/D (DFF)
+                                      100.8060   data arrival time
+
+                              0.0000    0.0000   clock ga (rise edge)
+                              5.0000    5.0000   clock source latency
+     2    4.0000   20.0000    0.0000    5.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000    5.0000 ^ b0/A (BUF)
+     4    8.0000   18.0000   24.8000   29.8000 ^ b0/Z (BUF)
+                                                 g (net)
+                   18.0000    0.0000   29.8000 ^ b1/A (BUF)
+     3    4.5000   15.8500   22.1000   51.9000 ^ b1/Z (BUF)
+                                                 c (net)
+                   15.8500    0.0000   51.9000 ^ fdiv/CK (DFF)
+                             -4.0000   47.9000   clock reconvergence pessimism
+                              3.4034   51.3034   library hold time
+                                       51.3034   data required time
+-------------------------------------------------------------------------------------
+                                       51.3034   data required time
+                                     -100.8060   data arrival time
+-------------------------------------------------------------------------------------
+                                       49.5026   slack (MET)
+
+
+Startpoint: fdiv/Q (clock source 'gd')
+Endpoint: divout (output port clocked by ga)
+Path Group: ga
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                            100.0000  100.0000   clock gd (fall edge)
+                              1.0000  101.0000   clock source latency
+     2    4.0000   20.0000    0.0000  101.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000  101.0000 ^ b0/A (BUF)
+     4    8.0000   18.0000   24.8000  125.8000 ^ b0/Z (BUF)
+                                                 g (net)
+                   18.0000    0.0000  125.8000 ^ b1/A (BUF)
+     3    4.5000   15.8500   22.1000  147.9000 ^ b1/Z (BUF)
+                                                 c (net)
+                   15.8500    0.0000  147.9000 ^ fdiv/CK (DFF)
+     2    4.0000   15.1700   29.1550  177.0550 v fdiv/Q (DFF)
+                                                 d (net)
+                   15.1700    0.0000  177.0550 v bd/A (BUF)
+     1    0.0000   13.0340   18.5510  195.6060 v bd/Z (BUF)
+                                                 divout (net)
+                   13.0340    0.0000  195.6060 v divout (out)
+                                      195.6060   data arrival time
+
+                            100.0000  100.0000   clock ga (rise edge)
+                              5.0000  105.0000   clock source latency
+     2    4.0000   20.0000    0.0000  105.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000  105.0000 ^ b0/A (BUF)
+     4    8.0000   18.0000   24.8000  129.8000 ^ b0/Z (BUF)
+                                                 g (net)
+                              0.0000  129.8000   clock reconvergence pessimism
+                             -6.0000  123.8000   output external delay
+                                      123.8000   data required time
+-------------------------------------------------------------------------------------
+                                      123.8000   data required time
+                                     -195.6060   data arrival time
+-------------------------------------------------------------------------------------
+                                       71.8060   slack (MET)
+
+
+Startpoint: ff (rising edge-triggered flip-flop clocked by ga)
+Endpoint: dout (output port clocked by ga)
+Path Group: ga
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock ga (rise edge)
+                              1.0000    1.0000   clock source latency
+     2    4.0000   20.0000    0.0000    1.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000    1.0000 ^ b0/A (BUF)
+     4    8.0000   18.0000   24.8000   25.8000 ^ b0/Z (BUF)
+                                                 g (net)
+                   18.0000    0.0000   25.8000 ^ b1/A (BUF)
+     3    4.5000   15.8500   22.1000   47.9000 ^ b1/Z (BUF)
+                                                 c (net)
+                   15.8500    0.0000   47.9000 ^ ff/CK (DFF)
+     2    4.0000   15.1700   29.1550   77.0550 v ff/Q (DFF)
+                                                 q (net)
+                   15.1700    0.0000   77.0550 v uo/A (BUF)
+     1    0.0000   13.0340   18.5510   95.6060 v uo/Z (BUF)
+                                                 dout (net)
+                   13.0340    0.0000   95.6060 v dout (out)
+                                       95.6060   data arrival time
+
+                              0.0000    0.0000   clock ga (rise edge)
+                              5.0000    5.0000   clock source latency
+     2    4.0000   20.0000    0.0000    5.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000    5.0000 ^ b0/A (BUF)
+     4    8.0000   18.0000   24.8000   29.8000 ^ b0/Z (BUF)
+                                                 g (net)
+                             -4.0000   25.8000   clock reconvergence pessimism
+                             -6.0000   19.8000   output external delay
+                                       19.8000   data required time
+-------------------------------------------------------------------------------------
+                                       19.8000   data required time
+                                      -95.6060   data arrival time
+-------------------------------------------------------------------------------------
+                                       75.8060   slack (MET)
+
+
+Startpoint: fdiv/Q (clock source 'gd')
+Endpoint: divout (output port clocked by ga)
+Path Group: ga
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock gd (rise edge)
+                              5.0000    5.0000   clock source latency
+     2    4.0000   20.0000    0.0000    5.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000    5.0000 ^ b0/A (BUF)
+     4    8.0000   18.0000   24.8000   29.8000 ^ b0/Z (BUF)
+                                                 g (net)
+                   18.0000    0.0000   29.8000 ^ b1/A (BUF)
+     3    4.5000   15.8500   22.1000   51.9000 ^ b1/Z (BUF)
+                                                 c (net)
+                   15.8500    0.0000   51.9000 ^ fdiv/CK (DFF)
+     2    4.0000   15.1700   32.1550   84.0550 ^ fdiv/Q (DFF)
+                                                 d (net)
+                   15.1700    0.0000   84.0550 ^ bd/A (BUF)
+     1    0.0000   13.0340   18.5510  102.6060 ^ bd/Z (BUF)
+                                                 divout (net)
+                   13.0340    0.0000  102.6060 ^ divout (out)
+                                      102.6060   data arrival time
+
+                            100.0000  100.0000   clock ga (rise edge)
+                              1.0000  101.0000   clock source latency
+     2    4.0000   20.0000    0.0000  101.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000  101.0000 ^ b0/A (BUF)
+     4    8.0000   18.0000   24.8000  125.8000 ^ b0/Z (BUF)
+                                                 g (net)
+                              0.0000  125.8000   clock reconvergence pessimism
+                             -6.0000  119.8000   output external delay
+                                      119.8000   data required time
+-------------------------------------------------------------------------------------
+                                      119.8000   data required time
+                                     -102.6060   data arrival time
+-------------------------------------------------------------------------------------
+                                       17.1940   slack (MET)
+
+
+Startpoint: b0/Z (clock source 'ga')
+Endpoint: ckout (output port clocked by ga)
+Path Group: ga
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                             50.0000   50.0000   clock ga (fall edge)
+                              5.0000   55.0000   clock source latency
+     2    4.0000   20.0000    0.0000   55.0000 v clk (in)
+                                                 clk (net)
+                   20.0000    0.0000   55.0000 v b0/A (BUF)
+     4    8.0000   18.0000   24.8000   79.8000 v b0/Z (BUF)
+                                                 g (net)
+                   18.0000    0.0000   79.8000 v b2/A (BUF)
+     1    0.0000   13.6000   19.4000   99.2000 v b2/Z (BUF)
+                                                 ckout (net)
+                   13.6000    0.0000   99.2000 v ckout (out)
+                                       99.2000   data arrival time
+
+                            100.0000  100.0000   clock ga (rise edge)
+                              1.0000  101.0000   clock source latency
+     2    4.0000   20.0000    0.0000  101.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000  101.0000 ^ b0/A (BUF)
+     4    8.0000   18.0000   24.8000  125.8000 ^ b0/Z (BUF)
+                                                 g (net)
+                              0.0000  125.8000   clock reconvergence pessimism
+                             -6.0000  119.8000   output external delay
+                                      119.8000   data required time
+-------------------------------------------------------------------------------------
+                                      119.8000   data required time
+                                      -99.2000   data arrival time
+-------------------------------------------------------------------------------------
+                                       20.6000   slack (MET)
+
+
+Startpoint: ff (rising edge-triggered flip-flop clocked by ga)
+Endpoint: dout (output port clocked by ga)
+Path Group: ga
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock ga (rise edge)
+                              5.0000    5.0000   clock source latency
+     2    4.0000   20.0000    0.0000    5.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000    5.0000 ^ b0/A (BUF)
+     4    8.0000   18.0000   24.8000   29.8000 ^ b0/Z (BUF)
+                                                 g (net)
+                   18.0000    0.0000   29.8000 ^ b1/A (BUF)
+     3    4.5000   15.8500   22.1000   51.9000 ^ b1/Z (BUF)
+                                                 c (net)
+                   15.8500    0.0000   51.9000 ^ ff/CK (DFF)
+     2    4.0000   15.1700   32.1550   84.0550 ^ ff/Q (DFF)
+                                                 q (net)
+                   15.1700    0.0000   84.0550 ^ uo/A (BUF)
+     1    0.0000   13.0340   18.5510  102.6060 ^ uo/Z (BUF)
+                                                 dout (net)
+                   13.0340    0.0000  102.6060 ^ dout (out)
+                                      102.6060   data arrival time
+
+                            100.0000  100.0000   clock ga (rise edge)
+                              1.0000  101.0000   clock source latency
+     2    4.0000   20.0000    0.0000  101.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000  101.0000 ^ b0/A (BUF)
+     4    8.0000   18.0000   24.8000  125.8000 ^ b0/Z (BUF)
+                                                 g (net)
+                              4.0000  129.8000   clock reconvergence pessimism
+                             -6.0000  123.8000   output external delay
+                                      123.8000   data required time
+-------------------------------------------------------------------------------------
+                                      123.8000   data required time
+                                     -102.6060   data arrival time
+-------------------------------------------------------------------------------------
+                                       21.1940   slack (MET)
+
+
+Startpoint: b0/Z (clock source 'ga')
+Endpoint: gateout (output port clocked by ga)
+Path Group: ga
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                             50.0000   50.0000   clock ga (fall edge)
+                              5.0000   55.0000   clock source latency
+     2    4.0000   20.0000    0.0000   55.0000 v clk (in)
+                                                 clk (net)
+                   20.0000    0.0000   55.0000 v b0/A (BUF)
+     4    8.0000   18.0000   24.8000   79.8000 v b0/Z (BUF)
+                                                 g (net)
+                   18.0000    0.0000   79.8000 v ugate/A (NAND2)
+     1    0.0000   13.6000   17.4000   97.2000 ^ ugate/ZN (NAND2)
+                                                 gateout (net)
+                   13.6000    0.0000   97.2000 ^ gateout (out)
+                                       97.2000   data arrival time
+
+                            100.0000  100.0000   clock ga (rise edge)
+                              1.0000  101.0000   clock source latency
+     2    4.0000   20.0000    0.0000  101.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000  101.0000 ^ b0/A (BUF)
+     4    8.0000   18.0000   24.8000  125.8000 ^ b0/Z (BUF)
+                                                 g (net)
+                              0.0000  125.8000   clock reconvergence pessimism
+                             -6.0000  119.8000   output external delay
+                                      119.8000   data required time
+-------------------------------------------------------------------------------------
+                                      119.8000   data required time
+                                      -97.2000   data arrival time
+-------------------------------------------------------------------------------------
+                                       22.6000   slack (MET)
+
+
+Startpoint: fdiv/Q (clock source 'gd')
+Endpoint: fdiv (rising edge-triggered flip-flop clocked by ga)
+Path Group: ga
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                            100.0000  100.0000   clock gd (fall edge)
+                              5.0000  105.0000   clock source latency
+     2    4.0000   20.0000    0.0000  105.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000  105.0000 ^ b0/A (BUF)
+     4    8.0000   18.0000   24.8000  129.8000 ^ b0/Z (BUF)
+                                                 g (net)
+                   18.0000    0.0000  129.8000 ^ b1/A (BUF)
+     3    4.5000   15.8500   22.1000  151.9000 ^ b1/Z (BUF)
+                                                 c (net)
+                   15.8500    0.0000  151.9000 ^ fdiv/CK (DFF)
+     2    4.0000   15.1700   29.1550  181.0550 v fdiv/Q (DFF)
+                                                 d (net)
+                   15.1700    0.0000  181.0550 v udiv/A (INV)
+     1    2.0000   14.0340   27.6680  208.7230 ^ udiv/ZN (INV)
+                                                 nd (net)
+                   14.0340    0.0000  208.7230 ^ fdiv/D (DFF)
+                                      208.7230   data arrival time
+
+                            200.0000  200.0000   clock ga (rise edge)
+                              1.0000  201.0000   clock source latency
+     2    4.0000   20.0000    0.0000  201.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000  201.0000 ^ b0/A (BUF)
+     4    8.0000   18.0000   24.8000  225.8000 ^ b0/Z (BUF)
+                                                 g (net)
+                   18.0000    0.0000  225.8000 ^ b1/A (BUF)
+     3    4.5000   15.8500   22.1000  247.9000 ^ b1/Z (BUF)
+                                                 c (net)
+                   15.8500    0.0000  247.9000 ^ fdiv/CK (DFF)
+                              4.0000  251.9000   clock reconvergence pessimism
+                            -11.5085  240.3915   library setup time
+                                      240.3915   data required time
+-------------------------------------------------------------------------------------
+                                      240.3915   data required time
+                                     -208.7230   data arrival time
+-------------------------------------------------------------------------------------
+                                       31.6685   slack (MET)
+
+
+Startpoint: clk (clock source 'm')
+Endpoint: mout (output port clocked by ga)
+Path Group: ga
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                             50.0000   50.0000   clock m (fall edge)
+                              5.0000   55.0000   clock source latency
+     2    4.0000   20.0000    0.0000   55.0000 v clk (in)
+                                                 clk (net)
+                   20.0000    0.0000   55.0000 v bm/A (BUF)
+     1    0.0000   14.0000   20.0000   75.0000 v bm/Z (BUF)
+                                                 mout (net)
+                   14.0000    0.0000   75.0000 v mout (out)
+                                       75.0000   data arrival time
+
+                            100.0000  100.0000   clock ga (rise edge)
+                              1.0000  101.0000   clock source latency
+     2    4.0000   20.0000    0.0000  101.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000  101.0000 ^ b0/A (BUF)
+     4    8.0000   18.0000   24.8000  125.8000 ^ b0/Z (BUF)
+                                                 g (net)
+                              0.0000  125.8000   clock reconvergence pessimism
+                             -6.0000  119.8000   output external delay
+                                      119.8000   data required time
+-------------------------------------------------------------------------------------
+                                      119.8000   data required time
+                                      -75.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       44.8000   slack (MET)
+
+
+Startpoint: b0/Z (clock source 'ga')
+Endpoint: fk (rising edge-triggered flip-flop clocked by ga)
+Path Group: ga
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                             50.0000   50.0000   clock ga (fall edge)
+                              5.0000   55.0000   clock source latency
+     2    4.0000   20.0000    0.0000   55.0000 v clk (in)
+                                                 clk (net)
+                   20.0000    0.0000   55.0000 v b0/A (BUF)
+     4    8.0000   18.0000   24.8000   79.8000 v b0/Z (BUF)
+                                                 g (net)
+                   18.0000    0.0000   79.8000 v fk/D (DFF)
+                                       79.8000   data arrival time
+
+                            100.0000  100.0000   clock ga (rise edge)
+                              1.0000  101.0000   clock source latency
+     2    4.0000   20.0000    0.0000  101.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000  101.0000 ^ b0/A (BUF)
+     4    8.0000   18.0000   24.8000  125.8000 ^ b0/Z (BUF)
+                                                 g (net)
+                   18.0000    0.0000  125.8000 ^ b1/A (BUF)
+     3    4.5000   15.8500   22.1000  147.9000 ^ b1/Z (BUF)
+                                                 c (net)
+                   15.8500    0.0000  147.9000 ^ fk/CK (DFF)
+                              4.0000  151.9000   clock reconvergence pessimism
+                             -9.6000  142.3000   library setup time
+                                      142.3000   data required time
+-------------------------------------------------------------------------------------
+                                      142.3000   data required time
+                                      -79.8000   data arrival time
+-------------------------------------------------------------------------------------
+                                       62.5000   slack (MET)
+
+
+Startpoint: din (input port clocked by m)
+Endpoint: ff (rising edge-triggered flip-flop clocked by ga)
+Path Group: ga
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock m (rise edge)
+                              5.0000    5.0000   clock network delay (propagated)
+                              0.0000    5.0000 ^ input external delay
+     1    2.0000   20.0000    0.0000    5.0000 ^ din (in)
+                                                 din (net)
+                   20.0000    0.0000    5.0000 ^ ff/D (DFF)
+                                        5.0000   data arrival time
+
+                            100.0000  100.0000   clock ga (rise edge)
+                              1.0000  101.0000   clock source latency
+     2    4.0000   20.0000    0.0000  101.0000 ^ clk (in)
+                                                 clk (net)
+                   20.0000    0.0000  101.0000 ^ b0/A (BUF)
+     4    8.0000   18.0000   24.8000  125.8000 ^ b0/Z (BUF)
+                                                 g (net)
+                   18.0000    0.0000  125.8000 ^ b1/A (BUF)
+     3    4.5000   15.8500   22.1000  147.9000 ^ b1/Z (BUF)
+                                                 c (net)
+                   15.8500    0.0000  147.9000 ^ ff/CK (DFF)
+                              0.0000  147.9000   clock reconvergence pessimism
+                            -13.0000  134.9000   library setup time
+                                      134.9000   data required time
+-------------------------------------------------------------------------------------
+                                      134.9000   data required time
+                                       -5.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                      129.9000   slack (MET)

@@ -6,8 +6,11 @@
 //! clock starts at. Where the register that launches the output is clocked
 //! through that path too, the late launch and the early reference pay the
 //! same pins apart, and the lesser spread at the last pin they share is
-//! given back. The designs are `tests/data/opensta/clock_modes/clock_modes.v`
-//! and `fixtures/reg_to_reg/reg_to_reg.v`; each `.sdc` file under
+//! given back. An output the clock network drives itself has no such launch
+//! and is given nothing. The designs are
+//! `tests/data/opensta/clock_modes/clock_modes.v`,
+//! `tests/data/opensta/output_reconvergence/clock_outputs.v` and
+//! `fixtures/reg_to_reg/reg_to_reg.v`; each `.sdc` file under
 //! `tests/data/opensta/output_reconvergence/` is analyzed and every endpoint
 //! compared under both analyses, within 1e-4 ps, with what OpenSTA 3.1.0
 //! printed for it, captured next to the file with
@@ -41,7 +44,8 @@ const TOLERANCE_PS: f64 = 1e-4;
 const CREDIT: &str = "clock reconvergence pessimism";
 
 /// The constraint cases: each with the module it times.
-const CASES: [(&str, &str); 6] = [
+const CASES: [(&str, &str); 7] = [
+    ("clock_outputs", "clock_outputs"),
     ("mux", "clock_modes"),
     ("mux.bounded", "clock_modes"),
     ("mux.competing", "clock_modes"),
@@ -61,13 +65,14 @@ fn data(file: &str) -> PathBuf {
 }
 
 /// The netlist of the module `top`: the clock modes design of the harness,
-/// or the fixture.
+/// the one beside the cases, or the fixture.
 fn verilog(top: &str) -> R<PathBuf> {
-    Ok(match fixtures::by_name(top) {
-        Some(fixture) => fixture.verilog(),
-        None => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/data/opensta/clock_modes")
-            .join(format!("{top}.v")),
+    Ok(match top {
+        "clock_modes" => data("../clock_modes/clock_modes.v"),
+        "clock_outputs" => data("clock_outputs.v"),
+        _ => fixtures::by_name(top)
+            .ok_or_else(|| format!("no design {top}"))?
+            .verilog(),
     })
 }
 
@@ -563,6 +568,57 @@ fn the_credit_follows_the_reference_edge_and_the_clocks_that_share_the_path() ->
     }
     // The falling reference is reported a cycle from where it was timed.
     assert_pin_slacks(&result, false);
+    Ok(())
+}
+
+/// `ga` is 4 ps apart at `b0/Z` and the reference of every output. The
+/// clock network drives four of them itself: `ga` forwarded and gated, its
+/// master from a branch beside it, and its half. Each crosses pins of the
+/// insertion path of `ga` and still pays the 4 ps in full, as OpenSTA 3.1.0
+/// has it: at `mout` the credit would hide a hold violation. `dout`, which
+/// a register on the same network launches, is given them back, and so is
+/// the check at `fk/D`, a register data pin that `ga` drives.
+#[test]
+fn an_output_the_clock_network_drives_gives_nothing_back() -> R<()> {
+    let (report, result) = analyze("clock_outputs", true)?;
+    for (endpoint, min, max) in [
+        ("ckout", [45.2, 23.8, 21.4], [99.2, 119.8, 20.6]),
+        ("gateout", [39.3, 23.8, 15.5], [97.2, 119.8, 22.6]),
+        ("mout", [21.0, 23.8, -2.8], [75.0, 119.8, 44.8]),
+        ("divout", [195.606, 123.8, 71.806], [102.606, 119.8, 17.194]),
+    ] {
+        for (analysis, times) in [(Analysis::Min, min), (Analysis::Max, max)] {
+            assert_path(reported(&report, endpoint, analysis)?, "ga", times);
+            assert_terms(
+                timed(&result, endpoint, analysis)?,
+                &[Adjustment::OutputDelay(6.0)],
+            );
+        }
+    }
+    for (analysis, times, credit) in [
+        (
+            Analysis::Min,
+            [95.606, 19.8, 75.806],
+            Adjustment::HoldReconvergence(4.0),
+        ),
+        (
+            Analysis::Max,
+            [102.606, 123.8, 21.194],
+            Adjustment::SetupReconvergence(4.0),
+        ),
+    ] {
+        assert_path(reported(&report, "dout", analysis)?, "ga", times);
+        assert_terms(
+            timed(&result, "dout", analysis)?,
+            &[credit, Adjustment::OutputDelay(6.0)],
+        );
+    }
+    for (analysis, slack, signed) in [(Analysis::Min, -26.9, -4.0), (Analysis::Max, 62.5, 4.0)] {
+        let path = reported(&report, "fk/D", analysis)?;
+        assert!(near(path.slack_ps, slack), "{analysis}: {}", path.slack_ps);
+        assert!(near(credit(path), signed), "{analysis}: {path:?}");
+    }
+    assert_pin_slacks(&result, true);
     Ok(())
 }
 

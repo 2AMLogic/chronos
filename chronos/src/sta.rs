@@ -288,7 +288,8 @@
 //! external delay, a setup time and a recovery time come off it, a hold time
 //! and a removal time add to it, and a check between two registers is given
 //! the clock reconvergence pessimism of its clock paths back, as is an
-//! output delay that counts from a propagated generated clock
+//! output delay that counts from a propagated generated clock, where a
+//! register launches the output
 //! ([#Clock reconvergence pessimism](#clock-reconvergence-pessimism)). A
 //! setup check and a recovery check are timed
 //! under `Max`, a hold check and a removal check under `Min`. The clock edge
@@ -725,7 +726,12 @@
 //! launches the output early and late apart; one that counts from an ideal
 //! generated clock, which takes its source latency from the master's path
 //! and times no network of its own; nor an output that a path delay bound
-//! times, which no latency of its reference moves.
+//! times, which no latency of its reference moves. Nor does a path on which
+//! the clock network itself drives the output, with no register to launch
+//! it: a clock forwarded, divided or gated on its way to the port pays the
+//! spread of the insertion it shares with its reference in full. A register
+//! data pin the clock drives is a check between two clock paths, and is
+//! given its credit.
 //!
 //! At a latch the departure depends on both the data and the opening edge.
 //! For setup, data passing an open latch starts the downstream path at D.
@@ -1331,7 +1337,8 @@ pub struct AnalysisOptions {
     /// not settled one.
     pub max_latch_passes: usize,
     /// Whether a check between two registers, a path delay bound on one,
-    /// or an output delay that counts from a propagated generated clock
+    /// or an output delay that counts from a propagated generated clock,
+    /// where a register launches the output,
     /// gives back the clock reconvergence pessimism of its launch and
     /// capture clock paths, as the [module
     /// documentation](self#clock-reconvergence-pessimism) describes: the
@@ -6854,9 +6861,19 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     // The reference of an output delay has a clock path
                     // only where it is a propagated generated clock: the
                     // insertion path from its master, which the launch can
-                    // share. A bound keeps none of that latency.
+                    // share. A bound keeps none of that latency, and a
+                    // clock that drives the output itself has no launch:
+                    // OpenSTA 3.1.0 gives it nothing, though it does at a
+                    // register data pin.
+                    let clock_driven = matches!(
+                        tag,
+                        ArrivalTag::Data {
+                            origin: DataOrigin::ClockPort,
+                            ..
+                        }
+                    );
                     let reconvergence = match (requirement, insertion) {
-                        (Requirement::CycleOffset(_), Some(insertion)) => self
+                        (Requirement::CycleOffset(_), Some(insertion)) if !clock_driven => self
                             .launch_clock(analysis, endpoint.vertex, edge, arrival)
                             .map_or(0.0, |launch| {
                                 self.shared_spread(&launch, insertion, analysis)

@@ -239,7 +239,8 @@ An output delay is given a credit too where its reference is a propagated
 generated clock, whose insertion path is a clock path the launch can share:
 [`output_reconvergence/`](output_reconvergence/README.md). The outputs of
 the `source_latency_early_late` cases above count from a primary clock,
-which has no such path, and get nothing back.
+which has no such path, and get nothing back. Neither does an output that
+the clock network drives itself.
 
 ## Timing derates
 
@@ -693,8 +694,9 @@ and pulse widths. The design notes give the capture commands and the
 8.15 ps of clock reconvergence pessimism given back at its outputs.
 
 [`output_reconvergence/`](output_reconvergence/README.md) holds the cases
-of `tests/output_reconvergence_sta.rs` on the same netlist and on
-`reg_to_reg`: an output delay that counts from a propagated generated
-clock, whose insertion path the register launching the output shares. Its
+of `tests/output_reconvergence_sta.rs` on the same netlist, on
+`reg_to_reg` and on a netlist of its own: an output delay that counts from
+a propagated generated clock, whose insertion path the register launching
+the output shares, and outputs the clock network drives itself. Its
 `README.md` gives the rule of the credit, the table of each case and the
 capture commands, one of them with the oracle's credit switched off.

@@ -502,7 +502,7 @@ in place of the fixture name runs one exception case, and one under its
 report of `chronos::sta` under another wire model, and
 `--no-clock-reconvergence` for the report without the clock reconvergence
 pessimism given back to the checks between registers and to the outputs
-that count from a propagated generated clock. A fixture with a SPEF file is run with it, and
+that a register launches and that count from a propagated generated clock. A fixture with a SPEF file is run with it, and
 `--delay-calculator <name>` sets the oracle's delay calculator. The harness
 tests do the same comparison automatically whenever `OPENSTA_BIN` is set or
 `sta` is on `PATH`, and skip with a message otherwise. The committed reports

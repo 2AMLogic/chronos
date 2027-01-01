@@ -2,9 +2,10 @@
 
 Cases for `tests/output_reconvergence_sta.rs`: an output delay that counts
 from a propagated generated clock, on an output that a register clocked
-through the same insertion path launches. The netlists are those of two
-other suites, `../clock_modes/clock_modes.v` and
-`fixtures/reg_to_reg/reg_to_reg.v`, and the cells those of
+through the same insertion path launches, or that the clock network drives
+itself. Two of the netlists are those of other suites,
+`../clock_modes/clock_modes.v` and `fixtures/reg_to_reg/reg_to_reg.v`, and
+the third is `clock_outputs.v` here. The cells are those of
 `fixtures/chronos_test_stdcells.lib`.
 
 ## The credit
@@ -45,6 +46,8 @@ reaches the pin at 71.2 ps through `bufa` and at 79.35 ps through `invb`, so
 | `mux.mixed.txt` | every clock propagated, `m` 1 ps early and 3 ps late at its source, an uncertainty on `ga`, and one output for each kind of reference (below) |
 | `reg_to_reg.txt` | `fixtures/reg_to_reg/clocks/source_latency_early_late.sdc` with a generated clock on `ckbuf2/Z` as the reference of `dout`: the 4 ps between the two source latencies of `clk` come back, for slacks of 40.975 and 56.025 ps |
 
+| `clock_outputs.txt` | `ga` 4 ps apart at the output of the clock buffer `b0` and the reference of five outputs, four of them driven by the clock network itself (below) |
+
 The outputs of `mux.mixed.sdc`, where `ga` reaches `ckmux/Z` 10.15 ps
 apart on its rising edge and 3 ps apart on its falling edge:
 
@@ -58,7 +61,29 @@ apart on its rising edge and 3 ps apart on its falling edge:
 The uncertainty of `ga` is stated before the credit, as at a check between
 two registers.
 
+The endpoints of `clock_outputs.sdc`, where `m` is 1 ps early and 5 ps late
+at its source and every output counts from `ga`:
+
+| Endpoint | Driven by | Credit (ps) | Slack, min (ps) | Slack, max (ps) |
+|---|---|---:|---:|---:|
+| `ckout` | `ga` through a buffer | none | 21.4 | 20.6 |
+| `gateout` | `ga` through a NAND2 with the data of `ff` | none | 15.5 | 22.6 |
+| `mout` | `m` through a buffer beside `b0` | none | −2.8 | 44.8 |
+| `divout` | `gd`, the half of `ga`, through a buffer | none | 71.806 | 17.194 |
+| `dout` | the register `ff`, clocked by `ga` | 4 | 75.806 | 21.194 |
+| `fk/D` | `ga`, as the data of a register `ga` clocks | 4 | −26.9 | 62.5 |
+
 ## What is not given back
+
+Both tools give nothing back to an output delay that counts from a primary,
+a virtual or an ideal generated clock, to the analysis a path delay bound
+times, or to a path on which the clock network drives the output with no
+register to launch it. Such a path crosses pins of the insertion path of its
+reference too, whether the clock is forwarded, divided or gated, but OpenSTA
+3.1.0 states a credit of zero there, and a credit would be optimistic
+against it: 4 ps at `mout` would hide the −2.8 ps hold violation. The
+exclusion is for outputs alone. A register data pin the clock drives, as
+`fk/D`, is given its credit by both.
 
 Two cases that OpenSTA 3.1.0 credits are not modeled, and no capture here
 depends on either:
@@ -81,6 +106,10 @@ OPENSTA_BIN=/path/to/sta cargo run -q -p chronos-harness --example sta_report --
     --top clock_modes --lib fixtures/chronos_test_stdcells.lib \
     --verilog $D/clock_modes/clock_modes.v \
     --sdc $D/output_reconvergence/<case>.sdc [--no-crpr]
+OPENSTA_BIN=/path/to/sta cargo run -q -p chronos-harness --example sta_report -- --raw \
+    --top clock_outputs --lib fixtures/chronos_test_stdcells.lib \
+    --verilog $D/output_reconvergence/clock_outputs.v \
+    --sdc $D/output_reconvergence/clock_outputs.sdc
 OPENSTA_BIN=/path/to/sta cargo run -q -p chronos-harness --example sta_report -- --raw \
     --top reg_to_reg --lib fixtures/chronos_test_stdcells.lib \
     --verilog fixtures/reg_to_reg/reg_to_reg.v \
