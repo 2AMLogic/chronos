@@ -694,9 +694,7 @@ and pulse widths. The design notes give the capture commands and the
 8.15 ps of clock reconvergence pessimism given back at its outputs.
 
 [`output_reconvergence/`](output_reconvergence/README.md) holds the cases
-of `tests/output_reconvergence_sta.rs` on the same netlist, on
-`reg_to_reg` and on a netlist of its own: an output delay that counts from
-a propagated generated clock, whose insertion path the register launching
-the output shares, and outputs the clock network drives itself. Its
-`README.md` gives the rule of the credit, the table of each case and the
-capture commands, one of them with the oracle's credit switched off.
+of `tests/output_reconvergence_sta.rs`. They cover shared insertion at
+outputs driven by registers and latches, a master with two source ports,
+competing references and outputs driven directly by the clock network.
+The case notes include capture commands with and without credit.

@@ -1,12 +1,9 @@
 # Clock reconvergence pessimism at output delays
 
-Cases for `tests/output_reconvergence_sta.rs`: an output delay that counts
-from a propagated generated clock, on an output that a register clocked
-through the same insertion path launches, or that the clock network drives
-itself. Two of the netlists are those of other suites,
-`../clock_modes/clock_modes.v` and `fixtures/reg_to_reg/reg_to_reg.v`, and
-the third is `clock_outputs.v` here. The cells are those of
-`fixtures/chronos_test_stdcells.lib`.
+`tests/output_reconvergence_sta.rs` compares output delays referenced to
+propagated generated clocks. The outputs are driven by flip-flops, latches
+or the clock network itself. The latch design uses `../latches/latches.lib`.
+The other designs use `fixtures/chronos_test_stdcells.lib`.
 
 ## The credit
 
@@ -45,8 +42,10 @@ reaches the pin at 71.2 ps through `bufa` and at 79.35 ps through `invb`, so
 | `mux.ideal.txt` | the master alone propagated: the ideal `ga` keeps the two source latencies and gives nothing back |
 | `mux.mixed.txt` | every clock propagated, `m` 1 ps early and 3 ps late at its source, an uncertainty on `ga`, and one output for each kind of reference (below) |
 | `reg_to_reg.txt` | `fixtures/reg_to_reg/clocks/source_latency_early_late.sdc` with a generated clock on `ckbuf2/Z` as the reference of `dout`: the 4 ps between the two source latencies of `clk` come back, for slacks of 40.975 and 56.025 ps |
-
 | `clock_outputs.txt` | `ga` 4 ps apart at the output of the clock buffer `b0` and the reference of five outputs, four of them driven by the clock network itself (below) |
+| `two_ports.txt` | Two ports of one master clock feed the mux that generates `g`. Both `capture/D` and `q` get 13.5 ps back. |
+| `two_ports.competing.txt` | A second reference `v` sets both requirements at `q` once `g` gets its credit. |
+| `latch_output.txt` | Two latches share an opening clock. The enable controls setup at `y` and the data controls setup at `z`. |
 
 The outputs of `mux.mixed.sdc`, where `ga` reaches `ckmux/Z` 10.15 ps
 apart on its rising edge and 3 ps apart on its falling edge:
@@ -72,6 +71,37 @@ at its source and every output counts from `ga`:
 | `divout` | `gd`, the half of `ga`, through a buffer | none | 71.806 | 17.194 |
 | `dout` | the register `ff`, clocked by `ga` | 4 | 75.806 | 21.194 |
 | `fk/D` | `ga`, as the data of a register `ga` clocks | 4 | −26.9 | 62.5 |
+
+### Two master ports
+
+In `../clock_tree/mux_shared.v`, the rising edge of `g` reaches `mux/Z`
+at 21.6 ps through `a` and 35.1 ps through `b`. The same generated source
+pin launches the data and supplies the output reference. The 13.5 ps
+spread is shared even though the master ports differ. The independent
+clocks in [the clock tree suite](../clock_tree/README.md) still get zero
+credit on this netlist.
+
+| References at `q` | Credit enabled | Worst reference | Min slack (ps) | Max slack (ps) |
+|---|---|---|---:|---:|
+| `g` | Yes | `g` | 85.75 | 8.55 |
+| `g` and `v` | Yes | `v` | 77.35 | 3.45 |
+| Either case | No | `g` | 72.25 | −4.95 |
+
+### Latch openings
+
+In `latch_output.v`, the early and late openings are 46 and 66 ps. Both
+setup candidates at an output use the opening's 20 ps credit. At `y`
+the data arrives at 55 ps and waits for the late opening. At `z` it
+arrives at 75 ps and passes straight through. Each latch adds 1 ps.
+
+| Output | Arrival (ps) | Required (ps) | Setup slack (ps) | Setup slack with credit off (ps) |
+|---|---:|---:|---:|---:|
+| `y` | 67 | 71 | 4 | −16 |
+| `z` | 76 | 71 | −5 | −25 |
+
+At a downstream register, transparent data starts a new setup path at D
+without an opening credit. The [clock tree suite](../clock_tree/README.md)
+covers the case where that data controls setup after credit.
 
 ## What is not given back
 
@@ -114,7 +144,18 @@ OPENSTA_BIN=/path/to/sta cargo run -q -p chronos-harness --example sta_report --
     --top reg_to_reg --lib fixtures/chronos_test_stdcells.lib \
     --verilog fixtures/reg_to_reg/reg_to_reg.v \
     --sdc $D/output_reconvergence/reg_to_reg.sdc
+OPENSTA_BIN=/path/to/sta cargo run -q -p chronos-harness --example sta_report -- --raw \
+    --top top --lib fixtures/chronos_test_stdcells.lib \
+    --verilog $D/clock_tree/mux_shared.v \
+    --sdc $D/output_reconvergence/two_ports.sdc
+OPENSTA_BIN=/path/to/sta cargo run -q -p chronos-harness --example sta_report -- --raw \
+    --top latch_output --lib $D/latches/latches.lib \
+    --verilog $D/output_reconvergence/latch_output.v \
+    --sdc $D/output_reconvergence/latch_output.sdc
 ```
+
+Use `two_ports.competing.sdc` in the fourth command for the second
+reference. Append `--no-crpr` to run with credit disabled.
 
 The captures were taken with the `sta` executable of OpenSTA 3.1.0 that the
 `openroad/orfs` image named in [`../README.md`](../README.md) ships, and
@@ -126,7 +167,9 @@ omit the trailing blank lines of the raw output. That executable prints
 For every endpoint of every capture and both analyses, the test compares
 the clock, the arrival, the required time, the slack and the signed credit
 of the path `chronos::sta` reports with the worst path the oracle reports
-there, within 0.0001 ps. The `--no-crpr` capture is compared with the
+there, within 0.0001 ps. At latch data pins the comparison accounts for
+[unused borrowing time](../latches/README.md#comparison-with-opensta)
+and checks both the borrow and its limit. The `--no-crpr` capture is compared with the
 analysis under `AnalysisOptions::clock_reconvergence` off. It also checks
 that the slack of each output pin in `TimingResult::slacks` is the slack of
 the path reported to it, and it runs the program again on every case

@@ -1,0 +1,309 @@
+CHRONOS_DESIGN	latch_output
+CHRONOS_CLOCK	m	200.000000
+CHRONOS_SOURCE	m	c
+CHRONOS_CLOCK	n	200.000000
+CHRONOS_CLOCK	ga	0.000000
+CHRONOS_SOURCE	ga	b0/Z
+Clock                   Period          Waveform
+----------------------------------------------------
+m                     200.0000      0.0000  100.0000
+n                     200.0000      0.0000  100.0000
+ga                    200.0000      0.0000  100.0000 (generated)
+Startpoint: din (input port clocked by n)
+Endpoint: latch1 (positive level-sensitive latch clocked by ga)
+Path Group: ga
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000  200.0000  200.0000   clock n (rise edge)
+                              0.0000  200.0000   clock network delay (ideal)
+                             55.0000  255.0000 ^ input external delay
+     1    1.0000   10.0000    0.0000  255.0000 ^ din (in)
+                                                 din (net)
+                   10.0000    0.0000  255.0000 ^ latch1/D (DLAT)
+                                      255.0000   data arrival time
+
+                            100.0000  100.0000   clock ga (fall edge)
+                             21.0000  121.0000   clock source latency
+     1    1.0000   10.0000    0.0000  121.0000 v c (in)
+                                                 c (net)
+                   10.0000    0.0000  121.0000 v b0/A (BUF45)
+     2    2.0000    1.0000   45.0000  166.0000 v b0/Z (BUF45)
+                                                 g (net)
+                    1.0000    0.0000  166.0000 v latch1/E (DLAT)
+                              0.0000  166.0000   clock reconvergence pessimism
+                              0.0000  166.0000   library hold time
+                                      166.0000   data required time
+-------------------------------------------------------------------------------------
+                                      166.0000   data required time
+                                     -255.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       89.0000   slack (MET)
+
+
+Startpoint: late (input port clocked by n)
+Endpoint: latch2 (positive level-sensitive latch clocked by ga)
+Path Group: ga
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000  200.0000  200.0000   clock n (rise edge)
+                              0.0000  200.0000   clock network delay (ideal)
+                             75.0000  275.0000 ^ input external delay
+     1    1.0000   10.0000    0.0000  275.0000 ^ late (in)
+                                                 late (net)
+                   10.0000    0.0000  275.0000 ^ latch2/D (DLAT)
+                                      275.0000   data arrival time
+
+                            100.0000  100.0000   clock ga (fall edge)
+                             21.0000  121.0000   clock source latency
+     1    1.0000   10.0000    0.0000  121.0000 v c (in)
+                                                 c (net)
+                   10.0000    0.0000  121.0000 v b0/A (BUF45)
+     2    2.0000    1.0000   45.0000  166.0000 v b0/Z (BUF45)
+                                                 g (net)
+                    1.0000    0.0000  166.0000 v latch2/E (DLAT)
+                              0.0000  166.0000   clock reconvergence pessimism
+                              0.0000  166.0000   library hold time
+                                      166.0000   data required time
+-------------------------------------------------------------------------------------
+                                      166.0000   data required time
+                                     -275.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                      109.0000   slack (MET)
+
+
+Startpoint: latch1 (positive level-sensitive latch clocked by ga)
+Endpoint: y (output port clocked by ga)
+Path Group: ga
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock ga (rise edge)
+                              1.0000    1.0000   clock source latency
+     1    1.0000   10.0000    0.0000    1.0000 ^ c (in)
+                                                 c (net)
+                   10.0000    0.0000    1.0000 ^ b0/A (BUF45)
+     2    2.0000    1.0000   45.0000   46.0000 ^ b0/Z (BUF45)
+                                                 g (net)
+                    1.0000    0.0000   46.0000 ^ latch1/E (DLAT)
+     1    0.0000    1.0000    1.0000   47.0000 ^ latch1/Q (DLAT)
+                                                 y (net)
+                    1.0000    0.0000   47.0000 ^ y (out)
+                                       47.0000   data arrival time
+
+                              0.0000    0.0000   clock ga (rise edge)
+                             21.0000   21.0000   clock source latency
+     1    1.0000   10.0000    0.0000   21.0000 ^ c (in)
+                                                 c (net)
+                   10.0000    0.0000   21.0000 ^ b0/A (BUF45)
+     2    2.0000    1.0000   45.0000   66.0000 ^ b0/Z (BUF45)
+                                                 g (net)
+                            -20.0000   46.0000   clock reconvergence pessimism
+                           -195.0000 -149.0000   output external delay
+                                     -149.0000   data required time
+-------------------------------------------------------------------------------------
+                                     -149.0000   data required time
+                                      -47.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                      196.0000   slack (MET)
+
+
+Startpoint: latch2 (positive level-sensitive latch clocked by ga)
+Endpoint: z (output port clocked by ga)
+Path Group: ga
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock ga (rise edge)
+                              1.0000    1.0000   clock source latency
+     1    1.0000   10.0000    0.0000    1.0000 ^ c (in)
+                                                 c (net)
+                   10.0000    0.0000    1.0000 ^ b0/A (BUF45)
+     2    2.0000    1.0000   45.0000   46.0000 ^ b0/Z (BUF45)
+                                                 g (net)
+                    1.0000    0.0000   46.0000 ^ latch2/E (DLAT)
+     1    0.0000    1.0000    1.0000   47.0000 ^ latch2/Q (DLAT)
+                                                 z (net)
+                    1.0000    0.0000   47.0000 ^ z (out)
+                                       47.0000   data arrival time
+
+                              0.0000    0.0000   clock ga (rise edge)
+                             21.0000   21.0000   clock source latency
+     1    1.0000   10.0000    0.0000   21.0000 ^ c (in)
+                                                 c (net)
+                   10.0000    0.0000   21.0000 ^ b0/A (BUF45)
+     2    2.0000    1.0000   45.0000   66.0000 ^ b0/Z (BUF45)
+                                                 g (net)
+                            -20.0000   46.0000   clock reconvergence pessimism
+                           -195.0000 -149.0000   output external delay
+                                     -149.0000   data required time
+-------------------------------------------------------------------------------------
+                                     -149.0000   data required time
+                                      -47.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                      196.0000   slack (MET)
+
+
+Startpoint: latch2 (positive level-sensitive latch clocked by ga)
+Endpoint: z (output port clocked by ga)
+Path Group: ga
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock ga (rise edge)
+                             21.0000   21.0000   clock source latency
+     1    1.0000   10.0000    0.0000   21.0000 ^ c (in)
+                                                 c (net)
+                   10.0000    0.0000   21.0000 ^ b0/A (BUF45)
+     2    2.0000    1.0000   45.0000   66.0000 ^ b0/Z (BUF45)
+                                                 g (net)
+                    1.0000    0.0000   46.0000 ^ latch2/E (DLAT)
+                             29.0000   75.0000   time given to startpoint
+                   10.0000    0.0000   75.0000 ^ latch2/D (DLAT)
+     1    0.0000    1.0000    1.0000   76.0000 ^ latch2/Q (DLAT)
+                                                 z (net)
+                    1.0000    0.0000   76.0000 ^ z (out)
+                                       76.0000   data arrival time
+
+                            200.0000  200.0000   clock ga (rise edge)
+                              1.0000  201.0000   clock source latency
+     1    1.0000   10.0000    0.0000  201.0000 ^ c (in)
+                                                 c (net)
+                   10.0000    0.0000  201.0000 ^ b0/A (BUF45)
+     2    2.0000    1.0000   45.0000  246.0000 ^ b0/Z (BUF45)
+                                                 g (net)
+                             20.0000  266.0000   clock reconvergence pessimism
+                           -195.0000   71.0000   output external delay
+                                       71.0000   data required time
+-------------------------------------------------------------------------------------
+                                       71.0000   data required time
+                                      -76.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       -5.0000   slack (VIOLATED)
+
+
+Startpoint: late (input port clocked by n)
+Endpoint: latch2 (positive level-sensitive latch clocked by ga)
+Path Group: ga
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock n (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                             75.0000   75.0000 ^ input external delay
+     1    1.0000   10.0000    0.0000   75.0000 ^ late (in)
+                                                 late (net)
+                   10.0000    0.0000   75.0000 ^ latch2/D (DLAT)
+                                       75.0000   data arrival time
+
+                              0.0000    0.0000   clock ga (rise edge)
+                              1.0000    1.0000   clock source latency
+     1    1.0000   10.0000    0.0000    1.0000 ^ c (in)
+                                                 c (net)
+                   10.0000    0.0000    1.0000 ^ b0/A (BUF45)
+     2    2.0000    1.0000   45.0000   46.0000 ^ b0/Z (BUF45)
+                                                 g (net)
+                    1.0000    0.0000   46.0000 ^ latch2/E (DLAT)
+                              0.0000   46.0000   clock reconvergence pessimism
+                             29.0000   75.0000   time borrowed from endpoint
+                                       75.0000   data required time
+-------------------------------------------------------------------------------------
+                                       75.0000   data required time
+                                      -75.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                        0.0000   slack (MET)
+
+Time Borrowing Information
+----------------------------------------------
+ga nominal pulse width                100.0000
+library setup time                     -0.0000
+----------------------------------------------
+max time borrow                       100.0000
+actual time borrow                     29.0000
+----------------------------------------------
+
+
+Startpoint: din (input port clocked by n)
+Endpoint: latch1 (positive level-sensitive latch clocked by ga)
+Path Group: ga
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                    0.0000    0.0000    0.0000   clock n (rise edge)
+                              0.0000    0.0000   clock network delay (ideal)
+                             55.0000   55.0000 ^ input external delay
+     1    1.0000   10.0000    0.0000   55.0000 ^ din (in)
+                                                 din (net)
+                   10.0000    0.0000   55.0000 ^ latch1/D (DLAT)
+                                       55.0000   data arrival time
+
+                              0.0000    0.0000   clock ga (rise edge)
+                              1.0000    1.0000   clock source latency
+     1    1.0000   10.0000    0.0000    1.0000 ^ c (in)
+                                                 c (net)
+                   10.0000    0.0000    1.0000 ^ b0/A (BUF45)
+     2    2.0000    1.0000   45.0000   46.0000 ^ b0/Z (BUF45)
+                                                 g (net)
+                    1.0000    0.0000   46.0000 ^ latch1/E (DLAT)
+                              0.0000   46.0000   clock reconvergence pessimism
+                              9.0000   55.0000   time borrowed from endpoint
+                                       55.0000   data required time
+-------------------------------------------------------------------------------------
+                                       55.0000   data required time
+                                      -55.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                        0.0000   slack (MET)
+
+Time Borrowing Information
+----------------------------------------------
+ga nominal pulse width                100.0000
+library setup time                     -0.0000
+----------------------------------------------
+max time borrow                       100.0000
+actual time borrow                      9.0000
+----------------------------------------------
+
+
+Startpoint: latch1 (positive level-sensitive latch clocked by ga)
+Endpoint: y (output port clocked by ga)
+Path Group: ga
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock ga (rise edge)
+                             21.0000   21.0000   clock source latency
+     1    1.0000   10.0000    0.0000   21.0000 ^ c (in)
+                                                 c (net)
+                   10.0000    0.0000   21.0000 ^ b0/A (BUF45)
+     2    2.0000    1.0000   45.0000   66.0000 ^ b0/Z (BUF45)
+                                                 g (net)
+                    1.0000    0.0000   66.0000 ^ latch1/E (DLAT)
+     1    0.0000    1.0000    1.0000   67.0000 ^ latch1/Q (DLAT)
+                                                 y (net)
+                    1.0000    0.0000   67.0000 ^ y (out)
+                                       67.0000   data arrival time
+
+                            200.0000  200.0000   clock ga (rise edge)
+                              1.0000  201.0000   clock source latency
+     1    1.0000   10.0000    0.0000  201.0000 ^ c (in)
+                                                 c (net)
+                   10.0000    0.0000  201.0000 ^ b0/A (BUF45)
+     2    2.0000    1.0000   45.0000  246.0000 ^ b0/Z (BUF45)
+                                                 g (net)
+                             20.0000  266.0000   clock reconvergence pessimism
+                           -195.0000   71.0000   output external delay
+                                       71.0000   data required time
+-------------------------------------------------------------------------------------
+                                       71.0000   data required time
+                                      -67.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                        4.0000   slack (MET)

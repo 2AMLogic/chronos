@@ -677,10 +677,11 @@
 //! back to the check.
 //!
 //! Each data launch records its clock source, source edge, launch pin and
-//! local clock edge. The launch and capture paths are traced to their source
-//! ports. Only paths from the same source port share its latency, even if
-//! independent clocks pass through the same mux. The last common pin,
-//! counting from that source, determines the credit. The credit is the
+//! local clock edge. Independent clocks that meet at a mux retain separate
+//! source latencies. When both paths use the same generated clock, they
+//! share its source pin even if the master reaches it from different ports
+//! under the early and late analyses. The last common pin downstream of or
+//! at the shared source determines the credit. The credit is the
 //! lesser of two absolute differences at that pin: the spread between early
 //! and late clock arrival on the edge the launch path has there, and on the
 //! edge the capture path has. Where both pass the pin on one edge the two
@@ -734,10 +735,12 @@
 //! given its credit.
 //!
 //! At a latch the departure depends on both the data and the opening edge.
-//! For setup, data passing an open latch starts the downstream path at D.
-//! A departure waiting for the enable can earn its opening clock's credit.
-//! If the data arrives between early and late opening, both candidates
-//! reach the check. A setup check at the data pin of a latch uses the early
+//! If data arrives between the early and late openings, both candidates
+//! reach the endpoint. At a register setup check, transparent data starts
+//! at D and only the departure waiting for the enable can earn credit.
+//! At an output delay, both setup candidates use the opening clock's
+//! shared insertion, even when the data controls the departure.
+//! A setup check at the data pin of a latch uses the early
 //! opening for borrowed data, so that opening contributes no additional
 //! credit there. For hold, elapsed time since opening absorbs the same
 //! amount of the opening edge's credit on the D-to-Q path. The enable-to-Q
@@ -3429,9 +3432,19 @@ struct LaunchEvent {
     edge: Transition,
     source: usize,
     source_edge: Transition,
-    /// On a latch data arc, time already elapsed since the opening edge.
-    /// The opening can constrain a hold only by the remaining credit.
-    latch_borrow: Option<f64>,
+    kind: LaunchKind,
+}
+
+/// The two setup candidates on a latch data arc count from the same
+/// opening, but a register check credits only the one that waited for it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LaunchKind {
+    Clock,
+    /// On hold, elapsed time since opening absorbs that much credit.
+    LatchOpening {
+        borrow: f64,
+    },
+    Transparent,
 }
 
 /// Clock network waveforms keep their source edge through inversion and
@@ -5724,7 +5737,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     }
                     if self.clock_uses[v.0][edge.index()].data {
                         let origin = Origin::new(terminal, edge, Some((waveform.name, edge)));
-                        let event = self.launch_event(network, v, edge, None);
+                        let event = self.launch_event(network, v, edge, LaunchKind::Clock);
                         let tag = ArrivalTag::Data {
                             origin: DataOrigin::ClockPort,
                             selectors: self.exceptions.at_start(self.netlist, v.0, &origin),
@@ -5912,7 +5925,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         tag: ArrivalTag,
         pin: VertexId,
         edge: Transition,
-        latch_borrow: Option<f64>,
+        kind: LaunchKind,
     ) -> Option<LaunchEvent> {
         if !self.separate_launches {
             return None;
@@ -5924,7 +5937,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 edge,
                 source,
                 source_edge,
-                latch_borrow,
+                kind,
             },
         )
     }
@@ -5968,7 +5981,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     DataOrigin::Constrained
                 },
                 selected: selected_source == Some(DataSource::Registers),
-                launch: self.launch_event(source_tag, edge.from, from, None),
+                launch: self.launch_event(source_tag, edge.from, from, LaunchKind::Clock),
                 relation: self.relations.class(clock),
             }
         } else {
@@ -6077,8 +6090,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let cycles = ((source.time - opening.time - frame - width) / period).ceil();
         let opens_at = opening.time + frame + cycles * period;
         let (delay, slew) = self.edge_timing(e, &source, to, analysis)?;
-        // The latch is a new timing start. A transparent D-to-Q setup path
-        // starts at the data arrival, which has no outgoing clock path.
+        // Both departures count from this opening. Keep its identity even
+        // for transparent data, since an output reference can share it.
         let counts_from = self.launch_edge(opening.tag);
         let departs = opening.tag.clock().map(|(_, edge)| (enable.name, edge));
         let rebase = frame + cycles * period;
@@ -6102,7 +6115,8 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             wait,
             rebase,
         };
-        let data = step(None, 0.0);
+        let launch = |kind| self.launch_event(opening.tag, latch.enable, latch.opens, kind);
+        let data = step(launch(LaunchKind::Transparent), 0.0);
         let borrow = (source.time - opens_at).max(0.0);
         if analysis == Analysis::Max && borrow > 0.0 {
             return Ok([Some(data), None]);
@@ -6110,7 +6124,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
 
         // On hold, the data cannot leave before the correlated opening.
         // Elapsed borrow already covers part or all of that lower bound.
-        let event = self.launch_event(opening.tag, latch.enable, latch.opens, Some(borrow));
+        let event = launch(LaunchKind::LatchOpening { borrow });
         let gated = step(event, (opens_at - source.time).max(0.0));
         // When data arrives between the early and late openings, a setup
         // check may give back enough clock delay for the data to determine
@@ -7469,10 +7483,13 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let (Some(launch), Some((at, _, _))) = (launch, capture.clock) else {
             return 0.0;
         };
-        // A setup check at the data pin of a latch reads the opening edge
-        // of a latch that launched the path early, as OpenSTA 3.1.0 does, so
-        // the common part is counted once alone there: nothing to give back.
-        if launch.0.latch_borrow.is_some() && capture.window.is_some() {
+        // At a register, transparent setup data starts at D with no clock
+        // path. A latch setup check also reads a launching latch's opening
+        // early, so the common delay has already been counted only once.
+        if launch.0.kind == LaunchKind::Transparent
+            || (matches!(launch.0.kind, LaunchKind::LatchOpening { .. })
+                && capture.window.is_some())
+        {
             return 0.0;
         }
         self.shared_spread(
@@ -7555,7 +7572,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             &capture_chain,
         );
         let root = |path: &[(VertexId, f64)]| path.first().map(|at| at.0);
-        if root(&launch_path) != root(&capture_path) {
+        // One generated waveform has a common source pin even when its
+        // early and late insertion paths start at different master ports.
+        // Distinct launches still need a common physical root.
+        if event.source != capture_launch && root(&launch_path) != root(&capture_path) {
             return 0.0;
         }
         let Some((launch_spread, capture_spread)) =
@@ -7569,7 +7589,10 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             return 0.0;
         };
         let common = launch_spread.min(capture_spread);
-        (common - event.latch_borrow.unwrap_or(0.0)).max(0.0)
+        match event.kind {
+            LaunchKind::LatchOpening { borrow } => (common - borrow).max(0.0),
+            _ => common,
+        }
     }
 
     /// The required time of every arrival under `analysis`: for each

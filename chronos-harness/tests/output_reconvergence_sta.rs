@@ -7,17 +7,14 @@
 //! through that path too, the late launch and the early reference pay the
 //! same pins apart, and the lesser spread at the last pin they share is
 //! given back. An output the clock network drives itself has no such launch
-//! and is given nothing. The designs are
-//! `tests/data/opensta/clock_modes/clock_modes.v`,
-//! `tests/data/opensta/output_reconvergence/clock_outputs.v` and
-//! `fixtures/reg_to_reg/reg_to_reg.v`; each `.sdc` file under
+//! and is given nothing. Each `.sdc` file under
 //! `tests/data/opensta/output_reconvergence/` is analyzed and every endpoint
 //! compared under both analyses, within 1e-4 ps, with what OpenSTA 3.1.0
 //! printed for it, captured next to the file with
 //!
 //! ```text
 //! OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- --raw \
-//!     --top <module> --lib fixtures/chronos_test_stdcells.lib \
+//!     --top <module> --lib <cells.lib> \
 //!     --verilog <design.v> --sdc <case>.sdc [--no-crpr]
 //! ```
 
@@ -29,10 +26,10 @@ use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
 
+use chronos::liberty::{self, Library};
 use chronos::netlist::{link, parse};
 use chronos::sdc;
 use chronos::sta::{self, Adjustment, AnalysisOptions, TimingConstraints, TimingResult};
-use chronos_harness::design;
 use chronos_harness::fixtures;
 use chronos_harness::opensta::{diagnostic_records, parse_path_groups, StaRun};
 use chronos_harness::report::{Analysis, PathReport, TimingReport};
@@ -44,14 +41,17 @@ const TOLERANCE_PS: f64 = 1e-4;
 const CREDIT: &str = "clock reconvergence pessimism";
 
 /// The constraint cases: each with the module it times.
-const CASES: [(&str, &str); 7] = [
+const CASES: [(&str, &str); 10] = [
     ("clock_outputs", "clock_outputs"),
+    ("latch_output", "latch_output"),
     ("mux", "clock_modes"),
     ("mux.bounded", "clock_modes"),
     ("mux.competing", "clock_modes"),
     ("mux.ideal", "clock_modes"),
     ("mux.mixed", "clock_modes"),
     ("reg_to_reg", "reg_to_reg"),
+    ("two_ports", "top"),
+    ("two_ports.competing", "top"),
 ];
 
 /// The one case captured a second time with the oracle's credit switched
@@ -64,12 +64,18 @@ fn data(file: &str) -> PathBuf {
         .join(file)
 }
 
-/// The netlist of the module `top`: the clock modes design of the harness,
-/// the one beside the cases, or the fixture.
+fn cells(top: &str) -> PathBuf {
+    match top {
+        "latch_output" => data("../latches/latches.lib"),
+        _ => fixtures::cells(),
+    }
+}
+
 fn verilog(top: &str) -> R<PathBuf> {
     Ok(match top {
         "clock_modes" => data("../clock_modes/clock_modes.v"),
-        "clock_outputs" => data("clock_outputs.v"),
+        "clock_outputs" | "latch_output" => data(&format!("{top}.v")),
+        "top" => data("../clock_tree/mux_shared.v"),
         _ => fixtures::by_name(top)
             .ok_or_else(|| format!("no design {top}"))?
             .verilog(),
@@ -101,7 +107,7 @@ fn analyze_text(
     text: &str,
     clock_reconvergence: bool,
 ) -> R<(TimingReport, TimingResult)> {
-    let library = design::library()?;
+    let library = Library::from_ast(&liberty::parse(&fs::read_to_string(cells(top))?)?)?;
     let source = fs::read_to_string(verilog(top)?)?;
     let parsed = parse(&source)?;
     let netlist = link(&parsed.modules[0], &library)?;
@@ -162,10 +168,27 @@ fn differences(case: &str, text: &str, clock_reconvergence: bool) -> R<Vec<Strin
             .fold(f64::INFINITY, f64::min);
         candidates.retain(|p| p.slack_ps == worst);
         let agrees = |p: &&PathReport| {
+            // At a latch D pin OpenSTA requires the opening plus actual
+            // borrow. Chronos requires the closing less setup, including
+            // the unused borrow (see latches_sta). Outputs agree directly.
+            let unused = if let Some(borrow) = p.borrows.last() {
+                let Some(ours) = path.borrows.last() else {
+                    return false;
+                };
+                if ours.pin != borrow.pin
+                    || !near(ours.borrowed_ps, borrow.borrowed_ps)
+                    || !near(ours.limit_ps, borrow.limit_ps)
+                {
+                    return false;
+                }
+                borrow.limit_ps - borrow.borrowed_ps
+            } else {
+                0.0
+            };
             p.clock == path.clock
                 && near(path.arrival_ps, p.arrival_ps)
-                && near(path.required_ps, p.required_ps)
-                && near(path.slack_ps, p.slack_ps)
+                && near(path.required_ps, p.required_ps + unused)
+                && near(path.slack_ps, p.slack_ps + unused)
                 && near(credit(path), credit(p))
         };
         if !candidates.iter().any(agrees) {
@@ -209,14 +232,19 @@ fn output_credit_matches_the_live_oracle() -> R<()> {
     let run = |case: &str| -> R<StaRun> {
         let top = top_of(case)?;
         Ok(StaRun::new(top)
-            .liberty(fixtures::cells())
+            .liberty(cells(top))
             .verilog(verilog(top)?)
             .sdc(data(&format!("{case}.sdc"))))
     };
-    let runs = CASES
-        .iter()
-        .map(|(case, _)| (*case, true))
-        .chain([(WITHOUT_CREDIT, false)]);
+    let runs = CASES.iter().map(|(case, _)| (*case, true)).chain(
+        [
+            WITHOUT_CREDIT,
+            "two_ports",
+            "two_ports.competing",
+            "latch_output",
+        ]
+        .map(|case| (case, false)),
+    );
     for (case, credit) in runs {
         let run = if credit {
             run(case)?
@@ -390,6 +418,81 @@ fn the_credit_of_each_reference_counts_before_the_worst_is_chosen() -> R<()> {
         );
     }
     assert_pin_slacks(&result, true);
+    Ok(())
+}
+
+/// The same edge of g comes from a early and b late. Its 13.5 ps spread
+/// at mux/Z belongs to both sides, including when v competes with g.
+#[test]
+fn a_generated_clock_shares_its_insertion_across_two_master_ports() -> R<()> {
+    for (case, enabled, clock, min, max, spread) in [
+        (
+            "two_ports",
+            true,
+            "g",
+            [47.35, -38.4, 85.75],
+            [66.55, 75.1, 8.55],
+            13.5,
+        ),
+        (
+            "two_ports.competing",
+            true,
+            "v",
+            [47.35, -30.0, 77.35],
+            [66.55, 70.0, 3.45],
+            0.0,
+        ),
+        (
+            "two_ports.competing",
+            false,
+            "g",
+            [47.35, -24.9, 72.25],
+            [66.55, 61.6, -4.95],
+            0.0,
+        ),
+    ] {
+        let (report, result) = analyze(case, enabled)?;
+        for (analysis, times, signed) in
+            [(Analysis::Min, min, -spread), (Analysis::Max, max, spread)]
+        {
+            let path = reported(&report, "q", analysis)?;
+            assert_path(path, clock, times);
+            assert!(near(credit(path), signed), "{case} {analysis}");
+        }
+        assert_pin_slacks(&result, true);
+    }
+    Ok(())
+}
+
+/// The enable opens at 46 ps early and 66 ps late. Data at 55 ps still
+/// waits for the late opening. Data at 75 ps controls the departure.
+#[test]
+fn both_latch_departures_use_the_opening_at_an_output() -> R<()> {
+    for (enabled, required, y_slack, z_slack, spread) in [
+        (true, 71.0, 4.0, -5.0, 20.0),
+        (false, 51.0, -16.0, -25.0, 0.0),
+    ] {
+        let (report, result) = analyze("latch_output", enabled)?;
+        for (port, start, arrival, slack) in
+            [("y", "latch1", 67.0, y_slack), ("z", "late", 76.0, z_slack)]
+        {
+            let path = reported(&report, port, Analysis::Max)?;
+            assert_eq!(path.startpoint, start);
+            assert_path(path, "ga", [arrival, required, slack]);
+            assert!(near(credit(path), spread), "{port}");
+            let pin = result
+                .slacks
+                .iter()
+                .find(|p| p.pin == port && p.analysis == sta::Analysis::Max)
+                .ok_or("missing setup pin slack")?;
+            assert!(
+                near(pin.arrival, arrival) && near(pin.required, required),
+                "{pin:?}"
+            );
+        }
+        // On hold the data and enable can tie in slack at different times.
+        assert_pin_slacks(&result, false);
+    }
     Ok(())
 }
 
