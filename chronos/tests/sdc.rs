@@ -530,9 +530,11 @@ create_clock -period 0.5 [get_ports {out1}] -name quoted
         .collect();
     assert_eq!(
         clocks,
+        // `fast` takes both ports from `in1`, which has no port left and
+        // goes, and `quoted` takes `out1` from `fast`; a virtual clock has
+        // no port to lose.
         [
-            ("in1".to_owned(), 10.0, [0.0, 5.0], vec![a], false),
-            ("fast".to_owned(), 2.5, [1.0, 2.0], vec![a, b], false),
+            ("fast".to_owned(), 2.5, [1.0, 2.0], vec![a], false),
             ("virt".to_owned(), 40.0, [0.0, 20.0], vec![], false),
             ("quoted".to_owned(), 0.5, [0.0, 0.25], vec![b], false),
         ]
@@ -860,12 +862,6 @@ fn constraints_can_be_built_in_rust_without_a_file() -> R<()> {
     // What the text reader reports with a span is the error itself here.
     for (found, kind) in [
         (
-            sdc.create_clock(Clock::new("vclk", 1.0)),
-            SdcErrorKind::DuplicateClock {
-                name: "vclk".to_owned(),
-            },
-        ),
-        (
             sdc.create_clock(Clock::new("zero", 0.0)),
             SdcErrorKind::InvalidPeriod {
                 text: "0".to_owned(),
@@ -1058,11 +1054,9 @@ fn clock_errors_carry_the_span_of_what_is_wrong() -> R<()> {
     );
     for (command, kind, needle) in [
         (
-            "create_clock -name vclk -period 10 [get_ports in1]",
-            SdcErrorKind::DuplicateClock {
-                name: "vclk".to_owned(),
-            },
-            "vclk",
+            "create_clock -period 10 -add [get_ports in1]",
+            unexpected("-name with -add", "'-add'"),
+            "-add",
         ),
         (
             "create_clock -name c -period 0 [get_ports in1]",
@@ -1139,16 +1133,11 @@ fn clock_errors_carry_the_span_of_what_is_wrong() -> R<()> {
     }
 
     // Without `-name` a clock takes its port's name, so a second clock on
-    // the port is a duplicate of the first; the command is where it shows.
+    // the port redefines the first: one clock of the later period remains.
     let src = "create_clock -period 10 [get_ports in1]\ncreate_clock -period 5 [get_ports in1]\n";
-    let error = refused(src, &netlist, &library)?;
-    assert_eq!(
-        error.kind,
-        SdcErrorKind::DuplicateClock {
-            name: "in1".to_owned()
-        }
-    );
-    assert_eq!(error.span, span_of(src, "create_clock", 1)?);
+    let sdc = parse_sdc(src, &netlist, &library)?;
+    assert_eq!(sdc.clocks.len(), 1);
+    assert_eq!(sdc.clock("in1").map(|clock| clock.period), Some(5.0));
     Ok(())
 }
 
@@ -1516,11 +1505,6 @@ fn unknown_commands_and_flags_are_errors_at_their_names() -> R<()> {
             "set_output_delay -pin_load 5 [get_ports out1]",
             flag("set_output_delay", "-pin_load"),
             "-pin_load",
-        ),
-        (
-            "create_clock -name c -period 1 -add [get_ports in1]",
-            flag("create_clock", "-add"),
-            "-add",
         ),
         (
             "set_propagated_clock -quiet [get_clocks vclk]",

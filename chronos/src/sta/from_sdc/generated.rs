@@ -47,10 +47,14 @@ pub(super) fn convert(
         })
     };
 
-    let mut starts: BTreeMap<Terminal, &str> = BTreeMap::new();
+    // Every clock a terminal starts, several where `-add` keeps them.
+    let mut starts: BTreeMap<Terminal, Vec<&str>> = BTreeMap::new();
     for clock in sdc.clocks.iter().filter(|clock| clock.generated.is_none()) {
         for &port in &clock.sources {
-            starts.insert(Terminal::Port(port), &clock.name);
+            starts
+                .entry(Terminal::Port(port))
+                .or_default()
+                .push(&clock.name);
         }
     }
     let mut targets = Vec::new();
@@ -60,12 +64,7 @@ pub(super) fn convert(
         };
         vertex(&clock.name, "target", derived.target)?;
         let source = vertex(&clock.name, "-source", derived.source)?;
-        if starts.insert(derived.target, &clock.name).is_some() {
-            return Err(SdcConversionError::SharedGeneratedSource {
-                clock: clock.name.clone(),
-                pin: netlist.report_name(derived.target),
-            });
-        }
+        starts.entry(derived.target).or_default().push(&clock.name);
         targets.push((clock, derived, source));
     }
 
@@ -164,7 +163,7 @@ fn leads(graph: &TimingGraph<'_>, source: VertexId, target: VertexId) -> bool {
 /// leads back to from there, through nets and combinational arcs.
 fn master(
     graph: &TimingGraph<'_>,
-    starts: &BTreeMap<Terminal, &str>,
+    starts: &BTreeMap<Terminal, Vec<&str>>,
     source: VertexId,
     clock: &str,
     derived: &GeneratedClock,
@@ -176,11 +175,16 @@ fn master(
         if !visited.insert(v) {
             continue;
         }
-        // Another clock takes over where it starts.
+        // The clocks that start here take over; none passes them. The
+        // clock resolved is one of them where its pin is its own `-source`,
+        // as `-add` on a pin allows: the clocks added beside it are modes
+        // of the pin, not masters, and the walk goes on to what drives it.
         let at = &graph.vertices[v.0];
-        if let Some(&name) = starts.get(&at.terminal) {
-            reached.insert(name);
-            continue;
+        if let Some(names) = starts.get(&at.terminal) {
+            if !names.contains(&clock) {
+                reached.extend(names.iter().copied());
+                continue;
+            }
         }
         for edge in &at.fanin {
             let edge = &graph.edges[edge.0];
@@ -361,6 +365,7 @@ fn derive(
             source: netlist.report_name(derived.source),
             stated_latency: clock.latency.source,
             master_edges: selected.map(|(edges, _)| edges),
+            combinational: derived.combinational,
         }),
     };
     Ok((converted, fall_offset))

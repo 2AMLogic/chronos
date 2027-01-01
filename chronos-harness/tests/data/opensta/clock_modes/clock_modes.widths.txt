@@ -1,0 +1,8 @@
+CHRONOS_DESIGN	clock_modes
+                                      Required    Actual
+Pin                                      Width     Width     Slack
+------------------------------------------------------------------
+ffp/CK (high)                          40.0000   30.0000  -10.0000 (VIOLATED)
+ffq/CK (high)                          40.0000   30.0000  -10.0000 (VIOLATED)
+ffp/CK (high)                          55.0000   50.0000   -5.0000 (VIOLATED)
+ffq/CK (high)                          55.0000   50.0000   -5.0000 (VIOLATED)

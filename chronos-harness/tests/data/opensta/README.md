@@ -666,6 +666,18 @@ Chronos reports the same pair for both spellings.
 when the selected rise is at 45 ps and the generated period is 100 ps.
 `duty_cycle_inverted` checks the inverted waveform and its divided child
 when the master rises at 110 ps. These captures omit trailing blank lines.
+`combinational` and `combinational_ideal` are `propagated` and `ideal` with
+both generated clocks under `-combinational`: the divider is left out of
+`div2`'s latency, whose hold check at `ffg1/D` goes from −15.418 ps to
+53.832 ps, while `nclk`, whose insertion is combinational already, keeps
+its shared path and its credit.
+
+`clock_modes/` is a design of the harness's own for `tests/clock_modes_sta.rs`:
+two clocks on one input and two generated clocks with `-add` on the output of
+a mux, a half of one of them downstream, with their exclusive groups, I/O
+delays and pulse widths. Its [`README.md`](clock_modes/README.md) derives the
+numbers, states where the oracle and `chronos::sta` differ and gives the
+commands.
 A separate large-index regression checks the exact 100 ps period and
 native path times. At those timestamps the oracle's printed absolute
 times exceed the suite's comparison tolerance.

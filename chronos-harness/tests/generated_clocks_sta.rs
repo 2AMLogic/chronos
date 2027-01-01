@@ -35,7 +35,9 @@ type R<T> = Result<T, Box<dyn Error>>;
 
 const TOLERANCE_PS: f64 = 1e-4;
 
-const CASES: [&str; 17] = [
+const CASES: [&str; 19] = [
+    "combinational",
+    "combinational_ideal",
     "duty_cycle",
     "duty_cycle_inverted",
     "early_late",
@@ -245,10 +247,15 @@ fn a_generated_clock_takes_its_period_and_edges_from_the_master() -> R<()> {
 fn what_is_not_read_of_a_generated_clock_is_a_diagnostic() -> R<()> {
     let source = "-source [get_ports clk]";
     for (command, expected) in [
-        (format!("{source} -add"), "unknown flag -add"),
+        (format!("{source} -add"), "-name with -add"),
+        (format!("{source} -add -name g"), "-master_clock with -add"),
         (
-            format!("{source} -combinational"),
-            "unknown flag -combinational",
+            format!("{source} -combinational -divide_by 2"),
+            "-divide_by 1 with -combinational",
+        ),
+        (
+            format!("{source} -combinational -multiply_by 2 -duty_cycle 25 -invert"),
+            "-divide_by 1 with -combinational",
         ),
         (
             source.to_owned(),
@@ -265,7 +272,10 @@ fn what_is_not_read_of_a_generated_clock_is_a_diagnostic() -> R<()> {
             format!("{source} -divide_by 2 -master_clock no"),
             "no clock \"no\"",
         ),
-        (format!("{source} -name clk -divide_by 2"), "defined twice"),
+        (
+            format!("{source} -name clk -divide_by 2"),
+            "no master clock",
+        ),
     ] {
         let error = divider(&format!(
             "create_generated_clock {command} [get_pins ffdiv/Q]"
@@ -438,15 +448,12 @@ fn a_missing_or_ambiguous_master_and_a_loop_are_errors() -> R<()> {
              [get_pins ffg2/Q]",
             "form a loop",
         ),
+        // Alone on its pin, the clock is its own -source: the divider
+        // before the pin is not a combinational path to a master.
         (
             "create_generated_clock -name g -source [get_pins ffdiv/Q] -divide_by 2 \
              [get_pins ffdiv/Q]",
-            "form a loop",
-        ),
-        (
-            "create_generated_clock -name g -source [get_ports clk] -divide_by 2 \
-             [get_ports clk]",
-            "already in use",
+            "no master clock",
         ),
     ] {
         let error = divider(commands)?.expect_err(commands);
@@ -900,6 +907,7 @@ fn rust_generated_terminals_outside_the_netlist_are_typed_errors() -> R<()> {
                 master: None,
                 ratio: sdc::ClockRatio::Divide(2),
                 invert: false,
+                combinational: false,
             });
             constraints.create_clock(clock)?;
             assert_eq!(

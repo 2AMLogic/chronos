@@ -179,6 +179,7 @@ impl Analyzer<'_, '_> {
         let Some(source) = &self.launches[launch].clock.generated else {
             return Ok(path);
         };
+        let target = self.launches[launch].port;
         let through = self.pin_or_port(&source.source).ok_or_else(|| {
             StaError::UnknownGeneratedMasterSource {
                 clock: self.launches[launch].name.to_owned(),
@@ -191,6 +192,17 @@ impl Analyzer<'_, '_> {
         }) {
             return Ok(path);
         }
+        // A clock whose pin is its own `-source`, as `-add` on a pin has it,
+        // takes the master's path from the master's port to the pin: the
+        // sweep stops the master at the pin, so nothing seeds there.
+        let through = if through == target {
+            self.launches
+                .iter()
+                .find(|at| at.name == source.master)
+                .map_or(through, |master| master.port)
+        } else {
+            through
+        };
         let mut reached = Vec::new();
         for analysis in ANALYSES {
             reached.push(self.reach(launch, source, through, analysis)?);
@@ -362,8 +374,11 @@ impl Analyzer<'_, '_> {
                 let mut slot = Slot::new();
                 for &e in &self.graph.vertices[v.0].fanin {
                     let edge = &self.graph.edges[e.0];
+                    // `-combinational` leaves the clock-to-output arc of a
+                    // register on the path out of the clock's latency.
                     if edge.is_three_state_control()
                         || (self.graph.latch_arc(edge).is_some() && !clock_to_output(edge))
+                        || (generated.combinational && clock_to_output(edge))
                     {
                         continue;
                     }

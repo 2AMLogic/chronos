@@ -40,8 +40,6 @@ pub enum SdcConversionError {
     DuplicateClock { clock: String },
     /// A clock source must be an input port bit.
     InvalidClockSource { clock: String, port: String },
-    /// A source port can launch only one clock.
-    SharedClockSource { clock: String, port: String },
     /// A clock uncertainty on a port that sources no clock.
     PortWithoutClock { port: String },
     /// No clock reaches the `-source` of a generated clock, or the clock of
@@ -54,8 +52,6 @@ pub enum SdcConversionError {
     GeneratedClockLoop { clocks: Vec<String> },
     /// The generated waveform could not be derived from the resolved master.
     InvalidGeneratedWaveform { clock: String, reason: &'static str },
-    /// The port or pin of a generated clock sources another clock already.
-    SharedGeneratedSource { clock: String, pin: String },
     /// A generated clock names a terminal absent from the linked netlist.
     InvalidGeneratedTerminal {
         clock: String,
@@ -95,10 +91,6 @@ impl fmt::Display for SdcConversionError {
                 f,
                 "clock {clock:?} needs an input port as its source, got {port:?}"
             ),
-            Self::SharedClockSource { clock, port } => write!(
-                f,
-                "the source {port:?} of clock {clock:?} is already in use"
-            ),
             Self::MissingMaster { clock } => write!(
                 f,
                 "no master clock reaches the -source of generated clock {clock:?}"
@@ -113,10 +105,6 @@ impl fmt::Display for SdcConversionError {
             Self::InvalidGeneratedWaveform { clock, reason } => {
                 write!(f, "generated clock {clock:?}: {reason}")
             }
-            Self::SharedGeneratedSource { clock, pin } => write!(
-                f,
-                "the pin {pin:?} of generated clock {clock:?} is already in use"
-            ),
             Self::InvalidGeneratedTerminal {
                 clock,
                 role,
@@ -266,12 +254,7 @@ fn convert_clock(
                 port: bit.map_or_else(|| format!("net bit #{}", id.0), |b| b.name.clone()),
             });
         };
-        if !sources.insert(id) {
-            return Err(SdcConversionError::SharedClockSource {
-                clock: clock.name.clone(),
-                port: bit.name.clone(),
-            });
-        }
+        sources.insert(id);
         ports.push(bit.name.clone());
         if let Some(port) = sdc
             .port(id)
