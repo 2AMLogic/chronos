@@ -1,0 +1,7 @@
+create_clock -name a -period 200 [get_ports clk]
+set_clock_gating_check -setup 30 [get_clocks a]
+create_clock -name b -period 60 [get_ports clk]
+create_clock -name a -period 100 [get_ports clk]
+set_input_transition 1 [get_ports {clk en_and en_or d}]
+set_input_delay 20 -clock a [get_ports {en_and en_or d}]
+set_output_delay 0 -clock a [get_ports {q_and q_or q_tied data}]

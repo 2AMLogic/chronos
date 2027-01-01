@@ -1243,9 +1243,9 @@ impl<'n> Constraints<'n> {
     ///
     /// A clock of the same name is redefined in place: it takes the period,
     /// the waveform and the targets of the new definition and keeps what
-    /// other commands stated on it. Otherwise the clock is added, and its
-    /// ports or pin leave every other clock: a clock left with no target
-    /// is removed with the constraints that name it, as OpenSTA 3.1.0 does.
+    /// other commands stated on it. Its ports or pin leave every other clock.
+    /// A clock that loses its last target is removed with the constraints
+    /// that name it, including gating margins.
     /// [`add_clock`](Self::add_clock) keeps the other clocks where they are.
     ///
     /// # Errors
@@ -1342,9 +1342,7 @@ impl<'n> Constraints<'n> {
         }
     }
 
-    /// Removes what names the clock `name`, which no longer exists: the I/O
-    /// delays, the clock groups, the interclock uncertainties, the exceptions
-    /// and the pulse widths that name it.
+    /// Removes references to a clock that has lost its last target.
     fn forget_clock(&mut self, name: &str) {
         for port in self.ports.iter_mut().flatten() {
             let names = |delay: &IoDelay<Option<String>>| delay.clock.as_deref() == Some(name);
@@ -1380,6 +1378,9 @@ impl<'n> Constraints<'n> {
                     true
                 })
         });
+        self.clock_gating
+            .scopes
+            .retain(|(scope, _)| !matches!(scope, ClockGatingScope::Clock(clock) if clock == name));
         self.min_pulse_widths.forget_clock(name);
     }
 
