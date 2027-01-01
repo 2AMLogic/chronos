@@ -44,9 +44,9 @@ OpenSTA is installed.
 
 The harness compares the clock names, periods and waveforms and checks
 the full set of 11 endpoints under both min and max analysis, with and
-without the exclusive groups. At nine endpoints, arrival, required time
-and slack agree within 0.0001 ps. At the two remaining outputs, arrival
-agrees and the test checks the known difference in required time and slack.
+without the exclusive groups. At every endpoint the arrival, the required
+time, the slack and the clock reconvergence pessimism given back agree
+within 0.0001 ps with the worst path of the capture.
 
 OpenSTA reports the worst path in each clock group. Chronos keeps one
 worst path per endpoint and analysis. For hold at `ffb/D` and `ffc/D`,
@@ -58,16 +58,24 @@ are 52.65 and 27.65 ps under `mode_a`, and 66.65 and 41.65 ps under `mode_b`.
 ### Output reconvergence at `bout` and `cout`
 
 The generated clock reaches the mux output at 71.2 ps early and 79.35 ps
-late under `ga`. OpenSTA credits the 8.15 ps spread where the launch and
-output reference share that insertion path. The credit moves the hold
-requirement earlier and the setup requirement later. Chronos gives no
-reconvergence credit to output checks, so both slacks are 8.15 ps lower.
-For example, the hold path to `bout` arrives at 118.924 ps in both tools.
-OpenSTA requires 65.2 ps and Chronos requires 73.35 ps.
+late under `ga`. Both tools give the 8.15 ps spread back where the launch
+and the output reference share that insertion path: the credit moves the
+hold requirement earlier and the setup requirement later, in a `clock
+reconvergence pessimism` term before the output delay. For example, the
+hold path to `bout` arrives at 118.924 ps and is required at 65.2 ps, not
+at the 73.35 ps of the late reference alone.
 
-This difference also occurs on main at `293a765` with a single mode. The
-[reproduction in #337](https://github.com/2AMLogic/chronos/issues/337)
-uses one primary clock on `clk` and one generated clock on `ckmux/Z`.
+| Capture | Analysis | `bout` slack (ps) | `cout` slack (ps) | Worst path |
+|---|---|---:|---:|---|
+| `clock_modes.txt` | min | 53.724 | 52.224 | `ga` to `ga` |
+| `clock_modes.txt` | max | −51.12 | −49.62 | `gb` to `ga` |
+| `clock_modes.groups.txt` | min | 53.724 | 52.224 | `ga` to `ga` |
+| `clock_modes.groups.txt` | max | 42.88 | 44.38 | `ga` to `ga` |
+
+Each reference of an output is given its own credit before the worst is
+kept, so each capture is compared with its own worst paths. The cases of
+[`../output_reconvergence/`](../output_reconvergence/README.md) reduce
+this to a single mode and vary the reference.
 
 ## The same pin as source and target
 

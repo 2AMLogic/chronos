@@ -5,8 +5,8 @@
 //! carries `mode_a` and `mode_b`, the output of a mux on its network carries
 //! `ga` and `gb`, and a divider halves `ga` into `gd`. Each `.sdc` file beside
 //! it is analyzed. The tests check both analyses of every endpoint within
-//! 1e-4 ps, accounting for a known output reconvergence difference at bout
-//! and cout. The OpenSTA 3.1.0 captures were made with
+//! 1e-4 ps, and the clock reconvergence pessimism each path is given back.
+//! The OpenSTA 3.1.0 captures were made with
 //!
 //! ```text
 //! OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- --raw \
@@ -82,28 +82,24 @@ fn paths(report: &TimingReport) -> BTreeMap<String, [f64; 3]> {
         .collect()
 }
 
+/// The signed clock reconvergence pessimism a path states, zero where it
+/// states none.
+fn credit(path: &PathReport) -> f64 {
+    path.adjustments
+        .iter()
+        .filter(|term| term.label == "clock reconvergence pessimism")
+        .map(|term| term.delay_ps)
+        .sum()
+}
+
 /// Compare with a whole path of the winning clock, including both times
-/// even when another clock has the same slack.
+/// and the credit even when another clock has the same slack.
 fn matches_path(ours: &PathReport, oracle: &PathReport) -> bool {
-    // Chronos omits the output check's reconvergence adjustment (#337).
-    // Check the signed credit as well as the difference it explains.
-    let credit = match (ours.endpoint.as_str(), ours.analysis) {
-        ("bout" | "cout", Analysis::Min) => -8.15,
-        ("bout" | "cout", Analysis::Max) => 8.15,
-        _ => 0.0,
-    };
-    if credit != 0.0
-        && !oracle.adjustments.iter().any(|term| {
-            term.label == "clock reconvergence pessimism"
-                && (term.delay_ps - credit).abs() <= TOLERANCE_PS
-        })
-    {
-        return false;
-    }
     ours.clock == oracle.clock
         && (ours.arrival_ps - oracle.arrival_ps).abs() <= TOLERANCE_PS
-        && (ours.required_ps + credit - oracle.required_ps).abs() <= TOLERANCE_PS
-        && (ours.slack_ps + credit.abs() - oracle.slack_ps).abs() <= TOLERANCE_PS
+        && (ours.required_ps - oracle.required_ps).abs() <= TOLERANCE_PS
+        && (ours.slack_ps - oracle.slack_ps).abs() <= TOLERANCE_PS
+        && (credit(ours) - credit(oracle)).abs() <= TOLERANCE_PS
 }
 
 fn differences(case: &str, text: &str) -> R<Vec<String>> {
@@ -194,6 +190,57 @@ fn clock_modes_match_the_live_oracle() -> R<()> {
         parse_clock_limits(&widths),
         parse_clock_limits(&fs::read_to_string(data("clock_modes.widths.txt"))?)
     );
+    Ok(())
+}
+
+/// `ga` reaches the mux output at 71.2 ps early and 79.35 ps late,
+/// launches `ffb` and `ffc` and is a reference of the outputs they drive:
+/// the 8.15 ps are given back once at `bout` and `cout`, off the hold
+/// requirement and onto the setup requirement, as each capture states for
+/// its own worst path. Without the groups the worst setup path is launched
+/// by `gb` and captured by `ga`, which share that insertion path too.
+#[test]
+fn the_outputs_of_both_modes_give_back_the_shared_insertion() -> R<()> {
+    for (case, analysis, slacks) in [
+        ("clock_modes", Analysis::Min, [53.724, 52.224]),
+        ("clock_modes", Analysis::Max, [-51.12, -49.62]),
+        ("clock_modes.groups", Analysis::Min, [53.724, 52.224]),
+        ("clock_modes.groups", Analysis::Max, [42.88, 44.38]),
+    ] {
+        let native = analyze(case)?;
+        let (_, oracle) = parse_path_groups(&fs::read_to_string(data(&format!("{case}.txt")))?)?;
+        let signed = match analysis {
+            Analysis::Min => -8.15,
+            Analysis::Max => 8.15,
+        };
+        for (endpoint, slack) in ["bout", "cout"].into_iter().zip(slacks) {
+            let ours = path(&native, endpoint, analysis)?;
+            assert_eq!(ours.clock, "ga", "{case} {endpoint} {analysis}");
+            assert!(
+                (ours.slack_ps - slack).abs() <= TOLERANCE_PS,
+                "{case} {endpoint} {analysis}: {}",
+                ours.slack_ps
+            );
+            assert!(
+                (credit(ours) - signed).abs() <= TOLERANCE_PS,
+                "{case} {endpoint} {analysis}: {:?}",
+                ours.adjustments
+            );
+            // The credit is stated before the output delay.
+            let labels: Vec<_> = ours.adjustments.iter().map(|t| t.label.as_str()).collect();
+            assert_eq!(
+                labels,
+                ["clock reconvergence pessimism", "output external delay"],
+                "{case} {endpoint} {analysis}"
+            );
+            let worst = oracle
+                .iter()
+                .filter(|p| p.endpoint == endpoint && p.analysis == analysis)
+                .min_by(|a, b| a.slack_ps.total_cmp(&b.slack_ps))
+                .ok_or("no oracle path")?;
+            assert!(matches_path(ours, worst), "{case} {endpoint} {analysis}");
+        }
+    }
     Ok(())
 }
 

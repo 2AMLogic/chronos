@@ -1,0 +1,656 @@
+//! The clock reconvergence pessimism an output delay gives back, through
+//! `chronos::sdc` and `chronos::sta`, against the oracle.
+//!
+//! An output delay that counts from a propagated generated clock has a clock
+//! path of its own: the master's insertion path to the pin the generated
+//! clock starts at. Where the register that launches the output is clocked
+//! through that path too, the late launch and the early reference pay the
+//! same pins apart, and the lesser spread at the last pin they share is
+//! given back. The designs are `tests/data/opensta/clock_modes/clock_modes.v`
+//! and `fixtures/reg_to_reg/reg_to_reg.v`; each `.sdc` file under
+//! `tests/data/opensta/output_reconvergence/` is analyzed and every endpoint
+//! compared under both analyses, within 1e-4 ps, with what OpenSTA 3.1.0
+//! printed for it, captured next to the file with
+//!
+//! ```text
+//! OPENSTA_BIN=/path/to/sta cargo run -p chronos-harness --example sta_report -- --raw \
+//!     --top <module> --lib fixtures/chronos_test_stdcells.lib \
+//!     --verilog <design.v> --sdc <case>.sdc [--no-crpr]
+//! ```
+
+mod common;
+
+use common::live_oracle;
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fs;
+use std::path::PathBuf;
+
+use chronos::netlist::{link, parse};
+use chronos::sdc;
+use chronos::sta::{self, Adjustment, AnalysisOptions, TimingConstraints, TimingResult};
+use chronos_harness::design;
+use chronos_harness::fixtures;
+use chronos_harness::opensta::{diagnostic_records, parse_path_groups, StaRun};
+use chronos_harness::report::{Analysis, PathReport, TimingReport};
+
+type R<T> = Result<T, Box<dyn Error>>;
+
+const TOLERANCE_PS: f64 = 1e-4;
+
+const CREDIT: &str = "clock reconvergence pessimism";
+
+/// The constraint cases: each with the module it times.
+const CASES: [(&str, &str); 6] = [
+    ("mux", "clock_modes"),
+    ("mux.bounded", "clock_modes"),
+    ("mux.competing", "clock_modes"),
+    ("mux.ideal", "clock_modes"),
+    ("mux.mixed", "clock_modes"),
+    ("reg_to_reg", "reg_to_reg"),
+];
+
+/// The one case captured a second time with the oracle's credit switched
+/// off, as `<case>.no_crpr.txt`.
+const WITHOUT_CREDIT: &str = "mux.competing";
+
+fn data(file: &str) -> PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/data/opensta/output_reconvergence")
+        .join(file)
+}
+
+/// The netlist of the module `top`: the clock modes design of the harness,
+/// or the fixture.
+fn verilog(top: &str) -> R<PathBuf> {
+    Ok(match fixtures::by_name(top) {
+        Some(fixture) => fixture.verilog(),
+        None => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data/opensta/clock_modes")
+            .join(format!("{top}.v")),
+    })
+}
+
+fn top_of(case: &str) -> R<&'static str> {
+    CASES
+        .iter()
+        .find(|(name, _)| *name == case)
+        .map(|(_, top)| *top)
+        .ok_or_else(|| format!("no case {case}").into())
+}
+
+fn options(clock_reconvergence: bool) -> AnalysisOptions {
+    AnalysisOptions {
+        clock_reconvergence,
+        ..AnalysisOptions::default()
+    }
+}
+
+fn analyze(case: &str, clock_reconvergence: bool) -> R<(TimingReport, TimingResult)> {
+    let text = fs::read_to_string(data(&format!("{case}.sdc")))?;
+    analyze_text(top_of(case)?, &text, clock_reconvergence)
+}
+
+fn analyze_text(
+    top: &str,
+    text: &str,
+    clock_reconvergence: bool,
+) -> R<(TimingReport, TimingResult)> {
+    let library = design::library()?;
+    let source = fs::read_to_string(verilog(top)?)?;
+    let parsed = parse(&source)?;
+    let netlist = link(&parsed.modules[0], &library)?;
+    let constraints = TimingConstraints::try_from(&sdc::parse(text, &netlist, &library)?)?;
+    let result =
+        sta::analyze_with_options(&netlist, &constraints, None, &options(clock_reconvergence))?;
+    let report = TimingReport::from_sta(&netlist.module, &constraints, &result);
+    Ok((report, result))
+}
+
+/// The signed credit a reported path states, zero where it states none.
+fn credit(path: &PathReport) -> f64 {
+    path.adjustments
+        .iter()
+        .filter(|term| term.label == CREDIT)
+        .map(|term| term.delay_ps)
+        .sum()
+}
+
+fn near(found: f64, expected: f64) -> bool {
+    (found - expected).abs() <= TOLERANCE_PS
+}
+
+/// What differs between the analysis of `case` and the oracle's report
+/// `text`. The oracle reports the worst path of each clock group, and the
+/// analysis one path for each endpoint and analysis: it is compared with
+/// the worst of the oracle's paths there, by clock, arrival, required time,
+/// slack and the credit given back.
+fn differences(case: &str, text: &str, clock_reconvergence: bool) -> R<Vec<String>> {
+    let (_, oracle) = parse_path_groups(text)?;
+    let (native, _) = analyze(case, clock_reconvergence)?;
+    let mut groups: BTreeMap<_, Vec<&PathReport>> = BTreeMap::new();
+    for path in &oracle {
+        groups
+            .entry((path.endpoint.as_str(), path.analysis))
+            .or_default()
+            .push(path);
+    }
+    let times = |p: &PathReport| {
+        (
+            p.clock.clone(),
+            p.arrival_ps,
+            p.required_ps,
+            p.slack_ps,
+            credit(p),
+        )
+    };
+    let mut found = Vec::new();
+    for path in &native.paths {
+        let key = (path.endpoint.as_str(), path.analysis);
+        let Some(mut candidates) = groups.remove(&key) else {
+            found.push(format!("unexpected {key:?}"));
+            continue;
+        };
+        let worst = candidates
+            .iter()
+            .map(|p| p.slack_ps)
+            .fold(f64::INFINITY, f64::min);
+        candidates.retain(|p| p.slack_ps == worst);
+        let agrees = |p: &&PathReport| {
+            p.clock == path.clock
+                && near(path.arrival_ps, p.arrival_ps)
+                && near(path.required_ps, p.required_ps)
+                && near(path.slack_ps, p.slack_ps)
+                && near(credit(path), credit(p))
+        };
+        if !candidates.iter().any(agrees) {
+            let expected: Vec<_> = candidates.into_iter().map(times).collect();
+            found.push(format!("{key:?}: {:?} against {expected:?}", times(path)));
+        }
+    }
+    found.extend(groups.keys().map(|key| format!("missing {key:?}")));
+    Ok(found)
+}
+
+#[test]
+fn output_credit_matches_the_captured_oracle_reports() -> R<()> {
+    let mut all = Vec::new();
+    let mut compare = |case: &str, file: String, credit: bool| -> R<()> {
+        let oracle = fs::read_to_string(data(&file))?;
+        all.extend(
+            differences(case, &oracle, credit)?
+                .into_iter()
+                .map(|difference| format!("{file}: {difference}")),
+        );
+        Ok(())
+    };
+    for (case, _) in CASES {
+        compare(case, format!("{case}.txt"), true)?;
+    }
+    compare(
+        WITHOUT_CREDIT,
+        format!("{WITHOUT_CREDIT}.no_crpr.txt"),
+        false,
+    )?;
+    assert!(all.is_empty(), "{}", all.join("\n"));
+    Ok(())
+}
+
+#[test]
+fn output_credit_matches_the_live_oracle() -> R<()> {
+    let Some(sta) = live_oracle()? else {
+        return Ok(());
+    };
+    let run = |case: &str| -> R<StaRun> {
+        let top = top_of(case)?;
+        Ok(StaRun::new(top)
+            .liberty(fixtures::cells())
+            .verilog(verilog(top)?)
+            .sdc(data(&format!("{case}.sdc"))))
+    };
+    let runs = CASES
+        .iter()
+        .map(|(case, _)| (*case, true))
+        .chain([(WITHOUT_CREDIT, false)]);
+    for (case, credit) in runs {
+        let run = if credit {
+            run(case)?
+        } else {
+            run(case)?.without_crpr()
+        };
+        let text = sta.report_raw(&run)?;
+        for (kind, _, line) in diagnostic_records(&text) {
+            assert_ne!(kind, "error", "{case}: {line}");
+        }
+        let found = differences(case, &text, credit)?;
+        assert!(found.is_empty(), "{case}, credit {credit}: {found:#?}");
+    }
+    Ok(())
+}
+
+fn reported<'a>(report: &'a TimingReport, endpoint: &str, analysis: Analysis) -> R<&'a PathReport> {
+    report
+        .paths
+        .iter()
+        .find(|p| p.endpoint == endpoint && p.analysis == analysis)
+        .ok_or_else(|| format!("missing {analysis} path to {endpoint}").into())
+}
+
+fn timed<'a>(result: &'a TimingResult, endpoint: &str, analysis: Analysis) -> R<&'a sta::Path> {
+    let analysis = match analysis {
+        Analysis::Min => sta::Analysis::Min,
+        Analysis::Max => sta::Analysis::Max,
+    };
+    result
+        .paths
+        .iter()
+        .find(|p| p.endpoint == endpoint && p.analysis == analysis)
+        .ok_or_else(|| format!("missing {analysis} path to {endpoint}").into())
+}
+
+/// The clock, arrival, required time and slack of a reported path.
+#[track_caller]
+fn assert_path(path: &PathReport, clock: &str, [arrival, required, slack]: [f64; 3]) {
+    assert_eq!(path.clock, clock, "{} {}", path.endpoint, path.analysis);
+    for (found, expected) in [
+        (path.arrival_ps, arrival),
+        (path.required_ps, required),
+        (path.slack_ps, slack),
+    ] {
+        assert!(
+            near(found, expected),
+            "{} {}: {found} != {expected}",
+            path.endpoint,
+            path.analysis
+        );
+    }
+}
+
+/// The terms between the capture time and the required time, in order,
+/// against `expected` within the tolerance.
+#[track_caller]
+fn assert_terms(path: &sta::Path, expected: &[Adjustment]) {
+    let agree = path.adjustments.len() == expected.len()
+        && path.adjustments.iter().zip(expected).all(|(found, term)| {
+            std::mem::discriminant(found) == std::mem::discriminant(term)
+                && near(found.signed(), term.signed())
+        });
+    assert!(
+        agree,
+        "{} {}: {:?} != {expected:?}",
+        path.endpoint, path.analysis, path.adjustments
+    );
+}
+
+/// The slack of every output pin is the slack of the path reported to it,
+/// so the backward pass reads the same credit as the path search.
+#[track_caller]
+fn assert_pin_slacks(result: &TimingResult, frame: bool) {
+    let outputs = result
+        .paths
+        .iter()
+        .filter(|path| path.check == Some(sta::CheckKind::Output));
+    let mut seen = 0;
+    for path in outputs {
+        let pin = result
+            .slacks
+            .iter()
+            .find(|pin| pin.pin == path.endpoint && pin.analysis == path.analysis)
+            .unwrap_or_else(|| panic!("no {} slack at {}", path.analysis, path.endpoint));
+        assert!(near(pin.slack, path.slack), "{pin:?} against {path:?}");
+        // Where the path is reported on the cycle it was timed on, the
+        // times agree too.
+        if frame {
+            assert!(near(pin.arrival, path.arrival), "{pin:?}");
+            assert!(near(pin.required, path.required), "{pin:?}");
+        }
+        seen += 1;
+    }
+    assert!(seen > 0);
+}
+
+/// The rows of the issue: `ga` reaches `ckmux/Z` at 71.2 ps early and at
+/// 79.35 ps late, launches `ffb` and `ffc` and is the reference of `bout`
+/// and `cout`. The 8.15 ps are given back once, before the output delay:
+/// off the hold requirement and onto the setup requirement.
+#[test]
+fn a_generated_reference_gives_back_the_insertion_it_shares_with_the_launch() -> R<()> {
+    let (report, result) = analyze("mux", true)?;
+    for (endpoint, analysis, times) in [
+        ("bout", Analysis::Min, [118.924, 65.2, 53.724]),
+        ("bout", Analysis::Max, [130.47, 173.35, 42.88]),
+        ("cout", Analysis::Min, [117.424, 65.2, 52.224]),
+        ("cout", Analysis::Max, [128.97, 173.35, 44.38]),
+    ] {
+        let path = reported(&report, endpoint, analysis)?;
+        assert_path(path, "ga", times);
+        let signed = match analysis {
+            Analysis::Min => -8.15,
+            Analysis::Max => 8.15,
+        };
+        let terms: Vec<_> = path
+            .adjustments
+            .iter()
+            .map(|term| (term.label.as_str(), term.delay_ps))
+            .collect();
+        assert_eq!(terms.len(), 2, "{endpoint} {analysis}: {terms:?}");
+        assert_eq!(terms[0].0, CREDIT);
+        assert!(near(terms[0].1, signed), "{endpoint} {analysis}: {terms:?}");
+        assert_eq!(terms[1], ("output external delay", -6.0));
+        let credit = match analysis {
+            Analysis::Min => Adjustment::HoldReconvergence(8.15),
+            Analysis::Max => Adjustment::SetupReconvergence(8.15),
+        };
+        assert_terms(
+            timed(&result, endpoint, analysis)?,
+            &[credit, Adjustment::OutputDelay(6.0)],
+        );
+    }
+    assert_pin_slacks(&result, true);
+    Ok(())
+}
+
+/// Each reference is given its own credit before the worst is kept. The
+/// virtual clock `v`, 75 ps late at its source, is the worse reference once
+/// `ga` is given its 8.15 ps, and has no path to share. With the credit
+/// switched off `ga` is the worse one again and pays the spread in full.
+#[test]
+fn the_credit_of_each_reference_counts_before_the_worst_is_chosen() -> R<()> {
+    let (report, result) = analyze("mux.competing", true)?;
+    for (endpoint, analysis, times) in [
+        ("bout", Analysis::Min, [118.924, 69.0, 49.924]),
+        ("bout", Analysis::Max, [130.47, 169.0, 38.53]),
+        ("cout", Analysis::Min, [117.424, 69.0, 48.424]),
+        ("cout", Analysis::Max, [128.97, 169.0, 40.03]),
+    ] {
+        assert_path(reported(&report, endpoint, analysis)?, "v", times);
+        assert_terms(
+            timed(&result, endpoint, analysis)?,
+            &[Adjustment::OutputDelay(6.0)],
+        );
+    }
+    assert_pin_slacks(&result, true);
+
+    let (report, result) = analyze("mux.competing", false)?;
+    for (endpoint, analysis, times) in [
+        ("bout", Analysis::Min, [118.924, 73.35, 45.574]),
+        ("bout", Analysis::Max, [130.47, 165.2, 34.73]),
+        ("cout", Analysis::Min, [117.424, 73.35, 44.074]),
+        ("cout", Analysis::Max, [128.97, 165.2, 36.23]),
+    ] {
+        assert_path(reported(&report, endpoint, analysis)?, "ga", times);
+        assert_terms(
+            timed(&result, endpoint, analysis)?,
+            &[Adjustment::OutputDelay(6.0)],
+        );
+    }
+    assert_pin_slacks(&result, true);
+    Ok(())
+}
+
+/// A generated clock that is not propagated has no timed network to share:
+/// it still takes its source latency from the master's path, and pays the
+/// 8.15 ps between the two bounds in full.
+#[test]
+fn an_ideal_generated_reference_gives_nothing_back() -> R<()> {
+    let (report, result) = analyze("mux.ideal", true)?;
+    for (endpoint, analysis, times) in [
+        ("bout", Analysis::Min, [113.2, 73.35, 39.85]),
+        ("bout", Analysis::Max, [124.35, 165.2, 40.85]),
+        ("cout", Analysis::Min, [111.7, 73.35, 38.35]),
+        ("cout", Analysis::Max, [122.85, 165.2, 42.35]),
+    ] {
+        assert_path(reported(&report, endpoint, analysis)?, "ga", times);
+        assert_terms(
+            timed(&result, endpoint, analysis)?,
+            &[Adjustment::OutputDelay(6.0)],
+        );
+    }
+    assert_pin_slacks(&result, true);
+    Ok(())
+}
+
+/// A path delay bound is the requirement itself, and no latency of the
+/// reference moves it: the analysis a bound times has no pessimism to give
+/// back, and the other analysis of the same output keeps its credit.
+#[test]
+fn a_bounded_output_gives_nothing_back_under_the_bound() -> R<()> {
+    let (report, result) = analyze("mux.bounded", true)?;
+    for (endpoint, analysis, times, terms) in [
+        (
+            "bout",
+            Analysis::Max,
+            [130.47, 74.0, -56.47],
+            [Adjustment::MaxDelay(80.0), Adjustment::OutputDelay(6.0)],
+        ),
+        (
+            "bout",
+            Analysis::Min,
+            [118.924, 65.2, 53.724],
+            [
+                Adjustment::HoldReconvergence(8.15),
+                Adjustment::OutputDelay(6.0),
+            ],
+        ),
+        (
+            "cout",
+            Analysis::Min,
+            [117.424, 4.0, 113.424],
+            [Adjustment::MinDelay(10.0), Adjustment::OutputDelay(6.0)],
+        ),
+        (
+            "cout",
+            Analysis::Max,
+            [128.97, 173.35, 44.38],
+            [
+                Adjustment::SetupReconvergence(8.15),
+                Adjustment::OutputDelay(6.0),
+            ],
+        ),
+    ] {
+        assert_path(reported(&report, endpoint, analysis)?, "ga", times);
+        assert_terms(timed(&result, endpoint, analysis)?, &terms);
+    }
+    assert_pin_slacks(&result, false);
+    Ok(())
+}
+
+/// One output for each kind of reference, with the master 1 ps early and
+/// 3 ps late at its source, so `ga` reaches `ckmux/Z` 10.15 ps apart.
+#[test]
+fn the_credit_follows_the_reference_edge_and_the_clocks_that_share_the_path() -> R<()> {
+    let (report, result) = analyze("mux.mixed", true)?;
+    // The uncertainty of the reference is stated first, then the credit.
+    // Of the two references of bout, the half of ga is the worse one early
+    // and ga itself late; either shares the whole insertion of ga.
+    for (endpoint, analysis, clock, slack, terms) in [
+        (
+            "bout",
+            Analysis::Min,
+            "gd",
+            21.524,
+            vec![
+                Adjustment::HoldReconvergence(10.15),
+                Adjustment::OutputDelay(6.0),
+            ],
+        ),
+        (
+            "bout",
+            Analysis::Max,
+            "ga",
+            40.88,
+            vec![
+                Adjustment::SetupUncertainty(2.0),
+                Adjustment::SetupReconvergence(10.15),
+                Adjustment::OutputDelay(6.0),
+            ],
+        ),
+        // The falling edge of ga reaches ckmux/Z 3 ps apart: 67.875 ps
+        // through bufa and 68.875 ps through invb, and the 2 ps of the
+        // master's source latency. The rising edge that launches is
+        // 10.15 ps apart there, and the lesser of the two comes back.
+        (
+            "cout",
+            Analysis::Min,
+            "ga",
+            102.549,
+            vec![
+                Adjustment::HoldUncertainty(3.0),
+                Adjustment::HoldReconvergence(3.0),
+                Adjustment::OutputDelay(6.0),
+            ],
+        ),
+        (
+            "cout",
+            Analysis::Max,
+            "ga",
+            -18.095,
+            vec![
+                Adjustment::SetupUncertainty(2.0),
+                Adjustment::SetupReconvergence(3.0),
+                Adjustment::OutputDelay(6.0),
+            ],
+        ),
+        // gd launches gout through the divider and ga captures it: the
+        // insertion of gd runs through that of ga.
+        (
+            "gout",
+            Analysis::Min,
+            "ga",
+            81.7448,
+            vec![
+                Adjustment::HoldUncertainty(3.0),
+                Adjustment::HoldReconvergence(10.15),
+                Adjustment::OutputDelay(7.0),
+            ],
+        ),
+        (
+            "gout",
+            Analysis::Max,
+            "ga",
+            9.846,
+            vec![
+                Adjustment::SetupUncertainty(2.0),
+                Adjustment::SetupReconvergence(10.15),
+                Adjustment::OutputDelay(7.0),
+            ],
+        ),
+        // A primary clock has no insertion path: m launches pout 2 ps
+        // apart and captures it 2 ps apart, and nothing comes back.
+        (
+            "pout",
+            Analysis::Min,
+            "m",
+            74.0,
+            vec![Adjustment::OutputDelay(5.0)],
+        ),
+        (
+            "pout",
+            Analysis::Max,
+            "m",
+            19.0,
+            vec![Adjustment::OutputDelay(5.0)],
+        ),
+    ] {
+        let path = reported(&report, endpoint, analysis)?;
+        assert_eq!(path.clock, clock, "{endpoint} {analysis}");
+        assert!(
+            near(path.slack_ps, slack),
+            "{endpoint} {analysis}: {}",
+            path.slack_ps
+        );
+        assert_terms(timed(&result, endpoint, analysis)?, &terms);
+    }
+    // The falling reference is reported a cycle from where it was timed.
+    assert_pin_slacks(&result, false);
+    Ok(())
+}
+
+/// `reg_to_reg` with a generated clock on the buffer that clocks `ff2`: the
+/// source latency of `clk`, 8 ps early and 12 ps late, is on the launch of
+/// `ff2` and on the reference of `dout` alike, and the 4 ps come back after
+/// the uncertainty. Under the fixture's own constraints `clk` is the
+/// reference, which has no insertion path: `dout` keeps paying the 4 ps
+/// there, and the check between the registers is given them back as before.
+#[test]
+fn a_generated_reference_on_a_clock_buffer_gives_back_the_source_latency_spread() -> R<()> {
+    let (report, result) = analyze("reg_to_reg", true)?;
+    for (analysis, times, terms) in [
+        (
+            Analysis::Min,
+            [69.275, 28.3, 40.975],
+            [
+                Adjustment::HoldReconvergence(4.0),
+                Adjustment::OutputDelay(6.0),
+            ],
+        ),
+        (
+            Analysis::Max,
+            [76.275, 132.3, 56.025],
+            [
+                Adjustment::SetupReconvergence(4.0),
+                Adjustment::OutputDelay(6.0),
+            ],
+        ),
+    ] {
+        assert_path(reported(&report, "dout", analysis)?, "ga", times);
+        assert_terms(timed(&result, "dout", analysis)?, &terms);
+    }
+    assert_pin_slacks(&result, true);
+
+    // Without the credit the slacks are the 36.975 and 52.025 ps of the
+    // issue.
+    let (report, _) = analyze("reg_to_reg", false)?;
+    assert_path(
+        reported(&report, "dout", Analysis::Min)?,
+        "ga",
+        [69.275, 32.3, 36.975],
+    );
+    assert_path(
+        reported(&report, "dout", Analysis::Max)?,
+        "ga",
+        [76.275, 128.3, 52.025],
+    );
+
+    let fixture = fixtures::by_name("reg_to_reg").ok_or("no reg_to_reg fixture")?;
+    let primary = fs::read_to_string(fixture.dir().join("clocks/source_latency_early_late.sdc"))?;
+    let (report, result) = analyze_text("reg_to_reg", &primary, true)?;
+    assert_path(
+        reported(&report, "dout", Analysis::Min)?,
+        "clk",
+        [69.275, -1.0, 70.275],
+    );
+    assert_path(
+        reported(&report, "dout", Analysis::Max)?,
+        "clk",
+        [76.275, 93.0, 16.725],
+    );
+    assert_terms(
+        timed(&result, "dout", Analysis::Min)?,
+        &[
+            Adjustment::HoldUncertainty(7.0),
+            Adjustment::OutputDelay(20.0),
+        ],
+    );
+    assert_terms(
+        timed(&result, "dout", Analysis::Max)?,
+        &[
+            Adjustment::SetupUncertainty(5.0),
+            Adjustment::OutputDelay(10.0),
+        ],
+    );
+    assert_terms(
+        timed(&result, "ff2/D", Analysis::Max)?,
+        &[
+            Adjustment::SetupUncertainty(5.0),
+            Adjustment::SetupReconvergence(4.0),
+            Adjustment::Setup(11.8775),
+        ],
+    );
+    assert_path(
+        reported(&report, "ff2/D", Analysis::Min)?,
+        "clk",
+        [106.465, 44.851, 61.614],
+    );
+    Ok(())
+}
