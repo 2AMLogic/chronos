@@ -115,18 +115,22 @@ against it: 4 ps at `mout` would hide the −2.8 ps hold violation. The
 exclusion is for outputs alone. A register data pin the clock drives, as
 `fk/D`, is given its credit by both.
 
-Two cases that OpenSTA 3.1.0 credits are not modeled, and no capture here
-depends on either:
+An input delay that counts from a propagated generated clock is modeled,
+at a register the same clock captures and at the outputs its registers
+drive: see [`../input_reconvergence/`](../input_reconvergence/README.md).
 
-- An input delay that counts from a propagated generated clock, at a
-  register the same clock captures
-  ([#340](https://github.com/2AMLogic/chronos/issues/340)).
+One case that OpenSTA 3.1.0 credits is not modeled here, and no capture
+depends on it:
+
 - A launch by the master itself against a generated clock whose early and
   late insertion paths leave the master on different edges, as `ga` does
   here through `bufa` and `invb`: an output that `m` launches and `ga`
   captures, or a register check between the two
   ([#341](https://github.com/2AMLogic/chronos/issues/341)). The rule is the
-  one a check between two registers already follows.
+  one a check between two registers already follows. An input delay that
+  counts from `ga` into a register `m` clocks follows it too: with `m` 1
+  ps early and 3 ps late at its source, OpenSTA 3.1.0 gives the path from
+  `din` to `ffp/D` the 2 ps of `ck1` back, and `chronos::sta` nothing.
 
 ## Reproducing a capture
 

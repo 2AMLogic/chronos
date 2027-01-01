@@ -242,6 +242,12 @@ the `source_latency_early_late` cases above count from a primary clock,
 which has no such path, and get nothing back. Neither does an output that
 the clock network drives itself.
 
+An input delay is given a credit in the same way, where its reference is a
+propagated generated clock and the capture is that clock or one derived
+from it: [`input_reconvergence/`](input_reconvergence/README.md). An input
+delay that counts from a primary, a virtual or an ideal generated clock
+gets nothing back.
+
 ## Timing derates
 
 `reg_to_reg.<case>.txt` is the run of a derate case under
@@ -697,4 +703,11 @@ and pulse widths. The design notes give the capture commands and the
 of `tests/output_reconvergence_sta.rs`. They cover shared insertion at
 outputs driven by registers and latches, a master with two source ports,
 competing references and outputs driven directly by the clock network.
+The case notes include capture commands with and without credit.
+
+[`input_reconvergence/`](input_reconvergence/README.md) holds the cases of
+`tests/input_reconvergence_sta.rs`: an input delay that counts from the
+propagated `ga`, a competing virtual reference that wins once `ga` is
+credited, a primary, a virtual and an ideal generated reference, a falling
+reference, and a capture pin that is the source pin of the generated clock.
 The case notes include capture commands with and without credit.

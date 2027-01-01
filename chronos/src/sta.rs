@@ -289,7 +289,8 @@
 //! and a removal time add to it, and a check between two registers is given
 //! the clock reconvergence pessimism of its clock paths back, as is an
 //! output delay that counts from a propagated generated clock, where a
-//! register launches the output
+//! register launches the output, and a check on a path an input delay
+//! launches from one
 //! ([#Clock reconvergence pessimism](#clock-reconvergence-pessimism)). A
 //! setup check and a recovery check are timed
 //! under `Max`, a hold check and a removal check under `Min`. The clock edge
@@ -617,6 +618,9 @@
 //! propagated generated clock reads it under the opposite analysis, and is
 //! given back what the register that launches the output shares of that
 //! path ([Clock reconvergence pessimism](#clock-reconvergence-pessimism)).
+//! An input delay that counts from one pays it under the analysis of its
+//! path, and is given back what the clock that captures it shares of that
+//! path.
 //!
 //! `set_clock_uncertainty` states the margin a check gives up on account of
 //! the clock ([`Clock::uncertainty`]): the setup uncertainty (`-setup`,
@@ -677,11 +681,13 @@
 //! back to the check.
 //!
 //! Each data launch records its clock source, source edge, launch pin and
-//! local clock edge. Independent clocks that meet at a mux retain separate
-//! source latencies. When both paths use the same generated clock, they
-//! share its source pin even if the master reaches it from different ports
-//! under the early and late analyses. The last common pin downstream of or
-//! at the shared source determines the credit. The credit is the
+//! local clock edge: a register its clock pin, and an input delay counting
+//! from a propagated generated clock the pin that clock starts at, where
+//! its insertion path ends. Independent clocks that meet at a mux retain
+//! separate source latencies. When both paths use the same generated clock,
+//! they share its source pin even if the master reaches it from different
+//! ports under the early and late analyses. The last common pin downstream
+//! of or at the shared source determines the credit. The credit is the
 //! lesser of two absolute differences at that pin: the spread between early
 //! and late clock arrival on the edge the launch path has there, and on the
 //! edge the capture path has. Where both pass the pin on one edge the two
@@ -720,14 +726,27 @@
 //! output it drives on the same edge, the credit is the whole spread of its
 //! source latency on that edge.
 //!
-//! No other port delay is given a credit. An input delay gets nothing back,
-//! also where it counts from a propagated generated clock. Neither does an
-//! output delay that counts from a primary or a virtual clock, whose source
-//! latency is a stated number with no pins, even where the same clock
-//! launches the output early and late apart; one that counts from an ideal
+//! An input delay has a clock path of its own in the same case. It counts
+//! from a propagated generated clock, whose insertion path its launch pays
+//! as the source latency of the reference, read under the analysis of the
+//! check as the launch of a register is. A capture on that clock, or on one
+//! derived from it, reaches its clock pin through pins of that path, and
+//! the check is given back the lesser spread at the last pin they share,
+//! after the uncertainty of the capture and before the library check,
+//! exactly as between two registers. A port with several input delays
+//! gives each launch its own credit before the worst path to the endpoint
+//! is chosen, in the path reported and in the required times of the
+//! backward pass alike.
+//!
+//! No other port delay is given a credit. An input delay that counts from
+//! a primary or a virtual clock, whose source latency is a stated number
+//! with no pins, gets nothing back, nor does one that counts from an ideal
 //! generated clock, which takes its source latency from the master's path
-//! and times no network of its own; nor an output that a path delay bound
-//! times, which no latency of its reference moves. Nor does a path on which
+//! and times no network of its own. Neither does an output delay that
+//! counts from a primary or a virtual clock, even where the same clock
+//! launches the output early and late apart; one that counts from an ideal
+//! generated clock; nor an output that a path delay bound times, which no
+//! latency of its reference moves. Nor does a path on which
 //! the clock network itself drives the output, with no register to launch
 //! it: a clock forwarded, divided or gated on its way to the port pays the
 //! spread of the insertion it shares with its reference in full. A register
@@ -761,11 +780,13 @@
 //!
 //! The results agree with OpenSTA 3.1.0 in
 //! `chronos-harness/tests/clocks_sta.rs`,
-//! `chronos-harness/tests/clock_tree_sta.rs` and
-//! `chronos-harness/tests/output_reconvergence_sta.rs` on the designs of
+//! `chronos-harness/tests/clock_tree_sta.rs`,
+//! `chronos-harness/tests/output_reconvergence_sta.rs` and
+//! `chronos-harness/tests/input_reconvergence_sta.rs` on the designs of
 //! `fixtures/reg_to_reg/clocks/`, `fixtures/async_reset/clocks/`,
-//! `chronos-harness/tests/data/opensta/clock_tree/` and
-//! `chronos-harness/tests/data/opensta/output_reconvergence/`, within
+//! `chronos-harness/tests/data/opensta/clock_tree/`,
+//! `chronos-harness/tests/data/opensta/output_reconvergence/` and
+//! `chronos-harness/tests/data/opensta/input_reconvergence/`, within
 //! 1e-4 ps. It
 //! names the clock behind an inverter in a clock network after the clock it
 //! inverts, `clk'`, a clock of its own; the analysis times that branch on
@@ -1340,10 +1361,10 @@ pub struct AnalysisOptions {
     /// not settled one.
     pub max_latch_passes: usize,
     /// Whether a check between two registers, a path delay bound on one,
-    /// or an output delay that counts from a propagated generated clock,
-    /// where a register launches the output,
-    /// gives back the clock reconvergence pessimism of its launch and
-    /// capture clock paths, as the [module
+    /// an output delay that counts from a propagated generated clock,
+    /// where a register launches the output, or an input delay that counts
+    /// from one, gives back the clock reconvergence pessimism of its launch
+    /// and capture clock paths, as the [module
     /// documentation](self#clock-reconvergence-pessimism) describes: the
     /// difference of the late and the early clock arrival at the last pin
     /// the two paths share, the lesser of what either path finds there. On,
@@ -5682,6 +5703,17 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         selected_source: Option<DataSource>,
     ) -> Result<(), StaError> {
         let terminal = self.graph.vertices[v.0].terminal;
+        // An input delay counting from a propagated generated clock
+        // launches through the insertion path of that clock, which its
+        // capture can share.
+        let input_launch = match start.source {
+            StartSource::Delay(delay, _) => self
+                .launches
+                .iter()
+                .position(|at| at.name == delay.clock)
+                .and_then(|launch| self.input_launch(launch, Transition::from(delay.clock_edge))),
+            _ => None,
+        };
         for edge in EDGES_BY_INDEX {
             let Some(reference) = self.start_reference(start, analysis, edge) else {
                 continue;
@@ -5768,7 +5800,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                             DataOrigin::Constrained
                         },
                         selected: selected_source == Some(DataSource::Input(v)),
-                        launch: None,
+                        launch: input_launch,
                         relation: self.relations.class(launch),
                     };
                     offer(tag, slew, driven)?;
@@ -5940,6 +5972,25 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 kind,
             },
         )
+    }
+
+    /// The launch of an input delay counting from the launch `launch` on
+    /// its edge `edge`: the generated clock's own arrival at the pin it
+    /// starts at, which the master reaches by the insertion path a capture
+    /// can share. `None` for any other reference: a primary or a virtual
+    /// clock states a source latency with no pins, an ideal generated clock
+    /// times no network, and none is given back where the launches are not
+    /// kept apart.
+    fn input_launch(&self, launch: usize, edge: Transition) -> Option<LaunchEvent> {
+        let at = &self.launches[launch];
+        at.clock
+            .generated
+            .is_some()
+            .then_some(ArrivalTag::Clock {
+                launch,
+                source_edge: edge,
+            })
+            .and_then(|tag| self.launch_event(tag, at.port, edge, LaunchKind::Clock))
     }
 
     /// Propagate one arrival over this edge. The forward sweep offers each
