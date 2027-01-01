@@ -409,8 +409,9 @@
 //! the input pins that clocked timing groups count from, that the
 //! `clocked_on` of an `ff` group or the `enable` of a `latch` group names,
 //! directly or through the `function`s of internal pins, or that are declared
-//! `clock : true` and have no combinational arc counting from them (as the
-//! input of a clock buffer has); and no pin of an integrated clock gate. For each
+//! `clock : true` and have no enabled combinational arc counting from them (as
+//! the input of a clock buffer has; `set_disable_timing` of the arc, by its
+//! pins or with its instance, leaves the pin declared); and no pin of an integrated clock gate. For each
 //! clock that reaches such a pin, and for the high and the low pulse
 //! separately, the width is the first that is stated of: the pin's, its
 //! instance's, the clock's, the design's and the library's. It replaces the
@@ -2969,6 +2970,13 @@ pub enum StaError {
         /// What the number is, for example `period of clock "vclk"`.
         what: String,
     },
+    /// A scope of [`TimingConstraints::min_pulse_widths`] names a clock the
+    /// constraints do not have, or an instance or leaf pin the netlist does
+    /// not have.
+    UnknownPulseScope {
+        /// The scope that selects nothing.
+        scope: crate::sdc::PulseScope,
+    },
     /// A width of [`TimingConstraints::min_pulse_widths`] is negative.
     NegativePulseWidth {
         /// What states the width.
@@ -3229,6 +3237,9 @@ impl fmt::Display for StaError {
                 "the path to {pin:?} counts from a clock of period {launch_period} ps and crosses a latch enabled by clock {enable:?} of period {enable_period} ps: a latch is timed within one period"
             ),
             Self::NonFinite { what } => write!(f, "{what} is not a finite number"),
+            Self::UnknownPulseScope { scope } => {
+                write!(f, "a minimum pulse width names {scope:?}, which does not exist")
+            }
             Self::NegativePulseWidth { scope, value } => {
                 write!(f, "the minimum pulse width {value} of {scope:?} is negative")
             }
@@ -4668,10 +4679,31 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         Ok(())
     }
 
+    /// Whether the design has what `scope` names.
+    fn has_pulse_scope(&self, scope: &crate::sdc::PulseScope) -> bool {
+        use crate::sdc::PulseScope;
+        match scope {
+            PulseScope::Global => true,
+            PulseScope::Clock(name) => self.constraints.clocks.contains_key(name),
+            PulseScope::Instance(instance) => *instance < self.netlist.instances.len(),
+            PulseScope::Pin(Terminal::Port(_)) => false,
+            PulseScope::Pin(Terminal::Pin { instance, pin }) => self
+                .netlist
+                .instances
+                .get(*instance)
+                .is_some_and(|instance| *pin < instance.pins.len()),
+        }
+    }
+
     /// Checks that every clock has a positive period and an edge and that
     /// every number of the constraints is finite.
     fn check_numbers(&self) -> Result<(), StaError> {
         for (scope, widths) in self.constraints.min_pulse_widths.iter() {
+            if !self.has_pulse_scope(scope) {
+                return Err(StaError::UnknownPulseScope {
+                    scope: scope.clone(),
+                });
+            }
             for (level, width) in [("high", widths.high), ("low", widths.low)] {
                 let Some(width) = width else {
                     continue;

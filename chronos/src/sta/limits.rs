@@ -6,7 +6,7 @@ use super::{Analysis, Analyzer, Arrival, ArrivalTag, ClockPropagation, Transitio
 use crate::graph::Role;
 use crate::liberty::{Cell, Direction, Expr, Pin, Table, TimingType, Variable};
 use crate::netlist::Terminal;
-use crate::sdc::PulseScope;
+use crate::sdc::{DisabledTiming, PulseScope};
 use std::collections::HashSet;
 
 /// What a limit bounds.
@@ -161,10 +161,11 @@ fn has_limits(pin: &Pin) -> bool {
 /// Any of these says so of an input pin: a clocked timing group that counts
 /// from it; the `ff` or `latch` groups of the cell, which may name it directly
 /// or through the `function`s of internal pins; its `clock` attribute, unless
-/// a combinational arc counts from it, as from the input of a clock buffer.
+/// a combinational arc counts from it that `disabled` does not name, as from
+/// the input of a clock buffer.
 /// An integrated clock gate has none: its clock passes through it to the pins
 /// it clocks.
-fn is_clock_pin(cell: &Cell, pin: &Pin) -> bool {
+fn is_clock_pin(index: usize, cell: &Cell, pin: &Pin, disabled: &HashSet<&DisabledTiming>) -> bool {
     if cell.clock_gating_integrated_cell.is_some()
         || !matches!(pin.direction, Direction::Input | Direction::Inout)
     {
@@ -191,7 +192,24 @@ fn is_clock_pin(cell: &Cell, pin: &Pin) -> bool {
             .flatten()
             .any(|expr| names_pin(cell, expr, name, &mut HashSet::new()))
     };
-    let declared = || pin.clock && !arc_from(|role| role == Role::Combinational);
+    // An arc that `set_disable_timing` leaves out, by its pins or with its
+    // whole instance, passes no clock on.
+    let passes_on = || {
+        cell.pins.iter().any(|to| {
+            let counts = to.timing.iter().any(|arc| {
+                arc.related_pin.as_deref() == Some(name)
+                    && Role::of(arc.timing_type, false) == Some(Role::Combinational)
+            });
+            counts
+                && !disabled.contains(&DisabledTiming::Instance(index))
+                && !disabled.contains(&DisabledTiming::Arc {
+                    instance: index,
+                    from: name.to_owned(),
+                    to: to.name.clone(),
+                })
+        })
+    };
+    let declared = || pin.clock && !passes_on();
     arc_from(Role::is_clocked) || modeled() || declared()
 }
 
@@ -342,15 +360,16 @@ impl Analyzer<'_, '_> {
     /// `set_min_pulse_width`.
     pub(super) fn limited_vertices(&self) -> Vec<bool> {
         let sdc = !self.constraints.min_pulse_widths.is_empty();
+        let disabled: HashSet<_> = self.constraints.disabled.iter().collect();
         self.graph
             .vertices
             .iter()
             .map(|vertex| match vertex.terminal {
                 Terminal::Port(_) => false,
                 Terminal::Pin { instance, pin } => {
-                    let instance = &self.netlist.instances[instance];
-                    let pin = instance.pins[pin].pin;
-                    has_limits(pin) || (sdc && is_clock_pin(instance.cell, pin))
+                    let cell = self.netlist.instances[instance].cell;
+                    let pin = self.netlist.instances[instance].pins[pin].pin;
+                    has_limits(pin) || (sdc && is_clock_pin(instance, cell, pin, &disabled))
                 }
             })
             .collect()
@@ -368,11 +387,12 @@ impl Analyzer<'_, '_> {
             }
         }
         let widths = &self.constraints.min_pulse_widths;
+        let disabled: HashSet<_> = self.constraints.disabled.iter().collect();
         for (index, instance) in self.netlist.instances.iter().enumerate() {
             for pin in &instance.cell.pins {
                 // SDC widths are checked at sequential clock pins and latch
                 // enables alone.
-                let sdc = !widths.is_empty() && is_clock_pin(instance.cell, pin);
+                let sdc = !widths.is_empty() && is_clock_pin(index, instance.cell, pin, &disabled);
                 if !sdc && !has_limits(pin) {
                     continue;
                 }

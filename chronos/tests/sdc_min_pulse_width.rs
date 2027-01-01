@@ -4,7 +4,7 @@
 use std::error::Error;
 
 use chronos::liberty::{parse as parse_library, Library};
-use chronos::netlist::{link, parse};
+use chronos::netlist::{link, parse, NetId, Terminal};
 use chronos::sdc::{self, ActiveLevel, PulseScope, PulseWidths};
 use chronos::sta::{self, LimitKind, StaError, TimingConstraints, UncheckedReason};
 
@@ -182,6 +182,19 @@ library (demo) {
   cell (DECLARED) {
     pin (CK) { direction : input; clock : true; capacitance : 0.001; }
   }
+  cell (RAM) {
+    pin (CK) { direction : input; clock : true; capacitance : 0.001; }
+    pin (CLKOUT) {
+      direction : output; function : "CK";
+      timing () {
+        related_pin : "CK"; timing_sense : positive_unate;
+        cell_rise (scalar) { values ("0.002"); }
+        cell_fall (scalar) { values ("0.002"); }
+        rise_transition (scalar) { values ("0.001"); }
+        fall_transition (scalar) { values ("0.001"); }
+      }
+    }
+  }
   cell (BUF) {
     pin (A) { direction : input; clock : true; capacitance : 0.001; }
     pin (Z) {
@@ -303,6 +316,28 @@ fn a_clock_buffer_input_is_no_clock_pin() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn a_disabled_feed_through_leaves_a_declared_clock_pin() -> Result<(), Box<dyn Error>> {
+    let netlist = "module top (clk);
+      input clk;
+      wire out;
+      RAM r (.CK(clk), .CLKOUT(out));
+    endmodule";
+    let width = "set_min_pulse_width 1 [get_pins r/CK]";
+    let (checks, unchecked) = listed(netlist, width)?;
+    assert!(checks.is_empty(), "{checks:?}");
+    assert!(unchecked.is_empty(), "{unchecked:?}");
+    for disable in [
+        "set_disable_timing -from CK -to CLKOUT [get_cells r]",
+        "set_disable_timing [get_cells r]",
+    ] {
+        let (checks, unchecked) = listed(netlist, &format!("{width}\n{disable}"))?;
+        assert_eq!(checks, both("r/CK"), "{disable}");
+        assert!(unchecked.is_empty(), "{unchecked:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn an_unreadable_limit_sdc_replaces_is_not_reported_at_an_open_pin() -> Result<(), Box<dyn Error>> {
     let library = LIBRARY.replace(
         "clock : true; capacitance : 0.001; }",
@@ -392,6 +427,39 @@ fn the_analysis_refuses_a_width_that_is_not_a_width() -> Result<(), Box<dyn Erro
             };
             assert!(refused, "{level:?} {width}: {error:?}");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_analysis_refuses_a_scope_the_design_does_not_have() -> Result<(), Box<dyn Error>> {
+    let library = Library::from_ast(&parse_library(LIBRARY)?)?;
+    let parsed = parse(NETLIST)?;
+    let netlist = link(&parsed.modules[0], &library)?;
+    let text = format!("{CLOCK}set_input_transition 0 [get_ports clk]");
+    let constraints = TimingConstraints::try_from(&sdc::parse(&text, &netlist, &library)?)?;
+    let instances = netlist.instances.len();
+    let pins = netlist.instances[0].pins.len();
+    for scope in [
+        PulseScope::Clock("clkk".into()),
+        PulseScope::Instance(instances),
+        PulseScope::Pin(Terminal::Pin {
+            instance: instances,
+            pin: 0,
+        }),
+        PulseScope::Pin(Terminal::Pin {
+            instance: 0,
+            pin: pins,
+        }),
+        PulseScope::Pin(Terminal::Port(NetId(0))),
+    ] {
+        let mut constraints = constraints.clone();
+        constraints.min_pulse_widths.set(scope.clone(), None, 120.0);
+        let error = sta::analyze(&netlist, &constraints).err();
+        assert!(
+            matches!(&error, Some(StaError::UnknownPulseScope { scope: at }) if *at == scope),
+            "{scope:?}: {error:?}"
+        );
     }
     Ok(())
 }
