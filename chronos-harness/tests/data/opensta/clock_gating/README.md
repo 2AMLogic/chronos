@@ -57,3 +57,42 @@ These are not in the captures.
 - `set_max_delay -to` an enable pin: `chronos::sta` bounds the check and
   keeps its margin, as at a register; OpenSTA 3.1.0 reported an internal path
   endpoint without the margin.
+
+### Reusing a removed clock name
+
+In [`reuse.sdc`](reuse.sdc), clock `b` takes the only port of `a`. Chronos
+removes `a` and its 30 ps setup margin. The new `a` has a 100 ps period.
+The enables arrive at 20 ps, so setup slack is 100 − 20 = 80 ps at the AND
+and 50 − 20 = 30 ps at the OR. Omitting the definition of `b` redefines `a`
+in place and preserves the margin.
+
+OpenSTA 3.1.0 still applies the 30 ps margin after name reuse. Setup slacks
+in ps on `gates` with the single `clock_gating.lib` corner and ideal clocks
+were measured on an Intel Xeon Platinum 8488C.
+
+| SDC | Chronos `g_and/B` | Chronos `g_or/B` | OpenSTA `g_and/B` | OpenSTA `g_or/B` |
+|---|---:|---:|---:|---:|
+| `reuse.sdc` | 80 | 30 | 50 | 0 |
+| Omit `set_clock_gating_check` | 80 | 30 | 80 | 30 |
+
+Both runs also show a separate difference in hold checks. For `g_and/B`
+and `g_or/B` respectively, Chronos uses launch edges at 100 and 0 ps
+(slacks 70 and 20 ps). OpenSTA uses 0 and 100 ps (slacks −30 and 120 ps).
+
+Run both cases from the repository root with the same `sta` as above on
+`PATH` or set `OPENSTA_BIN` to its path.
+
+```sh
+D=chronos-harness/tests/data/opensta/clock_gating
+mkdir -p target
+sed '/^set_clock_gating_check/d' "$D/reuse.sdc" > target/no_margin.sdc
+for sdc in "$D/reuse.sdc" target/no_margin.sdc; do
+  cargo run -p chronos-harness --example sta_report -- --top gates \
+    --lib "$D/clock_gating.lib" --verilog "$D/gates.v" --sdc "$sdc" --raw
+  cargo run -p chronos --bin chronos -- report --top gates \
+    --liberty "$D/clock_gating.lib" --verilog "$D/gates.v" --sdc "$sdc" \
+    --out target/gates.json
+  jq '.paths[] | select(.check == "gating_setup" or .check == "gating_hold") |
+      {endpoint, check, slack_ps}' target/gates.json
+done
+```

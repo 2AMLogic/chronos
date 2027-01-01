@@ -176,6 +176,66 @@ fn check_slacks(report: &TimingReport, pin: &str, setup: f64, hold: f64) {
 }
 
 #[test]
+fn only_a_removed_clock_loses_its_gating_settings() -> R<()> {
+    let library = Library::from_ast(&parse_library(&read("clock_gating.lib")?)?)?;
+    let verilog = read("gates.v")?;
+    let modules = parse(&verilog)?;
+    let netlist = link(modules.module("gates").ok_or("no module")?, &library)?;
+    let constraints = |text: &str| sdc::parse(text, &netlist, &library);
+    let others = "create_clock -name other -period 100
+        set_clock_gating_check -setup 1
+        set_clock_gating_check -hold 2 [get_clocks other]
+        set_clock_gating_check -setup 3 -high [get_cells g_and]
+        set_clock_gating_check -hold 4 [get_pins g_or/B]";
+    let initial = format!(
+        "{others}
+         create_clock -name a -period 200 [get_ports {{clk d}}]
+         set_clock_gating_check -rise -setup 30 -hold 7 [get_clocks a]
+         set_clock_gating_check -fall -setup 40 -hold 8 [get_clocks a]"
+    );
+    let all = constraints(&initial)?.clock_gating;
+    let scope = sdc::ClockGatingScope::Clock("a".into());
+    assert!(all.get(&scope).is_some());
+    for command in [
+        "create_clock -name b -period 60 [get_ports clk]",
+        "create_clock -name b -period 60 -add [get_ports {clk d}]",
+        "create_clock -name a -period 100 [get_ports clk]",
+    ] {
+        let kept = constraints(&format!("{initial}\n{command}"))?;
+        assert_eq!(kept.clock_gating, all, "{command}");
+    }
+
+    let replaced = constraints(&format!(
+        "{initial}\ncreate_clock -name b -period 60 [get_ports {{clk d}}]"
+    ))?;
+    assert!(replaced.clock("a").is_none());
+    assert!(replaced.clock_gating.get(&scope).is_none());
+    assert_eq!(replaced.clock_gating, constraints(others)?.clock_gating);
+    Ok(())
+}
+
+#[test]
+fn a_reused_clock_name_starts_without_the_old_gating_margins() -> R<()> {
+    let liberty = read("clock_gating.lib")?;
+    let verilog = read("gates.v")?;
+    let analyze = |text: &str| analyze_text("gates", &liberty, &verilog, text);
+    let reuse = read("reuse.sdc")?;
+    let control = reuse.replace("set_clock_gating_check -setup 30 [get_clocks a]", "");
+    let hold = reuse.replace("-setup 30", "-hold 7");
+    for text in [&control, &reuse, &hold] {
+        let report = analyze(text)?;
+        check_slacks(&report, "g_and/B", 80.0, 70.0);
+        check_slacks(&report, "g_or/B", 30.0, 20.0);
+    }
+
+    // Without b, the second definition of a keeps the 30 ps setup margin.
+    let redefined = analyze(&reuse.replace("create_clock -name b -period 60 [get_ports clk]", ""))?;
+    check_slacks(&redefined, "g_and/B", 50.0, 70.0);
+    check_slacks(&redefined, "g_or/B", 0.0, 20.0);
+    Ok(())
+}
+
+#[test]
 fn clock_gating_and_pulse_width_limits_are_both_checked() -> R<()> {
     let liberty = read("clock_gating.lib")?;
     let verilog = read("gates.v")?;

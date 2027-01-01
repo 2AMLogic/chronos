@@ -9,9 +9,10 @@
 //!   on ports or on no port for a virtual clock, and `set_propagated_clock`.
 //!   A later clock of the same name redefines the earlier one where it is,
 //!   keeping what other commands stated on it. Without `-add`, the ports of a
-//!   clock leave every other clock. A clock left with no port loses its I/O
-//!   delays and pulse widths and leaves all clock groups and exception
-//!   selectors. An exception is removed if any selector becomes empty.
+//!   clock leave every other clock. When a clock loses its last port, the
+//!   reader removes its I/O delays, gating margins and pulse widths and drops
+//!   it from clock groups and exception selectors. An exception is removed
+//!   if any selector becomes empty.
 //!   With `-add`, which needs `-name`, the clocks of one port coexist.
 //! * `create_generated_clock -source <port or pin>` with a waveform selected
 //!   by `-divide_by`, `-multiply_by` or `-edges`, optional `-combinational`
