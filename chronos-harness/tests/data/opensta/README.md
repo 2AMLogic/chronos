@@ -235,6 +235,13 @@ The launch and capture waveforms must trace to the same source for credit.
 The latch cases compare data-controlled and enable-controlled departures.
 The test runs the program again whenever it is installed.
 
+An output delay is given a credit too where its reference is a propagated
+generated clock, whose insertion path is a clock path the launch can share:
+[`output_reconvergence/`](output_reconvergence/README.md). The outputs of
+the `source_latency_early_late` cases above count from a primary clock,
+which has no such path, and get nothing back. Neither does an output that
+the clock network drives itself.
+
 ## Timing derates
 
 `reg_to_reg.<case>.txt` is the run of a derate case under
@@ -683,5 +690,11 @@ already combinational and stays the same.
 The [clock modes design](clock_modes/README.md) has two clocks on one
 input, two generated clocks on one mux output and a divider downstream.
 `tests/clock_modes_sta.rs` checks the clocks, exclusive groups, I/O delays
-and pulse widths. The design notes give the capture commands and explain
-the 8.15 ps difference in output reconvergence credit.
+and pulse widths. The design notes give the capture commands and the
+8.15 ps of clock reconvergence pessimism given back at its outputs.
+
+[`output_reconvergence/`](output_reconvergence/README.md) holds the cases
+of `tests/output_reconvergence_sta.rs`. They cover shared insertion at
+outputs driven by registers and latches, a master with two source ports,
+competing references and outputs driven directly by the clock network.
+The case notes include capture commands with and without credit.

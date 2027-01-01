@@ -1,0 +1,224 @@
+CHRONOS_DESIGN	top
+CHRONOS_CLOCK	m	100.000000
+CHRONOS_SOURCE	m	a
+CHRONOS_SOURCE	m	b
+CHRONOS_CLOCK	g	0.000000
+CHRONOS_SOURCE	g	mux/Z
+Clock                   Period          Waveform
+----------------------------------------------------
+m                     100.0000      0.0000   50.0000
+g                     100.0000      0.0000   50.0000 (generated)
+Startpoint: d (input port clocked by m)
+Endpoint: launch (rising edge-triggered flip-flop clocked by g)
+Path Group: g
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock m (rise edge)
+                              0.0000    0.0000   clock network delay (propagated)
+                             50.0000   50.0000 ^ input external delay
+     1    2.0000   20.0000    0.0000   50.0000 ^ d (in)
+                                                 d (net)
+                   20.0000    0.0000   50.0000 ^ launch/D (DFF)
+                                       50.0000   data arrival time
+
+                              0.0000    0.0000   clock g (rise edge)
+                              0.0000    0.0000   clock source latency
+     1    2.0000   50.0000    0.0000    0.0000 ^ b (in)
+                                                 b (net)
+                   50.0000    0.0000    0.0000 ^ mux/B (MUX2)
+     2    3.0000   21.5000   35.1000   35.1000 ^ mux/Z (MUX2)
+                                                 ck (net)
+                   21.5000    0.0000   35.1000 ^ launch/CK (DFF)
+                              0.0000   35.1000   clock reconvergence pessimism
+                              5.0000   40.1000   library hold time
+                                       40.1000   data required time
+-------------------------------------------------------------------------------------
+                                       40.1000   data required time
+                                      -50.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                        9.9000   slack (MET)
+
+
+Startpoint: launch (rising edge-triggered flip-flop clocked by g)
+Endpoint: capture (rising edge-triggered flip-flop clocked by g)
+Path Group: g
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock g (rise edge)
+                              0.0000    0.0000   clock source latency
+     1    2.0000    5.0000    0.0000    0.0000 ^ a (in)
+                                                 a (net)
+                    5.0000    0.0000    0.0000 ^ mux/A (MUX2)
+     2    3.0000   12.5000   21.6000   21.6000 ^ mux/Z (MUX2)
+                                                 ck (net)
+                   12.5000    0.0000   21.6000 ^ launch/CK (DFF)
+     1    2.0000   13.5000   26.9500   48.5500 v launch/Q (DFF)
+                                                 launched (net)
+                   13.5000    0.0000   48.5500 v capture/D (DFF)
+                                       48.5500   data arrival time
+
+                              0.0000    0.0000   clock g (rise edge)
+                              0.0000    0.0000   clock source latency
+     1    2.0000   50.0000    0.0000    0.0000 ^ b (in)
+                                                 b (net)
+                   50.0000    0.0000    0.0000 ^ mux/B (MUX2)
+     2    3.0000   21.5000   35.1000   35.1000 ^ mux/Z (MUX2)
+                                                 ck (net)
+                   21.5000    0.0000   35.1000 ^ capture/CK (DFF)
+                            -13.5000   21.6000   clock reconvergence pessimism
+                              3.3500   24.9500   library hold time
+                                       24.9500   data required time
+-------------------------------------------------------------------------------------
+                                       24.9500   data required time
+                                      -48.5500   data arrival time
+-------------------------------------------------------------------------------------
+                                       23.6000   slack (MET)
+
+
+Startpoint: capture (rising edge-triggered flip-flop clocked by g)
+Endpoint: q (output port clocked by g)
+Path Group: g
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock g (rise edge)
+                              0.0000    0.0000   clock source latency
+     1    2.0000    5.0000    0.0000    0.0000 ^ a (in)
+                                                 a (net)
+                    5.0000    0.0000    0.0000 ^ mux/A (MUX2)
+     2    3.0000   12.5000   21.6000   21.6000 ^ mux/Z (MUX2)
+                                                 ck (net)
+                   12.5000    0.0000   21.6000 ^ capture/CK (DFF)
+     1    0.0000   12.5000   25.7500   47.3500 v capture/Q (DFF)
+                                                 q (net)
+                   12.5000    0.0000   47.3500 v q (out)
+                                       47.3500   data arrival time
+
+                              0.0000    0.0000   clock g (rise edge)
+                              0.0000    0.0000   clock source latency
+     1    2.0000   50.0000    0.0000    0.0000 ^ b (in)
+                                                 b (net)
+                   50.0000    0.0000    0.0000 ^ mux/B (MUX2)
+     2    3.0000   21.5000   35.1000   35.1000 ^ mux/Z (MUX2)
+                                                 ck (net)
+                            -13.5000   21.6000   clock reconvergence pessimism
+                            -60.0000  -38.4000   output external delay
+                                      -38.4000   data required time
+-------------------------------------------------------------------------------------
+                                      -38.4000   data required time
+                                      -47.3500   data arrival time
+-------------------------------------------------------------------------------------
+                                       85.7500   slack (MET)
+
+
+Startpoint: capture (rising edge-triggered flip-flop clocked by g)
+Endpoint: q (output port clocked by g)
+Path Group: g
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock g (rise edge)
+                              0.0000    0.0000   clock source latency
+     1    2.0000   50.0000    0.0000    0.0000 ^ b (in)
+                                                 b (net)
+                   50.0000    0.0000    0.0000 ^ mux/B (MUX2)
+     2    3.0000   21.5000   35.1000   35.1000 ^ mux/Z (MUX2)
+                                                 ck (net)
+                   21.5000    0.0000   35.1000 ^ capture/CK (DFF)
+     1    0.0000   14.3000   31.4500   66.5500 ^ capture/Q (DFF)
+                                                 q (net)
+                   14.3000    0.0000   66.5500 ^ q (out)
+                                       66.5500   data arrival time
+
+                            100.0000  100.0000   clock g (rise edge)
+                              0.0000  100.0000   clock source latency
+     1    2.0000    5.0000    0.0000  100.0000 ^ a (in)
+                                                 a (net)
+                    5.0000    0.0000  100.0000 ^ mux/A (MUX2)
+     2    3.0000   12.5000   21.6000  121.6000 ^ mux/Z (MUX2)
+                                                 ck (net)
+                             13.5000  135.1000   clock reconvergence pessimism
+                            -60.0000   75.1000   output external delay
+                                       75.1000   data required time
+-------------------------------------------------------------------------------------
+                                       75.1000   data required time
+                                      -66.5500   data arrival time
+-------------------------------------------------------------------------------------
+                                        8.5500   slack (MET)
+
+
+Startpoint: launch (rising edge-triggered flip-flop clocked by g)
+Endpoint: capture (rising edge-triggered flip-flop clocked by g)
+Path Group: g
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock g (rise edge)
+                              0.0000    0.0000   clock source latency
+     1    2.0000   50.0000    0.0000    0.0000 ^ b (in)
+                                                 b (net)
+                   50.0000    0.0000    0.0000 ^ mux/B (MUX2)
+     2    3.0000   21.5000   35.1000   35.1000 ^ mux/Z (MUX2)
+                                                 ck (net)
+                   21.5000    0.0000   35.1000 ^ launch/CK (DFF)
+     1    2.0000   15.3000   32.6500   67.7500 ^ launch/Q (DFF)
+                                                 launched (net)
+                   15.3000    0.0000   67.7500 ^ capture/D (DFF)
+                                       67.7500   data arrival time
+
+                            100.0000  100.0000   clock g (rise edge)
+                              0.0000  100.0000   clock source latency
+     1    2.0000    5.0000    0.0000  100.0000 ^ a (in)
+                                                 a (net)
+                    5.0000    0.0000  100.0000 ^ mux/A (MUX2)
+     2    3.0000   12.5000   21.6000  121.6000 ^ mux/Z (MUX2)
+                                                 ck (net)
+                   12.5000    0.0000  121.6000 ^ capture/CK (DFF)
+                             13.5000  135.1000   clock reconvergence pessimism
+                            -11.8250  123.2750   library setup time
+                                      123.2750   data required time
+-------------------------------------------------------------------------------------
+                                      123.2750   data required time
+                                      -67.7500   data arrival time
+-------------------------------------------------------------------------------------
+                                       55.5250   slack (MET)
+
+
+Startpoint: d (input port clocked by m)
+Endpoint: launch (rising edge-triggered flip-flop clocked by g)
+Path Group: g
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock m (rise edge)
+                              0.0000    0.0000   clock network delay (propagated)
+                             50.0000   50.0000 ^ input external delay
+     1    2.0000   20.0000    0.0000   50.0000 ^ d (in)
+                                                 d (net)
+                   20.0000    0.0000   50.0000 ^ launch/D (DFF)
+                                       50.0000   data arrival time
+
+                            100.0000  100.0000   clock g (rise edge)
+                              0.0000  100.0000   clock source latency
+     1    2.0000    5.0000    0.0000  100.0000 ^ a (in)
+                                                 a (net)
+                    5.0000    0.0000  100.0000 ^ mux/A (MUX2)
+     2    3.0000   12.5000   21.6000  121.6000 ^ mux/Z (MUX2)
+                                                 ck (net)
+                   12.5000    0.0000  121.6000 ^ launch/CK (DFF)
+                              0.0000  121.6000   clock reconvergence pessimism
+                            -13.0000  108.6000   library setup time
+                                      108.6000   data required time
+-------------------------------------------------------------------------------------
+                                      108.6000   data required time
+                                      -50.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       58.6000   slack (MET)
