@@ -47,10 +47,14 @@ pub(super) fn convert(
         })
     };
 
-    let mut starts: BTreeMap<Terminal, &str> = BTreeMap::new();
+    // Every clock a terminal starts, several where `-add` keeps them.
+    let mut starts: BTreeMap<Terminal, Vec<&str>> = BTreeMap::new();
     for clock in sdc.clocks.iter().filter(|clock| clock.generated.is_none()) {
         for &port in &clock.sources {
-            starts.insert(Terminal::Port(port), &clock.name);
+            starts
+                .entry(Terminal::Port(port))
+                .or_default()
+                .push(&clock.name);
         }
     }
     let mut targets = Vec::new();
@@ -60,12 +64,7 @@ pub(super) fn convert(
         };
         vertex(&clock.name, "target", derived.target)?;
         let source = vertex(&clock.name, "-source", derived.source)?;
-        if starts.insert(derived.target, &clock.name).is_some() {
-            return Err(SdcConversionError::SharedGeneratedSource {
-                clock: clock.name.clone(),
-                pin: netlist.report_name(derived.target),
-            });
-        }
+        starts.entry(derived.target).or_default().push(&clock.name);
         targets.push((clock, derived, source));
     }
 
@@ -164,7 +163,7 @@ fn leads(graph: &TimingGraph<'_>, source: VertexId, target: VertexId) -> bool {
 /// leads back to from there, through nets and combinational arcs.
 fn master(
     graph: &TimingGraph<'_>,
-    starts: &BTreeMap<Terminal, &str>,
+    starts: &BTreeMap<Terminal, Vec<&str>>,
     source: VertexId,
     clock: &str,
     derived: &GeneratedClock,
@@ -176,11 +175,16 @@ fn master(
         if !visited.insert(v) {
             continue;
         }
-        // Another clock takes over where it starts.
+        // The clocks that start here take over; none passes them. The
+        // clock resolved is one of them where its pin is its own `-source`,
+        // as `-add` on a pin allows: the clocks added beside it are modes
+        // of the pin, not masters, and the walk goes on to what drives it.
         let at = &graph.vertices[v.0];
-        if let Some(&name) = starts.get(&at.terminal) {
-            reached.insert(name);
-            continue;
+        if let Some(names) = starts.get(&at.terminal) {
+            if !names.contains(&clock) {
+                reached.extend(names.iter().copied());
+                continue;
+            }
         }
         for edge in &at.fanin {
             let edge = &graph.edges[edge.0];
@@ -340,6 +344,19 @@ fn derive(
     } else {
         fall_offset
     };
+    // An undivided combinational clock follows the master's polarity.
+    // At a mux the two input paths can drive the same target transition
+    // from opposite master edges. OpenSTA 3.1.0 selects one for this form,
+    // keeps both for multiplication and honors explicit -edges.
+    let master_edges = if derived.combinational && derived.ratio == ClockRatio::Divide(1) {
+        Some(if derived.invert {
+            [Transition::Fall, Transition::Rise]
+        } else {
+            [Transition::Rise, Transition::Fall]
+        })
+    } else {
+        selected.map(|(edges, _)| edges)
+    };
     let converted = Clock {
         period,
         waveform,
@@ -360,7 +377,9 @@ fn derive(
             master: master.to_owned(),
             source: netlist.report_name(derived.source),
             stated_latency: clock.latency.source,
-            master_edges: selected.map(|(edges, _)| edges),
+            master_edges,
+            explicit_edges: selected.is_some(),
+            combinational: derived.combinational,
         }),
     };
     Ok((converted, fall_offset))

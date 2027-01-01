@@ -256,7 +256,6 @@ impl<'a> Fault<'a> {
             | StaError::UnknownClock { .. }
             | StaError::UnknownClockSource { .. }
             | StaError::UnconstrainedClockSource { .. }
-            | StaError::SharedClockSource { .. }
             | StaError::UnsupportedException { .. }
             | StaError::ExceptionBudget { .. } => Some(self.sdc),
             _ => None,

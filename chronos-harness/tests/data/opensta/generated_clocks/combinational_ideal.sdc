@@ -1,0 +1,15 @@
+# Every clock ideal.
+# Both generated clocks with -combinational; an ideal master gives no insertion delay.
+
+create_clock -name clk -period 100 -waveform {0 30} [get_ports clk]
+set_input_transition 0 [get_ports clk]
+set_input_transition 20 [get_ports din]
+set_input_delay 50 -clock clk [get_ports din]
+set_load 3 [get_nets clk1]
+set_load 4 [get_nets div]
+set_load 9 [get_nets gclk]
+set_load 2 [get_nets nclk]
+set_output_delay 10 -clock clk [get_ports dout]
+set_output_delay 10 -clock clk [get_ports iout]
+create_generated_clock -name div2 -source [get_pins ffdiv/CK] -combinational [get_pins ffdiv/Q]
+create_generated_clock -name nclk -source [get_ports clk] -combinational -invert [get_pins ckinv/ZN]

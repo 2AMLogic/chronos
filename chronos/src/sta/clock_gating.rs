@@ -126,7 +126,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         for &v in self.graph.order.iter().rev() {
             let vertex = &self.graph.vertices[v.0];
             feeds[v.0] = vertex.clock
-                || self.generated_at(v).is_some()
+                || self.generated_at(v)
                 || vertex.fanout.iter().any(|e| {
                     let edge = &self.graph.edges[e.0];
                     let data_arc = matches!(edge.kind, EdgeKind::Arc { .. })

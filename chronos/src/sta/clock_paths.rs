@@ -112,7 +112,7 @@ impl Analyzer<'_, '_> {
         for &v in &self.graph.order {
             let starts = &self.starts[v.0];
             // A generated clock's pin takes nothing from what drives it.
-            let generated = self.generated_at(v).is_some();
+            let generated = self.generated_at(v);
             let clock_port = starts
                 .first()
                 .is_some_and(|s| matches!(s.source, StartSource::Clock(..)));
@@ -175,7 +175,7 @@ impl Analyzer<'_, '_> {
         // A generated clock starts with the transition of the arcs that
         // drive its pin, also where its master is ideal.
         for (v, at) in uses.iter_mut().enumerate() {
-            if self.generated_at(VertexId(v)).is_some() {
+            if self.generated_at(VertexId(v)) {
                 at.iter_mut().for_each(|at| at.physical = true);
             }
         }
@@ -228,7 +228,7 @@ impl Analyzer<'_, '_> {
                 let at = &mut uses[v.0][to.index()];
                 at.network |= self.graph.vertices[v.0].takes_clock(to) || limited[v.0] || !at.data;
                 let needed = *at;
-                let generated = self.generated_at(v).is_some();
+                let generated = self.generated_at(v);
                 if let Some(driver) = self.graph.vertices[v.0].slew_from {
                     uses[driver.0][to.index()].physical |= needed.physical;
                 }

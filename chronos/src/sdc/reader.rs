@@ -1303,11 +1303,19 @@ impl<'a, 'n> Reader<'a, 'n> {
         let mut name: Option<Token<'a>> = None;
         let mut period: Option<Token<'a>> = None;
         let mut waveform: Option<Token<'a>> = None;
+        let mut add: Option<Token<'a>> = None;
         let mut sources: Vec<(NetId, Span)> = Vec::new();
         let mut at = 0;
         while let Some(arg) = args.get(at) {
             match arg {
                 Arg::Flag(flag) => {
+                    if flag.text == "-add" {
+                        if add.replace(*flag).is_some() {
+                            return Err(duplicate_flag(command.text, *flag));
+                        }
+                        at += 1;
+                        continue;
+                    }
                     let (slot, value) = match flag.text {
                         "-name" => (&mut name, "a clock name"),
                         "-period" => (&mut period, "a period"),
@@ -1362,6 +1370,15 @@ impl<'a, 'n> Reader<'a, 'n> {
             }
             None => [0.0, period / 2.0],
         };
+        // `-add` keeps the clocks defined on the same ports, which a clock
+        // named after a port could not be told apart from.
+        let add = match add {
+            Some(flag) if name.is_none() => {
+                return Err(unexpected("-name with -add", flag));
+            }
+            Some(flag) => Some(flag),
+            None => None,
+        };
         let (name, name_span) = match name {
             Some(token) => (token.text.to_owned(), token.span),
             None => match sources.first() {
@@ -1394,8 +1411,12 @@ impl<'a, 'n> Reader<'a, 'n> {
                 .map_or(command.span, |(_, span)| *span),
             _ => name_span,
         };
-        sdc.create_clock(clock)
-            .map_err(|kind| SdcError::new(span_of(&kind), kind))
+        let defined = if add.is_some() {
+            sdc.add_clock(clock)
+        } else {
+            sdc.create_clock(clock)
+        };
+        defined.map_err(|kind| SdcError::new(span_of(&kind), kind))
     }
 
     fn create_generated_clock(
@@ -1412,6 +1433,8 @@ impl<'a, 'n> Reader<'a, 'n> {
         let mut shift = None;
         let mut duty = None;
         let mut invert: Option<Token<'a>> = None;
+        let mut combinational: Option<Token<'a>> = None;
+        let mut add: Option<Token<'a>> = None;
         let mut source: Option<(Terminal, Span)> = None;
         let mut target: Option<(Terminal, Span)> = None;
         let mut at = 0;
@@ -1437,6 +1460,18 @@ impl<'a, 'n> Reader<'a, 'n> {
             match flag.text {
                 "-invert" => {
                     if invert.replace(flag).is_some() {
+                        return Err(duplicate_flag(command.text, flag));
+                    }
+                    continue;
+                }
+                "-combinational" => {
+                    if combinational.replace(flag).is_some() {
+                        return Err(duplicate_flag(command.text, flag));
+                    }
+                    continue;
+                }
+                "-add" => {
+                    if add.replace(flag).is_some() {
                         return Err(duplicate_flag(command.text, flag));
                     }
                     continue;
@@ -1507,7 +1542,24 @@ impl<'a, 'n> Reader<'a, 'n> {
             }
             at += 1;
         }
+        if let Some(flag) = add {
+            if name.is_none() {
+                return Err(unexpected("-name with -add", flag));
+            }
+            if master.is_none() {
+                return Err(unexpected("-master_clock with -add", flag));
+            }
+        }
         let mut ratio = method.map(|(_, ratio)| ratio);
+        if let Some(flag) = combinational {
+            match ratio {
+                None => ratio = Some(ClockRatio::Divide(1)),
+                Some(ClockRatio::Divide(n)) if n != 1 => {
+                    return Err(unexpected("-divide_by 1 with -combinational", flag));
+                }
+                _ => {}
+            }
+        }
         if let Some((flag, token)) = shift {
             let Some(ClockRatio::Edges { shifts, .. }) = &mut ratio else {
                 return Err(unexpected("-edges with -edge_shift", flag));
@@ -1544,11 +1596,16 @@ impl<'a, 'n> Reader<'a, 'n> {
                 master: master.map(|(name, _)| name),
                 ratio,
                 invert: invert.is_some(),
+                combinational: combinational.is_some(),
             }),
             ..Clock::new(name, 0.0)
         };
-        sdc.create_clock(clock)
-            .map_err(|kind| SdcError::new(name_span, kind))
+        let defined = if add.is_some() {
+            sdc.add_clock(clock)
+        } else {
+            sdc.create_clock(clock)
+        };
+        defined.map_err(|kind| SdcError::new(name_span, kind))
     }
 
     /// The primary waveform selection, before applying its optional modifiers.

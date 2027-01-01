@@ -5,11 +5,19 @@
 //! command set, written in the Tcl language — against the linked netlist it
 //! constrains and the library that sets its units. The commands are:
 //!
-//! * `create_clock -name <name> -period <value> [-waveform {<rise> <fall>}]`,
-//!   on ports or on no port for a virtual clock, and `set_propagated_clock`;
-//! * `create_generated_clock -source <port or pin>` with exactly one of
-//!   `-divide_by`, `-multiply_by` and `-edges`, and optionally `-name` and `-master_clock`,
-//!   on one port or pin (see [Generated clocks](#generated-clocks));
+//! * `create_clock -name <name> -period <value> [-waveform {<rise> <fall>}] [-add]`,
+//!   on ports or on no port for a virtual clock, and `set_propagated_clock`.
+//!   A later clock of the same name redefines the earlier one where it is,
+//!   keeping what other commands stated on it. Without `-add`, the ports of a
+//!   clock leave every other clock. A clock left with no port loses its I/O
+//!   delays and pulse widths and leaves all clock groups and exception
+//!   selectors. An exception is removed if any selector becomes empty.
+//!   With `-add`, which needs `-name`, the clocks of one port coexist.
+//! * `create_generated_clock -source <port or pin>` with a waveform selected
+//!   by `-divide_by`, `-multiply_by` or `-edges`, optional `-combinational`
+//!   and optional `-name`, `-master_clock` and `-add`, on one port or pin
+//!   (see [Generated clocks](#generated-clocks)). The same rules of `-add`
+//!   apply as for `create_clock`, and `-add` needs `-name` and `-master_clock`;
 //! * `set_clock_latency`, with `-min` or `-max`, `-rise` or `-fall`,
 //!   and optionally `-source` with `-early` or `-late`, and
 //!   `set_clock_uncertainty`, with `-setup` or `-hold`: each takes one
@@ -101,9 +109,19 @@
 //! No master, several without `-master_clock`, and generated clocks that are
 //! each other's master are errors of the conversion to
 //! [`chronos::sta`](crate::sta), which finds the master in the netlist.
-//! The reader reports `-add` and `-combinational` as unknown flags.
 //! Other commands name a generated clock with `[get_clocks ...]`; its port
 //! does not stand for it as a port of `create_clock` does.
+//!
+//! `-combinational` restricts the insertion path from `-source` to the target
+//! to combinational logic. It excludes register clock-to-output arcs from
+//! the latency. With no waveform selection it implies `-divide_by 1`.
+//! An explicit `-divide_by` must be one. For this implicit or explicit
+//! division by one, each generated edge follows the corresponding master
+//! edge, or the opposite edge with `-invert`. With `-multiply_by` either
+//! master edge can contribute. With `-edges` the specified edges apply.
+//!
+//! Without `-add`, a later clock replaces every earlier clock on the shared
+//! port or pin. A clock that loses its last target is removed.
 //!
 //! The waveform follows OpenSTA 3.1.0. With a master rising at `r`, falling
 //! at `f`, of period `T`:
@@ -132,7 +150,9 @@
 //! propagated, the source latency of the generated clock is the master's
 //! source latency plus the delay of the path through the named `-source`
 //! terminal to the generated clock's port or pin, taken early and late for
-//! each edge. With `-edges`, that path starts at the selected master
+//! each edge. When the target is itself the `-source`, the analysis
+//! considers paths from every source of the master to that target.
+//! With `-edges`, that path starts at the selected master
 //! transition even when both master transitions reach the target.
 //! Both ideal and propagated generated clocks pay the latency. As in
 //! OpenSTA 3.1.0, an ideal master gives none, not even its own source
@@ -330,8 +350,9 @@ pub use model::{
 /// something of Tcl the reader does not evaluate, a command or a flag outside
 /// the subset, an argument missing or out of place, a number that is not a
 /// finite decimal, a name that matches no port, net bit, clock, cell or pin,
-/// a clock defined twice or without a positive period, a waveform that is not
-/// a pair, an exception that names no path or whose multiplier is not a
+/// a clock without a positive period, `-add` without what it needs,
+/// `-combinational` with `-divide_by` other than one, a waveform
+/// that is not a pair, an exception that names no path or whose multiplier is not a
 /// positive integer, a derate without exactly one of `-early` and `-late`,
 /// with an object list or a selector it cannot take, or whose factor is not a
 /// positive number, a port without the direction its constraint needs, a
@@ -579,11 +600,6 @@ pub enum SdcErrorKind {
         /// The factor, as written.
         text: String,
     },
-    /// A clock with the name of one defined before it.
-    DuplicateClock {
-        /// The name, as written.
-        name: String,
-    },
     /// A period that is not finite or not positive.
     InvalidPeriod {
         /// The period, as written.
@@ -710,7 +726,6 @@ impl fmt::Display for SdcErrorKind {
             Self::InvalidDerate { text } => {
                 write!(f, "a derate factor is finite and positive, not {text}")
             }
-            Self::DuplicateClock { name } => write!(f, "clock {name:?} is defined twice"),
             Self::InvalidPeriod { text } => {
                 write!(f, "a clock period is finite and positive, not {text}")
             }

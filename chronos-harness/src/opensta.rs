@@ -1108,6 +1108,14 @@ pub fn parse_report(text: &str) -> Result<TimingReport, ParseError> {
     Ok(report)
 }
 
+/// Parses the clock table and every reported path before [`parse_report`]
+/// reduces the path groups to one winner per endpoint and analysis. This
+/// preserves each clock's arrival and required time when worst slacks tie.
+pub fn parse_path_groups(text: &str) -> Result<(Vec<Clock>, Vec<PathReport>), ParseError> {
+    let run = read_run(text)?;
+    Ok((run.clocks, run.paths))
+}
+
 /// What a run printed, every path complete and none reduced away.
 struct Run {
     design: String,

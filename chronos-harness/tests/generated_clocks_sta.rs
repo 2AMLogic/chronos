@@ -35,7 +35,9 @@ type R<T> = Result<T, Box<dyn Error>>;
 
 const TOLERANCE_PS: f64 = 1e-4;
 
-const CASES: [&str; 17] = [
+const CASES: [&str; 19] = [
+    "combinational",
+    "combinational_ideal",
     "duty_cycle",
     "duty_cycle_inverted",
     "early_late",
@@ -241,14 +243,71 @@ fn a_generated_clock_takes_its_period_and_edges_from_the_master() -> R<()> {
     Ok(())
 }
 
+/// OpenSTA 3.1.0 waveforms and refusals from #333, with the insertion
+/// restriction before and after the waveform options.
+#[test]
+fn combinational_waveforms_are_independent_of_flag_order() -> R<()> {
+    let library = design::library()?;
+    let verilog = fs::read_to_string(data("divider.v"))?;
+    let parsed = parse(&verilog)?;
+    let netlist = link(&parsed.modules[0], &library)?;
+    let command = |options: &str| {
+        format!(
+            "create_clock -name clk -period 100 -waveform {{5 35}} [get_ports clk]\n\
+             set_input_transition 0 [get_ports clk]\n\
+             create_generated_clock -name g -source [get_ports clk] {options} [get_pins ckbuf/Z]"
+        )
+    };
+    let orders = |flags: &str| {
+        [
+            format!("-combinational {flags}"),
+            format!("{flags} -combinational"),
+        ]
+    };
+    for (flags, period, waveform) in [
+        ("", 100.0, [5.0, 35.0]),
+        ("-divide_by 1", 100.0, [5.0, 35.0]),
+        ("-invert", 100.0, [35.0, 105.0]),
+        ("-multiply_by 2", 50.0, [2.5, 17.5]),
+        ("-edges {1 3 5}", 200.0, [5.0, 105.0]),
+        ("-multiply_by 2 -duty_cycle 25", 50.0, [2.5, 15.0]),
+        ("-multiply_by 2 -duty_cycle 25 -invert", 50.0, [15.0, 52.5]),
+    ] {
+        for options in orders(flags) {
+            let sdc = sdc::parse(&command(&options), &netlist, &library)?;
+            let timing = TimingConstraints::try_from(&sdc)?;
+            let g = &timing.clocks["g"];
+            assert!(g.generated.as_ref().unwrap().combinational, "{options}");
+            assert_eq!(g.period, period, "{options}");
+            assert_eq!(g.waveform, waveform, "{options}");
+        }
+    }
+    for (flags, offending) in [
+        ("-divide_by 2", "-combinational"),
+        ("-duty_cycle 25", "-duty_cycle"),
+    ] {
+        for options in orders(flags) {
+            let text = command(&options);
+            let error = sdc::parse(&text, &netlist, &library).expect_err(&options);
+            assert_eq!(
+                &text[error.span.start.offset..error.span.end.offset],
+                offending,
+                "{options}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn what_is_not_read_of_a_generated_clock_is_a_diagnostic() -> R<()> {
     let source = "-source [get_ports clk]";
     for (command, expected) in [
-        (format!("{source} -add"), "unknown flag -add"),
+        (format!("{source} -add"), "-name with -add"),
+        (format!("{source} -add -name g"), "-master_clock with -add"),
         (
-            format!("{source} -combinational"),
-            "unknown flag -combinational",
+            format!("{source} -combinational -divide_by 2"),
+            "-divide_by 1 with -combinational",
         ),
         (
             source.to_owned(),
@@ -265,7 +324,10 @@ fn what_is_not_read_of_a_generated_clock_is_a_diagnostic() -> R<()> {
             format!("{source} -divide_by 2 -master_clock no"),
             "no clock \"no\"",
         ),
-        (format!("{source} -name clk -divide_by 2"), "defined twice"),
+        (
+            format!("{source} -name clk -divide_by 2"),
+            "no master clock",
+        ),
     ] {
         let error = divider(&format!(
             "create_generated_clock {command} [get_pins ffdiv/Q]"
@@ -438,15 +500,12 @@ fn a_missing_or_ambiguous_master_and_a_loop_are_errors() -> R<()> {
              [get_pins ffg2/Q]",
             "form a loop",
         ),
+        // Alone on its pin, the clock is its own -source: the divider
+        // before the pin is not a combinational path to a master.
         (
             "create_generated_clock -name g -source [get_pins ffdiv/Q] -divide_by 2 \
              [get_pins ffdiv/Q]",
-            "form a loop",
-        ),
-        (
-            "create_generated_clock -name g -source [get_ports clk] -divide_by 2 \
-             [get_ports clk]",
-            "already in use",
+            "no master clock",
         ),
     ] {
         let error = divider(commands)?.expect_err(commands);
@@ -562,6 +621,10 @@ fn clock_reconvergence_uses_the_path_through_the_selected_master_terminal() -> R
     for (pin, credit, min, max) in [
         ("A", 4.0, [34.2, 53.25, -19.05], [41.2, 142.0, 100.8]),
         ("B", 0.0, [34.2, 76.65, -42.45], [41.2, 157.4, 116.2]),
+        // At the mux output both master ports reach the source. Hold uses
+        // the longer branch B and setup uses A. The two bounds come from
+        // different ports, so there is no shared master waveform credit.
+        ("Z", 0.0, [34.2, 76.65, -42.45], [41.2, 138.0, 96.8]),
     ] {
         let text = format!(
             "create_clock -name clk -period 100 [get_ports {{a b}}]\n\
@@ -577,8 +640,7 @@ fn clock_reconvergence_uses_the_path_through_the_selected_master_terminal() -> R
         let report = analyze_text(verilog, &text)?;
         for (analysis, expected) in [(Analysis::Min, min), (Analysis::Max, max)] {
             let path = path(&report, "capture/D", analysis)?;
-            // In OpenSTA 3.1.0 the generated path shares the launch
-            // clock's source port only when the mux selects -source A.
+            // Only -source A shares the launch port under both bounds.
             assert_times(path, expected);
             let found = path
                 .adjustments
@@ -780,6 +842,26 @@ fn master_discovery_does_not_levelize_an_unrelated_clear_loop() -> R<()> {
 }
 
 #[test]
+fn combinational_inversion_wraps_the_fall_without_an_explicit_edge_list() -> R<()> {
+    let verilog = fs::read_to_string(data("divider.v"))?;
+    let text = fs::read_to_string(data("edges_next_cycle.sdc"))?;
+    // OpenSTA 3.1.0 selects the master rise for both generated falls.
+    // Only -edges keeps the fall in the cycle after the generated rise.
+    for (options, hold) in [
+        ("-combinational -invert", [37.2, 14.38, 22.82]),
+        (
+            "-combinational -edges {2 3 4} -edge_shift {5 3 5}",
+            [140.2, 114.38, 25.82],
+        ),
+    ] {
+        let sdc = text.replace("-edges {2 3 4} -edge_shift {5 3 5}", options);
+        let report = analyze_text(&verilog, &sdc)?;
+        assert_times(path(&report, "ffdiv/D", Analysis::Min)?, hold);
+    }
+    Ok(())
+}
+
+#[test]
 fn inverted_divider_reports_paths_in_the_cycle_of_the_wrapped_edge() -> R<()> {
     let verilog = fs::read_to_string(data("divider.v"))?;
     let text = fs::read_to_string(data("propagated.sdc"))?.replace(
@@ -900,6 +982,7 @@ fn rust_generated_terminals_outside_the_netlist_are_typed_errors() -> R<()> {
                 master: None,
                 ratio: sdc::ClockRatio::Divide(2),
                 invert: false,
+                combinational: false,
             });
             constraints.create_clock(clock)?;
             assert_eq!(

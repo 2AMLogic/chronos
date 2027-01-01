@@ -1,7 +1,7 @@
 //! SDC conversion through the public reader and analysis APIs.
 
 use chronos::liberty::{parse as parse_library, Library, Table};
-use chronos::netlist::{link, parse as parse_design};
+use chronos::netlist::{link, parse as parse_design, NetId};
 use chronos::pnr_guidance::{guidance, GuidanceOptions};
 use chronos::sdc;
 use chronos::sta::{
@@ -305,7 +305,7 @@ fn input_delay_may_use_a_clock_of_the_same_period_and_another_waveform() {
 }
 
 #[test]
-fn clock_sources_must_be_distinct_inputs() {
+fn a_clock_source_must_be_an_input() {
     assert_eq!(
         convert("create_clock -name c -period 10 [get_ports b]"),
         Err(Error::InvalidClockSource {
@@ -313,8 +313,107 @@ fn clock_sources_must_be_distinct_inputs() {
             port: "b".into()
         })
     );
-    assert_eq!(convert("create_clock -period 10 [get_ports clk]\ncreate_clock -name c -period 20 [get_ports clk]"),
-        Err(Error::SharedClockSource { clock: "c".into(), port: "clk".into() }));
+}
+
+/// Two clocks on one port are two modes of it; without `-add` the later
+/// replaces the earlier on the port it shares with it.
+#[test]
+fn clocks_share_a_port_only_with_add() {
+    let both = convert(
+        "set_input_transition 1 [get_ports {clk a}]\n\
+         set_input_delay 0 -clock v [get_ports a]\n\
+         create_clock -name a -period 10 [get_ports clk]\n\
+         create_clock -name b -period 20 -add [get_ports clk]",
+    )
+    .unwrap();
+    assert_eq!(both.clocks["a"].sources, ["clk"]);
+    assert_eq!(both.clocks["b"].sources, ["clk"]);
+    // Beside the virtual clock `v` every conversion here starts with.
+    assert_eq!(both.clocks.len(), 3);
+
+    let replaced = convert(
+        "set_input_transition 1 [get_ports {clk a}]\n\
+         set_input_delay 0 -clock v [get_ports a]\n\
+         create_clock -name a -period 10 [get_ports {clk a}]\n\
+         create_clock -name b -period 20 [get_ports clk]",
+    )
+    .unwrap();
+    assert_eq!(replaced.clocks["a"].sources, ["a"]);
+    assert_eq!(replaced.clocks["b"].sources, ["clk"]);
+
+    // A clock left with no port goes, and the delays naming it with it.
+    let library = stdcells();
+    let design = parse_design(DESIGN).unwrap();
+    let netlist = link(&design.modules[0], &library).unwrap();
+    let source = "create_clock -name v -period 100\n\
+        set_input_transition 1 [get_ports {clk a}]\n\
+        create_clock -name a -period 10 [get_ports clk]\n\
+        set_input_delay 5 -clock a [get_ports a]\n\
+        set_output_delay 5 -clock a [get_ports b]\n\
+        create_clock -name b -period 20 [get_ports clk]";
+    let sdc = sdc::parse(source, &netlist, &library).unwrap();
+    assert_eq!(sdc.clocks.len(), 2);
+    for port in ["a", "b"] {
+        let port = netlist
+            .nets
+            .iter()
+            .position(|bit| bit.name == port)
+            .unwrap();
+        let port = sdc.port(NetId(port)).unwrap();
+        assert!(port.input_delay.is_empty() && port.output_delay.is_empty());
+    }
+    assert_eq!(
+        TimingConstraints::try_from(&sdc),
+        Err(Error::MissingInputDelay { port: "a".into() })
+    );
+}
+
+#[test]
+fn replacing_a_clock_never_widens_an_exception() {
+    let time = |exception: &str| {
+        time_design(
+            DESIGN,
+            &format!(
+                "create_clock -name a -period 100 [get_ports clk]\n\
+                 create_clock -name v -period 100\n\
+                 create_clock -name c -period 100\n\
+                 {exception}\n\
+                 create_clock -name b -period 100 [get_ports clk]\n\
+                 set_input_transition 1 [get_ports {{a clk}}]\n\
+                 set_input_delay 0 -clock v [get_ports a]\n\
+                 set_output_delay 5 -clock v [get_ports b]"
+            ),
+        )
+    };
+    let baseline = time("");
+    assert_eq!(baseline.paths.len(), 2);
+    for exception in [
+        "set_false_path -from [get_clocks a] -to [get_clocks v]",
+        "set_false_path -from [get_clocks v] -to [get_clocks a]",
+        "set_multicycle_path 3 -setup -from [get_clocks a] -to [get_clocks v]",
+        "set_max_delay 10 -from [get_clocks a] -through [get_nets n]",
+        "set_min_delay 10 -through [get_nets n] -to [get_clocks a]",
+    ] {
+        let timed = time(exception);
+        assert_eq!(timed.paths, baseline.paths, "{exception}");
+        assert!(timed.unmatched.is_empty(), "{exception}");
+    }
+    // A selector with a surviving clock must still restrict the exception.
+    for (original, remaining) in [
+        (
+            "-from [get_clocks {a c}] -to [get_clocks v]",
+            "-from [get_clocks c] -to [get_clocks v]",
+        ),
+        (
+            "-from [get_clocks v] -to [get_clocks {a v}]",
+            "-from [get_clocks v] -to [get_clocks v]",
+        ),
+    ] {
+        let timed = time(&format!("set_false_path {original}"));
+        let expected = time(&format!("set_false_path {remaining}"));
+        assert_eq!(timed.paths, expected.paths, "{original}");
+        assert_eq!(timed.unmatched, expected.unmatched, "{original}");
+    }
 }
 
 #[test]

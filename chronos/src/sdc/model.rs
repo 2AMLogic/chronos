@@ -80,6 +80,10 @@ pub struct GeneratedClock {
     pub ratio: ClockRatio,
     /// `-invert`.
     pub invert: bool,
+    /// `-combinational`: the insertion path from `-source` to the target
+    /// passes through combinational arcs alone, so the clock-to-output arc
+    /// of a register between them is no part of the clock's latency.
+    pub combinational: bool,
 }
 
 /// How a generated clock takes its period and waveform from its master.
@@ -96,6 +100,16 @@ pub enum ClockRatio {
 }
 
 impl Clock {
+    /// The ports or the pin the clock is defined on: its [`sources`](Self::sources)
+    /// for a clock of `create_clock`, its target for a generated clock.
+    pub fn targets(&self) -> impl Iterator<Item = Terminal> + '_ {
+        self.sources
+            .iter()
+            .copied()
+            .map(Terminal::Port)
+            .chain(self.generated.iter().map(|derived| derived.target))
+    }
+
     /// An ideal clock called `name`, with the waveform `{0, period / 2}` and
     /// no port.
     pub fn new(name: impl Into<String>, period: f64) -> Self {
@@ -619,6 +633,20 @@ impl MinPulseWidths {
         self.scopes.is_empty()
     }
 
+    /// Forgets the clock `name`: what a command stated for its pulses no
+    /// longer applies, as the clock no longer exists.
+    pub(super) fn forget_clock(&mut self, name: &str) {
+        self.scopes
+            .retain(|(scope, _)| scope != &PulseScope::Clock(name.to_owned()));
+        self.index.clear();
+        self.index.extend(
+            self.scopes
+                .iter()
+                .enumerate()
+                .map(|(at, (scope, _))| (scope.clone(), at)),
+        );
+    }
+
     /// States `value` for the pulses of `level`, or for both levels where it
     /// is `None`, replacing what `scope` stated for them.
     pub fn set(&mut self, scope: PulseScope, level: Option<ActiveLevel>, value: f64) {
@@ -1101,8 +1129,8 @@ pub enum Exception {
 ///     [Exception::MulticyclePath(MulticyclePath { multiplier: 2, checks: Checks::Setup, .. })]
 /// ));
 /// // What the reader would report at a span is the error itself.
-/// let again = sdc.create_clock(Clock::new("clk", 1.0));
-/// assert_eq!(again, Err(SdcErrorKind::DuplicateClock { name: "clk".to_owned() }));
+/// let again = sdc.create_clock(Clock::new("clk", 0.0));
+/// assert_eq!(again, Err(SdcErrorKind::InvalidPeriod { text: "0".to_owned() }));
 /// let mut zero = exception;
 /// zero.multiplier = 0;
 /// assert_eq!(
@@ -1211,16 +1239,38 @@ impl<'n> Constraints<'n> {
         })
     }
 
-    /// Defines `clock`.
+    /// Defines `clock`, as `create_clock` does without `-add`.
+    ///
+    /// A clock of the same name is redefined in place: it takes the period,
+    /// the waveform and the targets of the new definition and keeps what
+    /// other commands stated on it. Otherwise the clock is added, and its
+    /// ports or pin leave every other clock: a clock left with no target
+    /// is removed with the constraints that name it, as OpenSTA 3.1.0 does.
+    /// [`add_clock`](Self::add_clock) keeps the other clocks where they are.
     ///
     /// # Errors
     ///
     /// Returns [`SdcErrorKind::InvalidPeriod`] unless the period is finite and
     /// positive, [`SdcErrorKind::InvalidWaveform`] for an edge that is not
-    /// finite, [`SdcErrorKind::DuplicateClock`] for a name a clock has
-    /// already, and [`SdcErrorKind::NotAPort`] for a source that is not a port
+    /// finite, and [`SdcErrorKind::NotAPort`] for a source that is not a port
     /// of the netlist.
     pub fn create_clock(&mut self, clock: Clock) -> Result<(), SdcErrorKind> {
+        self.define_clock(clock, false)
+    }
+
+    /// Defines `clock` as `create_clock -add` does: as
+    /// [`create_clock`](Self::create_clock), except that the ports or pin it
+    /// is defined on stay the targets of the clocks defined on them, so two
+    /// clocks of different names coexist on one target.
+    ///
+    /// # Errors
+    ///
+    /// As [`create_clock`](Self::create_clock).
+    pub fn add_clock(&mut self, clock: Clock) -> Result<(), SdcErrorKind> {
+        self.define_clock(clock, true)
+    }
+
+    fn define_clock(&mut self, clock: Clock, add: bool) -> Result<(), SdcErrorKind> {
         if clock.generated.is_none() && (!clock.period.is_finite() || clock.period <= 0.0) {
             return Err(SdcErrorKind::InvalidPeriod {
                 text: clock.period.to_string(),
@@ -1229,11 +1279,6 @@ impl<'n> Constraints<'n> {
         if let Some(edge) = clock.waveform.iter().find(|edge| !edge.is_finite()) {
             return Err(SdcErrorKind::InvalidWaveform {
                 text: edge.to_string(),
-            });
-        }
-        if self.clock(&clock.name).is_some() {
-            return Err(SdcErrorKind::DuplicateClock {
-                name: clock.name.clone(),
             });
         }
         for net in &clock.sources {
@@ -1250,8 +1295,92 @@ impl<'n> Constraints<'n> {
                 });
             }
         }
-        self.clocks.push(clock);
+        let name = clock.name.clone();
+        let targets = clock.targets().collect::<Vec<_>>();
+        if let Some(at) = self.clocks.iter().position(|at| at.name == clock.name) {
+            let at = &mut self.clocks[at];
+            at.period = clock.period;
+            at.waveform = clock.waveform;
+            at.sources = clock.sources;
+            at.generated = clock.generated;
+        } else {
+            self.clocks.push(clock);
+        }
+        if !add {
+            self.take_targets(&name, &targets);
+        }
         Ok(())
+    }
+
+    /// Removes `targets` from every clock but `name`, and every clock that
+    /// is left with none, with all that names it.
+    fn take_targets(&mut self, name: &str, targets: &[Terminal]) {
+        let mut gone = Vec::new();
+        self.clocks.retain_mut(|clock| {
+            if clock.name == name {
+                return true;
+            }
+            let left = match &clock.generated {
+                // The pin or port of a generated clock is its one target.
+                Some(derived) => !targets.contains(&derived.target),
+                None => {
+                    // A virtual clock has no port to lose.
+                    let before = clock.sources.len();
+                    clock
+                        .sources
+                        .retain(|net| !targets.contains(&Terminal::Port(*net)));
+                    !(before > 0 && clock.sources.is_empty())
+                }
+            };
+            if !left {
+                gone.push(clock.name.clone());
+            }
+            left
+        });
+        for clock in gone {
+            self.forget_clock(&clock);
+        }
+    }
+
+    /// Removes what names the clock `name`, which no longer exists: the I/O
+    /// delays, the clock groups, the interclock uncertainties, the exceptions
+    /// and the pulse widths that name it.
+    fn forget_clock(&mut self, name: &str) {
+        for port in self.ports.iter_mut().flatten() {
+            let names = |delay: &IoDelay<Option<String>>| delay.clock.as_deref() == Some(name);
+            port.input_delay.retain(|delay| !names(delay));
+            port.output_delay.retain(|delay| !names(delay));
+        }
+        for group in &mut self.clock_groups {
+            for clocks in &mut group.groups {
+                clocks.retain(|clock| clock != name);
+            }
+        }
+        self.clock_groups
+            .retain(|group| group.groups.iter().any(|clocks| !clocks.is_empty()));
+        self.interclock_uncertainty
+            .retain(|(from, to), _| from != name && to != name);
+        self.exceptions.retain_mut(|exception| {
+            let path = match exception {
+                Exception::FalsePath(at) => &mut at.path,
+                Exception::MulticyclePath(at) => &mut at.path,
+                Exception::MaxDelay(at) | Exception::MinDelay(at) => &mut at.path,
+            };
+            // An absent selector is unrestricted. If a selector loses its
+            // last clock, the entire exception ceases to match.
+            path.from
+                .iter_mut()
+                .chain(&mut path.through)
+                .chain(&mut path.to)
+                .all(|selector| {
+                    if let PathObjects::Clocks(clocks) = &mut selector.objects {
+                        clocks.retain(|clock| clock != name);
+                        return !clocks.is_empty();
+                    }
+                    true
+                })
+        });
+        self.min_pulse_widths.forget_clock(name);
     }
 
     /// Lets the clock called `name` travel through the clock network.
