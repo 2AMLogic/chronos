@@ -109,9 +109,22 @@ fn analyze_text(
     text: &str,
     clock_reconvergence: bool,
 ) -> R<(TimingReport, TimingResult)> {
+    analyze_design(
+        top,
+        &fs::read_to_string(verilog(top)?)?,
+        text,
+        clock_reconvergence,
+    )
+}
+
+fn analyze_design(
+    top: &str,
+    source: &str,
+    text: &str,
+    clock_reconvergence: bool,
+) -> R<(TimingReport, TimingResult)> {
     let library = Library::from_ast(&liberty::parse(&fs::read_to_string(cells(top))?)?)?;
-    let source = fs::read_to_string(verilog(top)?)?;
-    let parsed = parse(&source)?;
+    let parsed = parse(source)?;
     let netlist = link(&parsed.modules[0], &library)?;
     let constraints = TimingConstraints::try_from(&sdc::parse(text, &netlist, &library)?)?;
     let result =
@@ -311,8 +324,22 @@ fn assert_terms(path: &sta::Path, expected: &[Adjustment]) {
     );
 }
 
-/// The slack of every output pin is the slack of the path reported to it,
-/// so the backward pass reads the same credit as the path search.
+/// The backward pass must apply the same credit as the path search.
+#[track_caller]
+fn assert_pin_slack(result: &TimingResult, path: &sta::Path, frame: bool) {
+    let pin = result
+        .slacks
+        .iter()
+        .find(|pin| pin.pin == path.endpoint && pin.analysis == path.analysis)
+        .unwrap_or_else(|| panic!("no {} slack at {}", path.analysis, path.endpoint));
+    assert!(near(pin.slack, path.slack), "{pin:?} against {path:?}");
+    // The times also agree when the path is reported on the cycle it was timed on.
+    if frame {
+        assert!(near(pin.arrival, path.arrival), "{pin:?}");
+        assert!(near(pin.required, path.required), "{pin:?}");
+    }
+}
+
 #[track_caller]
 fn assert_pin_slacks(result: &TimingResult, frame: bool) {
     let outputs = result
@@ -321,18 +348,7 @@ fn assert_pin_slacks(result: &TimingResult, frame: bool) {
         .filter(|path| path.check == Some(sta::CheckKind::Output));
     let mut seen = 0;
     for path in outputs {
-        let pin = result
-            .slacks
-            .iter()
-            .find(|pin| pin.pin == path.endpoint && pin.analysis == path.analysis)
-            .unwrap_or_else(|| panic!("no {} slack at {}", path.analysis, path.endpoint));
-        assert!(near(pin.slack, path.slack), "{pin:?} against {path:?}");
-        // Where the path is reported on the cycle it was timed on, the
-        // times agree too.
-        if frame {
-            assert!(near(pin.arrival, path.arrival), "{pin:?}");
-            assert!(near(pin.required, path.required), "{pin:?}");
-        }
+        assert_pin_slack(result, path, frame);
         seen += 1;
     }
     assert!(seen > 0);
@@ -810,126 +826,267 @@ fn a_generated_reference_on_a_clock_buffer_gives_back_the_source_latency_spread(
     Ok(())
 }
 
-/// A register the primary clock `m` launches through `ffp` against one `ga`
-/// clocks, and an output `m` launches that `ga` references. The early
-/// insertion of `ga` passes through `bufa` from the rise of `m`, the late
-/// one through `invb` from its fall, so the launch and the capture reach
-/// `ckbuf/Z` on different edges, 2 ps apart on each. OpenSTA 3.1.0 gives
-/// the 2 ps back under both analyses, once, before the check or the output
-/// delay, and `TimingResult::slacks` reads the same at the output.
-#[test]
-fn a_primary_launch_shares_a_generated_capture_across_master_edges() -> R<()> {
-    let (report, result) = analyze("master_launch", true)?;
-    for (endpoint, analysis, times) in [
-        ("ffb/D", Analysis::Min, [54.85, 83.9, -29.05]),
-        ("ffb/D", Analysis::Max, [59.85, 162.325, 102.475]),
-        ("pout", Analysis::Min, [72.0, 75.35, -3.35]),
-        ("pout", Analysis::Max, [77.0, 169.2, 92.2]),
-    ] {
-        let path = reported(&report, endpoint, analysis)?;
-        assert_path(path, "ga", times);
-        let signed = match analysis {
-            Analysis::Min => -2.0,
-            Analysis::Max => 2.0,
-        };
-        assert!(near(credit(path), signed), "{endpoint} {analysis}");
-        let terms: Vec<_> = path
-            .adjustments
-            .iter()
-            .filter(|term| term.label == CREDIT)
-            .collect();
-        assert_eq!(terms.len(), 1, "{endpoint} {analysis}");
-    }
-    for (analysis, hold, setup) in [(Analysis::Min, 3.55, 5.0), (Analysis::Max, 11.875, 5.0)] {
-        let credit = match analysis {
-            Analysis::Min => Adjustment::HoldReconvergence(2.0),
-            Analysis::Max => Adjustment::SetupReconvergence(2.0),
-        };
-        let check = match analysis {
-            Analysis::Min => Adjustment::Hold(hold),
-            Analysis::Max => Adjustment::Setup(hold),
-        };
-        assert_terms(timed(&result, "ffb/D", analysis)?, &[credit, check]);
-        assert_terms(
-            timed(&result, "pout", analysis)?,
-            &[credit, Adjustment::OutputDelay(setup)],
-        );
-    }
-    assert_pin_slacks(&result, true);
+/// Check the path, the presence and sign of its credit, and the pin slack
+/// for both register and output endpoints of master_launch.
+fn assert_master_path(
+    (report, result): &(TimingReport, TimingResult),
+    endpoint: &str,
+    analysis: Analysis,
+    clock: &str,
+    times: [f64; 3],
+    signed: f64,
+) -> R<()> {
+    let path = reported(report, endpoint, analysis)?;
+    assert_path(path, clock, times);
+    let count = path
+        .adjustments
+        .iter()
+        .filter(|term| term.label == CREDIT)
+        .count();
+    assert_eq!(count, usize::from(signed != 0.0), "{endpoint} {analysis}");
+    assert!(near(credit(path), signed), "{endpoint} {analysis}");
+    assert_pin_slack(result, timed(result, endpoint, analysis)?, false);
     Ok(())
 }
 
-/// With the early fall of `m` at 2 ps, the late capture falls at `ckbuf/Z`
-/// only 1 ps after the early launch rises. OpenSTA 3.1.0 withholds the
-/// credit under `Min`, where that late insertion path read early reaches
-/// the shared pin a full 1 ps after the launch, and keeps it under `Max`,
-/// whose early capture rises there through `bufa` like the launch. With
-/// the credit off, both cases state no term and pay the spread in full.
+/// The early rise of ga uses the master rise through bufa. Its late rise
+/// uses the master fall through invb. In the base case, the fall of ga
+/// selects the other master transition in each analysis.
 #[test]
-fn a_late_insertion_path_a_full_picosecond_after_the_launch_gives_nothing_back() -> R<()> {
-    let (report, result) = analyze("master_launch.control", true)?;
-    for (endpoint, analysis, times, credited) in [
-        ("ffb/D", Analysis::Min, [54.85, 85.9, -31.05], false),
-        ("ffb/D", Analysis::Max, [59.85, 162.325, 102.475], true),
-        ("pout", Analysis::Min, [72.0, 77.35, -5.35], false),
-        ("pout", Analysis::Max, [77.0, 169.2, 92.2], true),
-    ] {
-        let path = reported(&report, endpoint, analysis)?;
-        assert_path(path, "ga", times);
-        let terms: Vec<_> = path
-            .adjustments
-            .iter()
-            .filter(|term| term.label == CREDIT)
-            .map(|term| term.delay_ps)
-            .collect();
-        let expected: Vec<f64> = match (analysis, credited) {
-            (Analysis::Min, true) => vec![-2.0],
-            (Analysis::Max, true) => vec![2.0],
-            _ => Vec::new(),
-        };
-        assert_eq!(terms, expected, "{endpoint} {analysis}");
-    }
-    assert_terms(
-        timed(&result, "ffb/D", Analysis::Min)?,
-        &[Adjustment::Hold(3.55)],
-    );
-    assert_terms(
-        timed(&result, "ffb/D", Analysis::Max)?,
-        &[
-            Adjustment::SetupReconvergence(2.0),
-            Adjustment::Setup(11.875),
-        ],
-    );
-    assert_pin_slacks(&result, true);
-
-    for (case, ffb_min, pout_min) in [
-        ("master_launch", [54.85, 85.9, -31.05], [72.0, 77.35, -5.35]),
-        (
-            "master_launch.control",
-            [54.85, 85.9, -31.05],
-            [72.0, 77.35, -5.35],
-        ),
-    ] {
-        let (report, result) = analyze(case, false)?;
-        for (endpoint, analysis, times) in [
-            ("ffb/D", Analysis::Min, ffb_min),
-            ("ffb/D", Analysis::Max, [59.85, 160.325, 100.475]),
-            ("pout", Analysis::Min, pout_min),
-            ("pout", Analysis::Max, [77.0, 167.2, 90.2]),
+fn a_primary_launch_shares_a_generated_capture_across_master_edges() -> R<()> {
+    let base = analyze("master_launch", true)?;
+    let control = analyze("master_launch.control", true)?;
+    for (run, hold_credit) in [(&base, true), (&control, false)] {
+        for (endpoint, hold, setup, hold_term, setup_term) in [
+            (
+                "ffb/D",
+                [54.85, 83.9, -29.05],
+                [59.85, 162.325, 102.475],
+                Adjustment::Hold(3.55),
+                Adjustment::Setup(11.875),
+            ),
+            (
+                "pout",
+                [72.0, 75.35, -3.35],
+                [77.0, 169.2, 92.2],
+                Adjustment::OutputDelay(5.0),
+                Adjustment::OutputDelay(5.0),
+            ),
         ] {
-            let path = reported(&report, endpoint, analysis)?;
-            assert_path(path, "ga", times);
-            assert!(path.adjustments.iter().all(|term| term.label != CREDIT));
+            let min = timed(&run.1, endpoint, Analysis::Min)?;
+            let max = timed(&run.1, endpoint, Analysis::Max)?;
+            if hold_credit {
+                assert_master_path(run, endpoint, Analysis::Min, "ga", hold, -2.0)?;
+                assert_terms(min, &[Adjustment::HoldReconvergence(2.0), hold_term]);
+            } else {
+                // The control selects the master rise on both early paths.
+                let uncredited = [hold[0], hold[1] + 2.0, hold[2] - 2.0];
+                assert_master_path(run, endpoint, Analysis::Min, "ga", uncredited, 0.0)?;
+                assert_terms(min, &[hold_term]);
+            }
+            assert_master_path(run, endpoint, Analysis::Max, "ga", setup, 2.0)?;
+            assert_terms(max, &[Adjustment::SetupReconvergence(2.0), setup_term]);
         }
-        assert_terms(
-            timed(&result, "ffb/D", Analysis::Min)?,
-            &[Adjustment::Hold(3.55)],
-        );
-        assert_terms(
-            timed(&result, "ffb/D", Analysis::Max)?,
-            &[Adjustment::Setup(11.875)],
-        );
-        assert_pin_slacks(&result, true);
+        assert_pin_slacks(&run.1, true);
     }
     Ok(())
+}
+
+#[test]
+fn disabling_credit_keeps_both_master_launch_cases_at_the_unadjusted_times() -> R<()> {
+    for case in ["master_launch", "master_launch.control"] {
+        let run = analyze(case, false)?;
+        for (endpoint, analysis, times) in [
+            ("ffb/D", Analysis::Min, [54.85, 85.9, -31.05]),
+            ("ffb/D", Analysis::Max, [59.85, 160.325, 100.475]),
+            ("pout", Analysis::Min, [72.0, 77.35, -5.35]),
+            ("pout", Analysis::Max, [77.0, 167.2, 90.2]),
+        ] {
+            assert_master_path(&run, endpoint, analysis, "ga", times, 0.0)?;
+        }
+        assert_pin_slacks(&run.1, true);
+    }
+    Ok(())
+}
+
+// OpenSTA 3.1.0 measurements on variants of the same design. Only the
+// indicated constraints or connections change in each run.
+const MASTER: &str = include_str!("data/opensta/output_reconvergence/master_launch.sdc");
+const CONTROL: &str = include_str!("data/opensta/output_reconvergence/master_launch.control.sdc");
+const DESIGN: &str = include_str!("data/opensta/output_reconvergence/master_launch.v");
+
+#[test]
+fn derating_the_other_insertion_edge_changes_credit_at_the_shared_pin() -> R<()> {
+    // Switching the early fall of ga to invb drops the master fall from
+    // both early paths, even though the delays at ckbuf/Z are unchanged.
+    let early = MASTER.replace("delay 5 -clock", "delay 9 -clock")
+        + "set_timing_derate -early -clock -cell_delay 0.9 [get_cells invb]\n";
+    let run = analyze_text("master_launch", &early, true)?;
+    assert_master_path(&run, "pout", Analysis::Min, "ga", [72.0, 73.35, -1.35], 0.0)?;
+    assert_master_path(
+        &run,
+        "ffb/D",
+        Analysis::Min,
+        "ga",
+        [54.85, 85.9, -31.05],
+        0.0,
+    )?;
+    assert_master_path(&run, "pout", Analysis::Max, "ga", [77.0, 165.2, 88.2], 2.0)?;
+
+    // Switching the late fall to bufa instead drops the master rise late.
+    let late = format!("{MASTER}set_timing_derate -late -clock -cell_delay 0.9 [get_cells invb]\n");
+    let run = analyze_text("master_launch", &late, true)?;
+    assert_master_path(
+        &run,
+        "pout",
+        Analysis::Min,
+        "ga",
+        [72.0, 72.49, -0.49],
+        -2.0,
+    )?;
+    assert_master_path(&run, "pout", Analysis::Max, "ga", [77.0, 167.2, 90.2], 0.0)
+}
+
+#[test]
+fn a_generated_launch_uses_its_own_insertion_for_setup() -> R<()> {
+    let source = DESIGN.replace("ffq (.CK(clk1), .D(pp)", "ffq (.CK(clk1), .D(qb)");
+    let text = CONTROL.replace("-period 100", "-period 102");
+    let run = analyze_design("master_launch", &source, &text, true)?;
+    assert_master_path(
+        &run,
+        "ffq/D",
+        Analysis::Max,
+        "m",
+        [116.05, 115.1, -0.95],
+        0.0,
+    )?;
+    assert_master_path(
+        &run,
+        "ffq/D",
+        Analysis::Min,
+        "m",
+        [102.57, 28.818, 73.752],
+        -2.0,
+    )
+}
+
+#[test]
+fn a_divided_reference_uses_the_insertion_of_its_master() -> R<()> {
+    let text = CONTROL.replace("-clock ga [get_ports pout]", "-clock gd [get_ports pout]")
+        + "set_propagated_clock [get_clocks gd]\n";
+    let run = analyze_text("master_launch", &text, true)?;
+    assert_master_path(
+        &run,
+        "pout",
+        Analysis::Min,
+        "gd",
+        [72.0, 109.55, -37.55],
+        0.0,
+    )?;
+    assert_master_path(
+        &run,
+        "pout",
+        Analysis::Max,
+        "gd",
+        [177.0, 301.07, 124.07],
+        2.0,
+    )
+}
+
+#[test]
+fn shifting_the_master_waveform_preserves_credit() -> R<()> {
+    let text = CONTROL.replace("-period 100", "-period 100 -waveform {10 60}");
+    let run = analyze_text("master_launch", &text, true)?;
+    assert_master_path(
+        &run,
+        "ffb/D",
+        Analysis::Min,
+        "ga",
+        [64.85, 95.9, -31.05],
+        0.0,
+    )?;
+    assert_master_path(&run, "pout", Analysis::Min, "ga", [82.0, 87.35, -5.35], 0.0)?;
+    assert_master_path(&run, "pout", Analysis::Max, "ga", [87.0, 179.2, 92.2], 2.0)
+}
+
+#[test]
+fn an_inverted_capture_uses_the_falling_generated_edge() -> R<()> {
+    let source = DESIGN.replace("wire clk1", "wire neg, clk1").replace(
+        "DFF  ffb (.CK(m)",
+        "INV negclk (.A(m), .ZN(neg));\n  DFF  ffb (.CK(neg)",
+    );
+    let run = analyze_design("master_launch", &source, CONTROL, true)?;
+    assert_master_path(
+        &run,
+        "ffb/D",
+        Analysis::Min,
+        "ga",
+        [154.85, 151.825, 3.025],
+        -2.0,
+    )?;
+    assert_master_path(
+        &run,
+        "ffb/D",
+        Analysis::Max,
+        "ga",
+        [59.85, 137.96, 78.11],
+        2.0,
+    )
+}
+
+#[test]
+fn a_second_insertion_can_retain_the_missing_transition_at_the_shared_pin() -> R<()> {
+    // Only the path to ffp/CK crosses ckbuf/Z on the early master fall.
+    for (target, times, signed) in [
+        ("ckbuf/A", [72.0, 77.35, -5.35], 0.0),
+        ("ffp/CK", [72.0, 76.35, -4.35], -1.0),
+    ] {
+        let text = format!("{CONTROL}create_generated_clock -name k -source [get_ports clk] \
+            -master_clock m -divide_by 1 [get_pins {target}]\nset_propagated_clock [get_clocks k]\n");
+        let run = analyze_text("master_launch", &text, true)?;
+        assert_master_path(&run, "pout", Analysis::Min, "ga", times, signed)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn two_insertions_share_only_the_network_up_to_the_first_generated_source() -> R<()> {
+    // k launches ffq. Its insertion ends at ckbuf/A, so the extra
+    // 1.21 ps through the derated buffer belongs to separate networks.
+    let clocks = format!(
+        "{MASTER}create_generated_clock -name k -source [get_ports clk] \
+        -master_clock m -divide_by 1 [get_pins ckbuf/A]\nset_propagated_clock [get_clocks k]\n"
+    );
+    let text =
+        format!("{clocks}set_timing_derate -late -clock -cell_delay 1.05 [get_cells ckbuf]\n");
+    let run = analyze_text("master_launch", &text, true)?;
+    assert_master_path(
+        &run,
+        "pout",
+        Analysis::Min,
+        "ga",
+        [72.0, 76.56, -4.56],
+        -2.0,
+    )?;
+    assert_master_path(
+        &run,
+        "pout",
+        Analysis::Max,
+        "ga",
+        [78.21, 169.2, 90.99],
+        2.0,
+    )?;
+
+    // Both late insertions of ga now use the master fall. The master
+    // rise that launches k early has no late counterpart at ckbuf/A.
+    let text = format!("{clocks}set_clock_latency -source -late -fall 9 [get_clocks m]\n");
+    let run = analyze_text("master_launch", &text, true)?;
+    assert_master_path(
+        &run,
+        "pout",
+        Analysis::Min,
+        "ga",
+        [72.0, 83.35, -11.35],
+        0.0,
+    )
 }

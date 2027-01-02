@@ -1,11 +1,8 @@
-# clock_modes with ffb launched by the primary clock m through ffp and
-# clocked by ga, and pout, which m launches, an output that ga references.
-# The master m is 1 ps early and 3 ps late at its source on both edges, so
-# its rise and its fall reach ckbuf/Z 2 ps apart. The early insertion of
-# ga passes through bufa from the rise, the late one through invb from the
-# fall: the launch and the reference share ckbuf/Z on different edges, and
-# OpenSTA 3.1.0 gives the 2 ps back at ffb/D and at pout under both
-# analyses.
+# The primary clock m launches ffp and ffq. The generated clock ga
+# captures ffb and references pout. The early rise of ga uses the rise
+# of m through bufa, the late rise its fall through invb. The falling
+# edge of ga retains the other master transition in each analysis.
+# Both transitions have 2 ps of spread at ckbuf/Z.
 
 create_clock -name m -period 100 [get_ports clk]
 set_input_transition 20 [get_ports {clk din sel}]

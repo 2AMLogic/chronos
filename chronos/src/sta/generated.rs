@@ -10,11 +10,9 @@
 //! changes, which takes one more run for each clock in a chain of generated
 //! clocks.
 //!
-//! The pins each bound passes, with the early and the late arrival on the
-//! edge it has there, serve the clock reconvergence pessimism too
-//! ([`Analyzer::insertion_agrees`]): where the two bounds leave the master
-//! on different edges, the late bound read like the launch must reach the
-//! last pin the launch shares with it within 1 ps of the launch.
+//! Each selected insertion also records the clock spread at each of its
+//! pins for reconvergence. Only master waveforms retained under both
+//! analyses can contribute that spread.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -30,8 +28,8 @@ use crate::netlist::Netlist;
 use crate::spef::Spef;
 
 /// The pins of the master's path to the source of a generated clock: for
-/// each analysis and each edge at that source, every pin before it, with
-/// its early and late arrival on the edge the path has there.
+/// each analysis and each edge at that source, the path back to the
+/// master, with the early/late spread on each pin transition.
 #[derive(Debug, Clone, Default)]
 pub(super) struct SourcePath {
     insertion: [[InsertionPath; 2]; 2],
@@ -45,44 +43,87 @@ pub(super) struct SourcePath {
 /// preceding segment when that master is itself generated.
 #[derive(Debug, Clone, Default)]
 struct InsertionPath {
-    pins: Vec<(VertexId, Bounds)>,
+    pins: Vec<InsertionPin>,
     master: Option<(usize, Transition)>,
 }
 
-/// The early and the late arrival of a clock at a pin in ps, by
-/// [`Analysis::index`], each on the edge the path has there, and `None`
-/// where the sweep kept no arrival under that analysis.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub(super) struct Bounds([Option<f64>; 2]);
+#[derive(Debug, Clone, Copy)]
+struct InsertionPin {
+    vertex: VertexId,
+    edge: Transition,
+    spread: f64,
+    /// A selected insertion also passes this pin on this master waveform
+    /// and local transition in the opposite analysis.
+    retained: bool,
+}
 
-impl std::convert::From<[Option<f64>; 2]> for Bounds {
-    fn from([early, late]: [Option<f64>; 2]) -> Self {
-        Self([early, late])
+/// An arrival in the insertion search is only a candidate. For example,
+/// if both early edges of a mux select the master rise, the late path
+/// from the master fall has no early counterpart for reconvergence.
+/// Either edge of the same generated clock can retain that waveform.
+/// Another generated clock can also retain it where its insertion crosses
+/// the same pin on the same transition.
+fn retain_shared_spreads(paths: &mut [SourcePath]) {
+    for analysis in ANALYSES {
+        let opposite = analysis.opposite().index();
+        let mut retained = BTreeSet::new();
+        for source in paths.iter() {
+            for path in &source.insertion[opposite] {
+                if let Some(master) = path.master {
+                    // The first pin starts a new clock. Its own insertion
+                    // only retains the master's arrivals before that pin.
+                    retained.extend(
+                        path.pins
+                            .iter()
+                            .skip(1)
+                            .map(|pin| (master, pin.vertex, pin.edge)),
+                    );
+                }
+            }
+        }
+        for source in paths.iter_mut() {
+            let masters = source.insertion[opposite]
+                .each_ref()
+                .map(|path| path.master);
+            for path in &mut source.insertion[analysis.index()] {
+                let Some(master) = path.master else { continue };
+                let selected = masters.contains(&Some(master));
+                for pin in &mut path.pins {
+                    pin.retained = retained.contains(&(master, pin.vertex, pin.edge));
+                    if !pin.retained && !selected {
+                        pin.spread = 0.0;
+                    }
+                }
+            }
+        }
     }
 }
 
-impl Bounds {
-    /// How far apart the late and the early arrival are, zero where either
-    /// is missing.
-    pub(super) fn spread(self) -> f64 {
-        spread(self.0[0], self.0[1])
-    }
-
-    fn get(self, analysis: Analysis) -> Option<f64> {
-        self.0[analysis.index()]
-    }
+/// One pin on the clock network rooted at `source`. Two generated
+/// siblings can share wires after one of them starts. Compare their
+/// insertions only as far as they still belong to the same network.
+pub(super) struct ClockPin {
+    pub(super) vertex: VertexId,
+    source: VertexId,
+    spread: f64,
+    /// For a comparison between two insertions, the spread supported
+    /// by retained paths at this pin. None on an ordinary clock network.
+    insertion_spread: Option<f64>,
 }
 
-/// How much later in ps than the launch the late insertion path of a
-/// generated capture clock may reach the last pin the two share before
-/// the credit is witheld, as OpenSTA 3.1.0 withelds it.
-const INSERTION_TOLERANCE_PS: f64 = 1.0;
-
-/// The margin in ps either side of [`INSERTION_TOLERANCE_PS`] that keeps
-/// a difference stated exactly at the tolerance on the side the oracle
-/// puts it: an early arrival exactly 1 ps later than the launch fails, a
-/// late one exactly 1 ps later passes.
-const TOLERANCE_MARGIN_PS: f64 = 1e-9;
+impl ClockPin {
+    pub(super) fn common(&self, other: &Self) -> Option<f64> {
+        if self.vertex != other.vertex || self.source != other.source {
+            return None;
+        }
+        // With no ordinary master path at the shared pin, both master
+        // transitions must be retained there by insertion paths.
+        Some(match (self.insertion_spread, other.insertion_spread) {
+            (Some(a), Some(b)) => a.min(b),
+            _ => self.spread.min(other.spread),
+        })
+    }
+}
 
 /// Where the master's path reaches a pin on one edge.
 #[derive(Clone, Copy)]
@@ -209,10 +250,20 @@ fn check(constraints: &TimingConstraints) -> Result<usize, StaError> {
 impl Analyzer<'_, '_> {
     /// By launch, the master's path to the source of each generated clock,
     /// empty for any other clock.
-    pub(super) fn source_paths(&self) -> Result<Vec<SourcePath>, StaError> {
+    fn source_paths(&self) -> Result<Vec<SourcePath>, StaError> {
         (0..self.launches.len())
             .map(|launch| self.source_path(launch))
             .collect()
+    }
+
+    /// Filter only after the generated latencies have settled. Both the
+    /// launch and capture walks use these same spreads at every generation.
+    pub(super) fn reconvergence_paths(&self) -> Result<Vec<SourcePath>, StaError> {
+        let mut paths = self.source_paths()?;
+        if self.clock_reconvergence {
+            retain_shared_spreads(&mut paths);
+        }
+        Ok(paths)
     }
 
     fn source_path(&self, launch: usize) -> Result<SourcePath, StaError> {
@@ -259,24 +310,25 @@ impl Analyzer<'_, '_> {
                 let insertion = &mut path.insertion[analysis.index()][edge.index()];
                 insertion.master = Some(state.waveform);
                 let pins = &mut insertion.pins;
-                let mut from = end.from;
-                let mut here = (target, edge);
-                loop {
-                    match from {
-                        From::Pin(v, edge, state) => {
-                            let [early, late] = ANALYSES.map(|analysis| {
-                                find(&reached[analysis.index()][v.0][edge.index()], state)
-                                    .map(|at| at.latency)
-                            });
-                            pins.push((v, Bounds::from([early, late])));
-                            here = (v, edge);
-                            match find(&at[v.0][edge.index()], state) {
-                                Some(previous) => from = previous.from,
-                                None => break,
-                            }
+                // The source belongs to two networks. Keep its master
+                // arrival too, for a check between sibling insertions.
+                let (mut v, mut edge, mut state) = (target, edge, state);
+                while let Some(here) = find(&at[v.0][edge.index()], state) {
+                    let [early, late] = ANALYSES.map(|bound| {
+                        find(&reached[bound.index()][v.0][edge.index()], state).map(|at| at.latency)
+                    });
+                    pins.push(InsertionPin {
+                        vertex: v,
+                        edge,
+                        spread: spread(early, late),
+                        retained: false,
+                    });
+                    match here.from {
+                        From::Pin(pin, transition, prior) => {
+                            (v, edge, state) = (pin, transition, prior)
                         }
                         From::Waveform => {
-                            self.waveform_path(analysis, here, state.waveform, pins);
+                            self.waveform_path(analysis, (v, edge), state.waveform, pins);
                             break;
                         }
                     }
@@ -292,7 +344,7 @@ impl Analyzer<'_, '_> {
         analysis: Analysis,
         (v, edge): (VertexId, Transition),
         (master, source_edge): (usize, Transition),
-        pins: &mut Vec<(VertexId, Bounds)>,
+        pins: &mut Vec<InsertionPin>,
     ) {
         let tag = ArrivalTag::Clock {
             launch: master,
@@ -305,126 +357,59 @@ impl Analyzer<'_, '_> {
             return;
         };
         for at in chain.iter().rev().skip(1) {
-            pins.push((at.0, self.bounds_at(at)));
+            pins.push(InsertionPin {
+                vertex: at.0,
+                edge: at.1,
+                spread: self.spread_at(at),
+                retained: false,
+            });
         }
     }
 
-    /// The early and the late arrival of a clock at the pin of `at`, on
-    /// the edge the path has there.
-    pub(super) fn bounds_at(&self, at: &(VertexId, Transition, Arrival)) -> Bounds {
-        Bounds::from(ANALYSES.map(|analysis| {
+    /// How much later in ps the sweep reaches a pin of a clock network late
+    /// than early.
+    fn spread_at(&self, at: &(VertexId, Transition, Arrival)) -> f64 {
+        let [early, late] = ANALYSES.map(|analysis| {
             self.arrivals[analysis.index()][at.0 .0]
                 .get(at.2.tag, at.1)
                 .map(|kept| kept.time)
-        }))
+        });
+        spread(early, late)
     }
 
-    /// The pins of the whole clock path of `launch` under `analysis` whose
-    /// clock network is `chain`, from the source of its first master, each
-    /// with its early and late arrival on the edge the path has there.
+    /// Follow the source edge of the clock network through each selected
+    /// insertion, including when the edge at the register pin is inverted.
     pub(super) fn whole_clock_path(
         &self,
         analysis: Analysis,
-        launch: usize,
+        (mut clock, mut edge): (usize, Transition),
         chain: &Trace,
-    ) -> Vec<(VertexId, Bounds)> {
+    ) -> Vec<ClockPin> {
         let mut pins: Vec<_> = chain
             .iter()
             .rev()
-            .map(|at| (at.0, self.bounds_at(at)))
+            .map(|at| ClockPin {
+                vertex: at.0,
+                source: self.launches[clock].port,
+                spread: self.spread_at(at),
+                insertion_spread: None,
+            })
             .collect();
-        let mut waveform = chain.first().map(|&(_, edge, _)| (launch, edge));
-        while let Some((clock, edge)) = waveform {
-            let Some(source) = self.source_paths.get(clock) else {
-                break;
-            };
+        while let Some(source) = self.source_paths.get(clock) {
             let insertion = &source.insertion[analysis.index()][edge.index()];
             let Some(master) = insertion.master else {
                 break;
             };
-            // The pins of the bound selected under `analysis`, each with
-            // the spread on the edge that path has there: two generated
-            // paths can meet on their actual insertion paths.
-            pins.extend(insertion.pins.iter().copied());
-            waveform = Some(master);
+            pins.extend(insertion.pins.iter().map(|pin| ClockPin {
+                vertex: pin.vertex,
+                source: self.launches[master.0].port,
+                spread: pin.spread,
+                insertion_spread: Some(if pin.retained { pin.spread } else { 0.0 }),
+            }));
+            (clock, edge) = master;
         }
         pins.reverse();
         pins
-    }
-
-    /// Whether the credit a check gives back stands where the two bounds
-    /// of the insertion of the generated clock `capture` on `edge` leave
-    /// the master on different edges. Both reach the last pin the launch
-    /// path shares with the capture path, `at`, so the late bound, read
-    /// like the launch under `analysis` of the check, must reach `at` no
-    /// more than 1 ps after the launch path does: OpenSTA 3.1.0 states no
-    /// credit beyond that, an early arrival exactly 1 ps later refused
-    /// and a late one exactly 1 ps later accepted. A launch by a primary
-    /// clock is read under `analysis` alone; a hold check launched by a
-    /// generated clock reads both bounds. A launch from a pin the late
-    /// bound does not cross behind the generated pin keeps the credit
-    /// whatever the bounds say: the generated pin itself, whose clocks
-    /// share their source latency, or a pin on the early bound alone,
-    /// where the launch meets the capture on that bound.
-    pub(super) fn insertion_agrees(
-        &self,
-        analysis: Analysis,
-        launch: usize,
-        launch_path: &[(VertexId, Bounds)],
-        capture: usize,
-        edge: Transition,
-        at: VertexId,
-    ) -> bool {
-        let Some(source) = self.source_paths.get(capture) else {
-            return true;
-        };
-        let [early, late] = &source.insertion;
-        let (early, late) = (&early[edge.index()], &late[edge.index()]);
-        let (Some(early), Some(late_master)) = (early.master, late.master) else {
-            return true;
-        };
-        if early == late_master {
-            return true;
-        }
-        // A launch from the generated pin itself, as the other mode of a
-        // mux output is, shares the clock's own early and late source
-        // latency; a launch by a generated clock from a pin the late bound
-        // does not cross meets the capture elsewhere. Neither is read
-        // against the late bound.
-        let launch_port = self.launches[launch].port;
-        if self.launches[launch].clock.generated.is_some()
-            && !late
-                .pins
-                .get(1..)
-                .is_some_and(|pins| pins.iter().any(|pin| pin.0 == launch_port))
-        {
-            return true;
-        }
-        let Some(late_at) = late.pins.iter().find(|pin| pin.0 == at) else {
-            return false;
-        };
-        let Some(&(_, launch_at)) = launch_path.iter().find(|pin| pin.0 == at) else {
-            return false;
-        };
-        let bounds: Vec<Analysis> =
-            if self.launches[launch].clock.generated.is_some() && analysis == Analysis::Min {
-                ANALYSES.to_vec()
-            } else {
-                vec![analysis]
-            };
-        bounds.iter().all(
-            |&bound| match (late_at.1.get(bound), launch_at.get(bound)) {
-                (Some(late), Some(launch)) => {
-                    let later = late - launch;
-                    if bound == Analysis::Min {
-                        later < INSERTION_TOLERANCE_PS - TOLERANCE_MARGIN_PS
-                    } else {
-                        later <= INSERTION_TOLERANCE_PS + TOLERANCE_MARGIN_PS
-                    }
-                }
-                _ => false,
-            },
-        )
     }
 
     /// The master waveforms already timed at one starting terminal.

@@ -46,8 +46,8 @@ reaches the pin at 71.2 ps through `bufa` and at 79.35 ps through `invb`, so
 | `two_ports.txt` | Two ports of one master clock feed the mux that generates `g`. Both `capture/D` and `q` get 13.5 ps back. |
 | `two_ports.competing.txt` | A second reference `v` sets both requirements at `q` once `g` gets its credit. |
 | `latch_output.txt` | Two latches share an opening clock. The enable controls setup at `y` and the data controls setup at `z`. |
-| `master_launch.txt` | `../clock_modes/clock_modes.v` with `ffb` launched by the primary clock `m` through `ffp` but clocked by `ga`, and `pout`, which `m` launches, an output `ga` references: the two bounds of the insertion of `ga` leave `m` on different edges, and the 2 ps at `ckbuf/Z` come back under both analyses (below) |
-| `master_launch.control.txt` | the same with the early fall of `m` at 2 ps: the late insertion path read early reaches `ckbuf/Z` a full 1 ps after the launch, and nothing comes back under `Min` |
+| `master_launch.txt` | The primary clock `m` launches data to `ffb/D` and `pout`. Both paths share `ckbuf/Z` with the generated clock `ga` and receive 2 ps of credit. |
+| `master_launch.control.txt` | With the early fall of `m` at 2 ps, both early edges of `ga` come from a master rise. Only setup gets credit. |
 | `master_launch.no_crpr.txt`, `master_launch.control.no_crpr.txt` | both with the oracle's credit switched off (`--no-crpr`): no term, and the spread paid in full |
 
 The outputs of `mux.mixed.sdc`, where `ga` reaches `ckmux/Z` 10.15 ps
@@ -92,15 +92,11 @@ credit on this netlist.
 
 ### Different master edges
 
-In `master_launch.v`, `m` launches `ffp` and `ffq` from `ckbuf/Z`, and
-`ga` on `ckmux/Z` clocks `ffb` and references `pout`. The early insertion
-of `ga` passes through `bufa` from the rise of `m`, the late one through
-`invb` from its fall, so the two bounds leave the master on different
-edges. The launch and the capture still share `ckbuf/Z`: the launch rises
-there, the late capture falls there. With `m` 1 ps early and 3 ps late at
-its source on both edges, each edge reaches `ckbuf/Z` 2 ps apart, and
-OpenSTA 3.1.0 gives the lesser of the two back, once, before the check or
-the output delay:
+In [#341](https://github.com/2AMLogic/chronos/issues/341), the primary
+clock `m` launches `ffp` and `ffq`. The rising edge of `ga` on `ckmux/Z`
+clocks `ffb` and references `pout`. The last shared pin is `ckbuf/Z`.
+Each master transition has 2 ps of spread there. OpenSTA 3.1.0 gives
+that spread back once, before the check or the output delay.
 
 | Path | Analysis | Arrival (ps) | Required without credit (ps) | Credit (ps) | Required (ps) | Slack (ps) |
 |---|---|---:|---:|---:|---:|---:|
@@ -109,25 +105,44 @@ the output delay:
 | `ffq → pout` | min | 72 | 77.35 | −2 | 75.35 | −3.35 |
 | `ffq → pout` | max | 77 | 167.2 | +2 | 169.2 | 92.2 |
 
-The credit stands only where the late insertion path, read like the
-launch, reaches the last shared pin within 1 ps of it. The control,
-`master_launch.control.sdc`, puts the early fall of `m` at 2 ps. The late
-capture still falls at `ckbuf/Z` and passes through `invb`, but read early
-it reaches `ckbuf/Z` a full 1 ps after the early launch rises there, and
-OpenSTA 3.1.0 states no credit under `Min`: the hold requirement stays at
-85.9 ps at `ffb/D` and 77.35 ps at `pout`. The early capture rises there
-through `bufa` like the late launch, and the 2 ps come back under `Max` as
-before. An early arrival exactly 1 ps later is refused and a late one
-exactly 1 ps later is accepted. A hold check launched by a generated clock
-reads both bounds; a launch by a clock defined on the generated pin
-itself, as `gb` is for a path `ga` captures in
-[`../clock_modes/`](../clock_modes/README.md), or by a generated clock on
-the early branch alone, keeps the credit whatever the bounds say.
+At a shared insertion pin, the master port and transition selected in
+one analysis must also be retained in the other. The falling edge of
+`ga` matters even for a rising-edge check. The table shows which master
+transition each insertion uses.
 
-OpenSTA 3.1.0 moves that 1 ps where the two branches of the insertion
-differ in load: with any load on the late branch it states the hold credit
-whatever the bounds, and with the early branch loaded much more than the
-late one it states none at all. No capture here depends on either.
+| Constraints | Early rise of `ga` | Early fall | Late rise | Late fall |
+|---|---|---|---|---|
+| `master_launch.sdc` | rise via `bufa` | fall via `bufa` | fall via `invb` | rise via `invb` |
+| `master_launch.control.sdc` | rise via `bufa` | rise via `invb` | fall via `invb` | rise via `invb` |
+
+The control puts the early fall of `m` at 2 ps. The two paths for the
+early fall of `ga` tie and the one through `invb` wins. The late rise of
+`ga` now lacks an early master fall, so the hold requirements stay at
+85.9 ps and 77.35 ps. Setup still gets 2 ps. Changing the master phase
+leaves this selection unchanged. An inverter at `ffb/CK` makes the
+register capture on the fall of `ga`, which retains the master rise
+under both analyses and earns 2 ps on hold too.
+
+The falling delays of `bufa` and `invb` are 20.45 and 21.45 ps for
+these loads. Their difference depends on load and derates. To change
+the winning path without moving either arrival at `ckbuf/Z`, use
+`master_launch.sdc`, set the output delay at `pout` to 9 ps and append
+`set_timing_derate -early -clock -cell_delay 0.9 [get_cells invb]`.
+The early fall of `ga` now uses `invb`, as in the control. The hold
+path at `pout` arrives at 72 ps against 73.35 ps required, a violation
+of 1.35 ps.
+
+The same rule applies to a generated launch and to each ancestor of a
+divided clock. Another generated clock can retain the missing transition
+where its insertion crosses the shared pin. In the control, generating
+a second clock from `clk` at `ffp/CK` retains the early master fall at
+`ckbuf/Z`. Generating it at `ckbuf/A` instead means the two generated
+clocks share the master network only through `ckbuf/A`. Both master
+transitions must then be retained by insertion paths through that pin.
+A late derate of 1.05 on `ckbuf` adds 1.21 ps downstream, leaving the
+shared spread at 2 ps in the base case. The
+[regression tests](../../../output_reconvergence_sta.rs) give the
+netlist and constraint changes for each comparison.
 
 ### Latch openings
 
@@ -157,17 +172,9 @@ against it: 4 ps at `mout` would hide the −2.8 ps hold violation. The
 exclusion is for outputs alone. A register data pin the clock drives, as
 `fk/D`, is given its credit by both.
 
-One case that OpenSTA 3.1.0 credits is not modeled, and no capture here
-depends on it:
-
-- An input delay that counts from a propagated generated clock, at a
-  register the same clock captures
-  ([#340](https://github.com/2AMLogic/chronos/issues/340)).
-
-A launch by the master itself against a generated clock whose early and
-late insertion paths leave it on different edges is modeled since
-[#341](https://github.com/2AMLogic/chronos/issues/341), under
-[Different master edges](#different-master-edges) above.
+OpenSTA 3.1.0 also credits an input delay that counts from a propagated
+generated clock at a register the same clock captures. Chronos still
+omits this credit ([#340](https://github.com/2AMLogic/chronos/issues/340)).
 
 ## Reproducing a capture
 
@@ -221,6 +228,6 @@ there, within 0.0001 ps. At latch data pins the comparison accounts for
 [unused borrowing time](../latches/README.md#comparison-with-opensta)
 and checks both the borrow and its limit. The `--no-crpr` capture is compared with the
 analysis under `AnalysisOptions::clock_reconvergence` off. It also checks
-that the slack of each output pin in `TimingResult::slacks` is the slack of
-the path reported to it, and it runs the program again on every case
-whenever OpenSTA is installed.
+that `TimingResult::slacks` agrees with the reported path slack at output
+pins and at `ffb/D` in both master launch cases. It repeats each captured
+case whenever OpenSTA is installed.

@@ -698,21 +698,20 @@
 //! [`Adjustment::HoldReconvergence`]. The term follows the uncertainty of
 //! the clock and precedes the check, and a zero credit states no term.
 //!
-//! The same rule credits a launch by the master itself against a generated
-//! clock whose early and late insertion paths leave it on different edges,
-//! as through an inverter on one side of a mux and a buffer on the other:
-//! the paths share the master's network up to the branch, and the lesser
-//! spread there is given back. The credit stands only where the late
-//! insertion path, read like the launch under the analysis of the check,
-//! reaches the last shared pin no more than 1 ps after the launch path
-//! does; OpenSTA 3.1.0 states none beyond that, an early arrival exactly
-//! 1 ps later refused and a late one exactly 1 ps later accepted. A hold
-//! check launched by a generated clock reads both bounds. A launch from a
-//! pin the late insertion path does not cross behind the generated pin
-//! keeps its credit whatever the bounds say: a clock defined on the
-//! generated pin itself, whose clocks share their source latency, or a
-//! generated clock on the early branch alone, which meets the capture on
-//! that branch.
+//! A generated clock can select different master transitions for the
+//! early and late insertion of one edge. Follow the selected source edge
+//! through each generation on both the launch and capture paths. At a
+//! shared insertion pin, the selected master port and transition must
+//! survive in the opposite analysis too. Either edge of the generated
+//! clock can retain them, or another insertion can retain them on the
+//! same pin transition. For example, if both early edges select the
+//! master rise, a late path from its fall has no early spread to credit
+//! there unless another insertion retains the fall.
+//!
+//! Two generated clocks compare their insertion paths up to the last
+//! pin on the same clock network. Both transitions need retained paths
+//! through that pin under the opposite analysis. Where both paths use
+//! the same generated source, its own network supplies the spread.
 //!
 //! An ideal clock contributes no shared network latency.
 //! A branch derived through inversion still has the same source, and a
@@ -4271,7 +4270,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         self.propagate(&endpoints, None)?;
         endpoints.retain(|ep| self.active_endpoint(ep, &self.clock_uses));
         let unchecked_gates = self.infer_gating(&mut endpoints);
-        self.source_paths = self.source_paths()?;
+        self.source_paths = self.reconvergence_paths()?;
         let mut paths = Vec::new();
         let mut seen = vec![false; self.constraints.exceptions.len()];
         let mut untimed = Vec::new();
@@ -7555,7 +7554,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         capture: (VertexId, Transition, Arrival),
         analysis: Analysis,
     ) -> f64 {
-        let Some((capture_launch, _)) = capture.2.tag.clock() else {
+        let Some((capture_launch, capture_edge)) = capture.2.tag.clock() else {
             return 0.0;
         };
         let clock = self.launches[capture_launch];
@@ -7579,42 +7578,28 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         let Some(capture_chain) = self.clock_chain(analysis.opposite(), capture) else {
             return 0.0;
         };
-        let launch_path = self.whole_clock_path(analysis, event.source, launch_path);
-        let capture_path =
-            self.whole_clock_path(analysis.opposite(), capture_launch, &capture_chain);
-        let root = |path: &[(VertexId, generated::Bounds)]| path.first().map(|at| at.0);
+        let launch_path =
+            self.whole_clock_path(analysis, (event.source, event.source_edge), launch_path);
+        let capture_path = self.whole_clock_path(
+            analysis.opposite(),
+            (capture_launch, capture_edge),
+            &capture_chain,
+        );
+        let root = |path: &[generated::ClockPin]| path.first().map(|at| at.vertex);
         // One generated waveform has a common source pin even when its
         // early and late insertion paths start at different master ports.
         // Distinct launches still need a common physical root.
         if event.source != capture_launch && root(&launch_path) != root(&capture_path) {
             return 0.0;
         }
-        let Some((at, launch_bounds, capture_bounds)) =
-            capture_path.iter().rev().find_map(|capture_at| {
-                launch_path
-                    .iter()
-                    .find(|launch_at| launch_at.0 == capture_at.0)
-                    .map(|launch_at| (capture_at.0, launch_at.1, capture_at.1))
-            })
-        else {
+        let Some(common) = capture_path.iter().rev().find_map(|capture_at| {
+            launch_path
+                .iter()
+                .rev()
+                .find_map(|launch_at| launch_at.common(capture_at))
+        }) else {
             return 0.0;
         };
-        // Where the two bounds of a generated capture's insertion leave
-        // the master on different edges, the late bound read like the
-        // launch has to agree with it at the last shared pin.
-        if event.source != capture_launch
-            && !self.insertion_agrees(
-                analysis,
-                event.source,
-                &launch_path,
-                capture_launch,
-                capture.1,
-                at,
-            )
-        {
-            return 0.0;
-        }
-        let common = launch_bounds.spread().min(capture_bounds.spread());
         match event.kind {
             LaunchKind::LatchOpening { borrow } => (common - borrow).max(0.0),
             _ => common,
