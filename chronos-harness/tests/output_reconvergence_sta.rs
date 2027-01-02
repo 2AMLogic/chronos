@@ -915,6 +915,92 @@ const MASTER: &str = include_str!("data/opensta/output_reconvergence/master_laun
 const CONTROL: &str = include_str!("data/opensta/output_reconvergence/master_launch.control.sdc");
 const DESIGN: &str = include_str!("data/opensta/output_reconvergence/master_launch.v");
 
+fn mux_clocks(base: &str, target: &str, edges: &str) -> String {
+    let base = base
+        .replace("-period 100", "-period 54")
+        .replace("[get_pins ckmux/Z]", "[get_pins ffb/CK]")
+        .replace("-master_clock ga", "-master_clock m");
+    format!(
+        "{base}create_generated_clock -name k -source [get_ports clk] \
+         -master_clock m {edges} [get_pins {target}]\n\
+         set_propagated_clock [get_clocks k]\n\
+         set_output_delay -min -37 -clock ga [get_ports cout]\n"
+    )
+}
+
+/// The late rise of ga reaches ckmux/Z from a master fall. Its early
+/// counterpart there needs a rising mux output too. Starting k on the
+/// inverter takes that path away from m. Starting it at ffc/CK leaves
+/// both master transitions on the mux output for both insertions.
+#[test]
+fn a_generated_clock_on_one_mux_branch_changes_the_shared_master_arrivals() -> R<()> {
+    for (base, target, edges, capture, spread) in [
+        (MASTER, "invb/ZN", "-divide_by 1", "m", 0.0),
+        (MASTER, "ffc/CK", "-divide_by 1", "k", 2.0),
+        // Neither early insertion retains the master fall in the
+        // control. Explicit edges on k retain it on the falling mux
+        // output, and the ordinary path supplies the required rise.
+        (CONTROL, "ffc/CK", "-divide_by 1", "k", 0.0),
+        (CONTROL, "ffc/CK", "-edges {1 2 3}", "k", 1.0),
+    ] {
+        let text = mux_clocks(base, target, edges);
+        for enabled in [true, false] {
+            let run = analyze_text("master_launch", &text, enabled)?;
+            let credit = if enabled { spread } else { 0.0 };
+            assert_master_path(
+                &run,
+                "ffc/D",
+                Analysis::Max,
+                capture,
+                [114.85, 114.35 + credit, -0.5 + credit],
+                credit,
+            )?;
+            assert_master_path(
+                &run,
+                "cout",
+                Analysis::Min,
+                "ga",
+                [118.424, 119.35 - credit, -0.926 + credit],
+                -credit,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_divider_insertion_tracks_the_master_before_its_source_pin() -> R<()> {
+    // The early insertion of gd goes through bufa even when k starts
+    // there. Seeding gd from the remaining ordinary m path at ffdiv/CK
+    // would instead retain a spurious early master fall through invb.
+    let text = mux_clocks(CONTROL, "bufa/Z", "-divide_by 1");
+    let from_port = text.replace("[get_pins ffdiv/CK]", "[get_ports clk]");
+    for sdc in [&text, &from_port] {
+        let run = analyze_text("master_launch", sdc, true)?;
+        assert_master_path(
+            &run,
+            "ffc/D",
+            Analysis::Max,
+            "m",
+            [114.85, 96.5, -18.35],
+            0.0,
+        )?;
+    }
+
+    // Moving k to invb leaves the late insertion through that branch
+    // intact too, including when timing the divider itself.
+    let text = mux_clocks(MASTER, "invb/ZN", "-divide_by 1");
+    let run = analyze_text("master_launch", &text, true)?;
+    assert_master_path(
+        &run,
+        "ffd/D",
+        Analysis::Min,
+        "gd",
+        [100.17, 117.968, -17.798],
+        0.0,
+    )
+}
+
 #[test]
 fn derating_the_other_insertion_edge_changes_credit_at_the_shared_pin() -> R<()> {
     // Switching the early fall of ga to invb drops the master fall from

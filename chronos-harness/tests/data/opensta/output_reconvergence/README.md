@@ -137,12 +137,41 @@ divided clock. Another generated clock can retain the missing transition
 where its insertion crosses the shared pin. In the control, generating
 a second clock from `clk` at `ffp/CK` retains the early master fall at
 `ckbuf/Z`. Generating it at `ckbuf/A` instead means the two generated
-clocks share the master network only through `ckbuf/A`. Both master
-transitions must then be retained by insertion paths through that pin.
+clocks share the master network only through `ckbuf/A`. Ordinary
+propagation of `m` stops there, so both master transitions must then
+be retained by insertion paths through that pin.
 A late derate of 1.05 on `ckbuf` adds 1.21 ps downstream, leaving the
 shared spread at 2 ps in the base case. The
 [regression tests](../../../output_reconvergence_sta.rs) give the
 netlist and constraint changes for each comparison.
+
+### A generated clock on one mux branch
+
+Move `ga` to `ffb/CK`, set the period of `m` to 54 ps and make it the
+master of `gd`. Add a propagated clock `k` derived from `clk` with
+`-divide_by 1` and a minimum output delay of −37 ps at `cout` against
+`ga`. The two placements of `k` in the table leave the early and late
+insertions of `ga` unchanged. Times are in ps.
+
+| Target of `k` | Check | Arrival | Credit | Required | Slack |
+|---|---|---:|---:|---:|---:|
+| `invb/ZN` | `ffc/D` setup | 114.85 | 0 | 114.35 | −0.5 |
+| `invb/ZN` | `cout` hold | 118.424 | 0 | 119.35 | −0.926 |
+| `ffc/CK` | `ffc/D` setup | 114.85 | +2 | 116.35 | 1.5 |
+| `ffc/CK` | `cout` hold | 118.424 | −2 | 117.35 | 1.074 |
+
+The late rise of `ga` comes from a fall of `m` via `invb`. The early
+fall of `ga` retains that master edge via `bufa`, where it drives a
+fall at `ckmux/Z`. Credit still needs an early **rise** at that pin
+from the same master fall. With `k` at `invb/ZN`, the ordinary rise via
+the inverter belongs to `k`. With `k` at `ffc/CK`, it belongs to `m`
+and supplies the missing rise even though both paths are insertions.
+Disabling credit gives the first two rows for either placement.
+
+Insertion searches can cross a sibling clock's source even when
+ordinary propagation stops there. For instance, `gd` takes its late
+path via `invb` even with `k` on that branch. Its path from `clk` must
+still pass through the named `-source` pin `ffdiv/CK`.
 
 ### Latch openings
 

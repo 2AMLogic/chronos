@@ -700,18 +700,23 @@
 //!
 //! A generated clock can select different master transitions for the
 //! early and late insertion of one edge. Follow the selected source edge
-//! through each generation on both the launch and capture paths. At a
-//! shared insertion pin, the selected master port and transition must
-//! survive in the opposite analysis too. Either edge of the generated
-//! clock can retain them, or another insertion can retain them on the
-//! same pin transition. For example, if both early edges select the
-//! master rise, a late path from its fall has no early spread to credit
-//! there unless another insertion retains the fall.
-//!
-//! Two generated clocks compare their insertion paths up to the last
-//! pin on the same clock network. Both transitions need retained paths
-//! through that pin under the opposite analysis. Where both paths use
+//! through each generation on both the launch and capture paths, up to
+//! the last shared pin on the same clock network. Where both paths use
 //! the same generated source, its own network supplies the spread.
+//!
+//! Each insertion needs a counterpart at that pin under the opposite
+//! analysis, with the same master port, master edge and local transition.
+//! A selected insertion through the pin can supply it directly. If the
+//! master waveform is retained by either edge of this generated clock
+//! or by another insertion through the pin, an ordinary arrival of that
+//! waveform on the required pin transition also suffices. This applies
+//! even when comparing two insertions.
+//!
+//! For example, a master fall can reach a mux output as a rise via an
+//! inverter and as a fall via a buffer. Selecting the fall through the
+//! buffer preserves the master edge. The rise still needs a path of
+//! its own. Starting a new clock on the inverter output stops ordinary
+//! propagation of the master there, even though an insertion can cross it.
 //!
 //! An ideal clock contributes no shared network latency.
 //! A branch derived through inversion still has the same source, and a

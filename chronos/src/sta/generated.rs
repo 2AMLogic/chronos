@@ -20,8 +20,8 @@ use std::collections::BTreeSet;
 use super::exceptions::Tag;
 use super::{
     allow_missing_table, carries, clock_to_output, Analysis, AnalysisOptions, Analyzer, Arrival,
-    ArrivalTag, ClockPropagation, GeneratedSource, StaError, TimingConstraints, Trace, Transition,
-    VertexId, ANALYSES, EDGES_BY_INDEX,
+    ArrivalTag, Arrivals, ClockPropagation, GeneratedSource, StaError, TimingConstraints, Trace,
+    Transition, VertexId, ANALYSES, EDGES_BY_INDEX,
 };
 use crate::graph::TimingGraph;
 use crate::netlist::Netlist;
@@ -52,18 +52,14 @@ struct InsertionPin {
     vertex: VertexId,
     edge: Transition,
     spread: f64,
-    /// A selected insertion also passes this pin on this master waveform
-    /// and local transition in the opposite analysis.
-    retained: bool,
 }
 
-/// An arrival in the insertion search is only a candidate. For example,
-/// if both early edges of a mux select the master rise, the late path
-/// from the master fall has no early counterpart for reconvergence.
-/// Either edge of the same generated clock can retain that waveform.
-/// Another generated clock can also retain it where its insertion crosses
-/// the same pin on the same transition.
-fn retain_shared_spreads(paths: &mut [SourcePath]) {
+/// The insertion search can cross another generated clock's source,
+/// where ordinary propagation stops. An opposite bound from that search
+/// counts if a selected insertion actually takes it. An ordinary arrival
+/// can also supply the local transition of a master waveform retained
+/// by this generated clock or by another insertion at the pin.
+fn retain_shared_spreads(paths: &mut [SourcePath], arrivals: &[Vec<Arrivals>]) {
     for analysis in ANALYSES {
         let opposite = analysis.opposite().index();
         let mut retained = BTreeSet::new();
@@ -87,10 +83,24 @@ fn retain_shared_spreads(paths: &mut [SourcePath]) {
                 .map(|path| path.master);
             for path in &mut source.insertion[analysis.index()] {
                 let Some(master) = path.master else { continue };
-                let selected = masters.contains(&Some(master));
+                let selected_by_clock = masters.contains(&Some(master));
+                let tag = ArrivalTag::Clock {
+                    launch: master.0,
+                    source_edge: master.1,
+                };
                 for pin in &mut path.pins {
-                    pin.retained = retained.contains(&(master, pin.vertex, pin.edge));
-                    if !pin.retained && !selected {
+                    if retained.contains(&(master, pin.vertex, pin.edge)) {
+                        continue;
+                    }
+                    // At a mux the same master edge may also drive the
+                    // opposite local edge. It preserves the waveform
+                    // but cannot supply the missing transition itself.
+                    let selected_at_pin =
+                        retained.contains(&(master, pin.vertex, pin.edge.opposite()));
+                    let ordinary = &arrivals[opposite][pin.vertex.0];
+                    if !(selected_by_clock || selected_at_pin)
+                        || ordinary.get(tag, pin.edge).is_none()
+                    {
                         pin.spread = 0.0;
                     }
                 }
@@ -106,9 +116,6 @@ pub(super) struct ClockPin {
     pub(super) vertex: VertexId,
     source: VertexId,
     spread: f64,
-    /// For a comparison between two insertions, the spread supported
-    /// by retained paths at this pin. None on an ordinary clock network.
-    insertion_spread: Option<f64>,
 }
 
 impl ClockPin {
@@ -116,12 +123,7 @@ impl ClockPin {
         if self.vertex != other.vertex || self.source != other.source {
             return None;
         }
-        // With no ordinary master path at the shared pin, both master
-        // transitions must be retained there by insertion paths.
-        Some(match (self.insertion_spread, other.insertion_spread) {
-            (Some(a), Some(b)) => a.min(b),
-            _ => self.spread.min(other.spread),
-        })
+        Some(self.spread.min(other.spread))
     }
 }
 
@@ -261,7 +263,7 @@ impl Analyzer<'_, '_> {
     pub(super) fn reconvergence_paths(&self) -> Result<Vec<SourcePath>, StaError> {
         let mut paths = self.source_paths()?;
         if self.clock_reconvergence {
-            retain_shared_spreads(&mut paths);
+            retain_shared_spreads(&mut paths, &self.arrivals);
         }
         Ok(paths)
     }
@@ -278,24 +280,29 @@ impl Analyzer<'_, '_> {
                 pin: source.source.clone(),
             }
         })?;
-        // The sweep stops the master at the generated clock's target. If
-        // that pin is also -source, start at every port of the master.
-        // Otherwise all its launches must pass the one selected terminal.
+        // A sibling generated clock can stop ordinary propagation on a
+        // branch before -source. Trace the entire insertion from the
+        // master's ports so the selected path includes that branch too.
         let seeds: BTreeSet<_> = self
             .launches
             .iter()
             .filter(|at| {
                 at.name == source.master && at.clock.propagation == ClockPropagation::Propagated
             })
-            .map(|at| if through == target { at.port } else { through })
+            .map(|at| at.port)
             .collect();
         if seeds.is_empty() {
             // An ideal master reaches every pin at its edge.
             return Ok(path);
         }
+        if through != target
+            && self.graph.vertices[through.0].level >= self.graph.vertices[target.0].level
+        {
+            return Ok(path);
+        }
         let mut reached = Vec::new();
         for analysis in ANALYSES {
-            reached.push(self.reach(launch, source, &seeds, analysis)?);
+            reached.push(self.reach(target, source, &seeds, through, analysis)?);
         }
         for edge in EDGES_BY_INDEX {
             let selected = source.master_edges.map(|edges| edges[edge.index()]);
@@ -321,49 +328,17 @@ impl Analyzer<'_, '_> {
                         vertex: v,
                         edge,
                         spread: spread(early, late),
-                        retained: false,
                     });
                     match here.from {
                         From::Pin(pin, transition, prior) => {
                             (v, edge, state) = (pin, transition, prior)
                         }
-                        From::Waveform => {
-                            self.waveform_path(analysis, (v, edge), state.waveform, pins);
-                            break;
-                        }
+                        From::Waveform => break,
                     }
                 }
             }
         }
         Ok(path)
-    }
-
-    /// Appends the master's own clock network before the pin and edge `here`.
-    fn waveform_path(
-        &self,
-        analysis: Analysis,
-        (v, edge): (VertexId, Transition),
-        (master, source_edge): (usize, Transition),
-        pins: &mut Vec<InsertionPin>,
-    ) {
-        let tag = ArrivalTag::Clock {
-            launch: master,
-            source_edge,
-        };
-        let Some(arrival) = self.arrivals[analysis.index()][v.0].get(tag, edge) else {
-            return;
-        };
-        let Some(chain) = self.clock_chain(analysis, (v, edge, arrival)) else {
-            return;
-        };
-        for at in chain.iter().rev().skip(1) {
-            pins.push(InsertionPin {
-                vertex: at.0,
-                edge: at.1,
-                spread: self.spread_at(at),
-                retained: false,
-            });
-        }
     }
 
     /// How much later in ps the sweep reaches a pin of a clock network late
@@ -392,7 +367,6 @@ impl Analyzer<'_, '_> {
                 vertex: at.0,
                 source: self.launches[clock].port,
                 spread: self.spread_at(at),
-                insertion_spread: None,
             })
             .collect();
         while let Some(source) = self.source_paths.get(clock) {
@@ -404,7 +378,6 @@ impl Analyzer<'_, '_> {
                 vertex: pin.vertex,
                 source: self.launches[master.0].port,
                 spread: pin.spread,
-                insertion_spread: Some(if pin.retained { pin.spread } else { 0.0 }),
             }));
             (clock, edge) = master;
         }
@@ -412,20 +385,14 @@ impl Analyzer<'_, '_> {
         pins
     }
 
-    /// The master waveforms already timed at one starting terminal.
-    fn seed_master(
-        &self,
-        master: &str,
-        through: VertexId,
-        analysis: Analysis,
-        slots: &mut [Slot; 2],
-    ) {
+    /// The master waveforms at one of the master's source ports.
+    fn seed_master(&self, master: &str, port: VertexId, analysis: Analysis, slots: &mut [Slot; 2]) {
         for edge in EDGES_BY_INDEX {
-            let tag = self.exceptions.advance(0, through.0, edge);
+            let tag = self.exceptions.advance(0, port.0, edge);
             if self.exceptions.cuts_clock(tag) {
                 continue;
             }
-            for arrival in self.arrivals[analysis.index()][through.0].on_edge(edge) {
+            for arrival in self.arrivals[analysis.index()][port.0].on_edge(edge) {
                 let Some((clock, source_edge)) = arrival.tag.clock() else {
                     continue;
                 };
@@ -454,28 +421,41 @@ impl Analyzer<'_, '_> {
     /// sweep found there, whichever branch gives the latency.
     fn reach(
         &self,
-        launch: usize,
+        target: VertexId,
         generated: &GeneratedSource,
         seeds: &BTreeSet<VertexId>,
+        through: VertexId,
         analysis: Analysis,
     ) -> Result<Vec<[Slot; 2]>, StaError> {
-        let target = self.launches[launch].port;
+        let source_level = self.graph.vertices[through.0].level;
         let physical = &self.physical_slews[analysis.index()];
         let mut reached: Vec<[Slot; 2]> = vec![Default::default(); self.graph.vertices.len()];
         for &v in &self.graph.order {
-            if seeds.contains(&v) {
+            let vertex = &self.graph.vertices[v.0];
+            let downstream = vertex.level > source_level;
+            if !downstream && seeds.contains(&v) {
                 self.seed_master(&generated.master, v, analysis, &mut reached[v.0]);
                 continue;
             }
+            // Only the clock network can feed a separate -source pin.
+            // Beyond it, a divider may also contribute clock-to-output
+            // delay unless the insertion is explicitly combinational.
+            let network_only = generated.combinational || (!downstream && through != target);
             for to in EDGES_BY_INDEX {
                 let mut slot = Slot::new();
-                for &e in &self.graph.vertices[v.0].fanin {
+                for &e in &vertex.fanin {
                     let edge = &self.graph.edges[e.0];
-                    // `-combinational` leaves the clock-to-output arc of a
-                    // register on the path out of the clock's latency.
+                    // Every arc advances a level. The first arc past
+                    // -source's level must leave that very terminal.
+                    if downstream
+                        && edge.from != through
+                        && self.graph.vertices[edge.from.0].level <= source_level
+                    {
+                        continue;
+                    }
                     if edge.is_three_state_control()
                         || (self.graph.latch_arc(edge).is_some() && !clock_to_output(edge))
-                        || (generated.combinational && clock_to_output(edge))
+                        || (network_only && clock_to_output(edge))
                     {
                         continue;
                     }
