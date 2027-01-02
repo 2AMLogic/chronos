@@ -14,8 +14,8 @@ The script runs, in the pinned image,
 [`netlist.tcl`](netlist.tcl), builds
 [`sky130_routed`](../../examples/sky130_routed.rs), and writes to
 `target/sky130-routed/`: the routed netlist, DEF and SPEF, `provenance.txt`,
-`summary.md`, `endpoints.csv`, `traces.md` and the OpenSTA command file and
-report. OpenROAD and OpenSTA run as separate programs; nothing of them is
+`summary.md`, `endpoints.csv`, `traces.md`, `arc.md` and the OpenSTA command
+file and report. OpenROAD and OpenSTA run as separate programs; nothing of them is
 linked or vendored. It exits non-zero, and `summary.md` starts
 `**Comparison: INCOMPLETE.**`, when an input cannot be read, a `chronos`
 analysis fails, the oracle is missing or prints an error, or no wire delay
@@ -31,7 +31,10 @@ which includes #241. The files of that run are in [`routed/`](routed):
 [`endpoints.csv`](routed/endpoints.csv) and the
 [paths of the five largest differences](routed/traces.md). Absolute slack
 difference from OpenSTA in ps; one corner (`tt_025C_1v80`), one block. No
-agreement threshold is set.
+agreement threshold is set. A run on 2027-01-02 at commit
+`0e791bfa8639aa65390bc6798ebed9f8416d1b2e`, which added
+[`arc.md`](routed/arc.md), gave the same `endpoints.csv` and `traces.md` byte
+for byte.
 
 | Model | Setup median | p95 | max | Hold median | p95 | max |
 |---|---|---|---|---|---|---|
@@ -77,8 +80,9 @@ effective capacitance of OpenSTA's `dmp_ceff_elmore`, against the total
 capacitance Elmore reads the tables at. The rest is in the arcs that follow
 and about 1.6 ps (for `_1796_/D`) in the required time.
 
-The effective-capacitance models of `chronos` recover little of it: on
-`_1796_/D` their slack is under 3 ps nearer OpenSTA than Elmore's.
+The effective-capacitance models of `chronos` recover 30.4 ps of it on the
+arc, and under 3 ps in the slack of `_1796_/D`; the
+[next section](#the-reset-arc-under-effective-capacitance) says why.
 `two-moment` is nearer on setup, but it changes the wire delay, not the load
 at which this arc is read; its smaller difference is not evidence that the
 arc agrees better.
@@ -90,6 +94,71 @@ reported as incomplete.
 CHRONOS_PROBE_OUT=$PWD/target/sky130-routed-lumped \
     scripts/sky130-routed-probe.sh --delay-calculator lumped_cap
 ```
+
+## The reset arc under effective capacitance
+
+The falling arc `_1876_/RESET_B` to `_1876_/Q`, with 150 ps of slew at
+`RESET_B`, from [`arc.md`](routed/arc.md), which the command at the top of
+this page writes to `target/sky130-routed/`. `--arc <from>,<to>,<edge>` after
+the command names another arc.
+
+| Engine and model | Load used | `Rd` kΩ | `t0` ps | `Tr` ps | `Cd` fF | `Cs` fF | Delay ps | Slew ps |
+|---|---|---|---|---|---|---|---|---|
+| `chronos` `elmore` | total | — | — | — | 892.587 | 892.587 | 3328.066 | 4104.104 |
+| `chronos` `effective-capacitance` | converged | 4.954 | — | step | 883.729 | 911.536 | 3297.643 | 4191.035 |
+| `chronos` `effective-capacitance-ramp` | converged | 4.954 | 262.785 | 0 | 883.729 | 911.536 | 3297.643 | 4191.035 |
+| `chronos` `effective-capacitance-ramp-wire` | converged | 4.954 | 262.785 | 0 | 883.729 | 911.536 | 3297.643 | 4191.035 |
+| OpenSTA `dmp_ceff_elmore` (`report_dcalc`) | its own | not printed | not printed | not printed | 869.449 | 869.449 | 3248.655 | 4180.461 |
+
+OpenSTA reads 3997.945 ps from the transition table at its one effective
+capacitance and states the slew of its driver waveform, 4180.461 ps, instead.
+
+The pi model of the net is `C1` 216.766 fF at the driver, `R` 182.250 Ω and
+`C2` 675.821 fF in both engines (OpenSTA names the two capacitances the other
+way round). Every load lies beyond the last point of the tables, 174.876 fF,
+so both tables are read on their last load segment, 65.882 to 174.876 fF,
+extrapolated about five times as far as they reach.
+
+**Two effects make up the gap between 79.4 ps and 3 ps.**
+
+1. *The slack hides most of what the arc recovers.* `Cd` takes 30.4 ps off
+   the delay, but `Cs` exceeds the total capacitance and adds 86.9 ps to the
+   slew. On the path to `_1796_/D` the next cell, `_1799_`, answers that slew
+   with 26.0 ps more delay. With the smaller changes of the arcs after it,
+   2.8 ps of the arrival difference is left at the endpoint.
+2. *The driver is modelled as a resistance, and this one is not.* This is
+   the other 49.0 ps, and the larger part. `Rd` is the load slope of the
+   delay table, 3.434 ps/fF, over `ln 2`. Behind it a step takes 6131 ps
+   between 20 % and 80 % of the swing into the net as one lump, where the
+   transition table states 4104 ps. No ramp behind `Rd` is faster than the
+   step, so the fit of the two ramp models gives `Tr` = 0, and all three
+   models solve the same step.
+
+The tables show what kind of driver it is. Its transition grows by 4.588 ps/fF,
+1.34 times its delay. A resistance gives 2 (`ln 4 / ln 2`) and a constant
+current 1.2 (`0.6 / 0.5`), so the cell is nearer the current. That decides how
+much of the net is hidden at 50 %. With this pi and this delay slope the step
+behind `Rd` takes 30.4 ps off the delay; a constant current takes off
+`R C2² / (C1 + C2)` = 93.3 ps. The 79.4 ps of OpenSTA lies between the two.
+The test `a_driver_near_a_constant_current_gets_a_step_and_less_shielding` in
+[`ceff.rs`](../../../chronos/src/sta/ceff.rs) holds these numbers without the
+probe.
+
+That the source is the step that differs follows by elimination, as OpenSTA
+does not print its own:
+
+| Step | Evidence |
+|---|---|
+| Pi reduction of the 200-pin tree | The same pi in both engines, to the six decimals OpenSTA prints |
+| Table extrapolation | The same segment in both; at equal load (`lumped_cap`) the delays agree within 0.001 ps |
+| Fallback to the total capacitance | All three solves converged |
+| Clamp of `Cd` to the total capacitance | `Cd` is 8.9 fF below it |
+| Step against ramp source | The fit itself ends at a step, so the three models agree |
+
+This is a limit of the model, not a defect: the solver does what
+[`ceff.rs`](../../../chronos/src/sta/ceff.rs) documents, and its numbers are
+unchanged. Nor does it show that OpenSTA is right. How its source is fitted is
+not printed, and no transistor-level simulation of this arc was run.
 
 ## Inputs, tools and extraction
 

@@ -435,8 +435,13 @@ against OpenSTA 3.1.0.
   also matched by endpoint. With default Elmore, the maximum absolute slack
   differences were 83.4372 ps for setup and 9.4307 ps for hold. The largest
   setup differences follow reset paths. The cell arc driving the unbuffered
-  reset net accounts for 79.4 ps of arrival difference under Elmore. This
-  single-corner comparison reports differences without an agreement threshold.
+  reset net accounts for 79.4 ps of arrival difference under Elmore. The
+  effective-capacitance models recover 30.4 ps of it on the arc, most of
+  which their longer slew costs again in the next cell. The other 49.0 ps
+  comes from modelling the driver as a resistance, where its tables are
+  nearer a constant current
+  ([the reset arc (#347)](chronos-harness/probes/sky130/ROUTED.md#the-reset-arc-under-effective-capacitance)).
+  This single-corner comparison reports differences without an agreement threshold.
   [PR #257](https://github.com/2AMLogic/chronos/pull/257) and
   [routed results and path traces](chronos-harness/probes/sky130/ROUTED.md#result).
 
