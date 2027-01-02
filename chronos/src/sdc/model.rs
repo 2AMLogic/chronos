@@ -2144,53 +2144,6 @@ impl<'n> Constraints<'n> {
         })
     }
 
-    /// Adds `delay` to the input delay of the port of net bit `port`, on the
-    /// bounds that `bound` names or on both, as `set_input_delay -add_delay`
-    /// does. A bound that has a delay for the same clock keeps the earlier
-    /// arrival as its minimum and the later one as its maximum.
-    ///
-    /// # Errors
-    ///
-    /// Returns the errors of [`Self::set_input_delay`].
-    pub fn add_input_delay(
-        &mut self,
-        port: NetId,
-        bound: Option<Bound>,
-        delay: Delay,
-    ) -> Result<(), SdcErrorKind> {
-        self.set_input_delay(
-            port,
-            DelayOptions {
-                bound,
-                add: true,
-                ..Default::default()
-            },
-            delay,
-        )
-    }
-
-    /// [`Constraints::add_input_delay`] for the output delay of a port.
-    ///
-    /// # Errors
-    ///
-    /// Returns the errors of [`Self::set_output_delay`].
-    pub fn add_output_delay(
-        &mut self,
-        port: NetId,
-        bound: Option<Bound>,
-        delay: Delay,
-    ) -> Result<(), SdcErrorKind> {
-        self.set_output_delay(
-            port,
-            DelayOptions {
-                bound,
-                add: true,
-                ..Default::default()
-            },
-            delay,
-        )
-    }
-
     /// Whether a delay against `clock` has to leave `delays`, those of the
     /// port of net bit `port`, as they are: `clock` is defined on the port
     /// itself, and the port has a delay against another reference.
