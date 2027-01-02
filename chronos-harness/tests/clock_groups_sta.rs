@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::{live_oracle, TOLERANCE};
+use common::{live_oracle, near, TOLERANCE};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
@@ -133,14 +133,6 @@ fn latch_differential(case: &str, native: &TimingReport, oracle: &TimingReport) 
             theirs.slack_ps
         );
     }
-}
-
-#[track_caller]
-fn near(actual: f64, expected: f64) {
-    assert!(
-        (actual - expected).abs() < 1e-9,
-        "{actual} is not {expected}"
-    );
 }
 
 fn find<'a>(result: &'a TimingResult, endpoint: &str, analysis: Analysis) -> Option<&'a StaPath> {

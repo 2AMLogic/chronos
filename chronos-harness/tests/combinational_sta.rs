@@ -10,7 +10,7 @@
 
 mod common;
 
-use common::{assert_agrees, live_oracle, TOLERANCE};
+use common::{assert_agrees, live_oracle, near, TOLERANCE};
 use std::error::Error;
 
 use chronos::liberty::{parse as parse_library, Library};
@@ -46,14 +46,6 @@ fn analyze_with(fixture: &Fixture, library: &Library) -> R<(TimingResult, Timing
     let result = sta::analyze(&netlist, &constraints)?;
     let report = TimingReport::from_sta(&netlist.module, &constraints, &result);
     Ok((result, report))
-}
-
-#[track_caller]
-fn near(actual: f64, expected: f64) {
-    assert!(
-        (actual - expected).abs() < 1e-9,
-        "{actual} is not {expected}"
-    );
 }
 
 #[track_caller]

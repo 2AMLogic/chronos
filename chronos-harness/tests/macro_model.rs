@@ -13,7 +13,7 @@
 
 mod common;
 
-use common::live_oracle;
+use common::{live_oracle, near};
 use std::collections::BTreeMap;
 use std::error::Error;
 
@@ -1605,14 +1605,6 @@ fn reset_case(
         flat: leak(flat),
         shared: &["clk"],
     }
-}
-
-#[track_caller]
-fn near(actual: f64, expected: f64) {
-    assert!(
-        (actual - expected).abs() < 1e-9,
-        "{actual} is not {expected}"
-    );
 }
 
 /// The value at (clock slew `clock`, data slew `data`) of the constraint

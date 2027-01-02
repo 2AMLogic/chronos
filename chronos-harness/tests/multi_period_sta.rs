@@ -10,7 +10,7 @@
 
 mod common;
 
-use common::{assert_agrees, live_oracle};
+use common::{assert_agrees, live_oracle, near};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
@@ -81,14 +81,6 @@ fn differential(case: &str, oracle: &TimingReport) -> R<()> {
     let (_, _, native) = analyze(case)?;
     assert_agrees(&native, oracle, case);
     Ok(())
-}
-
-#[track_caller]
-fn near(actual: f64, expected: f64) {
-    assert!(
-        (actual - expected).abs() < 1e-9,
-        "{actual} is not {expected}"
-    );
 }
 
 #[track_caller]

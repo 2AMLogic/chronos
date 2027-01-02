@@ -11,6 +11,28 @@ use chronos_harness::report::*;
 /// last of the four decimals the oracle prints, in ps and in fF.
 pub const TOLERANCE: Tolerance = Tolerance { ps: 1e-4, ff: 1e-4 };
 
+/// How far a computed number may be from the expected one and still equal
+/// it: room for floating-point rounding only, unlike [`TOLERANCE`].
+const EXACT: f64 = 1e-9;
+
+/// Checks a number against the expected one, within [`EXACT`].
+#[track_caller]
+pub fn near(actual: f64, expected: f64) {
+    assert!(
+        (actual - expected).abs() < EXACT,
+        "{actual} is not {expected}"
+    );
+}
+
+/// [`near`], with a failure message that says `what` the number is.
+#[track_caller]
+pub fn near_labelled(actual: f64, expected: f64, what: &str) {
+    assert!(
+        (actual - expected).abs() < EXACT,
+        "{what}: expected {expected}, got {actual}"
+    );
+}
+
 /// Checks a report of `chronos::sta` against a report of the oracle: both
 /// reports validated, then every clock, endpoint and path compared within
 /// [`TOLERANCE`].
