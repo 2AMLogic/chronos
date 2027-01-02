@@ -55,9 +55,9 @@
 //! A simulator that measures no resting state gets the timing tables alone.
 
 use super::flop::{
-    assertion_tables, both_asserted, captured, captured_ok, delay_tables, hold_and_step, kept,
+    assertion_tables, both_asserted, captured, captured_ok, clock_powers, delay_tables, kept,
     named_pin, pulse_powers, recovery_removal_tables, resets, rest_condition, resting_states,
-    setup_hold_tables, state_outputs, term, Bench, Data, Output, Pins, Resets, Resting, Trial,
+    setup_hold_tables, state_outputs, Current, Data, Output, Pins, Resets, Resting, Trial,
 };
 use super::write;
 use super::{
@@ -363,23 +363,6 @@ struct Through<'b> {
     values: Vec<Measurement>,
 }
 
-/// The current a latch draws at rest, by the physical level of its enable,
-/// the level of its data and its stored bit, with the asynchronous pins
-/// inactive. An open latch stores its data, so an entry with the enable at
-/// the level that opens it and the bit unequal to the data is never read.
-type Current = [[[f64; 2]; 2]; 2];
-
-/// The energy of the enable edges at one grid point, by stored bit.
-struct Edges {
-    /// The opening edge with the output unchanged.
-    opening: [f64; 2],
-    /// The closing edge with the output unchanged.
-    closing: [f64; 2],
-    /// Each output's share of the additional energy of an opening edge
-    /// that changes the output.
-    capture: [f64; 2],
-}
-
 /// Measure the leakage of each realizable resting state and the energy of
 /// the enable edges at every grid point, and state the power groups: on
 /// the data's related groups each output's share of the energy of a data
@@ -394,27 +377,25 @@ fn power<'a>(
     let sweep = job.sweep;
     let t = job.thresholds;
     let volts = sweep.corner.voltage;
-    let (opening, closing) = (latch.opening, other(latch.opening));
-    // The index of the enable level that opens the latch, and of the one
-    // that closes it.
-    let open = usize::from(opening == Rise);
-    let closed = 1 - open;
+    // The index of the enable level that opens the latch.
+    let open = usize::from(latch.opening == Rise);
     let (enable_ramp_ps, data_ramp_ps) = (
-        t.ramp_ps(sweep.slews_ps[0], opening)?,
+        t.ramp_ps(sweep.slews_ps[0], latch.opening)?,
         t.ramp_ps(sweep.slews_ps[0], Rise)?,
     );
 
+    let at = Pins {
+        clock: latch.enable,
+        data: latch.data,
+        clock_edge: latch.opening,
+    };
     let Resting {
         pins,
         inactive,
         states,
     } = resting_states(
         cell,
-        &Pins {
-            clock: latch.enable,
-            data: latch.data,
-            clock_edge: opening,
-        },
+        &at,
         &latch.resets,
         (enable_ramp_ps, data_ramp_ps),
         true,
@@ -446,106 +427,14 @@ fn power<'a>(
         ));
     }
 
-    // Subtract the leakage of the rest that follows the edge and the
-    // combined capacitance of all rising outputs of a step.
-    let energy = |supply_fc: f64, rest_ps: f64, amperes: f64, rising_load_ff: f64| {
-        if !supply_fc.is_finite() || !rest_ps.is_finite() || rest_ps < 0.0 {
-            return Err(Error::Measurement(format!(
-                "{}/{}: supply charge {supply_fc} fC over a rest of {rest_ps} ps",
-                cell.name, latch.enable
-            )));
-        }
-        let energy = internal_energy(
-            volts,
-            supply_fc,
-            [0.0, rest_ps],
-            0.0,
-            amperes,
-            rising_load_ff > 0.0,
-            rising_load_ff,
-        );
-        if energy.is_finite() {
-            Ok(energy)
-        } else {
-            Err(Error::Measurement(format!(
-                "{}/{}: enable energy {energy} fJ",
-                cell.name, latch.enable
-            )))
-        }
-    };
-    let observed = &latch.outputs[0];
-    let inverting = observed.inverting;
-    let mut points = Vec::new();
-    for &enable_slew in sweep.slews_ps {
-        let opening_ramp_ps = t.ramp_ps(enable_slew, opening)?;
-        let closing_ramp_ps = t.ramp_ps(enable_slew, closing)?;
-        for &load_ff in sweep.loads_ff {
-            let bench = |data_ramp_ps: f64| Bench {
-                clock: latch.enable,
-                data: latch.data,
-                output: observed.pin,
-                clock_edge: opening,
-                clock_ramp_ps: opening_ramp_ps,
-                clock_return_ramp_ps: closing_ramp_ps,
-                data_ramp_ps,
-                load_ff,
-                reset: None,
-            };
-            let mut point = Edges {
-                opening: [0.0; 2],
-                closing: [0.0; 2],
-                capture: [0.0; 2],
-            };
-            for q in [false, true] {
-                let i = usize::from(q);
-                let [hold, step] = hold_and_step(
-                    job,
-                    observed.pin,
-                    inverting,
-                    q,
-                    bench,
-                    (enable_slew, opening_ramp_ps),
-                )?;
-                // The hold rests open after the measured opening edge and
-                // closed after the closing one, the data at the stored bit.
-                point.opening[i] =
-                    energy(hold.supply_fc[1], hold.rest_ps[1], current[open][i][i], 0.0)?;
-                point.closing[i] = energy(
-                    hold.supply_fc[0],
-                    hold.rest_ps[0],
-                    current[closed][i][i],
-                    0.0,
-                )?;
-                // Every output switches with the state. The supply integral
-                // belongs to the entire cell, even if several pins switch.
-                let rising_outputs = latch
-                    .outputs
-                    .iter()
-                    .filter(|output| captured(q, output.inverting) == Rise)
-                    .count();
-                // The step rests open onto the new bit, the data at it.
-                let capture = energy(
-                    step.supply_fc[1],
-                    step.rest_ps[1],
-                    current[open][1 - i][1 - i],
-                    load_ff * rising_outputs as f64,
-                )?;
-                point.capture[i] = (capture - point.opening[i]) / latch.outputs.len() as f64;
-                if !point.capture[i].is_finite() {
-                    return Err(Error::Measurement(format!(
-                        "{cell}/{} {}: invalid additional capture energy",
-                        observed.pin,
-                        captured(q, inverting),
-                        cell = cell.name
-                    )));
-                }
-            }
-            points.push(point);
-        }
-    }
-
-    let by = |f: &dyn Fn(&Edges) -> f64| points.iter().map(f).collect::<Vec<f64>>();
-    let mut powers = Vec::new();
+    let enable = clock_powers(
+        job,
+        &model.variable1,
+        &latch.outputs,
+        &at,
+        &inactive,
+        &current,
+    )?;
     // Each output's group related to the data holds its equal share of the
     // energy of the data through the open latch, over the data slews and
     // loads. One run's supply charge is the whole cell's, so with several
@@ -564,10 +453,10 @@ fn power<'a>(
                 ..*p
             })
             .collect();
-        loaded_values = job.simulated(latch.data, observed.pin, &loaded)?;
+        loaded_values = job.simulated(latch.data, latch.outputs[0].pin, &loaded)?;
         &loaded_values
     };
-    let mut shares: Vec<Power<'a>> = latch
+    let mut powers: Vec<Power<'a>> = latch
         .outputs
         .iter()
         .map(|output| Power {
@@ -603,54 +492,13 @@ fn power<'a>(
                 cell.name, p
             )));
         }
-        for (output, power) in latch.outputs.iter().zip(&mut shares) {
+        for (output, power) in latch.outputs.iter().zip(&mut powers) {
             // The grid lists the rise and the fall of each point.
             power.keep_max(captured(!data_high, output.inverting), i / 2, share);
         }
     }
-    powers.extend(shares);
-    // The output groups related to the enable hold each output's share of
-    // the opening edge that changes it. The edge already tells the old
-    // bit, so a condition on it would have a consumer weigh the bit twice.
-    for output in &latch.outputs {
-        // The stored bit from which the output rises.
-        let rising = usize::from(captured(false, output.inverting) != Rise);
-        powers.push(Power {
-            pin: output.pin,
-            related: latch.enable,
-            when: None,
-            rise: Some(by(&|e| e.capture[rising])),
-            fall: Some(by(&|e| e.capture[1 - rising])),
-        });
-    }
-    // The enable groups hold the energy of both edges while the output
-    // keeps its level, for each stored bit. They were measured with the
-    // asynchronous pins inactive, so their conditions require it.
-    for q in 0..2 {
-        let (opened, shut) = (by(&|e| e.opening[q]), by(&|e| e.closing[q]));
-        let (rise, fall) = if opening == Rise {
-            (opened, shut)
-        } else {
-            (shut, opened)
-        };
-        let stored = if q == 0 {
-            format!("!{}", model.variable1)
-        } else {
-            model.variable1.clone()
-        };
-        let mut condition: Vec<String> = inactive
-            .iter()
-            .map(|(pin, high)| term(pin, *high))
-            .collect();
-        condition.push(stored);
-        powers.push(Power {
-            pin: latch.enable,
-            related: latch.enable,
-            when: Some(condition.join("&")),
-            rise: Some(rise),
-            fall: Some(fall),
-        });
-    }
+    powers.extend(enable.outputs);
+    powers.extend(enable.clock);
     // Isolated input edges, including reset edges that switch outputs.
     powers.extend(pulse_powers(
         job,
