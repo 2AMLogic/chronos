@@ -49,18 +49,6 @@ pub enum Transition {
     Fall,
 }
 
-impl Transition {
-    /// The character OpenSTA prints in front of a rising or falling pin:
-    /// `^` for rise, `v` for fall.
-    pub fn from_report_marker(marker: &str) -> Option<Self> {
-        match marker {
-            "^" => Some(Self::Rise),
-            "v" => Some(Self::Fall),
-            _ => None,
-        }
-    }
-}
-
 impl fmt::Display for Transition {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
