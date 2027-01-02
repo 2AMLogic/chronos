@@ -26,7 +26,7 @@
 
 mod common;
 
-use common::{assert_agrees, live_oracle, TOLERANCE};
+use common::{assert_agrees, live_oracle, near_labelled as near, TOLERANCE};
 use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
@@ -143,14 +143,6 @@ fn differential(
     let oracle = oracle.unwrap_or_else(|error| panic!("{name}: {error}"));
     assert_agrees(&native, &oracle, &name);
     Ok((constraints, result, native))
-}
-
-#[track_caller]
-fn near(actual: f64, expected: f64, what: &str) {
-    assert!(
-        (actual - expected).abs() < 1e-9,
-        "{what}: expected {expected}, got {actual}"
-    );
 }
 
 #[track_caller]

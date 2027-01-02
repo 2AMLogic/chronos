@@ -29,7 +29,7 @@
 
 mod common;
 
-use common::{assert_agrees, live_oracle, TOLERANCE};
+use common::{assert_agrees, live_oracle, near_labelled as near, TOLERANCE};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
@@ -155,14 +155,6 @@ fn report_of(case: &str, result: &TimingResult) -> R<TimingReport> {
 
 fn captured(case: &str) -> R<TimingReport> {
     Ok(parse_report(&read(&format!("{case}.txt"))?)?)
-}
-
-#[track_caller]
-fn near(actual: f64, expected: f64, what: &str) {
-    assert!(
-        (actual - expected).abs() < 1e-9,
-        "{what}: expected {expected}, got {actual}"
-    );
 }
 
 /// What reaches `pin` as data on `edge` under `analysis`: its arrival and

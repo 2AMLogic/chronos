@@ -18,7 +18,7 @@
 
 mod common;
 
-use common::{assert_agrees, live_oracle, TOLERANCE};
+use common::{assert_agrees, live_oracle, near, TOLERANCE};
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -188,14 +188,6 @@ fn path<'a>(timing: &'a TimingResult, endpoint: &str, analysis: Analysis) -> Opt
 #[track_caller]
 fn timed<'a>(timing: &'a TimingResult, endpoint: &str, analysis: Analysis) -> &'a sta::Path {
     path(timing, endpoint, analysis).unwrap_or_else(|| panic!("no {analysis} path to {endpoint}"))
-}
-
-#[track_caller]
-fn near(actual: f64, expected: f64) {
-    assert!(
-        (actual - expected).abs() < 1e-9,
-        "{actual} is not {expected}"
-    );
 }
 
 #[test]
