@@ -5,7 +5,7 @@ use chronos::sta::Transition;
 use chronos_char::{
     characterize, Corner, Error, Measurement, Ngspice, Rest, SetupHold, Simulator, Stimulus, Sweep,
 };
-use common::value;
+use common::{energy, value};
 use std::cell::RefCell;
 use std::process::Command;
 
@@ -68,10 +68,6 @@ fn crossing(ramp: f64, tau: f64, fraction: f64) -> f64 {
         }
     }
     hi
-}
-
-fn energy(table: &Option<PowerTable>, slew: f64, load: f64) -> f64 {
-    table.as_ref().expect("a power table").eval(slew, load)
 }
 
 #[test]

@@ -7,16 +7,14 @@
 
 mod common;
 
-use chronos::liberty::{
-    parse, Cell, Expr, InternalPower, Library, PowerTable, TimingSense, TimingType,
-};
+use chronos::liberty::{parse, Cell, Expr, InternalPower, Library, TimingSense, TimingType};
 use chronos::sta::Transition::{self, Fall, Rise};
 use chronos_char::{
     characterize, characterize_with_report, Assertion, Capture, Check, Corner, Error, Limits,
     Measurement, Ngspice, Outcome, Reset, Rest, SetupHold, Simulator, Stimulus, Sweep, Toggle,
     Toggled,
 };
-use common::{check_on, value};
+use common::{check_on, energy, value};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::process::Command;
@@ -2111,10 +2109,6 @@ impl PowerRecorded<'_> {
                 0.0
             }
     }
-}
-
-fn energy(table: &Option<PowerTable>, slew: f64, load: f64) -> f64 {
-    table.as_ref().expect("a power table").eval(slew, load)
 }
 
 /// Independent cycle with the same rail-to-rail slew, loads on every

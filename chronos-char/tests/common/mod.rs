@@ -11,7 +11,7 @@ pub mod power_deck;
 #[allow(dead_code)]
 pub mod pulse;
 
-use chronos::liberty::{Expr, Library, Table, TimingArc, TimingType, Variable};
+use chronos::liberty::{Expr, Library, PowerTable, Table, TimingArc, TimingType, Variable};
 use chronos::sta::{self, Adjustment, Analysis, Transition};
 use chronos::{netlist, sdc};
 
@@ -53,6 +53,12 @@ pub fn value(table: &Option<Table>, x: f64, y: f64) -> f64 {
         panic!("missing 2D table")
     };
     table.eval(x, y)
+}
+
+/// The energy in a power table at an input slew and a load.
+#[allow(dead_code)]
+pub fn energy(table: &Option<PowerTable>, slew: f64, load: f64) -> f64 {
+    table.as_ref().expect("a power table").eval(slew, load)
 }
 
 /// The timing arc of the given type on a cell's pin.
