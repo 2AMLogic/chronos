@@ -125,6 +125,28 @@ leaves 74 ps unused in both tools. Chronos subtracts the margin from
 the limit (9 ps borrowed of 83 ps). OpenSTA charges it at the opening
 (11 ps of 85 ps).
 
+A `set_max_delay` to D takes the place of the closing edge, and the window
+moves with it. For these rows `din` has only
+`set_input_delay 6 -clock ga -clock_fall`, the output delay is 100 ps, and
+the bound is `-to [get_pins latch1/D]`. Data arrives at 72 ps. The credited
+opening is the bound plus 46 ps of early latency and 20 ps of credit, less
+the 100 ps width.
+
+| Bound (ps) | Credited opening (ps) | Borrowed, both tools (ps) | Limit (ps) | Chronos setup slack (ps) |
+|---:|---:|---:|---:|---:|
+| 6 | −28 | 100 | 100 | 0 |
+| 7 | −27 | 99 | 100 | 1 |
+| 8 | −26 | 98 | 100 | 2 |
+
+With `--no-crpr` and the 7 ps bound both tools give −19 ps of slack. Chronos
+reports the 119 ps the data would need, OpenSTA the 100 ps it can have.
+
+The tools differ when the rise of `ga` launches the same data. Chronos gives
+the same numbers as for the fall. OpenSTA applies the bound at the opening
+edge and lends the window after it: at 7 ps it reports nothing borrowed and
+1 ps of slack, and with `set_input_delay 30` 23 ps borrowed and 0 ps of slack,
+where Chronos reports −23 ps.
+
 ## What is not given back
 
 Both tools give nothing back to an output delay that counts from a primary,

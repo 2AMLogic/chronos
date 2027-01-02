@@ -1040,7 +1040,7 @@ use slew::SlewScale;
 use clock_paths::ClockUses;
 use clock_relations::ClockRelations;
 use edges::{
-    gate_hold_edges, high_time, paired_edges, unclocked_edges, ClockEdge, PairError,
+    gate_hold_edges, high_time, low_time, paired_edges, unclocked_edges, ClockEdge, PairError,
     MAX_COMMON_CYCLES,
 };
 use exceptions::{Capture, Origin, Requirement, Tag};
@@ -3891,9 +3891,6 @@ struct Times {
     capture: f64,
     /// How much later in ps the pins of the data path are reported.
     data_shift: f64,
-    /// What of [`Times::data_shift`] puts the data on the cycle of the edge
-    /// pair; none of it removes a waveform phase.
-    pair_shift: f64,
     /// How much later in ps the pins of the capture clock network are
     /// reported.
     capture_shift: f64,
@@ -7371,9 +7368,15 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                             check: check.map(|check| check.adjustment(value)),
                         },
                     )?;
-                    times.borrow = window.map(|window| {
-                        window.borrow(data.time + times.pair_shift, times.capture, value)
-                    });
+                    // Under a delay bound both the arrival and the capture
+                    // count without their waveform phases, and the bound is
+                    // the time the latch closes at, less its latency.
+                    let bound = match requirement {
+                        Requirement::Delay(bound) => bound,
+                        Requirement::CycleOffset(_) => 0.0,
+                    };
+                    times.borrow = window
+                        .map(|window| window.borrow(times.arrival, times.capture + bound, value));
                     times.check = check.and_then(Checked::kind);
                     times.check_derate = (check_derate != 1.0).then_some(check_derate);
                     visit(tag, edge, data, capture, times);
@@ -7421,7 +7424,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             .unwrap_or_default();
         let launch_period = launch.map_or(period, |launch| launch.period);
         let mut adjustments = Vec::new();
-        let (data_shift, pair_shift, capture, capture_shift) = match requirement {
+        let (data_shift, capture, capture_shift) = match requirement {
             Requirement::CycleOffset(offset) => {
                 // The edges module pairs the launch edge with the closest
                 // capture edge after it for setup, and the capture edge with
@@ -7478,7 +7481,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     }
                 };
                 let shift = capture_shift + multicycle;
-                (data_shift, data_shift, clock_time + shift, shift)
+                (data_shift, clock_time + shift, shift)
             }
             Requirement::Delay(bound) => {
                 // Remove waveform phase on both sides, keeping latency.
@@ -7489,7 +7492,6 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 });
                 (
                     -launch.map_or(0.0, |launch| launch.propagated),
-                    0.0,
                     clock_time - capture_phase,
                     bound - capture_phase,
                 )
@@ -7522,7 +7524,6 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             slack,
             capture,
             data_shift,
-            pair_shift,
             capture_shift,
             adjustments,
             borrow: None,
@@ -8088,11 +8089,11 @@ fn held_level(clock: &Clock, source: Transition) -> Option<f64> {
     let &[rise, fall, ..] = clock.waveform.as_slice() else {
         return None;
     };
-    let high = high_time(rise, fall, clock.period);
-    Some(match source {
-        Transition::Fall => high,
-        Transition::Rise => (clock.period - high).max(0.0),
-    })
+    let level = match source {
+        Transition::Fall => high_time,
+        Transition::Rise => low_time,
+    };
+    Some(level(rise, fall, clock.period))
 }
 
 /// The edge of the SDC model that `edge` names.

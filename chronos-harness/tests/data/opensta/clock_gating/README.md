@@ -151,6 +151,19 @@ Run the Chronos cases with
 For OpenSTA, use the modified files with the `sta_report` command above,
 select `--top shared_source` and add `--no-crpr` for the uncredited rows.
 
+### A fall past the period
+
+In the three cases above, replace `-divide_by 1` on `g` with
+`-edges {1 2 3} -edge_shift {0 20 0}`. The waveform is then `{0 30}` with a
+20 ps period. Its fall at 30 ps opens the low level that the rise at 40 ps
+closes, 10 ps as before, so every Chronos number in the table stays the same.
+The named inverted clock becomes
+`-edges {2 3 4} -edge_shift {0 20 0}` of `g` in place of
+`-combinational -invert`. OpenSTA 3.1.0 gives the same −17.5 and −20.5 ps for
+that clock. For the OR and the NAND without it, it launches the enable a
+period later and gives +22.5 ps with the credit on and +19.5 ps with it off.
+`a_fall_past_the_period_still_opens_the_low_level_of_an_or` covers the three.
+
 ## A path delay bound at an enable
 
 `set_max_delay` or `set_min_delay` takes the place of the inferred check of its

@@ -749,10 +749,9 @@ set_propagated_clock [get_clocks h]
     Ok(())
 }
 
-/// An OR and a NAND with both inputs inverted must agree. The inverters
-/// add 1 ps to each input, whether or not the inverted clock has a name.
-#[test]
-fn an_or_holds_a_falling_edge_launch_until_the_next_rise() -> R<()> {
+/// `shared_source` with an OR for its gate, and with the same function made
+/// of a NAND with both inputs inverted.
+fn or_and_nand() -> R<[String; 2]> {
     let verilog = read("shared_source.v")?;
     let or = edited(&verilog, &[("AND2 gate", "OR2 gate")]);
     let nand = edited(
@@ -765,6 +764,14 @@ fn an_or_holds_a_falling_edge_launch_until_the_next_rise() -> R<()> {
              NAND2 gate ( .A(nb), .B(ne),",
         )],
     );
+    Ok([or, nand])
+}
+
+/// An OR and a NAND with both inputs inverted must agree. The inverters
+/// add 1 ps to each input, whether or not the inverted clock has a name.
+#[test]
+fn an_or_holds_a_falling_edge_launch_until_the_next_rise() -> R<()> {
+    let [or, nand] = or_and_nand()?;
     let sdc = edited(
         &read("shared_source.sdc")?,
         &[(
@@ -779,6 +786,48 @@ fn an_or_holds_a_falling_edge_launch_until_the_next_rise() -> R<()> {
     );
     let cases = [(&or, &sdc, 0.0), (&nand, &sdc, 1.0), (&nand, &named, 1.0)];
     for (design, constraints, delay) in cases {
+        for (enabled, credit) in [(true, 3.0), (false, 0.0)] {
+            check_enable(
+                design,
+                constraints,
+                enabled,
+                (
+                    Some(CheckKind::GatingHold),
+                    [16.5 + delay, 37.0 + delay - credit, -20.5 + credit],
+                ),
+                (
+                    Some(CheckKind::GatingSetup),
+                    [19.5 + delay, 32.0 + delay + credit, 12.5 + credit],
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// A fall at 30 ps of a 20 ps period opens the level the rise at 40 ps
+/// closes, as the fall at 10 ps does before the rise at 20 ps: moving the
+/// fall by one period changes no hold check at the gate.
+#[test]
+fn a_fall_past_the_period_still_opens_the_low_level_of_an_or() -> R<()> {
+    let [or, nand] = or_and_nand()?;
+    let sdc = edited(
+        &read("shared_source.sdc")?,
+        &[
+            ("-divide_by 1", "-edges {1 2 3} -edge_shift {0 20 0}"),
+            (
+                ENABLE,
+                "set_input_delay 2.5 -rise -clock g -clock_fall [get_ports en]",
+            ),
+        ],
+    );
+    let named = format!(
+        "{sdc}\ncreate_generated_clock -name h -source [get_pins cbuf/Z] \
+         -master_clock g -edges {{2 3 4}} -edge_shift {{0 20 0}} [get_pins u1/Z]\n\
+         set_propagated_clock [get_clocks h]\n"
+    );
+    for (design, constraints, delay) in [(&or, &sdc, 0.0), (&nand, &sdc, 1.0), (&nand, &named, 1.0)]
+    {
         for (enabled, credit) in [(true, 3.0), (false, 0.0)] {
             check_enable(
                 design,
@@ -940,6 +989,10 @@ fn a_hold_against_the_rise_covers_the_low_level_before_it() -> R<()> {
                 format!("{clock}\ncreate_clock -name v -period 100 -waveform {{{phase} 110}}");
             near(hold(&wave, "-clock v")?, expected);
         }
+        // The fall at 130 ps opens the level the rise at 200 ps closes.
+        let past = "{0 130} [get_ports clk]";
+        near(hold(past, "-clock c")?, 0.0);
+        near(hold(past, "-clock c -clock_fall")?, -70.0);
         near(hold("{0 100} [get_ports clk]", "-clock c")?, 0.0);
         near(hold("{0 0} [get_ports clk]", "-clock c")?, -100.0);
     }

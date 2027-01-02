@@ -205,6 +205,27 @@ pub(super) fn high_time(rise: f64, fall: f64, period: f64) -> f64 {
     }
 }
 
+/// How long in ps the low level of a waveform with these edges lasts: from
+/// the last fall before a rise to that rise. Edges that coincide leave the
+/// waveform low for its whole period. A fall one or more whole periods after
+/// the rise is at the next rise, and leaves no low level. Any other fall past
+/// the period opens the level that the next rise closes, so unlike
+/// [`high_time`] this is never longer than the period.
+pub(super) fn low_time(rise: f64, fall: f64, period: f64) -> f64 {
+    let close = ROUNDING * (rise.abs() + fall.abs() + period);
+    let high = high_time(rise, fall, period);
+    if high <= close {
+        return period;
+    }
+    let low = (-high).rem_euclid(period);
+    // Only rounding keeps the fall off the rise.
+    if low <= close || period - low <= close {
+        0.0
+    } else {
+        low
+    }
+}
+
 /// The edges the hold check of a clock gate pairs, as [`paired_edges`]
 /// counts them, where `capture` closes the level of the clock the enable
 /// must hold through and `level` is the time in ps that level lasts.
@@ -347,6 +368,30 @@ mod tests {
         ] {
             let found = high_time(rise, fall, 100.0);
             assert!((found - high).abs() < 1e-9, "{rise} {fall}: {found}");
+        }
+    }
+
+    #[test]
+    fn a_low_level_runs_from_the_last_fall_to_the_rise_that_closes_it() {
+        for (rise, fall, low) in [
+            (0.0, 40.0, 60.0),
+            (50.0, 20.0, 30.0),
+            // A fall after the next rise opens the level before the one
+            // after that.
+            (0.0, 130.0, 70.0),
+            (10.0, 240.0, 70.0),
+            // High for whole periods: never low.
+            (10.0, 110.0, 0.0),
+            (-50.0, 50.0, 0.0),
+            (0.0, 200.0, 0.0),
+            (0.3, 100.1 + 0.2, 0.0),
+            // Never high: low for the whole period.
+            (20.0, 20.0, 100.0),
+            (0.1 + 0.2, 0.3, 100.0),
+            (0.3, 0.1 + 0.2, 100.0),
+        ] {
+            let found = low_time(rise, fall, 100.0);
+            assert!((found - low).abs() < 1e-9, "{rise} {fall}: {found}");
         }
     }
 
