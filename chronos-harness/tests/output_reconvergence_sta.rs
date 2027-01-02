@@ -496,6 +496,79 @@ fn both_latch_departures_use_the_opening_at_an_output() -> R<()> {
     Ok(())
 }
 
+/// The opening and closing can share different amounts of clock delay
+/// with the input. The same window applies at D and on the path through Q.
+#[test]
+fn a_latch_lends_the_time_between_its_two_credited_edges() -> R<()> {
+    let base = fs::read_to_string(data("latch_output.sdc"))?;
+    for (delay, fall, enabled, times, borrowed, limit, output_credit) in [
+        (90, 21, true, [156.0, 166.0, 10.0], 90.0, 100.0, 20.0),
+        (9, 6, true, [75.0, 151.0, 76.0], 9.0, 85.0, 20.0),
+        (9, 6, false, [75.0, 146.0, 71.0], 29.0, 100.0, 0.0),
+    ] {
+        let text = format!(
+            "{base}\nset_input_delay {delay} -clock ga [get_ports din]\n\
+            set_clock_latency -source -late -fall {fall} [get_clocks m]\n"
+        );
+        let (report, _) = analyze_text("latch_output", &text, enabled)?;
+        let check = reported(&report, "latch1/D", Analysis::Max)?;
+        let output = reported(&report, "y", Analysis::Max)?;
+        assert_path(check, "ga", times);
+        assert!(near(credit(check), times[1] - 146.0));
+        assert!(near(credit(output), output_credit));
+        for path in [check, output] {
+            let [loan] = path.borrows.as_slice() else {
+                panic!("{}: {:?}", path.endpoint, path.borrows);
+            };
+            assert_eq!(loan.pin, "latch1/D");
+            assert!(near(loan.borrowed_ps, borrowed), "{loan:?}");
+            assert!(near(loan.limit_ps, limit), "{loan:?}");
+        }
+    }
+    Ok(())
+}
+
+/// A delay bound to D moves the window with the closing edge it replaces.
+/// The borrow and the slack still add up to what the latch can lend,
+/// whichever edge launches the data. For the fall and with the credit, the
+/// borrow is the one OpenSTA 3.1.0 reports, before the uncertainty.
+#[test]
+fn a_bounded_latch_borrows_from_the_window_the_bound_closes() -> R<()> {
+    let base = fs::read_to_string(data("latch_output.sdc"))?;
+    let (old, slow) = (
+        "set_input_delay 55 -clock n [get_ports din]",
+        "set_output_delay 195 ",
+    );
+    assert!(base.contains(old) && base.contains(slow));
+    let base = base.replace(old, "").replace(slow, "set_output_delay 100 ");
+    for (bound, uncertainty, enabled, [required, slack], [borrowed, limit]) in [
+        (6, 0, true, [72.0, 0.0], [100.0, 100.0]),
+        (7, 0, true, [73.0, 1.0], [99.0, 100.0]),
+        (8, 0, true, [74.0, 2.0], [98.0, 100.0]),
+        (9, 2, true, [73.0, 1.0], [97.0, 98.0]),
+        // Without the credit the window opens 20 ps earlier.
+        (7, 0, false, [53.0, -19.0], [119.0, 100.0]),
+    ] {
+        for launch in ["", "-clock_fall"] {
+            let text = format!(
+                "{base}\nset_input_delay 6 -clock ga {launch} [get_ports din]\n\
+                 set_max_delay {bound} -to [get_pins latch1/D]\n\
+                 set_clock_uncertainty -setup {uncertainty} [get_clocks ga]\n"
+            );
+            let (report, _) = analyze_text("latch_output", &text, enabled)?;
+            let check = reported(&report, "latch1/D", Analysis::Max)?;
+            assert_path(check, "ga", [72.0, required, slack]);
+            let [loan] = check.borrows.as_slice() else {
+                panic!("{:?}", check.borrows);
+            };
+            assert_eq!(loan.pin, "latch1/D");
+            assert!(near(loan.borrowed_ps, borrowed), "{bound}: {loan:?}");
+            assert!(near(loan.limit_ps, limit), "{bound}: {loan:?}");
+        }
+    }
+    Ok(())
+}
+
 /// A generated clock that is not propagated has no timed network to share:
 /// it still takes its source latency from the master's path, and pays the
 /// 8.15 ps between the two bounds in full.

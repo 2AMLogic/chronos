@@ -75,7 +75,11 @@ at the 73.35 ps of the late reference alone.
 Each reference of an output is given its own credit before the worst is
 kept, so each capture is compared with its own worst paths. The cases of
 [`../output_reconvergence/`](../output_reconvergence/README.md) reduce
-this to a single mode and vary the reference.
+this to a single mode and vary the reference, and those of
+[`../input_reconvergence/`](../input_reconvergence/README.md) do the same
+for an input delay of `din` counting from `ga`: its path to `ffa/D` is
+given the same 8.15 ps back, off the hold requirement and onto the setup
+requirement, before the library check.
 
 ## The same pin as source and target
 

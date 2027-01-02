@@ -1,0 +1,125 @@
+CHRONOS_DESIGN	driven_clock
+CHRONOS_CLOCK	m	100.000000
+CHRONOS_SOURCE	m	clk
+CHRONOS_CLOCK	g	0.000000
+CHRONOS_SOURCE	g	gclock
+Clock                   Period          Waveform
+----------------------------------------------------
+m                     100.0000      0.0000   50.0000
+g                     100.0000      0.0000   50.0000 (generated)
+Startpoint: d (input port clocked by g)
+Endpoint: capture (rising edge-triggered flip-flop clocked by g)
+Path Group: g
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock g (rise edge)
+                              0.0000    0.0000   clock network delay (propagated)
+                              6.0000    6.0000 ^ input external delay
+     1    2.0000   20.0000    0.0000    6.0000 ^ d (in)
+                                                 d (net)
+                   20.0000    0.0000    6.0000 ^ capture/D (DFF)
+                                        6.0000   data arrival time
+
+                              0.0000    0.0000   clock g (rise edge)
+                              0.0000    0.0000   clock source latency
+     1   11.5000   15.7500    6.9000    6.9000 ^ gclock (in)
+                                                 gclock (net)
+                   15.7500    0.0000    6.9000 ^ capture/CK (DFF)
+                              0.0000    6.9000   clock reconvergence pessimism
+                              5.0000   11.9000   library hold time
+                                       11.9000   data required time
+-------------------------------------------------------------------------------------
+                                       11.9000   data required time
+                                       -6.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       -5.9000   slack (VIOLATED)
+
+
+Startpoint: capture (rising edge-triggered flip-flop clocked by g)
+Endpoint: q (output port clocked by g)
+Path Group: g
+Path Type: min
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock g (rise edge)
+                              0.0000    0.0000   clock source latency
+     1   11.5000   20.0000    0.0000    0.0000 ^ gclock (in)
+                                                 gclock (net)
+                   20.0000    0.0000    0.0000 ^ capture/CK (DFF)
+     1    0.0000   14.0000   28.0000   28.0000 v capture/Q (DFF)
+                                                 q (net)
+                   14.0000    0.0000   28.0000 v q (out)
+                                       28.0000   data arrival time
+
+                              0.0000    0.0000   clock g (rise edge)
+                              0.0000    0.0000   clock network delay (propagated)
+                              0.0000    0.0000   clock reconvergence pessimism
+                             -5.0000   -5.0000   output external delay
+                                       -5.0000   data required time
+-------------------------------------------------------------------------------------
+                                       -5.0000   data required time
+                                      -28.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       33.0000   slack (MET)
+
+
+Startpoint: capture (rising edge-triggered flip-flop clocked by g)
+Endpoint: q (output port clocked by g)
+Path Group: g
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock g (rise edge)
+                              0.0000    0.0000   clock source latency
+     1   11.5000   15.7500    6.9000    6.9000 ^ gclock (in)
+                                                 gclock (net)
+                   15.7500    0.0000    6.9000 ^ capture/CK (DFF)
+     1    0.0000   13.1500   29.7250   36.6250 ^ capture/Q (DFF)
+                                                 q (net)
+                   13.1500    0.0000   36.6250 ^ q (out)
+                                       36.6250   data arrival time
+
+                            100.0000  100.0000   clock g (rise edge)
+                              0.0000  100.0000   clock network delay (propagated)
+                              0.0000  100.0000   clock reconvergence pessimism
+                             -5.0000   95.0000   output external delay
+                                       95.0000   data required time
+-------------------------------------------------------------------------------------
+                                       95.0000   data required time
+                                      -36.6250   data arrival time
+-------------------------------------------------------------------------------------
+                                       58.3750   slack (MET)
+
+
+Startpoint: d (input port clocked by g)
+Endpoint: capture (rising edge-triggered flip-flop clocked by g)
+Path Group: g
+Path Type: max
+
+Fanout       Cap      Slew     Delay      Time   Description
+-------------------------------------------------------------------------------------
+                              0.0000    0.0000   clock g (rise edge)
+                              0.0000    0.0000   clock network delay (propagated)
+                              6.0000    6.0000 ^ input external delay
+     1    2.0000   20.0000    0.0000    6.0000 ^ d (in)
+                                                 d (net)
+                   20.0000    0.0000    6.0000 ^ capture/D (DFF)
+                                        6.0000   data arrival time
+
+                            100.0000  100.0000   clock g (rise edge)
+                              0.0000  100.0000   clock source latency
+     1   11.5000   20.0000    0.0000  100.0000 ^ gclock (in)
+                                                 gclock (net)
+                   20.0000    0.0000  100.0000 ^ capture/CK (DFF)
+                              0.0000  100.0000   clock reconvergence pessimism
+                            -13.0000   87.0000   library setup time
+                                       87.0000   data required time
+-------------------------------------------------------------------------------------
+                                       87.0000   data required time
+                                       -6.0000   data arrival time
+-------------------------------------------------------------------------------------
+                                       81.0000   slack (MET)

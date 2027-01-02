@@ -19,7 +19,9 @@
 //! `library hold time`. A [`TimingReport`] lists in `unchecked_clock_gates`
 //! each gate with a clocking output whose active level could not be
 //! determined, as its `enable` and `clock` pins. The rows of a multi-corner
-//! report use `gating_setup` and `gating_hold` in their `check` field.
+//! report use `gating_setup` and `gating_hold` in their `check` field. When
+//! a path delay bound replaces an inferred check, the individual path omits
+//! `check` and the merged row keeps the kind of the check it replaced.
 
 use crate::sta;
 use serde::{Deserialize, Serialize};

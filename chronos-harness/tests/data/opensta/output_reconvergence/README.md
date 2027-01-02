@@ -103,6 +103,50 @@ At a downstream register, transparent data starts a new setup path at D
 without an opening credit. The [clock tree suite](../clock_tree/README.md)
 covers the case where that data controls setup after credit.
 
+The test also runs `latch_output.sdc` with `din` counting from `ga`.
+Append `set_input_delay 90 -clock ga [get_ports din]` to reproduce the
+first row. For the second, use 9 ps instead and append
+`set_clock_latency -source -late -fall 6 [get_clocks m]`.
+
+| Arrival at `latch1/D` (ps) | Opening credit (ps) | Closing credit (ps) | Borrowed (ps) | Limit (ps) | Chronos setup slack (ps) |
+|---:|---:|---:|---:|---:|---:|
+| 156 | 20 | 20 | 90 | 100 | 10 |
+| 75 | 20 | 5 | 9 | 85 | 76 |
+
+OpenSTA 3.1.0 reports the opening credit at `latch1/D`. Chronos checks
+setup at the closing edge and reports that edge's credit. Both measure
+borrowing from the credited opening at 66 ps to the arrival, with a limit
+set by the credited closing at 166 or 151 ps. Chronos reports the same
+borrow and limit on the path through the latch to `y`.
+
+The rows use zero uncertainty. Adding
+`set_clock_uncertainty -setup 2 [get_clocks ga]` to the second case
+leaves 74 ps unused in both tools. Chronos subtracts the margin from
+the limit (9 ps borrowed of 83 ps). OpenSTA charges it at the opening
+(11 ps of 85 ps).
+
+A `set_max_delay` to D takes the place of the closing edge, and the window
+moves with it. For these rows `din` has only
+`set_input_delay 6 -clock ga -clock_fall`, the output delay is 100 ps, and
+the bound is `-to [get_pins latch1/D]`. Data arrives at 72 ps. The credited
+opening is the bound plus 46 ps of early latency and 20 ps of credit, less
+the 100 ps width.
+
+| Bound (ps) | Credited opening (ps) | Borrowed, both tools (ps) | Limit (ps) | Chronos setup slack (ps) |
+|---:|---:|---:|---:|---:|
+| 6 | −28 | 100 | 100 | 0 |
+| 7 | −27 | 99 | 100 | 1 |
+| 8 | −26 | 98 | 100 | 2 |
+
+With `--no-crpr` and the 7 ps bound both tools give −19 ps of slack. Chronos
+reports the 119 ps the data would need, OpenSTA the 100 ps it can have.
+
+The tools differ when the rise of `ga` launches the same data. Chronos gives
+the same numbers as for the fall. OpenSTA applies the bound at the opening
+edge and lends the window after it: at 7 ps it reports nothing borrowed and
+1 ps of slack, and with `set_input_delay 30` 23 ps borrowed and 0 ps of slack,
+where Chronos reports −23 ps.
+
 ## What is not given back
 
 Both tools give nothing back to an output delay that counts from a primary,
@@ -115,18 +159,22 @@ against it: 4 ps at `mout` would hide the −2.8 ps hold violation. The
 exclusion is for outputs alone. A register data pin the clock drives, as
 `fk/D`, is given its credit by both.
 
-Two cases that OpenSTA 3.1.0 credits are not modeled, and no capture here
-depends on either:
+An input delay can earn credit at a register. A
+[combinational path from input to output](../input_reconvergence/README.md#a-combinational-output)
+earns none, even if both ports reference the same generated clock.
 
-- An input delay that counts from a propagated generated clock, at a
-  register the same clock captures
-  ([#340](https://github.com/2AMLogic/chronos/issues/340)).
+One case that OpenSTA 3.1.0 credits is not modeled here, and no capture
+depends on it:
+
 - A launch by the master itself against a generated clock whose early and
   late insertion paths leave the master on different edges, as `ga` does
   here through `bufa` and `invb`: an output that `m` launches and `ga`
   captures, or a register check between the two
   ([#341](https://github.com/2AMLogic/chronos/issues/341)). The rule is the
-  one a check between two registers already follows.
+  one a check between two registers already follows. An input delay that
+  counts from `ga` into a register `m` clocks follows it too: with `m` 1
+  ps early and 3 ps late at its source, OpenSTA 3.1.0 gives the path from
+  `din` to `ffp/D` the 2 ps of `ck1` back, and `chronos::sta` nothing.
 
 ## Reproducing a capture
 
