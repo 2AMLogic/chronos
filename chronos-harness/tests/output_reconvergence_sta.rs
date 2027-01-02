@@ -41,9 +41,11 @@ const TOLERANCE_PS: f64 = 1e-4;
 const CREDIT: &str = "clock reconvergence pessimism";
 
 /// The constraint cases: each with the module it times.
-const CASES: [(&str, &str); 10] = [
+const CASES: [(&str, &str); 12] = [
     ("clock_outputs", "clock_outputs"),
     ("latch_output", "latch_output"),
+    ("master_launch", "master_launch"),
+    ("master_launch.control", "master_launch"),
     ("mux", "clock_modes"),
     ("mux.bounded", "clock_modes"),
     ("mux.competing", "clock_modes"),
@@ -54,9 +56,9 @@ const CASES: [(&str, &str); 10] = [
     ("two_ports.competing", "top"),
 ];
 
-/// The one case captured a second time with the oracle's credit switched
+/// The cases captured a second time with the oracle's credit switched
 /// off, as `<case>.no_crpr.txt`.
-const WITHOUT_CREDIT: &str = "mux.competing";
+const WITHOUT_CREDIT: [&str; 3] = ["mux.competing", "master_launch", "master_launch.control"];
 
 fn data(file: &str) -> PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -74,7 +76,7 @@ fn cells(top: &str) -> PathBuf {
 fn verilog(top: &str) -> R<PathBuf> {
     Ok(match top {
         "clock_modes" => data("../clock_modes/clock_modes.v"),
-        "clock_outputs" | "latch_output" => data(&format!("{top}.v")),
+        "clock_outputs" | "latch_output" | "master_launch" => data(&format!("{top}.v")),
         "top" => data("../clock_tree/mux_shared.v"),
         _ => fixtures::by_name(top)
             .ok_or_else(|| format!("no design {top}"))?
@@ -215,11 +217,9 @@ fn output_credit_matches_the_captured_oracle_reports() -> R<()> {
     for (case, _) in CASES {
         compare(case, format!("{case}.txt"), true)?;
     }
-    compare(
-        WITHOUT_CREDIT,
-        format!("{WITHOUT_CREDIT}.no_crpr.txt"),
-        false,
-    )?;
+    for case in WITHOUT_CREDIT {
+        compare(case, format!("{case}.no_crpr.txt"), false)?;
+    }
     assert!(all.is_empty(), "{}", all.join("\n"));
     Ok(())
 }
@@ -236,15 +236,11 @@ fn output_credit_matches_the_live_oracle() -> R<()> {
             .verilog(verilog(top)?)
             .sdc(data(&format!("{case}.sdc"))))
     };
-    let runs = CASES.iter().map(|(case, _)| (*case, true)).chain(
-        [
-            WITHOUT_CREDIT,
-            "two_ports",
-            "two_ports.competing",
-            "latch_output",
-        ]
-        .map(|case| (case, false)),
-    );
+    let runs = CASES
+        .iter()
+        .map(|(case, _)| (*case, true))
+        .chain(WITHOUT_CREDIT.iter().map(|case| (*case, false)))
+        .chain(["two_ports", "two_ports.competing", "latch_output"].map(|case| (case, false)));
     for (case, credit) in runs {
         let run = if credit {
             run(case)?
@@ -811,5 +807,129 @@ fn a_generated_reference_on_a_clock_buffer_gives_back_the_source_latency_spread(
         "clk",
         [106.465, 44.851, 61.614],
     );
+    Ok(())
+}
+
+/// A register the primary clock `m` launches through `ffp` against one `ga`
+/// clocks, and an output `m` launches that `ga` references. The early
+/// insertion of `ga` passes through `bufa` from the rise of `m`, the late
+/// one through `invb` from its fall, so the launch and the capture reach
+/// `ckbuf/Z` on different edges, 2 ps apart on each. OpenSTA 3.1.0 gives
+/// the 2 ps back under both analyses, once, before the check or the output
+/// delay, and `TimingResult::slacks` reads the same at the output.
+#[test]
+fn a_primary_launch_shares_a_generated_capture_across_master_edges() -> R<()> {
+    let (report, result) = analyze("master_launch", true)?;
+    for (endpoint, analysis, times) in [
+        ("ffb/D", Analysis::Min, [54.85, 83.9, -29.05]),
+        ("ffb/D", Analysis::Max, [59.85, 162.325, 102.475]),
+        ("pout", Analysis::Min, [72.0, 75.35, -3.35]),
+        ("pout", Analysis::Max, [77.0, 169.2, 92.2]),
+    ] {
+        let path = reported(&report, endpoint, analysis)?;
+        assert_path(path, "ga", times);
+        let signed = match analysis {
+            Analysis::Min => -2.0,
+            Analysis::Max => 2.0,
+        };
+        assert!(near(credit(path), signed), "{endpoint} {analysis}");
+        let terms: Vec<_> = path
+            .adjustments
+            .iter()
+            .filter(|term| term.label == CREDIT)
+            .collect();
+        assert_eq!(terms.len(), 1, "{endpoint} {analysis}");
+    }
+    for (analysis, hold, setup) in [(Analysis::Min, 3.55, 5.0), (Analysis::Max, 11.875, 5.0)] {
+        let credit = match analysis {
+            Analysis::Min => Adjustment::HoldReconvergence(2.0),
+            Analysis::Max => Adjustment::SetupReconvergence(2.0),
+        };
+        let check = match analysis {
+            Analysis::Min => Adjustment::Hold(hold),
+            Analysis::Max => Adjustment::Setup(hold),
+        };
+        assert_terms(timed(&result, "ffb/D", analysis)?, &[credit, check]);
+        assert_terms(
+            timed(&result, "pout", analysis)?,
+            &[credit, Adjustment::OutputDelay(setup)],
+        );
+    }
+    assert_pin_slacks(&result, true);
+    Ok(())
+}
+
+/// With the early fall of `m` at 2 ps, the late capture falls at `ckbuf/Z`
+/// only 1 ps after the early launch rises. OpenSTA 3.1.0 withholds the
+/// credit under `Min`, where that late insertion path read early reaches
+/// the shared pin a full 1 ps after the launch, and keeps it under `Max`,
+/// whose early capture rises there through `bufa` like the launch. With
+/// the credit off, both cases state no term and pay the spread in full.
+#[test]
+fn a_late_insertion_path_a_full_picosecond_after_the_launch_gives_nothing_back() -> R<()> {
+    let (report, result) = analyze("master_launch.control", true)?;
+    for (endpoint, analysis, times, credited) in [
+        ("ffb/D", Analysis::Min, [54.85, 85.9, -31.05], false),
+        ("ffb/D", Analysis::Max, [59.85, 162.325, 102.475], true),
+        ("pout", Analysis::Min, [72.0, 77.35, -5.35], false),
+        ("pout", Analysis::Max, [77.0, 169.2, 92.2], true),
+    ] {
+        let path = reported(&report, endpoint, analysis)?;
+        assert_path(path, "ga", times);
+        let terms: Vec<_> = path
+            .adjustments
+            .iter()
+            .filter(|term| term.label == CREDIT)
+            .map(|term| term.delay_ps)
+            .collect();
+        let expected: Vec<f64> = match (analysis, credited) {
+            (Analysis::Min, true) => vec![-2.0],
+            (Analysis::Max, true) => vec![2.0],
+            _ => Vec::new(),
+        };
+        assert_eq!(terms, expected, "{endpoint} {analysis}");
+    }
+    assert_terms(
+        timed(&result, "ffb/D", Analysis::Min)?,
+        &[Adjustment::Hold(3.55)],
+    );
+    assert_terms(
+        timed(&result, "ffb/D", Analysis::Max)?,
+        &[
+            Adjustment::SetupReconvergence(2.0),
+            Adjustment::Setup(11.875),
+        ],
+    );
+    assert_pin_slacks(&result, true);
+
+    for (case, ffb_min, pout_min) in [
+        ("master_launch", [54.85, 85.9, -31.05], [72.0, 77.35, -5.35]),
+        (
+            "master_launch.control",
+            [54.85, 85.9, -31.05],
+            [72.0, 77.35, -5.35],
+        ),
+    ] {
+        let (report, result) = analyze(case, false)?;
+        for (endpoint, analysis, times) in [
+            ("ffb/D", Analysis::Min, ffb_min),
+            ("ffb/D", Analysis::Max, [59.85, 160.325, 100.475]),
+            ("pout", Analysis::Min, pout_min),
+            ("pout", Analysis::Max, [77.0, 167.2, 90.2]),
+        ] {
+            let path = reported(&report, endpoint, analysis)?;
+            assert_path(path, "ga", times);
+            assert!(path.adjustments.iter().all(|term| term.label != CREDIT));
+        }
+        assert_terms(
+            timed(&result, "ffb/D", Analysis::Min)?,
+            &[Adjustment::Hold(3.55)],
+        );
+        assert_terms(
+            timed(&result, "ffb/D", Analysis::Max)?,
+            &[Adjustment::Setup(11.875)],
+        );
+        assert_pin_slacks(&result, true);
+    }
     Ok(())
 }
