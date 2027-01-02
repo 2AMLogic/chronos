@@ -1084,6 +1084,58 @@ fn a_selected_counterpart_supplies_its_own_arrival_at_the_second_mux() -> R<()> 
     )
 }
 
+/// The early rise of ga passes through its -source at ckmux/A. With
+/// explicit edges its late rise does too, 0.396 ps later. The late rise
+/// gd retains through ckmux/B is 11.871 ps later and would hide the
+/// violation. With -divide_by 1 the late rise of ga comes from a master
+/// fall, so the other insertions have to supply the counterpart.
+#[test]
+fn an_insertion_pairs_its_own_bounds_through_its_source() -> R<()> {
+    for (edges, spread) in [("-edges {1 2 3}", 0.396), ("-divide_by 1", 6.106)] {
+        let clocks = two_mux_clocks(
+            100,
+            &format!("-source [get_pins ckmux/A] {edges} [get_pins ffc/CK]"),
+            "-edges {1 2 3} [get_pins ckm0/B]",
+            "1.2 [get_cells invd]",
+        )
+        .replace("-early", "-late");
+        for enabled in [false, true] {
+            let credit = if enabled { spread } else { 0.0 };
+            let run = analyze_design("master_launch", &two_muxes(), &clocks, enabled)?;
+            assert_master_path(
+                &run,
+                "ffc/D",
+                Analysis::Max,
+                "ga",
+                [209.235, 204.014 + credit, -5.221 + credit],
+                credit,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Both bounds of ga pass through invb. The earlier route through bufa
+/// belongs to other insertions and cannot widen the spread of its launch.
+#[test]
+fn a_source_on_the_first_mux_branch_limits_the_launch_credit() -> R<()> {
+    let clocks = two_mux_clocks(
+        89,
+        "-source [get_pins invb/ZN] -edges {1 2 3} [get_pins ffb/CK]",
+        "-edges {2 3 4} [get_pins ffc/CK]",
+        "1 [get_cells invd]",
+    );
+    for enabled in [false, true] {
+        let credit = if enabled { 0.506 } else { 0.0 };
+        let run = analyze_design("master_launch", &two_muxes(), &clocks, enabled)?;
+        let path = reported(&run.0, "ffc/D", Analysis::Max)?;
+        assert!(near(path.slack_ps, -1.356 + credit), "{path:?}");
+        assert!(near(self::credit(path), credit), "{path:?}");
+        assert_pin_slack(&run.1, timed(&run.1, "ffc/D", Analysis::Max)?, false);
+    }
+    Ok(())
+}
+
 /// An insertion forced through bufa crosses k. Its early rise at
 /// ckmux/Z cannot replace the ordinary rise through invb and bufc.
 #[test]
@@ -1357,4 +1409,96 @@ fn two_insertions_share_only_the_network_up_to_the_first_generated_source() -> R
         [72.0, 83.35, -11.35],
         0.0,
     )
+}
+
+/// Every stage doubles the exception states of the insertion between the
+/// master and the -source of gd. They count against the arrival limit
+/// like those of the sweep, which keeps four arrivals at most here. The
+/// same stages off the way to gd cost the insertion nothing.
+#[test]
+fn the_insertion_before_a_named_source_keeps_to_the_arrival_limit() -> R<()> {
+    let library = Library::from_ast(&liberty::parse(&fs::read_to_string(fixtures::cells())?)?)?;
+    let mut stages = String::new();
+    let mut commands = String::from(
+        "create_clock -name m -period 500 [get_ports clk]
+set_input_transition 20 [get_ports {clk din}]
+set_input_delay 0 -clock m [get_ports din]
+create_generated_clock -name gd -source [get_pins ffdiv/CK] -master_clock m -divide_by 2 [get_pins ffdiv/Q]
+set_propagated_clock [get_clocks {m gd}]
+",
+    );
+    for n in 1..=3 {
+        let from = if n == 1 {
+            "clk".into()
+        } else {
+            format!("n{}", n - 1)
+        };
+        stages.push_str(&format!(
+            "  wire a{n}, b{n}, n{n};
+  BUF ua{n} (.A({from}), .Z(a{n}));
+  BUF ub{n} (.A({from}), .Z(b{n}));
+  NAND2 ug{n} (.A(a{n}), .B(b{n}), .ZN(n{n}));
+"
+        ));
+        commands.push_str(&format!(
+            "set_false_path -through [get_pins ua{n}/Z] -through [get_pins ffdiv/Q]\n"
+        ));
+    }
+    // A plain route to the divider that is deeper than the stages.
+    let mut chain = String::new();
+    for n in 1..=8 {
+        let from = if n == 1 {
+            "clk".into()
+        } else {
+            format!("c{}", n - 1)
+        };
+        chain.push_str(&format!(
+            "  wire c{n};\n  BUF uc{n} (.A({from}), .Z(c{n}));\n"
+        ));
+    }
+    let run = |clock: &str, limit: usize, clock_reconvergence: bool| -> R<_> {
+        let source = format!(
+            "module top (clk, din);
+  input clk, din;
+  wire q, r, s;
+{stages}{chain}  DFF ffdiv (.CK({clock}), .D(din), .Q(q));
+  DFF ffs (.CK(q), .D(din), .Q(r));
+  DFF ffn (.CK(n3), .D(din), .Q(s));
+endmodule
+"
+        );
+        let parsed = parse(&source)?;
+        let netlist = link(&parsed.modules[0], &library)?;
+        let constraints = TimingConstraints::try_from(&sdc::parse(&commands, &netlist, &library)?)?;
+        let options = AnalysisOptions {
+            max_arrivals_per_vertex: limit,
+            ..options(clock_reconvergence)
+        };
+        Ok(sta::analyze_with_options(
+            &netlist,
+            &constraints,
+            None,
+            &options,
+        ))
+    };
+    for enabled in [false, true] {
+        // The second join keeps four states on each edge.
+        let error = run("n3", 4, enabled)?.expect_err("more states than the limit");
+        assert!(
+            matches!(
+                &error,
+                sta::StaError::ArrivalBudget { pin, arrivals: 5, limit: 4, .. } if pin == "ug2/ZN"
+            ),
+            "{error:?}"
+        );
+        // The last join keeps eight on each edge, which is the most.
+        assert!(matches!(
+            run("n3", 15, enabled)?,
+            Err(sta::StaError::ArrivalBudget { arrivals: 16, .. })
+        ));
+        assert_eq!(run("n3", 16, enabled)?, run("n3", usize::MAX, enabled)?);
+        assert!(run("n3", 16, enabled)?.is_ok());
+        assert!(run("c8", 4, enabled)?.is_ok());
+    }
+    Ok(())
 }

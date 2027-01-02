@@ -202,6 +202,37 @@ on `ga` can retain the master fall through the B input. The tests also
 move `k` to the first mux, where a retained master arrival can continue
 through the inverter to the second mux.
 
+### A named source between the muxes
+
+An intermediate `-source` ties both bounds of an insertion to one
+terminal. On the two-mux design, take a period of 100 ps, a late derate
+of 1.2 on `invd`, `k` at `ckm0/B` with `-edges {1 2 3}`, and `ga` at
+`ffc/CK` with `-source ckmux/A`. The setup check at `ffc/D` arrives at
+209.235 ps and has −5.221 ps of slack without credit.
+
+| Edges of `ga` | Credit (ps) | Slack (ps) |
+|---|---:|---:|
+| `-edges {1 2 3}` | 0.396 | −4.825 |
+| `-divide_by 1` | 6.106 | 0.885 |
+
+With explicit edges, the rise of `ga` reaches `ckmux/Z` at 115.864 ps
+early and 116.260 ps late, both through `ckmux/A`. `gd` has a late rise
+there at 127.735 ps through `ckmux/B`, which must not widen the spread
+of `ga`. With `-divide_by 1` the late rise of `ga` comes from a master
+fall, so no late rise through A matches the early one and the other
+insertions supply it.
+
+The launch side follows the same rule. With a period of 89 ps and no
+derate, put `ga` at `ffb/CK` with `-source invb/ZN -edges {1 2 3}` and
+`k` at `ffc/CK` with `-edges {2 3 4}`. The late rise of `ga` at
+`ckmux/Z` is at 122.135 ps and its early rise via `invb` at 121.629 ps.
+Setup at `ffc/D` gets 0.506 ps back and fails by 0.85 ps. The early
+arrival via `bufa`, at 115.864 ps, would turn that into a pass. The
+slack without credit is −1.356 ps.
+
+These OpenSTA 3.1.0 measurements come from the review of
+[#346](https://github.com/2AMLogic/chronos/pull/346).
+
 ### Latch openings
 
 In `latch_output.v`, the early and late openings are 46 and 66 ps. Both
@@ -236,8 +267,10 @@ omits this credit ([#340](https://github.com/2AMLogic/chronos/issues/340)).
 
 On cascaded muxes, different intermediate `-source` pins can still
 change which master paths OpenSTA 3.1.0 pairs across insertions.
-Chronos retains an extremum per master and pin transition. It does not
-keep every combination of intermediate terminals apart. Credit can
+Chronos pairs the two bounds of one constrained insertion with each
+other unless the counterpart crosses another generated source. Across
+insertions it retains an extremum per master and pin transition. It does
+not keep every combination of intermediate terminals apart. Credit can
 differ in either direction, including by more than the 0.4 to 0.5 ps
 that a difference in slew can account for on this design.
 

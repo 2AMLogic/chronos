@@ -706,14 +706,19 @@
 //!
 //! Each insertion needs a counterpart at that pin under the opposite
 //! analysis, with the same master port, master edge and local transition.
-//! Use the arrival of the selected insertion for its own bound. For
-//! the opposite bound, take the earliest eligible arrival under `Min`
-//! or the latest under `Max`. A selected insertion through the pin
+//! Use the arrival of the selected insertion for its own bound. Beyond
+//! a named intermediate `-source`, the opposite bound of the same
+//! insertion is its counterpart where that bound is selected and has
+//! crossed no other generated source. A wider spread between other
+//! insertions does not apply to it. Otherwise, take the earliest
+//! eligible arrival under `Min` or the latest under `Max`.
+//! A selected insertion through the pin
 //! supplies its actual arrival. If either edge of this generated clock
 //! or another insertion through the pin retains the master waveform,
 //! an ordinary arrival can also supply its time on the required transition.
-//! Beyond a named intermediate `-source`, use that constrained insertion
-//! as the counterpart only if no unrestricted arrival supplies the edge.
+//! An insertion constrained by a named intermediate `-source` stands in
+//! for another one, or for itself after crossing a generated source,
+//! only if no unrestricted arrival supplies the edge.
 //! The spread is the absolute difference between these two arrivals.
 //! This applies even when comparing two insertions.
 //!
@@ -1359,7 +1364,9 @@ pub struct AnalysisOptions {
     /// distinguished for clock reconvergence pessimism, so the
     /// analysis returns a [`StaError::ArrivalBudget`] for a vertex that
     /// would keep more. The error names the vertex; no arrival is dropped
-    /// without it.
+    /// without it. The search for the insertion path of a generated clock
+    /// keeps to the same limit at every pin between its master and its
+    /// source.
     pub max_arrivals_per_vertex: usize,
     /// The most times the arrival sweep is repeated over the latches of the
     /// graph, as the [module documentation](self#latches-and-time-borrowing)

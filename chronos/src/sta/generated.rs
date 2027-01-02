@@ -56,6 +56,8 @@ struct InsertionPin {
     time: f64,
     /// Where the opposite bound would have to cross a sibling source.
     crossing: Option<Crossing>,
+    /// This bound has itself crossed a sibling source.
+    crossed: bool,
     spread: f64,
 }
 
@@ -103,6 +105,29 @@ fn retained_arrivals(paths: &[SourcePath], analysis: Analysis) -> Retained {
         }
     }
     retained
+}
+
+/// The arrivals the insertion of one clock supplies beyond its named
+/// `-source`, while it stays on the network of its master.
+fn constrained_arrivals(
+    source: &SourcePath,
+    analysis: Analysis,
+) -> BTreeMap<(Master, VertexId, usize), f64> {
+    let mut arrivals = BTreeMap::new();
+    let Some(through) = source.through else {
+        return arrivals;
+    };
+    for path in &source.insertion[analysis.index()] {
+        let Some(master) = path.master else { continue };
+        let beyond = path.pins.iter().take_while(|pin| pin.vertex != through);
+        for pin in beyond.skip(1).filter(|pin| !pin.crossed) {
+            arrivals
+                .entry((master, pin.vertex, pin.edge.index()))
+                .and_modify(|time| *time = analysis.worst(*time, pin.time))
+                .or_insert(pin.time);
+        }
+    }
+    arrivals
 }
 
 /// One pin on the clock network rooted at `source`. Two generated
@@ -277,6 +302,7 @@ impl Analyzer<'_, '_> {
             let opposite = analysis.opposite();
             let retained = retained_arrivals(paths, opposite);
             for source in paths.iter_mut() {
+                let own = constrained_arrivals(source, opposite);
                 let masters = source.insertion[opposite.index()]
                     .each_ref()
                     .map(|path| path.master);
@@ -307,10 +333,18 @@ impl Analyzer<'_, '_> {
                             let times = retained.get(&(master, crossing.vertex))?;
                             Some(times[crossing.edge.index()].time? + crossing.delay)
                         });
-                        let other = [selected.time, ordinary, continued]
-                            .into_iter()
-                            .flatten()
-                            .reduce(|a, b| opposite.worst(a, b))
+                        // Both bounds of one insertion pass through its
+                        // -source. Other paths count only where it has no
+                        // such counterpart on the master's network.
+                        let other = own
+                            .get(&(master, pin.vertex, pin.edge.index()))
+                            .copied()
+                            .or_else(|| {
+                                [selected.time, ordinary, continued]
+                                    .into_iter()
+                                    .flatten()
+                                    .reduce(|a, b| opposite.worst(a, b))
+                            })
                             .or(selected.via_source);
                         pin.spread = other.map_or(0.0, |time| (pin.time - time).abs());
                     }
@@ -381,6 +415,7 @@ impl Analyzer<'_, '_> {
                         edge,
                         time: here.time,
                         crossing: find(other, state).and_then(|at| at.crossing),
+                        crossed: here.crossing.is_some(),
                         spread: 0.0,
                     });
                     match here.from {
@@ -440,7 +475,13 @@ impl Analyzer<'_, '_> {
     }
 
     /// The master waveforms at one of the master's source ports.
-    fn seed_master(&self, master: &str, port: VertexId, analysis: Analysis, slots: &mut [Slot; 2]) {
+    fn seed_master(
+        &self,
+        master: &str,
+        port: VertexId,
+        analysis: Analysis,
+        slots: &mut [Slot; 2],
+    ) -> Result<(), StaError> {
         for edge in EDGES_BY_INDEX {
             let tag = self.exceptions.advance(0, port.0, edge);
             if self.exceptions.cuts_clock(tag) {
@@ -465,16 +506,63 @@ impl Analyzer<'_, '_> {
                         crossing: None,
                         from: From::Waveform,
                     };
-                    keep(analysis, &mut slots[edge.index()], state, next);
+                    self.keep(port, analysis, slots, edge, state, next)?;
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Merges `next` into the arrival of its state at `v`. A new state
+    /// counts against the same limit as an arrival of the sweep.
+    fn keep(
+        &self,
+        v: VertexId,
+        analysis: Analysis,
+        slots: &mut [Slot; 2],
+        edge: Transition,
+        state: State,
+        next: Reached,
+    ) -> Result<(), StaError> {
+        let kept: usize = slots.iter().map(Vec::len).sum();
+        let slot = &mut slots[edge.index()];
+        match slot.iter_mut().find(|at| at.0 == state) {
+            Some(at) => {
+                if !analysis.is_worse(at.1.latency, next.latency) {
+                    at.1 = next;
+                }
+            }
+            None if kept >= self.max_arrivals_per_vertex => {
+                return Err(StaError::ArrivalBudget {
+                    pin: self.netlist.report_name(self.graph.vertices[v.0].terminal),
+                    analysis,
+                    arrivals: kept + 1,
+                    limit: self.max_arrivals_per_vertex,
+                });
+            }
+            None => slot.push((state, next)),
+        }
+        Ok(())
+    }
+
+    /// The pins with a path to `target`, itself included.
+    fn leads_to(&self, target: VertexId) -> Vec<bool> {
+        let mut leads = vec![false; self.graph.vertices.len()];
+        let mut pending = vec![target];
+        while let Some(v) = pending.pop() {
+            if !std::mem::replace(&mut leads[v.0], true) {
+                let fanin = &self.graph.vertices[v.0].fanin;
+                pending.extend(fanin.iter().map(|e| self.graph.edges[e.0].from));
+            }
+        }
+        leads
     }
 
     /// Where the master reaches each pin between the seeds and the point
     /// where the generated clock starts. A false path naming only `-through`
     /// pins cuts the insertion path. The slew at a pin is the worst the
-    /// sweep found there, whichever branch gives the latency.
+    /// sweep found there, whichever branch gives the latency. A pin that
+    /// would keep more arrivals than the options allow is an error.
     fn reach(
         &self,
         target: VertexId,
@@ -486,11 +574,13 @@ impl Analyzer<'_, '_> {
         let source_level = self.graph.vertices[through.0].level;
         let physical = &self.physical_slews[analysis.index()];
         let mut reached: Vec<[Slot; 2]> = vec![Default::default(); self.graph.vertices.len()];
-        for &v in &self.graph.order {
+        // A pin off the way to the target must not use up the limit.
+        let leads = self.leads_to(target);
+        for &v in self.graph.order.iter().filter(|v| leads[v.0]) {
             let vertex = &self.graph.vertices[v.0];
             let downstream = vertex.level > source_level;
             if !downstream && seeds.contains(&v) {
-                self.seed_master(&generated.master, v, analysis, &mut reached[v.0]);
+                self.seed_master(&generated.master, v, analysis, &mut reached[v.0])?;
                 continue;
             }
             // Only the clock network can feed a separate -source pin.
@@ -498,8 +588,8 @@ impl Analyzer<'_, '_> {
             // delay unless the insertion is explicitly combinational.
             let network_only = generated.combinational || (!downstream && through != target);
             let starts_clock = self.generated_at(v);
+            let mut slots: [Slot; 2] = Default::default();
             for to in EDGES_BY_INDEX {
-                let mut slot = Slot::new();
                 for &e in &vertex.fanin {
                     let edge = &self.graph.edges[e.0];
                     // Every arc advances a level. The first arc past
@@ -559,20 +649,16 @@ impl Analyzer<'_, '_> {
                                 crossing,
                                 from: From::Pin(edge.from, from, state),
                             };
-                            keep(
-                                analysis,
-                                &mut slot,
-                                State {
-                                    tag: next_tag,
-                                    ..state
-                                },
-                                next,
-                            );
+                            let state = State {
+                                tag: next_tag,
+                                ..state
+                            };
+                            self.keep(v, analysis, &mut slots, to, state, next)?;
                         }
                     }
                 }
-                reached[v.0][to.index()] = slot;
             }
+            reached[v.0] = slots;
             if v == target {
                 break;
             }
@@ -600,18 +686,6 @@ fn worst(
                 next
             }
         })
-}
-
-/// Merges `next` into the arrival of its state in `slot`.
-fn keep(analysis: Analysis, slot: &mut Slot, state: State, next: Reached) {
-    match slot.iter_mut().find(|at| at.0 == state) {
-        Some(at) => {
-            if !analysis.is_worse(at.1.latency, next.latency) {
-                at.1 = next;
-            }
-        }
-        None => slot.push((state, next)),
-    }
 }
 
 /// How far apart the late and early times are, zero where either is missing.
