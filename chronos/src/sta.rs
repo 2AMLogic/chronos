@@ -698,6 +698,42 @@
 //! [`Adjustment::HoldReconvergence`]. The term follows the uncertainty of
 //! the clock and precedes the check, and a zero credit states no term.
 //!
+//! A generated clock can select different master transitions for the
+//! early and late insertion of one edge. Follow the selected source edge
+//! through each generation on both the launch and capture paths, up to
+//! the last shared pin on the same clock network. Where both paths use
+//! the same generated source, its own network supplies the spread.
+//!
+//! Each insertion needs a counterpart at that pin under the opposite
+//! analysis, with the same master port, master edge and local transition.
+//! Use the arrival of the selected insertion for its own bound. Beyond
+//! a named intermediate `-source`, the opposite bound of the same
+//! insertion is its counterpart where that bound is selected, has
+//! crossed no other generated source and takes the generated edge from
+//! the same edge of the master. A wider spread between other
+//! insertions does not apply to it. Otherwise, take the earliest
+//! eligible arrival under `Min` or the latest under `Max`.
+//! A selected insertion through the pin
+//! supplies its actual arrival. If either edge of this generated clock
+//! or another insertion through the pin retains the master waveform,
+//! an ordinary arrival can also supply its time on the required transition.
+//! An insertion constrained by a named intermediate `-source` stands in
+//! for any other case only if no unrestricted arrival supplies the edge.
+//! The spread is the absolute difference between these two arrivals.
+//! This applies even when comparing two insertions.
+//!
+//! For example, a master fall can reach a mux output as a rise via an
+//! inverter and as a fall via a buffer. Selecting the fall through the
+//! buffer preserves the master edge. The rise still needs a path of
+//! its own. Starting a new clock on the inverter output stops ordinary
+//! propagation of the master there, even though an insertion can cross it.
+//! A selected insertion retaining the master at that source can feed a
+//! downstream branch from its arrival there. Without such a crossing,
+//! a faster path found beyond that source by the insertion search alone
+//! cannot widen the spread. Where branches from a single clock source
+//! reconverge with data on the same transition, the propagated clocks
+//! share the pin's physical slew and keep separate arrival times.
+//!
 //! An ideal clock contributes no shared network latency.
 //! A branch derived through inversion still has the same source, and a
 //! generated clock shares the source of its first master. As in OpenSTA 3.1.0, a shared segment
@@ -1328,7 +1364,9 @@ pub struct AnalysisOptions {
     /// distinguished for clock reconvergence pessimism, so the
     /// analysis returns a [`StaError::ArrivalBudget`] for a vertex that
     /// would keep more. The error names the vertex; no arrival is dropped
-    /// without it.
+    /// without it. The search for the insertion path of a generated clock
+    /// keeps to the same limit at every pin between its master and its
+    /// source.
     pub max_arrivals_per_vertex: usize,
     /// The most times the arrival sweep is repeated over the latches of the
     /// graph, as the [module documentation](self#latches-and-time-borrowing)
@@ -3544,6 +3582,8 @@ struct Via {
 struct Launch<'a> {
     /// The input port that supplies this waveform.
     port: VertexId,
+    /// The physical source shared with single-source ancestors.
+    root: &'a str,
     /// The name of the clock.
     name: &'a str,
     /// The clock.
@@ -4255,7 +4295,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         self.propagate(&endpoints, None)?;
         endpoints.retain(|ep| self.active_endpoint(ep, &self.clock_uses));
         let unchecked_gates = self.infer_gating(&mut endpoints);
-        self.source_paths = self.source_paths()?;
+        self.source_paths = self.reconvergence_paths()?;
         let mut paths = Vec::new();
         let mut seen = vec![false; self.constraints.exceptions.len()];
         let mut untimed = Vec::new();
@@ -4943,8 +4983,24 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     slew,
                     source: StartSource::Clock(self.launches.len(), input_delay),
                 });
+                // A generated branch can reconverge with its master.
+                // Stop at an ambiguous parent until insertion has chosen
+                // the port for the individual analysis and edge.
+                let mut root = port;
+                let mut ancestor = clock;
+                while let Some(source) = &ancestor.generated {
+                    let Some(parent) = constraints.clocks.get(&source.master) else {
+                        break;
+                    };
+                    let [pin] = parent.sources.as_slice() else {
+                        break;
+                    };
+                    root = pin;
+                    ancestor = parent;
+                }
                 self.launches.push(Launch {
                     port: vertex,
+                    root,
                     name,
                     clock,
                     uncertainty: clock
@@ -5652,11 +5708,30 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     selected_source,
                 )?;
             }
+            // Where a clock reconverges with data, its branches share
+            // the physical slew, as in insertion. Independent clocks
+            // and clock-only paths keep their own slews.
+            let shared = EDGES_BY_INDEX.map(|edge| {
+                if !self
+                    .clock_uses
+                    .get(v.0)
+                    .is_some_and(|at| at[edge.index()].physical && at[edge.index()].waveform)
+                    || self.graph.vertices[v.0].fanin.len() < 2
+                {
+                    return false;
+                }
+                let mut roots = candidates.iter().filter_map(|(to, at)| {
+                    let (launch, _) = at.tag.clock()?;
+                    (*to == edge).then_some(self.launches[launch].root)
+                });
+                let Some(root) = roots.next() else {
+                    return false;
+                };
+                roots.next() == Some(root) && roots.all(|port| port == root)
+            });
             for (edge, mut candidate) in candidates {
-                // A clock keeps the slew of its own branch, except at a pin
-                // where the constants cut a branch off: its transition is
-                // merged into the pin's, whichever clock it carried.
-                let merged = !self.graph.vertices[v.0].slew_arcs.is_empty()
+                let merged = (shared[edge.index()]
+                    || !self.graph.vertices[v.0].slew_arcs.is_empty())
                     && candidate.tag.clock().is_some_and(|(launch, _)| {
                         self.launches[launch].clock.propagation == ClockPropagation::Propagated
                     });
@@ -7539,7 +7614,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         capture: (VertexId, Transition, Arrival),
         analysis: Analysis,
     ) -> f64 {
-        let Some((capture_launch, _)) = capture.2.tag.clock() else {
+        let Some((capture_launch, capture_edge)) = capture.2.tag.clock() else {
             return 0.0;
         };
         let clock = self.launches[capture_launch];
@@ -7564,31 +7639,27 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             return 0.0;
         };
         let launch_path =
-            self.whole_clock_path(analysis, event.source, capture_launch, launch_path);
+            self.whole_clock_path(analysis, (event.source, event.source_edge), launch_path);
         let capture_path = self.whole_clock_path(
             analysis.opposite(),
-            capture_launch,
-            event.source,
+            (capture_launch, capture_edge),
             &capture_chain,
         );
-        let root = |path: &[(VertexId, f64)]| path.first().map(|at| at.0);
+        let root = |path: &[generated::ClockPin]| path.first().map(|at| at.vertex);
         // One generated waveform has a common source pin even when its
         // early and late insertion paths start at different master ports.
         // Distinct launches still need a common physical root.
         if event.source != capture_launch && root(&launch_path) != root(&capture_path) {
             return 0.0;
         }
-        let Some((launch_spread, capture_spread)) =
-            capture_path.iter().rev().find_map(|capture_at| {
-                launch_path
-                    .iter()
-                    .find(|launch_at| launch_at.0 == capture_at.0)
-                    .map(|launch_at| (launch_at.1, capture_at.1))
-            })
-        else {
+        let Some(common) = capture_path.iter().rev().find_map(|capture_at| {
+            launch_path
+                .iter()
+                .rev()
+                .find_map(|launch_at| launch_at.common(capture_at))
+        }) else {
             return 0.0;
         };
-        let common = launch_spread.min(capture_spread);
         match event.kind {
             LaunchKind::LatchOpening { borrow } => (common - borrow).max(0.0),
             _ => common,
