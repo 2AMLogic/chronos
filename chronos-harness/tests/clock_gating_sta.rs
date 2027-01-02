@@ -29,7 +29,7 @@ type Enable = (&'static str, f64, f64);
 const DESIGNS: [(&str, &[Enable]); 4] = [
     (
         "gates",
-        &[("g_and/B", -42.0, -12.0), ("g_or/B", -14.0, 92.0)],
+        &[("g_and/B", -42.0, -12.0), ("g_or/B", -14.0, -8.0)],
     ),
     ("latch_and", &[("g/B", -11.0, -1.0)]),
     ("icg", &[("g/EN", -50.0, -17.0)]),
@@ -109,8 +109,8 @@ fn checked(report: &TimingReport) -> Vec<&str> {
     pins
 }
 
-/// The enable pin, the clock edge, the arrival, the required time and the
-/// slack of the targeted checks agree with the oracle's.
+/// Compare each enable and capture edge, accounting for the one launch
+/// that OpenSTA pairs a cycle later.
 fn compare(design: &str, enables: &[Enable], oracle: &TimingReport) -> R<()> {
     let report = analyze(design)?;
     assert_eq!(
@@ -127,8 +127,14 @@ fn compare(design: &str, enables: &[Enable], oracle: &TimingReport) -> R<()> {
             let theirs = path(oracle, pin, analysis).ok_or("no path in the oracle")?;
             assert_eq!(ours.check, Some(kind), "{design} {pin}");
             near(ours.slack_ps, slack);
-            near(ours.slack_ps, theirs.slack_ps);
-            near(ours.arrival_ps, theirs.arrival_ps);
+            // The launch at 0 ps is inside the low level ending at 10 ps.
+            // Chronos checks the enable at 9 ps. OpenSTA waits until 109 ps.
+            let shift = match (design, pin, analysis) {
+                ("gates", "g_or/B", Analysis::Min) => 100.0,
+                _ => 0.0,
+            };
+            near(ours.slack_ps + shift, theirs.slack_ps);
+            near(ours.arrival_ps + shift, theirs.arrival_ps);
             near(ours.required_ps, theirs.required_ps);
             assert_eq!(ours.clock, theirs.clock);
             let edge = |path: &PathReport| {
@@ -145,7 +151,7 @@ fn compare(design: &str, enables: &[Enable], oracle: &TimingReport) -> R<()> {
 }
 
 #[test]
-fn the_gating_checks_agree_with_the_captured_reports() -> R<()> {
+fn compare_gating_checks_with_captured_reports() -> R<()> {
     for (design, enables) in DESIGNS {
         compare(
             design,
@@ -290,16 +296,21 @@ fn all_clock_outputs_contribute_regardless_of_their_liberty_order() -> R<()> {
         .split_once("set_clock_gating_check -fall")
         .ok_or("no pin margin")?;
     let except_setup = format!("{sdc}\nset_false_path -setup -rise_to [get_clocks clk]");
+    let except_rise = format!("{sdc}\nset_false_path -rise_to [get_clocks clk]");
     for outputs in [
         format!("{and_output}{or_output}"),
         format!("{or_output}{and_output}"),
     ] {
         let liberty = liberty.replacen(&and_output, &outputs, 1);
         let report = analyze_text("gates", &liberty, &verilog, sdc)?;
-        check_slacks(&report, "g_and/B", -42.0, -12.0);
-        // Suppress the AND's setup edge so the OR wins setup and the AND
-        // still wins hold.
+        // The AND wins setup. The OR wins hold, with the enable at -55 ps
+        // required to hold through the rise at 10 ps plus the 7 ps margin.
+        check_slacks(&report, "g_and/B", -42.0, -72.0);
+        // Cutting only setup leaves the OR's hold check on the same rise.
         let report = analyze_text("gates", &liberty, &verilog, &except_setup)?;
+        check_slacks(&report, "g_and/B", -2.0, -72.0);
+        // Suppress the rise so the OR wins setup and the AND wins hold.
+        let report = analyze_text("gates", &liberty, &verilog, &except_rise)?;
         check_slacks(&report, "g_and/B", -2.0, -12.0);
     }
 
@@ -314,7 +325,7 @@ fn all_clock_outputs_contribute_regardless_of_their_liberty_order() -> R<()> {
     let liberty = liberty.replacen(&and_output, &format!("{and_output}{or_output}"), 1);
     let verilog = verilog.replace(".CK(gand)", ".CK(gor)");
     let report = analyze_text("gates", &liberty, &verilog, sdc)?;
-    check_slacks(&report, "g_and/B", -2.0, 28.0);
+    check_slacks(&report, "g_and/B", -2.0, -72.0);
     Ok(())
 }
 
@@ -451,24 +462,29 @@ fn edited(text: &str, edits: &[(&str, &str)]) -> String {
     })
 }
 
+const MAX_ENABLE: &str = "set_max_delay 18 -from [get_ports en]\n";
+const MIN_ENABLE: &str = "set_min_delay 18 -from [get_ports en]\n";
+const ENABLE: &str = "set_input_delay 2 -clock g [get_ports en]";
+
+fn late_enable() -> R<String> {
+    Ok(edited(
+        &read("shared_source.sdc")?,
+        &[(
+            ENABLE,
+            "set_input_delay 14 -clock g -clock_fall [get_ports en]",
+        )],
+    ))
+}
+
 /// A path delay bound takes the place of the check inferred at an enable: no
 /// latency, credit, uncertainty or margin of the gate's clock moves it, and
 /// the check of the other analysis stays. The bound decides which input delay
 /// is the worst. Every number is OpenSTA 3.1.0's.
 #[test]
 fn a_path_delay_bound_replaces_the_inferred_check() -> R<()> {
-    const MAX: &str = "set_max_delay 18 -from [get_ports en]\n";
-    const MIN: &str = "set_min_delay 18 -from [get_ports en]\n";
-    const ENABLE: &str = "set_input_delay 2 -clock g [get_ports en]";
     const VIRTUAL: &str = "create_clock -name v -period 20\n";
     let verilog = read("shared_source.v")?;
-    let base = edited(
-        &read("shared_source.sdc")?,
-        &[(
-            ENABLE,
-            "set_input_delay 14 -clock g -clock_fall [get_ports en]",
-        )],
-    );
+    let base = late_enable()?;
     let competing =
         format!("{VIRTUAL}set_input_delay -max 19 -clock v -add_delay [get_ports en]\n");
     let max = (None, [21.0, 18.0, -3.0]);
@@ -488,12 +504,12 @@ fn a_path_delay_bound_replaces_the_inferred_check() -> R<()> {
             [31.0, 22.0 + credit, credit - 9.0],
         );
         for (more, hold, setup) in [
-            (MAX.to_owned(), hold(0.0), max),
-            (MIN.to_owned(), min, setup),
-            (format!("{MAX}{MIN}"), min, max),
-            (format!("{MAX}{competing}"), hold(0.0), max),
+            (MAX_ENABLE.to_owned(), hold(0.0), max),
+            (MIN_ENABLE.to_owned(), min, setup),
+            (format!("{MAX_ENABLE}{MIN_ENABLE}"), min, max),
+            (format!("{MAX_ENABLE}{competing}"), hold(0.0), max),
             (
-                format!("{MAX}set_clock_uncertainty 2 [get_clocks g]\n"),
+                format!("{MAX_ENABLE}set_clock_uncertainty 2 [get_clocks g]\n"),
                 hold(2.0),
                 max,
             ),
@@ -511,12 +527,96 @@ fn a_path_delay_bound_replaces_the_inferred_check() -> R<()> {
             &format!("{VIRTUAL}set_input_delay 19 -clock v [get_ports en]"),
         )],
     );
-    let sdc = format!("{sdc}\n{MAX}set_clock_groups -asynchronous -group {{g m}} -group v\n");
+    let sdc =
+        format!("{sdc}\n{MAX_ENABLE}set_clock_groups -asynchronous -group {{g m}} -group v\n");
     let report = analyze_text("shared_source", &read("clock_gating.lib")?, &verilog, &sdc)?;
     let bounded = path(&report, "gate/B", Analysis::Max).ok_or("no bounded path")?;
     assert_eq!(bounded.check, None);
     near(bounded.slack_ps, -1.0);
     assert!(path(&report, "gate/B", Analysis::Min).is_none());
+    Ok(())
+}
+
+/// A standalone bound has no capture clock or check on the path, but
+/// competes with all other paths to the same gate in the corner summary.
+#[test]
+fn merged_gate_slacks_include_standalone_bounds() -> R<()> {
+    let liberty = read("clock_gating.lib")?;
+    let library = Library::from_ast(&parse_library(&liberty)?)?;
+    // The buffer takes 2 ps instead of 3 ps at the fast corner. The
+    // min bound is worse there and the max bound is worse at typical.
+    let fast = liberty.replace(r#"values ( "3.0" )"#, r#"values ( "2.0" )"#);
+    let fast = Library::from_ast(&parse_library(&fast)?)?;
+    let verilog = read("shared_source.v")?;
+    let modules = parse(&verilog)?;
+    let module = modules.module("shared_source").ok_or("no module")?;
+    let netlist = link(module, &library)?;
+    let corners = [
+        sta::Corner::new("typical", &library),
+        sta::Corner::new("fast", &fast),
+    ];
+    let base = late_enable()?;
+    // The fall still has a setup check with +3 ps slack. The bound
+    // on the rise gives -3 ps and must win.
+    let mixed = "set_max_delay 18 -rise_from [get_ports en]\n\
+                 set_input_delay -max -fall 5 -clock g -clock_fall [get_ports en]";
+    for (extra, hold, setup) in [
+        (MAX_ENABLE, 4.0, (-3.0, "typical")),
+        (MIN_ENABLE, -1.0, (-6.0, "fast")),
+        (
+            &format!("{MAX_ENABLE}{MIN_ENABLE}"),
+            -1.0,
+            (-3.0, "typical"),
+        ),
+        (mixed, 4.0, (-3.0, "typical")),
+    ] {
+        let sdc = sdc::parse(&format!("{base}\n{extra}\n"), &netlist, &library)?;
+        let constraints = sta::TimingConstraints::try_from(&sdc)?;
+        let result = sta::analyze_corners(module, &constraints, &corners)?;
+        for (analysis, kind, (slack, corner)) in [
+            (
+                sta::Analysis::Min,
+                sta::CheckKind::GatingHold,
+                (hold, "fast"),
+            ),
+            (sta::Analysis::Max, sta::CheckKind::GatingSetup, setup),
+        ] {
+            let row = result
+                .merged
+                .get("gate/B", kind, analysis)
+                .unwrap_or_else(|| panic!("missing {kind} under {extra}"));
+            near(row.slack, slack);
+            assert_eq!(row.corner, corner);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_false_path_to_a_clock_spares_the_clockless_gate_bound() -> R<()> {
+    let verilog = read("shared_source.v")?;
+    let base = late_enable()?;
+    let liberty = read("clock_gating.lib")?;
+    for (bound, flag, analysis, slack) in [
+        (MAX_ENABLE, "-setup", Analysis::Max, -3.0),
+        (MIN_ENABLE, "-hold", Analysis::Min, 0.0),
+    ] {
+        let cut = format!("set_false_path {flag} -from [get_ports en]");
+        let sdc = format!("{base}\n{bound}{cut} -to [get_clocks g]\n");
+        let report = analyze_text("shared_source", &liberty, &verilog, &sdc)?;
+        let bounded = path(&report, "gate/B", analysis).ok_or("missing bound")?;
+        assert_eq!(bounded.check, None);
+        near(bounded.slack_ps, slack);
+        // Cutting the data path removes even the bound. Cutting just the
+        // capture clock removes the ordinary check when there is no bound.
+        for sdc in [
+            format!("{base}\n{bound}{cut}\n"),
+            format!("{base}\n{cut} -to [get_clocks g]\n"),
+        ] {
+            let report = analyze_text("shared_source", &liberty, &verilog, &sdc)?;
+            assert!(path(&report, "gate/B", analysis).is_none());
+        }
+    }
     Ok(())
 }
 
@@ -535,13 +635,7 @@ fn a_path_delay_bound_keeps_the_checks_of_the_library() -> R<()> {
         )],
     );
     let sdc = read("shared_source.sdc")?;
-    let late = edited(
-        &sdc,
-        &[(
-            "set_input_delay 2 -clock g [get_ports en]",
-            "set_input_delay 14 -clock g -clock_fall [get_ports en]",
-        )],
-    );
+    let late = late_enable()?;
     for (verilog, sdc, port, pin, hold, setup) in [
         (
             &verilog,
@@ -582,7 +676,6 @@ fn a_path_delay_bound_keeps_the_checks_of_the_library() -> R<()> {
 /// for the named clock.
 #[test]
 fn an_inverted_clock_holds_through_the_level_at_the_gate() -> R<()> {
-    const ENABLE: &str = "set_input_delay 2 -clock g [get_ports en]";
     const FALL: &str = "set_input_delay 2 -clock g -clock_fall [get_ports en]";
     const NAMED: &str = "
 create_generated_clock -name h -source [get_pins cbuf/Z] -master_clock g -combinational -invert [get_pins uinv/Z]
@@ -649,6 +742,55 @@ set_propagated_clock [get_clocks h]
                 (
                     Some(CheckKind::GatingSetup),
                     [late, needed - 3.0, left - 3.0],
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// An OR and a NAND with both inputs inverted must agree. The inverters
+/// add 1 ps to each input, whether or not the inverted clock has a name.
+#[test]
+fn an_or_holds_a_falling_edge_launch_until_the_next_rise() -> R<()> {
+    let verilog = read("shared_source.v")?;
+    let or = edited(&verilog, &[("AND2 gate", "OR2 gate")]);
+    let nand = edited(
+        &verilog,
+        &[(
+            "AND2 gate ( .A(cb), .B(en),",
+            "wire nb, ne;
+             INV u1 (.A(cb), .Z(nb));
+             INV u2 (.A(en), .Z(ne));
+             NAND2 gate ( .A(nb), .B(ne),",
+        )],
+    );
+    let sdc = edited(
+        &read("shared_source.sdc")?,
+        &[(
+            ENABLE,
+            "set_input_delay 2.5 -rise -clock g -clock_fall [get_ports en]",
+        )],
+    );
+    let named = format!(
+        "{sdc}\ncreate_generated_clock -name h -source [get_pins cbuf/Z] \
+         -master_clock g -combinational -invert [get_pins u1/Z]\n\
+         set_propagated_clock [get_clocks h]\n"
+    );
+    let cases = [(&or, &sdc, 0.0), (&nand, &sdc, 1.0), (&nand, &named, 1.0)];
+    for (design, constraints, delay) in cases {
+        for (enabled, credit) in [(true, 3.0), (false, 0.0)] {
+            check_enable(
+                design,
+                constraints,
+                enabled,
+                (
+                    Some(CheckKind::GatingHold),
+                    [16.5 + delay, 37.0 + delay - credit, -20.5 + credit],
+                ),
+                (
+                    Some(CheckKind::GatingSetup),
+                    [19.5 + delay, 32.0 + delay + credit, 12.5 + credit],
                 ),
             )?;
         }
@@ -783,17 +925,24 @@ fn a_hold_against_the_fall_of_a_waveform_covers_the_high_level_before_it() -> R<
     Ok(())
 }
 
-/// A hold against the rise keeps the pairing of any hold check. For a launch
-/// on that edge OpenSTA 3.1.0 allows another cycle, 100 ps, which would pass
-/// an enable that moves before the gate has closed.
+/// The low level runs from the fall through the next rise. The rise
+/// itself has no time left to hold, and a launch just before the fall
+/// still pairs with the previous rise.
 #[test]
-fn a_hold_against_the_rise_of_a_waveform_keeps_the_usual_pairing() -> R<()> {
-    let clock = "{0 50} [get_ports clk]";
-    near(hold_slack(["BUF", "OR2"], clock, "-clock c")?, 0.0);
-    near(
-        hold_slack(["BUF", "OR2"], clock, "-clock c -clock_fall")?,
-        50.0,
-    );
+fn a_hold_against_the_rise_covers_the_low_level_before_it() -> R<()> {
+    let clock = "{0 40} [get_ports clk]";
+    for gate in ["OR2", "NOR2"] {
+        let hold = |wave: &str, launch| hold_slack(["BUF", gate], wave, launch);
+        near(hold(clock, "-clock c")?, 0.0);
+        near(hold(clock, "-clock c -clock_fall")?, -60.0);
+        for (phase, expected) in [(39, 39.0), (41, -59.0), (99, -1.0)] {
+            let wave =
+                format!("{clock}\ncreate_clock -name v -period 100 -waveform {{{phase} 110}}");
+            near(hold(&wave, "-clock v")?, expected);
+        }
+        near(hold("{0 100} [get_ports clk]", "-clock c")?, 0.0);
+        near(hold("{0 0} [get_ports clk]", "-clock c")?, -100.0);
+    }
     Ok(())
 }
 

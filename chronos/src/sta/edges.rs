@@ -14,21 +14,21 @@
 //!   common period with the first launch edge at or after it, and keeps the
 //!   pair with the smallest distance: the most demanding hold relationship.
 //! * The hold check inferred at a clock gate covers the whole level its
-//!   capture edge closes, where that edge is the fall of the waveform or a
-//!   rise that reaches the gate inverted: it pairs each capture edge with the first launch edge at or after the one
-//!   that opened the level, so a launch inside the level is checked against
-//!   the end of that level ([`gate_hold_edges`]). A clock whose fall is a whole
-//!   period after its rise is high for that period ([`high_time`]).
+//!   capture edge closes. Each capture edge pairs with the first launch at
+//!   or after the opening of that level, so a launch inside the level is
+//!   checked against its end ([`gate_hold_edges`]). A clock whose fall is a
+//!   whole period after its rise is high for that period ([`high_time`]).
 //!
 //! The pairs do not depend on where the common period is taken to start, and
 //! neither has a tie: a tie would need two edges of one clock as far apart
 //! as two edges of the other, which is a common multiple of the periods
-//! inside one common period. For clocks of one period the pairs are the
-//! first capture edge after the launch edge and the launch edge of the
-//! capture's own cycle, as they always were.
+//! inside one common period. For ordinary checks on clocks of one period,
+//! setup uses the first capture edge after the launch edge and hold uses
+//! the launch edge of the capture's own cycle.
 //!
-//! OpenSTA 3.1.0 picks the same pairs, which `chronos-harness` checks for
-//! clocks of periods in the ratios 1:2, 2:1 and 2:3, among others.
+//! `chronos-harness` compares ordinary checks with OpenSTA 3.1.0 on clocks of
+//! periods in the ratios 1:2, 2:1 and 2:3, among others. At inferred gates
+//! OpenSTA can pair a launch in a low level with the previous rise.
 
 use super::Analysis;
 

@@ -5,14 +5,12 @@
 //! timing arcs do when the function is missing. The cell gates a clock
 //! when a clock arrives at one input, none at the other, the enable, and
 //! the output feeds a sequential clock pin or a generated clock source. The
-//! level of the clock at which the output does not depend on the enable says
-//! which edges the enable must hold between: the low level of an AND or a
-//! NAND, so that setup is checked against the rise of the clock and hold
-//! against its fall, and the high level of an OR or a NOR, with the two edges
-//! the other way round. Where hold is against the fall of the waveform, or
-//! against a rise that an inverter turns into the fall at the gate, a launch
-//! at or after the edge that opened the level is checked against the one that
-//! closes it. A path delay bound that applies to the enable is timed in place
+//! enable must stay stable while it can affect the output. For an AND or a
+//! NAND this is the high level of the clock, with setup against the rise and
+//! hold against the fall. For an OR or a NOR it is the low level, with setup
+//! against the fall and hold against the rise. A launch at or after the edge
+//! that opened the level is checked against the one that closes it.
+//! A path delay bound that applies to the enable is timed in place
 //! of the check, without its clock and margin. Each clocking output can
 //! contribute a pair of checks. A missing function or one with no such level,
 //! such as an exclusive OR, leaves that output unchecked unless

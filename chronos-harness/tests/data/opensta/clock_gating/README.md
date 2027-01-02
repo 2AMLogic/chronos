@@ -33,7 +33,8 @@ the launch. The next section says which edge hold is against. All times are ps.
 | `gates g_and/B` setup | rise, 10 | global 4 | 6 | 48 | −42 |
 | `gates g_and/B` hold | fall, 50 | global 7 | 57 | 45 (−55 from the launch edge at 100) | −12 |
 | `gates g_or/B` setup | fall, 50 | pin, falling enable 6 | 44 | 58 | −14 |
-| `gates g_or/B` hold | rise, 10 | global 7 | 17 | 109 | 92 |
+| `gates g_or/B` hold in Chronos | rise, 10 | global 7 | 17 | 9 | −8 |
+| `gates g_or/B` hold in OpenSTA | rise, 10 | global 7 | 17 | 109 | 92 |
 | `latch_and g/B` setup | rise, 110 | instance 70 | 40 | 51 | −11 |
 | `latch_and g/B` hold | fall, 50 | instance 2 | 52 | 51 | −1 |
 | `icg g/EN` setup | rise, 10 | table, falling enable 12 | −2 | 48 | −50 |
@@ -48,12 +49,19 @@ of its checks are against the rise; its tables are 9 and 12 ps of setup and
 
 ## The launch a hold check pairs
 
-An AND passes the clock while it is high, so its enable must not move until
-the clock has fallen. An enable launched by the rise at 0 ps of a 0/50 ps clock
+An AND's enable must stay stable while the clock is high.
+An enable launched by the rise at 0 ps of a 0/50 ps clock
 is checked against the fall at 50 ps, and one launched at 20 ps against that
 same fall. One launched before the gate opens is checked against the fall before
 it. Each fall of the waveform is paired with the first launch at or after the
 rise before it, and the closest pair of the common period is reported.
+
+An OR's enable must stay stable while the clock is low. Chronos pairs each
+rise with the first launch at or after the preceding fall. In `gates`, the
+clock is low from −50 to 10 ps. The virtual clock launches the enable at
+0 ps, so the arrival at 9 ps must hold until 17 ps. OpenSTA 3.1.0 uses the
+launch at 100 ps instead. The test checks this one-period difference in
+arrival and slack against both `gates.txt` and the live oracle.
 
 In `shared_source` the clock has a 20 ps period and `g` arrives 4 ps early and
 7 ps late at `gate/A`. The enable is launched 2 ps after `g`. Each cell is
@@ -74,7 +82,7 @@ are OpenSTA 3.1.0's for the same constraints: other phases and periods, divided
 and inverted generated clocks, an inverted clock into an OR, and multicycle
 paths. They come from 212 runs over AND and OR gates, of which the 106 with hold
 against the fall of the waveform, and every setup check, have the same slack in
-both tools. The other 106 are below.
+both tools. The rise can give different results as described below.
 
 The checks of an integrated gate come from the library and are paired as any
 library check is. With `hold_falling` in place of `hold_rising`, and the enable
@@ -115,7 +123,33 @@ as arrival / required / slack for hold at `gate/B` with the credit on:
 
 The slacks are the same when the inverted clock is a generated clock of its
 own on `uinv/Z`, and there OpenSTA prints them too. Without that name it pairs
-the edges of `g` as at an OR; see below.
+the edges of `g` as at an OR, as described below.
+
+### An enable launched on the fall at an OR
+
+In `shared_source.v`, change `AND2 gate` to `OR2 gate`. Replace the delay
+on `en` in `shared_source.sdc` with
+`set_input_delay 2.5 -rise -clock g -clock_fall [get_ports en]`.
+The early clock falls at 14 ps and rises at 24 ps. Raising the enable at
+16.5 ps makes the output rise at 18.5 ps, ahead of its normal rise at 26 ps.
+Chronos checks against the late closing rise at 27 ps. Adding the 10 ps
+hold margin and subtracting the 3 ps credit gives a requirement of 34 ps.
+
+The equivalent NAND has a 1 ps inverter on each input. The third case
+names the inverted clock on `u1/Z` as a propagated `-combinational -invert`
+child of `g`. Each entry gives arrival / required / slack at `gate/B` in ps.
+
+| Realization | Chronos, credit on | Chronos, credit off | OpenSTA 3.1.0, credit on | OpenSTA 3.1.0, credit off |
+|---|---|---|---|---|
+| OR | 16.5 / 34 / −17.5 | 16.5 / 37 / −20.5 | 16.5 / 14 / +2.5 | 16.5 / 17 / −0.5 |
+| NAND, inverted inputs | 17.5 / 35 / −17.5 | 17.5 / 38 / −20.5 | 17.5 / 15 / +2.5 | 17.5 / 18 / −0.5 |
+| NAND, named inverted clock | 17.5 / 35 / −17.5 | 17.5 / 38 / −20.5 | 17.5 / 35 / −17.5 | 17.5 / 38 / −20.5 |
+
+These results use the scalar delays in `clock_gating.lib` on x86-64 Linux.
+Run the Chronos cases with
+`cargo test -p chronos-harness --test clock_gating_sta an_or_holds_a_falling_edge_launch_until_the_next_rise`.
+For OpenSTA, use the modified files with the `sta_report` command above,
+select `--top shared_source` and add `--no-crpr` for the uncredited rows.
 
 ## A path delay bound at an enable
 
@@ -131,21 +165,28 @@ fall of `g`, both tools print, as arrival / required / slack at `gate/B`:
 | `set_max_delay 18` | 28 / 24 / 4, hold | 21 / 18 / −3, bound |
 | `set_min_delay 18` | 18 / 18 / 0, bound | 31 / 25 / −6, setup |
 
+The individual bounded path has no capture clock or check. Adding
+`set_false_path -setup -from [get_ports en] -to [get_clocks g]` leaves the
+−3 ps max bound intact in both tools. Omitting `-to [get_clocks g]` cuts it.
+
+The merged report groups the bound under `gating_setup` or `gating_hold`
+with other paths to the same pin. With `-rise_from` on the max bound and
+`set_input_delay -max -fall 5 -clock g -clock_fall [get_ports en]`, the
+−3 ps rise wins over the +3 ps fall. In a second corner with a 2 ps buffer,
+the max bound gives −2 ps and the min bound gives −1 ps. With both bounds,
+`merged_gate_slacks_include_standalone_bounds` checks that the merged
+report takes −3 ps from the original corner and −1 ps from the second.
+
 The checks the library states, at a register and at an integrated gate, keep
 their clock, credit and margin under a bound in both tools.
 
 ## Where the two differ
 
-These are not in the captures.
-
-- Hold against the rise of the waveform, as at an OR: `chronos::sta` pairs it
-  as any hold check, the rise with the first launch at or after it. OpenSTA
-  3.1.0 goes back one more cycle for a launch at the rise or between it and
-  the fall. With a 0/50/100 ps clock, no margin and an enable launched at the
-  rise, the slack is 0 in `chronos::sta` and 100 ps in OpenSTA. The slack of
-  `chronos::sta` was never the greater of the two in the 106 runs. Neither tool
-  checks an enable launched by the fall, while the gate passes the clock,
-  against the rise that ends that level: both print 50 ps.
+- For hold at an OR, Chronos checks the entire low level. OpenSTA 3.1.0
+  allows an extra period in the `gates` capture and in the direct OR and
+  unnamed NAND [above](#an-enable-launched-on-the-fall-at-an-or). With a
+  0/50/100 ps clock, no margin and an enable launched by the fall, Chronos
+  reports −50 ps and OpenSTA +50 ps.
 - Hold at an AND against a rise that an inverter turns into the fall at the
   gate, where the inverted clock has no name: OpenSTA 3.1.0 prints 16 / 15 / 1
   for the first cell of the inverter table above, against the edge before the
@@ -154,8 +195,8 @@ These are not in the captures.
   slack in `shared_source` with an `INV` and an `OR2`, `en` launched by the
   fall and the credit on, whether the inverted clock has a name or not. OpenSTA
   3.1.0 prints −9 ps without the name and 11 ps with it. With `en` launched by
-  the rise, naming the clock makes hold one against its rise, in the usual
-  pairing: −19 ps without the name in both tools, and 1 ps with it in both.
+  the rise, Chronos gives −19 ps in both cases. OpenSTA gives −19 ps without
+  the name and 1 ps with it.
 - Hold against the fall of a generated clock whose waveform reaches into the
   next period. In `shared_source` with `-waveform {10 20}` on `m`,
   `-edges {2 4 6}` in place of `-divide_by 1` and the enable launched by

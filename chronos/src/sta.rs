@@ -510,13 +510,13 @@
 //! against the clock at the other input. An AND or a NAND checks setup
 //! against the rise of the clock there and hold against its fall, an OR or a
 //! NOR the other way round, as the output function says. Setup is against the
-//! next such edge after the launch. Hold against the fall of a clock's
-//! waveform covers the whole high level that fall ends: an enable launched
-//! with the rise, or before the fall, has to hold past it. A waveform that
-//! falls a whole period after it rises is high for that period. Where an
-//! inverter makes the rise of the waveform the fall at the gate, hold covers
-//! the low level that rise ends in the same way. Hold against a rise that
-//! arrives as one is paired as any other hold check is. Each output that
+//! next such edge after the launch. Hold covers the entire level during
+//! which the enable can affect the output. A launch at the opening edge or
+//! inside that level must hold past its closing edge, even when the level
+//! spans the cycle boundary. A fall of the source waveform ends its high
+//! level and a rise ends its low level, including when an inverter swaps
+//! those edges on the way to the gate. A waveform that falls a whole
+//! period after it rises is high for that period. Each output that
 //! feeds clocking contributes its checks, and each analysis reports the
 //! least slack at the enable. An output with a missing or ambiguous function
 //! puts the gate in [`TimingResult::unchecked_gates`] unless
@@ -536,7 +536,9 @@
 //! exceptions as any check does, apart from a path delay bound. One that
 //! applies takes the place of the inferred check: the path ends at the enable
 //! with no [`Path::check`] and no capture clock, and the bound alone is its
-//! required time.
+//! required time. A false path to the capture clock cannot suppress such
+//! a bound on the data path. The corner summary still counts its slack
+//! under the kind of check it replaces.
 //!
 //! A latch-based integrated clock gate, a cell whose
 //! `clock_gating_integrated_cell` begins with `latch`, gets no inferred pair.
@@ -7051,13 +7053,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         seen: &mut [bool],
         checks: Option<&mut Vec<CheckSlack>>,
     ) -> Result<Option<Path>, StaError> {
-        type Kept<'a> = (
-            Trace,
-            Trace,
-            Option<(&'a str, Transition)>,
-            Times,
-            Option<CheckKind>,
-        );
+        type Kept<'a> = (Trace, Trace, Option<(&'a str, Transition)>, Times);
         let mut worst: Option<Kept<'_>> = None;
         let mut by_kind: BTreeMap<CheckKind, f64> = BTreeMap::new();
         let collect = checks.is_some();
@@ -7084,25 +7080,27 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     None => Vec::new(),
                 };
                 let clock = capture.clock.map(|(_, launch, edge)| (launch.name, edge));
-                // The last of equal slacks is kept, so a rising edge wins
-                // over a falling one.
+                // A bound can replace an inferred check on just one data
+                // edge. Both edges compete under the pin's check kind even
+                // when the bounded path itself has no check.
                 let slack = times.slack;
-                let kind = times.check;
-                if let Some(kind) = kind.filter(|_| collect) {
+                if let Some(kind) = capture.check.kind().filter(|_| collect) {
                     by_kind
                         .entry(kind)
                         .and_modify(|kept| *kept = kept.min(slack))
                         .or_insert(slack);
                 }
+                // The last of equal slacks is kept, so a rising edge wins
+                // over a falling one.
                 if worst
                     .as_ref()
                     .is_none_or(|kept| kept.3.slack >= times.slack)
                 {
-                    worst = Some((data, capture_points, clock, times, kind));
+                    worst = Some((data, capture_points, clock, times));
                 }
             },
         )?;
-        let Some((data, capture_points, clock, times, kind)) = worst else {
+        let Some((data, capture_points, clock, times)) = worst else {
             return Ok(None);
         };
         if let Some(checks) = checks {
@@ -7126,7 +7124,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         Ok(self.assemble(
             endpoint,
             analysis,
-            kind,
+            times.check,
             clock,
             data,
             capture_points,
@@ -7268,9 +7266,16 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     let capture_clock = capture
                         .clock
                         .map(|(_, launch, source_edge)| Capture::new(launch.name, source_edge));
-                    let Some(requirement) =
-                        self.applied(terminal, edge, tag, capture_clock.as_ref(), analysis, seen)
-                    else {
+                    // A bound on the enable itself ends the path there.
+                    // Match it without the gate's clock first, so an
+                    // exception to that clock cannot cut the bounded path.
+                    let mut apply =
+                        |clock| self.applied(terminal, edge, tag, clock, analysis, seen);
+                    let bound = match capture.check {
+                        Checked::Gating { .. } => apply(None),
+                        Checked::Library { .. } => None,
+                    };
+                    let Some(requirement) = bound.or_else(|| apply(capture_clock.as_ref())) else {
                         continue;
                     };
                     // A path delay bound takes the place of an inferred
@@ -7309,7 +7314,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                                 Checked::Gating {
                                     analysis: Analysis::Min,
                                     ..
-                                } => held_level(launch.clock, source_edge, capture.clock_edge),
+                                } => held_level(launch.clock, source_edge),
                                 _ => None,
                             },
                         });
@@ -8072,26 +8077,22 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     }
 }
 
-/// How long in ps the level of `clock` lasts that the hold check of an
-/// inferred clock gate covers, where the edge `source` of the waveform
-/// reaches the gate as `local` and closes it. An edge that the clock path
-/// inverts closes the other level of the waveform than it does at the gate.
-/// `None` where a rise of the waveform arrives as a rise, which keeps the
-/// usual pairing of a hold check.
+/// Duration in ps of the level closed by an inferred gate's hold edge.
+/// The local closing edge selects the clock arrival. Its source edge
+/// identifies the level on the waveform, accounting for any inversion.
 ///
 /// It is read from the waveform as stated: the phases of
 /// [`TimingConstraints::timing_edge`] do not tell a clock that is high for
 /// its whole period from one whose two edges coincide.
-fn held_level(clock: &Clock, source: Transition, local: Transition) -> Option<f64> {
+fn held_level(clock: &Clock, source: Transition) -> Option<f64> {
     let &[rise, fall, ..] = clock.waveform.as_slice() else {
         return None;
     };
     let high = high_time(rise, fall, clock.period);
-    match (source, local) {
-        (Transition::Fall, _) => Some(high),
-        (Transition::Rise, Transition::Fall) => Some((clock.period - high).max(0.0)),
-        (Transition::Rise, Transition::Rise) => None,
-    }
+    Some(match source {
+        Transition::Fall => high,
+        Transition::Rise => (clock.period - high).max(0.0),
+    })
 }
 
 /// The edge of the SDC model that `edge` names.
