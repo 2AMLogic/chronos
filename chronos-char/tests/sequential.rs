@@ -1306,8 +1306,16 @@ fn power_without_a_resting_leakage_or_with_broken_readings_is_an_error() {
                         clock_charge_fc: 1.0,
                         data_charge_fc: 0.0,
                         reset_charge_fc: 0.0,
-                        supply_fc: [if self.0 == 3 { f64::NAN } else { 1.0 }; 2],
-                        rest_ps: [if self.0 == 4 { -1.0 } else { 0.0 }, 0.0],
+                        supply_fc: [match self.0 {
+                            3 => f64::NAN,
+                            6 => -f64::MAX,
+                            _ => 1.0,
+                        }; 2],
+                        rest_ps: match self.0 {
+                            4 => [-1.0, 0.0],
+                            6 => [f64::MAX; 2],
+                            _ => [0.0; 2],
+                        },
                     }
                 })
                 .collect())
@@ -1320,6 +1328,12 @@ fn power_without_a_resting_leakage_or_with_broken_readings_is_an_error() {
             "broken {broken}: {err:?}"
         );
     }
+    // Finite readings whose energy overflows are reported as the internal energy.
+    let err = characterize(LIB, &SWEEP, &Broken(6)).unwrap_err();
+    assert!(
+        matches!(&err, Error::Measurement(s) if s.ends_with(": internal energy -inf fJ")),
+        "{err}"
+    );
 
     // A simulator that captures but measures no resting state cannot write
     // the power tables.

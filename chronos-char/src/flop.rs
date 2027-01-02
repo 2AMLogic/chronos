@@ -1571,11 +1571,14 @@ pub(crate) fn characterize(
     Ok(())
 }
 
-/// The energy of the clock edges at one grid point, by stored bit.
+/// The energy of the clock or enable edges at one grid point, by stored bit.
 struct Edges {
-    hold: [f64; 2],
+    /// The active or opening edge with the output unchanged.
+    active: [f64; 2],
+    /// The return or closing edge with the output unchanged.
     ret: [f64; 2],
-    /// Each output's share of the additional energy of a capture.
+    /// Each output's share of the additional energy of an active or opening
+    /// edge that changes the output.
     capture: [f64; 2],
 }
 
@@ -1713,7 +1716,7 @@ pub(super) fn rest_condition(
 /// margin before the measured edge and whose output takes it. `bench` gives
 /// the bench of a data ramp. The hold's data does not move, so its ramp is
 /// the clock's, of `clock_ramp_ps`; the step's ramps with the slew.
-pub(super) fn hold_and_step<'a>(
+fn hold_and_step<'a>(
     job: &Job<'_>,
     output: &str,
     inverting: bool,
@@ -1753,6 +1756,197 @@ pub(super) fn hold_and_step<'a>(
     Ok([hold, step])
 }
 
+/// The energy of the whole cell, in fJ, on the edge `phase` of a power deck
+/// of `pin`: the supply charge less the leakage of `amperes` over the rest
+/// that follows the edge and the combined capacitance `rising_load_ff` of
+/// all outputs that rise.
+fn edge_energy(
+    job: &Job<'_>,
+    pin: &str,
+    outcome: &Outcome,
+    phase: usize,
+    amperes: f64,
+    rising_load_ff: f64,
+) -> Result<f64, Error> {
+    let cell = job.cell;
+    let (supply_fc, rest_ps) = (outcome.supply_fc[phase], outcome.rest_ps[phase]);
+    if !supply_fc.is_finite() || !rest_ps.is_finite() || rest_ps < 0.0 {
+        return Err(Error::Measurement(format!(
+            "{}/{pin}: supply charge {supply_fc} fC over a rest of {rest_ps} ps",
+            cell.name
+        )));
+    }
+    let energy = internal_energy(
+        job.sweep.corner.voltage,
+        supply_fc,
+        [0.0, rest_ps],
+        0.0,
+        amperes,
+        rising_load_ff > 0.0,
+        rising_load_ff,
+    );
+    if energy.is_finite() {
+        Ok(energy)
+    } else {
+        let kind = if cell.ff.is_some() {
+            "internal"
+        } else {
+            "enable"
+        };
+        Err(Error::Measurement(format!(
+            "{}/{pin}: {kind} energy {energy} fJ",
+            cell.name
+        )))
+    }
+}
+
+/// The current a sequential cell draws at rest, by the physical level of its
+/// clock or enable, the level of its data and its stored bit, with the
+/// asynchronous pins inactive. An open latch stores its data, so an entry
+/// with its enable at the open level and the bit unequal to the data is
+/// never read.
+pub(super) type Current = [[[f64; 2]; 2]; 2];
+
+/// The power groups related to the clock or enable of a sequential cell.
+pub(super) struct ClockPowers<'a> {
+    /// The groups on the clock or enable pin, by stored bit.
+    pub clock: Vec<Power<'a>>,
+    /// One group on each output, in order.
+    pub outputs: Vec<Power<'a>>,
+}
+
+/// Measure the energy of the clock or enable edges at every grid point, with
+/// the active edge of `at` the one that captures or opens, and state the
+/// groups related to that pin. `variable` names the stored bit, `inactive`
+/// the levels of the asynchronous pins and `current` the leakage.
+pub(super) fn clock_powers<'a>(
+    job: &Job<'_>,
+    variable: &str,
+    outputs: &[Output<'a>],
+    at: &Pins<'a>,
+    inactive: &[(&str, bool)],
+    current: &Current,
+) -> Result<ClockPowers<'a>, Error> {
+    let cell = job.cell;
+    let sweep = job.sweep;
+    let t = job.thresholds;
+    // The index of the clock level the active edge leads to.
+    let active = usize::from(at.clock_edge == Rise);
+    let observed = &outputs[0];
+    let inverting = observed.inverting;
+    let mut points = Vec::new();
+    for &clock_slew in sweep.slews_ps {
+        let clock_ramp_ps = t.ramp_ps(clock_slew, at.clock_edge)?;
+        let clock_return_ramp_ps = t.ramp_ps(clock_slew, other(at.clock_edge))?;
+        for &load_ff in sweep.loads_ff {
+            let bench = |data_ramp_ps: f64| Bench {
+                clock: at.clock,
+                data: at.data,
+                output: observed.pin,
+                clock_edge: at.clock_edge,
+                clock_ramp_ps,
+                clock_return_ramp_ps,
+                data_ramp_ps,
+                load_ff,
+                reset: None,
+            };
+            let mut point = Edges {
+                active: [0.0; 2],
+                ret: [0.0; 2],
+                capture: [0.0; 2],
+            };
+            for q in [false, true] {
+                let i = usize::from(q);
+                let [hold, step] = hold_and_step(
+                    job,
+                    observed.pin,
+                    inverting,
+                    q,
+                    bench,
+                    (clock_slew, clock_ramp_ps),
+                )?;
+                // The hold rests after both edges with the data at the
+                // stored bit.
+                point.active[i] = edge_energy(job, at.clock, &hold, 1, current[active][i][i], 0.0)?;
+                point.ret[i] =
+                    edge_energy(job, at.clock, &hold, 0, current[1 - active][i][i], 0.0)?;
+                // Every output switches with the state. The supply integral
+                // belongs to the entire cell, even if several pins switch.
+                let rising_outputs = outputs
+                    .iter()
+                    .filter(|output| captured(q, output.inverting) == Rise)
+                    .count();
+                // The step rests on the new bit, with the data at it.
+                let capture = edge_energy(
+                    job,
+                    at.clock,
+                    &step,
+                    1,
+                    current[active][1 - i][1 - i],
+                    load_ff * rising_outputs as f64,
+                )?;
+                point.capture[i] = (capture - point.active[i]) / outputs.len() as f64;
+                if !point.capture[i].is_finite() {
+                    return Err(Error::Measurement(format!(
+                        "{cell}/{} {}: invalid additional capture energy",
+                        observed.pin,
+                        captured(q, inverting),
+                        cell = cell.name
+                    )));
+                }
+            }
+            points.push(point);
+        }
+    }
+
+    // The clock groups carry the hold baseline once. They are measured with
+    // the asynchronous pins inactive, so their conditions require it: an
+    // asserted reset selects neither.
+    let by = |f: &dyn Fn(&Edges) -> f64| points.iter().map(f).collect::<Vec<f64>>();
+    let clock = [false, true]
+        .into_iter()
+        .map(|q| {
+            let i = usize::from(q);
+            let (active, ret) = (by(&|e| e.active[i]), by(&|e| e.ret[i]));
+            let (rise, fall) = if at.clock_edge == Rise {
+                (active, ret)
+            } else {
+                (ret, active)
+            };
+            let condition: Vec<String> = inactive
+                .iter()
+                .map(|(pin, high)| term(pin, *high))
+                .chain([term(variable, q)])
+                .collect();
+            Power {
+                pin: at.clock,
+                related: at.clock,
+                when: Some(condition.join("&")),
+                rise: Some(rise),
+                fall: Some(fall),
+            }
+        })
+        .collect();
+    // Each output gets one group with its share of the cell-wide additional
+    // energy on each edge. The edge already tells the stored bit, so a
+    // condition on it would have a consumer weigh the bit a second time.
+    let outputs = outputs
+        .iter()
+        .map(|output| {
+            // The stored bit from which the output rises.
+            let rising = usize::from(captured(false, output.inverting) != Rise);
+            Power {
+                pin: output.pin,
+                related: at.clock,
+                when: None,
+                rise: Some(by(&|e| e.capture[rising])),
+                fall: Some(by(&|e| e.capture[1 - rising])),
+            }
+        })
+        .collect();
+    Ok(ClockPowers { clock, outputs })
+}
+
 /// Measure the leakage of each realizable state and the energy of the
 /// clock edges at every grid point.
 fn power<'a>(
@@ -1764,29 +1958,29 @@ fn power<'a>(
     let sweep = job.sweep;
     let t = job.thresholds;
     let volts = sweep.corner.voltage;
-    let active_clock = usize::from(flop.edge == Rise);
     let (clock_ramp_ps, data_ramp_ps) = (
         t.ramp_ps(sweep.slews_ps[0], flop.edge)?,
         t.ramp_ps(sweep.slews_ps[0], Rise)?,
     );
 
+    let at = Pins {
+        clock: flop.clock,
+        data: flop.data,
+        clock_edge: flop.edge,
+    };
     let Resting {
         pins,
         inactive,
         states,
     } = resting_states(
         cell,
-        &Pins {
-            clock: flop.clock,
-            data: flop.data,
-            clock_edge: flop.edge,
-        },
+        &at,
         &flop.resets,
         (clock_ramp_ps, data_ramp_ps),
         false,
     );
     let amperes = job.resting(&states)?;
-    let mut current = [[[0.0; 2]; 2]; 2];
+    let mut current: Current = [[[0.0; 2]; 2]; 2];
     let mut leakage = Leakage {
         largest: amperes
             .iter()
@@ -1807,158 +2001,16 @@ fn power<'a>(
         ));
     }
 
-    // Subtract the leakage of the rest that follows the edge and the
-    // combined capacitance of all rising outputs of a capture.
-    let energy = |pin: &str, supply_fc: f64, rest_ps: f64, amperes: f64, rising_load_ff: f64| {
-        if !supply_fc.is_finite() || !rest_ps.is_finite() || rest_ps < 0.0 {
-            return Err(Error::Measurement(format!(
-                "{}/{pin}: supply charge {supply_fc} fC over a rest of {rest_ps} ps",
-                cell.name
-            )));
-        }
-        let energy = internal_energy(
-            volts,
-            supply_fc,
-            [0.0, rest_ps],
-            0.0,
-            amperes,
-            rising_load_ff > 0.0,
-            rising_load_ff,
-        );
-        if energy.is_finite() {
-            Ok(energy)
-        } else {
-            Err(Error::Measurement(format!(
-                "{}/{pin}: internal energy {energy} fJ",
-                cell.name
-            )))
-        }
-    };
-    let observed = &flop.outputs[0];
-    let inverting = observed.inverting;
-    let mut points = Vec::new();
-    for &clock_slew in sweep.slews_ps {
-        let clock_ramp_ps = t.ramp_ps(clock_slew, flop.edge)?;
-        let clock_return_ramp_ps = t.ramp_ps(clock_slew, other(flop.edge))?;
-        for &load_ff in sweep.loads_ff {
-            let bench = |data_ramp_ps: f64| Bench {
-                clock: flop.clock,
-                data: flop.data,
-                output: observed.pin,
-                clock_edge: flop.edge,
-                clock_ramp_ps,
-                clock_return_ramp_ps,
-                data_ramp_ps,
-                load_ff,
-                reset: None,
-            };
-            let mut point = Edges {
-                hold: [0.0; 2],
-                ret: [0.0; 2],
-                capture: [0.0; 2],
-            };
-            for q in [false, true] {
-                let i = usize::from(q);
-                let [hold, toggle] = hold_and_step(
-                    job,
-                    observed.pin,
-                    inverting,
-                    q,
-                    bench,
-                    (clock_slew, clock_ramp_ps),
-                )?;
-                point.hold[i] = energy(
-                    flop.clock,
-                    hold.supply_fc[1],
-                    hold.rest_ps[1],
-                    current[active_clock][i][i],
-                    0.0,
-                )?;
-                point.ret[i] = energy(
-                    flop.clock,
-                    hold.supply_fc[0],
-                    hold.rest_ps[0],
-                    current[1 - active_clock][i][i],
-                    0.0,
-                )?;
-
-                // Every output switches with the state. The supply integral
-                // belongs to the entire cell, even if several pins switch.
-                let rising_outputs = flop
-                    .outputs
-                    .iter()
-                    .filter(|output| captured(q, output.inverting) == Rise)
-                    .count();
-                let capture = energy(
-                    flop.clock,
-                    toggle.supply_fc[1],
-                    toggle.rest_ps[1],
-                    current[active_clock][1 - i][1 - i],
-                    load_ff * rising_outputs as f64,
-                )?;
-                point.capture[i] = (capture - point.hold[i]) / flop.outputs.len() as f64;
-                if !point.capture[i].is_finite() {
-                    return Err(Error::Measurement(format!(
-                        "{cell}/{} {}: invalid additional capture energy",
-                        observed.pin,
-                        captured(q, inverting),
-                        cell = cell.name
-                    )));
-                }
-            }
-            points.push(point);
-        }
-    }
-
-    // The clock groups carry the hold baseline once. They are measured with
-    // the asynchronous pins inactive, so their conditions require it: an
-    // asserted reset selects neither. Each output gets one group with its
-    // share of the cell-wide additional energy on each edge. The edge
-    // already tells the stored bit, so a condition on it would have a
-    // consumer weigh the bit a second time.
-    let by = |f: &dyn Fn(&Edges) -> f64| points.iter().map(f).collect::<Vec<f64>>();
-    let mut powers = Vec::new();
-    for q in 0..2 {
-        let (active, ret) = (by(&|e| e.hold[q]), by(&|e| e.ret[q]));
-        let (rise, fall) = if flop.edge == Rise {
-            (active, ret)
-        } else {
-            (ret, active)
-        };
-        let stored = if q == 0 {
-            format!("!{}", ff.variable1)
-        } else {
-            ff.variable1.clone()
-        };
-        let mut condition: Vec<String> = inactive
-            .iter()
-            .map(|(pin, high)| term(pin, *high))
-            .collect();
-        condition.push(stored);
-        let when = condition.join("&");
-        powers.push(Power {
-            pin: flop.clock,
-            related: flop.clock,
-            when: Some(when),
-            rise: Some(rise),
-            fall: Some(fall),
-        });
-    }
-    for output in &flop.outputs {
-        // The stored bit from which the output rises.
-        let rising = usize::from(captured(false, output.inverting) != Rise);
-        powers.push(Power {
-            pin: output.pin,
-            related: flop.clock,
-            when: None,
-            rise: Some(by(&|e| e.capture[rising])),
-            fall: Some(by(&|e| e.capture[1 - rising])),
-        });
-    }
+    let ClockPowers {
+        clock: mut powers,
+        outputs,
+    } = clock_powers(job, &ff.variable1, &flop.outputs, &at, &inactive, &current)?;
+    powers.extend(outputs);
     // The outputs an assertion switches, each with its share of the energy
     // of the whole cell, related to the asserting pin. As the timing arcs,
     // they state no condition: the deck holds the other pin inactive.
     let bench = Asserting::new(job, flop.clock, flop.edge, flop.data)?;
+    let observed = &flop.outputs[0];
     let count = flop.outputs.len();
     for reset in &pins {
         let data_high = !reset.state_high;
@@ -1994,10 +2046,11 @@ fn power<'a>(
                         edge: edges[0],
                     });
                 }
-                let event = energy(
+                let event = edge_energy(
+                    job,
                     reset.pin,
-                    outcome.supply_fc[1],
-                    outcome.rest_ps[1],
+                    &outcome,
+                    1,
                     amperes[after],
                     load_ff * rising as f64,
                 )?;
