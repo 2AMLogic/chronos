@@ -24,7 +24,7 @@ use chronos::liberty::{
     Variable, MAX_NESTING,
 };
 use chronos::nldm::NldmError;
-use common::{offset_of, pos_at, span_of};
+use common::{liberty_fixture as fixture, offset_of, pos_at, span_of};
 
 type R<T> = Result<T, Box<dyn Error>>;
 
@@ -40,13 +40,6 @@ const TEMPLATE: &str = "  lu_table_template (t) {\n    variable_1 : input_net_tr
 const GRID: &str = "  lu_table_template (t) {\n    variable_1 : input_net_transition;\n    variable_2 : total_output_net_capacitance;\n    index_1 (\"0.010, 0.100\");\n    index_2 (\"0.010, 0.200\");\n  }\n";
 
 const VALUES: &str = "          values ( \"0.0213, 0.0388\", \"0.0255, 0.0431\" );\n";
-
-fn fixture(name: &str) -> R<String> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/liberty")
-        .join(name);
-    Ok(fs::read_to_string(&path)?)
-}
 
 fn load(src: &str) -> Result<Library, LibertyError> {
     Library::from_ast(&parse(src)?)

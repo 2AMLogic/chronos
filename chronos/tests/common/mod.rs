@@ -1,17 +1,26 @@
-//! The source-position helpers shared by the parser tests.
+//! Shared helpers for reading Liberty fixtures and checking source positions.
 //!
-//! Each helper locates text in a source by counting lines and characters
-//! from its start, so an expected position is computed from the source text
-//! alone and never through the reader under test.
+//! The position helpers count lines and characters from the start of the
+//! source, independently of the reader under test.
 //!
 // Each test binary compiles this module on its own and uses part of it.
 #![allow(dead_code)]
 
 use std::error::Error;
+use std::fs;
+use std::path::Path;
 
 use chronos::liberty::{Pos, Span};
 
 type R<T> = Result<T, Box<dyn Error>>;
+
+/// Read a UTF-8 fixture from `tests/fixtures/liberty`.
+pub(super) fn liberty_fixture(name: &str) -> R<String> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/liberty")
+        .join(name);
+    Ok(fs::read_to_string(&path)?)
+}
 
 /// The 1-based line and column of a byte offset.
 pub fn line_col(src: &str, offset: usize) -> (usize, usize) {

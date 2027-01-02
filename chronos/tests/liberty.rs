@@ -9,23 +9,14 @@
 mod common;
 
 use std::error::Error;
-use std::fs;
-use std::path::Path;
 
 use chronos::liberty::{parse, Attr, ComplexAttr, Group, Item, Pos, Span, Value, ValueKind};
-use common::{line_col, offset_of, pos_at};
+use common::{liberty_fixture as fixture, line_col, offset_of, pos_at};
 
 type R<T> = Result<T, Box<dyn Error>>;
 
 const SYNTHETIC: &str = "synthetic_multi_cell_nldm.lib";
 const IHP_EXCERPT: &str = "ihp_sg13g2_buf_1_excerpt.lib";
-
-fn fixture(name: &str) -> R<String> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/liberty")
-        .join(name);
-    Ok(fs::read_to_string(&path)?)
-}
 
 fn group<'a>(items: &'a [Item<'a>], name: &str) -> R<&'a Group<'a>> {
     items
