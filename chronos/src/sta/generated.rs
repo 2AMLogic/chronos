@@ -15,13 +15,13 @@
 //! analyses can contribute that spread.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::exceptions::Tag;
 use super::{
     allow_missing_table, carries, clock_to_output, Analysis, AnalysisOptions, Analyzer, Arrival,
-    ArrivalTag, Arrivals, ClockPropagation, GeneratedSource, StaError, TimingConstraints, Trace,
-    Transition, VertexId, ANALYSES, EDGES_BY_INDEX,
+    ArrivalTag, ClockPropagation, GeneratedSource, StaError, TimingConstraints, Trace, Transition,
+    VertexId, ANALYSES, EDGES_BY_INDEX,
 };
 use crate::graph::TimingGraph;
 use crate::netlist::Netlist;
@@ -33,6 +33,8 @@ use crate::spef::Spef;
 #[derive(Debug, Clone, Default)]
 pub(super) struct SourcePath {
     insertion: [[InsertionPath; 2]; 2],
+    /// A required intermediate terminal restricts arrivals beyond it.
+    through: Option<VertexId>,
     /// The latency in ps under each analysis of each edge, where the
     /// master's path reaches the source.
     latency: [[Option<f64>; 2]; 2],
@@ -44,69 +46,63 @@ pub(super) struct SourcePath {
 #[derive(Debug, Clone, Default)]
 struct InsertionPath {
     pins: Vec<InsertionPin>,
-    master: Option<(usize, Transition)>,
+    master: Option<Master>,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct InsertionPin {
     vertex: VertexId,
     edge: Transition,
+    time: f64,
+    /// Where the opposite bound would have to cross a sibling source.
+    crossing: Option<Crossing>,
     spread: f64,
 }
 
-/// The insertion search can cross another generated clock's source,
-/// where ordinary propagation stops. An opposite bound from that search
-/// counts if a selected insertion actually takes it. An ordinary arrival
-/// can also supply the local transition of a master waveform retained
-/// by this generated clock or by another insertion at the pin.
-fn retain_shared_spreads(paths: &mut [SourcePath], arrivals: &[Vec<Arrivals>]) {
-    for analysis in ANALYSES {
-        let opposite = analysis.opposite().index();
-        let mut retained = BTreeSet::new();
-        for source in paths.iter() {
-            for path in &source.insertion[opposite] {
-                if let Some(master) = path.master {
-                    // The first pin starts a new clock. Its own insertion
-                    // only retains the master's arrivals before that pin.
-                    retained.extend(
-                        path.pins
-                            .iter()
-                            .skip(1)
-                            .map(|pin| (master, pin.vertex, pin.edge)),
-                    );
-                }
-            }
-        }
-        for source in paths.iter_mut() {
-            let masters = source.insertion[opposite]
-                .each_ref()
-                .map(|path| path.master);
-            for path in &mut source.insertion[analysis.index()] {
-                let Some(master) = path.master else { continue };
-                let selected_by_clock = masters.contains(&Some(master));
-                let tag = ArrivalTag::Clock {
-                    launch: master.0,
-                    source_edge: master.1,
+/// The last generated source crossed by an insertion and the clock
+/// delay from that source to the current pin. An ordinary clock can
+/// follow this segment only if an insertion retained it at the source.
+#[derive(Debug, Clone, Copy)]
+struct Crossing {
+    vertex: VertexId,
+    edge: Transition,
+    delay: f64,
+}
+
+type Master = (usize, Transition);
+type Retained = BTreeMap<(Master, VertexId), [MasterArrival; 2]>;
+
+#[derive(Clone, Copy, Default)]
+struct MasterArrival {
+    time: Option<f64>,
+    via_source: Option<f64>,
+}
+
+/// Master arrivals actually used by an insertion. The first pin starts
+/// a new clock, so its own insertion only retains the master before it.
+fn retained_arrivals(paths: &[SourcePath], analysis: Analysis) -> Retained {
+    let mut retained = Retained::new();
+    for source in paths {
+        for path in &source.insertion[analysis.index()] {
+            let Some(master) = path.master else { continue };
+            let mut restricted = source.through.is_some();
+            for pin in path.pins.iter().skip(1) {
+                let arrivals = retained.entry((master, pin.vertex)).or_default();
+                // Beyond a required intermediate terminal, keep the
+                // constrained path separate. It can supply a missing
+                // transition but cannot replace an ordinary master path.
+                restricted &= source.through != Some(pin.vertex);
+                let at = &mut arrivals[pin.edge.index()];
+                let slot = if restricted {
+                    &mut at.via_source
+                } else {
+                    &mut at.time
                 };
-                for pin in &mut path.pins {
-                    if retained.contains(&(master, pin.vertex, pin.edge)) {
-                        continue;
-                    }
-                    // At a mux the same master edge may also drive the
-                    // opposite local edge. It preserves the waveform
-                    // but cannot supply the missing transition itself.
-                    let selected_at_pin =
-                        retained.contains(&(master, pin.vertex, pin.edge.opposite()));
-                    let ordinary = &arrivals[opposite][pin.vertex.0];
-                    if !(selected_by_clock || selected_at_pin)
-                        || ordinary.get(tag, pin.edge).is_none()
-                    {
-                        pin.spread = 0.0;
-                    }
-                }
+                *slot = Some(slot.map_or(pin.time, |time| analysis.worst(time, pin.time)));
             }
         }
     }
+    retained
 }
 
 /// One pin on the clock network rooted at `source`. Two generated
@@ -132,6 +128,11 @@ impl ClockPin {
 struct Reached {
     /// The delay in ps from the edge of the master's waveform.
     latency: f64,
+    /// Arrival in the same frame as the propagated master. Accumulating
+    /// it from the waveform avoids a spurious spread from subtracting
+    /// and adding back the phase at a reconvergent pin.
+    time: f64,
+    crossing: Option<Crossing>,
     from: From,
 }
 
@@ -141,7 +142,7 @@ struct Reached {
 struct State {
     tag: Tag,
     /// The physical source of the master and the transition that left it.
-    waveform: (usize, Transition),
+    waveform: Master,
 }
 
 /// The worst arrival of each state at one pin on one edge.
@@ -263,9 +264,59 @@ impl Analyzer<'_, '_> {
     pub(super) fn reconvergence_paths(&self) -> Result<Vec<SourcePath>, StaError> {
         let mut paths = self.source_paths()?;
         if self.clock_reconvergence {
-            retain_shared_spreads(&mut paths, &self.arrivals);
+            self.retain_shared_spreads(&mut paths);
         }
         Ok(paths)
+    }
+
+    /// Pair each insertion arrival with the opposite bound on the same
+    /// master and local transition. An ordinary arrival can differ from
+    /// the insertion search because it stops at other clock sources.
+    fn retain_shared_spreads(&self, paths: &mut [SourcePath]) {
+        for analysis in ANALYSES {
+            let opposite = analysis.opposite();
+            let retained = retained_arrivals(paths, opposite);
+            for source in paths.iter_mut() {
+                let masters = source.insertion[opposite.index()]
+                    .each_ref()
+                    .map(|path| path.master);
+                for path in &mut source.insertion[analysis.index()] {
+                    let Some(master) = path.master else { continue };
+                    let selected_by_clock = masters.contains(&Some(master));
+                    let tag = ArrivalTag::Clock {
+                        launch: master.0,
+                        source_edge: master.1,
+                    };
+                    for pin in &mut path.pins {
+                        // Either local transition retains the waveform,
+                        // but only the matching one supplies a time.
+                        let at_pin = retained.get(&(master, pin.vertex));
+                        if at_pin.is_none() && !selected_by_clock {
+                            continue;
+                        }
+                        let selected = at_pin
+                            .map(|times| times[pin.edge.index()])
+                            .unwrap_or_default();
+                        let ordinary = self.arrivals[opposite.index()][pin.vertex.0]
+                            .get(tag, pin.edge)
+                            .map(|at| at.time);
+                        // An earlier mux can feed another branch after a
+                        // retained crossing. Never use the delay before
+                        // that source from an unselected insertion.
+                        let continued = pin.crossing.and_then(|crossing| {
+                            let times = retained.get(&(master, crossing.vertex))?;
+                            Some(times[crossing.edge.index()].time? + crossing.delay)
+                        });
+                        let other = [selected.time, ordinary, continued]
+                            .into_iter()
+                            .flatten()
+                            .reduce(|a, b| opposite.worst(a, b))
+                            .or(selected.via_source);
+                        pin.spread = other.map_or(0.0, |time| (pin.time - time).abs());
+                    }
+                }
+            }
+        }
     }
 
     fn source_path(&self, launch: usize) -> Result<SourcePath, StaError> {
@@ -300,6 +351,9 @@ impl Analyzer<'_, '_> {
         {
             return Ok(path);
         }
+        if through != target && !seeds.contains(&through) {
+            path.through = Some(through);
+        }
         let mut reached = Vec::new();
         for analysis in ANALYSES {
             reached.push(self.reach(target, source, &seeds, through, analysis)?);
@@ -321,13 +375,13 @@ impl Analyzer<'_, '_> {
                 // arrival too, for a check between sibling insertions.
                 let (mut v, mut edge, mut state) = (target, edge, state);
                 while let Some(here) = find(&at[v.0][edge.index()], state) {
-                    let [early, late] = ANALYSES.map(|bound| {
-                        find(&reached[bound.index()][v.0][edge.index()], state).map(|at| at.latency)
-                    });
+                    let other = &reached[analysis.opposite().index()][v.0][edge.index()];
                     pins.push(InsertionPin {
                         vertex: v,
                         edge,
-                        spread: spread(early, late),
+                        time: here.time,
+                        crossing: find(other, state).and_then(|at| at.crossing),
+                        spread: 0.0,
                     });
                     match here.from {
                         From::Pin(pin, transition, prior) => {
@@ -407,6 +461,8 @@ impl Analyzer<'_, '_> {
                     };
                     let next = Reached {
                         latency: arrival.time - start,
+                        time: arrival.time,
+                        crossing: None,
                         from: From::Waveform,
                     };
                     keep(analysis, &mut slots[edge.index()], state, next);
@@ -441,6 +497,7 @@ impl Analyzer<'_, '_> {
             // Beyond it, a divider may also contribute clock-to-output
             // delay unless the insertion is explicitly combinational.
             let network_only = generated.combinational || (!downstream && through != target);
+            let starts_clock = self.generated_at(v);
             for to in EDGES_BY_INDEX {
                 let mut slot = Slot::new();
                 for &e in &vertex.fanin {
@@ -482,8 +539,24 @@ impl Analyzer<'_, '_> {
                                 "scaled delay",
                                 delay * self.path_derate(e, analysis, true),
                             )?;
+                            let crossing = if starts_clock {
+                                Some(Crossing {
+                                    vertex: v,
+                                    edge: to,
+                                    delay: 0.0,
+                                })
+                            } else if clock_to_output(edge) {
+                                None
+                            } else {
+                                source.crossing.map(|at| Crossing {
+                                    delay: at.delay + delay,
+                                    ..at
+                                })
+                            };
                             let next = Reached {
                                 latency: source.latency + delay,
+                                time: source.time + delay,
+                                crossing,
                                 from: From::Pin(edge.from, from, state),
                             };
                             keep(

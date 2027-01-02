@@ -706,17 +706,28 @@
 //!
 //! Each insertion needs a counterpart at that pin under the opposite
 //! analysis, with the same master port, master edge and local transition.
-//! A selected insertion through the pin can supply it directly. If the
-//! master waveform is retained by either edge of this generated clock
-//! or by another insertion through the pin, an ordinary arrival of that
-//! waveform on the required pin transition also suffices. This applies
-//! even when comparing two insertions.
+//! Use the arrival of the selected insertion for its own bound. For
+//! the opposite bound, take the earliest eligible arrival under `Min`
+//! or the latest under `Max`. A selected insertion through the pin
+//! supplies its actual arrival. If either edge of this generated clock
+//! or another insertion through the pin retains the master waveform,
+//! an ordinary arrival can also supply its time on the required transition.
+//! Beyond a named intermediate `-source`, use that constrained insertion
+//! as the counterpart only if no unrestricted arrival supplies the edge.
+//! The spread is the absolute difference between these two arrivals.
+//! This applies even when comparing two insertions.
 //!
 //! For example, a master fall can reach a mux output as a rise via an
 //! inverter and as a fall via a buffer. Selecting the fall through the
 //! buffer preserves the master edge. The rise still needs a path of
 //! its own. Starting a new clock on the inverter output stops ordinary
 //! propagation of the master there, even though an insertion can cross it.
+//! A selected insertion retaining the master at that source can feed a
+//! downstream branch from its arrival there. Without such a crossing,
+//! a faster path found beyond that source by the insertion search alone
+//! cannot widen the spread. Where branches from a single clock source
+//! reconverge with data on the same transition, the propagated clocks
+//! share the pin's physical slew and keep separate arrival times.
 //!
 //! An ideal clock contributes no shared network latency.
 //! A branch derived through inversion still has the same source, and a
@@ -3564,6 +3575,8 @@ struct Via {
 struct Launch<'a> {
     /// The input port that supplies this waveform.
     port: VertexId,
+    /// The physical source shared with single-source ancestors.
+    root: &'a str,
     /// The name of the clock.
     name: &'a str,
     /// The clock.
@@ -4963,8 +4976,24 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     slew,
                     source: StartSource::Clock(self.launches.len(), input_delay),
                 });
+                // A generated branch can reconverge with its master.
+                // Stop at an ambiguous parent until insertion has chosen
+                // the port for the individual analysis and edge.
+                let mut root = port;
+                let mut ancestor = clock;
+                while let Some(source) = &ancestor.generated {
+                    let Some(parent) = constraints.clocks.get(&source.master) else {
+                        break;
+                    };
+                    let [pin] = parent.sources.as_slice() else {
+                        break;
+                    };
+                    root = pin;
+                    ancestor = parent;
+                }
                 self.launches.push(Launch {
                     port: vertex,
+                    root,
                     name,
                     clock,
                     uncertainty: clock
@@ -5672,11 +5701,30 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     selected_source,
                 )?;
             }
+            // Where a clock reconverges with data, its branches share
+            // the physical slew, as in insertion. Independent clocks
+            // and clock-only paths keep their own slews.
+            let shared = EDGES_BY_INDEX.map(|edge| {
+                if !self
+                    .clock_uses
+                    .get(v.0)
+                    .is_some_and(|at| at[edge.index()].physical && at[edge.index()].waveform)
+                    || self.graph.vertices[v.0].fanin.len() < 2
+                {
+                    return false;
+                }
+                let mut roots = candidates.iter().filter_map(|(to, at)| {
+                    let (launch, _) = at.tag.clock()?;
+                    (*to == edge).then_some(self.launches[launch].root)
+                });
+                let Some(root) = roots.next() else {
+                    return false;
+                };
+                roots.next() == Some(root) && roots.all(|port| port == root)
+            });
             for (edge, mut candidate) in candidates {
-                // A clock keeps the slew of its own branch, except at a pin
-                // where the constants cut a branch off: its transition is
-                // merged into the pin's, whichever clock it carried.
-                let merged = !self.graph.vertices[v.0].slew_arcs.is_empty()
+                let merged = (shared[edge.index()]
+                    || !self.graph.vertices[v.0].slew_arcs.is_empty())
                     && candidate.tag.clock().is_some_and(|(launch, _)| {
                         self.launches[launch].clock.propagation == ClockPropagation::Propagated
                     });

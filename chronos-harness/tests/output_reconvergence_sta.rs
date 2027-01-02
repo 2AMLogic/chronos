@@ -968,6 +968,188 @@ fn a_generated_clock_on_one_mux_branch_changes_the_shared_master_arrivals() -> R
     Ok(())
 }
 
+fn two_muxes() -> String {
+    DESIGN
+        .replace("wire clk1", "wire m0, c2, d2, clk1")
+        .replace(
+            "MUX2 ckmux (.A(a), .B(b), .S(sel), .Z(m));",
+            "MUX2 ckm0  (.A(a), .B(b), .S(sel), .Z(m0));
+  BUF  bufc  (.A(m0), .Z(c2));
+  INV  invd  (.A(m0), .ZN(d2));
+  MUX2 ckmux (.A(c2), .B(d2), .S(sel), .Z(m));",
+        )
+}
+
+fn two_mux_clocks(period: u32, ga: &str, k: &str, derate: &str) -> String {
+    format!("create_clock -name m -period {period} [get_ports clk]
+set_input_transition 20 [get_ports {{clk din sel}}]
+set_input_delay 0 -clock m [get_ports {{sel din}}]
+create_generated_clock -name ga -master_clock m {ga}
+create_generated_clock -name k -source [get_ports clk] -master_clock m {k}
+create_generated_clock -name gd -source [get_pins ffdiv/CK] -master_clock m -divide_by 2 [get_pins ffdiv/Q]
+set_propagated_clock [get_clocks {{m ga k gd}}]
+set_timing_derate -early -clock -cell_delay {derate}
+")
+}
+
+/// At ckmux/Z the late insertion rises from a master fall. The early
+/// route via bufa and invd crosses k. Only the route via invb and bufc
+/// is available to the ordinary master. Over-crediting it makes the
+/// competing launch from k win and hides a hold violation at ffc/D.
+#[test]
+fn an_ordinary_counterpart_uses_the_branch_still_on_the_master() -> R<()> {
+    let design = two_muxes();
+    let clocks = two_mux_clocks(
+        102,
+        "-source [get_ports clk] -divide_by 2 [get_pins ffc/CK]",
+        "-divide_by 1 [get_pins ckmux/B]",
+        "0.5 [get_cells bufa]",
+    ) + "set_clock_latency -source -late 9 [get_clocks m]\n";
+    let uncertain = format!("{clocks}set_clock_uncertainty -hold 10 [get_clocks ga]\n");
+    for enabled in [false, true] {
+        let spread = if enabled { 9.396 } else { 0.0 };
+        let run = analyze_design("master_launch", &design, &uncertain, enabled)?;
+        assert_master_path(
+            &run,
+            "ffc/D",
+            Analysis::Min,
+            "ga",
+            [134.7778, 146.9259 - spread, -12.1481 + spread],
+            -spread,
+        )?;
+        let run = analyze_design("master_launch", &design, &clocks, enabled)?;
+        assert_master_path(
+            &run,
+            "ffd/D",
+            Analysis::Min,
+            "gd",
+            [133.5778, 169.0259 - spread, -35.4481 + spread],
+            -spread,
+        )?;
+    }
+    Ok(())
+}
+
+/// Without source latency, the two slews at the first mux account for
+/// the entire 0.396 ps of credit on the second mux.
+#[test]
+fn a_selected_counterpart_supplies_its_own_arrival_at_the_second_mux() -> R<()> {
+    let design = two_muxes();
+    let clocks = |ga| {
+        two_mux_clocks(
+            100,
+            ga,
+            "-divide_by 2 [get_pins ckmux/B]",
+            "0.7 [get_cells bufa]",
+        )
+    };
+    let base = clocks("-source [get_ports clk] -divide_by 2 [get_pins ffb/CK]");
+    let explicit = clocks("-source [get_ports clk] -edges {2 3 4} [get_pins ffb/CK]");
+    let via_buffer = clocks("-source [get_pins bufc/A] -edges {2 3 4} [get_pins ffb/CK]");
+    for enabled in [false, true] {
+        let spread = if enabled { 0.396 } else { 0.0 };
+        let run = analyze_design("master_launch", &design, &base, enabled)?;
+        assert_master_path(
+            &run,
+            "ffc/D",
+            Analysis::Max,
+            "m",
+            [156.91, 162.164 + spread, 5.254 + spread],
+            spread,
+        )?;
+        // ga can also retain the early master fall directly. Naming
+        // bufc/A forces it to follow the ordinary route to ckmux/Z.
+        let retained = analyze_design("master_launch", &design, &via_buffer, enabled)?;
+        for result in [&run, &retained] {
+            assert_master_path(
+                result,
+                "ffd/D",
+                Analysis::Min,
+                "gd",
+                [137.6678, 160.0259 - spread, -22.3581 + spread],
+                -spread,
+            )?;
+        }
+    }
+    // Without the restriction ga retains the earlier route through k.
+    // The credit on m is now large enough that k wins instead.
+    let run = analyze_design("master_launch", &design, &explicit, true)?;
+    assert_master_path(
+        &run,
+        "ffd/D",
+        Analysis::Min,
+        "gd",
+        [142.4328, 160.0259, -17.5931],
+        0.0,
+    )
+}
+
+/// An insertion forced through bufa crosses k. Its early rise at
+/// ckmux/Z cannot replace the ordinary rise through invb and bufc.
+#[test]
+fn a_forced_source_does_not_override_an_ordinary_master_arrival() -> R<()> {
+    let clocks = two_mux_clocks(
+        100,
+        "-source [get_pins bufa/Z] -edges {2 3 4} [get_pins ffb/CK]",
+        "-edges {2 3 4} [get_pins invd/ZN]",
+        "1.1 [get_cells bufc]",
+    )
+    .replace("-early", "-late")
+    .replace("[get_pins ffdiv/CK]", "[get_ports clk]")
+        + "set_clock_latency -source -late 3 [get_clocks m]\n";
+    let run = analyze_design("master_launch", &two_muxes(), &clocks, true)?;
+    assert_master_path(
+        &run,
+        "ffc/D",
+        Analysis::Max,
+        "m",
+        [206.635, 204.135, -2.5],
+        0.121,
+    )?;
+    assert_master_path(
+        &run,
+        "ffc/D",
+        Analysis::Min,
+        "m",
+        [199.7678, 177.5299, 22.2379],
+        -5.396,
+    )
+}
+
+/// With k on the first mux, the early fall of ga retains the master
+/// fall through ckm0/A. It can still reach the second mux through invd.
+/// Cutting that branch entirely makes the wrong launch win at ffd/D.
+#[test]
+fn an_insertion_can_keep_the_master_through_the_first_mux() -> R<()> {
+    let design = two_muxes();
+    let clocks = two_mux_clocks(
+        100,
+        "-source [get_ports clk] -divide_by 1 [get_pins ffb/CK]",
+        "-divide_by 1 [get_pins ckm0/A]",
+        "1.2 [get_cells bufc]",
+    ) + "set_clock_latency -source -late 9 [get_clocks m]\n";
+    let run = analyze_design("master_launch", &design, &clocks, true)?;
+    assert_master_path(
+        &run,
+        "ffd/D",
+        Analysis::Min,
+        "gd",
+        [147.7368, 160.0259, -12.2891],
+        -9.0,
+    )?;
+    // Removing the k launch exposes the credit on the master itself.
+    let master = clocks + "set_false_path -from [get_clocks k]\n";
+    let run = analyze_design("master_launch", &design, &master, true)?;
+    assert_master_path(
+        &run,
+        "ffd/D",
+        Analysis::Min,
+        "gd",
+        [149.5678, 159.5199, -9.9521],
+        -9.506,
+    )
+}
+
 #[test]
 fn the_divider_insertion_tracks_the_master_before_its_source_pin() -> R<()> {
     // The early insertion of gd goes through bufa even when k starts

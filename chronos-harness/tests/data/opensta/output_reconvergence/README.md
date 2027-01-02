@@ -173,6 +173,35 @@ ordinary propagation stops there. For instance, `gd` takes its late
 path via `invb` even with `k` on that branch. Its path from `clk` must
 still pass through the named `-source` pin `ffdiv/CK`.
 
+### Two muxes in series
+
+The [two-mux tests](../../../output_reconvergence_sta.rs) feed a second
+buffer and inverter from the first mux. Their outputs drive the second
+mux, with `k` starting at its B input. For a late rising insertion at
+`ckmux/Z`, the master falls and passes through `invb` and `bufc`. The
+earlier route through `bufa` and `invd` crosses the source of `k`.
+The ordinary master can supply its early rise only through `invb` and
+`bufc`. The spread uses that arrival and the selected late insertion.
+
+With the 9 ps late source latency, the two arrivals relative to the
+master fall are 124.014 and 133.410 ps. The first mux has 14.9 ps early
+and 16 ps late slew. That accounts for the 0.396 ps of spread left
+when the source latency is removed. The tests check the winning path
+and pin slack against the following OpenSTA 3.1.0 measurements in ps.
+
+| Early factor on `bufa` | Check | Arrival | Slack without credit | Credit | Slack |
+|---|---|---:|---:|---:|---:|
+| 0.5 | `ffc/D` hold, 10 ps uncertainty | 134.7778 | −12.1481 | −9.396 | −2.7521 |
+| 0.5 | `ffd/D` hold | 133.5778 | −35.4481 | −9.396 | −26.0521 |
+| 0.7 | `ffd/D` hold, no source latency | 137.6678 | −22.3581 | −0.396 | −21.9621 |
+| 0.7 | `ffc/D` setup, no source latency | 156.91 | 5.254 | +0.396 | 5.65 |
+
+The first two rows use a period of 102 ps and `ga` at `ffc/CK`. The
+other two use a period of 100 ps and `ga` at `ffb/CK`. Explicit edges
+on `ga` can retain the master fall through the B input. The tests also
+move `k` to the first mux, where a retained master arrival can continue
+through the inverter to the second mux.
+
 ### Latch openings
 
 In `latch_output.v`, the early and late openings are 46 and 66 ps. Both
@@ -204,6 +233,13 @@ exclusion is for outputs alone. A register data pin the clock drives, as
 OpenSTA 3.1.0 also credits an input delay that counts from a propagated
 generated clock at a register the same clock captures. Chronos still
 omits this credit ([#340](https://github.com/2AMLogic/chronos/issues/340)).
+
+On cascaded muxes, different intermediate `-source` pins can still
+change which master paths OpenSTA 3.1.0 pairs across insertions.
+Chronos retains an extremum per master and pin transition. It does not
+keep every combination of intermediate terminals apart. Credit can
+differ in either direction, including by more than the 0.4 to 0.5 ps
+that a difference in slew can account for on this design.
 
 ## Reproducing a capture
 
