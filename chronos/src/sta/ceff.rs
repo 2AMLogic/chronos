@@ -108,6 +108,24 @@
 //! transition table gives no slew, and only an ideal clock, which ignores
 //! its wires, traverses one.
 //!
+//! ## A driver that is not a resistance
+//!
+//! Both sources share the resistance, and a resistance that reproduces the
+//! load slope of the delay table need not reproduce that of the transition
+//! table. Between 20 % and 80 %, a step behind a resistance takes
+//! `ln 4 / ln 2 = 2` ps more transition for each ps more delay; a constant
+//! current, which charges a lump along a straight line, takes
+//! `0.6 / 0.5 = 1.2`. A table between the two belongs to a driver that
+//! saturates for much of its swing. Far out on the load axis its transition
+//! is then shorter than the step response of `Rd` already is, so the fitted
+//! ramp is a step and the three models give the same loads. They also
+//! understate the shielding of the delay: for a small `R C2` beside `Rd C`,
+//! the root of the pi leads the lump at 50 % by about
+//! `(1 − ln 2) R C2² / (C1 + C2)` behind a resistance and, once the pi has
+//! settled, by the whole `R C2² / (C1 + C2)` behind a constant current. The
+//! reset net of the routed SKY130 probe is such a case
+//! (`chronos-harness/probes/sky130/ROUTED.md`).
+//!
 //! # Iteration
 //!
 //! `Rd` is read at the load the driver is taken to see, which is what is
@@ -157,8 +175,9 @@
 //! the arc. An ideal clock's cell delay annotation reads the transition
 //! table when the arc states one, to fit the ramp, and needs only the delay
 //! table otherwise. A completed analysis states the total capacitance of
-//! every net ([`TimingResult::loads`](super::TimingResult::loads)), and
-//! nothing tells a fallback apart from a converged load.
+//! every net ([`TimingResult::loads`](super::TimingResult::loads)) and does
+//! not tell a fallback apart from a converged load;
+//! [`driver_loads`](super::driver_loads()) does, for one arc.
 
 use crate::spef::PiModel;
 
@@ -214,7 +233,7 @@ pub(super) struct Fit {
     pub loads: Loads,
 }
 
-/// Why the fitted source gives no load. The STA caller times the net at its
+/// Why the source gives no load. The STA caller times the net at its
 /// total capacitance, as the failure policy of the module states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SolveError {
@@ -242,40 +261,50 @@ pub(super) struct Tables<'a> {
     pub resistance: &'a dyn Fn(f64) -> f64,
 }
 
-/// The loads a driver with the net `pi` behind it is read at behind a step
-/// source, between the thresholds `levels` of the library as fractions of
-/// the completed swing: the effective capacitances, with `resistance` the
-/// calibrated driver resistance in kΩ at a load in fF. A lumped net or a
-/// failed solve has no effective loads.
-pub(super) fn stepped(
+/// The step source behind a driver with the net `pi`, between the thresholds
+/// `levels` of the library as fractions of the completed swing, and the
+/// loads the driver is read at: the effective capacitances, with
+/// `resistance` the calibrated driver resistance in kΩ at a load in fF. The
+/// loads do not depend on when the step is, so it is stated to start at
+/// zero. A lumped net needs no solve. A failed solve returns its error.
+pub(super) fn try_stepped(
     pi: &PiModel,
     levels: (f64, f64),
     resistance: impl Fn(f64) -> f64,
-) -> Option<Loads> {
+) -> Result<Option<Fit>, SolveError> {
     if pi.far_ff == 0.0 || pi.ohms == 0.0 {
-        return None;
+        return Ok(None);
     }
     let total = pi.total_ff();
     let mut rd = resistance(total);
     for _ in 0..MAX_ROUNDS {
         if !(rd.is_finite() && rd > 0.0) {
-            return None;
+            return Err(SolveError::Resistance);
         }
-        let step = Response::step(Circuit::of(rd, pi)?);
-        let delay_ff = (step.crossing(0.5)? / (rd * LN_2)).clamp(0.0, total);
+        let step = Response::step(Circuit::of(rd, pi).ok_or(SolveError::Response)?);
+        let crossing = step.crossing(0.5).ok_or(SolveError::Response)?;
+        let delay_ff = (crossing / (rd * LN_2)).clamp(0.0, total);
         let next_rd = resistance(delay_ff);
         // The same resistance reproduces this load and the same response.
         if next_rd != rd {
             rd = next_rd;
             continue;
         }
-        let slew = step.transition(levels)? / (rd * ((1.0 - levels.0) / (1.0 - levels.1)).ln());
-        return (slew.is_finite() && slew >= 0.0).then_some(Loads {
-            delay_ff,
-            slew_ff: slew,
-        });
+        let transition = step.transition(levels).ok_or(SolveError::Response)?;
+        let slew_ff = transition / (rd * ((1.0 - levels.0) / (1.0 - levels.1)).ln());
+        if !(slew_ff.is_finite() && slew_ff >= 0.0) {
+            return Err(SolveError::Response);
+        }
+        return Ok(Some(Fit {
+            source: Source {
+                start_ps: 0.0,
+                ramp_ps: 0.0,
+                rd_kohm: rd,
+            },
+            loads: Loads { delay_ff, slew_ff },
+        }));
     }
-    None
+    Err(SolveError::NoConvergence)
 }
 
 /// The fitted source and the loads behind it, between the thresholds
@@ -672,6 +701,15 @@ mod tests {
             (actual - expected).abs() <= tolerance,
             "{what}: {actual} is not {expected}"
         );
+    }
+
+    /// The loads of [`try_stepped`], or `None` where the driver reads the
+    /// total capacitance.
+    fn stepped(pi: &PiModel, levels: (f64, f64), resistance: impl Fn(f64) -> f64) -> Option<Loads> {
+        try_stepped(pi, levels, resistance)
+            .ok()
+            .flatten()
+            .map(|fit| fit.loads)
     }
 
     /// The loads of the pi `c1`, `ohms`, `c2` behind a constant `rd` in kΩ.
@@ -1099,6 +1137,62 @@ mod tests {
             LOAD_TOLERANCE_FF,
             "the transition load",
         );
+    }
+
+    #[test]
+    fn a_driver_near_a_constant_current_gets_a_step_and_less_shielding() {
+        // The falling arc `_1876_/RESET_B` to `_1876_/Q` of the routed SKY130
+        // probe: the pi of its reset net, and its two tables as the straight
+        // lines their last load segment extrapolates to at an input
+        // transition of 150 ps.
+        let pi = PiModel {
+            near_ff: 216.766419,
+            ohms: 182.250126,
+            far_ff: 675.820946,
+        };
+        let (delay_slope, slew_slope) = (3.434152337, 4.587771329);
+        let delay = |c: f64| 262.784691 + delay_slope * c;
+        let transition = |c: f64| 9.117248 + slew_slope * c;
+        let resistance = |_: f64| delay_slope / LN_2;
+        let total = pi.total_ff();
+        // The table grows by 1.34 ps of transition per ps of delay, nearer
+        // the 1.2 of a constant current than the 2 of a resistance, so `Rd`
+        // alone already takes longer than the table states.
+        let lump = Circuit::lump(resistance(total), total);
+        near(transition(total), 4104.104, 1e-3, "the tabulated slew");
+        near(
+            Response::step(lump).transition(LEVELS).unwrap(),
+            6130.562,
+            1e-3,
+            "the step",
+        );
+
+        // So the fit converges to a step, at the loads of the step model.
+        let tables = Tables {
+            delay: &delay,
+            transition: Some(&transition),
+            resistance: &resistance,
+        };
+        let fit = try_fitted(&pi, LEVELS, 1.0, &tables).unwrap().unwrap();
+        assert_eq!(fit.source.ramp_ps, 0.0);
+        let step = stepped(&pi, LEVELS, resistance).unwrap();
+        for loads in [fit.loads, step] {
+            near(loads.delay_ff, 883.7286, 1e-3, "the delay load");
+            near(loads.slew_ff, 911.5358, 1e-3, "the transition load");
+        }
+        let cut = delay(total) - delay(fit.loads.delay_ff);
+        near(cut, 30.422, 1e-2, "the delay the shielding takes off");
+
+        // A constant current into the same pi, which charges its lump to
+        // 50 % in `delay_slope` ps/fF: `v(t) ∝ t + k (1 − e^(−t / τ))`, with
+        // `k = R C2² / C` and `τ = R C1 C2 / C`. It takes off three times as
+        // much.
+        let r = pi.ohms / 1e3;
+        let k = r * pi.far_ff * pi.far_ff / total;
+        let tau = r * pi.near_ff * pi.far_ff / total;
+        let lumped = delay_slope * total;
+        let crossing = bisect(0.0, lumped, |t| t + k * (1.0 - (-t / tau).exp()) >= lumped);
+        near(lumped - crossing, 93.257, 1e-2, "the constant current");
     }
 
     #[test]

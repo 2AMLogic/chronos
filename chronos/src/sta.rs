@@ -974,6 +974,7 @@ mod clock_gating;
 mod clock_paths;
 mod clock_relations;
 mod corners;
+mod driver_loads;
 mod edges;
 mod exceptions;
 mod from_sdc;
@@ -986,6 +987,10 @@ pub use clock_gating::UncheckedClockGate;
 pub use corners::{
     analyze_corners, analyze_linked_corners, analyze_linked_corners_threaded, Corner, CornerError,
     CornerResult, MergedRow, MergedView, MultiCornerResult,
+};
+use driver_loads::ArcTiming;
+pub use driver_loads::{
+    driver_loads, DriverLoad, DriverTiming, EffectiveLoad, LoadFallback, TableSegment,
 };
 pub use from_sdc::SdcConversionError;
 pub use limits::{
@@ -4126,22 +4131,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 self.uncut_clocks = self.uncut_clocks();
             }
         }
-        let mut wire = self.wire()?;
-        self.find_driven();
-        if let Some(spef) = self.spef {
-            let annotation = parasitics::annotate(
-                self.netlist,
-                self.graph,
-                spef,
-                wire,
-                |load, to| self.terminal_cap(load, Some(to)),
-                self.wire_model,
-            )?;
-            wire = annotation.caps;
-            self.wire_to = annotation.wire_to;
-            self.pi = annotation.pi;
-        }
-        self.find_loads(&wire)?;
+        self.annotate_nets()?;
         self.find_drivers()?;
         let latched = self
             .graph
@@ -4159,6 +4149,26 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             self.sweep_all(source, latched)?;
         }
         Ok(())
+    }
+
+    /// Finds the net each vertex drives, its wires and its loads.
+    fn annotate_nets(&mut self) -> Result<(), StaError> {
+        let mut wire = self.wire()?;
+        self.find_driven();
+        if let Some(spef) = self.spef {
+            let annotation = parasitics::annotate(
+                self.netlist,
+                self.graph,
+                spef,
+                wire,
+                |load, to| self.terminal_cap(load, Some(to)),
+                self.wire_model,
+            )?;
+            wire = annotation.caps;
+            self.wire_to = annotation.wire_to;
+            self.pi = annotation.pi;
+        }
+        self.find_loads(&wire)
     }
 
     /// Sweeps each analysis in turn into [`Analyzer::arrivals`] and
@@ -6486,41 +6496,67 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             EdgeKind::Arc { arc, .. } => {
                 let delay = self.table(edge.to, arc, to, false, slew)?;
                 let transition = self.table(edge.to, arc, to, true, slew)?;
-                let timing_at = |loads: ceff::Loads| {
-                    let out = transition.at_load(loads.slew_ff);
-                    if out.is_finite() && out >= 0.0 {
-                        Ok((delay.at_load(loads.delay_ff), out))
-                    } else {
-                        Err(out)
-                    }
-                };
-                if let Some(timing) = self
-                    .effective_loads(edge.to, delay, || Ok(Some(transition)), to)?
-                    .and_then(|loads| timing_at(loads).ok())
-                {
-                    return Ok(timing);
+                self.arc_timing(edge.to, arc, delay, transition, to)
+                    .map(|timing| (timing.delay, timing.slew))
+            }
+        }
+    }
+
+    /// What the delay and transition tables of `arc` give the edge `to` at
+    /// the pin `v` it ends at, at the loads the wire model solves for, or at
+    /// the total load where it solves for none.
+    fn arc_timing(
+        &self,
+        v: VertexId,
+        arc: &TimingArc,
+        delay: GateTable<'lib>,
+        transition: GateTable<'lib>,
+        to: Transition,
+    ) -> Result<ArcTiming, StaError> {
+        let timing_at = |loads: ceff::Loads| {
+            let out = transition.at_load(loads.slew_ff);
+            if out.is_finite() && out >= 0.0 {
+                Ok((delay.at_load(loads.delay_ff), out))
+            } else {
+                Err(out)
+            }
+        };
+        let solved = self.solve_driver(v, delay, || Ok(Some(transition)), to)?;
+        let fallback = match solved {
+            Ok(Some(fit)) => match timing_at(fit.loads) {
+                Ok((delay, slew)) => {
+                    return Ok(ArcTiming {
+                        delay,
+                        slew,
+                        load: DriverLoad::Effective(fit.into()),
+                    })
                 }
-                timing_at(ceff::Loads::lumped(self.load(edge.to, to))).map_err(|value| {
-                    let (cell, pin, related_pin) = self.site(edge.to, arc);
-                    StaError::InvalidTransition {
-                        cell,
-                        pin,
-                        related_pin,
-                        edge: to,
-                        value,
-                    }
+                Err(_) => DriverLoad::Fallback(LoadFallback::Transition),
+            },
+            Ok(None) => DriverLoad::Total,
+            Err(error) => DriverLoad::Fallback(error.into()),
+        };
+        match timing_at(ceff::Loads::lumped(self.load(v, to))) {
+            Ok((delay, slew)) => Ok(ArcTiming {
+                delay,
+                slew,
+                load: fallback,
+            }),
+            Err(value) => {
+                let (cell, pin, related_pin) = self.site(v, arc);
+                Err(StaError::InvalidTransition {
+                    cell,
+                    pin,
+                    related_pin,
+                    edge: to,
+                    value,
                 })
             }
         }
     }
 
     /// The effective loads in fF seen at `v`, or `None` when the driver
-    /// reads the STA net load. The delay table `delay` supplies the driver
-    /// resistance for both loads, at the input transition of the edge
-    /// `to`; under [`WireModel::EffectiveCapacitanceRamp`] and
-    /// [`WireModel::EffectiveCapacitanceRampWire`] the transition table
-    /// `transition`, where the arc states one, also fits the ramp of the
-    /// source, and without one the source is a step.
+    /// reads the STA net load ([`Analyzer::solve_driver`]).
     fn effective_loads(
         &self,
         v: VertexId,
@@ -6528,31 +6564,59 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         transition: impl FnOnce() -> Result<Option<GateTable<'lib>>, StaError>,
         to: Transition,
     ) -> Result<Option<ceff::Loads>, StaError> {
-        let Some(pi) = self.driven[v.0]
-            .and_then(|net| self.pi[to.index()].get(net.0))
-            .and_then(Option::as_ref)
-        else {
-            return Ok(None);
+        Ok(self
+            .solve_driver(v, delay, transition, to)?
+            .ok()
+            .flatten()
+            .map(|fit| fit.loads))
+    }
+
+    /// The source and the effective loads of the driver at `v`; `None` when
+    /// its net is a lump or the wire model solves for none, and the reason
+    /// when the solve fails. The delay table `delay` supplies the driver
+    /// resistance for both loads, at the input transition of the edge
+    /// `to`; under [`WireModel::EffectiveCapacitanceRamp`] and
+    /// [`WireModel::EffectiveCapacitanceRampWire`] the transition table
+    /// `transition`, where the arc states one, also fits the ramp of the
+    /// source, and without one the source is a step.
+    fn solve_driver(
+        &self,
+        v: VertexId,
+        delay: GateTable<'lib>,
+        transition: impl FnOnce() -> Result<Option<GateTable<'lib>>, StaError>,
+        to: Transition,
+    ) -> Result<Result<Option<ceff::Fit>, ceff::SolveError>, StaError> {
+        let Some(pi) = self.driver_pi(v, to) else {
+            return Ok(Ok(None));
         };
         Ok(match self.wire_model {
-            WireModel::EffectiveCapacitance => ceff::stepped(pi, self.slews.levels(to), |load| {
-                delay.driver_resistance(load)
-            }),
+            WireModel::EffectiveCapacitance => {
+                ceff::try_stepped(pi, self.slews.levels(to), |load| {
+                    delay.driver_resistance(load)
+                })
+            }
             WireModel::EffectiveCapacitanceRamp | WireModel::EffectiveCapacitanceRampWire => {
                 // A lump needs no fit. A driver without a usable resistance
                 // also falls back to total load before reading a transition.
                 if pi.far_ff == 0.0 || pi.ohms == 0.0 {
-                    return Ok(None);
+                    return Ok(Ok(None));
                 }
                 let rd = delay.driver_resistance(pi.total_ff());
                 if !(rd.is_finite() && rd > 0.0) {
-                    return Ok(None);
+                    return Ok(Err(ceff::SolveError::Resistance));
                 }
                 self.fitted_driver(pi, delay, transition()?, to)
-                    .map(|fit| fit.loads)
             }
-            _ => None,
+            _ => Ok(None),
         })
+    }
+
+    /// The pi model of the net the driver at `v` sees on its edge `to`, if
+    /// the wire model forms one.
+    fn driver_pi(&self, v: VertexId, to: Transition) -> Option<&PiModel> {
+        self.driven[v.0]
+            .and_then(|net| self.pi[to.index()].get(net.0))
+            .and_then(Option::as_ref)
     }
 
     fn fitted_driver(
@@ -6561,7 +6625,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         delay: GateTable<'_>,
         transition: Option<GateTable<'_>>,
         to: Transition,
-    ) -> Option<ceff::Fit> {
+    ) -> Result<Option<ceff::Fit>, ceff::SolveError> {
         let transition = transition.map(|table| move |load| table.at_load(load));
         ceff::try_fitted(
             pi,
@@ -6575,8 +6639,6 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 resistance: &|load| delay.driver_resistance(load),
             },
         )
-        .ok()
-        .flatten()
     }
 
     /// The clock edge a path that reaches a pin in the state `tag` counts
@@ -8209,13 +8271,20 @@ impl GateTable<'_> {
         self.table.eval(x, y)
     }
 
+    /// The points in fF of the axis that varies with load, if one does.
+    fn load_axis(&self) -> Option<&[f64]> {
+        match (self.x_is_load, self.y_is_load) {
+            (true, false) => Some(self.table.axis1()),
+            (false, true) => self.table.axis2(),
+            _ => None,
+        }
+    }
+
     /// Driver resistance in kΩ from the local load slope of the delay table.
     /// At the 50% crossing, dt/dC = Rd ln 2.
     fn driver_resistance(self, load: f64) -> f64 {
-        let axis = match (self.x_is_load, self.y_is_load, self.table.axis2()) {
-            (true, false, _) => self.table.axis1(),
-            (false, true, Some(axis)) => axis,
-            _ => return 0.0,
+        let Some(axis) = self.load_axis() else {
+            return 0.0;
         };
         let (i, _) = crate::nldm::bracket(axis, load);
         let (lo, hi) = (axis[i], axis[i + 1]);
@@ -12324,6 +12393,8 @@ mod tests {
                     Some(analyzer.table(v, arc, to, true, input.slew)?),
                     to,
                 )
+                .ok()
+                .flatten()
                 .ok_or("no fit for the extracted driver")?;
             for (what, solved, recorded) in [
                 ("start (ps)", fit.source.start_ps, stimulus.start),
@@ -12441,6 +12512,8 @@ mod tests {
         let transition = analyzer.table(v, arc, to, true, input.slew)?;
         let fit = analyzer
             .fitted_driver(pi, delay, Some(transition), to)
+            .ok()
+            .flatten()
             .ok_or("no fit for the extracted driver")?;
         let driver = (
             delay.at_load(fit.loads.delay_ff),
@@ -13199,6 +13272,125 @@ mod tests {
                 let buffer = &path(&timing, "ff1/D", Analysis::Max).capture_points[2];
                 near(buffer.delay, 22.1);
                 near(buffer.slew, 0.5);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_loads_of_a_driver_give_the_timing_the_analysis_reports() -> R<()> {
+        let library = Library::from_ast(&parse_library(include_str!(
+            "../../fixtures/chronos_test_stdcells.lib"
+        ))?)?;
+        let (netlist, constraints, spef) = rc_pipeline_inputs(&library)?;
+        for wire_model in WireModel::ALL {
+            let options = AnalysisOptions {
+                wire_model,
+                slew_thresholds: library.slew_thresholds,
+                ..AnalysisOptions::default()
+            };
+            let timing = analyze_with_options(&netlist, &constraints, Some(&spef), &options)?;
+            let (mut arcs, mut effective) = (0, 0);
+            for pair in timing.paths.iter().flat_map(|path| path.points.windows(2)) {
+                let [from, to] = pair else { unreachable!() };
+                let instance = |pin: &str| pin.split_once('/').map(|(name, _)| name.to_owned());
+                if instance(&from.pin).is_none() || instance(&from.pin) != instance(&to.pin) {
+                    continue;
+                }
+                let loads = driver_loads(
+                    &netlist,
+                    &constraints,
+                    Some(&spef),
+                    &options,
+                    &from.pin,
+                    &to.pin,
+                    to.transition,
+                    from.slew,
+                )?;
+                let [driver] = loads.as_slice() else {
+                    panic!("{wire_model:?} {}: {loads:?}", to.pin)
+                };
+                assert_eq!(driver.delay, to.delay, "{wire_model:?} {}", to.pin);
+                assert_eq!(driver.slew, to.slew, "{wire_model:?} {}", to.pin);
+                assert_eq!(Some(driver.total_ff), to.cap, "{wire_model:?} {}", to.pin);
+                arcs += 1;
+                if let DriverLoad::Effective(load) = driver.load {
+                    effective += 1;
+                    near(driver.pi.unwrap().total_ff(), driver.total_ff);
+                    assert!(load.delay_ff < driver.total_ff, "{}", to.pin);
+                    assert!(load.slew_ff > driver.total_ff, "{}", to.pin);
+                } else {
+                    assert_eq!(driver.load, DriverLoad::Total, "{}", to.pin);
+                }
+            }
+            assert!(arcs > 0);
+            let solves = matches!(
+                wire_model,
+                WireModel::EffectiveCapacitance
+                    | WireModel::EffectiveCapacitanceRamp
+                    | WireModel::EffectiveCapacitanceRampWire
+            );
+            assert_eq!(effective > 0, solves, "{wire_model:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_loads_of_a_driver_state_why_its_net_is_read_at_its_total() -> R<()> {
+        let falling = Table::One {
+            variable_1: Variable::TotalOutputNetCapacitance,
+            table: crate::nldm::Table1d::new(vec![1.0, 3.5], vec![3.0, 0.5])?,
+        };
+        let flat = Some((14.0, 0.3, 0.0));
+        // The step model reads the transition table once it has its loads; the
+        // fitted solve reads the negative value on its way to them.
+        for (delay, transition, stepped, fitted) in [
+            (
+                flat,
+                None,
+                LoadFallback::Resistance,
+                LoadFallback::Resistance,
+            ),
+            (
+                Some(BUFFER_DELAY),
+                Some(falling),
+                LoadFallback::Transition,
+                LoadFallback::Response,
+            ),
+        ] {
+            let mut library = clock_buffer_library(delay, Some(BUFFER_TRANSITION))?;
+            if let Some(table) = transition {
+                library.cells[0].pins[1].timing[0].rise_transition = Some(table);
+            }
+            let netlist = design(CLOCK_BUFFER, &library)?;
+            let wire = clock_buffer_net()?;
+            let constraints = sequential(ClockPropagation::Propagated);
+            for (wire_model, reason) in [
+                (WireModel::EffectiveCapacitance, stepped),
+                (WireModel::EffectiveCapacitanceRamp, fitted),
+                (WireModel::EffectiveCapacitanceRampWire, fitted),
+            ] {
+                let options = AnalysisOptions {
+                    wire_model,
+                    ..AnalysisOptions::default()
+                };
+                let loads = |to: &str| {
+                    driver_loads(
+                        &netlist,
+                        &constraints,
+                        Some(&wire),
+                        &options,
+                        "ckbuf/A",
+                        to,
+                        Transition::Rise,
+                        20.0,
+                    )
+                };
+                let loaded = loads("ckbuf/ZN")?;
+                assert_eq!(loaded.len(), 1);
+                assert_eq!(loaded[0].load, DriverLoad::Fallback(reason));
+                near(loaded[0].total_ff, 3.5);
+                assert_eq!(loads("ff1/Q")?, [], "no such arc");
             }
         }
         Ok(())

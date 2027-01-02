@@ -4,6 +4,7 @@
 //!
 //! ```text
 //! scripts/sky130-routed-probe.sh [--delay-calculator <name>]
+//!     [--arc <from pin>,<to pin>,<rise or fall>]
 //! ```
 //!
 //! The script places, routes and extracts the block and runs this probe on
@@ -14,6 +15,9 @@
 //!   of both engines, and the statistics per model and check;
 //! * `endpoints.csv`: the slack of every endpoint in every engine;
 //! * `traces.md`: the path increments behind the five largest differences;
+//! * `arc.md`: for the output edge of the cell arc `--arc` names, the net,
+//!   the source and the loads behind each wire model's reading of its
+//!   tables, and what OpenSTA's `report_dcalc` prints for the arc;
 //! * `oracle.tcl`, `oracle_report.txt`, `oracle_stderr.txt`.
 //!
 //! The comparison is *incomplete* when the oracle is missing or fails, or
@@ -33,7 +37,10 @@ use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse as parse_verilog, Netlist, Terminal};
 use chronos::sdc;
 use chronos::spef;
-use chronos::sta::{self, AnalysisOptions, TimingConstraints, TimingResult, WireModel};
+use chronos::sta::{
+    self, driver_loads, AnalysisOptions, DriverLoad, TableSegment, TimingConstraints, TimingResult,
+    Transition, WireModel,
+};
 use chronos_harness::opensta::{diagnostic_records, parse_report, StaRun};
 use chronos_harness::report::{Analysis, PathPoint, PathReport, TimingReport};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -45,6 +52,9 @@ use std::time::Instant;
 /// The delay calculator the oracle is told to use unless `--delay-calculator`
 /// names another.
 const CALCULATOR: &str = "dmp_ceff_elmore";
+
+/// Precedes the delay calculation of the arc in the oracle's text.
+const DCALC_LINE: &str = "CHRONOS_DCALC";
 
 /// The checks, setup and hold first.
 const CHECKS: [&str; 6] = [
@@ -80,6 +90,34 @@ struct Args {
     calculator: String,
     top: String,
     out: PathBuf,
+    arc: Option<Arc>,
+}
+
+/// A cell arc and the edge at its output.
+struct Arc {
+    from: String,
+    to: String,
+    edge: Transition,
+}
+
+impl Arc {
+    fn parse(text: &str) -> Result<Self, String> {
+        let parts: Vec<&str> = text.split(',').collect();
+        let (&[from, to, edge], true) = (parts.as_slice(), !text.contains(char::is_whitespace))
+        else {
+            return Err(format!("--arc {text:?} is not <from>,<to>,<edge>"));
+        };
+        let edge = match edge {
+            "rise" => Transition::Rise,
+            "fall" => Transition::Fall,
+            _ => return Err(format!("--arc: {edge:?} is neither rise nor fall")),
+        };
+        Ok(Self {
+            from: from.to_owned(),
+            to: to.to_owned(),
+            edge,
+        })
+    }
 }
 
 fn arguments() -> Result<Args, String> {
@@ -102,6 +140,7 @@ fn arguments() -> Result<Args, String> {
         top: take("--top")?,
         out: take("--out")?.into(),
         sta: take("--sta").ok().map(PathBuf::from),
+        arc: take("--arc").ok().map(|arc| Arc::parse(&arc)).transpose()?,
         calculator: take("--delay-calculator").unwrap_or_else(|_| CALCULATOR.to_owned()),
     };
     match values.keys().next() {
@@ -229,6 +268,14 @@ fn run_oracle(args: &Args) -> Result<Oracle, String> {
         .command_file();
     tcl.push_str("puts \"CHRONOS_VERSION\\t[sta::version]\"\n");
     tcl.push_str("report_parasitic_annotation -report_unannotated\n");
+    if let Some(arc) = &args.arc {
+        let _ = writeln!(
+            tcl,
+            "puts \"{DCALC_LINE}\"\n\
+             report_dcalc -from [get_pins {{{}}}] -to [get_pins {{{}}}] -digits 6",
+            arc.from, arc.to
+        );
+    }
     let file = args.out.join("oracle.tcl");
     std::fs::write(&file, tcl).map_err(|e| e.to_string())?;
     let started = Instant::now();
@@ -269,6 +316,7 @@ fn oracle_coverage(text: &str) -> String {
         Some(start) => text
             .lines()
             .skip(start)
+            .take_while(|line| *line != DCALC_LINE)
             .collect::<Vec<_>>()
             .join("\n")
             .trim_end()
@@ -372,6 +420,113 @@ fn trace(netlist: &Netlist<'_>, oracle: &TimingReport, d: &Difference<'_>) -> St
     text
 }
 
+/// Each wire model's reading of the arc, and the oracle's.
+fn arc_loads(
+    arc: &Arc,
+    netlist: &Netlist<'_>,
+    constraints: &TimingConstraints,
+    spef: &spef::Spef,
+    runs: &[Run],
+    oracle: Option<&Oracle>,
+) -> Result<String, String> {
+    let mut text = format!(
+        "# `{}` to `{}`, output {:?}\n\n\
+         | Model | Input slew ps | Load used | `Rd` kΩ | `t0` ps | `Tr` ps | `Cd` fF | `Cs` fF | \
+         Delay table segment fF | Transition table segment fF | Delay ps | Slew ps |\n\
+         |---|---|---|---|---|---|---|---|---|---|---|---|\n",
+        arc.from, arc.to, arc.edge
+    );
+    let segment = |segment: Option<TableSegment>| {
+        segment.map_or("—".to_owned(), |s| {
+            format!("{:.4} to {:.4}", s.low, s.high)
+        })
+    };
+    let mut nets = BTreeSet::new();
+    let mut found = false;
+    for (run, wire_model) in runs.iter().filter_map(|run| {
+        let model = WireModel::ALL.into_iter().find(|m| m.name() == run.name)?;
+        Some((run, model))
+    }) {
+        let input = run
+            .result
+            .slews
+            .iter()
+            .find(|slew| slew.pin == arc.from)
+            .ok_or(format!("no slew at {}", arc.from))?
+            .slew;
+        let options = AnalysisOptions {
+            slew_thresholds: netlist.library.slew_thresholds,
+            wire_model,
+            ..AnalysisOptions::default()
+        };
+        let timings = driver_loads(
+            netlist,
+            constraints,
+            Some(spef),
+            &options,
+            &arc.from,
+            &arc.to,
+            arc.edge,
+            input,
+        )
+        .map_err(|e| format!("the loads of {} under {}: {e}", arc.to, run.name))?;
+        for timing in timings {
+            found = true;
+            let (used, source, loads) = match timing.load {
+                DriverLoad::Effective(load) => (
+                    "converged".to_owned(),
+                    format!(
+                        "{:.6} | {:.3} | {:.3}",
+                        load.rd_kohm, load.start_ps, load.ramp_ps
+                    ),
+                    (load.delay_ff, load.slew_ff),
+                ),
+                DriverLoad::Total => (
+                    "total".to_owned(),
+                    "— | — | —".to_owned(),
+                    (timing.total_ff, timing.total_ff),
+                ),
+                DriverLoad::Fallback(reason) => (
+                    format!("total, fallback: {reason:?}"),
+                    "— | — | —".to_owned(),
+                    (timing.total_ff, timing.total_ff),
+                ),
+            };
+            let _ = writeln!(
+                text,
+                "| `{}` | {input:.3} | {used} | {source} | {:.4} | {:.4} | {} | {} | {:.3} | {:.3} |",
+                run.name,
+                loads.0,
+                loads.1,
+                segment(timing.delay_segment),
+                segment(timing.slew_segment),
+                timing.delay,
+                timing.slew
+            );
+            if let Some(pi) = timing.pi {
+                nets.insert(format!(
+                    "Net: {:.4} fF in total; pi model `C1` {:.4} fF, `R` {:.3} Ω, `C2` {:.4} fF.",
+                    timing.total_ff, pi.near_ff, pi.ohms, pi.far_ff
+                ));
+            }
+        }
+    }
+    if !found {
+        return Err(format!("no timed arc {} to {}", arc.from, arc.to));
+    }
+    for net in nets {
+        let _ = write!(text, "\n{net}\n");
+    }
+    if let Some((_, dcalc)) = oracle.and_then(|oracle| oracle.text.split_once(DCALC_LINE)) {
+        let _ = write!(
+            text,
+            "\nOpenSTA `report_dcalc`:\n\n```text\n{}\n```\n",
+            dcalc.trim()
+        );
+    }
+    Ok(text)
+}
+
 fn compare(args: &Args) -> Result<String, String> {
     let read =
         |path: &Path| std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()));
@@ -417,6 +572,22 @@ fn compare(args: &Args) -> Result<String, String> {
             None
         }
     };
+    if let Some(arc) = &args.arc {
+        let text = arc_loads(
+            arc,
+            &netlist,
+            &constraints,
+            &parasitics,
+            &runs,
+            oracle.as_ref(),
+        );
+        match text {
+            Ok(text) => {
+                std::fs::write(args.out.join("arc.md"), text).map_err(|e| e.to_string())?;
+            }
+            Err(error) => failures.push(error),
+        }
+    }
 
     // Evidence that both engines annotated a wire. Without it the comparison
     // is incomplete, and its statistics are still stated.
@@ -583,6 +754,7 @@ fn run(args: &Args) -> Result<bool, String> {
         "summary.md",
         "endpoints.csv",
         "traces.md",
+        "arc.md",
         "oracle_report.txt",
     ] {
         let _ = std::fs::remove_file(args.out.join(stale));
@@ -635,6 +807,16 @@ mod tests {
         assert_eq!(check("q[0]", Analysis::Min), "output early");
     }
 
+    #[test]
+    fn an_arc_is_two_pins_and_an_edge() {
+        let arc = Arc::parse("_1_/A,_1_/Y,fall").unwrap();
+        assert_eq!((arc.from.as_str(), arc.to.as_str()), ("_1_/A", "_1_/Y"));
+        assert_eq!(arc.edge, Transition::Fall);
+        for text in ["_1_/A,_1_/Y", "_1_/A,_1_/Y,down", "a b,c,rise", ""] {
+            assert!(Arc::parse(text).is_err(), "{text:?}");
+        }
+    }
+
     /// A run on the `inv_chain` fixture with a SPEF file of the given text
     /// and no oracle.
     fn incomplete(name: &str, spef: &str) -> String {
@@ -648,6 +830,7 @@ mod tests {
             sdc: fixture.sdc(),
             spef: out.join("in.spef"),
             sta: None,
+            arc: None,
             calculator: CALCULATOR.to_owned(),
             top: fixture.name.to_owned(),
             out: out.clone(),

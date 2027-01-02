@@ -6,7 +6,9 @@
 #
 #   scripts/sky130-routed-probe.sh            route, extract and compare
 #
-# Arguments go to the comparison, such as `--delay-calculator lumped_cap`.
+# Arguments go to the comparison, such as `--delay-calculator lumped_cap`, or
+# `--arc <from>,<to>,<edge>` for another cell arc in arc.md than the one that
+# drives the reset net.
 #
 # Exits non-zero when the comparison is incomplete. OpenROAD and OpenSTA run
 # as programs of the image; nothing of them is linked or vendored.
@@ -25,7 +27,7 @@ LIB="sky130_fd_sc_hd__tt_025C_1v80.lib"
 command -v docker >/dev/null || { echo "INCOMPLETE: docker is needed" >&2; exit 1; }
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
-rm -f "$OUT"/{routed.def,routed.v,routed.spef,drc.rpt,summary.md}
+rm -f "$OUT"/{routed.def,routed.v,routed.spef,drc.rpt,summary.md,arc.md}
 
 # The image as a program: `in_image <tool> <args>`, with this repository and
 # the output directory mounted where they are.
@@ -90,4 +92,5 @@ CARGO_TARGET_DIR="$ROOT/target" cargo build --release -q -p chronos-harness --ex
     --spef "$OUT/routed.spef" \
     --top chronos_sky130_block \
     --out "$OUT" \
+    --arc _1876_/RESET_B,_1876_/Q,fall \
     ${STA:+--sta "$STA"} "$@"
