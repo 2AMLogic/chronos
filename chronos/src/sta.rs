@@ -513,8 +513,10 @@
 //! next such edge after the launch. Hold against the fall of a clock's
 //! waveform covers the whole high level that fall ends: an enable launched
 //! with the rise, or before the fall, has to hold past it. A waveform that
-//! falls a whole period after it rises is high for that period. Hold against
-//! the rise is paired as any other hold check is. Each output that
+//! falls a whole period after it rises is high for that period. Where an
+//! inverter makes the rise of the waveform the fall at the gate, hold covers
+//! the low level that rise ends in the same way. Hold against a rise that
+//! arrives as one is paired as any other hold check is. Each output that
 //! feeds clocking contributes its checks, and each analysis reports the
 //! least slack at the enable. An output with a missing or ambiguous function
 //! puts the gate in [`TimingResult::unchecked_gates`] unless
@@ -531,7 +533,10 @@
 //! instance, as it does in OpenSTA 3.1.0. A setup margin is an
 //! [`Adjustment::GatingSetup`], a hold margin an [`Adjustment::GatingHold`].
 //! The checks otherwise take uncertainty, reconvergence credit and timing
-//! exceptions as any check does.
+//! exceptions as any check does, apart from a path delay bound. One that
+//! applies takes the place of the inferred check: the path ends at the enable
+//! with no [`Path::check`] and no capture clock, and the bound alone is its
+//! required time.
 //!
 //! A latch-based integrated clock gate, a cell whose
 //! `clock_gating_integrated_cell` begins with `latch`, gets no inferred pair.
@@ -649,7 +654,8 @@
 //! An uncertainty of zero adds no term. A path delay
 //! bound keeps the capture latency and the uncertainty of its clock:
 //! [`Adjustment::MaxDelay`] or [`Adjustment::MinDelay`] comes first, then
-//! the uncertainty, then the check.
+//! the uncertainty, then the check. At the enable of an inferred clock gate
+//! the bound is the whole requirement ([Clock gating](#clock-gating)).
 //!
 //! OpenSTA 3.1.0 agrees with all of this on the cases of
 //! `chronos-harness/tests/clocks_sta.rs`, within 1e-4 ps, except in that a
@@ -2558,7 +2564,8 @@ pub struct Path {
     pub analysis: Analysis,
     /// The kind of the check the path is timed against:
     /// [`CheckKind::Output`] at an output port, and `None` at a pin that
-    /// only a path delay bound of no kind times.
+    /// only a path delay bound of no kind times, such as the enable of an
+    /// inferred clock gate.
     pub check: Option<CheckKind>,
     /// Where the path starts: an input port, or the instance that launches it
     /// through a clock-to-output arc.
@@ -3838,7 +3845,7 @@ struct CaptureClock<'a> {
     waveform: ClockEdge,
     /// How long in ps the level the edge closes lasts, for the hold check
     /// inferred at a clock gate that covers all of it
-    /// ([`Analyzer::held_level`]).
+    /// ([`held_level`]).
     level: Option<f64>,
 }
 
@@ -3851,7 +3858,8 @@ struct Terms {
     uncertainty: Option<Adjustment>,
     /// The clock reconvergence pessimism given back in ps, zero where none is.
     reconvergence: f64,
-    check: Adjustment,
+    /// `None` where a path delay bound is the whole requirement.
+    check: Option<Adjustment>,
 }
 
 /// One timing state carried across a graph edge. At a latch the reported
@@ -3894,6 +3902,9 @@ struct Times {
     borrow: Option<(f64, f64)>,
     /// The factor other than 1.0 that scaled the library check value.
     check_derate: Option<f64>,
+    /// The kind of the library or clock gating check the path is timed
+    /// against. `None` where a path delay bound is the whole requirement.
+    check: Option<CheckKind>,
 }
 
 /// The pins of a path from its start to its endpoint, each with the edge of
@@ -6978,7 +6989,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                         Terms {
                             uncertainty,
                             reconvergence,
-                            check: Adjustment::OutputDelay(output_delay),
+                            check: Some(Adjustment::OutputDelay(output_delay)),
                         },
                     )?;
                     visit(tag, edge, arrival, reference, times);
@@ -7076,7 +7087,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 // The last of equal slacks is kept, so a rising edge wins
                 // over a falling one.
                 let slack = times.slack;
-                let kind = capture.check.kind();
+                let kind = times.check;
                 if let Some(kind) = kind.filter(|_| collect) {
                     by_kind
                         .entry(kind)
@@ -7262,6 +7273,20 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     else {
                         continue;
                     };
+                    // A path delay bound takes the place of an inferred
+                    // check: the path ends at the enable, with neither a
+                    // capture clock, whose groups could leave it out, nor a
+                    // margin. A check of the library keeps both.
+                    let (capture, check) = match (capture.check, requirement) {
+                        (Checked::Gating { .. }, Requirement::Delay(_)) => (
+                            CaptureEdge {
+                                clock: None,
+                                ..capture
+                            },
+                            None,
+                        ),
+                        (check, _) => (capture, Some(check)),
+                    };
                     // A false path, a multicycle path or a delay bound that
                     // matches is counted above all the same.
                     if capture
@@ -7284,7 +7309,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                                 Checked::Gating {
                                     analysis: Analysis::Min,
                                     ..
-                                } => self.held_level(launch.clock, source_edge),
+                                } => held_level(launch.clock, source_edge, capture.clock_edge),
                                 _ => None,
                             },
                         });
@@ -7338,35 +7363,19 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                         Terms {
                             uncertainty,
                             reconvergence,
-                            check: capture.check.adjustment(value),
+                            check: check.map(|check| check.adjustment(value)),
                         },
                     )?;
                     times.borrow = window.map(|window| {
                         window.borrow(data.time + times.pair_shift, times.capture, value)
                     });
+                    times.check = check.and_then(Checked::kind);
                     times.check_derate = (check_derate != 1.0).then_some(check_derate);
                     visit(tag, edge, data, capture, times);
                 }
             }
         }
         Ok(())
-    }
-
-    /// How long in ps the level of `clock` lasts that the hold check of an
-    /// inferred clock gate covers, where the check is against the fall
-    /// `edge` of the waveform. `None` against a rise, which keeps the usual
-    /// pairing of a hold check.
-    ///
-    /// It is read from the waveform as stated: the phases of
-    /// [`TimingConstraints::timing_edge`] do not tell a clock that is high
-    /// for its whole period from one whose two edges coincide.
-    fn held_level(&self, clock: &Clock, edge: Transition) -> Option<f64> {
-        if edge != Transition::Fall {
-            return None;
-        }
-        let rise = *clock.waveform.get(edge.opposite().index())?;
-        let fall = *clock.waveform.get(edge.index())?;
-        Some(high_time(rise, fall, clock.period))
     }
 
     /// When the path that reaches its endpoint `pin` with the arrival `data`
@@ -7417,7 +7426,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 let (data_shift, capture_shift) = match (check, capture, launch) {
                     // The non-sequential check measures separation from a zero
                     // reference, retaining the latency to the related pin.
-                    (Adjustment::NonSeqSetup(_) | Adjustment::NonSeqHold(_), _, _) => {
+                    (Some(Adjustment::NonSeqSetup(_) | Adjustment::NonSeqHold(_)), _, _) => {
                         (0.0, -capture_phase)
                     }
                     (_, Some(capture), Some(launch)) => {
@@ -7491,7 +7500,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                 Analysis::Min => Adjustment::HoldReconvergence(reconvergence),
             });
         }
-        adjustments.push(check);
+        adjustments.extend(check);
         let arrival = data.time + data_shift;
         let required = capture
             + adjustments
@@ -7513,6 +7522,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             adjustments,
             borrow: None,
             check_derate: None,
+            check: None,
         })
     }
 
@@ -8059,6 +8069,28 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
             cap: net.map(|net| self.edge_caps[edge.index()][net.0]),
             fanout: net.map(|net| self.fanout[net.0]),
         }
+    }
+}
+
+/// How long in ps the level of `clock` lasts that the hold check of an
+/// inferred clock gate covers, where the edge `source` of the waveform
+/// reaches the gate as `local` and closes it. An edge that the clock path
+/// inverts closes the other level of the waveform than it does at the gate.
+/// `None` where a rise of the waveform arrives as a rise, which keeps the
+/// usual pairing of a hold check.
+///
+/// It is read from the waveform as stated: the phases of
+/// [`TimingConstraints::timing_edge`] do not tell a clock that is high for
+/// its whole period from one whose two edges coincide.
+fn held_level(clock: &Clock, source: Transition, local: Transition) -> Option<f64> {
+    let &[rise, fall, ..] = clock.waveform.as_slice() else {
+        return None;
+    };
+    let high = high_time(rise, fall, clock.period);
+    match (source, local) {
+        (Transition::Fall, _) => Some(high),
+        (Transition::Rise, Transition::Fall) => Some((clock.period - high).max(0.0)),
+        (Transition::Rise, Transition::Rise) => None,
     }
 }
 

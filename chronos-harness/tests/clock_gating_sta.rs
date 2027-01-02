@@ -351,6 +351,25 @@ fn check_shared_source(
     hold: [f64; 3],
     setup: [f64; 3],
 ) -> R<()> {
+    check_enable(
+        &read("shared_source.v")?,
+        sdc,
+        clock_reconvergence,
+        (Some(CheckKind::GatingHold), hold),
+        (Some(CheckKind::GatingSetup), setup),
+    )
+}
+
+/// The same for the gate of `verilog`, with the kind of each check: `None`
+/// where a path delay bound is timed in its place, without a capture clock.
+#[track_caller]
+fn check_enable(
+    verilog: &str,
+    sdc: &str,
+    clock_reconvergence: bool,
+    hold: (Option<CheckKind>, [f64; 3]),
+    setup: (Option<CheckKind>, [f64; 3]),
+) -> R<()> {
     let options = AnalysisOptions {
         clock_reconvergence,
         ..AnalysisOptions::default()
@@ -358,15 +377,18 @@ fn check_shared_source(
     let (report, result) = analyze_with(
         "shared_source",
         &read("clock_gating.lib")?,
-        &read("shared_source.v")?,
+        verilog,
         sdc,
         &options,
     )?;
-    for (analysis, under, times) in [
+    for (analysis, under, (kind, times)) in [
         (Analysis::Min, sta::Analysis::Min, hold),
         (Analysis::Max, sta::Analysis::Max, setup),
     ] {
-        let path = path(&report, "gate/B", analysis).ok_or("no gating check")?;
+        let path = path(&report, "gate/B", analysis).ok_or("no path to the enable")?;
+        assert_eq!(path.check, kind);
+        assert_eq!(path.clock.is_empty(), kind.is_none());
+        assert_eq!(path.capture_points.is_empty(), kind.is_none());
         near(path.arrival_ps, times[0]);
         near(path.required_ps, times[1]);
         near(path.slack_ps, times[2]);
@@ -417,6 +439,220 @@ fn a_clock_high_for_its_whole_period_holds_its_enable_for_the_period() -> R<()> 
     let most = sdc(most, rise)?;
     check_shared_source(&most, true, [6.0, 24.8, -18.8], setup)?;
     check_shared_source(&most, false, [6.0, 27.8, -21.8], uncredited)?;
+    Ok(())
+}
+
+/// `text` with each of `edits` made in the one place it applies to.
+#[track_caller]
+fn edited(text: &str, edits: &[(&str, &str)]) -> String {
+    edits.iter().fold(text.to_owned(), |text, (from, to)| {
+        assert_eq!(text.matches(from).count(), 1, "{from}");
+        text.replace(from, to)
+    })
+}
+
+/// A path delay bound takes the place of the check inferred at an enable: no
+/// latency, credit, uncertainty or margin of the gate's clock moves it, and
+/// the check of the other analysis stays. The bound decides which input delay
+/// is the worst. Every number is OpenSTA 3.1.0's.
+#[test]
+fn a_path_delay_bound_replaces_the_inferred_check() -> R<()> {
+    const MAX: &str = "set_max_delay 18 -from [get_ports en]\n";
+    const MIN: &str = "set_min_delay 18 -from [get_ports en]\n";
+    const ENABLE: &str = "set_input_delay 2 -clock g [get_ports en]";
+    const VIRTUAL: &str = "create_clock -name v -period 20\n";
+    let verilog = read("shared_source.v")?;
+    let base = edited(
+        &read("shared_source.sdc")?,
+        &[(
+            ENABLE,
+            "set_input_delay 14 -clock g -clock_fall [get_ports en]",
+        )],
+    );
+    let competing =
+        format!("{VIRTUAL}set_input_delay -max 19 -clock v -add_delay [get_ports en]\n");
+    let max = (None, [21.0, 18.0, -3.0]);
+    let min = (None, [18.0, 18.0, 0.0]);
+    for clock_reconvergence in [true, false] {
+        // What the ordinary checks require without the credit, and with it.
+        let credit = if clock_reconvergence { 3.0 } else { 0.0 };
+        let hold = |margin: f64| {
+            let required = 27.0 - credit + margin;
+            (
+                Some(CheckKind::GatingHold),
+                [28.0, required, 28.0 - required],
+            )
+        };
+        let setup = (
+            Some(CheckKind::GatingSetup),
+            [31.0, 22.0 + credit, credit - 9.0],
+        );
+        for (more, hold, setup) in [
+            (MAX.to_owned(), hold(0.0), max),
+            (MIN.to_owned(), min, setup),
+            (format!("{MAX}{MIN}"), min, max),
+            (format!("{MAX}{competing}"), hold(0.0), max),
+            (
+                format!("{MAX}set_clock_uncertainty 2 [get_clocks g]\n"),
+                hold(2.0),
+                max,
+            ),
+        ] {
+            let sdc = format!("{base}\n{more}");
+            check_enable(&verilog, &sdc, clock_reconvergence, hold, setup)?;
+        }
+    }
+
+    // With no capture clock, the groups of the clocks leave nothing out.
+    let sdc = edited(
+        &read("shared_source.sdc")?,
+        &[(
+            ENABLE,
+            &format!("{VIRTUAL}set_input_delay 19 -clock v [get_ports en]"),
+        )],
+    );
+    let sdc = format!("{sdc}\n{MAX}set_clock_groups -asynchronous -group {{g m}} -group v\n");
+    let report = analyze_text("shared_source", &read("clock_gating.lib")?, &verilog, &sdc)?;
+    let bounded = path(&report, "gate/B", Analysis::Max).ok_or("no bounded path")?;
+    assert_eq!(bounded.check, None);
+    near(bounded.slack_ps, -1.0);
+    assert!(path(&report, "gate/B", Analysis::Min).is_none());
+    Ok(())
+}
+
+/// A check the library states keeps its clock, its credit and its margin
+/// under a path delay bound, at a register and at an integrated gate. Every
+/// number is OpenSTA 3.1.0's.
+#[test]
+fn a_path_delay_bound_keeps_the_checks_of_the_library() -> R<()> {
+    let liberty = read("clock_gating.lib")?;
+    let verilog = read("shared_source.v")?;
+    let integrated = edited(
+        &verilog,
+        &[(
+            "AND2 gate ( .A(cb), .B(en), .Z(gclk) )",
+            "ICG gate ( .CK(cb), .EN(en), .GCLK(gclk) )",
+        )],
+    );
+    let sdc = read("shared_source.sdc")?;
+    let late = edited(
+        &sdc,
+        &[(
+            "set_input_delay 2 -clock g [get_ports en]",
+            "set_input_delay 14 -clock g -clock_fall [get_ports en]",
+        )],
+    );
+    for (verilog, sdc, port, pin, hold, setup) in [
+        (
+            &verilog,
+            &sdc,
+            "d",
+            "cap/D",
+            [14.0, 26.0, -12.0],
+            [17.0, 23.0, 6.0],
+        ),
+        (
+            &integrated,
+            &late,
+            "en",
+            "gate/EN",
+            [18.0, 39.0, -21.0],
+            [21.0, 13.0, -8.0],
+        ),
+    ] {
+        let sdc = format!(
+            "{sdc}\nset_max_delay 18 -from [get_ports {port}]\n\
+             set_min_delay 18 -from [get_ports {port}]\n"
+        );
+        let report = analyze_text("shared_source", &liberty, verilog, &sdc)?;
+        for (analysis, times) in [(Analysis::Min, hold), (Analysis::Max, setup)] {
+            let path = path(&report, pin, analysis).ok_or("no library check")?;
+            assert_eq!(path.clock, "g");
+            near(path.arrival_ps, times[0]);
+            near(path.required_ps, times[1]);
+            near(path.slack_ps, times[2]);
+        }
+    }
+    Ok(())
+}
+
+/// An inverter before an AND makes the gate close on the rise of the
+/// waveform. The level its enable holds through is the same whether or not
+/// the inverted clock has a name of its own. The numbers are OpenSTA 3.1.0's
+/// for the named clock.
+#[test]
+fn an_inverted_clock_holds_through_the_level_at_the_gate() -> R<()> {
+    const ENABLE: &str = "set_input_delay 2 -clock g [get_ports en]";
+    const FALL: &str = "set_input_delay 2 -clock g -clock_fall [get_ports en]";
+    const NAMED: &str = "
+create_generated_clock -name h -source [get_pins cbuf/Z] -master_clock g -combinational -invert [get_pins uinv/Z]
+set_propagated_clock [get_clocks h]
+";
+    let verilog = edited(
+        &read("shared_source.v")?,
+        &[(
+            "AND2 gate ( .A(cb),",
+            "wire cbn;\n  INV uinv ( .A(cb), .Z(cbn) );\n  AND2 gate ( .A(cbn),",
+        )],
+    );
+    let sdc = edited(
+        &read("shared_source.sdc")?,
+        &[(
+            "set_input_delay 10 -clock g [get_ports d]",
+            "set_input_delay 5 -clock g [get_ports d]",
+        )],
+    );
+    let duty = |how: &str| {
+        edited(
+            &sdc,
+            &[
+                ("-period 20 ", "-period 40 "),
+                ("-divide_by 1", how),
+                ("-hold 10", "-hold 1"),
+            ],
+        )
+    };
+    let thirty = duty("-multiply_by 2 -duty_cycle 30");
+    // The gate never opens, and never closes.
+    let never = duty("-multiply_by 2 -duty_cycle 100");
+    let full = duty("-multiply_by 2 -duty_cycle 100 -invert");
+    for (sdc, launch, hold, setup) in [
+        (&sdc, FALL, [16.0, 35.0, -19.0], [19.0, 36.0, 17.0]),
+        (&sdc, ENABLE, [6.0, 15.0, -9.0], [9.0, 16.0, 7.0]),
+        (&thirty, FALL, [12.0, 26.0, -14.0], [15.0, 32.0, 17.0]),
+        (&thirty, ENABLE, [6.0, 6.0, 0.0], [9.0, 12.0, 3.0]),
+        (&never, FALL, [6.0, 6.0, 0.0], [9.0, 26.0, 17.0]),
+        (&never, ENABLE, [6.0, 6.0, 0.0], [9.0, 26.0, 17.0]),
+        (&full, FALL, [6.0, 26.0, -20.0], [9.0, 26.0, 17.0]),
+        (&full, ENABLE, [6.0, 26.0, -20.0], [9.0, 26.0, 17.0]),
+    ] {
+        let sdc = edited(sdc, &[(ENABLE, launch)]);
+        for sdc in [format!("{sdc}{NAMED}"), sdc] {
+            let [arrival, required, slack] = hold;
+            let [late, needed, left] = setup;
+            check_enable(
+                &verilog,
+                &sdc,
+                true,
+                (Some(CheckKind::GatingHold), hold),
+                (Some(CheckKind::GatingSetup), setup),
+            )?;
+            // The 3 ps of the source latency are all the credit there is.
+            check_enable(
+                &verilog,
+                &sdc,
+                false,
+                (
+                    Some(CheckKind::GatingHold),
+                    [arrival, required + 3.0, slack - 3.0],
+                ),
+                (
+                    Some(CheckKind::GatingSetup),
+                    [late, needed - 3.0, left - 3.0],
+                ),
+            )?;
+        }
+    }
     Ok(())
 }
 

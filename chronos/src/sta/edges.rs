@@ -14,8 +14,8 @@
 //!   common period with the first launch edge at or after it, and keeps the
 //!   pair with the smallest distance: the most demanding hold relationship.
 //! * The hold check inferred at a clock gate covers the whole level its
-//!   capture edge closes, where that edge is the fall of the waveform: it
-//!   pairs each capture edge with the first launch edge at or after the one
+//!   capture edge closes, where that edge is the fall of the waveform or a
+//!   rise that reaches the gate inverted: it pairs each capture edge with the first launch edge at or after the one
 //!   that opened the level, so a launch inside the level is checked against
 //!   the end of that level ([`gate_hold_edges`]). A clock whose fall is a whole
 //!   period after its rise is high for that period ([`high_time`]).

@@ -98,6 +98,42 @@ period of `m` at 40 ps, a hold margin of 1 ps and these options in place of
 The first and the last row are the same with the enable launched by the fall.
 Both tools print all of them.
 
+### A clock inverted on its way to the gate
+
+Behind an inverter the rise of the waveform closes an AND. Its enable holds
+through the low level of the waveform, from the fall before that rise. In
+`shared_source` with an `INV` `uinv` between `cbuf` and `gate`, `d` launched at
+5 ps and `en` launched 2 ps after the edge named, `chronos::sta` gives these,
+as arrival / required / slack for hold at `gate/B` with the credit on:
+
+| `g` | Hold margin | Launched by the fall | Launched by the rise |
+|---|---|---|---|
+| `{0 10}` | 10 | 16 / 35 / −19 | 6 / 15 / −9 |
+| `{0 6}` (`-multiply_by 2 -duty_cycle 30`) | 1 | 12 / 26 / −14 | 6 / 6 / 0 |
+| `{0 20}`, so the gate never opens | 1 | 6 / 6 / 0 | 6 / 6 / 0 |
+| `{20 20}`, so the gate never closes | 1 | 6 / 26 / −20 | 6 / 26 / −20 |
+
+The slacks are the same when the inverted clock is a generated clock of its
+own on `uinv/Z`, and there OpenSTA prints them too. Without that name it pairs
+the edges of `g` as at an OR; see below.
+
+## A path delay bound at an enable
+
+`set_max_delay` or `set_min_delay` takes the place of the inferred check of its
+analysis. The path ends at the enable as at an internal pin: the bound alone is
+the required time, without the latency, the credit, the uncertainty or the
+margin of the clock of the gate, and clock groups do not remove it. The check of the
+other analysis stays. In `shared_source` with `en` launched 14 ps after the
+fall of `g`, both tools print, as arrival / required / slack at `gate/B`:
+
+| Bound from `en` | Min | Max |
+|---|---|---|
+| `set_max_delay 18` | 28 / 24 / 4, hold | 21 / 18 / −3, bound |
+| `set_min_delay 18` | 18 / 18 / 0, bound | 31 / 25 / −6, setup |
+
+The checks the library states, at a register and at an integrated gate, keep
+their clock, credit and margin under a bound in both tools.
+
 ## Where the two differ
 
 These are not in the captures.
@@ -110,6 +146,16 @@ These are not in the captures.
   `chronos::sta` was never the greater of the two in the 106 runs. Neither tool
   checks an enable launched by the fall, while the gate passes the clock,
   against the rise that ends that level: both print 50 ps.
+- Hold at an AND against a rise that an inverter turns into the fall at the
+  gate, where the inverted clock has no name: OpenSTA 3.1.0 prints 16 / 15 / 1
+  for the first cell of the inverter table above, against the edge before the
+  gate opened, and `chronos::sta` 16 / 35 / −19.
+- Hold at an OR behind an inverter: `chronos::sta` covers the level, −9 ps of
+  slack in `shared_source` with an `INV` and an `OR2`, `en` launched by the
+  fall and the credit on, whether the inverted clock has a name or not. OpenSTA
+  3.1.0 prints −9 ps without the name and 11 ps with it. With `en` launched by
+  the rise, naming the clock makes hold one against its rise, in the usual
+  pairing: −19 ps without the name in both tools, and 1 ps with it in both.
 - Hold against the fall of a generated clock whose waveform reaches into the
   next period. In `shared_source` with `-waveform {10 20}` on `m`,
   `-edges {2 4 6}` in place of `-divide_by 1` and the enable launched by
@@ -138,6 +184,7 @@ for more, for less and for no time. 156 of them have the same slack.
 - A level stated on an instance, with a margin and no level on its pin:
   `chronos::sta` keeps the instance's level, OpenSTA 3.1.0 returns to that of
   the function.
-- `set_max_delay -to` an enable pin: `chronos::sta` bounds the check and
-  keeps its margin, as at a register; OpenSTA 3.1.0 reported an internal path
-  endpoint without the margin.
+- A bound `-to` a clock, such as `set_max_delay 18 -to [get_clocks g]`:
+  `chronos::sta` times it at the enable of a gate that clock reaches, as it does
+  any other bound. OpenSTA 3.1.0 printed neither the bound nor the setup check
+  there.

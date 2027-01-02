@@ -9,9 +9,11 @@
 //! which edges the enable must hold between: the low level of an AND or a
 //! NAND, so that setup is checked against the rise of the clock and hold
 //! against its fall, and the high level of an OR or a NOR, with the two edges
-//! the other way round. Where hold is against the fall of the waveform, a
-//! launch at or after the rise before it is checked against that same fall,
-//! the end of the level the launch falls in. Each clocking output can
+//! the other way round. Where hold is against the fall of the waveform, or
+//! against a rise that an inverter turns into the fall at the gate, a launch
+//! at or after the edge that opened the level is checked against the one that
+//! closes it. A path delay bound that applies to the enable is timed in place
+//! of the check, without its clock and margin. Each clocking output can
 //! contribute a pair of checks. A missing function or one with no such level,
 //! such as an exclusive OR, leaves that output unchecked unless
 //! `set_clock_gating_check` states `-high` or `-low` for it.
