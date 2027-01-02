@@ -1505,6 +1505,15 @@ impl Step {
     }
 }
 
+/// The edge OpenSTA marks before the pin name in a path row.
+fn edge_marker(word: &str) -> Option<Transition> {
+    match word {
+        "^" => Some(Transition::Rise),
+        "v" => Some(Transition::Fall),
+        _ => None,
+    }
+}
+
 fn step(line: &str, layout: &Layout) -> Result<Option<Step>, ()> {
     let mut fields = line.split_whitespace().peekable();
     let mut numbers = Vec::new();
@@ -1548,9 +1557,7 @@ fn step(line: &str, layout: &Layout) -> Result<Option<Step>, ()> {
         }
     }
     let mut fields = line.split_whitespace().skip(consumed).peekable();
-    let marker = fields
-        .peek()
-        .and_then(|word| Transition::from_report_marker(word));
+    let marker = fields.peek().copied().and_then(edge_marker);
     let transition = match marker {
         Some(transition) if !numbers.is_empty() => {
             fields.next();
