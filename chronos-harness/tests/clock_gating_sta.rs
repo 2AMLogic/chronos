@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use chronos::liberty::{parse as parse_library, Library};
 use chronos::netlist::{link, parse};
 use chronos::sdc;
-use chronos::sta;
+use chronos::sta::{self, AnalysisOptions, TimingResult};
 use chronos_harness::opensta::{parse_report, StaRun};
 use chronos_harness::report::{Analysis, CheckKind, PathReport, TimingReport, Transition};
 
@@ -26,13 +26,14 @@ const TOLERANCE: f64 = 1e-4;
 type Enable = (&'static str, f64, f64);
 
 /// Each design, with the enable pins that are checked.
-const DESIGNS: [(&str, &[Enable]); 3] = [
+const DESIGNS: [(&str, &[Enable]); 4] = [
     (
         "gates",
         &[("g_and/B", -42.0, -12.0), ("g_or/B", -14.0, 92.0)],
     ),
     ("latch_and", &[("g/B", -11.0, -1.0)]),
     ("icg", &[("g/EN", -50.0, -17.0)]),
+    ("shared_source", &[("gate/B", 16.0, -18.0)]),
 ];
 
 fn data_dir() -> PathBuf {
@@ -53,16 +54,23 @@ fn analyze(design: &str) -> R<TimingReport> {
 }
 
 fn analyze_text(design: &str, liberty: &str, verilog: &str, sdc: &str) -> R<TimingReport> {
+    Ok(analyze_with(design, liberty, verilog, sdc, &AnalysisOptions::default())?.0)
+}
+
+fn analyze_with(
+    design: &str,
+    liberty: &str,
+    verilog: &str,
+    sdc: &str,
+    options: &AnalysisOptions,
+) -> R<(TimingReport, TimingResult)> {
     let library = Library::from_ast(&parse_library(liberty)?)?;
     let modules = parse(verilog)?;
     let netlist = link(modules.module(design).ok_or("no module")?, &library)?;
     let constraints = sta::TimingConstraints::try_from(&sdc::parse(sdc, &netlist, &library)?)?;
-    let result = sta::analyze(&netlist, &constraints)?;
-    Ok(TimingReport::from_sta(
-        &netlist.module,
-        &constraints,
-        &result,
-    ))
+    let result = sta::analyze_with_options(&netlist, &constraints, None, options)?;
+    let report = TimingReport::from_sta(&netlist.module, &constraints, &result);
+    Ok((report, result))
 }
 
 #[track_caller]
@@ -307,6 +315,174 @@ fn all_clock_outputs_contribute_regardless_of_their_liberty_order() -> R<()> {
     let verilog = verilog.replace(".CK(gand)", ".CK(gor)");
     let report = analyze_text("gates", &liberty, &verilog, sdc)?;
     check_slacks(&report, "g_and/B", -2.0, 28.0);
+    Ok(())
+}
+
+/// The enable is launched by the edge that opens the gate, or by the one that
+/// closes it, and has to hold past the closing edge of that same level. The
+/// 3 ps its launch shares with the clock of the gate come back once, and hide
+/// neither violation. The port and the pin state the slack of the path.
+#[test]
+fn a_launch_while_the_gate_is_open_holds_to_the_end_of_that_level() -> R<()> {
+    let liberty = read("clock_gating.lib")?;
+    let verilog = read("shared_source.v")?;
+    let rise = read("shared_source.sdc")?;
+    let fall = rise.replace(
+        "set_input_delay 2 -clock g ",
+        "set_input_delay 2 -clock g -clock_fall ",
+    );
+    assert_ne!(rise, fall);
+    for (sdc, clock_reconvergence, hold, setup) in [
+        (&rise, true, [6.0, 24.0, -18.0], [9.0, 25.0, 16.0]),
+        (&rise, false, [6.0, 27.0, -21.0], [9.0, 22.0, 13.0]),
+        (&fall, true, [16.0, 24.0, -8.0], [19.0, 25.0, 6.0]),
+        (&fall, false, [16.0, 27.0, -11.0], [19.0, 22.0, 3.0]),
+    ] {
+        let options = AnalysisOptions {
+            clock_reconvergence,
+            ..AnalysisOptions::default()
+        };
+        let (report, result) = analyze_with("shared_source", &liberty, &verilog, sdc, &options)?;
+        for (analysis, under, times) in [
+            (Analysis::Min, sta::Analysis::Min, hold),
+            (Analysis::Max, sta::Analysis::Max, setup),
+        ] {
+            let path = path(&report, "gate/B", analysis).ok_or("no gating check")?;
+            near(path.arrival_ps, times[0]);
+            near(path.required_ps, times[1]);
+            near(path.slack_ps, times[2]);
+            for pin in ["en", "gate/B"] {
+                let at = result
+                    .slacks
+                    .iter()
+                    .find(|at| at.pin == pin && at.analysis == under)
+                    .ok_or("no slack at the pin")?;
+                near(at.slack, times[2]);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The hold slack of an ideal gate without margins, which is the launch edge
+/// less the capture edge: `cells` are the buffer and the gate of
+/// `shared_source`, `clock` the waveform of `c` and what follows from it, and
+/// `launch` the clock options of the enable's input delay.
+fn hold_slack(cells: [&str; 2], clock: &str, launch: &str) -> R<f64> {
+    let verilog = read("shared_source.v")?
+        .replace("BUF  cbuf", &format!("{} cbuf", cells[0]))
+        .replace("AND2 gate", &format!("{} gate", cells[1]));
+    let sdc = format!(
+        "create_clock -name c -period 100 -waveform {clock}
+         set_input_transition 1 [get_ports {{clk en d}}]
+         set_input_delay 0 {launch} [get_ports en]
+         set_input_delay 0 -clock c [get_ports d]
+         set_output_delay 0 -clock c [get_ports q]
+         set_clock_gating_check -setup 0 -hold 0"
+    );
+    let report = analyze_text("shared_source", &read("clock_gating.lib")?, &verilog, &sdc)?;
+    Ok(path(&report, "gate/B", Analysis::Min)
+        .ok_or("no hold check")?
+        .slack_ps)
+}
+
+/// Each slack is the one OpenSTA 3.1.0 printed for the same constraints.
+#[test]
+fn a_hold_against_the_fall_of_a_waveform_covers_the_high_level_before_it() -> R<()> {
+    const AND: [&str; 2] = ["BUF", "AND2"];
+    let early = "{0 50} [get_ports clk]";
+    let late = "{10 50} [get_ports clk]";
+    let second = |wave: &str, period: u32, edges: &str| {
+        format!("{wave}\ncreate_clock -name v -period {period} -waveform {edges}")
+    };
+    let generated = |wave: &str, how: &str| {
+        format!(
+            "{wave}\ncreate_generated_clock -name g -source [get_ports clk] \
+             -master_clock c {how} [get_pins cbuf/Z]"
+        )
+    };
+    let cycles =
+        |more: &str| format!("{early}\nset_multicycle_path 2 -setup -to [get_pins gate/B]\n{more}");
+    for (cells, clock, launch, slack) in [
+        // The level opens, is open, closes, and is shut.
+        (AND, early.to_owned(), "-clock c", -50.0),
+        (AND, second(early, 100, "{20 70}"), "-clock v", -30.0),
+        (AND, early.to_owned(), "-clock c -clock_fall", 0.0),
+        (AND, second(early, 100, "{60 80}"), "-clock v", 10.0),
+        // Launched before the level opens, so the level before is checked.
+        (AND, second(late, 100, "{0 50}"), "-clock v", 50.0),
+        // The worst pair of the common period.
+        (AND, second(early, 50, "{0 25}"), "-clock v", -50.0),
+        (
+            AND,
+            second(early, 200, "{0 100}"),
+            "-clock v -clock_fall",
+            -50.0,
+        ),
+        (
+            AND,
+            second(early, 150, "{0 75}"),
+            "-clock v -clock_fall",
+            -25.0,
+        ),
+        // The waveform of a generated clock, also one that is high at zero.
+        (AND, generated(early, "-divide_by 2"), "-clock c", -100.0),
+        (
+            AND,
+            generated(late, "-divide_by 1 -invert"),
+            "-clock g",
+            -60.0,
+        ),
+        // The clock is inverted on its way to an OR: the same level of `c`.
+        (["INV", "OR2"], late.to_owned(), "-clock c", -40.0),
+        // A multicycle path counts from the same pair.
+        (AND, cycles(""), "-clock c", -150.0),
+        (
+            AND,
+            cycles("set_multicycle_path 1 -hold -to [get_pins gate/B]"),
+            "-clock c",
+            -50.0,
+        ),
+    ] {
+        let found = hold_slack(cells, &clock, launch)?;
+        assert!(
+            (found - slack).abs() < TOLERANCE,
+            "{cells:?} {clock} {launch}: {found} is not {slack}"
+        );
+    }
+    Ok(())
+}
+
+/// A hold against the rise keeps the pairing of any hold check. For a launch
+/// on that edge OpenSTA 3.1.0 allows another cycle, 100 ps, which would pass
+/// an enable that moves before the gate has closed.
+#[test]
+fn a_hold_against_the_rise_of_a_waveform_keeps_the_usual_pairing() -> R<()> {
+    let clock = "{0 50} [get_ports clk]";
+    near(hold_slack(["BUF", "OR2"], clock, "-clock c")?, 0.0);
+    near(
+        hold_slack(["BUF", "OR2"], clock, "-clock c -clock_fall")?,
+        50.0,
+    );
+    Ok(())
+}
+
+/// The library states the hold of an integrated gate, which is paired as any
+/// library check is, here against the fall of the clock as OpenSTA 3.1.0 does.
+#[test]
+fn an_integrated_gate_keeps_the_usual_pairing_against_the_fall() -> R<()> {
+    let liberty = read("clock_gating.lib")?.replace("hold_rising", "hold_falling");
+    let sdc = "
+create_clock -name clk -period 100 -waveform {10 50} [get_ports clk]
+set_input_transition 1 [get_ports {clk en d}]
+set_input_delay 1 -clock clk [get_ports {en d}]
+set_output_delay 0 -clock clk [get_ports q]
+";
+    let report = analyze_text("icg", &liberty, &read("icg.v")?, sdc)?;
+    let hold = path(&report, "g/EN", Analysis::Min).ok_or("no hold check")?;
+    near(hold.arrival_ps, 111.0);
+    near(hold.required_ps, 67.0);
+    near(hold.slack_ps, 44.0);
     Ok(())
 }
 

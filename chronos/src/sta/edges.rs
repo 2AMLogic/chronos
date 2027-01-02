@@ -13,6 +13,11 @@
 //! * Under `Min`, a hold or a removal check pairs each capture edge of the
 //!   common period with the first launch edge at or after it, and keeps the
 //!   pair with the smallest distance: the most demanding hold relationship.
+//! * The hold check inferred at a clock gate covers the whole level its
+//!   capture edge closes, where that edge is the fall of the waveform: it
+//!   pairs each capture edge with the first launch edge at or after the one
+//!   that opened the level, so a launch inside the level is checked against
+//!   the end of that level ([`gate_hold_edges`]).
 //!
 //! The pairs do not depend on where the common period is taken to start, and
 //! neither has a tie: a tie would need two edges of one clock as far apart
@@ -179,6 +184,32 @@ pub(super) fn paired_edges(
     capture: ClockEdge,
     analysis: Analysis,
 ) -> Result<(f64, f64), PairError> {
+    pair(launch, capture, analysis, 0.0)
+}
+
+/// The edges the hold check of a clock gate pairs, as [`paired_edges`]
+/// counts them, where `capture` closes the level of the clock the enable
+/// must hold through and `level` is the time in ps that level lasts.
+///
+/// # Errors
+///
+/// Those of [`paired_edges`].
+pub(super) fn gate_hold_edges(
+    launch: ClockEdge,
+    capture: ClockEdge,
+    level: f64,
+) -> Result<(f64, f64), PairError> {
+    pair(launch, capture, Analysis::Min, level)
+}
+
+/// The pair of [`paired_edges`]. Under `Min` a launch edge counts from
+/// `level` ps before the capture edge.
+fn pair(
+    launch: ClockEdge,
+    capture: ClockEdge,
+    analysis: Analysis,
+    level: f64,
+) -> Result<(f64, f64), PairError> {
     let common = common_period(launch.period, capture.period).ok_or(PairError::NoCommonPeriod)?;
     let hold_start = match analysis {
         Analysis::Min => launch.hold_start,
@@ -211,7 +242,7 @@ pub(super) fn paired_edges(
             for j in 0..common.capture {
                 let at = capture.at(j as f64);
                 let i = launch
-                    .first_at_or_after(at, close)
+                    .first_at_or_after(at - level, close)
                     .ok_or(PairError::Unresolved)?;
                 keep(launch.at(i) - at, i, j as f64);
             }
@@ -229,6 +260,10 @@ pub(super) fn paired_edges(
         }
     };
     let mut cycles = delay(launch, i, n).max(delay(capture, j, m));
+    // A level that is open at zero may pair a launch edge before zero.
+    if level > 0.0 && launch.at(i) < -close {
+        cycles = cycles.max((-launch.at(i) / (n * launch.period)).ceil());
+    }
     // A hold pair reports the capture and the launch that can disturb it.
     // Keep both in the reporting window of a late selected waveform.
     // Shifting by a whole common period preserves their separation.
@@ -252,6 +287,28 @@ mod tests {
         assert!(
             (a - i as f64).abs() < 1e-9 && (b - j as f64).abs() < 1e-9,
             "({a}, {b}) is not ({i}, {j})"
+        );
+    }
+
+    #[test]
+    fn a_gate_hold_pairs_a_launch_inside_the_level_with_the_end_of_it() {
+        // The level is open from 10 to 50 ps of every 100.
+        let hold = |launch| gate_hold_edges(launch, edge(50.0, 100.0), 40.0);
+        near(hold(edge(10.0, 100.0)), (0, 0));
+        near(hold(edge(20.0, 100.0)), (0, 0));
+        near(hold(edge(50.0, 100.0)), (0, 0));
+        near(hold(edge(80.0, 100.0)), (0, 0));
+        // Launched before the level opens: the next cycle is the first that
+        // can disturb it.
+        near(hold(edge(0.0, 100.0)), (1, 0));
+        // Other periods: the earliest launch inside any level.
+        near(hold(edge(25.0, 50.0)), (0, 0));
+        near(hold(edge(75.0, 150.0)), (1, 2));
+        near(hold(edge(0.0, 200.0)), (1, 1));
+        // A level open at zero is reported on the cycle that opens after it.
+        near(
+            gate_hold_edges(edge(50.0, 100.0), edge(0.0, 100.0), 50.0),
+            (0, 1),
         );
     }
 

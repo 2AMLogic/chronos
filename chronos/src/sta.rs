@@ -509,7 +509,11 @@
 //! and a hold check ([`CheckKind::GatingHold`], under [`Analysis::Min`])
 //! against the clock at the other input. An AND or a NAND checks setup
 //! against the rise of the clock there and hold against its fall, an OR or a
-//! NOR the other way round, as the output function says. Each output that
+//! NOR the other way round, as the output function says. Setup is against the
+//! next such edge after the launch. Hold against the fall of a clock's
+//! waveform covers the whole high level that fall ends: an enable launched
+//! with the rise, or before the fall, has to hold past it. Hold against the
+//! rise is paired as any other hold check is. Each output that
 //! feeds clocking contributes its checks, and each analysis reports the
 //! least slack at the enable. An output with a missing or ambiguous function
 //! puts the gate in [`TimingResult::unchecked_gates`] unless
@@ -1026,7 +1030,9 @@ use slew::SlewScale;
 
 use clock_paths::ClockUses;
 use clock_relations::ClockRelations;
-use edges::{paired_edges, unclocked_edges, ClockEdge, PairError, MAX_COMMON_CYCLES};
+use edges::{
+    gate_hold_edges, paired_edges, unclocked_edges, ClockEdge, PairError, MAX_COMMON_CYCLES,
+};
 use exceptions::{Capture, Origin, Requirement, Tag};
 
 /// Analyzes the timing of `netlist` under `constraints`.
@@ -3828,6 +3834,10 @@ struct CaptureClock<'a> {
     edge: Transition,
     /// The edge as timed at a clock pin or referenced by an output delay.
     waveform: ClockEdge,
+    /// How long in ps the level the edge closes lasts, for the hold check
+    /// inferred at a clock gate that covers all of it
+    /// ([`Analyzer::held_level`]).
+    level: Option<f64>,
 }
 
 /// The adjustments that turn the capture time of a path into its required
@@ -6902,6 +6912,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     clock,
                     edge,
                     waveform,
+                    level: None,
                 })
             } else {
                 None
@@ -7267,6 +7278,13 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                                 .constraints
                                 .timing_edge(launch.clock, source_edge)
                                 .unwrap_or_else(|| ClockEdge::new(0.0, launch.clock.period)),
+                            level: match capture.check {
+                                Checked::Gating {
+                                    analysis: Analysis::Min,
+                                    ..
+                                } => self.held_level(launch.clock, source_edge),
+                                _ => None,
+                            },
                         });
                     // The data pin of a latch is timed within the period of
                     // the clock that enables it, as the way through it is.
@@ -7332,6 +7350,19 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         Ok(())
     }
 
+    /// How long in ps the level of `clock` lasts that the hold check of an
+    /// inferred clock gate covers, where the check is against the fall
+    /// `edge` of the waveform. `None` against a rise, which keeps the usual
+    /// pairing of a hold check.
+    fn held_level(&self, clock: &Clock, edge: Transition) -> Option<f64> {
+        if edge != Transition::Fall {
+            return None;
+        }
+        let opens = self.constraints.timing_edge(clock, edge.opposite())?;
+        let closes = self.constraints.timing_edge(clock, edge)?;
+        Some((closes.phase - opens.phase).rem_euclid(clock.period))
+    }
+
     /// When the path that reaches its endpoint `pin` with the arrival `data`
     /// arrives and is required there under `analysis`: against the edge of
     /// the capture clock [`paired_edges`] pairs with the edge the path
@@ -7384,16 +7415,19 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                         (0.0, -capture_phase)
                     }
                     (_, Some(capture), Some(launch)) => {
-                        let (i, j) =
-                            paired_edges(launch, capture.waveform, analysis).map_err(|error| {
-                                pair_error(
-                                    error,
-                                    pin.to_owned(),
-                                    launch,
-                                    capture.name,
-                                    capture.waveform,
-                                )
-                            })?;
+                        let (i, j) = match capture.level {
+                            Some(level) => gate_hold_edges(launch, capture.waveform, level),
+                            None => paired_edges(launch, capture.waveform, analysis),
+                        }
+                        .map_err(|error| {
+                            pair_error(
+                                error,
+                                pin.to_owned(),
+                                launch,
+                                capture.name,
+                                capture.waveform,
+                            )
+                        })?;
                         (
                             i * launch_period + launch.translation(),
                             j * period + capture_translation,
