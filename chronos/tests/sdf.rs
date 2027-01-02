@@ -1354,6 +1354,34 @@ fn an_entry_that_does_not_fit_the_netlist_is_refused() {
             &top(&delay(&["(INTERCONNECT u1/ZN b (1.000000::1.000000))"]))
         ))
     );
+
+    // The first entry that does not fit is the one named: a wire after valid
+    // ones, its driver before its load, and any wire before any instance.
+    let driver = Terminal::Pin {
+        instance: 0,
+        pin: 1,
+    };
+    let after_a_valid_wire = |net, from, to| {
+        let mut annotations = wire(NetId(1), driver, b);
+        annotations.wires.extend(wire(net, from, to).wires);
+        annotations.wires.extend(wire(NetId(8), a, b).wires);
+        annotations.cells = instance(1).cells;
+        sdf::write(&netlist, &annotations)
+    };
+    let (bad_driver, bad_load) = (Terminal::Port(NetId(5)), Terminal::Port(NetId(9)));
+    for (net, from, to, what) in [
+        (NetId(7), bad_driver, bad_load, "net bit 7"),
+        (NetId(1), bad_driver, bad_load, "net bit 5"),
+        (NetId(1), driver, bad_load, "net bit 9"),
+        (NetId(1), driver, b, "net bit 8"),
+    ] {
+        assert_eq!(
+            after_a_valid_wire(net, from, to),
+            Err(SdfError::Unknown {
+                what: what.to_owned()
+            })
+        );
+    }
 }
 
 #[test]

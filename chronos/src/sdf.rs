@@ -183,10 +183,12 @@ pub fn write(netlist: &Netlist<'_>, annotations: &Annotations) -> Result<String,
         " (SDFVERSION \"3.0\")\n (DESIGN {})\n (DIVIDER /)\n (TIMESCALE 1ps)\n",
         quoted(&netlist.module)
     ));
-    let wires: Vec<String> = annotations
-        .wires
-        .iter()
-        .map(|wire| {
+    if !annotations.wires.is_empty() {
+        out.push_str(&format!(
+            " (CELL\n  (CELLTYPE {})\n  (INSTANCE)\n  (DELAY\n   (ABSOLUTE\n",
+            quoted(&netlist.module)
+        ));
+        for wire in &annotations.wires {
             if netlist.nets.get(wire.net.0).is_none() {
                 return Err(unknown(format!("net bit {}", wire.net.0)));
             }
@@ -195,20 +197,13 @@ pub fn write(netlist: &Netlist<'_>, annotations: &Annotations) -> Result<String,
             } else {
                 format!("{} {}", triple(&wire.rise), triple(&wire.fall))
             };
-            Ok(format!(
+            out.push_str(&format!(
                 "    (INTERCONNECT {} {} {})\n",
                 terminal(netlist, wire.driver)?,
                 terminal(netlist, wire.load)?,
                 delays
-            ))
-        })
-        .collect::<Result<_, SdfError>>()?;
-    if !wires.is_empty() {
-        out.push_str(&format!(
-            " (CELL\n  (CELLTYPE {})\n  (INSTANCE)\n  (DELAY\n   (ABSOLUTE\n",
-            quoted(&netlist.module)
-        ));
-        out.extend(wires);
+            ));
+        }
         out.push_str("   )\n  )\n )\n");
     }
     for cell in &annotations.cells {
