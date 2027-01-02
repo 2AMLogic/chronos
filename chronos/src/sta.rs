@@ -512,8 +512,9 @@
 //! NOR the other way round, as the output function says. Setup is against the
 //! next such edge after the launch. Hold against the fall of a clock's
 //! waveform covers the whole high level that fall ends: an enable launched
-//! with the rise, or before the fall, has to hold past it. Hold against the
-//! rise is paired as any other hold check is. Each output that
+//! with the rise, or before the fall, has to hold past it. A waveform that
+//! falls a whole period after it rises is high for that period. Hold against
+//! the rise is paired as any other hold check is. Each output that
 //! feeds clocking contributes its checks, and each analysis reports the
 //! least slack at the enable. An output with a missing or ambiguous function
 //! puts the gate in [`TimingResult::unchecked_gates`] unless
@@ -1031,7 +1032,8 @@ use slew::SlewScale;
 use clock_paths::ClockUses;
 use clock_relations::ClockRelations;
 use edges::{
-    gate_hold_edges, paired_edges, unclocked_edges, ClockEdge, PairError, MAX_COMMON_CYCLES,
+    gate_hold_edges, high_time, paired_edges, unclocked_edges, ClockEdge, PairError,
+    MAX_COMMON_CYCLES,
 };
 use exceptions::{Capture, Origin, Requirement, Tag};
 
@@ -7354,13 +7356,17 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
     /// inferred clock gate covers, where the check is against the fall
     /// `edge` of the waveform. `None` against a rise, which keeps the usual
     /// pairing of a hold check.
+    ///
+    /// It is read from the waveform as stated: the phases of
+    /// [`TimingConstraints::timing_edge`] do not tell a clock that is high
+    /// for its whole period from one whose two edges coincide.
     fn held_level(&self, clock: &Clock, edge: Transition) -> Option<f64> {
         if edge != Transition::Fall {
             return None;
         }
-        let opens = self.constraints.timing_edge(clock, edge.opposite())?;
-        let closes = self.constraints.timing_edge(clock, edge)?;
-        Some((closes.phase - opens.phase).rem_euclid(clock.period))
+        let rise = *clock.waveform.get(edge.opposite().index())?;
+        let fall = *clock.waveform.get(edge.index())?;
+        Some(high_time(rise, fall, clock.period))
     }
 
     /// When the path that reaches its endpoint `pin` with the arrival `data`

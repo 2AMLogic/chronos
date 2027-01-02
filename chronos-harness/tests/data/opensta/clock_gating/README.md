@@ -81,6 +81,23 @@ library check is. With `hold_falling` in place of `hold_rising`, and the enable
 launched 1 ps after the rise of `clk`, both tools print 111 / 67 / 44 for hold
 at `g/EN` of `icg`.
 
+### A clock that is high for its whole period
+
+The fall of a `{0 20}` waveform of a 20 ps period is at the same point of the
+period as its rise, as in a `{20 20}` waveform, which is never high. The level
+is therefore read from the edges the waveform states. In `shared_source`, with the
+period of `m` at 40 ps, a hold margin of 1 ps and these options in place of
+`-divide_by 1`, hold at `gate/B` is, as arrival / required / slack:
+
+| `g` | Waveform | Credit on | Credit off |
+|---|---|---|---|
+| `-multiply_by 2 -duty_cycle 100` | `{0 20}` | 6 / 25 / −19 | 6 / 28 / −22 |
+| `-multiply_by 2 -duty_cycle 99` | `{0 19.8}` | 6 / 24.8 / −18.8 | 6 / 27.8 / −21.8 |
+| `-multiply_by 2 -duty_cycle 100 -invert` | `{20 20}` | 6 / 5 / 1 | 6 / 8 / −2 |
+
+The first and the last row are the same with the enable launched by the fall.
+Both tools print all of them.
+
 ## Where the two differ
 
 These are not in the captures.
@@ -93,6 +110,27 @@ These are not in the captures.
   `chronos::sta` was never the greater of the two in the 106 runs. Neither tool
   checks an enable launched by the fall, while the gate passes the clock,
   against the rise that ends that level: both print 50 ps.
+- Hold against the fall of a generated clock whose waveform reaches into the
+  next period. In `shared_source` with `-waveform {10 20}` on `m`,
+  `-edges {2 4 6}` in place of `-divide_by 1` and the enable launched by
+  `-clock m -clock_fall`, `g` is high from 20 to 40 ps. `chronos::sta` checks
+  the launch at 20 ps against the fall at 40 ps, −34 ps of slack. OpenSTA 3.1.0
+  pairs both edges at 0 ps and prints −14 ps.
+- Hold against a fall that `-edge_shift` puts before the rise, such as
+  `-edges {1 2 3} -edge_shift {0 -60 0}` of a 0/50/100 ps clock: `chronos::sta`
+  takes the clock to be high from the rise at 0 to the next fall at 90 ps, and
+  gives −90 ps for an enable launched at the rise. OpenSTA 3.1.0 prints 10 ps.
+- Hold against a fall more than a period after the rise, such as `{0 130}` of a
+  100 ps period. `chronos::sta` holds every launch from a rise on to the fall
+  the waveform states for it, −130 ps for an enable launched at 0 ps. OpenSTA
+  3.1.0 prints −30 ps there, against the fall before, and −120 ps for a launch
+  at 10 ps, as `chronos::sta` does. With `{10 110}` and a launch clock of 50 ps
+  or 150 ps, a launch at 0 ps hides the later one from OpenSTA: −10 ps, where
+  `chronos::sta` gives −60 ps.
+
+`chronos::sta` gave the smaller hold slack wherever the two differed in 194 runs
+of an AND, or an OR behind an inverter, over waveforms high for a whole period,
+for more, for less and for no time. 156 of them have the same slack.
 - A two-input gate whose function passes the clock at no one level, such as an
   exclusive OR: `chronos::sta` lists it as unchecked, and checks it where
   `set_clock_gating_check -high` or `-low` names the level. OpenSTA 3.1.0

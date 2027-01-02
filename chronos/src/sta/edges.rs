@@ -17,7 +17,8 @@
 //!   capture edge closes, where that edge is the fall of the waveform: it
 //!   pairs each capture edge with the first launch edge at or after the one
 //!   that opened the level, so a launch inside the level is checked against
-//!   the end of that level ([`gate_hold_edges`]).
+//!   the end of that level ([`gate_hold_edges`]). A clock whose fall is a whole
+//!   period after its rise is high for that period ([`high_time`]).
 //!
 //! The pairs do not depend on where the common period is taken to start, and
 //! neither has a tie: a tie would need two edges of one clock as far apart
@@ -187,6 +188,23 @@ pub(super) fn paired_edges(
     pair(launch, capture, analysis, 0.0)
 }
 
+/// How long in ps the high level of a waveform with these edges lasts: from
+/// the rise to the fall, where a fall before the rise is the one of the next
+/// period. Edges that coincide make no level. A fall a whole period after the
+/// rise makes one of that period, though both are at one point of it, and a
+/// later fall a longer one.
+pub(super) fn high_time(rise: f64, fall: f64, period: f64) -> f64 {
+    let high = fall - rise;
+    // Only the rounding of two edges that coincide, not a level that is all
+    // but the whole period.
+    let close = ROUNDING * (rise.abs() + fall.abs() + period);
+    if high < -close {
+        high.rem_euclid(period)
+    } else {
+        high.max(0.0)
+    }
+}
+
 /// The edges the hold check of a clock gate pairs, as [`paired_edges`]
 /// counts them, where `capture` closes the level of the clock the enable
 /// must hold through and `level` is the time in ps that level lasts.
@@ -310,6 +328,40 @@ mod tests {
             gate_hold_edges(edge(50.0, 100.0), edge(0.0, 100.0), 50.0),
             (0, 1),
         );
+    }
+
+    #[test]
+    fn a_waveform_high_for_its_whole_period_is_not_one_without_a_level() {
+        for (rise, fall, high) in [
+            (0.0, 40.0, 40.0),
+            (10.0, 110.0, 100.0),
+            (-50.0, 50.0, 100.0),
+            (20.0, 20.0, 0.0),
+            // The next rise comes before the fall.
+            (0.0, 130.0, 130.0),
+            // The fall of the period before.
+            (50.0, 20.0, 70.0),
+            // Rounding makes neither edge the one of another period.
+            (0.1 + 0.2, 0.3, 0.0),
+            (0.3, 100.1 + 0.2, 100.0),
+        ] {
+            let found = high_time(rise, fall, 100.0);
+            assert!((found - high).abs() < 1e-9, "{rise} {fall}: {found}");
+        }
+    }
+
+    #[test]
+    fn a_gate_hold_over_a_whole_period_pairs_every_launch_inside_it() {
+        // The level ends at 30 ps of every 100 and began 100 ps before.
+        let hold = |launch| gate_hold_edges(edge(launch, 100.0), edge(30.0, 100.0), 100.0);
+        // Launched on the edge that opens it: the whole level is ahead.
+        near(hold(30.0), (0, 1));
+        near(hold(0.0), (0, 0));
+        near(hold(50.0), (0, 1));
+        // The level before the fall at 130 ps began at 0, a period and more.
+        let hold = |launch| gate_hold_edges(edge(launch, 100.0), edge(130.0, 100.0), 130.0);
+        near(hold(10.0), (0, 0));
+        near(hold(50.0), (0, 0));
     }
 
     #[test]

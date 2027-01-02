@@ -321,11 +321,9 @@ fn all_clock_outputs_contribute_regardless_of_their_liberty_order() -> R<()> {
 /// The enable is launched by the edge that opens the gate, or by the one that
 /// closes it, and has to hold past the closing edge of that same level. The
 /// 3 ps its launch shares with the clock of the gate come back once, and hide
-/// neither violation. The port and the pin state the slack of the path.
+/// neither violation.
 #[test]
 fn a_launch_while_the_gate_is_open_holds_to_the_end_of_that_level() -> R<()> {
-    let liberty = read("clock_gating.lib")?;
-    let verilog = read("shared_source.v")?;
     let rise = read("shared_source.sdc")?;
     let fall = rise.replace(
         "set_input_delay 2 -clock g ",
@@ -338,29 +336,87 @@ fn a_launch_while_the_gate_is_open_holds_to_the_end_of_that_level() -> R<()> {
         (&fall, true, [16.0, 24.0, -8.0], [19.0, 25.0, 6.0]),
         (&fall, false, [16.0, 27.0, -11.0], [19.0, 22.0, 3.0]),
     ] {
-        let options = AnalysisOptions {
-            clock_reconvergence,
-            ..AnalysisOptions::default()
-        };
-        let (report, result) = analyze_with("shared_source", &liberty, &verilog, sdc, &options)?;
-        for (analysis, under, times) in [
-            (Analysis::Min, sta::Analysis::Min, hold),
-            (Analysis::Max, sta::Analysis::Max, setup),
-        ] {
-            let path = path(&report, "gate/B", analysis).ok_or("no gating check")?;
-            near(path.arrival_ps, times[0]);
-            near(path.required_ps, times[1]);
-            near(path.slack_ps, times[2]);
-            for pin in ["en", "gate/B"] {
-                let at = result
-                    .slacks
-                    .iter()
-                    .find(|at| at.pin == pin && at.analysis == under)
-                    .ok_or("no slack at the pin")?;
-                near(at.slack, times[2]);
-            }
+        check_shared_source(sdc, clock_reconvergence, hold, setup)?;
+    }
+    Ok(())
+}
+
+/// The arrival, the required time and the slack of the hold and of the setup
+/// check of `shared_source` under `sdc`. The port and the pin of the enable
+/// state the slack of the path.
+#[track_caller]
+fn check_shared_source(
+    sdc: &str,
+    clock_reconvergence: bool,
+    hold: [f64; 3],
+    setup: [f64; 3],
+) -> R<()> {
+    let options = AnalysisOptions {
+        clock_reconvergence,
+        ..AnalysisOptions::default()
+    };
+    let (report, result) = analyze_with(
+        "shared_source",
+        &read("clock_gating.lib")?,
+        &read("shared_source.v")?,
+        sdc,
+        &options,
+    )?;
+    for (analysis, under, times) in [
+        (Analysis::Min, sta::Analysis::Min, hold),
+        (Analysis::Max, sta::Analysis::Max, setup),
+    ] {
+        let path = path(&report, "gate/B", analysis).ok_or("no gating check")?;
+        near(path.arrival_ps, times[0]);
+        near(path.required_ps, times[1]);
+        near(path.slack_ps, times[2]);
+        for pin in ["en", "gate/B"] {
+            let at = result
+                .slacks
+                .iter()
+                .find(|at| at.pin == pin && at.analysis == under)
+                .ok_or("no slack at the pin")?;
+            near(at.slack, times[2]);
         }
     }
+    Ok(())
+}
+
+/// A clock that is high for its whole period has both edges at one point of
+/// it, as one that is never high has. The first holds its enable for the
+/// period, the second for no time. Every number is OpenSTA 3.1.0's.
+#[test]
+fn a_clock_high_for_its_whole_period_holds_its_enable_for_the_period() -> R<()> {
+    let sdc = |how: &str, launch: &str| -> R<String> {
+        let mut sdc = read("shared_source.sdc")?;
+        for (from, to) in [
+            ("-period 20 ", "-period 40 "),
+            ("-divide_by 1", how),
+            ("-hold 10", "-hold 1"),
+            ("set_input_delay 2 -clock g", launch),
+        ] {
+            assert_eq!(sdc.matches(from).count(), 1, "{from}");
+            sdc = sdc.replace(from, to);
+        }
+        Ok(sdc)
+    };
+    let full = "-multiply_by 2 -duty_cycle 100";
+    let never = "-multiply_by 2 -duty_cycle 100 -invert";
+    let most = "-multiply_by 2 -duty_cycle 99";
+    let rise = "set_input_delay 2 -clock g";
+    let fall = "set_input_delay 2 -clock g -clock_fall";
+    let (setup, uncredited) = ([9.0, 25.0, 16.0], [9.0, 22.0, 13.0]);
+    for launch in [rise, fall] {
+        let full = sdc(full, launch)?;
+        check_shared_source(&full, true, [6.0, 25.0, -19.0], setup)?;
+        check_shared_source(&full, false, [6.0, 28.0, -22.0], uncredited)?;
+        let never = sdc(never, launch)?;
+        check_shared_source(&never, true, [6.0, 5.0, 1.0], setup)?;
+        check_shared_source(&never, false, [6.0, 8.0, -2.0], uncredited)?;
+    }
+    let most = sdc(most, rise)?;
+    check_shared_source(&most, true, [6.0, 24.8, -18.8], setup)?;
+    check_shared_source(&most, false, [6.0, 27.8, -21.8], uncredited)?;
     Ok(())
 }
 
@@ -432,6 +488,44 @@ fn a_hold_against_the_fall_of_a_waveform_covers_the_high_level_before_it() -> R<
             generated(late, "-divide_by 1 -invert"),
             "-clock g",
             -60.0,
+        ),
+        // High for the whole period, and for longer than it.
+        (
+            AND,
+            "{0 100} [get_ports clk]".to_owned(),
+            "-clock c",
+            -100.0,
+        ),
+        (
+            AND,
+            "{10 110} [get_ports clk]".to_owned(),
+            "-clock c -clock_fall",
+            -100.0,
+        ),
+        (
+            AND,
+            second("{0 130} [get_ports clk]", 100, "{60 110}"),
+            "-clock v -clock_fall",
+            -120.0,
+        ),
+        (
+            AND,
+            generated(late, "-edges {1 2 3} -edge_shift {0 80 0}"),
+            "-clock g -clock_fall",
+            -100.0,
+        ),
+        (
+            AND,
+            generated(late, "-multiply_by 3 -duty_cycle 100"),
+            "-clock g",
+            -100.0 / 3.0,
+        ),
+        // Never high.
+        (
+            AND,
+            generated(late, "-multiply_by 3 -duty_cycle 100 -invert"),
+            "-clock g",
+            0.0,
         ),
         // The clock is inverted on its way to an OR: the same level of `c`.
         (["INV", "OR2"], late.to_owned(), "-clock c", -40.0),
