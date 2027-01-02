@@ -15,14 +15,14 @@
 mod common;
 
 use chronos::liberty::{
-    parse, Cell, Expr, InternalPower, Library, PowerTable, TimingArc, TimingSense, TimingType,
+    parse, Cell, Expr, InternalPower, Library, TimingArc, TimingSense, TimingType,
 };
 use chronos::sta::Transition::{self, Fall, Rise};
 use chronos_char::{
     characterize_with_report, Assertion, Capture, Check, Corner, Error, Limits, Measurement,
     Ngspice, Outcome, Rest, SetupHold, Simulator, Stimulus, Sweep, Toggle, Toggled,
 };
-use common::{check_on, value};
+use common::{check_on, energy, value};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -1472,10 +1472,6 @@ fn group<'a>(
         "one group of {cell}/{pin} related to {related} with when {when:?}"
     );
     found[0]
-}
-
-fn energy(table: &Option<PowerTable>, slew: f64, load: f64) -> f64 {
-    table.as_ref().expect("a power table").eval(slew, load)
 }
 
 /// The supply charge, in femtocoulombs, of one data edge through the open
