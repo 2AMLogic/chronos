@@ -230,8 +230,17 @@ Setup at `ffc/D` gets 0.506 ps back and fails by 0.85 ps. The early
 arrival via `bufa`, at 115.864 ps, would turn that into a pass. The
 slack without credit is −1.356 ps.
 
-These OpenSTA 3.1.0 measurements come from the review of
-[#346](https://github.com/2AMLogic/chronos/pull/346).
+In both cases the rise of `ga` comes from a rise of `m`. With
+`-edges {2 3 4}` it comes from a fall, and OpenSTA pairs the insertion
+with another arrival at the pin. Take a period of 102 ps, a 3 ps late
+source latency, an early derate of 0.5 on `bufc` and a late derate of
+1.2 on `invb`. Put `ga` at `ffb/CK` with `-source bufa/Z` and `k` at
+`ffc/CK` with `-divide_by 2`. Setup at `ffc/D` gets 9.956 ps back and
+fails by 1.5 ps. This rule is inferred from measured reports.
+
+The first two cases come from the review of
+[#346](https://github.com/2AMLogic/chronos/pull/346). All values are from
+OpenSTA 3.1.0.
 
 ### Latch openings
 
@@ -268,7 +277,7 @@ omits this credit ([#340](https://github.com/2AMLogic/chronos/issues/340)).
 On cascaded muxes, different intermediate `-source` pins can still
 change which master paths OpenSTA 3.1.0 pairs across insertions.
 Chronos pairs the two bounds of one constrained insertion with each
-other unless the counterpart crosses another generated source. Across
+other only under the conditions above. Across
 insertions it retains an extremum per master and pin transition. It does
 not keep every combination of intermediate terminals apart. Credit can
 differ in either direction, including by more than the 0.4 to 0.5 ps

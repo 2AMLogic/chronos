@@ -108,7 +108,10 @@ fn retained_arrivals(paths: &[SourcePath], analysis: Analysis) -> Retained {
 }
 
 /// The arrivals the insertion of one clock supplies beyond its named
-/// `-source`, while it stays on the network of its master.
+/// `-source`, while it stays on the network of its master. OpenSTA 3.1.0
+/// pairs the two bounds of one insertion this way where the generated
+/// edge comes from the same edge of the master. Measurements with
+/// inverting `-edges` follow the other arrivals at the pin instead.
 fn constrained_arrivals(
     source: &SourcePath,
     analysis: Analysis,
@@ -117,8 +120,11 @@ fn constrained_arrivals(
     let Some(through) = source.through else {
         return arrivals;
     };
-    for path in &source.insertion[analysis.index()] {
-        let Some(master) = path.master else { continue };
+    for edge in EDGES_BY_INDEX {
+        let path = &source.insertion[analysis.index()][edge.index()];
+        let Some(master) = path.master.filter(|master| master.1 == edge) else {
+            continue;
+        };
         let beyond = path.pins.iter().take_while(|pin| pin.vertex != through);
         for pin in beyond.skip(1).filter(|pin| !pin.crossed) {
             arrivals

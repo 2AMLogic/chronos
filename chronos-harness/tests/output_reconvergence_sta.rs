@@ -1136,6 +1136,27 @@ fn a_source_on_the_first_mux_branch_limits_the_launch_credit() -> R<()> {
     Ok(())
 }
 
+/// With -edges {2 3 4} the rise of ga comes from a master fall. Its own
+/// early rise via bufa and invd does not limit the credit then. The
+/// ordinary early rise via invb and bufc supplies it.
+#[test]
+fn an_inverted_insertion_pairs_with_the_ordinary_arrival() -> R<()> {
+    let clocks = two_mux_clocks(
+        102,
+        "-source [get_pins bufa/Z] -edges {2 3 4} [get_pins ffb/CK]",
+        "-divide_by 2 [get_pins ffc/CK]",
+        "0.5 [get_cells bufc]",
+    ) + "set_timing_derate -late -clock -cell_delay 1.2 [get_cells invb]
+set_clock_latency -source -late 3 [get_clocks m]
+";
+    let run = analyze_design("master_launch", &two_muxes(), &clocks, true)?;
+    let path = reported(&run.0, "ffc/D", Analysis::Max)?;
+    assert!(near(path.slack_ps, -1.5), "{path:?}");
+    assert!(near(credit(path), 9.956), "{path:?}");
+    assert_pin_slack(&run.1, timed(&run.1, "ffc/D", Analysis::Max)?, false);
+    Ok(())
+}
+
 /// An insertion forced through bufa crosses k. Its early rise at
 /// ckmux/Z cannot replace the ordinary rise through invb and bufc.
 #[test]

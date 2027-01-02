@@ -708,8 +708,9 @@
 //! analysis, with the same master port, master edge and local transition.
 //! Use the arrival of the selected insertion for its own bound. Beyond
 //! a named intermediate `-source`, the opposite bound of the same
-//! insertion is its counterpart where that bound is selected and has
-//! crossed no other generated source. A wider spread between other
+//! insertion is its counterpart where that bound is selected, has
+//! crossed no other generated source and takes the generated edge from
+//! the same edge of the master. A wider spread between other
 //! insertions does not apply to it. Otherwise, take the earliest
 //! eligible arrival under `Min` or the latest under `Max`.
 //! A selected insertion through the pin
@@ -717,8 +718,7 @@
 //! or another insertion through the pin retains the master waveform,
 //! an ordinary arrival can also supply its time on the required transition.
 //! An insertion constrained by a named intermediate `-source` stands in
-//! for another one, or for itself after crossing a generated source,
-//! only if no unrestricted arrival supplies the edge.
+//! for any other case only if no unrestricted arrival supplies the edge.
 //! The spread is the absolute difference between these two arrivals.
 //! This applies even when comparing two insertions.
 //!
