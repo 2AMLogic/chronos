@@ -430,7 +430,7 @@ fn format_response(
     }
 
     // Deduplicate paths to worst-slack per (endpoint, analysis) and sort worst slack first.
-    let mut paths: Vec<Path> = timing.paths.clone();
+    let mut paths: Vec<&Path> = timing.paths.iter().collect();
     paths.sort_by(|a, b| {
         a.endpoint
             .cmp(&b.endpoint)
@@ -499,7 +499,7 @@ fn format_response(
     };
 
     // Critical path is paths[0] (overall worst slack; or worst setup path if preferred).
-    let critical = paths.first();
+    let critical = paths.first().copied();
 
     // Annotate graph vertices with worst slack, arrivals and slews, and edges with delays.
     let v_len = graph.vertices.len();
