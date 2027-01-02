@@ -16,8 +16,8 @@ use std::collections::BTreeSet;
 use super::exceptions::Tag;
 use super::{
     allow_missing_table, carries, clock_to_output, Analysis, AnalysisOptions, Analyzer, Arrival,
-    ArrivalTag, ClockPropagation, GeneratedSource, StaError, TimingConstraints, Trace, Transition,
-    VertexId, ANALYSES, EDGES_BY_INDEX,
+    ArrivalTag, ClockPropagation, GeneratedSource, StaError, StartSource, TimingConstraints, Trace,
+    Transition, VertexId, ANALYSES, EDGES_BY_INDEX,
 };
 use crate::graph::TimingGraph;
 use crate::netlist::Netlist;
@@ -279,6 +279,22 @@ impl Analyzer<'_, '_> {
         spread(early, late)
     }
 
+    /// At a driven clock port the common path ends before the driver.
+    /// Read the same reference that starts the sweep, including any
+    /// explicit arrival on a primary clock, before adding the cell delay.
+    fn driver_input_spread(&self, launch: usize, edge: Transition) -> Option<f64> {
+        let port = self.launches[launch].port;
+        self.drivers[port.0].as_ref()?;
+        let start = self.starts[port.0]
+            .iter()
+            .find(|start| matches!(start.source, StartSource::Clock(id, _) if id == launch))?;
+        let [early, late] = ANALYSES.map(|analysis| {
+            self.start_reference(*start, analysis, edge)
+                .map(|r| r.time())
+        });
+        Some(spread(early, late))
+    }
+
     /// The pins of the whole clock path of `launch` under `analysis` whose
     /// clock network is `chain`, from the source of its first master.
     pub(super) fn whole_clock_path(
@@ -296,6 +312,17 @@ impl Analyzer<'_, '_> {
         let mut waveform = chain.first().map(|&(_, edge, _)| (launch, edge));
         let mut opposite = waveform;
         while let Some((clock, edge)) = waveform {
+            // Apply the source spread on both paths, including a master
+            // reached through a child clock. Downstream pins still include
+            // the driver when the paths share more of the network.
+            if let Some(value) = self.driver_input_spread(clock, edge) {
+                if let Some((_, spread)) = pins
+                    .last_mut()
+                    .filter(|(pin, _)| *pin == self.launches[clock].port)
+                {
+                    *spread = value;
+                }
+            }
             let Some(source) = self.source_paths.get(clock) else {
                 break;
             };

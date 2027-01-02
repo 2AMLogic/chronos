@@ -739,6 +739,11 @@
 //! is chosen, in the path reported and in the required times of the
 //! backward pass alike.
 //!
+//! When the last shared pin is a clock source port, both paths measure
+//! the spread before the driving cell. This includes the source latency
+//! and any explicit arrival at a primary clock port. A shared pin farther
+//! downstream includes the cell's delay in its spread.
+//!
 //! A combinational path from an input to an output earns no credit, even
 //! when both delays count from the same propagated generated clock. Only
 //! a register or latch launch can earn credit at an output.
@@ -5972,13 +5977,9 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
         )
     }
 
-    /// The launch of an input delay counting from the launch `launch` on
-    /// its edge `edge`: the generated clock's own arrival at the pin it
-    /// starts at, which the master reaches by the insertion path a capture
-    /// can share. `None` for any other reference: a primary or a virtual
-    /// clock states a source latency with no pins, an ideal generated clock
-    /// times no network, and none is given back where the launches are not
-    /// kept apart.
+    /// Only a propagated generated reference has an insertion path to
+    /// share. The source pin identifies the waveform, and `whole_clock_path`
+    /// reads its spread before the port driver.
     fn input_launch(&self, launch: usize, edge: Transition) -> Option<LaunchEvent> {
         let at = &self.launches[launch];
         at.clock

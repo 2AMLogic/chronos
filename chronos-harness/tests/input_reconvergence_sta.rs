@@ -41,7 +41,7 @@ const TOLERANCE_PS: f64 = 1e-4;
 const CREDIT: &str = "clock reconvergence pessimism";
 
 /// The constraint cases: each with the module it times.
-const CASES: [(&str, &str); 7] = [
+const CASES: [(&str, &str); 8] = [
     ("mux", "clock_modes"),
     ("mux.competing", "clock_modes"),
     ("mux.primary", "clock_modes"),
@@ -49,6 +49,7 @@ const CASES: [(&str, &str); 7] = [
     ("mux.virtual", "clock_modes"),
     ("mux.fall", "clock_modes"),
     ("two_ports", "top"),
+    ("driven_clock", "driven_clock"),
 ];
 
 /// The cases captured a second time with the oracle's credit switched
@@ -69,6 +70,7 @@ fn verilog(top: &str) -> R<PathBuf> {
     Ok(match top {
         "clock_modes" => data("../clock_modes/clock_modes.v"),
         "top" => data("../clock_tree/mux_shared.v"),
+        "driven_clock" => data("driven_clock.v"),
         _ => return Err(format!("no design {top}").into()),
     })
 }
@@ -120,6 +122,17 @@ fn credit(path: &PathReport) -> f64 {
 
 fn near(found: f64, expected: f64) -> bool {
     (found - expected).abs() <= TOLERANCE_PS
+}
+
+fn assert_spread(report: &TimingReport, endpoint: &str, spread: f64) -> R<()> {
+    for (analysis, signed) in [(Analysis::Min, -spread), (Analysis::Max, spread)] {
+        let path = reported(report, endpoint, analysis)?;
+        assert!(
+            near(credit(path), signed),
+            "{endpoint} {analysis}: {path:?}"
+        );
+    }
+    Ok(())
 }
 
 /// What differs between the analysis of `case` and the oracle's report
@@ -397,6 +410,126 @@ fn a_generated_reference_gives_back_the_insertion_it_shares_with_the_capture() -
         assert!(path.adjustments.iter().all(|term| term.label != CREDIT));
         assert_terms(timed(&result, "ffp/D", analysis)?, &[check]);
     }
+    assert_pin_slacks(&result);
+    Ok(())
+}
+
+/// The input and output references stop before the driving cell on gclock.
+/// Its 6.9 ps late delay belongs to the register clock path alone.
+#[test]
+fn a_clock_port_driver_cannot_hide_a_hold_violation_or_change_the_winning_input() -> R<()> {
+    let source = fs::read_to_string(verilog("driven_clock")?)?;
+    let base = fs::read_to_string(data("driven_clock.sdc"))?;
+    let competing = format!(
+        "{base}\ncreate_clock -name v -period 100\n\
+         set_input_delay 12 -clock v -add_delay [get_ports d]\n"
+    );
+    for (text, enabled, setup) in [
+        (&base, true, [6.0, 87.0, 81.0]),
+        (&base, false, [6.0, 87.0, 81.0]),
+        (&competing, true, [12.0, 87.0, 75.0]),
+    ] {
+        let (report, result) = analyze_design(&source, text, enabled)?;
+        for (analysis, times, check) in [
+            (Analysis::Min, [6.0, 11.9, -5.9], HOLD),
+            (Analysis::Max, setup, SETUP),
+        ] {
+            assert_path(reported(&report, "capture/D", analysis)?, "g", times);
+            assert_terms(timed(&result, "capture/D", analysis)?, &[check]);
+            for pin in ["d", "capture/D"] {
+                assert_pin_times(&result, pin, analysis, times);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The source spread is 3 ps even when the driver adds 6.9 ps to the
+/// late edge or delays the early edge by exactly 3 ps, hiding the spread.
+#[test]
+fn the_source_latency_before_the_driver_sets_the_credit_on_both_clock_paths() -> R<()> {
+    let source = fs::read_to_string(verilog("driven_clock")?)?;
+    let late = format!(
+        "{}\nset_clock_latency -source -early 1 [get_clocks g]\n\
+         set_clock_latency -source -late 4 [get_clocks g]\n",
+        fs::read_to_string(data("driven_clock.sdc"))?
+    );
+    let early = late
+        .replace("-max", "-min")
+        .replace("set_load 10", "set_load 3.5");
+    for (text, hold, setup) in [
+        (&late, [7.0, 12.9, -5.9], [10.0, 91.0, 81.0]),
+        (&early, [7.0, 6.0, 1.0], [10.0, 94.0, 84.0]),
+    ] {
+        let (report, result) = analyze_design(&source, text, true)?;
+        assert_spread(&report, "capture/D", 3.0)?;
+        assert_spread(&report, "q", 3.0)?;
+        for (analysis, times) in [(Analysis::Min, hold), (Analysis::Max, setup)] {
+            assert_path(reported(&report, "capture/D", analysis)?, "g", times);
+            for pin in ["d", "capture/D"] {
+                assert_pin_times(&result, pin, analysis, times);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The child clock rises on the master's falling edge. Its I/O paths
+/// share 1 ps at the source, while the two registers share the full
+/// 38 - 31.4 ps at the output of the inverter, including the driver.
+#[test]
+fn a_child_clock_keeps_the_spread_at_each_shared_pin() -> R<()> {
+    let source = "
+        module top(input clk, input gclock, input d, output q);
+          wire hclk, a;
+          INV b (.A(gclock), .ZN(hclk));
+          DFF launch (.CK(hclk), .D(d), .Q(a));
+          DFF capture (.CK(hclk), .D(a), .Q(q));
+        endmodule";
+    let text = format!(
+        "{}\nset_clock_latency -source -early 1 [get_clocks g]\n\
+         set_clock_latency -source -late -rise 4 [get_clocks g]\n\
+         set_clock_latency -source -late -fall 2 [get_clocks g]\n\
+         create_generated_clock -name h -source [get_ports gclock] -master_clock g \
+             -divide_by 1 [get_pins b/ZN]\n\
+         set_propagated_clock [get_clocks h]\n",
+        fs::read_to_string(data("driven_clock.sdc"))?
+    );
+    let (report, result) = analyze_design(source, &text, true)?;
+    assert_spread(&report, "launch/D", 1.0)?;
+    assert_spread(&report, "capture/D", 6.6)?;
+    assert_spread(&report, "q", 1.0)?;
+    assert_pin_slacks(&result);
+    Ok(())
+}
+
+/// When the capture branches off at the master port, only the master's
+/// source latency is shared. A capture on g shares the buffer as well.
+#[test]
+fn the_last_shared_pin_can_be_the_driven_master_port() -> R<()> {
+    let source = "
+        module top(input clk, input d, output q, output qa);
+          wire hclk;
+          BUF b (.A(clk), .Z(hclk));
+          DFF derived (.CK(hclk), .D(d), .Q(qa));
+          DFF direct (.CK(clk), .D(d), .Q(q));
+        endmodule";
+    let text = "
+        create_clock -name m -period 100 [get_ports clk]
+        set_input_transition 20 [get_ports {clk d}]
+        create_generated_clock -name g -source [get_ports clk] -master_clock m -divide_by 1 [get_pins b/Z]
+        set_propagated_clock [get_clocks {m g}]
+        set_input_delay 6 -clock g [get_ports d]
+        set_driving_cell -max -lib_cell BUF -pin Z [get_ports clk]
+        set_load 8 [get_nets clk]
+        set_clock_latency -source -early 1 [get_clocks m]
+        set_clock_latency -source -late 4 [get_clocks m]
+        set_output_delay 5 -clock g [get_ports {q qa}]";
+    let (report, result) = analyze_design(source, text, true)?;
+    assert_spread(&report, "direct/D", 3.0)?;
+    assert_spread(&report, "q", 3.0)?;
+    assert_spread(&report, "derived/D", 8.625)?;
+    assert_spread(&report, "qa", 8.625)?;
     assert_pin_slacks(&result);
     Ok(())
 }

@@ -1,0 +1,8 @@
+create_clock -name m -period 100 [get_ports clk]
+set_input_transition 20 [get_ports {clk d gclock}]
+create_generated_clock -name g -source [get_ports clk] -master_clock m -divide_by 1 [get_ports gclock]
+set_propagated_clock [get_clocks g]
+set_input_delay 6 -clock g [get_ports d]
+set_output_delay 5 -clock g [get_ports q]
+set_driving_cell -max -lib_cell BUF -pin Z [get_ports gclock]
+set_load 10 [get_nets gclock]
