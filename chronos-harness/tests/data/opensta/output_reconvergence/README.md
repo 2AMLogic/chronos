@@ -103,6 +103,28 @@ At a downstream register, transparent data starts a new setup path at D
 without an opening credit. The [clock tree suite](../clock_tree/README.md)
 covers the case where that data controls setup after credit.
 
+The test also runs `latch_output.sdc` with `din` counting from `ga`.
+Append `set_input_delay 90 -clock ga [get_ports din]` to reproduce the
+first row. For the second, use 9 ps instead and append
+`set_clock_latency -source -late -fall 6 [get_clocks m]`.
+
+| Arrival at `latch1/D` (ps) | Opening credit (ps) | Closing credit (ps) | Borrowed (ps) | Limit (ps) | Chronos setup slack (ps) |
+|---:|---:|---:|---:|---:|---:|
+| 156 | 20 | 20 | 90 | 100 | 10 |
+| 75 | 20 | 5 | 9 | 85 | 76 |
+
+OpenSTA 3.1.0 reports the opening credit at `latch1/D`. Chronos checks
+setup at the closing edge and reports that edge's credit. Both measure
+borrowing from the credited opening at 66 ps to the arrival, with a limit
+set by the credited closing at 166 or 151 ps. Chronos reports the same
+borrow and limit on the path through the latch to `y`.
+
+The rows use zero uncertainty. Adding
+`set_clock_uncertainty -setup 2 [get_clocks ga]` to the second case
+leaves 74 ps unused in both tools. Chronos subtracts the margin from
+the limit (9 ps borrowed of 83 ps). OpenSTA charges it at the opening
+(11 ps of 85 ps).
+
 ## What is not given back
 
 Both tools give nothing back to an output delay that counts from a primary,
@@ -115,9 +137,9 @@ against it: 4 ps at `mout` would hide the −2.8 ps hold violation. The
 exclusion is for outputs alone. A register data pin the clock drives, as
 `fk/D`, is given its credit by both.
 
-An input delay that counts from a propagated generated clock is modeled,
-at a register the same clock captures and at the outputs its registers
-drive: see [`../input_reconvergence/`](../input_reconvergence/README.md).
+An input delay can earn credit at a register. A
+[combinational path from input to output](../input_reconvergence/README.md#a-combinational-output)
+earns none, even if both ports reference the same generated clock.
 
 One case that OpenSTA 3.1.0 credits is not modeled here, and no capture
 depends on it:

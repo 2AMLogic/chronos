@@ -88,6 +88,24 @@ captures `ffa` is 8.15 ps apart. Each edge is read on its own path, and the
 lesser spread is given back: −1 ps off the hold requirement and +1 ps onto
 the setup requirement.
 
+### A combinational output
+
+The test also runs a variant of `mux` in memory. To reproduce it, connect
+the input of `ub` in `clock_modes.v` to `din` and append these constraints
+to `mux.sdc`.
+
+```tcl
+set_output_delay -min -20 -clock ga [get_ports bout]
+set_output_delay -max 70 -clock ga [get_ports bout]
+```
+
+OpenSTA 3.1.0 gives no credit at `bout`. The arrival and requirement are
+96.2 and 99.35 ps for min, 104.35 and 101.2 ps for max. Both violations
+also appear as −3.15 ps of slack at `ub/A` and `ub/Z` in Chronos. The
+same input earns 8.15 ps at `ffa/D`, and the register driving `cout`
+keeps its 8.15 ps credit. With the same changes to `mux.competing.sdc`,
+`v` wins at `ffa/D` and `ga` still gives the worst slack at `bout`.
+
 ## Reproducing a capture
 
 ```sh

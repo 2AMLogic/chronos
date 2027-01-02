@@ -343,7 +343,7 @@ impl<'a, 'lib> Analyzer<'a, 'lib> {
                     },
                     clock_edge,
                     clock: Some((arrival, self.launches[launch], source_edge)),
-                    window: None,
+                    latch: None,
                     slew: arrival.slew,
                 });
             }

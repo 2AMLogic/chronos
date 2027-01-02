@@ -90,12 +90,19 @@ fn options(clock_reconvergence: bool) -> AnalysisOptions {
 
 fn analyze(case: &str, clock_reconvergence: bool) -> R<(TimingReport, TimingResult)> {
     let text = fs::read_to_string(data(&format!("{case}.sdc")))?;
-    let top = top_of(case)?;
+    let source = fs::read_to_string(verilog(top_of(case)?)?)?;
+    analyze_design(&source, &text, clock_reconvergence)
+}
+
+fn analyze_design(
+    source: &str,
+    text: &str,
+    clock_reconvergence: bool,
+) -> R<(TimingReport, TimingResult)> {
     let library = Library::from_ast(&liberty::parse(&fs::read_to_string(fixtures::cells())?)?)?;
-    let source = fs::read_to_string(verilog(top)?)?;
-    let parsed = parse(&source)?;
+    let parsed = parse(source)?;
     let netlist = link(&parsed.modules[0], &library)?;
-    let constraints = TimingConstraints::try_from(&sdc::parse(&text, &netlist, &library)?)?;
+    let constraints = TimingConstraints::try_from(&sdc::parse(text, &netlist, &library)?)?;
     let result =
         sta::analyze_with_options(&netlist, &constraints, None, &options(clock_reconvergence))?;
     let report = TimingReport::from_sta(&netlist.module, &constraints, &result);
@@ -391,6 +398,53 @@ fn a_generated_reference_gives_back_the_insertion_it_shares_with_the_capture() -
         assert_terms(timed(&result, "ffp/D", analysis)?, &[check]);
     }
     assert_pin_slacks(&result);
+    Ok(())
+}
+
+/// The same input drives a register and a combinational output. Crediting
+/// the latter would turn both 3.15 ps violations into 5 ps of positive slack.
+#[test]
+fn an_input_delay_earns_credit_at_a_register_but_not_at_a_direct_output() -> R<()> {
+    let source = fs::read_to_string(verilog("clock_modes")?)?.replace("ub (.A(qb)", "ub (.A(din)");
+    let run = |file| {
+        let text = format!(
+            "{}\nset_output_delay -min -20 -clock ga [get_ports bout]\n\
+            set_output_delay -max 70 -clock ga [get_ports bout]\n",
+            fs::read_to_string(data(file))?
+        );
+        analyze_design(&source, &text, true)
+    };
+    let (report, result) = run("mux.sdc")?;
+    let (competing, pins) = run("mux.competing.sdc")?;
+    for (analysis, times, signed) in [
+        (Analysis::Min, [96.2, 99.35, -3.15], -8.15),
+        (Analysis::Max, [104.35, 101.2, -3.15], 8.15),
+    ] {
+        let path = reported(&report, "bout", analysis)?;
+        assert_eq!(path.startpoint, "din");
+        assert_path(path, "ga", times);
+        assert!(path.adjustments.iter().all(|term| term.label != CREDIT));
+        for pin in ["ub/Z", "bout"] {
+            assert_pin_times(&result, pin, analysis, times);
+        }
+        assert_pin_times(
+            &result,
+            "ub/A",
+            analysis,
+            [times[0] - 20.0, times[1] - 20.0, times[2]],
+        );
+        for pin in ["ffa/D", "cout"] {
+            assert!(
+                near(credit(reported(&report, pin, analysis)?), signed),
+                "{pin} {analysis}"
+            );
+        }
+        // The virtual launch wins at the register. Giving the port credit
+        // before path selection would incorrectly let it win at bout too.
+        assert_launch(reported(&competing, "ffa/D", analysis)?, Some(75.0));
+        assert_path(reported(&competing, "bout", analysis)?, "ga", times);
+        assert_pin_times(&pins, "bout", analysis, times);
+    }
     Ok(())
 }
 
